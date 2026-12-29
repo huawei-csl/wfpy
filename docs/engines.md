@@ -30,7 +30,8 @@ wfpy engines check hum --real         # its model too: loads it and uses it
 
 `check` says each mistake with its line and what to write. Its exit status is 1
 where a check failed, so it can be a step of your CI. wfpy downloads nothing for
-it, and tells a Hugging Face library to download nothing. What it tries is in
+it, and tells a Hugging Face library to download nothing. Where files of the
+model are missing, it says the command that downloads them. What it tries is in
 [What the check tries](#what-the-check-tries), and what is left for you in
 [What the check cannot see](#what-the-check-cannot-see).
 
@@ -446,28 +447,59 @@ is set so that `torch.load` reads them as data only
 There are three ways to say where a model is:
 
 1. **You list the files** in `engine.toml`: each one's address, size and sha256.
-   wfpy then says before a run which are missing, keeps one copy of each, and
-   gives `load` a folder with all of them, by the names you wrote. This is the
-   best way for a model with a few known files.
+   wfpy then downloads them, says before a run which are missing, keeps one copy
+   of each, and gives `load` a folder with all of them, by the names you wrote.
+   This is the best way for a model with a few known files.
 2. **Your engine answers for them,** where its library has a store of its own.
    Write `answers = ["look"]`, and in `look` return `{}` where the model is here,
    or `{"why": "..."}` with what is missing in words. `{"folder": "..."}` is what
    `load` then finds in `request["folder"]`. Fetch nothing in it. Write
    `cache_env = ["HF_HOME"]` too, with the variables that move the store.
+   `wfpy models pull` cannot download for such an engine yet: say in your README
+   how a person gets the files.
 3. **The person gives a folder:** `model = "/models/mine"` in the table. `load`
    finds it in `request["folder"]`. An engine that lists its files takes none.
 
 With none of these, wfpy takes it that nothing can be missing.
 
-wfpy knows a listed file by its name and its size. This version does not check
-its hash yet. It says nothing of a model's licence. **Your engine's own README
-does**: what the licence of the code and of the weights allows, and for whom,
-where a person reads it before they fetch anything.
+wfpy says nothing of a model's licence. **Your engine's own README does**: what
+the licence of the code and of the weights allows, and for whom, where a person
+reads it before they download anything.
 
-wfpy keeps the listed files in `~/.cache/wfpy/models`, or in the folder that
+### Files that you list
+
+`wfpy engines list` says which engines there are. It says nothing of files. The
+commands for the files are those of every other model:
+
+```bash
+wfpy models list --check              # which models are on this computer
+wfpy models pull NAME                 # download the model of the table [models.NAME]
+```
+
+A download that was stopped goes on from where it was. A run downloads only where
+the person lets it, with `--allow-model-download`.
+
+wfpy uses no file before it has checked its size and its sha256. Take both from
+the files that you tried your engine with: `wc -c FILE` and `sha256sum FILE`.
+
+wfpy keeps the files in `~/.cache/wfpy/models`, or in the folder that
 `WFPY_MODEL_CACHE` names. Where the host's `python` is a script that shuts the
 process in (a container, `bwrap`), let it see that folder, the engine's own
 folder and the run's folder.
+
+**A person who has the files already** can put them there by hand. They go in the
+folder `files` inside that one, each with its sha256 as its whole name, and no
+extension. wfpy reads such a file from end to end the first time it needs it, and
+says how far it is. It never uses one that is not the file you listed: it says
+which one it is, and `wfpy models pull` downloads the right one in its place.
+
+**Where a server asks for a login,** write its address above the first table,
+`token_origin = "https://huggingface.co"`, and `token_env = {}` in `[table]`. The
+person then writes the name of the variable that holds their token in their own
+connectors file, `~/.config/wfpy/connectors.toml`: `token_env = "HF_TOKEN"`, in
+the model's table. wfpy sends the token to that server and to no other. It does
+not send it for an engine that belongs to a project alone: it says so, and which
+lines the person adds to allow it.
 
 ## Giving it to others
 
@@ -523,7 +555,8 @@ It then looks at what this page asks of an engine:
 - **A fetch at the first use.** Some libraries fetch a part of the model when it is
   first needed, in `generate`. In the check, one that uses the Hugging Face hub
   fails, and any other fetches with nothing said. List the files in
-  `engine.toml`, and wfpy looks for them before a run.
+  `engine.toml`: `wfpy models pull` then downloads them, and wfpy looks for them
+  before a run.
 - **A thread left running after `generate` returns.** It takes time from the next
   firing, and nobody sees its errors. End it in a `finally`, and wait for its end
   with `join()`.
@@ -618,7 +651,7 @@ status is 1, and the standard error says why.
 
 The contract, [proposals/engines.md](proposals/engines.md), names four functions
 more: `fetch`, `discard`, `search` and `inspect`. This version of wfpy reads
-their names in `answers` and does not call them. Leave them out. It does not
-download listed files either: it says which are missing, and where to save each.
-It asks `look` as a run loads the model, and not before the run. `job.scratch`,
-`job.partials` and `job.progress` of the contract are not there yet.
+their names in `answers` and does not call them. Leave them out. The files that
+you list need none of them. It asks `look` as a run loads the model, and not
+before the run. `job.scratch`, `job.partials` and `job.progress` of the contract
+are not there yet.

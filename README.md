@@ -175,7 +175,8 @@ A model that diffusers does not run can have an engine: two files in a folder
 of the project, which run its own Python library. `wfpy engines new NAME`
 writes one that works, to change into yours, `wfpy engines check NAME` tests
 it (with `--real`, its model too), and `wfpy engines list` says which engines
-a project can use. The guide is [docs/engines.md](docs/engines.md).
+a project can use. The files that an engine lists are downloaded by `wfpy models
+pull`, as any other model's. The guide is [docs/engines.md](docs/engines.md).
 
 A video agent on the `local` transport makes one whole video for each of its
 output ports: an agent with an `.mp4` port and a `.gif` port runs the model

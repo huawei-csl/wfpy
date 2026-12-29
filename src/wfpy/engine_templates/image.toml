@@ -29,8 +29,8 @@ steps = { max = 100, default = 4 }
 # module = "torch"
 # pip = "torch>=2.4"
 
-# The files of each model. wfpy looks for them before a run, and load finds
-# their folder in request["folder"]:
+# The files of each model. wfpy downloads them (wfpy models pull NAME) and
+# looks for them before a run. load finds their folder in request["folder"]:
 # [models.small]
 # files = ["weights.safetensors"]
 # [files."weights.safetensors"]

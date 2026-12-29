@@ -55,7 +55,9 @@ After each, `wfpy engines check NAME`. It loads no model, says every mistake of
 4. **`generate`:** the script's call, once for each of `request["outputs"]`.
 5. **`weights_mb`:** the memory that the load takes. Leave it out at first: with PyTorch, the
    memory line of `wfpy engines check NAME --real` says what was measured. Write that.
-6. **The files:** listed in `engine.toml` with address, size and sha256, or `look`.
+6. **The files:** listed in `engine.toml` with address, size and sha256, or `look`. wfpy
+   downloads listed files with `wfpy models pull NAME`. That can be many GB: say how many,
+   and let the person run it.
 
 Then ask before `wfpy engines check NAME --real`: it loads the model on their machine and
 makes about ten small files, with the fewest steps that `engine.toml` allows. It makes the

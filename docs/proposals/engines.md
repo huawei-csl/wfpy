@@ -1325,7 +1325,8 @@ host and a real process of its own, as a run does. `--real` loads a model.
 `--model` and `--host` say which, and on which host; the table of the model gives
 the rest, its device included. A model that neither the project nor `engine.toml`
 names is refused before anything starts. `--input video=clip.mp4` gives it a file
-of the person's. It never downloads.
+of the person's. It never downloads: where listed files are missing, it says the
+command that does. Files placed by hand are read for their hash before the load.
 
 | It checks | How |
 | --- | --- |

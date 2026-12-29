@@ -1242,6 +1242,38 @@ def test_a_file_that_cannot_be_read_for_its_hash_is_said(
     assert status == 1 and words in said and "Making" not in said, said
 
 
+def test_a_file_behind_a_login_is_downloaded_as_the_guide_says(
+    project: Path,
+    server: Server,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The guide's three lines, each where it says, and the lines that wfpy
+    asks for where the engine belongs to the project alone."""
+    guide = " ".join(GUIDE.read_text(encoding="utf-8").split())
+    lines = ['token_origin = "https://huggingface.co"', "token_env = {}", 'token_env = "HF_TOKEN"']
+    assert all(f"`{line}`" in guide for line in lines)
+    origin, takes, named = lines
+    monkeypatch.setenv("WFPY_MODEL_CACHE", str(project.parent / "cache"))
+    monkeypatch.setenv("HF_TOKEN", "hf_not_a_real_one")
+    _lists_a_file(project, server, project.parent / "cache")
+    data = project / "engines" / "mine" / "engine.toml"
+    first = origin.replace("https://huggingface.co", server.url())
+    text = f"{first}\n{data.read_text(encoding='utf-8')}[table]\n{takes}\n"
+    data.write_text(text, encoding="utf-8")
+    theirs = connectors.user_file()
+    theirs.parent.mkdir(parents=True)
+    theirs.write_text(f"[models.m]\n{named}\n", encoding="utf-8")
+    status, said = _wfpy(capsys, "models", "pull", "m")
+    assert status == 1 and not server.asked, said
+    asks = re.search(r"If you trust this, add these two lines to .+:\n((?:    .+\n){2})", said)
+    assert asks, said
+    with open(theirs, "a", encoding="utf-8") as tables:
+        tables.write(asks.group(1))
+    status, said = _wfpy(capsys, "models", "pull", "m")
+    assert status == 0 and server.tokens() == ["Bearer hf_not_a_real_one"], said
+
+
 def test_a_person_who_uses_no_network_is_told_which_variable_says_so(
     project: Path,
     server: Server,
