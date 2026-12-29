@@ -1379,8 +1379,11 @@ What limits who runs what:
   sent to the server (`token_origin`, for listed files) of an engine the user
   has: one of the user's file or an installed package. It is not sent to a
   server that a project's own engine folder chose, unless the user's file names
-  that folder too. wfpy says so, with the two lines to add, and asks for
-  nothing. This holds whichever file names the variable. It is stricter there
+  that folder too. wfpy says so and asks for nothing. The last thing said is what
+  to do: `If you trust this engine, add these two lines to
+  ~/.config/wfpy/connectors.toml:`, and the lines. A server that refuses a file
+  that was asked for without a token is said too, with how to name one. This
+  holds whichever file names the variable. It is stricter there
   than the rule of the `http-media` transport (`key_fault`), which lets a
   project's file name a key for the project's own endpoint: a project's file
   can name any variable of the person's, `HF_TOKEN` as well.
@@ -1418,7 +1421,7 @@ changes the same functions.
 | 1 | **Seams.** What asks an engine's name asks the engine. The PyTorch helpers leave the driver's class and are called around it. The download's supervision, in the host and in wfpy, takes its folder and its pattern as values. No behaviour changes; the tests of today hold it | 500 | 300 |
 | 2a | **The door, the fake engine first through it.** `engine.toml` and its reader, `[engines.*]`, entry points, loading by folder, `job`, a missing or faulty engine said before the run. The fake engine becomes `src/wfpy/engines/fake/`, shipped as package data. The driver stays as it is, beside the door | 2,600 | 430 |
 | 2b | **An agent and its engine.** The video and sound inputs, the check of an agent against its engine before a run, the four refusals that move there, the feature's `engines`. The driver's `engine.toml` ships here, as facts beside the door, so that a wrong sampler is refused before the load and not after it | 1,400 | 0 |
-| 3 | **Listed files.** The fetch, the cache folder, and the commands and the check for such engines, with no host | 1,100 | 0 |
+| 3 | **Listed files.** The fetch, the cache folder, and the commands and the check for such engines, with a host only to download and to read what was placed by hand | 1,100 | 0 |
 | 4 | **For whoever writes an engine.** `wfpy engines new`, `check`, `list`; the template; `docs/engines.md`; a skill | 1,000 | 0 |
 | | *MMAudio in wfpy-generate: the engine, the Foley agent, a workflow. It begins after 2a with a text, has its video after 2b, and is whole after 3. It is the proof, by somebody outside, before the driver moves* | *400* | |
 | 5 | **The driver moves, whole.** Its text goes to `src/wfpy/engines/diffusers/`, loaded by its path in a model's process and in the download process, behind the functions it has today. Behaviour unchanged | 500 | 6,000 |
@@ -1444,6 +1447,14 @@ What each is held by:
 - **8.** An install of each row of the table What installs what, on 3.10 and
   3.13, from built packages: plain `wfpy` with a host on another Python gets
   the line, then the package, then a picture.
+
+What pull request 3 leaves, and who takes it:
+
+| Not in it | Today | Taken by |
+| --- | --- | --- |
+| LoRAs of an engine that is a folder | `needed` gives no command to fetch one (`pull` is null) | 6, with `fetch` |
+| engines with a `look` or a `fetch` of their own | said `not checked` before a run, and `pull` fetches nothing for them | 6, with the asks |
+| a real download by a run | tested with a server on this machine. `wfpy models pull` fetched MMAudio's seven files for real, stopped once and gone on with, by the same path | 7, in its check of the real model |
 
 The driver moves as one text before any part of it is opened. Counted by name,
 a cut between its look and the rest would leave 26 names used one way and 4 the

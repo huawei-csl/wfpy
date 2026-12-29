@@ -2418,15 +2418,15 @@ def download_progress_said(event: dict[str, Any]) -> str:
     return said
 
 
-def download_end_said(event: dict[str, Any], *, listed: bool = False) -> str:
-    """A download's end: what it fetched, in how long, and its mean speed. Of
-    files an engine lists (``listed``), without what an earlier download had
-    kept of them."""
+def download_end_said(event: dict[str, Any]) -> str:
+    """A download's end: what it fetched, in how long, and its mean speed,
+    without what an earlier download had kept of its files (``bytesKept``)."""
     if event.get("bytesTotal") is None:
         return f"{_megabytes(event.get('bytes'))} in {event.get('seconds')} s"
-    fetched = max(0, int(event.get("bytesDone") or 0) - int(event.get("bytesCached") or 0))
-    if listed:
-        fetched = max(0, fetched - int(event.get("bytesKept") or 0))
+    done, cached, kept = (
+        int(event.get(key) or 0) for key in ("bytesDone", "bytesCached", "bytesKept")
+    )
+    fetched = max(0, done - cached - kept)
     said = f"{_size(fetched)} in {_duration(event.get('seconds'))}"
     if event.get("bytesPerSecond"):
         said += f", {_speed(event['bytesPerSecond'])} on average"
@@ -2526,7 +2526,7 @@ class _DownloadLines:
             # A restart after the last progress event (a fast download has
             # none after it) is said before the end.
             self._say_restarts(event, self._lead("downloading", named))
-            self.say(f"{self._lead('downloaded', named)}{download_end_said(event, listed=listed)}")
+            self.say(f"{self._lead('downloaded', named)}{download_end_said(event)}")
 
     def _checking(self, event: dict[str, Any], named: str) -> None:
         """An event of a check of files placed by hand, which downloads
