@@ -494,6 +494,11 @@ Use either `from_expr` / `to_expr` or structured `from_port` / `to_port`:
 }
 ```
 
+An end that names no node of the workflow is refused in every form, with
+nothing written: `unknown node: <name>`, code `parse_error`, the end in
+`details.endpoint`. `checkConnection` reads the same forms, and refuses a
+request that leaves an end out.
+
 ### Control nodes
 
 ```json

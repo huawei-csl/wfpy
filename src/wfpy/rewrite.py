@@ -1162,6 +1162,14 @@ def _target_names(target: cst.BaseExpression) -> list[str]:
     return []
 
 
+def unknown_node_refusal(name: str, endpoint: str) -> tuple[str, str, dict[str, Any]]:
+    """The code, message and details of a connection's refusal for its end
+    `endpoint`, whose node `name` the workflow does not have. Every form of a
+    connection is refused with these: the preflight of the sidecar and the
+    edit itself (`RewriteEngine._refuse_unknown_end`)."""
+    return "parse_error", f"unknown node: {name}", {"endpoint": endpoint}
+
+
 def _block_bindings(body: Sequence[cst.BaseStatement]) -> dict[str, tuple[str, cst.CSTNode]]:
     """Each name `body` binds (its compound statements' blocks included):
     what binds it -- "function", "class", "import", "assignment" -- and the
@@ -6241,6 +6249,10 @@ class RewriteEngine:
             from_expr = self._port_expr_from_spec(from_port)
         if to_expr is None:
             to_expr = self._port_expr_from_spec(to_port)
+        # Here every form of an end is an expression, whichever the caller
+        # gave: the sidecar's preflight reads two expressions only.
+        for end in (from_expr, to_expr):
+            self._refuse_unknown_end(fn, end, workflow)
         joined_at = self.connection_written(fn, target_block, from_expr, to_expr)
         if joined_at is not None:
             raise RewriteError(
@@ -8912,10 +8924,40 @@ class RewriteEngine:
         if changed:
             self._replace_node(fn, self._with_workflow_decorator(fn, call.with_changes(args=args)))
 
+    def _refuse_unknown_end(self, fn: cst.FunctionDef, expr: str, workflow: str | None) -> None:
+        """Refuse the end `expr` (`node.port`) of a new connection of workflow
+        `fn` when its node is none of the workflow's: a name the static
+        reading does not draw and the body binds nowhere, or binds only to
+        calls known to make no node. A name bound where the static reading
+        does not see its node (`x, y = pair()`, `x = made[0]`, an alias) is
+        let through: the runtime's graph, which the IDE draws, has it."""
+        name, dot, _port = expr.partition(".")
+        name = name.strip()
+        if not dot or not name.isidentifier():
+            return  # a workflow's own port, or a node made in the call
+        known = (
+            self.list_instance_names(workflow=workflow) if workflow else self.list_instance_names()
+        )
+        if name in known:
+            return
+        if name in self._names_bound_in(fn) and not self._makes_no_node(fn, name, workflow):
+            return
+        code, message, details = unknown_node_refusal(name, expr)
+        raise RewriteError(message=message, diagnostic={"code": code, "details": details})
+
     def _refuse_no_node(self, fn: cst.FunctionDef, name: str, workflow: str | None) -> None:
-        """Refuse an edit that names what the body binds only to calls known
-        to make no node (`len(...)`, `Path(...)`, a plain class): no reading
-        draws it, so it is an unknown node, in the words `connect` says."""
+        """Refuse an edit that names what makes no node (`_makes_no_node`): no
+        reading draws it, so it is an unknown node, in the words `connect`
+        says."""
+        if self._makes_no_node(fn, name, workflow):
+            raise RewriteError(
+                message=f"unknown node: {name}",
+                diagnostic={"code": "node_not_found", "name": name},
+            )
+
+    def _makes_no_node(self, fn: cst.FunctionDef, name: str, workflow: str | None) -> bool:
+        """Whether the body binds `name` only to calls known to make no node
+        (`len(...)`, `Path(...)`, a plain class)."""
         calls: list[cst.Call] = []
         other = False
 
@@ -8955,21 +8997,16 @@ class RewriteEngine:
 
         fn.visit(_Bound())
         if other or not calls:
-            return
+            return False
         if any(
             self._call_makes_node(self._resolve_expr_code(call.func, {}))[0] is not False
             for call in calls
         ):
-            return
+            return False
         known = (
             self.list_instance_names(workflow=workflow) if workflow else self.list_instance_names()
         )
-        if name in known:
-            return
-        raise RewriteError(
-            message=f"unknown node: {name}",
-            diagnostic={"code": "node_not_found", "name": name},
-        )
+        return name not in known
 
     def _body_assigns(self, fn: cst.FunctionDef, name: str) -> bool:
         """Whether workflow `fn`'s body binds `name` (`name = ...`): an instance."""

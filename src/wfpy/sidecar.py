@@ -34,6 +34,7 @@ from wfpy.rewrite import (
     _source_revision,
     load_drawable_module,
     load_module,
+    unknown_node_refusal,
     unparsed_file_graph,
 )
 
@@ -269,18 +270,19 @@ def _endpoint_to_expr(value: Any) -> str | None:
 def _normalize_connect_args(args: dict[str, Any]) -> dict[str, Any]:
     """Accept canonical (`sourceId`/`targetId`) and shorthand (`source`/`target`)
     connection args in addition to the native `from_expr`/`to_expr`/`from_port`/
-    `to_port`, normalizing to what `RewriteEngine.connect` expects."""
+    `to_port`, normalizing to what `RewriteEngine.connect` expects. An end
+    given as an object is the structured form, under either name."""
     out = dict(args)
-    if out.get("from_expr") is None and out.get("from_port") is None:
-        raw = out.get("sourceId", out.get("source"))
+    for end, by_id, by_name in (("from", "sourceId", "source"), ("to", "targetId", "target")):
+        if out.get(f"{end}_expr") is not None or out.get(f"{end}_port") is not None:
+            continue
+        raw = out.get(by_id, out.get(by_name))
+        if isinstance(raw, dict):
+            out[f"{end}_port"] = raw
+            continue
         expr = _endpoint_to_expr(raw) if raw is not None else None
         if expr is not None:
-            out["from_expr"] = expr
-    if out.get("to_expr") is None and out.get("to_port") is None:
-        raw = out.get("targetId", out.get("target"))
-        expr = _endpoint_to_expr(raw) if raw is not None else None
-        if expr is not None:
-            out["to_expr"] = expr
+            out[f"{end}_expr"] = expr
     for key in ("sourceId", "targetId", "source", "target"):
         out.pop(key, None)
     return out
@@ -313,7 +315,7 @@ def _validate_connection(
     for expr in (src_expr, dst_expr):
         node = _node_of(expr)
         if node is not None and node not in instances:
-            return ("parse_error", f"unknown node: {node}", {"endpoint": expr}), "existence"
+            return unknown_node_refusal(node, expr), "existence"
 
     # Scope: reject incompatible control-flow scopes (e.g. an if's `then` vs `else`);
     # same-or-nested is allowed.
@@ -508,11 +510,19 @@ def _does_not_parse(file_path: str, op: str, exc: cst.ParserSyntaxError) -> Side
 def _check_connection(engine: RewriteEngine, args: dict[str, Any]) -> SidecarResponse:
     """Dry-run connection preflight (contract v2): validates existence → scope →
     direction → type and returns a preflight token. `semanticValidation` reports the
-    depth reached."""
+    depth reached. The ends are read in every form `connect` takes; one that is
+    missing is refused, never answered as a connection that is fine."""
     workflow = args.get("workflow") or args.get("network")
     wf = str(workflow) if workflow else None
-    src_expr = _endpoint_to_expr(args.get("sourceId", args.get("source")))
-    dst_expr = _endpoint_to_expr(args.get("targetId", args.get("target")))
+    args = _normalize_connect_args(args)
+
+    def _end(side: str) -> str | None:
+        expr, port = args.get(f"{side}_expr"), args.get(f"{side}_port")
+        if expr is None and port is not None:
+            expr = engine._port_expr_from_spec(port)
+        return str(expr) if expr else None
+
+    src_expr, dst_expr = _end("from"), _end("to")
     file_path = engine.file_path
     rev = _normalize_revision(engine.revision)
 

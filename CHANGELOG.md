@@ -1306,6 +1306,15 @@ and Claude Code a turn as well.
   libcst's error; `wfpy run` and `wfpy plan` run and draw it as before.
 
 ### Fixed
+- The sidecar's `connect` wrote a connection to a node the workflow does not
+  have when an end came as an object (`from_port`/`to_port`, the form an
+  editor sends when a person draws, moves or pastes an edge), and the file
+  then failed with a `NameError`. It checked the ends only when both came as
+  expressions. An end that names no node is now refused in every form, in the
+  same words (`unknown node: <name>`), with nothing written.
+  `checkConnection` answered `connection_ok` for every form but an id, and
+  for a request with no end at all: it reads the forms `connect` takes, and
+  refuses one that leaves an end out.
 - A package a pipeline class calls at every prompt outside diffusers'
   check that it is installed is said before the load. Wan's image-to-video
   class (and VACE's, video-to-video's, Animate's, SkyReels-V2's, Helios's,
