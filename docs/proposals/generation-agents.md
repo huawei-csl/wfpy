@@ -3131,7 +3131,17 @@ that lacks only such an argument is not in the table (`CycleDiffusionPipeline`'s
 `SanaWMPipeline`'s `intrinsics`, each to be given in `extra`); a class whose
 call takes no `prompt`, which wfpy always gives (VisualCloze's), is in it
 all the same. A check that raises only for some calls (joined by `and`, or
-inside another block) is not read. The call wfpy makes is the auto text-to-image class's
+inside another block) is not read. Every other class whose call takes no
+`prompt` (Marigold's three, `DDPMPipeline`, Stable Video Diffusion's, the
+image variations and the upsamplers) is in `NO_PROMPT`, with what it is for
+where its name says it, held to the library the same way, and refused as the
+same kind, `inputs` ("This model takes no prompt, and a wfpy agent always
+gives one. It measures the depth in a picture."). Limits: the drift check
+does not read `AudioDiffusionPipeline`, `ConsisIDPipeline`,
+`SpectrogramDiffusionPipeline` and `VersatileDiffusionPipeline`, each of
+which needs a package the interpreter it was run on had not; and a
+`ModularPipeline`, whose inputs all go by keyword, is in neither table. The
+call wfpy makes is the auto text-to-image class's
 for a class that has one, an image agent's (Kandinsky 2.2's, Wuerstchen's
 and Stable Cascade's combined pipelines take a prompt alone, so their
 decoders are not refused), and the class's own otherwise. A sound agent

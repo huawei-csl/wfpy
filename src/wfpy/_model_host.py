@@ -3943,7 +3943,8 @@ def _check_kind(named: Any, kind: str, label: str) -> None:
     agent of ``kind``: a video agent's must make frames, take a prompt and
     be cancellable between its steps; an image agent's must not make
     frames; and no model's may need an argument at every call that no agent
-    of wfpy gives (`NEVER_GIVEN`, `SOUND_NEVER_GIVEN`). A load's check, and
+    of wfpy gives (`NEVER_GIVEN`, `SOUND_NEVER_GIVEN`) or take no prompt
+    (`NO_PROMPT`). A load's check, and
     ``wfpy models search`` and ``inspect``'s."""
     if kind == "audio":
         if not _makes_sound(named):
@@ -4035,27 +4036,65 @@ SOUND_NEVER_GIVEN: dict[str, tuple[str, ...]] = {
 }
 
 
-def never_given_said(name: str, label: str) -> str | None:
-    """The words of a model whose class is in `NEVER_GIVEN` or
-    `SOUND_NEVER_GIVEN`; None for another. The load's, ``inspect``'s and the
-    check before a run's."""
-    sound = SOUND_NEVER_GIVEN.get(name)
-    never = NEVER_GIVEN.get(name) or sound
+#: The classes whose call takes no ``prompt``, which every call wfpy makes
+#: gives, and what each is for where its name says it ("" where not): such a
+#: call fails after every weight is read, or drops the prompt where the call
+#: takes any keyword. A class of `NEVER_GIVEN` is not here too, nor a
+#: ``ModularPipeline``, whose inputs all go by keyword. The drift check holds
+#: the list to the library's signatures (`_never_given_hold`).
+NO_PROMPT: dict[str, str] = {
+    "ConsistencyModelPipeline": "",
+    "DDIMPipeline": "",
+    "DDPMPipeline": "",
+    "DanceDiffusionPipeline": "",
+    "KarrasVePipeline": "",
+    "LDMPipeline": "",
+    "LDMSuperResolutionPipeline": "It enlarges a picture.",
+    "LTX2LatentUpsamplePipeline": "It enlarges a video.",
+    "LTXLatentUpsamplePipeline": "It enlarges a video.",
+    "MarigoldDepthPipeline": "It measures the depth in a picture.",
+    "MarigoldIntrinsicsPipeline": "It separates a picture into its materials and its light.",
+    "MarigoldNormalsPipeline": "It finds which way each surface in a picture faces.",
+    "PNDMPipeline": "",
+    "RePaintPipeline": "It repaints a part of a picture.",
+    "ScoreSdeVePipeline": "",
+    "ShapEImg2ImgPipeline": "It makes a 3D object from a picture.",
+    "StableDiffusionImageVariationPipeline": "It makes variations of a picture.",
+    "StableVideoDiffusionPipeline": "It makes a video from a picture alone.",
+    "UnCLIPImageVariationPipeline": "It makes variations of a picture.",
+    "VersatileDiffusionImageVariationPipeline": "It makes variations of a picture.",
+}
+
+
+def inputs_said(name: str) -> str | None:
+    """What a model of class ``name`` needs that no agent gives
+    (`NEVER_GIVEN`, `SOUND_NEVER_GIVEN`), or that it takes no prompt
+    (`NO_PROMPT`), in a person's words; None for another class."""
+    if name in NO_PROMPT:
+        said = "This model takes no prompt, and a wfpy agent always gives one."
+        return f"{said} {NO_PROMPT[name]}".rstrip()
+    never = NEVER_GIVEN.get(name) or SOUND_NEVER_GIVEN.get(name)
     if not never:
         return None
-    listed = " and ".join(repr(a) for a in never)
-    inputs = "an input" if len(never) == 1 else "inputs"
-    if sound:
-        return (
-            f"{label}: wfpy cannot run this model: it needs {listed} ({inputs} wfpy agents "
-            "cannot give) every time it makes something. A wfpy sound agent can give it a "
-            f"prompt. Choose another model. Detail: {name}'s call raises without {listed}."
-        )
-    return (
-        f"{label}: wfpy cannot run this model: it needs {listed} ({inputs} wfpy agents cannot "
-        "give) every time it makes something. A wfpy agent can give it a prompt, and a "
-        f"picture or a mask. Choose another model. Detail: {name}'s call raises without {listed}."
+    needs = f"This model needs {' and '.join(repr(a) for a in never)}."
+    if name in SOUND_NEVER_GIVEN:
+        return f"{needs} A wfpy sound agent can give only a prompt."
+    return f"{needs} A wfpy agent can give only a prompt, a picture or a mask."
+
+
+def never_given_said(name: str, label: str) -> str | None:
+    """`inputs_said` as the load, ``inspect`` and the check before a run
+    refuse a model of that class; None for another."""
+    said = inputs_said(name)
+    if said is None:
+        return None
+    never = NEVER_GIVEN.get(name) or SOUND_NEVER_GIVEN.get(name) or ()
+    detail = (
+        f"{name}'s call takes no prompt"
+        if name in NO_PROMPT
+        else f"{name}'s call raises without {' and '.join(repr(a) for a in never)}"
     )
+    return f"{label}: {said} Choose another model. Detail: {detail}."
 
 
 def _arguments_never_given(pipe: Any) -> list[str]:
@@ -4084,7 +4123,7 @@ def _check_video_pipeline(pipe: Any, label: str) -> None:
             "num_frames): give the agent image output ports, or name a video model",
         )
     if "prompt" not in _call_parameters(pipe):
-        # Stable Video Diffusion's: an image alone makes its video.
+        # One diffusers has not (its own are in `NO_PROMPT`, refused first).
         raise HostError(
             "unsupported-pipeline",
             f"{label}: {_class_name(pipe)} takes no prompt (its call makes a video of an image "
@@ -5416,8 +5455,8 @@ def refused_before_load(
     reference its class cannot take (`_reference_refused`, on ``configs``),
     as ``image-to-video``, and a package a class it makes calls unguarded
     and this interpreter lacks (`packages_refused`), as ``packages``, an
-    input its call needs and no agent gives (`never_given_said`), as
-    ``inputs``, a video's size it does not make (`wan_size_factor`), as
+    input its call needs and no agent gives, or a call that takes no prompt
+    (`never_given_said`), as ``inputs``, a video's size it does not make (`wan_size_factor`), as
     ``size``, and a sound longer than it makes (`longest_sound`), as
     ``length``; each with the load's words. ``host_name`` is the host's whose interpreter
     this is; without it (wfpy's own look), None where a class needs a
@@ -5444,8 +5483,9 @@ def refused_before_load(
                      dtype=str((request.get("dtypeParts") or {}).get(part) or ""))  # fmt: skip
     never = never_given_said(name, label)
     if never is not None:
-        said.add("inputs", never, case="never-given", sound=name in SOUND_NEVER_GIVEN,
-                 arguments=list(NEVER_GIVEN.get(name) or SOUND_NEVER_GIVEN[name]))  # fmt: skip
+        needs = NEVER_GIVEN.get(name) or SOUND_NEVER_GIVEN.get(name) or ()
+        said.add("inputs", never, case="never-given" if needs else "no-prompt",
+                 reason=inputs_said(name), arguments=list(needs))  # fmt: skip
     sizes = request.get("frameSizes")
     if isinstance(sizes, dict) and sizes and name in ROUNDS_FRAMES:
         try:

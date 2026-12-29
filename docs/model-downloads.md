@@ -304,7 +304,8 @@ at 0 and at 1 alike. A Ctrl-C ends the command as it ends `list --check`.
   that gives no reference being no refusal; `inputs` where the call wfpy
   makes for the model's class needs an input no agent gives
   (`_model_host.NEVER_GIVEN`; `SOUND_NEVER_GIVEN` for a sound class, whose
-  agent gives a prompt alone); `size` where a video agent's
+  agent gives a prompt alone) or takes no prompt, which wfpy always gives
+  (`NO_PROMPT`); `size` where a video agent's
   `options["size"]` has sides its model does not make (`wan_size_factor`);
   and `length` where a sound agent's `options["seconds"]` is past the
   longest sound the model's configs say it makes (`longest_sound`). The
@@ -334,7 +335,7 @@ at 0 and at 1 alike. A Ctrl-C ends the command as it ends `list --check`.
   one object each, from which the text of the run's refusal and of `list
   --check` is made (so the two never differ):
   - `kind`: `image-to-video`, `dtype`, `packages`, `inputs` (an input the
-    model needs every time and no agent gives), `size` (a video agent's
+    model needs and no agent gives, or a model that takes no prompt), `size` (a video agent's
     `options["size"]` with sides its model does not make) or `length` (a
     sound agent's `options["seconds"]` past the most its model makes), the
     last two read from the model's configs;

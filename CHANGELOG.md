@@ -1327,7 +1327,10 @@ and Claude Code a turn as well.
   prompt alone. So is a class whose signature has a default for the input
   and whose call raises without it (DiffEdit's `image_latents`, VisualCloze's
   `task_prompt`, the latents of LTX-2's second pass); one whose missing
-  input `options["extra"]` can give is not refused. A Wan size of sides the model does not take is refused before the download
+  input `options["extra"]` can give is not refused. A model that takes no
+  prompt (Marigold's, Stable Video Diffusion, `DDPMPipeline`, the image
+  variations, the upsamplers) is refused before the download too, saying
+  what it is for. A Wan size of sides the model does not take is refused before the download
   too (kind `size`).
 - LTX-2 makes sound with its video, which a video agent does not keep: the
   run says once, and `inspect` says, that the agent's .mp4 has no sound.

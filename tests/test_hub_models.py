@@ -1755,16 +1755,14 @@ def test_a_class_whose_call_needs_an_argument_no_agent_gives_is_refused_by_name(
         host._check_kind(WanAnimatePipeline, "video", "org/a")
     assert err.value.code == "unsupported-pipeline"
     assert err.value.message == (
-        "org/a: wfpy cannot run this model: it needs 'pose_video' and 'face_video' (inputs wfpy "
-        "agents cannot give) every time it makes something. A wfpy agent can give it a prompt, "
-        "and a picture or a mask. Choose another model. Detail: WanAnimatePipeline's call "
+        "org/a: This model needs 'pose_video' and 'face_video'. A wfpy agent can give only a "
+        "prompt, a picture or a mask. Choose another model. Detail: WanAnimatePipeline's call "
         "raises without 'pose_video' and 'face_video'."
     )
     assert host.never_given_said("Cosmos2_5_TransferPipeline", "org/x") == (
-        "org/x: wfpy cannot run this model: it needs 'controls' (an input wfpy agents cannot "
-        "give) every time it makes something. A wfpy agent can give it a prompt, and a picture "
-        "or a mask. Choose another model. Detail: Cosmos2_5_TransferPipeline's call raises "
-        "without 'controls'."
+        "org/x: This model needs 'controls'. A wfpy agent can give only a prompt, a picture or "
+        "a mask. Choose another model. Detail: Cosmos2_5_TransferPipeline's call raises without "
+        "'controls'."
     )
     host._check_kind(KandinskyV22Pipeline, "image", "org/k")
     assert "KandinskyV22Pipeline" not in host.NEVER_GIVEN
@@ -1834,9 +1832,8 @@ def test_a_class_no_agent_can_call_or_a_size_its_model_cannot_make_refuses_befor
     assert status == 1 and said["startsRun"] is False
     refusals = {r["kind"]: r for row in said["needed"] for r in row.get("refusals", [])}
     assert refusals["inputs"]["reason"] == (
-        "Agent 'a' cannot use the model 'animate'. It needs 'pose_video' and 'face_video' "
-        "every time it makes something, which a wfpy agent cannot give: an agent gives a "
-        "prompt, and a picture or a mask."
+        "Agent 'a' cannot use the model 'animate'. This model needs 'pose_video' and "
+        "'face_video'. A wfpy agent can give only a prompt, a picture or a mask."
     )
     assert refusals["inputs"]["fix"] == "Choose another model."
     assert refusals["size"]["agent"] == "w"
@@ -1866,7 +1863,7 @@ def test_a_class_no_agent_can_call_or_a_size_its_model_cannot_make_refuses_befor
     with pytest.raises(Exception) as refused:
         run(module.film, out_dir=str(tmp_path / "out"), run_id="r", source_path=str(flow))
     for words in (
-        "It needs 'pose_video' and 'face_video' every time it makes something",
+        "This model needs 'pose_video' and 'face_video'.",
         "frames whose sides are multiples of 32",
         "at most 47.55 seconds of sound",
     ):
@@ -1947,9 +1944,8 @@ def test_a_class_whose_call_raises_without_an_input_is_refused_before_the_downlo
         listed = " and ".join(f"'{a}'" for a in arguments)
         assert refusals[model] == [(
             "inputs",
-            f"Agent '{model}' cannot use the model '{model}'. It needs {listed} every time it "
-            "makes something, which a wfpy agent cannot give: an agent gives a prompt, and a "
-            "picture or a mask.",
+            f"Agent '{model}' cannot use the model '{model}'. This model needs {listed}. "
+            "A wfpy agent can give only a prompt, a picture or a mask.",
         )]  # fmt: skip
     # At the load, of a folder on this machine.
     with gd._stub_host(tmp_path, stub_python) as running:
@@ -1966,6 +1962,80 @@ def test_a_class_whose_call_raises_without_an_input_is_refused_before_the_downlo
         "CycleDiffusionPipeline", "SanaWMPipeline", "StableDiffusionAttendAndExcitePipeline",
     ):  # fmt: skip
         assert host.never_given_said(name, "org/x") is None
+
+
+def test_a_class_whose_call_takes_no_prompt_is_refused_before_the_download(
+    tmp_path: Path, stub_python: str, monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    """wfpy's call always gives a prompt, so a model whose call takes none
+    (Marigold's depth, an image class; Stable Video Diffusion, a video one)
+    is refused before any download, saying what it is for, and at its load
+    before any weight; a class whose call takes one is not."""
+    import subprocess
+
+    import test_generation_diffusers as gd
+    from wfpy import _model_host as host
+
+    raised = subprocess.run(
+        [stub_python, "-c",
+         "import diffusers\n"
+         "for name in ('MarigoldDepthPipeline', 'StableVideoDiffusionPipeline'):\n"
+         "    try:\n        getattr(diffusers, name).__call__(None, image=1, prompt='x')\n"
+         "    except TypeError as exc:\n        print(exc)\n"],
+        capture_output=True, text=True, timeout=60,
+    )  # fmt: skip
+    assert raised.stdout.count("unexpected keyword argument 'prompt'") == 2, raised
+    depth = tmp_path / "hub" / "org--depth"
+    gd._pipeline(depth / "files", cls="MarigoldDepthPipeline")
+    (depth / "commit").write_text(gd.COMMIT)
+    _video(tmp_path, "org/svd", 9, cls="StableVideoDiffusionPipeline")
+    workspace = _workspace(
+        tmp_path, stub_python,
+        '[models.depth]\nmodel = "org/depth"\n[models.svd]\nmodel = "org/svd"\n',
+        download=True,
+    )  # fmt: skip
+    flow = Path(workspace) / "flow.py"
+    flow.write_text(
+        "from wfpy import File, Port, agent, connect, workflow\n\n\n"
+        '@agent(prompt="waves", transport="local", model="depth")\n'
+        "class Depth:\n    class Ports:\n"
+        '        Out = Port[File](direction="out", ext=".png")\n\n\n'
+        '@agent(prompt="waves", transport="local", model="svd")\n'
+        "class Film:\n    class Ports:\n"
+        '        Out = Port[File](direction="out", ext=".mp4")\n\n\n'
+        '@workflow(outputs={"D": File, "F": File})\n'
+        "def both():\n    d, f = Depth(), Film()\n"
+        '    connect(d.Out, "D")\n    connect(f.Out, "F")\n'
+    )
+    capsys.readouterr()
+    assert _cli(monkeypatch, "models", "needed", str(flow), "--sizes", "--json") == 1
+    needed = json.loads(capsys.readouterr().out)["needed"]
+    refusals = {row["name"]: [(r["kind"], r["reason"], r["fix"]) for r in row["refusals"]]
+                for row in needed}  # fmt: skip
+    no_prompt = "This model takes no prompt, and a wfpy agent always gives one."
+    assert refusals == {
+        "depth": [(
+            "inputs",
+            f"Agent 'd' cannot use the model 'depth'. {no_prompt} It measures the depth in a "
+            "picture.",
+            "Choose another model.",
+        )],
+        "svd": [(
+            "inputs",
+            f"Agent 'f' cannot use the model 'svd'. {no_prompt} It makes a video from a picture "
+            "alone.",
+            "Choose another model.",
+        )],
+    }  # fmt: skip
+    with gd._stub_host(tmp_path, stub_python) as running:
+        with pytest.raises(gd.ModelHostError) as err:
+            running.request(gd._load(depth / "files"), timeout=60)
+    assert err.value.code == "unsupported-pipeline"
+    assert f"{no_prompt} It measures the depth in a picture." in str(err.value), str(err.value)
+    assert [e for e in _log(tmp_path) if e.get("event") == "from_pretrained"] == []
+    assert host.inputs_said("DDPMPipeline") == no_prompt
+    assert host.inputs_said("StableDiffusionXLPipeline") is None
+    assert not set(host.NO_PROMPT) & (set(host.NEVER_GIVEN) | set(host.SOUND_NEVER_GIVEN))
 
 
 def test_inspect_says_a_video_model_that_makes_sound_gives_a_silent_mp4(

@@ -1006,11 +1006,14 @@ def _never_given_hold(host: Any) -> list[str]:
     agent's; else its own, a video or sound agent's) and the arguments that
     call cannot do without and no agent gives (`_never_given`); and the
     image-to-image and inpainting forms of each auto class, which need no
-    more. A class whose package this interpreter lacks is not read."""
+    more. `NO_PROMPT` the same way: each other class whose call names no
+    ``prompt``, a ``ModularPipeline`` apart. A class whose package this
+    interpreter lacks is not read."""
     import diffusers
 
     images: dict[str, tuple[str, ...]] = {}
     sounds: dict[str, tuple[str, ...]] = {}
+    without_prompt: set[str] = set()
     said = []
     for name in sorted(dir(diffusers)):
         if not name.endswith("Pipeline") or name == "DiffusionPipeline":
@@ -1036,6 +1039,15 @@ def _never_given_hold(host: Any) -> list[str]:
         never = tuple(_never_given(host, called))
         if never:
             found[name] = never
+        elif "prompt" not in host._call_parameters(called):
+            if not issubclass(cls, diffusers.ModularPipeline):
+                without_prompt.add(name)
+    for name in sorted(without_prompt ^ set(host.NO_PROMPT)):
+        said.append(
+            f"{name}: the call wfpy makes takes "
+            + ("no prompt, and NO_PROMPT lacks it" if name in without_prompt
+               else "a prompt, or is not read, and NO_PROMPT holds it")
+        )  # fmt: skip
     for table, read in (("NEVER_GIVEN", images), ("SOUND_NEVER_GIVEN", sounds)):
         holds = getattr(host, table)
         for name in sorted(set(read) | set(holds)):

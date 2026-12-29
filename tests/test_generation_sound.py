@@ -715,9 +715,9 @@ def test_a_sound_model_no_agent_can_use_is_refused_before_its_download(
     tables = "".join(f'[models.{n}]\nmodel = "org/{n}"\n' for n in ("inpaint", "long", "sao"))
     source = _project(tmp_path, stub_python, tables, download=True)
     said = {
-        "inpaint": (2, "inputs", "Agent 's' cannot use the model 'inpaint'. It needs 'audio' "
-                    "every time it makes something, which a wfpy agent cannot give: a sound "
-                    "agent gives a prompt.", "Choose another model."),
+        "inpaint": (2, "inputs", "Agent 's' cannot use the model 'inpaint'. This model "
+                    "needs 'audio'. A wfpy sound agent can give only a prompt.",
+                    "Choose another model."),
         "long": (60, "length", "Agent 's' cannot use the model 'long'. This model makes at most "
                  "47.55 seconds of sound, and 's' asks for 60.",
                  "Ask for 47.55 seconds or less in options['seconds'] of 's'."),
@@ -750,9 +750,8 @@ def test_a_sound_model_no_agent_can_use_is_refused_before_its_download(
     assert out and fetched(), "Stable Audio's own class is downloaded and run"
     assert host.never_given_said("StableAudioPipeline", "org/x") is None
     assert host.never_given_said("StableAudio3AudioToAudioPipeline", "org/x") == (
-        "org/x: wfpy cannot run this model: it needs 'audio' (an input wfpy agents cannot give) "
-        "every time it makes something. A wfpy sound agent can give it a prompt. Choose another "
-        "model. Detail: StableAudio3AudioToAudioPipeline's call raises without 'audio'."
+        "org/x: This model needs 'audio'. A wfpy sound agent can give only a prompt. Choose "
+        "another model. Detail: StableAudio3AudioToAudioPipeline's call raises without 'audio'."
     )
 
 
@@ -779,10 +778,10 @@ def test_a_sound_class_that_needs_a_sound_is_refused_by_name_and_a_mismatch_firs
             pass
 
     for cls, kind, words in (
-        (StableAudio3InpaintPipeline, "audio", "it needs 'audio' (an input"),
+        (StableAudio3InpaintPipeline, "audio", "This model needs 'audio'."),
         (StableAudio3InpaintPipeline, "image", "it is a sound model"),
         (WanAnimatePipeline, "audio", "but this is a video model"),
-        (WanAnimatePipeline, "video", "it needs 'pose_video' and 'face_video'"),
+        (WanAnimatePipeline, "video", "This model needs 'pose_video' and"),
     ):
         with pytest.raises(host.HostError) as err:
             host._check_kind(cls, kind, "org/x")

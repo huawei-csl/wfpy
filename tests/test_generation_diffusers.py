@@ -8139,8 +8139,9 @@ def test_a_video_pipeline_that_takes_no_prompt_is_refused_at_load(
             host.request(_video_load(folder), timeout=60)
     assert err.value.code == "unsupported-pipeline"
     assert (
-        "StableVideoDiffusionPipeline takes no prompt (its call makes a video of an image alone), "
-        "and a video agent of wfpy gives its pipeline a prompt in this version"
+        "This model takes no prompt, and a wfpy agent always gives one. It makes a video from a "
+        "picture alone. Choose another model. Detail: StableVideoDiffusionPipeline's call takes "
+        "no prompt."
     ) in str(err.value)
     assert _events(tmp_path, "from_pretrained") == []
 

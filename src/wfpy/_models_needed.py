@@ -820,13 +820,7 @@ def refusals_of(row: dict[str, Any], *, by_agent: bool = True) -> list[dict[str,
                 )
             one(kind, None, reason, fix)
         elif kind == "inputs":
-            listed = " and ".join(repr(a) for a in facts.get("arguments") or [])
-            one(kind, None,
-                f"{who(None, '')} It needs {listed} every time it makes something, which a "
-                "wfpy agent cannot give: "
-                + ("a sound agent gives a prompt." if facts.get("sound")
-                   else "an agent gives a prompt, and a picture or a mask."),
-                "Choose another model.")  # fmt: skip
+            one(kind, None, f"{who(None, '')} {facts.get('reason')}", "Choose another model.")
         elif kind == "size":
             multiple = facts.get("multiple")
             nearest = dict(facts.get("takes") or {})

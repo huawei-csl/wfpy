@@ -920,6 +920,23 @@ class StableDiffusionDiffEditPipeline(DiffusionPipeline):
         return self._run(call)
 
 
+class MarigoldDepthPipeline(DiffusionPipeline):
+    """Marigold's depth call, as diffusers 0.43.0's: a picture, no prompt."""
+
+    def __call__(
+        self,
+        image: Any,
+        num_inference_steps: int | None = None,
+        ensemble_size: int = 1,
+        processing_resolution: int | None = None,
+        latents: Any = None,
+        generator: Any = None,
+        output_type: str = "np",
+        return_dict: bool = True,
+    ) -> _Output:
+        return self._run(dict(locals()))
+
+
 class StubPipelineWithoutFactor(StableDiffusionXLPipeline):
     """A pipeline that checks its sides against 8 and says no factor of its
     own: wfpy cannot refuse a size before the call, and the pipeline does."""
