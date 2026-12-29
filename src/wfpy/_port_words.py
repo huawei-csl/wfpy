@@ -49,8 +49,6 @@ class PortWords:
     def made_of(self, pieces: list[str]) -> bool:
         """Whether a text put together of `pieces` may name the port: one of
         them has its word, and one the brace of a placeholder."""
-        if any(self.named_in(piece) for piece in pieces):
-            return True
         if self.placeholders and not any("{" in piece for piece in pieces):
             return False
         words = [side if word is None else word for side, word in self.words]

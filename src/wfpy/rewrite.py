@@ -403,7 +403,8 @@ def _without_elements(display: _Entries, gone: Sequence[_Entry]) -> _Entries:
     closing brace stays as it was. The comments of an element go with it,
     those of the others stay: the one on an element's own line, and the lines
     above the element after it (which libcst holds after the comma of the
-    element removed, or after the opening brace)."""
+    element removed, or after the opening brace). A tuple is one written with
+    its parentheses, as each in a display is."""
 
     def first_line(whitespace: Any) -> Any:
         if isinstance(whitespace, cst.ParenthesizedWhitespace):
@@ -415,20 +416,20 @@ def _without_elements(display: _Entries, gone: Sequence[_Entry]) -> _Entries:
             return whitespace
         return whitespace.with_changes(first_line=line)
 
-    node: Any = display
-    # A tuple's parentheses are of the expression, and stay as they are.
-    left, right = "", ""
+    opening: Any
+    closing: Any
     if isinstance(display, cst.Dict):
-        left, right = "lbrace", "rbrace"
+        opening, closing = display.lbrace, display.rbrace
     elif isinstance(display, cst.List):
-        left, right = "lbracket", "rbracket"
-    entries = list(node.elements)
-    if left and all(element in gone for element in entries):
+        opening, closing = display.lbracket, display.rbracket
+    else:
+        opening, closing = display.lpar[-1], display.rpar[0]
+    entries: list[Any] = list(display.elements)
+    kept: list[Any] = []
+    if all(element in gone for element in entries):
         # No entry is left, and every comment between the braces was one of
         # an entry's: the lines above it, or the one on its line.
-        empty = {left: type(getattr(node, left))(), right: type(getattr(node, right))()}
-        return cast(_Entries, node.with_changes(elements=[], **empty))
-    kept: list[Any] = []
+        opening, closing, entries = type(opening)(), type(closing)(), []
     for element in entries:
         if element not in gone:
             kept.append(element)
@@ -437,12 +438,11 @@ def _without_elements(display: _Entries, gone: Sequence[_Entry]) -> _Entries:
         if not kept:
             # The lines above the next entry go after the opening brace,
             # with the comment on the brace's own line.
-            if left and isinstance(removed, cst.Comma):
-                brace = getattr(node, left)
-                after = brace.whitespace_after
+            if isinstance(removed, cst.Comma):
+                after = opening.whitespace_after
                 if isinstance(removed.whitespace_after, cst.ParenthesizedWhitespace):
                     after = with_first_line(removed.whitespace_after, first_line(after))
-                node = node.with_changes(**{left: brace.with_changes(whitespace_after=after)})
+                opening = opening.with_changes(whitespace_after=after)
             continue
         before = kept[-1].comma
         own = first_line(before.whitespace_after) if isinstance(before, cst.Comma) else None
@@ -453,11 +453,15 @@ def _without_elements(display: _Entries, gone: Sequence[_Entry]) -> _Entries:
             # The last entry: the one before is now last, and its comment
             # goes where libcst holds the last one's, before the brace.
             kept[-1] = kept[-1].with_changes(comma=removed)
-            if right:
-                brace = getattr(node, right)
-                before_it = with_first_line(brace.whitespace_before, own)
-                node = node.with_changes(**{right: brace.with_changes(whitespace_before=before_it)})
-    return cast(_Entries, node.with_changes(elements=kept))
+            closing = closing.with_changes(
+                whitespace_before=with_first_line(closing.whitespace_before, own)
+            )
+    if isinstance(display, cst.Dict):
+        return display.with_changes(elements=kept, lbrace=opening, rbrace=closing)
+    if isinstance(display, cst.List):
+        return display.with_changes(elements=kept, lbracket=opening, rbracket=closing)
+    lpar, rpar = [*display.lpar[:-1], opening], [closing, *display.rpar[1:]]
+    return display.with_changes(elements=kept, lpar=lpar, rpar=rpar)
 
 
 def _with_entries(source: cst.Dict, given: cst.Dict) -> cst.Dict:

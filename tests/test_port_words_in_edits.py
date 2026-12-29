@@ -170,6 +170,7 @@ SPELLED = {
     "the module": ("import wfpy", "wfpy.tool"),
     "the module by another name": ("import wfpy as w", "w.tool"),
     "a module of the project": ("from kit import tool", "tool"),
+    "a star import": ("from wfpy import *", "tool"),
 }
 
 
@@ -202,6 +203,28 @@ def test_a_subclass_s_own_command_is_renamed_too(tmp_path: Path) -> None:
     assert ["{in.Doc}" in line for line in lines] == [True, True, False]
 
 
+def test_a_word_that_is_another_port_s_name_in_a_subclass_stays(tmp_path: Path) -> None:
+    """`{in.A}` is the port named `A` first: in `Sub`, the port of attribute `X`."""
+    sub = (
+        '\n\n@tool(cmd="cp", args=["{in.A}", "{in.Text}"])\nclass Sub(Copy):\n'
+        '    class Ports(Copy.Ports):\n        X = Port[File](direction="in", name="A")\n'
+    )
+    path = _file(tmp_path, HEAD + NAMED.replace("WORD", "{in.A}") + sub)
+    assert _rename(path, "A", "Doc").status == "ok"
+    assert path.read_text().count("{in.Doc}") == 1
+    assert path.read_text().endswith(sub)
+
+
+def test_a_direction_written_by_a_name_leaves_both_sides(tmp_path: Path) -> None:
+    """`Report` is read as an output by its name, and `SIDE` may say `in`."""
+    ports = COPY.replace("{in.A}", "{in.Report}").replace(
+        'A = Port[File](direction="in")', "Report = Port[File](direction=SIDE)"
+    )
+    path = _file(tmp_path, HEAD + '\nSIDE = "in"\n' + ports)
+    assert _rename(path, "Report", "Doc").status == "ok"
+    assert 'args=["{in.Doc}", "{out.B}"]' in path.read_text()
+
+
 # --- a command the file computes --------------------------------------------
 
 
@@ -213,6 +236,9 @@ READ = {
     "a name made of others": ("from kit import SAME\n", 'SAME + "/x", str(SAME)'),
     "names the parts lack": ('NAMES = ("C", "D")\n', '*(f"{n}={{in.{n}}}" for n in NAMES)'),
     "a text with no brace": ('A = "A"\n', 'f"{A}.txt", "--" + A'),
+    "a longer word": ('PRE = "x"\n', 'f"{PRE}{{in.AA}}", PRE + "{in.B_A}"'),
+    "a list of itself": ("LOOP = [*LOOP]\n", "*LOOP"),
+    "two texts of each other": ('LOOP = f"{BACK}x"\nBACK = f"{LOOP}x"\n', "LOOP"),
 }
 
 
@@ -256,6 +282,19 @@ COMPUTED = {
     "a package outside it": ("import nowhere", "nowhere.WORD", False, "cannot tell"),
     "a name nothing binds": ("", "WORD", False, "cannot tell"),
     "a file": ("", 'open("x").read()', False, "cannot tell"),
+    "the lines of a file": ("", '*open("x")', False, "cannot tell"),
+    "a path's text": (
+        "from pathlib import Path",
+        '*Path("x").read_text().split()',
+        False,
+        "cannot tell",
+    ),
+    "a list in a list": (
+        'WORD = ["{in.A}"]',
+        '*["x", *WORD]',
+        True,
+        "is named in the command",
+    ),
     "an escape": ("", '"\\x7bin.A}"', False, "is named in the command"),
     "cut in two": ("", '"{in" ".A}"', False, "is named in the command"),
 }
@@ -365,6 +404,13 @@ KEPT = {
         "mock_outputs={'B': 'b', 'Code': 'Gone'},",
     ),
     "the only key": ('mock_outputs={"Gone": "g"},', "mock_outputs={},"),
+    "the only key, with a comment": (
+        """mock_outputs={  # said
+        # of Gone
+        "Gone": "g",  # g
+    },""",
+        "mock_outputs={},",
+    ),
     "a key among comments": (
         """mockOutputs={
         # of B
@@ -409,6 +455,70 @@ KEPT = {
                 # of Code
                 "Code",
             ],
+        },
+    ],""",
+    ),
+    "the first word among comments": (
+        """output_validators=[
+        {
+            "cmd": "true",
+            "ports": [  # read
+                # of Gone
+                "Gone",  # g
+                # of B
+                "B",  # b
+            ],
+        },
+    ],""",
+        """output_validators=[
+        {
+            "cmd": "true",
+            "ports": [  # read
+                # of B
+                "B",  # b
+            ],
+        },
+    ],""",
+    ),
+    "the last word among comments": (
+        """output_validators=[
+        {
+            "cmd": "true",
+            "ports": [
+                "B",  # b
+                # of Gone
+                "Gone",  # g
+            ],
+        },
+    ],""",
+        """output_validators=[
+        {
+            "cmd": "true",
+            "ports": [
+                "B",  # b
+            ],
+        },
+    ],""",
+    ),
+    "words of a tuple among comments": (
+        """output_validators=[
+        {
+            "cmd": "true",
+            "ports": (  # read
+                "Text",
+                # of B
+                "B",  # b
+                "Gone",  # g
+            ),
+        },
+    ],""",
+        """output_validators=[
+        {
+            "cmd": "true",
+            "ports": (  # read
+                # of B
+                "B",  # b
+            ),
         },
     ],""",
     ),
@@ -494,6 +604,11 @@ STOPS = {
         "WORD",
         "is named in output_validators",
     ),
+    "a text spread into its letters": (
+        'output_validators=[{"cmd": "true", "ports": ["B", *"Gone"]}],',
+        "    output_validators",
+        "is named in output_validators",
+    ),
     "a check made of another": (
         'output_validators=[{**CHECKING, "cmd": "true"}],',
         "CHECKING",
@@ -547,6 +662,7 @@ def test_a_subclass_s_own_mock_loses_the_port_too(tmp_path: Path) -> None:
         ('args=["{in}", "{out}"]', "{in}"),
         ('args=[ONE, "{out}"]', None),
         ('args=[f"{WORD}{{in.A}}"]', None),
+        ('args=[f"{WORD}{{in}}"]', None),
     ],
 )
 def test_a_port_of_a_tool_s_command_is_not_deleted(
@@ -571,6 +687,13 @@ def test_a_port_no_command_names_is_deleted(tmp_path: Path) -> None:
     path = _file(tmp_path, text)
     assert _delete(path, "C", "Copy").status == "ok"
     assert path.read_text() == text.replace('        C = Port[File](direction="in")\n', "")
+
+
+def test_the_bare_word_of_two_inputs_is_no_port(tmp_path: Path) -> None:
+    more = COPY.replace("{in.A}", "{in}") + '        C = Port[File](direction="in")\n'
+    path = _file(tmp_path, HEAD + more)
+    assert _delete(path, "C", "Copy").status == "ok"
+    assert path.read_text() == HEAD + COPY.replace("{in.A}", "{in}")
 
 
 def test_a_subclass_in_another_file_refuses_a_deletion_by_the_name(tmp_path: Path) -> None:
