@@ -1125,8 +1125,11 @@ file says it has, the defaults of its options and its listed files. A worker
 reads its requests from a descriptor of its own, and descriptor 0 is the null
 device: a program that an engine starts reads none of them. A process that an
 engine forks has the null device in place of both pipes, since the host reads a
-worker's end as the end of its pipe; a worker whose engine closed the pipe is
-killed after `WORKER_END_S`.
+worker's end as the end of its pipe. A worker whose engine closed the pipe is
+killed after `WORKER_END_S` where its read of the next request already waited,
+and otherwise ends by itself with status 88 (`PIPE_CLOSED`), which no `sys.exit`
+of an engine gives: that is caught, and said as the engine's failure. Both are
+said with "after its code closed the pipe to the host".
 
 **What it costs, measured on the GV100** (the host's Python 3.14.4, torch
 2.14.1+cu126, diffusers 0.43.0):

@@ -402,17 +402,73 @@ def test_a_helper_an_engine_forked_hides_no_end(tmp_path: Path, host: ModelHost,
     assert host.request(_generate(tmp_path), timeout=30)["outputs"]
 
 
-def test_a_process_whose_code_closed_its_pipe_is_ended(tmp_path: Path, host: ModelHost) -> None:
-    """No answer can come of it: its firing waited until timeout_ms."""
-    folder = _engine(tmp_path / "e", _when_bad("os.closerange(3, 50)", "tone(job, request)"))
+#: Closes the pipe once the process's read of its next request waits in the
+#: kernel, whose first argument is then the pipe's descriptor.
+_CLOSED_IN_THE_READ = """
+def close_the_pipe():
+    main = threading.main_thread()
+    frame = sys._current_frames()[main.ident]
+    while frame.f_code.co_name != "_worker_main":
+        frame = frame.f_back
+    pipe = hex(frame.f_locals["lines"].fileno())
+    while open(f"/proc/self/task/{main.native_id}/syscall").read().split()[1:2] != [pipe]:
+        time.sleep(0.01)
+    os.closerange(3, 50)
+"""
+#: Closes it while the process has not come back to that read: the start of
+#: the generation's thread returns once the pipe is closed.
+_CLOSED_BEFORE_THE_READ = """
+closed = threading.Event()
+_started = threading.Thread.start
+
+def _start_and_wait(thread):
+    _started(thread)
+    if thread.name.startswith("wfpy-worker-generate"):
+        closed.wait(20)
+
+threading.Thread.start = _start_and_wait
+
+def close_the_pipe():
+    os.closerange(3, 50)
+    closed.set()
+"""
+
+
+@pytest.mark.parametrize(
+    ("closes", "ended"),
+    [
+        pytest.param(_CLOSED_IN_THE_READ, "by signal 9 (SIGKILL)", id="its-read-waits"),
+        pytest.param(
+            _CLOSED_BEFORE_THE_READ, f"with status {host_program.PIPE_CLOSED}", id="before-its-read"
+        ),
+    ],
+)
+def test_a_process_whose_code_closed_its_pipe_is_ended(
+    tmp_path: Path, host: ModelHost, closes: str, ended: str
+) -> None:
+    """No answer can come of it: its firing waited until timeout_ms. The host
+    ends it, or it ends by itself, and both say why."""
+    if closes == _CLOSED_IN_THE_READ and not os.path.exists("/proc/self/syscall"):
+        pytest.skip("no /proc/self/syscall to see the read by")
+    code = _when_bad("close_the_pipe()", "threading.Event().wait(60)")
+    folder = _engine(tmp_path / "e", f"{code}\nimport sys, threading, time\n{closes}")
     host.request(_load(folder), timeout=30)
     error = _refused(host, _generate(tmp_path, prompt="bad"))
     assert str(error).endswith(
-        "ended by signal 9 (SIGKILL) during its generation, after its code closed the pipe to "
-        "the host"
+        f"ended {ended} during its generation, after its code closed the pipe to the host"
     )
     host.request(_load(folder), timeout=30)
     assert host.request(_generate(tmp_path), timeout=30)["outputs"]
+
+
+def test_an_engine_that_exits_with_that_status_closed_no_pipe(
+    tmp_path: Path, host: ModelHost
+) -> None:
+    status = host_program.PIPE_CLOSED
+    folder = _engine(tmp_path / "e", _when_bad("import sys", f"sys.exit({status})"))
+    host.request(_load(folder), timeout=30)
+    said = str(_refused(host, _generate(tmp_path, prompt="bad")))
+    assert f"its code called sys.exit({status})" in said and "closed the pipe" not in said
 
 
 def test_threads_of_an_engine_ask_for_room(tmp_path: Path, host: ModelHost) -> None:

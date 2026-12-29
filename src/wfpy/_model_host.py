@@ -256,6 +256,10 @@ RESERVED_S = 30.0
 #: process that holds one model of the host, its engine's libraries and its
 #: device memory. The host holds no model itself.
 WORKER_ARG = "--worker"
+#: The exit status of a model's process whose engine closed its pipe. No
+#: ``sys.exit`` of an engine gives it (that is caught, and is the engine's
+#: failure), nor Python, a shell or ``sysexits.h`` by a rule of theirs.
+PIPE_CLOSED = 88
 #: How long the host waits for a worker to end once its stdin is closed (a
 #: release, the host's end), before it kills it.
 WORKER_END_S = 10.0
@@ -9316,7 +9320,13 @@ def _worker_main(engine_name: str, host: int) -> None:
     lines = _own_stdin()
     _kept_from_its_forks(protocol_fd, lines.fileno())
     while True:
-        raw = lines.readline()
+        try:
+            raw = lines.readline()
+        except OSError:
+            # An engine's code closed the pipe (``os.closerange``) while no
+            # read of it waited: one that waits goes on, and the host ends
+            # this process.
+            os._exit(PIPE_CLOSED)
         if not raw or not raw.endswith(b"\n"):
             break
         try:
@@ -9635,6 +9645,8 @@ class _Worker:
             self.why = self.why or "after its code closed the pipe to the host"
             self.kill()
             status = self.proc.wait()
+        if status == PIPE_CLOSED:
+            self.why = self.why or "after its code closed the pipe to the host"
         self.ended = _how_ended(status)
         self._exited.set()
         with self._guard:

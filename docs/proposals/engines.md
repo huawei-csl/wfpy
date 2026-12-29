@@ -399,9 +399,10 @@ An entry of `[options]`, `[extra]` and `[table]` is written as the feature
 types are `int`, `number`, `str`, `bool` and `table`.
 
 `default` is what the engine uses when nothing is given, and a value JSON has:
-no date, no infinity. wfpy shows it and does not fill it in: `request["options"]` holds what the agent wrote. The driver
-needs this: it refuses `vae_tiling` where it was asked and cannot be done, and
-only notes it where it was not asked. An engine that does not care asks
+no date, no infinity. wfpy shows it and does not fill it in:
+`request["options"]` holds what the agent wrote. The driver needs this: it
+refuses `vae_tiling` where it was asked and cannot be done, and only notes it
+where it was not asked. An engine that does not care asks
 `job.option("steps")`, which gives the agent's value or the default, so that
 the number is written once.
 
@@ -910,10 +911,10 @@ from .video import read_frames
 
 `sys.path` is not changed. So a file of the engine named `json.py` does not
 hide the standard library's. No bytecode of the engine's own files is read or
-written: Python knows that bytecode is old by the time and the size of the file,
-and would run the old code after an edit made within the same second. A library
-installed inside the folder is imported as any other. The model's process holds one engine and one model, so two
-engines cannot meet in it.
+written: Python knows that bytecode is old by the time and the size of the
+file, and would run the old code after an edit made within the same second. A
+library installed inside the folder is imported as any other. The model's
+process holds one engine and one model, so two engines cannot meet in it.
 
 ## Finding an engine
 
@@ -964,8 +965,9 @@ mmaudio    1  audio                this project: engines/mmaudio
 ```
 
 **A mistake is its engine's alone.** An engine whose data file cannot be used,
-installed or a project's, is said in `engines list`, in the feature, and to the
-models that name it, which refuse to run. Everything else works.
+installed or a project's, is said in `engines list`, and to the models that name
+it, which refuse to run; an installed one in the feature too. Everything else
+works.
 
 **Two projects may give one name to two folders.** The folder's real path is
 part of the model's key, so in one program that runs both, each has its own
@@ -1212,7 +1214,7 @@ wfpy's. When a look says yes, wfpy writes in its own cache folder
 (`~/.cache/wfpy/ready/`):
 
 - what was asked: the engine's folder and the times of its files (but
-  a `__pycache__`), the table without `token_env`, the
+  any `__pycache__`), the table without `token_env`, the
   host's Python, the variables of `cache_env`;
 - the size of each path in `files`, where it links to, and the hash of those up
   to 64 KB;
