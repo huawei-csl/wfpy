@@ -46,10 +46,14 @@ These cost time to whoever wrote the first engine outside wfpy.
 - **One firing can ask for several outputs.** They differ by their seed alone.
   Read the video, or encode the text, once for all of them. The total of
   `job.step` counts the steps of all of them.
-- **Import your library inside the functions.** wfpy first looks for the
-  packages your `engine.toml` lists, and says how to install one that is
-  missing. An import at the top of `engine.py` fails before that. So does one
-  at the top of a file that `engine.py` imports.
+- **Import your library inside the functions.** wfpy reads `engine.py` before it
+  loads anything: to check it, and to ask how much memory the model takes. An
+  import at its top makes that slow (7 seconds, for one that uses PyTorch), and
+  a library that is broken is then said as a mistake in your code. The same goes
+  for the top of a file that `engine.py` imports.
+- **List every package your code imports.** wfpy looks for them first, and says
+  how to install one that is missing. One that you did not list is said as a
+  mistake in your code.
 - **An exception ends the model's process.** wfpy cannot know what an unknown
   error left behind, so the next firing loads the model again, which can take a
   minute. For what a person can mend (a file that cannot be read, an empty
@@ -210,7 +214,7 @@ yet are there as comments.
 | `start(job)` | once, before the first load: slow imports, so that they are not counted as the load's time. Optional |
 | `weights_mb(request, job)` | before the load: how much memory the model will take. Optional; see Memory |
 | `release(model, job)` | when the memory is needed for another model. Optional |
-| `look(request, job)` | to ask whether the model is on this computer, where you do not list its files. Optional; see The model's files |
+| `look(request, job)` | before the load, to ask whether the model is on this computer, where you do not list its files. Optional; see The model's files |
 
 `load` is given `name` (of the table), `model`, `kind` (`image`, `video` or
 `audio`), `table` (what the table sets), `folder` (where the model's files are)
@@ -433,3 +437,4 @@ The contract, [proposals/engines.md](proposals/engines.md), names four functions
 more: `fetch`, `discard`, `search` and `inspect`. This version of wfpy reads
 their names in `answers` and does not call them. Leave them out. It does not
 download listed files either: it says which are missing, and where to save each.
+It asks `look` as a run loads the model, and not before the run.

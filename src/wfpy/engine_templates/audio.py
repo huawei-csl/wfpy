@@ -4,7 +4,7 @@ pitch by the seed.
 The places to change are marked CHANGE. wfpy runs this file in a process of
 its own, on the model host's Python, and hands each function a `job`: there is
 nothing to import from wfpy. Import your model's library inside the functions,
-not up here, so that wfpy can say what is missing before anything is loaded.
+not up here: wfpy also reads this file to check it, with nothing loaded.
 """
 
 import math

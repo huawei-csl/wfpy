@@ -277,7 +277,7 @@ def _code_checks(aim: Target, engine: Engine | None, spec: HostSpec) -> Iterator
         yield failed(
             "imports",
             f"{CODE_FILE} imports {names} as soon as it is read. Import {names} inside load or "
-            "start, so that wfpy can say what is missing first.",
+            "start: wfpy also reads the file where no model is loaded.",
         )
     answers = data.get("answers", [])
     has: dict[str, bool] = said["functions"]

@@ -30,6 +30,18 @@ and Claude Code a turn as well.
   the run is refused before it starts, and `wfpy models needed`, `list --check`
   and `pull` say which, and where each goes. Not in this step: the commands that
   download them.
+- Tools for whoever writes an engine. `wfpy engines list [--json]` says the
+  engines a project can use: what each makes and from what, where it is, and
+  which one it is used in place of. `wfpy engines new NAME [--kind
+  image|video|audio]` writes a first engine that works, of plain Python, and an
+  agent to try it, and prints the tables to paste. `wfpy engines check
+  NAME-or-FOLDER` says every mistake of `engine.toml` with its line and reads
+  `engine.py` by the model host's own rule, with nothing loaded; `--real` loads
+  the model and uses it as a run does: each kind of file, seeds, steps, a stop,
+  a refusal, memory beside what the card says, a release. Each check is one
+  line, and the exit status is 1 where one failed. The guide is
+  docs/engines.md, and a sixth shipped skill, `wfpy-engine-authoring`, leads a
+  chat through it.
 - **A generation agent may give its model a video or a sound.** A `File` input
   of a `local` agent with a video's or a sound's extension, or a role `video` or
   `sound` in `options["roles"]`, reaches the engine by its path. What the engine

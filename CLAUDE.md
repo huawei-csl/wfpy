@@ -45,7 +45,8 @@ src/wfpy/
 │                  run() orchestration; _step_actor dispatch; _step_agent,
 │                  _step_internal, _step_workflow, _step_control_*; _invoke_agent()
 ├── cli.py         `wfpy run|plan` entry-point; _load_module() sys.path bootstrap;
-│                  `wfpy models list [--check]|pull`
+│                  `wfpy models list [--check]|pull`,
+│                  `wfpy engines list|new|check`
 ├── connectors.py  The `[connectors.*]`, `[hosts.*]` and `[models.*]` tables of
 │                  the user's and the workspace's connectors.toml, key by key
 ├── skills.py      The Agent Skills wfpy ships (skills/*/SKILL.md, package data) and
@@ -117,6 +118,22 @@ src/wfpy/
 │                              requests, `_model_host._hub_search`/`_hub_inspect`,
 │                              the load's checks on a file listing), the memory
 │                              verdict, the options its call takes, the table
+├── _engine_tools.py           `wfpy engines list` and `new`: the engines a project
+│                              can use, and a first engine written from
+│                              `engine_templates/<kind>.{toml,py}` (package data,
+│                              the standard library only)
+├── _engine_check.py           `wfpy engines check`: what to check, the checks of
+│                              the two files, the lines and the JSON
+├── _engine_faults.py          Every fault of an `engine.toml`, each with its line:
+│                              each part put alone into a right file and asked of
+│                              the reader (`_engines._data`), so its words are the
+│                              reader's
+├── _engine_probe.py           An engine's code loaded on its host's Python by the
+│                              host file's own rule (stdlib only, run by its path)
+├── _engine_trial.py           `check --real`: a model loaded and used through a
+│                              model host as a run does, each fact one line
+├── _engine_outputs.py         What a file an engine wrote holds, read with the
+│                              standard library; what a card holds for a process
 ├── _model_host_client.py      wfpy's side of a host: start, requests, cancel,
 │                              interrupt, host death, the bounds on every wait,
 │                              the registry counting runs
@@ -237,6 +254,13 @@ Public API is re-exported from `src/wfpy/__init__.py`.
   binary files were given by path (`_agent_staging_runtime._binary_media_type`
   is the rule). A change of the payload's shape changes those records in the
   same commit.
+- `tests/test_engine_tools.py` holds `docs/engines.md` to the code: its tables to
+  the functions the host file calls (`_call("...")`) and to `_EngineJob`'s
+  members, its whole engine to `wfpy engines check --real`. A function newly
+  called, or a member added to the job, fails it until the guide says it. The
+  words of a fault of `engine.toml` are the reader's alone
+  (`_engine_faults` asks it): a new key of the file needs its place in
+  `_engine_faults._parts`, or a mistake in it is said without its line.
 - `tests/test_examples.py` runs every tutorial example (`examples/NN_*.py`)
   and `tests/test_examples_advanced.py` every one in `examples/advanced/`
   (workflows that write and run workflows, each child a `wfpy run`
