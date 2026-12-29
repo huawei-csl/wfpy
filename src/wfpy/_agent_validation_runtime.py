@@ -12,6 +12,7 @@ from types import UnionType
 from typing import Annotated, Any, ForwardRef, Union, get_args, get_origin
 
 from wfpy import _child_group, _run_folder
+from wfpy._action_keys import name_in
 from wfpy.core import AgentOutputValidator, AgentSpec, LspServerConfig
 from wfpy.types import Resource
 
@@ -105,6 +106,14 @@ def _max_validator_attempts(spec: AgentSpec) -> int:
     return max_attempts + 1
 
 
+def _ports_checked(check: Any, output_ports: dict[str, Any]) -> list[str]:
+    """The names of the outputs a validator or a language server reads: its
+    ``ports``, each written as a name or an attribute, or every File port."""
+    if check.ports:
+        return [name_in(word, output_ports) for word in check.ports]
+    return [p for p, pd in output_ports.items() if _is_resource_type(pd.port_type)]
+
+
 def validation_file_name(port_name: str, port: Any) -> str:
     """The file an agent saves the output of `port_name` to, to check it.
 
@@ -173,9 +182,7 @@ def construct_agent_validation_prompt(
     for validator in validators:
         if validator.kind == "lsp":
             continue
-        target_ports = validator.ports or [
-            p for p, pd in output_ports.items() if _is_resource_type(pd.port_type)
-        ]
+        target_ports = _ports_checked(validator, output_ports)
         for port_name in target_ports:
             port = output_ports.get(port_name)
             if port is None:
@@ -247,9 +254,7 @@ def _run_agent_output_validators(
 
     errors: list[dict[str, Any]] = []
     for validator in validators:
-        target_ports = validator.ports or [
-            p for p, pd in output_ports.items() if _is_resource_type(pd.port_type)
-        ]
+        target_ports = _ports_checked(validator, output_ports)
         for port_name in target_ports:
             file_path = materialized.get(port_name)
             if file_path is None or not os.path.isfile(str(file_path)):
@@ -507,9 +512,7 @@ def _run_lsp_validation(
 
     errors: list[dict[str, Any]] = []
     for cfg in lsp_configs:
-        target_ports = cfg.ports or [
-            p for p, pd in output_ports.items() if _is_resource_type(pd.port_type)
-        ]
+        target_ports = _ports_checked(cfg, output_ports)
         for port_name in target_ports:
             file_path = materialized.get(port_name)
             if file_path is None or not os.path.isfile(str(file_path)):

@@ -20,6 +20,7 @@ from wfpy.types import (
     PortInstance,
     Resource,
     extract_ports,
+    port_side_by_name,
 )
 
 __all__ = [
@@ -500,22 +501,18 @@ def context(
 def _infer_direction(
     ports: dict[str, PortDescriptor],
 ) -> tuple[dict[str, PortDescriptor], dict[str, PortDescriptor]]:
-    """Split ports into inputs/outputs. 'inout' ports are classified by name heuristics."""
+    """Split ports into inputs/outputs. 'inout' ports are classified by name heuristics.
+
+    Each is under its name, the word its queues, a payload and a reply have
+    for it; ``ports`` is keyed by the attribute, another word where the class
+    gives ``name=``. A word a person writes for a port may be either
+    (`_action_keys.name_in`)."""
     inputs: dict[str, PortDescriptor] = {}
     outputs: dict[str, PortDescriptor] = {}
     for attr, pd in ports.items():
-        d = pd.direction
-        if d == "in":
-            inputs[attr] = pd
-        elif d == "out":
-            outputs[attr] = pd
-        else:
-            # Heuristic: common output names
-            name_lower = (pd.name or attr).lower()
-            if name_lower in ("out", "output", "result", "report", "summary"):
-                outputs[attr] = pd
-            else:
-                inputs[attr] = pd
+        name = pd.name or attr
+        side = pd.direction if pd.direction in ("in", "out") else port_side_by_name(name)
+        (inputs if side == "in" else outputs).setdefault(name, pd)
     return inputs, outputs
 
 
@@ -1540,7 +1537,7 @@ def streamblocks(
             viewer_annotation["inputs"] = list(inputs)
         elif facade == "design":
             # Fall back to the outputs, since a design's target is what it made.
-            viewer_annotation["inputs"] = list(meta.output_ports.keys())
+            viewer_annotation["inputs"] = [pd.attr_name for pd in meta.output_ports.values()]
         meta.annotations["viewer"] = viewer_annotation
         return klass
 
@@ -1606,8 +1603,7 @@ def source(
                 f"port, found {len(outputs)}. A source emits one resource, so "
                 'declare one — Out = Port[File](direction="out").'
             )
-        out_attr = next(iter(outputs))
-        out_port = outputs[out_attr].name or out_attr
+        out_port = next(iter(outputs))
 
         # Only when the class writes none of its own: a source that needs to do
         # something more than hand over its path is an ordinary task, and this

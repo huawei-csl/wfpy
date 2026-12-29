@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any
 
 from wfpy import _child_group, _run_folder
+from wfpy._action_keys import name_in
 from wfpy._agent_validation_runtime import _is_resource_type
 from wfpy._context_runtime import _actor_context_policy, _apply_context_patch
 from wfpy._run_artifacts import _record_edge_token
@@ -129,8 +130,12 @@ def _substitute_tool_placeholders(
     inputs: dict[str, Any],
     outputs: dict[str, Any],
     params: dict[str, Any],
+    ports: tuple[dict[str, Any], dict[str, Any]] = ({}, {}),
 ) -> str:
     """Replace ``{in.port}``, ``{out.port}``, ``{param.name}`` in tool args.
+
+    A port is given by its name, or by its attribute in the class
+    (`_action_keys.name_in`) of ``ports``, its inputs and its outputs.
 
     Also supports bare ``{in}`` / ``{out}`` which resolve to the sole
     input/output port (errors if there are multiple).
@@ -147,7 +152,7 @@ def _substitute_tool_placeholders(
                         f"Use {{in.<port>}}.  Ports: {list(inputs.keys())}"
                     )
                 return str(next(iter(inputs.values())))
-            return str(inputs.get(name, m.group(0)))
+            return str(inputs.get(name_in(name, ports[0]), m.group(0)))
         elif kind == "out":
             if name is None:
                 if len(outputs) != 1:
@@ -156,7 +161,7 @@ def _substitute_tool_placeholders(
                         f"Use {{out.<port>}}.  Ports: {list(outputs.keys())}"
                     )
                 return str(next(iter(outputs.values())))
-            return str(outputs.get(name, m.group(0)))
+            return str(outputs.get(name_in(name, ports[1]), m.group(0)))
         else:  # param
             if name is None:
                 return m.group(0)
@@ -252,12 +257,15 @@ def _step_external(
     for port_name, pd in meta.output_ports.items():
         ext = pd.ext or ""
         out_file = out_dir / f"{actor.name}__{port_name}__{actor.fire_count}{ext}"
+        # A name may hold what an attribute cannot, a `/` too.
+        out_file.parent.mkdir(parents=True, exist_ok=True)
         output_values[port_name] = str(out_file)
 
     # Substitute placeholders in cmd and args
-    cmd = _substitute_tool_placeholders(tool_spec.cmd, input_values, output_values, params)
+    ports = (meta.input_ports, meta.output_ports)
+    cmd = _substitute_tool_placeholders(tool_spec.cmd, input_values, output_values, params, ports)
     args = [
-        _substitute_tool_placeholders(a, input_values, output_values, params)
+        _substitute_tool_placeholders(a, input_values, output_values, params, ports)
         for a in tool_spec.args
     ]
 

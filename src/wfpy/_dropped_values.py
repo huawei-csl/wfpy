@@ -389,10 +389,7 @@ def _carries_dicts(actor: Any, port: str) -> bool:
     """Whether ``actor``'s output port ``port`` carries dicts."""
     from wfpy._action_runtime import _holds_dicts
 
-    ports = getattr(getattr(actor, "meta", None), "output_ports", None) or {}
-    declared = next(
-        (pd for attr, pd in ports.items() if (getattr(pd, "name", None) or attr) == port), None
-    )
+    declared = (getattr(getattr(actor, "meta", None), "output_ports", None) or {}).get(port)
     return declared is not None and _holds_dicts(declared.port_type)
 
 

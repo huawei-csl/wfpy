@@ -59,7 +59,7 @@ def _ordered_internal_actions(actor: Any) -> list[ActionDef]:
 def _by_port_names(meta: Any, produces: dict[str, int], result: dict[Any, Any]) -> dict[Any, Any]:
     """``result``, a dict an action returned for its ports, keyed by their
     names: a value may be given by the port's attribute too, as a key of
-    ``produces`` may (`types.port_of_key`)."""
+    ``produces`` may (`_action_keys.port_of_key`)."""
     names = {
         attr: pd.name or pd.attr_name
         for attr, pd in getattr(meta, "ports", {}).items()
@@ -71,16 +71,6 @@ def _by_port_names(meta: Any, produces: dict[str, int], result: dict[Any, Any]) 
         else key: value
         for key, value in result.items()
     }
-
-
-def _output_named(meta: Any, port: str) -> Any | None:
-    """The output port of the class of ``meta`` whose name is ``port``, as an
-    action's ``produces`` and the queues call it: ``output_ports`` is keyed by
-    the attribute, another word where the class gives ``name=``."""
-    ports = getattr(meta, "output_ports", None) or {}
-    return next(
-        (pd for attr, pd in ports.items() if (getattr(pd, "name", None) or attr) == port), None
-    )
 
 
 def _say_dict_without_its_port(
@@ -101,7 +91,7 @@ def _say_dict_without_its_port(
     keys = ", ".join(repr(key) for key in result) or "none"
     # For a port whose token is a dict, the value itself is what was
     # returned: only the port map sends it.
-    declared = _output_named(getattr(actor, "meta", None), port)
+    declared = (getattr(getattr(actor, "meta", None), "output_ports", None) or {}).get(port)
     advice = (
         f"To send a dict through {port!r}, return {{{port!r}: value}}"
         if declared is not None and _holds_dicts(declared.port_type)
@@ -246,7 +236,7 @@ def _try_fire_action(
     def _normalize_internal_output(port_name: str, value: Any) -> Any:
         if value is None:
             return None
-        pd = _output_named(actor.meta, port_name)
+        pd = actor.meta.output_ports.get(port_name)
         if pd is None or not _is_resource_type(pd.port_type):
             return value
 

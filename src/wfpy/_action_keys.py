@@ -50,6 +50,16 @@ def port_of_key(key: Any, side: str, ports: Iterable[PortRow]) -> str | None:
     return None
 
 
+def name_in(word: str, ports: dict[str, Any]) -> str:
+    """The name of the port ``word`` stands for among ``ports``, those of one
+    side (``TaskMeta.input_ports``, ``output_ports``): its name, else an
+    attribute that holds it. A word of neither is given back."""
+    if word in ports:
+        return word
+    held = (name for name, pd in ports.items() if word in (pd.attr_name, *pd.aliases))
+    return next(held, word)
+
+
 def keys_by_name(keys: dict[str, int], side: str, ports: list[PortRow]) -> dict[str, int]:
     """``keys`` of an action, each the name of its port, which its queues
     have. One that names no port is kept as it is written, and so is the

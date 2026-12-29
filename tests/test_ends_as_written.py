@@ -4,8 +4,8 @@ The runtime's graph, the drawing of a file that does not import
 (`_static_plan`) and the sidecar's `exportGraph` join the same ports, whatever
 way Python has to write an end; what only a run can say is not drawn, and the
 graph says so. An edit takes an end by what a diagram shows, by its id or as an
-expression, and by the side it is asked for. An action names a port of its
-class, or the class is refused.
+expression, and by the side it is asked for. An action of a node names a port
+of the node's class, or the workflow is refused.
 """
 
 from __future__ import annotations

@@ -8661,7 +8661,7 @@ class RewriteEngine:
         """Whether a key of an action of `cls` on a side (`in` of
         `consumes`, `out` of `produces` and of a returned dict) names the
         port of the attribute `port`, by that word or by the port's name, as
-        a run reads it (`types.port_of_key`)."""
+        a run reads it (`_action_keys.port_of_key`)."""
         from wfpy._project_index import declared_ports
 
         declared = declared_ports(self._project(), self.file_path, cls.name.value) or []

@@ -962,7 +962,8 @@ def _endpoint_error(role: str, endpoint: Any, caller: Any | None) -> str:
     meta = definition if isinstance(definition, TaskMeta) else None
     wf_def = definition if isinstance(definition, WorkflowDef) else None
     if meta is not None:
-        ports = getattr(meta, "output_ports" if role == "source" else "input_ports", None)
+        side_ports = meta.output_ports if role == "source" else meta.input_ports
+        ports: Any = [pd.attr_name for pd in side_ports.values()]
     elif wf_def is not None:
         ports = getattr(wf_def, "output_names" if role == "source" else "input_names", None)
     else:

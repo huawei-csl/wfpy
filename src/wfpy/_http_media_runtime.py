@@ -1302,6 +1302,7 @@ def _fire(
         payload = json.loads(payload_text)
         instance = str(plan_options.get("_wf_instance_path") or payload.get("instance") or "")
         actor_name = str(payload.get("instance") or instance.rsplit("/", 1)[-1])
+        spec = gen.in_names(spec, plan_options.get("_wf_input_ports") or {})
         options: dict[str, Any] = dict(spec.options or {})
         server = resolve_server(spec, options, plan_options)
         said.key(server.key)
@@ -1334,6 +1335,7 @@ def _fire(
             seed = gen.firing_seed(base, instance, fire_count, attempt, port)
             seeds[port] = seed
             path = (out_dir / f"{actor_name}__{port}__{fire_count}__a{attempt}{ext}").resolve()
+            path.parent.mkdir(parents=True, exist_ok=True)  # a name may hold a `/`
             outputs.append({"port": port, "path": str(path), "ext": ext, "seed": seed})
         debug_meta.update(
             api=server.api,

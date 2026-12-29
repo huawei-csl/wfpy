@@ -11,6 +11,7 @@ from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import Any
 
+from wfpy._action_keys import name_in
 from wfpy._agent_tools_runtime import _resolve_api_key
 from wfpy._agent_validation_runtime import _is_resource_type
 from wfpy._stdio_runtime import say
@@ -818,6 +819,11 @@ def _validate_agent_output_keys(
     declared = list(output_ports.keys())
     declared_set = set(declared)
     single = declared[0] if len(declared) == 1 else None
+    # A prompt may ask for a port by its attribute; its name has it first.
+    for key in [key for key in outputs if key not in declared_set]:
+        name = name_in(key, output_ports)
+        if name not in outputs:
+            outputs = {name if k == key else k: value for k, value in outputs.items()}
 
     for key in list(outputs.keys()):
         if key not in declared_set:
@@ -1217,6 +1223,8 @@ def _materialize_agent_file_outputs(
     """
     materialized: dict[str, Any] = {}
     for port_name, pd in output_ports.items():
+        if "/" in port_name:  # a name may hold what an attribute cannot
+            (out_dir / f"{actor_name}__{port_name}").parent.mkdir(parents=True, exist_ok=True)
         if port_name not in parsed_outputs and is_multi_output:
             # Port absent from response — keep prior value if preserving
             if preserve_existing and existing_materialized and port_name in existing_materialized:

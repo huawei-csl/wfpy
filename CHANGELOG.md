@@ -1439,6 +1439,16 @@ and Claude Code a turn as well.
   id (`invalid_source_direction`, `invalid_target_direction`). `connect` wrote
   such a connection. A string that names an output of the workflow as the
   source, or an input as the target, is refused too.
+- An `@agent` or a `@tool` whose port has a name of its own (`A =
+  Port[File](direction="in", name="Doc")`) fires and delivers. With such an
+  input it never fired, and what it gave on such an output reached no node; a
+  tool or an agent beside it ran, and nothing said why. A StreamBlocks instance
+  had the same fault, and `wfpy run` did not list the file of a viewer whose
+  port has a name when the token was the path as text. A tool's `{in.<port>}`,
+  `mock_outputs`, the `ports` of a validator and an agent's reply may use the
+  port's name or its attribute. An agent is told the name, and the files of its
+  outputs in `work/` carry it. `TaskMeta.input_ports` and `output_ports` are
+  keyed by the name.
 - A file an action gives on a port with a name of its own (`Out =
   Port[File](direction="out", name="Named")`) is copied into the run's `work/`
   folder, as the file of any other port is. The next node was given the path
