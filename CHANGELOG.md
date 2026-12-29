@@ -208,6 +208,17 @@ and Claude Code a turn as well.
   faults, `source_does_not_parse`), cannot be imported from the
   diagram's file, already binds the name to another file's, or disagrees
   with `importFrom`. Feature `createNodeDefinedIn`.
+- A generation says where it is while it runs. A model's load can take a
+  minute, and a run said nothing from an agent's `start` line to `loaded`,
+  and nothing from there to `generated`. It now says each stage: starting
+  the model's process, waiting for room, loading the model with the time so
+  far, `step 12 of 25`, and for a server's model (`http-media`) that it waits
+  for the server. On a terminal it is one line that moves; in a file or an
+  editor's output, a line as a stage has lasted a second, then one every
+  10 s. The run's events say each stage as it begins, for an IDE:
+  `agent.generation.starting`, `loading`, `loaded` and `requested` are new,
+  and every `agent.generation.*` event has the time it was said, `at`
+  (docs/generation-progress.md).
 - A model's download says how far it is. Before its first byte it asks the
   hub what it will fetch (huggingface_hub's `dry_run`): the files, their
   size, those in the cache already. `wfpy models pull` and a run then say

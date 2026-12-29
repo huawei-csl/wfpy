@@ -12,8 +12,8 @@ Its table's keys make it slow, fail or die on cue: ``load_ms`` and
 step, which a cancel does not end, as a pipeline's decode), ``release_ms``,
 ``fail`` with ``fail_at``, ``exit_at_step``, ``ignore_cancel``,
 ``stdout_noise``; ``gate`` (a folder) with ``gated`` (some of ``load``,
-``generate``, ``release``, by commas) stops it at those points until a test
-opens them (`_gate`). ``weights_mb`` and ``call_mb`` are what it takes of the
+``generate``, ``step2`` for the end of the second step, ``release``, by
+commas) stops it at those points until a test opens them (`_gate`). ``weights_mb`` and ``call_mb`` are what it takes of the
 host's memory, as wfpy measures a model on CUDA. Three cues more are the
 host's to play and not this file's: ``crash_at_step``, ``look_ms`` and the
 word ``pool`` in ``gated`` (``_model_host._FakeCues``).
@@ -95,6 +95,7 @@ def generate(model: dict[str, Any], request: dict[str, Any], job: Any) -> None:
     for step in range(1, steps + 1):
         _block(int(table.get("step_ms", 0)), cancel)
         job.step(step, steps)
+        _gate(table, f"step{step}", job)
         if table.get("exit_at_step") == step:
             # The model's process dies, and the host lives on.
             sys.stderr.write(f"fake engine: its process exits at step {step}, as told\n")

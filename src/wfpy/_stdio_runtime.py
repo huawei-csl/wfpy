@@ -140,6 +140,8 @@ class _StatusGuard(_thread.RLock):  # type: ignore[misc]  # final in typeshed al
 
 #: The stream a status line is open on, if one is (``status_line``).
 _status_on: Any = None
+#: Whose line it is (`status_line`'s ``owner``): only its owner removes it.
+_status_owner: Any = None
 #: Held by a status line's write and its end, and by a kept stream's write
 #: on a terminal from its look for an open status line to its own write.
 _status_lock = _StatusGuard()
@@ -165,14 +167,15 @@ def _raw(stream: Any) -> Any:
     return stream._stream if isinstance(stream, _Kept) else stream
 
 
-def status_line(text: str) -> bool:
+def status_line(text: str, owner: Any = None) -> bool:
     """Write *text* on stdout as a line rewritten in place, replacing the
     one this wrote before, where stdout is a terminal that can rewrite a
     line; False elsewhere (a pipe, a file, ``TERM`` unset or ``dumb``: an
     IDE's log, Emacs' shell), and the caller says its lines as lines. The
     text is cut to the terminal's width: a line that wraps is not rewritten
-    whole by a carriage return."""
-    global _status_on
+    whole by a carriage return. ``owner`` names the writer that will remove
+    the line (`remove_status_line`)."""
+    global _status_on, _status_owner
     stream = sys.stdout
     if os.environ.get("TERM", "dumb") == "dumb":
         return False
@@ -193,8 +196,23 @@ def status_line(text: str) -> bool:
             raw.flush()
         except (OSError, ValueError):
             return True
-        _status_on = raw
+        _status_on, _status_owner = raw, owner
     return True
+
+
+def remove_status_line(owner: Any) -> None:
+    """Take away the open status line, if it is ``owner``'s, so that the line
+    said next takes its place; another writer's is left."""
+    global _status_on, _status_owner
+    with _status_lock:
+        if _status_on is None or _status_owner is not owner:
+            return
+        stream, _status_on, _status_owner = _status_on, None, None
+        try:
+            stream.write("\r\x1b[K")
+            stream.flush()
+        except (OSError, ValueError):
+            pass
 
 
 def end_status_line() -> None:

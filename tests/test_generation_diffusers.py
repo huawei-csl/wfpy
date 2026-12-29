@@ -62,6 +62,7 @@ from wfpy._model_host_client import (
     ModelHostTimeout,
     generate,
 )
+from wfpy._run_event_stream import RunEventStream
 from wfpy.connectors import SettingRefused
 
 STUBS = Path(__file__).resolve().parent / "model_host_stubs"
@@ -6792,6 +6793,61 @@ def test_a_video_agent_makes_one_video_per_port_each_with_its_seed(
         f"generated Video1: 64x48, 9 frames at 8.33 fps (8 asked; a GIF holds a frame's time in "
         f"hundredths of a second), seed {seeds[1]}"
     ) in printed
+
+
+def test_a_firing_of_the_driver_says_where_it_is(
+    tmp_path: Path, stub_python: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The driver's stages in the run's stream (docs/generation-progress.md):
+    the load of the library, and the steps counted across the two videos,
+    each a call of its own."""
+    seen: list[dict[str, Any]] = []
+    monkeypatch.setattr(RunEventStream, "publish", lambda self, event: seen.append(dict(event)))
+    exts = (".mp4", ".gif")
+    options = {"steps": 2, "frames": 9, "fps": 8, "size": "64x48"}
+    source = _project(tmp_path, stub_python, _video_model(tmp_path))
+    _run(_video_flow(_director(exts=exts, options=options), exts), tmp_path, source)
+    of_f = [e for e in seen if e.get("instance") == "f"]
+    kinds = [str(e["type"]).removeprefix("agent.") for e in of_f]
+    assert kinds == [
+        "message.start",
+        # Its process was started by the run's check of its models, before it.
+        "generation.loading",
+        "generation.loaded",
+        "generation.started",
+        *["generation.step"] * 4,
+        "message.end",
+    ]
+    steps = [(e["step"], e["steps"]) for e in of_f if e["type"] == "agent.generation.step"]
+    assert steps == [(1, 4), (2, 4), (3, 4), (4, 4)]
+    assert [made["port"] for made in of_f[-1]["generated"]] == ["Video", "Video1"]
+
+
+def test_the_load_goes_on_after_its_download(
+    tmp_path: Path, stub_python: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A model fetched in the middle of its load: ``loading`` comes again
+    after ``downloaded``, so that the last event is the stage."""
+    seen: list[dict[str, Any]] = []
+    monkeypatch.setattr(RunEventStream, "publish", lambda self, event: seen.append(dict(event)))
+    _publish(tmp_path, "org/vega")
+    table = '[models.vega]\nmodel = "org/vega"\nvariant = "fp16"\n'
+    source = _project(tmp_path, stub_python, table, download=True)
+    _run(_flow(_illustrator("vega")), tmp_path, source)
+    kinds: list[str] = []
+    for event in seen:
+        kind = str(event.get("type"))
+        if kind.startswith("agent.generation.") and kinds[-1:] != [kind.rpartition(".")[2]]:
+            kinds.append(kind.rpartition(".")[2])
+    assert kinds == [
+        "loading",
+        "downloading",
+        "downloaded",
+        "loading",
+        "loaded",
+        "started",
+        "step",
+    ]
 
 
 @pytest.mark.parametrize(("asked", "made"), [(5, 8), (10, 9), (13, 16)])

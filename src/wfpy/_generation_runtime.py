@@ -28,6 +28,7 @@ import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from wfpy._generation_progress import PROGRESS_LINE_S, Progress
 from wfpy._stdio_runtime import end_status_line, say, status_line
 from wfpy.connectors import HUB_ID, SettingRefused, Told
 
@@ -1714,7 +1715,14 @@ class LocalModels:
         if texts:
             raise connectors.Refusal("\n".join(texts))
 
-    def say_once(self, host: Any, generations: Any, prefix: str, timeout_s: float) -> None:
+    def say_once(
+        self,
+        host: Any,
+        generations: Any,
+        prefix: str,
+        timeout_s: float,
+        progress: Progress | None = None,
+    ) -> None:
         """Ask ``host`` what the run's models of it take, and print it, the
         first time a firing of the run reaches the host; a firing that comes
         while it is asked waits for it, within the estimate's own bound."""
@@ -1734,6 +1742,8 @@ class LocalModels:
             say(f"{prefix} not in the estimate of the run's local models: {line}")
         if latch is None:
             return
+        if progress is not None and not latch.is_set():
+            progress.starting("look")
         if not first:
             # Its load comes after the estimate, as the run says it does.
             latch.wait(timeout_s + host.spec.cancel_grace_s)
@@ -1745,8 +1755,12 @@ class LocalModels:
             except ModelHostInterrupted:
                 raise
             except Exception as exc:  # noqa: BLE001 - one line of a log: the load says the rest
+                if progress is not None:
+                    progress.quiet()
                 say(f"{prefix} no estimate of the run's local models: {exc}")
                 return
+            if progress is not None:
+                progress.quiet()
             for line in estimate_lines(reply, host.spec, {k: r for k, (_l, r) in models.items()}):
                 say(f"{prefix} {line}")
         finally:
@@ -1941,6 +1955,7 @@ def invoke_generation(
     outputs: list[dict[str, Any]] = []
     table: ModelTable | None = None
     revision: Any = None
+    progress: Progress | None = None
     try:
         payload = json.loads(payload_text)
         instance = str(plan_options.get("_wf_instance_path") or payload.get("instance") or "")
@@ -1999,7 +2014,13 @@ def invoke_generation(
         from wfpy._model_host_client import REGISTRY, generate
 
         generations = plan_options.get("_wf_generations")
-        host, started = REGISTRY.host_for(resolved.host, generations)
+        progress = stages = Progress(
+            instance, name, plan_options.get("_wf_event_publish"), generations
+        )
+        host, started = REGISTRY.host_for(
+            resolved.host, generations, on_wait=lambda: stages.starting("host")
+        )
+        progress.quiet()
         debug_meta["host"] = {
             "name": host.spec.name,
             "python": host.spec.python,
@@ -2020,7 +2041,8 @@ def invoke_generation(
         local = plan_options.get("_wf_local_models")
         if isinstance(local, LocalModels):
             # Once per host in the run, before its first load.
-            local.say_once(host, generations, "[wfpy][agent]", float(spec.timeout_ms) / 1000.0)
+            timeout_s = float(spec.timeout_ms) / 1000.0
+            local.say_once(host, generations, "[wfpy][agent]", timeout_s, progress)
         if loras:
             # The load makes sure each LoRA's file is in the host's cache, with
             # the permission to download it that a model has; the generation
@@ -2062,7 +2084,6 @@ def invoke_generation(
                 }
                 for lora, weight in loras
             ]
-        publish = plan_options.get("_wf_event_publish")
 
         def on_event(event: dict[str, Any]) -> None:
             kind = event.get("event")
@@ -2076,9 +2097,7 @@ def invoke_generation(
                 else:
                     what = f"the device of host '{host.spec.name}'"
                 say(f"[wfpy][agent] {instance} waiting for {what} ({held})")
-            if callable(publish):
-                fields = {k: v for k, v in event.items() if k not in ("id", "event")}
-                publish({"type": f"agent.generation.{kind}", **fields})
+            stages.event(event)
 
         timeout_s = float(spec.timeout_ms) / 1000.0
         said = _DownloadLines(
@@ -2089,13 +2108,12 @@ def invoke_generation(
             said.event(event)
             if event.get("event") == "waiting" and event.get("for") == "room":
                 say(f"[wfpy][agent] {instance} {_room_line(event, host.spec.name)}")
-            # A load's wait for room is said in the stream too: a firing that
+            # Each stage of a load is said in the stream too: a firing that
             # waits for another model's generation is not one that hangs.
-            if callable(publish) and event.get("event") in ("downloading", "downloaded", "waiting"):
-                fields = {k: v for k, v in event.items() if k not in ("id", "event")}
-                publish({"type": f"agent.generation.{event['event']}", **fields})
+            stages.load_event(event)
 
         def on_loaded(loaded: dict[str, Any]) -> None:
+            stages.loaded(loaded)
             for out in loaded.get("leftOut") or []:
                 say(f"[wfpy][agent] {instance}: {_left_out(out, name)}")
             for ended in loaded.get("endedEmpty") or []:
@@ -2142,6 +2160,8 @@ def invoke_generation(
             on_load_event=on_load_event,
             on_released=on_released,
         )
+        # The lines of what it made take the place of the line of its steps.
+        progress.close()
         load_ms = int(loaded.get("loadMs") or 0)
         # A LoRA loaded by this firing, before what the firing made: its load
         # is its own time, not the call's.
@@ -2257,6 +2277,9 @@ def invoke_generation(
         # interrupt goes on to the run.
         _remove_outputs(outputs)
         raise
+    finally:
+        if progress is not None:
+            progress.close()
 
 
 #: What the runner reads of an agent's reply by these names (a chat model's
@@ -2347,11 +2370,6 @@ def _with_context(exc: Exception, instance: str, model: str, host: str) -> Excep
 
 # ── Downloads: what a run says of them, and `wfpy models` ─────────────────
 
-#: How often a download that goes on says how far it is where its lines are
-#: not a terminal (a run's log, a pipe); on a terminal, one line rewritten in
-#: place at each of its events (``agent.generation.downloading``), one a
-#: second.
-PROGRESS_LINE_S = 10.0
 #: What a progress line's figure is where the hub could not say what it
 #: would fetch (a huggingface_hub without ``dry_run``): the bytes of the
 #: repository's files on disk (``_model_host._blob_bytes``). The hub's Xet

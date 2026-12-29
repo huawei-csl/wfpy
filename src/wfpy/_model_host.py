@@ -1239,6 +1239,7 @@ class DiffusersEngine(Engine):
 
     def load(self, request: dict[str, Any], job: Job) -> Any:
         host = job.host
+        job.send("building")
         torch, diffusers = self._modules(host)
         label = _model_label(request)
         name = str(request.get("name") or request.get("model") or "")
@@ -10722,7 +10723,10 @@ class FolderEngine(Engine):
         asked = self._asked(request)
         door = _EngineJob(self, host, job.cancel, asked)
         self._find(asked, door)
-        self._start_once(door)
+        if not self._started:
+            job.send("starting")
+            self._start_once(door)
+        job.send("building")
         weights = self._weights(asked, door)
         if weights:
             host.make_room(job, weights, torch=self._torch, device=door.device)
@@ -11207,6 +11211,9 @@ class Host:
                     # Claimed: an empty worker in use is not ended for room.
                     worker.claims += 1
                     return worker
+            if job is not None:
+                # Its process is started before its load: said as it begins.
+                job.send("starting")
             worker = _Worker(self, key, engine, label, job.cancel if job is not None else None)
             if job is not None:
                 job.start_s = worker.start_s
@@ -11858,7 +11865,9 @@ class Host:
                         **{"for": "room", "holders": [_holder(ahead.name, "same-model-load")]},
                     )
                 else:
-                    job.send("loading")
+                    # Another request's load of the model, under way: this
+                    # one's process says no ``building``.
+                    job.send("loading", joined=True)
                 said = now
             if job.cancel.cancelled.is_set():
                 raise Cancelled()

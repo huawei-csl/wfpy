@@ -471,7 +471,10 @@ end. The `instance` field names the agent, by its path in a nested workflow
 | `run.finished` | `status`: `done`, `failed` or `stopped` |
 
 The agent's text, its tool calls, a generation's progress and its questions
-come between a firing's start and its end. A firing that a second Ctrl-C
+come between a firing's start and its end. A generation's progress (its model's
+process starting, a wait, the load, each step) is said by the
+`agent.generation.*` events of
+[docs/generation-progress.md](docs/generation-progress.md). A firing that a second Ctrl-C
 leaves running is said `stopped` before `run.finished`.
 
 ### Configure connectors

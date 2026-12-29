@@ -1248,9 +1248,25 @@ each with the request's `id`:
 - `started`, with `waitMs`, when it holds the model and a slot;
 - `step`, with `step` and `steps`, after each step.
 
+A load says where it is, beside `loading`, `waiting` and a download's events:
+`starting`, when the model's process is started (the host), and when an engine
+of a folder imports its library in it (the worker); and `building`, when the
+engine begins the load itself in that process. The first `loading` is the
+host's answer to the request. One that joins another request's load of the same
+model carries `joined`, true, and has no `building`.
+
 wfpy publishes them on the run's event stream as agent events
 (`agent.generation.step` and so on), a load's `waiting` for room included
-(`agent.generation.waiting`, as a generation's). `loading` and `waiting` are also where
+(`agent.generation.waiting`, as a generation's), and a load's stages as
+`agent.generation.starting`, `agent.generation.loading` (a `building`, a join,
+or the end of a wait or of a download) and `agent.generation.loaded`. An IDE
+shows where a generation is from them and its own clock: their fields and order
+are `docs/generation-progress.md`, a contract as `docs/model-downloads.md` is.
+The run says the same in lines (`_generation_progress`): one rewritten in place
+on a terminal, elsewhere one as a stage has lasted `SAID_AFTER_S` (1 s) and one
+every `PROGRESS_LINE_S` (10 s) after it. A thread of the firing's own writes
+them, so that a reader that has stopped reading holds neither the thread that
+reads the host nor the firing. `loading` and `waiting` are also where
 the two waits that `timeout_ms` does not count begin (see Timeouts and
 cancel). Tests wait on these events, or poll a state under a deadline. The
 sleeps left in them stand for a slow host: an interpreter that starts 2 to 30 s
