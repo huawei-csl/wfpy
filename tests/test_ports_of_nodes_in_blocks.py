@@ -771,7 +771,8 @@ def test_the_connections_an_editor_draws_between_such_nodes_run(
         (port("asker", "The Answer"), port("shout", "Text")),
         (port("shout", "LOUD"), own("Reply")),
     ):
-        assert _ask(file, "connect", from_port=source, to_port=target).status == "ok"
+        reply = _ask(file, "connect", from_port=source, to_port=target)
+        assert (reply.status, _said(reply)) == ("ok", [])
     out = file.parent / "runs"
     args = ["run", str(file), "-i", "Ask=six times seven", "--out-dir", str(out)]
     monkeypatch.setattr("sys.argv", ["wfpy", *args])

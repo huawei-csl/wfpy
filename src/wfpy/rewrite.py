@@ -5309,8 +5309,10 @@ class RewriteEngine:
         line is right. A port not `shown` is the caller's own Python: it is
         said for a class that is found and has no such port as far as the
         source tells."""
-        fn, _body = self._get_workflow_body(workflow)
         node, port = _node_and_port(given)
+        if not node:
+            return None  # a port of the workflow itself, or an expression
+        fn, _body = self._get_workflow_body(workflow)
         read = self._words_by_makings(fn, node, port, side, shown)
         line_says = (
             f"The line says '{written}'. If the class writes that port with another word, "
