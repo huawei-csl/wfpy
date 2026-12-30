@@ -292,6 +292,28 @@ def no_turn_left_on_the_terminal() -> Iterator[None]:
     _stdio_runtime._line_open = False
 
 
+@pytest.fixture(autouse=True)
+def every_field_of_a_failure_is_in_its_line(monkeypatch: pytest.MonkeyPatch) -> None:
+    """What a failed generation says in fields, its line says in the same
+    words, a masked secret included (`wfpy._failure_fields`): held here for
+    each failure that any test drives in this process."""
+    from wfpy._agent_text import visible
+    from wfpy._failure_fields import FailedGeneration
+
+    real = FailedGeneration.fields
+
+    def fields(self: Any) -> dict[str, Any]:
+        said = real(self)
+        line = " ".join(visible(self.line()).split())
+        for name in ("reason", "fix", "detail"):
+            for each in str(said.get(name) or "").splitlines():
+                # A text that was cut has its cut at another place in the line.
+                assert "[cut]" in each or " ".join(each.split()) in line, (name, each, line)
+        return said
+
+    monkeypatch.setattr(FailedGeneration, "fields", fields)
+
+
 _TESTER_XDG_CONFIG_HOME = os.environ.get("XDG_CONFIG_HOME")
 
 
