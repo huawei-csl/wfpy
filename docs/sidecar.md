@@ -325,7 +325,9 @@ wfpy infers, `inferred_action_without_output` (what it returns goes nowhere) and
 so it never reads some of them), and `no_source` (an `if_` or a `loop` that
 nothing feeds). The codes of its errors: `syntax_error`, `port_name_shared`,
 `node_not_port`, `not_a_port`, `not_iterable`, `two_sources` (a warning where
-the value written may be `None`).
+the value written may be `None`) and `port_not_a_value` (a port compared, tested
+or computed with in a workflow's body: `if_(p.Out == "PASS")`; on the construct
+the statement makes, else on the port's node).
 
 A nested workflow's node says the `*args` and `**kwargs` its body ran with in
 `meta.variadicParameters` (`name`, `variadic`: `positional` or `keyword`,
@@ -740,11 +742,13 @@ where the value may be `None`, which only a run can say (`if_(flag)`), it is a
 warning on the construct. `connect` and `checkConnection` into an `if_` or a
 `loop` with a value written, and `updateNodeParameter` of the value beside a
 `connect()`, are refused with that code; `if_()`, `if_(None)`, `loop()` and
-`loop(None)` have none. One that nothing feeds has a warning (`no_source`). An
-expression on a port (`if_(p.Out == "PASS")`) is a constant, as it is in a
-run: a condition on a token's value is a node's work. A port held by another
-name (`o = p.Out`, then `if_(o)`) runs, but is
-not drawn: the graph has a warning of code `end_not_read`.
+`loop(None)` have none. `updateNodeParameter` of the condition or the list is
+refused for what a new one is. One that nothing feeds has a warning
+(`no_source`). An expression that uses a port as a value (`p.Out == "PASS"`,
+`not p.Out`) is refused with the code `port_not_a_value`, by every edit that
+writes an expression in a workflow's body: a condition on a token's value is a
+node's work. A port held by another name (`o = p.Out`, then `if_(o)`) runs, but
+is not drawn: the graph has a warning of code `end_not_read`.
 
 The condition and the list follow the rule of a connection: written where what
 they name is made, with the warning `node_not_sure` where a block may not make

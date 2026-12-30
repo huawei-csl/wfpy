@@ -1138,6 +1138,19 @@ and Claude Code a turn as well.
   drawings show the error (code `two_sources`), and the sidecar's `connect`,
   `checkConnection` and `updateNodeParameter` refuse to write it. `if_()` and
   `if_(None)` have nothing written, and take a connection as before.
+- **A port used as a value in a workflow's body is refused before the run**:
+  `p.Out is a port, not the value it sends. See line 12 of flow.py.`, with what
+  to write. `if_(p.Out == "PASS")` compared the port, so it was false for every
+  value `p` sent, and `not p.Out`, `p.Out and q.Out` and `if p.Out:` were
+  constants too, without a word. To compare a port, to order it, to look into it
+  (`in`), to test it (`not`, `and`, `or`, `bool()`, `if`, `while`, `assert`) and
+  to compute with it are errors. The drawings show the same words (code
+  `port_not_a_value`), and no edit of the sidecar writes such an expression. A
+  helper that may be given no port asks `if port is not None:`, not `if port:`.
+  Outside a body, as in a test, a port compares as before.
+- The sidecar's `updateNodeParameter` of an `if_`'s condition or a `loop`'s list
+  refuses what `createIf` and `createLoop` refuse (`loop(5)`, a node for its
+  port, an input port).
 - `if_()` and `loop()` need no argument. One that nothing is connected to does
   nothing, and the run and the drawings warn of it. It was a `TypeError`.
 - A node given to `if_()` or `loop()` in place of one of its ports is refused

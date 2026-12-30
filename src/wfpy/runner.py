@@ -2265,9 +2265,7 @@ def _step_control_loop(
             if sent is None:
                 refused = ControlRefused(not_a_list_message(iterable_value, record.source))
             else:
-                sender = f"{sent.from_actor}.{sent.from_port}" if sent.from_actor else (
-                    f'"{sent.from_port}"'
-                )
+                sender = record.fed_by
                 said = sent_no_list_message(iterable_value, sender, actor.name, record.fed_at)
                 # A class of the person's may be given an `__iter__`; no
                 # change of theirs makes a number a list.

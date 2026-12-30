@@ -14,6 +14,8 @@ import types as _pytypes
 from urllib.parse import urlparse
 from typing import Any, Mapping, TypeVar
 
+from wfpy._port_value import NoValue
+
 __all__ = [
     "Port",
     "Resource",
@@ -466,12 +468,13 @@ class PortDescriptor:
 # PortInstance — runtime reference to an actor's port (for connect())
 # ---------------------------------------------------------------------------
 
-@dataclasses.dataclass
-class PortInstance:
+@dataclasses.dataclass(eq=False)
+class PortInstance(NoValue):
     """A reference to a specific port on a specific actor instance.
 
     Created at runtime when you access ``actor_instance.PortName`` inside a
-    ``@workflow`` function.
+    ``@workflow`` function. There it is no value: to compare it, to test it
+    or to compute with it is refused (``_port_value``).
     """
 
     actor_instance: Any  # ActorInstance (forward ref to avoid circular)
@@ -484,6 +487,9 @@ class PortInstance:
     def __repr__(self) -> str:
         actor_name = getattr(self.actor_instance, "_wfpy_instance_name", "?")
         return f"PortInstance({actor_name}.{self.port_name})"
+
+    def _identity(self) -> tuple[Any, ...]:
+        return self.actor_instance, self.port_descriptor
 
     # Support >> operator for pipeline syntax
     def __rshift__(self, other: PortInstance | str) -> PortInstance:

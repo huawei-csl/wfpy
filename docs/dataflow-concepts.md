@@ -244,8 +244,8 @@ sinks as actors inside.
   run.
 
   A port is given as it is. The body of a workflow runs once, before any value
-  is sent, so `if_(p.Out == "PASS")` compares the port, not what `p` sends, and
-  is always false. A condition on a value is a node's work:
+  is sent, so `if_(p.Out == "PASS")` would compare the port, not what `p` sends,
+  and is refused before the run. A condition on a value is a node's work:
 
   ```python
   passed = IsPass()  # a task whose action returns `verdict == "PASS"`
@@ -296,9 +296,12 @@ Behaviours that are easy to trip over, all verified against the current version.
 - **A zero-input action needs `consumes={}` explicitly.** Omitting `consumes`
   means "infer from input ports"; such an action never fires on its own when the
   actor has any input port.
-- **A port is no value.** `if_(p.Out == "PASS")` is false for every value `p`
-  sends, and `p.Out and q.Out` is `q.Out` alone: no error, no warning. See
-  *Choice and iteration* above.
+- **A port is no value.** To compare a port in a workflow's body, to test it
+  as true or false or to compute with it is an error before the run:
+  `if_(p.Out == "PASS")`, `not p.Out`, `p.Out and q.Out`, `if p.Out:`,
+  `p.Out + 1`. See *Choice and iteration* above. `is None` and `is not None`
+  are left, for a helper that may be given no port. The text of a port
+  (`f"{p.Out}"`) is the port's name, not a value.
 - **Inputs do not fan in.** An input port reads from a single source; a second
   edge into the same port is silently ignored. To merge streams, give the actor
   one input port per source (a join) — see 03 and 06.

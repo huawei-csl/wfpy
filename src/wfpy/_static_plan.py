@@ -58,9 +58,17 @@ _NODE_CODES = (
     "not_iterable",
     "two_sources",
     "no_source",
+    "port_not_a_value",
 )
 #: Those that are a run's refusal, in its own words.
-_REFUSALS = ("port_name_shared", "node_not_port", "not_a_port", "not_iterable", "two_sources")
+_REFUSALS = (
+    "port_name_shared",
+    "node_not_port",
+    "not_a_port",
+    "not_iterable",
+    "two_sources",
+    "port_not_a_value",
+)
 
 
 class _Shown:
