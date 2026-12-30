@@ -58,28 +58,45 @@ and Claude Code a turn as well.
   files, in `~/.cache/wfpy/ready`, so a run whose models are noted starts no
   process for its check. A file that changed ends the note, and so does a load
   that finds the model missing. `wfpy engines check NAME --real` tries the look.
-- **A token or a key of yours goes only where you paired it, and only through
-  a host that the project did not change.** wfpy sends one to a server only
-  where your own connectors file, kept outside the project, names the variable
-  and the server for that model, or where the pair is wfpy's own: `HF_TOKEN`
-  for the Hugging Face hub, `OPENAI_API_KEY` for OpenAI's own address. This
-  holds for a model or a LoRA of the hub, the files an engine lists, `wfpy
-  models inspect --token-env` and the key of an `http-media` server. A project
-  whose file names another variable or another server gets none. Nor does one
-  that puts the model on another host than your file does (`default` where
-  yours says nothing), or that sets a `python` or anything in the `env` of that
-  host, unless your own file sets the same: wfpy asks nothing of the server,
-  and says what to write in your own file or to take out of the project's; a
-  firing says it in the run's record too, in `reason` and `fix`. A host that a
-  project changed still runs what needs no token, and what is on your machine
-  already runs. Where both files name a variable, yours is sent.
-  `wfpy models inspect --token-env` gives another variable than `HF_TOKEN` in
-  lines for your own file (`tokenTable`). An `HF_ENDPOINT` of yours that is
-  empty or no web address is refused where a token would go to it, with what
-  to do. This is what wfpy itself sends, by what the settings files say. A
-  project's own code (its workflow with an `endpoint=` in it, its engines, the
-  `python` and the `env` of its hosts) runs with your whole environment, and
-  wfpy does not shut it in: use only a project you trust.
+- **An engine can download its models itself**, with a `fetch` of its own.
+  `wfpy models pull` calls it, and so does a run that may download. The look is
+  asked again after it. It runs in the host's download process, as the hub's
+  downloads do: a stop ends it, with the model still loaded. It says how far it
+  is (`job.progress`), and which unfinished files a stop removes and which it
+  keeps (`partials` of its look, or `job.partials`). wfpy removes the first
+  however the download ended, and says those it could not. `wfpy engines list
+  --json` and the feature `agentTransports` say whether an engine downloads
+  (`downloads`). `wfpy models pull --discard` calls its `discard`. LoRAs are
+  found and fetched the same way, and `load` and `generate` are given the file
+  of each: `wfpy models pull --lora NAME --model MODEL`. Before a run downloads,
+  and in `wfpy models needed --sizes`, its look may ask its own hub, so what the
+  model cannot do is said before the download. `job.scratch()` gives any
+  function a folder to work in that is gone afterwards.
+- **A token or a key of yours goes only where you paired it, and only through a
+  host that the project did not change.** wfpy sends one to a server only where
+  your own connectors file, kept outside the project, names the variable and
+  the server for that model, or where the pair is wfpy's own: `HF_TOKEN` for
+  the Hugging Face hub, `OPENAI_API_KEY` for OpenAI's own address. This holds
+  for a model or a LoRA of the hub, the files an engine lists, `wfpy models
+  inspect --token-env` and the key of an `http-media` server. A project whose
+  file names another variable or another server gets none. Nor does one that
+  puts the model on another host than your file does (`default` where yours
+  says nothing), or that sets a `python` or anything in the `env` of that host,
+  unless your own file sets the same. An engine that downloads its models
+  itself chooses the server by what it reads, so it gets none either where the
+  project's file sets a text for it (a `mirror`, the `model`) that yours does
+  not. wfpy asks nothing of the server, and says what to write in your own file
+  or to take out of the project's; a firing says it in the run's record too, in
+  `reason` and `fix`. A host that a project changed still runs what needs no
+  token, and what is on your machine already runs. Where both files name a
+  variable, yours is sent. `wfpy models inspect --token-env` gives another
+  variable than `HF_TOKEN` in lines for your own file (`tokenTable`). An
+  `HF_ENDPOINT` of yours that is empty or no web address is refused where a
+  token would go to it, with what to do. This is what wfpy itself sends, by
+  what the settings files say. A project's own code (its workflow with an
+  `endpoint=` in it, its engines, the `python` and the `env` of its hosts) runs
+  with your whole environment, and wfpy does not shut it in: use only a project
+  you trust.
 - Tools for whoever writes an engine. `wfpy engines list [--json]` says the
   engines a project can use: what each makes and from what, where it is, and
   which one it is used in place of. `wfpy engines new NAME [--kind
@@ -1122,6 +1139,38 @@ and Claude Code a turn as well.
     its limits.
 
 ### Changed
+- **A value that cannot be copied stops the run where it is sent on a port**: a
+  generator, an open file, a lock, a socket, a database connection, or an
+  object that holds one. Each node has its own copy of a token now (see Fixed),
+  and these have none. Before, one object went to every consumer: of two nodes
+  that read one generator, each got a part of it, and nothing said so. The
+  error names the node, the port and what to send instead: `Error: A generator
+  cannot go on a port (reader.Lines): wfpy gives each node its own copy of a
+  token, and this has none. Send a list of its items.` The firing that sent it
+  does not happen, so a resume fires it again, with your correction. An input
+  given to `run()` is refused the same way, before the run starts. A port that
+  nothing reads takes any value, as before.
+  - A picture that Pillow opened from a file of several frames or sizes (an
+    animated GIF, an icon) is refused too, since it reads each from its
+    file: send its path, a `File`. Any other is copied whole, with a PNG's
+    `text` or a TIFF's tags.
+- A token is a copy of what was sent, and no longer the same object: a node that
+  finds the end of a stream by `value is DONE` finds it where `DONE` is `None`,
+  an enum member or a bare `object()`, and not where it is an instance of your
+  own class. `value == DONE` does not find one either, unless its class has an
+  `__eq__`, as a dataclass has. A class copies itself by `__deepcopy__`, and one that returns
+  `self` there is not copied. A large list, array or picture costs the time and
+  the memory of a copy as it is sent and of one for each task that reads it;
+  text, `bytes`, numbers, dates and a `File` cost nothing.
+- A value that waits on a guard is copied for the guard only if the guard's code
+  reads it, or may. `lambda self, image: len(self._pictures) < self._count` never
+  looks at `image`: it is given the value itself, so a large picture that waits
+  its turn there costs no copy each time another node fires. Two ways to the
+  value do not show in a guard's code, and a change made by one is read by the
+  action and the other nodes: a function the guard calls that looks into the
+  guard's variables (`sys._getframe`), and `locals`, `eval` or the like under
+  another name, reached through an object, a module, a dict, a list or a
+  `partial`, or set during the run.
 - A `loop` given or sent a value it cannot go through is an error. `loop(5)`
   is refused when the graph is built (`loop() needs a list, and it was given
   5.`), and a number or `None` sent to `iter` stops the run (`s.Out sent 5 to
@@ -1660,6 +1709,26 @@ and Claude Code a turn as well.
   a class still runs.
 
 ### Fixed
+- **What one node does to a value no longer changes what another reads.** One
+  output connected to two nodes gave both the same list: where one appended to
+  it, the other read the longer list or not, as they happened to fire. A task
+  that went on filling a list it had sent changed the tokens still waiting:
+  `[1]`, `[1, 2]` and `[1, 2, 3]` all came out as `[1, 2, 3]`. So it was for a
+  value of `run(inputs=...)`, whose caller found their own list changed, for
+  what a nested workflow, an `if_` or a `loop` hands on, and for the outputs
+  `run()` returns. A value is copied as it is sent, and again for each task that
+  reads it.
+- **A failed run is resumed with the value that was sent.** An action that
+  changed its input and then raised left the changed one in the checkpoint: sent
+  `[1]`, it was given `[1, 'added']` at the resume, and gave `[1, 'added',
+  'added']`.
+- **A run again at a step (`--at-step`) goes past an action that changes its
+  input.** The journal recorded what the action had made of the input, so the
+  replay stopped there, with `its inputs differ from the original run's`, and
+  every firing after it was done again.
+- A guard that changes the value it reads changes nothing. The action, the
+  node's other guards and the other nodes read the value as it was sent; before,
+  each time the guard was asked changed it further, and could make it true.
 - A condition given as a port was always true, and a loop given a port never
   ran its body: `if_(p.Out)` took `then` whatever `p` sent, and
   `loop(s.Out)` went through nothing, with no error. The port is now the

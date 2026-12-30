@@ -196,7 +196,10 @@ def test_models_needed_says_each_model_and_lora_and_what_fetches_it(
         "not-cached",
         "pytorch_lora_weights.safetensors",
     )
-    assert style["pull"] == ["wfpy", "models", "pull", "--lora", "style", *workspace]
+    # The project's models name two hosts: without --host it would be refused.
+    assert style["pull"] == [
+        "wfpy", "models", "pull", "--lora", "style", "--host", "default", *workspace,
+    ]  # fmt: skip
     # The model on a host no table declares: read by no check, refusing nothing.
     (unread,) = said["unread"]
     assert unread["agent"] == "elsewhere" and unread["refusesRun"] is False
@@ -207,6 +210,8 @@ def test_models_needed_says_each_model_and_lora_and_what_fetches_it(
     assert "model absent (org/absent), host default, for nested/paint: not in the cache" in text
     assert "    fetch it: wfpy models pull absent --workspace " in text
     assert text.rstrip().endswith("a run is refused before it starts: see above")
+    monkeypatch.chdir(tmp_path)
+    assert _cli(monkeypatch, *style["pull"][1:]) == 0, capsys.readouterr()
 
 
 def test_a_grant_or_the_runs_leave_is_no_refusal(

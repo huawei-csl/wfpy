@@ -181,6 +181,7 @@ class LibprocOnLinux:
         self.proc_pidinfo = _Call(self._pidinfo)
         self.proc_pidfdinfo = _Call(self._pidfdinfo)
         self.proc_listpgrppids = _Call(self._listpgrppids)
+        self.proc_listallpids = _Call(self._listallpids)
 
     def _fds(self, pid: int) -> list[tuple[int, int]]:
         found = []
@@ -253,6 +254,12 @@ class LibprocOnLinux:
         info.pvip.vip_vi.vi_stat.vst_size = held.st_size
         info.pvip.vip_path = os.fsencode(target)[: MAXPATHLEN - 1]
         return _write(buffer, bytes(info), size)
+
+    def _listallpids(self, buffer: Any, size: int) -> int:
+        self.calls.append(("proc_listallpids", 0))
+        found = [int(name) for name in os.listdir("/proc") if name.isdigit()]
+        items = (ctypes.c_int * len(found))(*found)
+        return _write(buffer, bytes(items), size) // ctypes.sizeof(ctypes.c_int)
 
     def _listpgrppids(self, group: int, buffer: Any, size: int) -> int:
         self.calls.append(("proc_listpgrppids", group))

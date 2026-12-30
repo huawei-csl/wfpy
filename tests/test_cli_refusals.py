@@ -289,6 +289,7 @@ def _told() -> dict[str, tuple[BaseException, bool]]:
     from wfpy._http_media_runtime import Failure
     from wfpy._model_host import ERROR_CODES
     from wfpy._models_needed import ModelsMissing
+    from wfpy._tokens import TokenNotCopied
     from wfpy._validation_runtime import FileGone, refused
     from wfpy.connectors import Refusal, SettingRefused
     from wfpy.graph import SECOND_PRODUCER, Connection, ConnectionRefused, WorkflowGraph
@@ -328,6 +329,7 @@ def _told() -> dict[str, tuple[BaseException, bool]]:
             ),
             True,
         ),
+        "a value that cannot be copied, on a port": (TokenNotCopied("A lock cannot go on"), True),
         "wfpy's own request to its host": (client.ModelHostError("bad-request", "?"), False),
         "a ValueError of a task": (ValueError("a task's own"), False),
         "a RuntimeError of wfpy": (RuntimeError("a bug"), False),
@@ -353,6 +355,7 @@ _TOLD_ROWS = [
     "a generation's input with no file",
     "a file a token names, gone",
     "a connection a rule forbids",
+    "a value that cannot be copied, on a port",
     "wfpy's own request to its host",
     "a ValueError of a task",
     "a RuntimeError of wfpy",

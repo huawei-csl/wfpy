@@ -494,6 +494,8 @@ class _Pending:
         #: and ``another-checks`` where another wfpy reads the file. Whether it
         #: is such a check is last.
         self.held_up: tuple[str, str, bool] | None = None
+        #: The engine that makes the download itself, by the same event.
+        self.engine = ""
 
     def mark(
         self,
@@ -504,10 +506,11 @@ class _Pending:
         progress: tuple[Any, ...] = (),
         held_up: tuple[str, str, bool] | None = None,
         dry: bool = False,
+        engine: str = "",
     ) -> None:
         with self.lock:
             if event == "downloading" and not dry:
-                self.held_up = held_up
+                self.held_up, self.engine = held_up, engine
                 if not self.downloading or _moved(self.progress, progress):
                     self.moved_at = time.monotonic()
                 self.progress = progress
@@ -541,6 +544,9 @@ class ModelHost:
     #: Replaced, never changed in place, so that the end reads it without a
     #: lock.
     _download_caches: frozenset[tuple[str, str]] = frozenset()
+    #: The folder its engines work in, as its ``hello`` says it: removed once
+    #: the host has ended, which it does itself unless it was killed.
+    _scratch = ""
 
     def __init__(self, spec: HostSpec, on_end: Callable[[ModelHost], None] | None = None) -> None:
         self.spec = spec
@@ -669,6 +675,7 @@ class ModelHost:
             self.kill()
             raise
         self.python_version = str(hello.get("python") or "")
+        self._scratch = str(hello.get("scratch") or "")
 
     def _hide_the_tokens_of(self, request: dict[str, Any]) -> None:
         """Have what the host says from now on hold no value of the variables
@@ -903,6 +910,7 @@ class ModelHost:
                         proc.wait(timeout=CLOSE_WAIT_S)
                     except subprocess.TimeoutExpired:  # pragma: no cover - a kill ignored
                         pass
+            _remove_scratch(self._scratch)
             self._stopping.set()
             for reader in self._readers:
                 if reader is not threading.current_thread():
@@ -1102,6 +1110,7 @@ class ModelHost:
                 parts=parts_read(error.get("parts"), self._text.masked),
                 looked=error.get("looked") is True,
             )
+        reply = {name: _masked(each, self._text.masked, name) for name, each in reply.items()}
         if pending.rests_on:
             reply["restsOn"] = pending.rests_on
         return reply
@@ -1323,9 +1332,11 @@ class ModelHost:
 
     def _event(self, rid: Any, message: dict[str, Any]) -> None:
         cache, partials = message.get("cache"), message.get("partials")
-        if message.get("event") == "downloading" and cache and partials:
+        if message.get("event") in ("downloading", "partials") and cache and partials:
             # Sent before the host starts the download's process, which
-            # opens its first partial file after its imports.
+            # opens its first partial file after its imports; or, where an
+            # engine's own fetch says it (``job.partials``), before the host
+            # answers it, and it opens none until then.
             self._download_caches = self._download_caches | {(str(cache), str(partials))}
         with self._guard:
             pending = self._pending.get(rid) if isinstance(rid, int) else None
@@ -1344,10 +1355,11 @@ class ModelHost:
             # A dry look (``models needed --sizes``) fetches nothing: no
             # download state, its request bounded as a check.
             pending.mark(event=event, progress=progress, held_up=held_up,
-                         dry=bool(message.get("dryRun")))  # fmt: skip
+                         dry=bool(message.get("dryRun")),
+                         engine=str(message.get("engine") or ""))  # fmt: skip
             if pending.on_event is not None:
                 try:
-                    pending.on_event(message)
+                    pending.on_event(_masked(message, self._text.masked, ""))
                 except Exception:  # noqa: BLE001 - a listener does not stop the reader
                     logger.warning(
                         "model host %s: an event listener failed", self.spec.name, exc_info=True
@@ -1448,6 +1460,26 @@ def _callers(skip: int, depth: int) -> list[str]:
     return names
 
 
+#: The fields of a reply and of an event that are wfpy's own names or words of
+#: the protocol, held to them before they are sent; and those it reads as a
+#: path, where they are one.
+_NAMES = frozenset("agent event id keep key kind partials port".split())
+_PATHS = frozenset("cache file folder notesIn path restsOn".split())
+
+
+def _masked(said: Any, masked: Callable[[str], str], field: str) -> Any:
+    """What a host answered in ``field``, or said in an event, with no value
+    of a secret in any text of it: an engine's reason, a note and a fact of
+    the record are said again as an error's message is."""
+    if isinstance(said, dict):
+        return {name: _masked(each, masked, name) for name, each in said.items()}
+    if isinstance(said, list):
+        return [_masked(each, masked, field) for each in said]
+    if not isinstance(said, str) or field in _NAMES or (field in _PATHS and os.path.isabs(said)):
+        return said
+    return masked(said)
+
+
 def _exit_status(info: Any) -> int | None:
     """The exit status ``os.waitid`` gives (a signal's negative), or None
     for a child that has not ended. Only an exit, a kill and a core dump end
@@ -1461,6 +1493,15 @@ def _exit_status(info: Any) -> int | None:
     if info.si_code == os.CLD_EXITED:
         return int(info.si_status)
     return None
+
+
+def _remove_scratch(folder: str) -> None:
+    """Remove the folder a host that was killed worked in (``job.scratch``):
+    one that has the name a host gives it."""
+    from wfpy._model_host import SCRATCH_NAME
+
+    if os.path.basename(folder).startswith(SCRATCH_NAME) and os.path.isabs(folder):
+        shutil.rmtree(folder, ignore_errors=True)  # which goes through no link
 
 
 def _kill(group: int) -> None:
@@ -2359,6 +2400,7 @@ def _loaded_or_past(
     left: float,
     stopping: list[bool],
     late: str | None = None,
+    again: bool = False,
 ) -> tuple[_Pending, float]:
     """Request ``rid`` (a load or a pull) once ``ready`` holds of it or it is
     interrupted, and what is left of ``left``, its ``load_timeout_s``.
@@ -2369,8 +2411,9 @@ def _loaded_or_past(
     rest of its time is, and past it the request is stopped
     (`_past_load_timeout`). The main thread waits here (``wfpy models
     pull``): each wait is `ModelHost.wait_until`'s, and the state is read
-    without a lock."""
-    spec = host.spec
+    without a lock. ``again``: ``left`` is the time of each look of an
+    engine's, the one after its download too."""
+    spec, whole = host.spec, left
     pending = host.wait_until(rid, lambda p: True, 0)
     while not (ready(pending) or pending.interrupted):
         if pending.downloading:
@@ -2381,6 +2424,7 @@ def _loaded_or_past(
             pending = host.wait_until(
                 rid, lambda p: ready(p) or p.interrupted or not p.downloading, bound
             )
+            left = whole if again else left
             continue
         began = time.monotonic()
         pending = host.wait_until(
@@ -2463,6 +2507,12 @@ def _stalled(host: ModelHost, rid: int) -> None:
         }.get(what, f"another wfpy is fetching {name!r}, and nothing of it arrived for {limit}")
     ended = _stop(host, rid, spec.cancel_grace_s, spec.limit("cancel_grace_s"))
     stopped = "" if ended is not None else ", and the host with it"
+    if pending is not None and pending.engine:
+        raise ModelHostTimeout(
+            f"the engine '{pending.engine}' reported no progress of its download for {limit}; "
+            f"it was stopped{stopped}. Pull the model again (wfpy models pull): how much of it is "
+            "kept is the engine's to say"
+        )
     if held_up is not None and held_up[2]:
         look = "look at that disk" if held_up[0] == "checking" else "let the other finish"
         raise ModelHostTimeout(
@@ -2549,7 +2599,8 @@ def pull(
     ``download_stall_s`` without progress (`_loaded_or_past`); an
     interrupt, from another thread (``generations``) or in this one, stops a
     download as a run's does. ``late``: the most an engine's own look may
-    take, in place of ``load_timeout_s``, and what is said past it."""
+    take, in place of ``load_timeout_s``, and what is said past it; the one
+    after its download has as long."""
     spec = host.spec
     rid = host.register(on_event)
     stopping: list[bool] = []
@@ -2565,7 +2616,9 @@ def pull(
             limit=spec.limit("load_timeout_s"),
         )
         most, said = late or (spec.load_timeout_s, None)
-        pending, _ = _loaded_or_past(host, rid, lambda p: p.done, most, stopping, said)
+        pending, _ = _loaded_or_past(
+            host, rid, lambda p: p.done, most, stopping, said, again=late is not None
+        )
         if pending.interrupted and not pending.done:
             stopping.append(True)
             raise ModelHostInterrupted(_stop_load(host, rid, "the pull"))
