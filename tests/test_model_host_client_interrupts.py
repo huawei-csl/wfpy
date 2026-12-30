@@ -82,6 +82,21 @@ def _handler(code: types.CodeType, offset: int) -> int | None:
     return None
 
 
+#: False while a case waits for a thread of its own (`_no_points`).
+_counting = True
+
+
+def _no_points(call: Callable[[], None]) -> None:
+    """``call`` with no point counted and no interrupt raised: a case's own
+    wait for a thread, as long as that thread takes."""
+    global _counting
+    _counting = False
+    try:
+        call()
+    finally:
+        _counting = True
+
+
 def _interrupt_at(n: int, action: Callable[[], Any]) -> tuple[bool, BaseException | None]:
     """Run ``action`` with a KeyboardInterrupt raised at the ``n``-th point
     of it where CPython handles a pending signal (none if ``n`` is 0): a
@@ -108,7 +123,7 @@ def _interrupt_at(n: int, action: Callable[[], Any]) -> tuple[bool, BaseExceptio
 
     def profiler(frame: types.FrameType, event: str, arg: Any) -> None:
         nonlocal points, hit
-        if event == "c_return" and frame is not own:
+        if event == "c_return" and frame is not own and _counting:
             points += 1
             if points == n:
                 hit = True
@@ -119,6 +134,8 @@ def _interrupt_at(n: int, action: Callable[[], Any]) -> tuple[bool, BaseExceptio
 
     def tracer(frame: types.FrameType, event: str, arg: Any) -> Any:
         nonlocal points, hit
+        if not _counting:
+            return tracer
         # On every event: Python 3.13 drops it, set on the call alone, for
         # the frames a C function calls.
         frame.f_trace_opcodes = True
@@ -232,6 +249,10 @@ def _check(case: _Case) -> str:
 class _Case:
     """One wait: ``setup`` makes its objects, ``run`` waits, ``check`` says
     what is wrong after an interrupt (empty: nothing)."""
+
+    #: Each pass with no interrupt has the same points: the case says when
+    #: every other thread goes on.
+    same_points = False
 
     def setup(self) -> None:
         raise NotImplementedError
@@ -638,25 +659,99 @@ class _Question(_Case):
             self.theirs.close()
 
 
+#: `_Wakers.wait_for` with a code of its own, for a second thread: Python 3.13
+#: and 3.14 keep in the code what is traced, and lose an event of the traced
+#: thread, or do not, as another thread runs the same code beside it.
+_wait_for_untraced = types.FunctionType(
+    client._Wakers.wait_for.__code__.replace(), client._Wakers.wait_for.__globals__
+)
+
+
+class _Turns(client._Wakers):
+    """The waits of a line and of its thread, the thread going on only when
+    the case gives it its turn (`settle`), until ``open``. Left to the
+    machine, the thread has ended before `close` looks for it, or some
+    rounds of the wait later: a pass has other points each time, and one
+    with fewer than the last ends the row before every point had its
+    interrupt."""
+
+    def __init__(self, line: Looking | Progress) -> None:
+        super().__init__()
+        self.line = line
+        self.waits = threading.get_ident()
+        self.open = False
+        self._turn = False
+
+    def wait_for(self, ready: Callable[[], bool], timeout: float | None) -> bool:
+        if self.open:
+            return super().wait_for(ready, timeout)
+        if threading.get_ident() == self.waits:
+            looks = 0
+
+            def third() -> bool:
+                # Two looks before the thread goes on, and so two sleeps.
+                nonlocal looks
+                looks += 1
+                if looks > 2:
+                    self.settle()
+                return ready()
+
+            return super().wait_for(third, BOUND_S)
+
+        def in_turn() -> bool:
+            while not self.open:
+                if self._turn:
+                    if ready():
+                        return True
+                    self._turn = False  # nothing more for it to do
+                time.sleep(1e-5)
+            return ready()
+
+        # Not listed as a waiter before its turn either.
+        while not self._turn and not self.open:
+            time.sleep(1e-4)
+        return bool(_wait_for_untraced(self, in_turn, None))
+
+    def settle(self) -> None:
+        """The thread's turn, until it has nothing to do or has ended."""
+
+        def turn() -> None:
+            self._turn = True
+            deadline = time.monotonic() + BOUND_S
+            while self._turn and self.line._running and time.monotonic() < deadline:
+                time.sleep(1e-5)
+            self._turn = False
+
+        _no_points(turn)
+
+
 class _LineOfAStage(_Case):
     """The line of a run's check of its models, whose stages, first of which
     its thread begins, and whose end are the main thread's
     (`_generation_progress.Looking`)."""
 
+    same_points = True
+
+    def line(self) -> Looking | Progress:
+        return Looking()
+
     def setup(self) -> None:
-        self.looking: Looking | Progress = Looking()
-        self.wakers = self.looking._wakers
+        self.looking = self.line()
+        self.wakers = self.looking._wakers = _Turns(self.looking)
 
     def run(self) -> None:
         assert isinstance(self.looking, Looking)
         try:
             self.looking.at("model", "m")
+            self.wakers.settle()
+            # `close` wakes a thread woken already.
             self.looking.at("lora", "n")
         finally:
             self.looking.closed = True
             self.looking.close()
 
     def check(self) -> str:
+        self.wakers.open = True
         if not _in_thread(self.looking.close):
             return "close() is blocked"
         deadline = time.monotonic() + BOUND_S
@@ -671,20 +766,22 @@ class _LineOfAFiring(_LineOfAStage):
     """The lines of a firing's stages (`_generation_progress.Progress`), where
     the firing is on the main thread: `execute_plan` called without `run()`."""
 
-    def setup(self) -> None:
-        self.looking = Progress("a", "m", None)
-        self.wakers = self.looking._wakers
+    def line(self) -> Looking | Progress:
+        return Progress("a", "m", None)
 
     def run(self) -> None:
         progress = self.looking
         assert isinstance(progress, Progress)
         try:
             progress.starting("host")
+            self.wakers.settle()
             progress.quiet()
             progress.load_event({"event": "building"})
+            self.wakers.settle()
             progress.loaded({"loadMs": 1})
             progress.event({"event": "started"})
             progress.event({"event": "step", "step": 1, "steps": 1})
+            self.wakers.settle()
         finally:
             progress.closed = True
             progress.close()
@@ -736,7 +833,10 @@ def test_an_interrupt_at_any_point_of_a_wait_leaves_nothing_held(
         return f"{waiting} waiter(s) left listed" if waiting else ""
 
     make = CASES[name]
-    # Two passes with no interrupt: the points of one pass.
+    # Two passes with no interrupt: the points of one pass, the shorter one's.
+    # A pass that waits for a thread goes round its wait for as long as the
+    # thread is not run: more often on a loaded machine.
+    passes = []
     for _ in range(2):
         case = make()
         case.setup()
@@ -744,8 +844,11 @@ def test_an_interrupt_at_any_point_of_a_wait_leaves_nothing_held(
         assert case.ended(raised), raised
         assert _check(case) == ""
         assert left() == ""
-    points = getattr(_interrupt_at, "points", 0)
+        passes.append(getattr(_interrupt_at, "points", 0))
+    points = min(passes)
     assert points > 0
+    if case.same_points:
+        assert passes[0] == passes[1], passes
     n = 0
     while True:
         n += 1
@@ -765,6 +868,8 @@ def test_an_interrupt_at_any_point_of_a_wait_leaves_nothing_held(
         wrong = _check(case) or left()
         assert wrong == "", f"an interrupt at point {n} of {points} of {name}: {wrong}"
     assert n > points * 0.9, (n, points)
+    if case.same_points:
+        assert n == points + 1, (n, points)
 
 
 #: The child of the second test: a SIGINT from another process, as a
