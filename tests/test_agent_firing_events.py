@@ -210,8 +210,8 @@ def _project(tmp_path: Path, toml: str) -> str:
     return str(source)
 
 
-def _drawer(model: str) -> Any:
-    @agent(prompt="{in.In}, watercolor", transport="local", model=model)
+def _drawer(model: str, **settings: Any) -> Any:
+    @agent(prompt="{in.In}, watercolor", transport="local", model=model, **settings)
     class A:
         class Ports:
             In = Port[str](direction="in")

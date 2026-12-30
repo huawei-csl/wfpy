@@ -30,7 +30,7 @@ import threading
 import unicodedata
 from typing import Any, Callable, cast
 
-from wfpy._stdio_runtime import say_at_a_stop
+from wfpy._stdio_runtime import line_ended, say_at_a_stop, terminal_given
 
 # Serializes console prompts so concurrent agents never interleave on the tty.
 _console_lock = threading.Lock()
@@ -194,7 +194,8 @@ def console_elicitation_handler(req: ElicitationRequest) -> ElicitationResponse:
     Serialized under :data:`_console_lock`. Honors ``req.timeout_ms`` on POSIX.
     """
 
-    with _console_lock:
+    # The terminal is the person's from the prompt to the answer.
+    with _console_lock, terminal_given():
         if req.stop is not None and req.stop.cancelled:
             raise ElicitationCancelled("the run is stopping (Ctrl-C): the question was not put")
         who = f"Agent '{_shown(req.agent_name)}'" if req.agent_name else "Agent"
@@ -222,7 +223,9 @@ def console_elicitation_handler(req: ElicitationRequest) -> ElicitationResponse:
             if req.stop is not None:
                 req.stop.say_when_cancelled(None)
         if raw is None:
+            _say("\n")  # nobody ended the prompt's line
             return ElicitationResponse(answer=None, declined=True, reason="timed out")
+        line_ended()
         answer = raw.strip()
         if not answer:
             return ElicitationResponse(answer=None, declined=True, reason="empty reply")

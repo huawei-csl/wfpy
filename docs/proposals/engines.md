@@ -789,7 +789,7 @@ of the three engines need it, or if the driver could not be moved without it.
 | `job.torch_device(torch)` | the device of the host's table (`"cuda:0"`, `"mps"`, `"cpu"`), checked to run this build of PyTorch, with the host's `threads` set. From then on wfpy measures the process itself. wfpy calls it itself before the room of a load, for an engine that lists `torch` and has not |
 | `job.holds(weights_mb=, call_mb=)` | what the model takes in all, for an engine without PyTorch, or after `generate` added a LoRA to it. In a `generate` the measured peak begins anew here, so that what was added is not counted twice |
 | `job.room(mb, what, advice="")` | asks for room in the middle of a generation (a LoRA), or refuses with `no-memory`, `advice` at its end |
-| `job.wrote(output, **facts)` | says an output is written, with what the run prints and records of it: `width`, `height`, `frames`, `fps`, `seconds`, `sampleRate`, `channels` |
+| `job.wrote(output, **facts)` | says an output is written, with what the run prints and records of it: `width`, `height`, `frames`, `fps`, `seconds`, `sampleRate`, `channels`. Of a video, say `frames` and `fps`, or `seconds`: without its length an editor shows it as a picture |
 | `job.write_sound(output, samples, rate)` | writes `.wav`, `.flac`, `.mp3` or `.ogg`, 16 bits a sample, with the prompt, the seed and the agent's `steps` in the file (of one output, not the total `job.step` counts); refuses silence and samples that are no numbers (`blank-output`), and says `wrote`. `samples` is `(channels, samples)`, or `(samples,)` for one channel: a tensor on any device and of any float type, or an array, or a list. Its range is -1 to 1, and what is past it is cut there |
 | `job.note(text, once=False)` | one line under the agent's name in the run's log: a line break in it becomes a space, a control character is shown and not run, and past 2,000 characters it is cut; with `once`, one time a run for each agent |
 | `job.record(**facts)` | facts for the run's record: `pipeline`, `dtype`. A name by which a run reads a chat model's reply (`usage`, its tokens) is kept as `engineUsage`. One name has a meaning: the `loadMs` of each of `adaptersLoaded` is taken off the generation's time |
@@ -1495,8 +1495,8 @@ What limits who runs what:
   refuses a file that was asked for without a token is said too, with how to
   name one. It is stricter than the rule of the `http-media` transport
   (`key_fault`), which lets a project's file name a key for the project's own
-  endpoint, and than that of the hub's models, whose `token_env` a project's
-  file may give (generation-agents.md, Trust and safety).
+  endpoint, and than that of the hub's models, for which a project's file may
+  name the hub's own variable (generation-agents.md, Trust and safety).
 - **A project's engine that stands in place of an installed one is said** in one
   line of the run (Finding an engine).
 

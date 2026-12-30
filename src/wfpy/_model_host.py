@@ -1257,6 +1257,7 @@ class DiffusersEngine(Engine):
 
     def load(self, request: dict[str, Any], job: Job) -> Any:
         host = job.host
+        job.send("building")
         torch, diffusers = self._modules(host)
         label = _model_label(request)
         name = str(request.get("name") or request.get("model") or "")
@@ -5525,6 +5526,7 @@ def _write_video(
     }
     if os.path.splitext(path)[1].lower() == ".mp4":
         utils.export_to_video(frames, path, fps=fps)
+        item["seconds"] = round(len(frames) / fps, 3)
         return item
     utils.export_to_gif(frames, path, fps=fps)
     with pil.open(path) as held:
@@ -5532,6 +5534,8 @@ def _write_video(
     centis = int((1000 // fps) / 10)
     if centis * 10 * fps != 1000:
         item["fileFps"] = round(100 / centis, 2)
+    # A merged frame's time is the one's before it: the length is all of them.
+    item["seconds"] = round(len(frames) * centis / 100, 3)
     return item
 
 
@@ -6239,9 +6243,12 @@ def _run_download(
             return int((said.state or {}).get("written") or 0)
         return max(0, _blob_bytes(written) - before)
 
+    told: dict[str, Any] | None = None
+
     def report() -> None:
+        nonlocal told
         now = time.monotonic()
-        state = said.state
+        state = told = said.state
         if state is None and listed:
             return  # its process starts: it asks no one what it will fetch
         if state is not None:
@@ -6298,6 +6305,10 @@ def _run_download(
                 report()
                 next_report += DOWNLOAD_REPORT_S
         said.join(DOWNLOAD_END_S)
+        if said.state is not told:
+            # What it said between the last look at it and its end: a check of
+            # a small file, or a fast download, is whole within one look.
+            report()
     finally:
         download.end(DOWNLOAD_END_S)
         for stream in (proc.stdin, proc.stdout):
@@ -10914,7 +10925,10 @@ class FolderEngine(Engine):
             host.download(wanted, job, *_listed_partials(), "")
 
         self._find(asked, door, bool(request.get("download")), download)
+        if not self._started and callable(getattr(self._module, "start", None)):
+            job.send("starting")
         self._start_once(door)
+        job.send("building")
         weights = self._weights(asked, door)
         if weights:
             host.make_room(job, weights, torch=self._torch, device=door.device)
@@ -11442,6 +11456,9 @@ class Host:
                     # Claimed: an empty worker in use is not ended for room.
                     worker.claims += 1
                     return worker
+            if job is not None:
+                # Its process is started before its load: said as it begins.
+                job.send("starting")
             worker = _Worker(self, key, engine, label, job.cancel if job is not None else None)
             if job is not None:
                 job.start_s = worker.start_s
@@ -12084,7 +12101,9 @@ class Host:
                         **{"for": "room", "holders": [_holder(ahead.name, "same-model-load")]},
                     )
                 else:
-                    job.send("loading")
+                    # Another request's load of the model, under way: this
+                    # one's process says no ``building``.
+                    job.send("loading", joined=True)
                 said = now
             if job.cancel.cancelled.is_set():
                 raise Cancelled()

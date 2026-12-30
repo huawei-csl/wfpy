@@ -1253,9 +1253,25 @@ each with the request's `id`:
 - `started`, with `waitMs`, when it holds the model and a slot;
 - `step`, with `step` and `steps`, after each step.
 
+A load says where it is, beside `loading`, `waiting` and a download's events:
+`starting`, when the model's process is started (the host), and when an engine
+of a folder has a `start` to run in it (the worker); and `building`, when the
+engine begins the load itself in that process. The first `loading` is the
+host's answer to the request. One that joins another request's load of the same
+model carries `joined`, true, and has no `building`.
+
 wfpy publishes them on the run's event stream as agent events
 (`agent.generation.step` and so on), a load's `waiting` for room included
-(`agent.generation.waiting`, as a generation's). `loading` and `waiting` are also where
+(`agent.generation.waiting`, as a generation's), and a load's stages as
+`agent.generation.starting`, `agent.generation.loading` (a `building`, a join,
+or the end of a wait or of a download) and `agent.generation.loaded`. An IDE
+shows where a generation is from them and its own clock: their fields and order
+are `docs/generation-progress.md`, a contract as `docs/model-downloads.md` is.
+The run says the same in lines (`_generation_progress`): one rewritten in place
+on a terminal, elsewhere one as a stage has lasted `SAID_AFTER_S` (1 s) and one
+every `PROGRESS_LINE_S` (10 s) after it. A thread of the firing's own writes
+them, so that a reader that has stopped reading holds neither the thread that
+reads the host nor the firing. `loading` and `waiting` are also where
 the two waits that `timeout_ms` does not count begin (see Timeouts and
 cancel). Tests wait on these events, or poll a state under a deadline. The
 sleeps left in them stand for a slow host: an interpreter that starts 2 to 30 s
@@ -2224,7 +2240,7 @@ host = "default"
 | `host` | `default` | the `[hosts.*]` table it runs on |
 | `residency` | the host's | `auto`, `firing` or `run`, over the host's (see Residency) |
 | `download` | `false` | whether this machine allows a run to download it; read from the user's file only (see Downloads) |
-| `token_env` | none | the variable that holds a Hugging Face token, for a model that needs one |
+| `token_env` | none | the variable that holds a Hugging Face token, for a model that needs one; in a workspace's file, the hub's own (`HF_TOKEN`) only (see Trust and safety) |
 | `endpoint`, `api`, `api_key_env` | none, `openai`, none | for `engine = "http"`: the server's base URL, its dialect, and the variable that holds its key (see The HTTP media transport) |
 
 A table of `engine = "http"` takes `engine`, `model`, `endpoint`, `api` and
@@ -2345,8 +2361,9 @@ make none. `wfpy models pull` and a run say the plan in
 one line before the first byte, then how far it is: on a terminal one line
 rewritten in place each second (`_stdio_runtime.status_line`, which the next
 line anyone writes through `say` or a kept stream, its `writelines` and its
-binary buffer included, ends first), elsewhere (a pipe, a file, `TERM` unset
-or `dumb`) a line every `PROGRESS_LINE_S`; then the size, the time and the mean speed. A
+binary buffer included, takes the place of, and which is written again under
+it), elsewhere (a pipe, a file, `TERM` unset or `dumb`, a program that calls
+`run()`) a line every `PROGRESS_LINE_S`; then the size, the time and the mean speed. A
 model already whole is said at once, with no download. `wfpy models pull
 --json-lines` gives the same as lines of JSON (`start`, `progress`, one
 `end` that is `done`, `stopped` or `failed` with its `code`), and its words
@@ -2978,7 +2995,8 @@ class Sketch: ...
   are, key by key from the user's file and the workspace's: `model` (a hub
   id, or an absolute folder or `.safetensors` file), `revision`,
   `weight_name` (a `.safetensors` file of the repository or folder, by a
-  relative path), `download` and `token_env`. `download = true` counts in
+  relative path), `download` and `token_env` (whose word counts as a
+  model's, see Trust and safety). `download = true` counts in
   the user's file only, and only outside the project, by the code path of
   the models (`connectors._check_download`). Without a table, a name is
   taken as `model=` takes one: an existing folder or `.safetensors` file,
@@ -3275,14 +3293,30 @@ line that installs it.
   process that downloads has them too. The host passes `token=False` unless
   the model's table names `token_env`. A token found on the machine is never
   used by default.
-- **`token_env` is read from a workspace's file too.** It names a variable,
-  not a token, and a project already chooses its hosts' interpreter and
-  environment: a workspace whose table names `token_env = "HF_TOKEN"` sends
-  the user's token to the hub, and a workspace's host `env` can name another
-  endpoint (`HF_ENDPOINT`), to which that token then goes. The trust is that
-  of the project's own code, which a run executes anyway; a project not
-  trusted is not run. The `token_env` of a model whose files an engine lists
-  is the user's file's alone to give (engines.md, Trust and safety).
+- **A project names the hub's own variable, for the hub's own address, and
+  no other** (`_generation_runtime.token_fault`). It is the rule of the
+  `http-media` transport, whose provider's own key goes to the provider's own
+  address and needs no table. For a model or a LoRA of the hub:
+  - `token_env = "HF_TOKEN"` (or `HUGGING_FACE_HUB_TOKEN`, the older name the
+    hub's library reads) counts in a workspace's file, for
+    `https://huggingface.co`;
+  - any other variable counts only where the user's own file names it: a
+    project could name any variable of the person's;
+  - another address (`HF_ENDPOINT` in a host's `env`) gets a token only where
+    the user's own file gives that host the same address. `HF_ENDPOINT` of the
+    shell wfpy runs in is the person's already. `wfpy models inspect
+    --token-env` is held to this too;
+  - where both files name a variable, the user's is the one sent.
+
+  The user's own file counts outside the project only, as for `download =
+  true`. Where a token may not go, wfpy asks the hub nothing and downloads
+  nothing, whatever allows the download, and says the lines for the user's own
+  file. A model that is in the cache already runs. The `token_env` of a model
+  whose files an engine lists is the user's file's alone to give (engines.md,
+  Trust and safety). What this does not hold: a project still names its hosts'
+  interpreter and the rest of their environment (a proxy and its certificate,
+  the hub's own test server), which a run uses as it does the project's code. A
+  project not trusted is not run.
 - **No download unless allowed** (see Downloads), and a workspace's file
   cannot allow one, nor a user's file inside the project: the run's project
   root (the first folder up with a `pyproject.toml`, a `.git` or a `.wfpy`

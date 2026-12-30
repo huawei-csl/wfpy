@@ -31,6 +31,7 @@ import shlex
 from pathlib import Path
 from typing import Any, Callable, ParamSpec, TypeVar
 
+from wfpy._generation_progress import Looking
 from wfpy._model_host_client import REGISTRY
 from wfpy.connectors import SettingRefused
 
@@ -67,6 +68,9 @@ class Entry:
     #: For a model of an engine of a folder, or a LoRA of one: its state read
     #: from the disk, no host and none of the engine's code asked.
     on_disk: Callable[[], dict[str, Any]] | None = None
+    #: What to do where its token may go to no one
+    #: (`_generation_runtime.token_fault`): it is asked of no server then.
+    fix: list[str] = dataclasses.field(default_factory=list)
     #: The table of a model whose files its engine lists: those placed by hand
     #: are read for their hash by its host (`placed_checked`).
     table: Any = None
@@ -325,15 +329,12 @@ def _of_an_engine(
     if gen.on_disk(table, resolved.host.env) is None and not unfit:
         return
     nothing = _said("ready", f"the {table.engine} engine downloads nothing", True)
-    held_back: dict[str, Any] = {
-        "pull": None, "mayDownload": {"allowed": False, "by": None, "file": None}
-    }  # fmt: skip
     if key not in models:
         entry = _model_entry(
             table, resolved, revision, variant, load, source, allow_model_download
         )
         if not gen.listed_files(table) or gen.fetch_fault(table, resolved.host.env):
-            entry.row.update(held_back)
+            entry.row.update(_held_back())
         entry.request, entry.host, entry.table = None, resolved.host, table
         entry.on_disk = lambda: gen.on_disk(table, resolved.host.env) or nothing
         models[key] = entry
@@ -347,9 +348,28 @@ def _of_an_engine(
             if entry.request is not None:
                 entry.request, unread = None, "only a run that loads the model looks for its files"
                 entry.on_disk = lambda: _said("unchecked", unread)
-            entry.row.update(held_back)
+            entry.row.update(_held_back())
             loras[lora_key] = entry
         loras[lora_key].row["agents"].append(instance)
+
+
+def _held_back() -> dict[str, Any]:
+    """The fields of a row that no permission lets a run download."""
+    return {"pull": None, "mayDownload": {"allowed": False, "by": None, "file": None}}
+
+
+def _entry(row: dict[str, Any], table: Any, host: Any, request: dict[str, Any] | None) -> Entry:
+    """The entry of a model or a LoRA, asked of its host by ``request`` (None:
+    one read where it is), which downloads nothing."""
+    from wfpy import _generation_runtime as gen
+
+    if request is None:
+        return Entry(row=row, host=None, request=None)
+    request.update(gen._download_said(table, host, False))
+    fault = gen.token_fault(table, host)
+    if fault:
+        row.update(_held_back())
+    return Entry(row=row, host=host, request=request, fix=fault)
 
 
 def _model_entry(
@@ -403,13 +423,11 @@ def _model_entry(
             "model": model_id,
             "revision": revision,
             "variant": variant,
-            "tokenEnv": table.token_env,
-            "download": False,
             # Checked in the model's own process, which stays warm for the
             # run's first load of it.
             "key": load["key"],
         }
-    return Entry(row=row, host=None if local else resolved.host, request=request)
+    return _entry(row, table, resolved.host, request)
 
 
 def _lora_entry(
@@ -454,11 +472,9 @@ def _lora_entry(
             "model": lora_id,
             "revision": lora.revision,
             "weightName": lora.weight_name,
-            "tokenEnv": lora.token_env,
-            "download": False,
             "key": model_key,
         }
-    return Entry(row=row, host=None if local else resolved.host, request=request)
+    return _entry(row, lora, resolved.host, request)
 
 
 def _said(state: str, reason: str, cached: bool | None = None) -> dict[str, Any]:
@@ -522,6 +538,8 @@ def asked(pull: Callable[[], dict[str, Any]]) -> dict[str, Any]:
         at_load["hubLooked"] = True
     if reply.get("cached"):
         return {**_said("ready", "", True), **at_load}
+    if reply.get("fix"):
+        at_load["fix"] = reply["fix"]
     checked = {**_said(NOT_HERE, str(reply.get("reason") or ""), False), **at_load}
     if isinstance(reply.get("unfinished"), dict):
         # A download of wfpy's began and did not finish: what the cache holds
@@ -587,13 +605,16 @@ def hub_not_asked(needed: Needed) -> None:
             )
 
 
-def look_here(needed: Needed, *, only_held_back: bool) -> list[Entry]:
+def look_here(
+    needed: Needed, *, only_held_back: bool, on_entry: Callable[[Entry], None] | None = None
+) -> list[Entry]:
     """What this process can say without a host: a folder or a file on
     this machine's disk, the files an engine lists, and a model or a LoRA its
     host's library found whole, by the note it left that holds to the disk
     (`_model_host.noted_ready`, in the cache the host's environment names).
     The entries left for their hosts: listed files placed by hand are, since
-    reading gigabytes for their hash is the download process's."""
+    reading gigabytes for their hash is the download process's. ``on_entry``
+    is told each as it is read."""
     from wfpy import _model_host
 
     left: list[Entry] = []
@@ -605,6 +626,8 @@ def look_here(needed: Needed, *, only_held_back: bool) -> list[Entry]:
             and not (entry.request or {}).get("hubLook")
         ):
             continue
+        if on_entry is not None:
+            on_entry(entry)
         row = entry.row
         if entry.on_disk is not None:
             row.update(entry.on_disk())
@@ -683,16 +706,20 @@ def ask_hosts(
     sizes: bool = False,
     generations: Any = None,
     say_line: Any = None,
+    on_entry: Callable[[Entry | None], None] | None = None,
 ) -> None:
     """Each of ``entries`` asked of its host: a ``pull`` that downloads
     nothing, with the model's key, so that a look of the library is made
     in the model's own process. The caller holds a count of runs. A check of
     files placed by hand says how far it is, on stdout as a run's lines or by
-    ``say_line``."""
+    ``say_line``. ``on_entry`` is told each as it is asked, and None as such a
+    check begins, whose own lines say it."""
     from wfpy._model_host_client import REGISTRY, Generations, pull
 
     gens = generations if generations is not None else Generations()
     for entry in entries:
+        if on_entry is not None:
+            on_entry(entry if entry.table is None else None)
         row = entry.row
         if entry.table is not None:
             name = str(row["name"])
@@ -722,7 +749,7 @@ def ask_hosts(
                 row["refusedUnread"] = said["reason"]
             row["reason"] = reason
             continue
-        request = {**entry.request, **({"sizes": True} if sizes else {})}
+        request = {**entry.request, **({"sizes": True} if sizes and not entry.fix else {})}
         spec = entry.host
 
         planned: list[dict[str, Any]] = []
@@ -741,6 +768,8 @@ def ask_hosts(
             return pull(host, request, on_event=on_event, generations=gens)
 
         row.update(asked(asked_of_the_host))
+        if entry.fix and row["state"] == NOT_HERE:
+            row["fix"] = entry.fix
         if planned and planned[-1].get("filesTotal") is not None:
             # The hub's dry look: the whole of what it would fetch, unknown
             # where a file's size is.
@@ -1170,7 +1199,8 @@ def check_before_run(
     held for the hosts the check started (``REGISTRY.run_started``), warm
     for the run's first firings: the run takes it over (``runner.run``);
     a refused run, or an interrupt, gives it back here, and its hosts end
-    unless another run holds them."""
+    unless another run holds them. A check that takes long says which model it
+    is at (`_generation_progress.Looking`)."""
     if allow_missing_models:
         return False
     # With --allow-model-download only a folder or a file read where it is
@@ -1179,16 +1209,24 @@ def check_before_run(
     # A model the run may download is read on the hub first, so that what
     # its load refuses refuses the run before the download.
     _look_on_the_hub(needed)
-    left = look_here(needed, only_held_back=True)
-    if left:
-        # Counted by the hold's token, in one store: given back by the
-        # wrapper of run() whatever ends it before its body took it.
-        REGISTRY.run_started(hold.token)
-        try:
-            ask_hosts(needed, left)
-        except BaseException:
-            hold.give_back()
-            raise
+    looking = Looking()
+    try:
+        left = look_here(needed, only_held_back=True, on_entry=looking.entry)
+        if left:
+            # Counted by the hold's token, in one store: given back by the
+            # wrapper of run() whatever ends it before its body took it.
+            REGISTRY.run_started(hold.token)
+            try:
+                ask_hosts(needed, left, on_entry=looking.entry)
+            except BaseException:
+                looking.closed = True  # its line goes before the hosts end
+                hold.give_back()
+                raise
+    finally:
+        # Written here too: an interrupt as `close` is entered leaves no
+        # thread that goes on saying it.
+        looking.closed = True
+        looking.close()
     if needed.missing() or needed.refused():
         hold.give_back()
         raise ModelsMissing(refusal(needed, source or ""))

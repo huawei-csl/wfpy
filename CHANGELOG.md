@@ -43,6 +43,16 @@ and Claude Code a turn as well.
   connectors file, kept outside the project, names its variable (`token_env`)
   and the engine is one you installed or named there: a project can neither
   choose which of your variables is sent nor who gets it.
+- **A project can no longer choose which of your variables is sent to the
+  Hugging Face hub, nor who gets it.** `token_env = "HF_TOKEN"` works in a
+  project's file as before, for `https://huggingface.co`. A project that named
+  another variable, or whose host sends what it asks of the hub to another
+  address (`HF_ENDPOINT`), downloads that model or LoRA only once your own
+  connectors file names the same: wfpy says which lines to add, and until then
+  sends no token and downloads nothing. What is on your machine already runs.
+  Where both files name a variable, yours is sent. `wfpy models inspect
+  --token-env` gives another variable than `HF_TOKEN` in lines for your own
+  file (`tokenTable`).
 - Tools for whoever writes an engine. `wfpy engines list [--json]` says the
   engines a project can use: what each makes and from what, where it is, and
   which one it is used in place of. `wfpy engines new NAME [--kind
@@ -89,9 +99,10 @@ and Claude Code a turn as well.
   model called 'nosuch'.", with the models there are and the table to add, and
   `wfpy models needed --json` gives it as a `refusal`, as it does the others.
 - **A run's record and events say what a generation made**: a picture's width
-  and height, a sound's length, rate and channels, in `generated` of
-  `run.wf-run.json` and of `agent.message.end`. A process that took a second or
-  more to start before its model's load is said in a line of its own.
+  and height, a video's with its length, frames and rate, a sound's length, rate
+  and channels, in `generated` of `run.wf-run.json` and of `agent.message.end`.
+  A process that took a second or more to start before its model's load is said
+  in a line of its own.
 - A generation agent's lines say each time in seconds: how long a load, a LoRA's
   load, a generation and its wait took.
 - `TORCH_FORCE_WEIGHTS_ONLY_LOAD=1` in every model's process: PyTorch reads a
@@ -247,6 +258,34 @@ and Claude Code a turn as well.
   faults, `source_does_not_parse`), cannot be imported from the
   diagram's file, already binds the name to another file's, or disagrees
   with `importFrom`. Feature `createNodeDefinedIn`.
+- A generation says where it is while it runs. A model's load can take a
+  minute, and a run said nothing from an agent's `start` line to `loaded`,
+  and nothing from there to `generated`. It now says each stage: starting
+  the model's process, waiting for room, loading the model with the time so
+  far, `step 12 of 25`, and for a server's model (`http-media`) that it waits
+  for the server. On a terminal it is one line that moves; in a file or an
+  editor's output, a line as a stage has lasted a second, then one every
+  10 s. Two agents or more that have something to say at once, a download's
+  progress included, take turns on the terminal's line, two seconds each.
+  The run's events say each stage as it begins, for an IDE:
+  `agent.generation.starting`, `loading`, `loaded` and `requested` are new,
+  and every `agent.generation.*` event has the time it was said, `at`
+  (docs/generation-progress.md). The fetch of the files an engine lists, and
+  the check of those placed by hand, are said the same way. A viewer that
+  connects in the middle of a run is given where each agent is, however long ago that was said, in events
+  marked `replay`: before, it was given the last 512 events alone, and a model
+  that had loaded for minutes beside a busy agent was not in them. A viewer
+  that read too slowly could lose the end of an agent's firing, and two agents'
+  events could reach it out of order and be dropped; both are cured. On a
+  terminal, what a task prints takes the place of the line that moves (a
+  download's too), which comes back under it, and nothing is written over an
+  agent's question or a tool that has the terminal (`inherit_stdio=True`). A
+  program that calls `run()` has the lines of a file, on a terminal too. The
+  check of a run's models before it starts
+  says which one it looks for in the same way, in a line alone, and so do
+  `wfpy models needed` and `wfpy models list --check`, which said nothing for
+  the seconds a host's library takes to import: on stderr, where that is a
+  terminal, so that stdout is what it was.
 - A model's download says how far it is. Before its first byte it asks the
   hub what it will fetch (huggingface_hub's `dry_run`): the files, their
   size, those in the cache already. `wfpy models pull` and a run then say
