@@ -67,6 +67,9 @@ class Entry:
     #: For a model of an engine of a folder, or a LoRA of one: its state read
     #: from the disk, no host and none of the engine's code asked.
     on_disk: Callable[[], dict[str, Any]] | None = None
+    #: The table of a model whose files its engine lists: those placed by hand
+    #: are read for their hash by its host (`placed_checked`).
+    table: Any = None
 
     @property
     def held_back(self) -> bool:
@@ -223,7 +226,7 @@ def of_plan(plan: Any, source: str, *, allow_model_download: bool = False) -> Ne
             if table.runs_on is not None:
                 _of_an_engine(
                     models, loras, key, resolved, instance, load, found_loras, source, unfit,
-                    revision, variant,
+                    revision, variant, allow_model_download,
                 )  # fmt: skip
                 continue
             entry = models.get(key)
@@ -308,20 +311,30 @@ def _of_an_engine(
     unfit: list[dict[str, Any]],
     revision: Any,
     variant: Any,
+    allow_model_download: bool,
 ) -> None:
-    """What an agent needs whose model runs on an engine of a folder. wfpy
-    fetches none of it yet, so no permission lets a run download it; an
-    engine that lists no files, and does not look itself, needs nothing, and
-    is said only where an agent asks it for what it does not do (``unfit``)."""
+    """What an agent needs whose model runs on an engine of a folder. The
+    files an engine lists are wfpy's to fetch, by the grants of every model;
+    what an engine looks for itself is not yet, nor is a LoRA of one, so no
+    permission lets a run download it. An engine that lists no files, and does
+    not look itself, needs nothing, and is said only where an agent asks it for
+    what it does not do (``unfit``)."""
     from wfpy import _generation_runtime as gen
 
     table = resolved.model
     if gen.on_disk(table, resolved.host.env) is None and not unfit:
         return
     nothing = _said("ready", f"the {table.engine} engine downloads nothing", True)
+    held_back: dict[str, Any] = {
+        "pull": None, "mayDownload": {"allowed": False, "by": None, "file": None}
+    }  # fmt: skip
     if key not in models:
-        entry = _model_entry(table, resolved, revision, variant, load, source, False)
-        entry.request, entry.host = None, resolved.host
+        entry = _model_entry(
+            table, resolved, revision, variant, load, source, allow_model_download
+        )
+        if not gen.listed_files(table) or gen.fetch_fault(table, resolved.host.env):
+            entry.row.update(held_back)
+        entry.request, entry.host, entry.table = None, resolved.host, table
         entry.on_disk = lambda: gen.on_disk(table, resolved.host.env) or nothing
         models[key] = entry
     models[key].row["agents"].append(instance)
@@ -334,10 +347,9 @@ def _of_an_engine(
             if entry.request is not None:
                 entry.request, unread = None, "only a run that loads the model looks for its files"
                 entry.on_disk = lambda: _said("unchecked", unread)
+            entry.row.update(held_back)
             loras[lora_key] = entry
         loras[lora_key].row["agents"].append(instance)
-    for entry in (models[key], *(e for k, e in loras.items() if k[-1] == key)):
-        entry.row.update(pull=None, mayDownload={"allowed": False, "by": None, "file": None})
 
 
 def _model_entry(
@@ -577,10 +589,11 @@ def hub_not_asked(needed: Needed) -> None:
 
 def look_here(needed: Needed, *, only_held_back: bool) -> list[Entry]:
     """What this process can say without a host: a folder or a file on
-    this machine's disk, and a model or a LoRA its host's library found
-    whole, by the note it left that holds to the disk
+    this machine's disk, the files an engine lists, and a model or a LoRA its
+    host's library found whole, by the note it left that holds to the disk
     (`_model_host.noted_ready`, in the cache the host's environment names).
-    The entries left for their hosts."""
+    The entries left for their hosts: listed files placed by hand are, since
+    reading gigabytes for their hash is the download process's."""
     from wfpy import _model_host
 
     left: list[Entry] = []
@@ -595,6 +608,8 @@ def look_here(needed: Needed, *, only_held_back: bool) -> list[Entry]:
         row = entry.row
         if entry.on_disk is not None:
             row.update(entry.on_disk())
+            if row.pop("placed", 0):
+                left.append(entry)
             continue
         if entry.request is None:
             path = Path(str(row["model"]))
@@ -645,20 +660,47 @@ def _refused_here(
     return True
 
 
+def placed_checked(
+    table: Any, host: Any, generations: Any, *, prefix: str, say_line: Any = None
+) -> dict[str, Any]:
+    """The state of a model whose listed files were placed by hand, once its
+    host has read them (`_generation_runtime.check_placed`); a check that
+    could not be made is a state, never an error."""
+    from wfpy import _generation_runtime as gen
+
+    said = asked(
+        lambda: gen.check_placed(table, host, generations, prefix=prefix, say_line=say_line)
+    )
+    if said["state"] in ("ready", NOT_HERE):
+        said = gen.on_disk(table, host.env) or said
+        said.pop("placed", None)
+    return said
+
+
 def ask_hosts(
     needed: Needed,
     entries: list[Entry],
     sizes: bool = False,
     generations: Any = None,
+    say_line: Any = None,
 ) -> None:
     """Each of ``entries`` asked of its host: a ``pull`` that downloads
     nothing, with the model's key, so that a look of the library is made
-    in the model's own process. The caller holds a count of runs."""
+    in the model's own process. The caller holds a count of runs. A check of
+    files placed by hand says how far it is, on stdout as a run's lines or by
+    ``say_line``."""
     from wfpy._model_host_client import REGISTRY, Generations, pull
 
     gens = generations if generations is not None else Generations()
     for entry in entries:
         row = entry.row
+        if entry.table is not None:
+            name = str(row["name"])
+            row.update(
+                placed_checked(entry.table, entry.host, gens, say_line=say_line,
+                               prefix=name if say_line else f"[wfpy] {name}")
+            )  # fmt: skip
+            continue
         if entry.request is None:
             # A folder whose agents ask a form of it: its host reads it where
             # it is; whether it is there was said already.
