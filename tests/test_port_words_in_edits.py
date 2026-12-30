@@ -998,6 +998,32 @@ FILLED = {
         'def fill(*, it):\n    it[0].append("{in.A}")\n\nfill(it=[WORD])',
         "fill(it=",
     ),
+    "by a function that gives it on": (
+        'def add(to):\n    to.append("{in.A}")\n\ndef fill(it):\n    add(it)\n\nfill(WORD)',
+        "fill(WORD)",
+    ),
+    "by a function's other name of it": (
+        "def fill(it=None):\n    to = [] if it is None else it\n"
+        '    to.append("{in.A}")\n\nfill(WORD)',
+        "fill(WORD)",
+    ),
+    "by a function's other name of a full one": (
+        'WORD.append("-v")\n\ndef fill(it):\n    to = it or []\n'
+        '    to.append("{in.A}")\n\nfill(WORD)',
+        "fill(WORD)",
+    ),
+    "by a function given any number": (
+        'def fill(*every):\n    for one in every:\n        one.append("{in.A}")\n\nfill(WORD)',
+        "fill(WORD)",
+    ),
+    "by a function given it after a star": (
+        'def fill(a, b, it):\n    it.append("{in.A}")\n\nfill(*[1, 2], WORD)',
+        "fill(*[1, 2]",
+    ),
+    "by a function that takes it out of a list": (
+        'def fill(both):\n    it = both[0]\n    it.append("{in.A}")\n\nfill([WORD])',
+        "fill([WORD]",
+    ),
     "under another name": ('SAME = WORD\nSAME.append("{in.A}")', "SAME.append"),
     "in a list of lists": ('BOTH = [WORD, []]\nBOTH[0].append("{in.A}")', "BOTH[0]"),
 }
@@ -1037,6 +1063,18 @@ NOT_FILLED = {
     "a function's parameter": 'def fill(WORD):\n    WORD.append("{in.A}")\n\nfill([])',
     "a class's own": 'class Kept:\n    WORD = ["{in.A}"]',
     "another name given another list": 'SAME = WORD\nSAME = ["{in.A}"]',
+    "a function that reads it and a file": (
+        "import json\n\ndef show(step, it):\n    kept = json.load(open(step))\n"
+        "    for one in it:\n        kept['A'].append('{in.' + one)\n\n"
+        "def main(step):\n    show(step, WORD)"
+    ),
+    "a function that changes another it is given": (
+        'def fill(to, it):\n    to.append("{in.A}")\n\nfill([], WORD)'
+    ),
+    "a function that changes another, by name": (
+        'def fill(to, it):\n    to.append("{in.A}")\n\nfill(it=WORD, to=[])'
+    ),
+    "a function that gives it to itself": "def fill(it):\n    return it and fill(it)\n\nfill(WORD)",
     "a function that gives it back": "def fill(it):\n    return len(it)\n\nfill(WORD)",
 }
 
