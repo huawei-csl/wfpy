@@ -169,6 +169,11 @@ FORMS: dict[str, tuple[str, str, list[str]]] = {
         TWO + "    Kit.both(a, b)\n",
         [A_TO_B],
     ),
+    "a class method that calls a plain one on the class": (
+        KIT + "    @classmethod\n    def both(cls, kit, x, y):\n        cls.wire(kit, x, y)\n",
+        TWO + "    Kit.both(Kit(), a, b)\n",
+        [A_TO_B],
+    ),
     # A name bound again by the statement gives the helper what it held above.
     "its name bound again to what it returns": (
         WIRE + "    return y\n",
@@ -741,6 +746,13 @@ NOT_READ: dict[str, tuple[str, str, list[str], str, list[str]]] = {
         "Kit().wire",
         ["a", "b"],
     ),
+    "a function another file's module is given": (
+        OTHER + "wires_of_helpers.far = other\n",
+        TWO + "    wires_of_helpers.far(a, b)\n",
+        [],
+        "wires_of_helpers.far",
+        ["a", "b"],
+    ),
     "a function put in the module's names": (
         WIRE + OTHER + "globals()['wire'] = other\n",
         TWO + "    wire(a, b)\n",
@@ -818,6 +830,20 @@ NOT_READ: dict[str, tuple[str, str, list[str], str, list[str]]] = {
         [],
         "wire",
         ["a", "b"],
+    ),
+    "a lambda given to a function": (
+        "",
+        TWO + "    list(map(lambda x, y: connect(x.Out, y.In), (a,), (b,)))\n",
+        [],
+        "map",
+        ["a", "b"],
+    ),
+    "given what only a run says": (
+        "def one_of(x, y):\n    return [x, y][0]\ndef out(x):\n    connect(x.Out, 'Out')\n",
+        TWO + "    p = one_of(a, b)\n    join = [out][0]\n    join(p)\n",
+        [],
+        "join",
+        [],
     ),
     "a constructor": (
         "class Pair:\n    def __init__(self, x, y):\n        connect(x.Out, y.In)\n",
@@ -921,7 +947,7 @@ MAKES: dict[str, tuple[str, str]] = {
         "    a = Src()\n    Kind = Dst\n    b = Kind()\n    connect(a.Out, b.In)\n",
     ),
     "taken with a star": (
-        "def make():\n    return Src(), Dst(), Dst()\n",
+        "def make():\n    return Src(), Dst(), Dst(), Dst()\n",
         "    a, *_rest, b = make()\n    connect(a.Out, b.In)\n",
     ),
 }
@@ -1174,7 +1200,34 @@ def test_a_node_a_helper_of_another_file_makes_is_none_the_body_has(written: Any
 @pytest.mark.parametrize("form", NOT_WFPY_S)
 def test_a_connect_that_is_not_wfpy_s_draws_nothing(written: Any, form: str) -> None:
     path = written(*NOT_WFPY_S[form])
-    assert _drawn(_run(path)[0])[1] == _drawn(_sidecar(path))[1] == _drawn(_static(path))[1] == []
+    assert _drawn(_run(path)[0])[1] == []
+    for graph in (_sidecar(path), _static(path)):
+        assert _drawn(graph)[1] == []
+        [(code, _line, said)] = _said(graph)
+        assert code == "block_not_read" and "the connections of `wire(...)`" in said
+
+
+def test_a_node_a_constructor_makes_is_said(written: Any) -> None:
+    path = written(
+        "class Pair:\n    def __init__(self):\n        self.made = Dst()\n",
+        "    a = Src()\n    pair = Pair()\n",
+    )
+    assert _drawn(_run(path)[0])[0] == [("a", "Src"), ("dst", "Dst")]
+    for graph in (_sidecar(path), _static(path)):
+        assert _drawn(graph)[0] == [("a", "Src")]
+        [(_code, _line, said)] = _said(graph)
+        assert said.startswith("This drawing may lack the nodes of `Pair(...)` at line")
+
+
+def test_a_node_a_helper_may_not_give_back_is_not_held(written: Any) -> None:
+    """`return x` below an `if`, and nothing at the end: a run gives `None`."""
+    path = written(
+        "def wire(x, y):\n    if x is None:\n        return x\n    connect(x.Out, y.In)\n",
+        TWO + "    a = wire(a, b)\n",
+    )
+    run = _drawn(_run(path)[0])
+    assert run == ([("src", "Src"), ("b", "Dst")], ["src.Out -> b.In"])
+    assert _drawn(_sidecar(path)) == _drawn(_static(path)) == (run[0], [])
 
 
 def test_a_helper_that_doubles_ends_at_a_bound_and_says_so(written: Any) -> None:
