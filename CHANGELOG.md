@@ -1525,6 +1525,9 @@ and Claude Code a turn as well.
   does not close, which took 10 seconds.
 - `wfpy models pull` into a pipe or a file: its lines came all together at
   its end. Each now comes as it is said.
+- A download that wfpy has ended while the disk still writes its file is said
+  so, once, and wfpy no longer waits for it twice. Its process is gone as soon
+  as the disk answers. wfpy said that it still ran, or nothing at all.
 - On Python 3.10, how far a download is was cut to one character on a
   terminal that says no width; it is now taken as 80 columns wide.
 - What wfpy does around a model's load and generation is now one code for

@@ -44,7 +44,7 @@ from test_generation_diffusers import (
     _wfpy_partials,
 )
 from wfpy import _model_host as host_program
-from wfpy import _stdio_runtime, cli
+from wfpy import _model_host_client, _stdio_runtime, cli
 
 pytestmark = pytest.mark.skipif(os.name != "posix", reason="pipes, terminals and SIGINT")
 
@@ -736,6 +736,37 @@ def test_only_a_line_held_for_the_whole_bound_is_said_not_to_be_read(
         assert _UNREAD.fullmatch(said) and took >= 1.0, said
     else:
         assert said == "" and took >= 1.9
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="reads /proc")
+def test_a_killed_process_the_disk_holds_is_said_once_and_not_waited_for_twice(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A thread of it waits for the disk (an ``fsync``), which no signal
+    ends, while its first thread, whose state ``/proc/<pid>/stat`` gives, is
+    dead already: it is still there, with its files and its locks."""
+    proc = subprocess.Popen(["sleep", "60"], start_new_session=True)
+    held = 4_000_000  # past any pid
+    for path, state in ((f"{held}", "Z"), (f"{held}/task/{held}", "Z"), (f"{held}/task/1", "D")):
+        (tmp_path / path).mkdir(parents=True)
+        (tmp_path / path / "stat").write_text(f"1 (python) {state} 1 {proc.pid} 0")
+    (tmp_path / "self" / "fd").mkdir(parents=True)
+    monkeypatch.setattr(_model_host_client, "_PROC", tmp_path)
+    monkeypatch.setattr(_model_host_client, "GROUP_GONE_WAIT_S", 0.5)
+    there: set[int] = set()
+    try:
+        _model_host_client._end_group(proc.pid, "gpu", [], there)
+        assert there == {held}
+        assert f"model host 'gpu': its process {held} is ended, but the disk" in caplog.text
+        monkeypatch.setattr(_model_host_client, "GROUP_GONE_WAIT_S", 60.0)
+        began = time.monotonic()
+        _model_host_client._end_group(proc.pid, "gpu", [], there)
+        assert time.monotonic() - began < 30 and len(caplog.records) == 1, caplog.text
+    finally:
+        proc.kill()
+        proc.wait(10)
+    (tmp_path / f"{held}/task/1/stat").write_text("1 (python) X 1 1 0")
+    assert _model_host_client._let_go(held)
 
 
 def test_a_line_writer_makes_each_write_in_its_order(caplog: pytest.LogCaptureFixture) -> None:

@@ -1057,7 +1057,9 @@ class _Run:
 class _Aside:
     """A call the system may keep for as long as it likes, made on a thread of
     its own, so that the wait for it is ours. One that is left behind holds
-    its thread and no more, and keeps no process from its end."""
+    its thread, and the end of its process: a killed process whose thread
+    waits for an ``fsync`` is there until the disk has answered. It does
+    nothing more meanwhile, but its files and its lock are held."""
 
     def __init__(self, call: Callable[[], Any]) -> None:
         self._call = call
