@@ -271,14 +271,47 @@ class _Reader:
         self, stmt: ast.stmt, name: str, file: Path
     ) -> Iterator[tuple[Path, ast.stmt, int]]:
         """The functions of the project that ``stmt`` itself gives ``name`` to,
-        each of which may change what it holds."""
+        and that change what it holds."""
+        for call, at, node, param in self._gives(stmt, name, file):
+            if self._changes(node, param, at, frozenset()):
+                yield at, node, call.lineno if at == file else node.lineno
+
+    def _gives(
+        self, stmt: ast.stmt, name: str, file: Path
+    ) -> Iterator[tuple[ast.Call, Path, ast.FunctionDef, str]]:
+        """Each call of ``stmt`` itself that gives ``name`` to a function of the
+        project, with the function, its file and the parameter that takes it."""
         for call in _own_calls(stmt):
-            given = [*call.args, *(keyword.value for keyword in call.keywords)]
-            if isinstance(call.func, ast.Name) and any(name in _held_in(one) for one in given):
-                bound = self.index.binding(file, call.func.id)
-                node = self.index.definition_node(bound) if isinstance(bound, Definition) else None
-                if isinstance(bound, Definition) and isinstance(node, ast.FunctionDef):
-                    yield bound.file, node, call.lineno if bound.file == file else node.lineno
+            places = [place for given, place in _given_as(call) if name in _held_in(given)]
+            if not places or not isinstance(call.func, ast.Name):
+                continue
+            bound = self.index.binding(file, call.func.id)
+            node = self.index.definition_node(bound) if isinstance(bound, Definition) else None
+            if isinstance(bound, Definition) and isinstance(node, ast.FunctionDef):
+                for param in {param for place in places for param in _params_at(node, place)}:
+                    yield call, bound.file, node, param
+
+    def _changes(
+        self, function: ast.FunctionDef, param: str, file: Path, seen: frozenset[ast.AST]
+    ) -> bool:
+        """Whether ``function`` may change what its parameter ``param`` holds,
+        by itself, by another name, or in a function it gives it to."""
+        if function in seen:
+            return False
+        lines = [at for at in ast.walk(function) if isinstance(at, ast.stmt) and at is not function]
+        for one in (names := [param]):
+            for at in lines:
+                if one in _changed(at) and not _binds(at, one):
+                    return True
+                taken = _taken_from(at)
+                if taken is not None and one in _held_in(taken) | _roots(taken):
+                    into = at.target if isinstance(at, ast.For) else at
+                    others = _roots(into) if isinstance(into, ast.expr) else _changed(into)
+                    names += [other for other in others if other not in names]
+                for _call, where, node, given in self._gives(at, one, file):
+                    if self._changes(node, given, where, seen | {function}):
+                        return True
+        return False
 
 
 def _changed(stmt: ast.stmt) -> set[str]:
@@ -331,10 +364,45 @@ def _own_calls(stmt: ast.stmt) -> Iterator[ast.Call]:
         yield from (at for at in ast.walk(part) if isinstance(at, ast.Call))
 
 
+def _taken_from(stmt: ast.stmt) -> ast.expr | None:
+    """What the names ``stmt`` binds hold, or are items of."""
+    if isinstance(stmt, ast.For):
+        return stmt.iter
+    return stmt.value if isinstance(stmt, (ast.Assign, ast.AnnAssign)) else None
+
+
+def _given_as(call: ast.Call) -> Iterator[tuple[ast.expr, int | str | None]]:
+    """What ``call`` gives, each with its place or its keyword; None for one
+    after a ``*``, whose place is not read."""
+    starred = False
+    for place, arg in enumerate(call.args):
+        starred = starred or isinstance(arg, ast.Starred)
+        yield arg, None if starred else place
+    yield from ((keyword.value, keyword.arg) for keyword in call.keywords)
+
+
+def _params_at(function: ast.FunctionDef, place: int | str | None) -> list[str]:
+    """The parameter that takes what a call gives at ``place``, each of them
+    where that is not read."""
+    args = function.args
+    places = [arg.arg for arg in (*args.posonlyargs, *args.args)]
+    if isinstance(place, int) and place < len(places):
+        return [places[place]]
+    every = [*places, *(arg.arg for arg in args.kwonlyargs)]
+    if isinstance(place, str) and place in every:
+        return [place]
+    return every + [arg.arg for arg in (args.vararg, args.kwarg) if arg]
+
+
 def _held_in(value: ast.expr) -> set[str]:
-    """The names whose own value ``value`` holds: ``ARGS``, ``[ARGS]``."""
-    if isinstance(value, (ast.List, ast.Tuple)):
-        return {name for part in value.elts for name in _held_in(part)}
+    """The names whose own value ``value`` holds: ``ARGS``, ``[ARGS]``, ``ARGS or []``."""
+    parts = value.elts if isinstance(value, (ast.List, ast.Tuple)) else []
+    if isinstance(value, ast.BoolOp):
+        parts = value.values  # `args or []`
+    elif isinstance(value, ast.IfExp):
+        parts = [value.body, value.orelse]
+    if parts:
+        return {name for part in parts for name in _held_in(part)}
     return {value.id} if isinstance(value, ast.Name) else set()
 
 
