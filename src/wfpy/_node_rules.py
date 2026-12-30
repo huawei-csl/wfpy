@@ -190,10 +190,11 @@ def _produces_count(action: str, port: Any, count: Any) -> Words:
 
 
 def _no_action(owner: str, inputs: list[str], outputs: list[str]) -> Words:
+    stops = "" if inputs else ", and a @guard that stops it,"
     return (
         f"{owner} has ports and no action, so it would never fire",
-        f"Write @action(consumes={_rates(inputs)}, produces={_rates(outputs)}) on the method "
-        "that does its work.",
+        f"Write @action(consumes={_rates(inputs)}, produces={_rates(outputs)}){stops} on the "
+        "method that does its work.",
     )
 
 

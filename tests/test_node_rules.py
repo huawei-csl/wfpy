@@ -257,12 +257,22 @@ SHOWN_BY_THE_SOURCE: dict[str, tuple[str, str, str]] = {
         "N is a @viewer, and declares an output port, Out.{see} A viewer sends nothing. Write "
         'direction="in", or make N a @task.',
     ),
-    # no action (17)
+    # no action (18)
     "no action": (
         _task("    def go(self, x):\n        return x\n"),
         "class N:",
         "N has ports and no action, so it would never fire.{see} Write "
         '@action(consumes={"In": 1}, produces={"Out": 1}) on the method that does its work.',
+    ),
+    "no action, and no input": (
+        _task(
+            "    def go(self):\n        return 1\n",
+            '    class Ports:\n        Out = Port[object](direction="out")\n\n',
+        ),
+        "class N:",
+        "N has ports and no action, so it would never fire.{see} Write "
+        '@action(consumes={}, produces={"Out": 1}), and a @guard that stops it, on the method '
+        "that does its work.",
     ),
     "no action, beside values": (
         _task(
