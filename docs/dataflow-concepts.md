@@ -354,7 +354,7 @@ a `Port[int]` is told so and asked again, twice at most, and then the firing
 fails; a value of `mock_outputs` of the wrong type fails it at once. A port of a
 class of your own (`Port[Article]`) is refused on an agent as its node joins the
 workflow, since a reply is text or JSON: declare `dict`, and build the `Article`
-in a task. An agent may leave an output port without a value.
+in a task. An agent may leave an output port without a value, by a `null` for it.
 
 An agent with no input port has nothing to wait for. It fires once in a run, and
 `@agent(fireable_without_input=N)` makes that N times. N is 1 or more: 0 is

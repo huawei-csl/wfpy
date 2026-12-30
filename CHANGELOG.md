@@ -1188,8 +1188,10 @@ and Claude Code a turn as well.
     that hands on what it is given.
   - Three things are as they were: a `@tool`'s output port is given the path of
     the file the command wrote, whatever its type says (`Port[int]`); a key of
-    `mock_outputs` that names no port is not refused; and an agent may leave an
-    output port without a value.
+    `mock_outputs` that names no port is not refused on an agent with one output
+    port; and an agent leaves an output port without a value by a `null` for it.
+  - The `out` of a `loop` still sends `None` at the loop's end. A node may read
+    it, and one that hands it on now fails, where it sent nothing.
 - A `loop` given or sent a value it cannot go through is an error. `loop(5)`
   is refused when the graph is built (`loop() needs a list, and it was given
   5.`), and a number or `None` sent to `iter` stops the run (`s.Out sent 5 to
