@@ -3050,6 +3050,7 @@ class RewriteEngine:
         # one the decorator refuses as the edit leaves it.
         self.warnings: list[dict[str, Any]] = []
         self._read_origins: tuple[str, Origins] | None = None
+        self._read_workflows: tuple[cst.Module, list[cst.FunctionDef]] | None = None
         self._call_makes: dict[str, bool | None] = {}
         # The sidecar's `checkConnection`: a `connect` nothing is written of.
         self.dry_run = False
@@ -9839,6 +9840,8 @@ class RewriteEngine:
 
     def _workflow_defs_in_file(self) -> list[cst.FunctionDef]:
         """Every `@workflow def` of this file, a factory's included."""
+        if self._read_workflows is not None and self._read_workflows[0] is self.module:
+            return self._read_workflows[1]
         found: list[cst.FunctionDef] = []
         matcher = self
 
@@ -9848,6 +9851,7 @@ class RewriteEngine:
                     found.append(node)
 
         self.module.visit(_Find())
+        self._read_workflows = (self.module, found)
         return found
 
     def _workflow_defs_named(self, name: str) -> list[cst.FunctionDef]:
@@ -10260,6 +10264,9 @@ class RewriteEngine:
         own.update({entity: True, **{heir.name.value: True for heir in heirs}})
         named: dict[int, tuple[RewriteEngine, dict[str, set[str]]]] = {id(self): (self, {})}
         for file, workflow, names in self._port_uses(usedIn):
+            text = None if workflow else self._project().text(Path(file))
+            if text is not None and port not in text and "getattr" not in text:
+                continue  # it names no port of this word
             engine = self._engine_of_use(file, workflow)
             _engine, drawn = named.setdefault(id(engine), (engine, {}))
             drawn.setdefault(workflow, set()).update(names)

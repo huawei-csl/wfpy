@@ -49,7 +49,7 @@ class Take:
 
     @action(consumes={"Second": 1})
     def go(self, value: str) -> None:
-        print("taken", value)
+        print(f"taken {value};")
 
 
 @task
@@ -642,7 +642,7 @@ def test_an_attribute_that_is_no_port_is_left_in_another_file(
 def test_a_file_that_cannot_be_read_refuses_the_edit(tmp_path: Path) -> None:
     path = _write(tmp_path, "x = Take()\nconnect(m.A, x.Second)\n")
     before = path.read_text(encoding="utf-8")
-    (tmp_path / "broken.py").write_text("def broken(:\n", encoding="utf-8")
+    (tmp_path / "broken.py").write_text("x.Plain, def broken(:\n", encoding="utf-8")
     uses = [{"file": str(tmp_path / "broken.py"), "workflow": "", "instances": []}]
 
     answer = _edit(path, "renamePort", usedIn=uses)
@@ -688,4 +688,4 @@ def test_the_file_a_rename_leaves_runs(
     out = str(tmp_path / "out")
     monkeypatch.setattr("sys.argv", ["wfpy", "run", str(path), "-i", "Go=a", "--out-dir", out])
     main()
-    assert capfd.readouterr().out.count("taken a") == 2
+    assert capfd.readouterr().out.count("taken a;") == 2
