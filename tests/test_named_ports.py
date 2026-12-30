@@ -379,16 +379,45 @@ def test_a_name_python_could_not_write_is_written_by_the_attribute(
 @pytest.mark.parametrize(
     ("op", "args", "written"),
     [
-        ("createIf", {"name": "c", "condition_expr": "b.X"}, "c = wfpy.if_(b.B)"),
-        ("createLoop", {"name": "c", "iterable_expr": "b.X"}, "c = wfpy.loop(b.B)"),
-        ("wrapInIf", {"node_names": ["t"], "condition_expr": "b.X"}, "if_1 = wfpy.if_(b.B)"),
-        ("wrapInLoop", {"node_names": ["t"], "iterable_expr": "b.X"}, "loop_1 = wfpy.loop(b.B)"),
+        ("createIf", {"name": "c", "condition_expr": "b.X"}, "c = if_(b.B)"),
+        ("createLoop", {"name": "c", "iterable_expr": "b.X"}, "c = loop(b.B)"),
+        ("wrapInIf", {"node_names": ["t"], "condition_expr": "b.X"}, "if_1 = if_(b.B)"),
+        ("wrapInLoop", {"node_names": ["t"], "iterable_expr": "b.X"}, "loop_1 = loop(b.B)"),
     ],
 )
 def test_a_construct_reads_the_output_of_the_name(
     tmp_path: Path, op: str, args: dict[str, Any], written: str
 ) -> None:
     assert written in _edit(_file(tmp_path, NAMED), op, **args)
+
+
+@pytest.mark.parametrize("form", ["port", "object", "expression", "id"])
+def test_a_named_port_of_a_node_below_is_written_by_its_attribute_below_it(
+    tmp_path: Path, form: str
+) -> None:
+    """The line goes below what makes both nodes, however it is written, and
+    an unknown node is refused as one, whatever its port's word is."""
+    text = NAMED.replace("    t = Two()\n", "").replace('    connect("Q", t.Right)\n', "")
+    text = text.replace(
+        "    connect(t.Joined",
+        '    t: Two = Two()\n    connect("Q", t.Right)\n    connect(t.Joined',
+    )
+    path = _file(tmp_path, text)
+
+    def ends(source: str, target: str) -> dict[str, Any]:
+        if form == "port":
+            return {"from_port": _end(source, "Out"), "to_port": _end(target, "L")}
+        if form == "object":
+            return {"source": _end(source, "Out"), "target": _end(target, "L")}
+        if form == "expression":
+            return {"from_expr": f"{source}.Out", "to_expr": f"{target}.L"}
+        return {"sourceId": f"n:{source}:p:Out", "targetId": f"n:{target}:p:L"}
+
+    for op in ("checkConnection", "connect"):
+        refused = _ask(path, op, **ends("a", "nobody"))
+        assert (refused.status, refused.message) == ("error", "unknown node: nobody")
+    assert _edit(path, "connect", **ends("a", "t")) == ["connect(a.Out, t.Left)"]
+    assert _run(path, P="x", Q="q") == {"Res": ["xp|q"]}
 
 
 SWAPPED = HEAD + textwrap.dedent(

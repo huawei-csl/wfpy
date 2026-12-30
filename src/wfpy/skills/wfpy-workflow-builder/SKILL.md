@@ -21,6 +21,7 @@ real debugging time, each with the evidence for it.
 | Wiring nodes, nesting workflows, building a loop | `wfpy-graph-composition` |
 | Putting an LLM in the graph, or loading a skill into one | `wfpy-agent-nodes` |
 | Making pictures or video: choosing a model, its table, its agent | `wfpy-generation-models` |
+| Running a model wfpy does not know: writing its engine | `wfpy-engine-authoring` |
 | Starting a project, or deciding where a file goes | this file, below |
 
 Read one leaf, not all of them.

@@ -11,6 +11,7 @@ import json
 import os
 import py_compile
 import re
+import shutil
 import subprocess
 import sys
 import wave
@@ -785,7 +786,7 @@ _SILENCE = "job.write_sound(request['outputs'][0], [0.0] * 800, 8000)"
     [
         (_REFUSES, "bad-input", "the text is too long: 80 words at most", True),
         ("raise ValueError('no')", "failed", "engine 'tones' failed: ValueError: no", False),
-        ("sys.exit(3)", "failed", "its code called sys.exit(3)", False),
+        ("sys.exit(3)", "failed", "the engine's code called sys.exit(3)", False),
         ("raise KeyboardInterrupt()", "failed", "KeyboardInterrupt", False),
         # A code of the host's own is not an engine's to give.
         ("raise job.error('released', 'gone')", "failed", "gone", False),
@@ -848,7 +849,8 @@ def test_an_error_of_an_engines_code_says_its_line(
     named = {"function": function} if function else {}
     assert err.value.where == {"file": file, "line": line, **named}, str(err.value)
     # As a firing of a run raises it, too.
-    said = _generation_runtime._with_context(err.value, "say", "tones", "default")
+    table = connectors.ModelTable("tones", engine="tones")
+    said = _generation_runtime._with_context(err.value, "say", table, None, [], "default")
     assert isinstance(said, ModelHostError) and said.where == err.value.where
 
 
@@ -1112,11 +1114,13 @@ def test_a_model_of_listed_files_is_loaded_only_where_they_are(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """The run is refused before it starts and says which are missing and
-    where each goes, as `models needed`, `list --check`, `pull` and the
-    firing do, no host and none of the engine's code asked before the
-    firing; once they are there, the engine is given the model's folder,
-    made of them, with nothing to set."""
+    """The run is refused before it starts and says which are missing, as
+    `models needed`, `list --check` and the firing do, no host and none of
+    the engine's code asked before the firing; once they are there, the
+    engine is given the model's folder, made of them, with nothing to set.
+    Placed there by hand, they are read by the host once, before all that.
+    (Fetching them is `test_engine_pull.py`'s: the address here is not of
+    this machine, so nothing in this test may ask for it.)"""
     folder, cache = tones_project / "engines" / "tones", tmp_path / "cache"
     _engine(folder, CODE, _LISTED)
     workflow = tones_project / "flow.py"
@@ -1124,41 +1128,30 @@ def test_a_model_of_listed_files_is_loaded_only_where_they_are(
     monkeypatch.setenv("WFPY_MODEL_CACHE", str(cache))
     started: list[Any] = []
     monkeypatch.setattr(REGISTRY, "on_start", [*REGISTRY.on_start, started.append])
-    fix = [
-        "This wfpy cannot download them yet, so download them yourself. Their addresses are in "
-        f"{folder / 'engine.toml'}",
-        f"Save each file in {cache / 'files'}. Name it with the sha256 that engine.toml gives "
-        "for it, with no extension.",
-    ]
+    missing = "1 of its 1 files is missing (w.bin), 1 KB"
     with pytest.raises(ModelsMissing) as refused:
         _run(tones_project, tmp_path / "runs")
-    assert str(refused.value).splitlines() == [
-        "this run cannot start. Nothing was downloaded or loaded.",
-        "  The model 'hum' (small) is not on this machine. Agent 'hum' needs it.",
-        "    Detail: 1 of its 1 files is missing (w.bin), 1 KB.",
-        *(f"    {line}" for line in fix),
-        "  Then start the run again.",
-    ]
+    said = str(refused.value)
+    assert f"\n    Detail: {missing}.\n" in said
+    assert "\n    Download it now:           wfpy models pull hum\n" in said
     assert not (tmp_path / "runs").exists()
     status, needed = _wfpy(capsys, "models", "needed", str(workflow), "--json")
     row = json.loads(needed)["needed"][0]
     assert (status, json.loads(needed)["missing"]) == (1, ["hum"])
-    assert {k: row[k] for k in ("state", "pull", "fix", "filesTotal", "bytesTotal")} == {
-        "state": "not-cached", "pull": None, "fix": fix, "filesTotal": 1, "bytesTotal": 3
+    assert {k: row[k] for k in ("state", "reason", "filesTotal", "bytesTotal")} == {
+        "state": "not-cached", "reason": missing, "filesTotal": 1, "bytesTotal": 3
     }  # fmt: skip
+    assert row["pull"][:4] == ["wfpy", "models", "pull", "hum"] and "fix" not in row
     assert row["mayDownload"]["allowed"] is False
-    for argv in (("needed", str(workflow)), ("list", "--check"), ("pull", "hum")):
+    for argv in (("needed", str(workflow)), ("list", "--check")):
         status, said = _wfpy(capsys, "models", *argv)
-        assert status == 1 and "1 of its 1 files is missing (w.bin)" in said
-        assert all(line in said for line in fix), said
+        assert status == 1 and missing in said, said
     assert not started and not (folder / "log.jsonl").exists()
 
     # A run told to go on without the check: the firing says the same.
     with pytest.raises(ModelHostError) as err:
         _run(tones_project, tmp_path / "runs", allow_missing_models=True)
-    assert err.value.code == "not-cached"
-    assert "the model 'small' is not on this machine: 1 of its 1 files is" in str(err.value)
-    assert all(f"\n  {line}" in str(err.value) for line in fix)
+    assert err.value.code == "not-cached" and f"\n  Detail: {missing}." in str(err.value)
     assert "Hugging Face" not in str(err.value) and not _log(folder, "load")
 
     (cache / "files").mkdir(parents=True)
@@ -1166,8 +1159,16 @@ def test_a_model_of_listed_files_is_loaded_only_where_they_are(
     started.clear()
     status, said = _wfpy(capsys, "models", "needed", str(workflow))
     assert status == 0 and "model hum (small), host default, for hum: in the cache" in said
+    assert len(started) == 1
+    started.clear()
     assert _wfpy(capsys, "models", "list", "--check")[0] == 0
-    assert "hum: in the cache already: 1 files" in _wfpy(capsys, "models", "pull", "hum")[1]
+    (made,) = (cache / "tones").iterdir()
+    here = "hum: in the cache already: 1 file, 1 KB, in"
+    assert _wfpy(capsys, "models", "pull", "hum")[1] == f"{here} {made}\n"
+    # Its own folder not made, the files being another model's too: the
+    # folder named is one there is.
+    shutil.rmtree(made)
+    assert _wfpy(capsys, "models", "pull", "hum")[1] == f"{here} {cache / 'files'}\n"
     assert not started
     assert _run(tones_project, tmp_path / "runs")["Sound"]
     given = Path(_log(folder, "load")[0]["request"]["folder"])

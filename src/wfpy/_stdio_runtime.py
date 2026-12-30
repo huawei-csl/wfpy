@@ -1,4 +1,5 @@
-"""A run's output when nobody reads it any more.
+"""A run's output: a line reaches its reader when it is said, and a reader
+that goes changes nothing of the run.
 
 An IDE that closes its window, a `wfpy run x.py | head -1` whose `head` has
 had its line: the pipe that `wfpy run` writes its stdout or stderr to has no
@@ -7,32 +8,43 @@ a firing failed the firing: the firing was lost, a Ctrl-C's stop was no
 longer the stop asked, no trace was written, and the interpreter's own flush
 at exit ended the process with status 120.
 
+A reader that stays has each line as it is said. Python writes a pipe or a
+file a block (8 KiB) at a time: an agent's ``start`` line, or a task's
+``print``, reached an IDE when the block was full or the next flush came,
+which was the end of a firing of minutes.
+
 Two parts, one for each side of the line between wfpy and the program
 around it:
 
 - `say`, the `print` of wfpy's own lines, everywhere a run prints: a line
-  that cannot be written is lost, never the firing it was written in. It is
-  all a library caller of `run()` gets: wfpy does not replace the streams of
-  a process that is not its own.
+  that cannot be written is lost, never the firing it was written in. It
+  flushes its line, whatever the stream. It is all a library caller of
+  `run()` gets: wfpy neither replaces nor sets the streams of a process
+  that is not its own, whose own prints come as that program has them.
 - `status_line`, a line of wfpy's rewritten in place on a terminal (a
   download's progress), which the next write of anyone through `say` or a
   kept stream ends first with a newline, so no other line is written over
   it.
-- `keep_the_streams`, for `wfpy run` alone (the process is the run): the
-  first write that finds its reader gone points the stream's descriptor at
-  the null device, so that this write and every later one succeed, a task's
-  own prints, the bytes the stream still holds and the interpreter's flush
-  at exit included, and a child started after it inherits the null device.
+- `keep_the_streams`, for `wfpy run` alone (the process is the run): each
+  stream is written a line at a time, as on a terminal, so that a task's own
+  ``print`` is delivered as it is made; and the first write that finds its
+  reader gone points the stream's descriptor at the null device, so that
+  this write and every later one succeed, a task's own prints, the bytes the
+  stream still holds and the interpreter's flush at exit included, and a
+  child started after it inherits the null device.
 """
 
 from __future__ import annotations
 
 import _thread
+import contextlib
 import errno
+import functools
 import os
 import shutil
 import sys
-from typing import Any
+import time
+from typing import Any, Callable
 
 #: The errors of a write that say its reader is gone: a pipe or a socket
 #: closed at the other end (EPIPE, ECONNRESET), a terminal hung up (EIO,
@@ -51,21 +63,120 @@ def say(
     sep: str | None = " ",
     end: str | None = "\n",
     file: Any = None,
-    flush: bool = False,
+    flush: bool = True,
 ) -> None:
-    """`print`, for a line of wfpy's own: one that cannot be written is lost.
+    """`print`, for a line of wfpy's own: delivered as it is said, and lost
+    where it cannot be written.
 
     Whatever the stream says (a reader gone, a full disk, a stream closed by
     the program), the run goes on: a line of wfpy's never fails a firing or
-    the end of a run."""
+    the end of a run. A stream of the program's that has no ``flush`` is
+    written all the same."""
     try:
         # The open status line ended and the line written in one hold of
-        # the lock: no status line is written between them.
-        with _status_lock:
+        # the lock: no status line is written between them. Only where one
+        # can be open: a line held back by a reader that does not read keeps
+        # no line of another stream waiting.
+        with _status_lock if _status_line_possible() else contextlib.nullcontext():
             end_status_line()
-            print(*values, sep=sep, end=end, file=file, flush=flush)
+            print(*values, sep=sep, end=end, file=file)
+            now = getattr(sys.stdout if file is None else file, "flush", None)
+            if flush and now is not None:
+                now()
     except (OSError, ValueError):
         pass
+
+
+def flush_stdout() -> None:
+    """Write out what stdout holds: a line not ended yet, or the block of a
+    library caller's pipe."""
+    try:
+        sys.stdout.flush()
+    except (AttributeError, OSError, ValueError):
+        pass
+
+
+#: How long a line of a stop is waited for, and what stdout holds before it:
+#: a reader that has stopped reading holds back the line, never the stop.
+LINE_WAIT_S = 0.2
+#: The longest one sleep of a wait for a write: on a free-threaded Python a
+#: SIGINT that comes just before a sleep does not wake it.
+_POLL_S = 0.05
+
+
+def _begun(write: Callable[[], object]) -> Callable[[float], bool]:
+    """*write* begun on a thread of its own, and the wait for it: called with
+    a number of seconds, whether it was made within them. Where no thread can
+    be started the write is dropped, since made here it would have no bound.
+
+    The wait can be the main thread's, which a Ctrl-C interrupts between any
+    two instructions: it sleeps on a lock that is its own, as
+    `_model_host_client._Wakers.wait_for`, never in a `threading.Thread`'s
+    start or join."""
+    made = _thread.allocate_lock()
+    made.acquire()
+
+    def _write() -> None:
+        try:
+            write()
+        except (OSError, ValueError):
+            pass
+        finally:
+            made.release()
+
+    try:
+        _thread.start_new_thread(_write, ())
+    except RuntimeError:  # "can't start new thread"
+        return lambda seconds: False
+
+    def _wait(seconds: float) -> bool:
+        until = time.monotonic() + seconds
+        while not made.acquire(True, min(_POLL_S, max(0.0, until - time.monotonic()))):
+            if time.monotonic() >= until:
+                return False
+        made.release()
+        return True
+
+    return _wait
+
+
+def within(seconds: float, write: Callable[[], object]) -> bool:
+    """Make a stop's write to a stream on a thread of its own, waited for
+    *seconds* at most; whether it was made by then.
+
+    A reader that has stopped reading (a pager on its first page) is not one
+    that is gone: its pipe fills, a write to it blocks for as long as it
+    likes, and so does every other write and flush of that stream, which
+    wait for the first, a wait in which Python handles no signal. A stop
+    never waits so; past the bound the write is left to its thread, and is
+    made if the reader reads again."""
+    return _begun(write)(seconds)
+
+
+def say_at_a_stop(text: str, end: str = "\n") -> None:
+    """A line of a stop, on stderr, after what stdout holds (a line not ended
+    yet, or a library caller's block), so that in a log of both streams it
+    comes after what the run printed before it. Each of the two is waited
+    for `LINE_WAIT_S` at most: every write of the stop's watcher, and of a
+    cancel it calls, is made by this."""
+    within(LINE_WAIT_S, flush_stdout)
+    within(LINE_WAIT_S, lambda: say(text, end=end, file=sys.stderr))
+
+
+def last_writes(*writes: Callable[[], object], each_s: float, by: float) -> bool:
+    """Make a command's last writes after a stop, in their order, each as
+    `within` makes one: the next begins once it is made, or *each_s* after
+    it began, or at half of the time left (a stream that is not read holds
+    back its own writes, not the other stream's), and all are waited for
+    until *by* (``time.monotonic``) at most. Whether all were made: where one
+    was not, its thread may hold the stream's lock for good, and the
+    interpreter's own end, which flushes the streams, is not to be waited
+    for."""
+    waits = []
+    for write in writes:
+        waits.append(_begun(write))
+        waits[-1](min(each_s, (by - time.monotonic()) / 2))
+    return all([wait(by - time.monotonic()) for wait in waits])
 
 
 def print_writable(text: str) -> None:
@@ -106,6 +217,18 @@ _status_lock = _StatusGuard()
 #: ``print`` writes its text, then its newline): no status line is written
 #: into it (`status_line` leaves that rewrite out).
 _lines_open: set[int] = set()
+
+
+def _status_line_possible() -> bool:
+    """Whether a status line is open, or stdout is where one is written."""
+    if _status_on is not None:
+        return True
+    if isinstance(sys.stdout, _Kept):
+        return sys.stdout.terminal
+    try:
+        return bool(sys.stdout.isatty())
+    except (AttributeError, OSError, ValueError):
+        return False
 
 
 def _raw(stream: Any) -> Any:
@@ -260,7 +383,15 @@ class _KeptBuffer:
             written = self._text._beside_the_status(self._buffer.write, data, ends)
         else:
             written = self._text._kept(self._buffer.write, data)
+        # A line of bytes is delivered as a line of text is: Python's
+        # ``line_buffering`` is the text stream's alone.
+        if b"\n" in (data if isinstance(data, (bytes, bytearray)) else bytes(memoryview(data))):
+            self.flush()
         return size if written is None else int(written)
+
+    def writelines(self, lines: Any) -> None:
+        for line in lines:
+            self.write(line)
 
     def flush(self) -> None:
         self._text._kept(self._buffer.flush)
@@ -273,7 +404,11 @@ def keep_the_streams() -> None:
     """Make `sys.stdout` and `sys.stderr` kept streams, for the rest of the
     process: only where the process is the run (`wfpy run`), since the
     descriptors a kept stream changes are the process's. A stream that is
-    missing, or has no descriptor, is left as it is."""
+    missing, or has no descriptor, is left as it is.
+
+    Each is written a line at a time from then on, whatever it is (a pipe, a
+    file), as Python writes a terminal: `say` flushes wfpy's own lines, and
+    a task's ``print`` is not wfpy's to flush."""
     for name, fd in (("stdout", 1), ("stderr", 2)):
         stream = getattr(sys, name)
         if stream is None or isinstance(stream, _Kept):
@@ -283,4 +418,11 @@ def keep_the_streams() -> None:
                 continue
         except (AttributeError, OSError, ValueError):
             continue
-        setattr(sys, name, _Kept(stream, fd))
+        kept = _Kept(stream, fd)
+        try:
+            # It writes out what the stream holds first: through the kept
+            # stream, for a reader gone already.
+            kept._kept(functools.partial(stream.reconfigure, line_buffering=True))
+        except Exception:  # noqa: BLE001 - the call is the program's stream's
+            pass  # not a text stream of Python's own: written as it is
+        setattr(sys, name, kept)

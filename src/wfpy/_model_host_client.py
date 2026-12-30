@@ -93,6 +93,8 @@ import uuid
 from pathlib import Path
 from typing import IO, Any, Callable, Collection, Iterator
 
+from wfpy._agent_text import AgentText, secret_values
+
 logger = logging.getLogger("wfpy.model_host")
 
 #: The host program, run by its path (``<python> -I <HOST_FILE>``).
@@ -164,12 +166,23 @@ def _pid_namespace() -> str | None:
     return f"{info.st_dev}:{info.st_ino}"
 
 
+def engine_code_said(code: Any) -> str:
+    """What ``wfpy engines check`` and ``wfpy run --verbose`` say of a code of
+    an engine's that wfpy does not have (``engineCode`` in a host's reply);
+    "" where it gave none."""
+    return f"The engine gave the code '{code}', which wfpy does not have." if code else ""
+
+
 class ModelHostError(RuntimeError):
     """A host answered a request with an error (``_model_host.ERROR_CODES``).
     ``lora`` names the LoRA of ``options["loras"]`` an error is of (a LoRA
     not in the cache, or one that does not fit the model), when it is.
     ``where`` says the line of an engine's code that failed, when one did:
-    ``file`` (in the engine's folder), ``line`` and ``function``."""
+    ``file`` (in the engine's folder), ``line`` and ``function``.
+    ``released``: the host unloaded the model for it, and the next firing
+    loads it again. ``engine_code``: the code an engine gave that wfpy does
+    not have, a mistake for whoever writes the engine, which the message
+    leaves out (`code_said`)."""
 
     def __init__(
         self,
@@ -178,11 +191,18 @@ class ModelHostError(RuntimeError):
         *,
         lora: str | None = None,
         where: dict[str, Any] | None = None,
+        released: bool = False,
+        engine_code: str | None = None,
     ) -> None:
         super().__init__(message)
         self.code = code
         self.lora = lora
         self.where = where
+        self.released = released
+        self.engine_code = engine_code
+
+    def code_said(self) -> str:
+        return engine_code_said(self.engine_code)
 
 
 class ModelHostDied(RuntimeError):
@@ -453,6 +473,13 @@ class _Pending:
         #: (`_PROGRESS`), and when it last changed, or the download began.
         self.progress: tuple[Any, ...] = ()
         self.moved_at = 0.0
+        #: What it waited for by that event, and the file: ``saving`` (the
+        #: disk) or ``waiting`` (another wfpy). Said by `_stalled`; neither
+        #: is progress, or a disk that hangs would be waited for for ever. Or
+        #: ``checking``, in a check of files placed by hand, which only reads,
+        #: and ``another-checks`` where another wfpy reads the file. Whether it
+        #: is such a check is last.
+        self.held_up: tuple[str, str, bool] | None = None
 
     def mark(
         self,
@@ -461,10 +488,12 @@ class _Pending:
         done: bool = False,
         interrupted: bool = False,
         progress: tuple[Any, ...] = (),
+        held_up: tuple[str, str, bool] | None = None,
         dry: bool = False,
     ) -> None:
         with self.lock:
             if event == "downloading" and not dry:
+                self.held_up = held_up
                 if not self.downloading or _moved(self.progress, progress):
                     self.moved_at = time.monotonic()
                 self.progress = progress
@@ -522,6 +551,12 @@ class ModelHost:
         #: ``_finish`` has run: the host has ended, its readers with it.
         self._ended_event = _Latch()
         self._stderr_tail: collections.deque[str] = collections.deque(maxlen=STDERR_TAIL)
+        #: The environment the host was given, the variables the requests
+        #: named for a token, and the door each text of the host goes through:
+        #: its log and its errors may quote a value of either.
+        self._env: dict[str, str] = {}
+        self._token_names: frozenset[str] = frozenset()
+        self._text = AgentText()
         #: How many times the log's reader found nothing more to read.
         self._log_idle = 0
         self._readers: list[threading.Thread] = []
@@ -551,6 +586,8 @@ class ModelHost:
         # when it can tell that this process id is one of its own namespace.
         env[PARENT_ENV] = str(os.getpid())
         env[PID_NS_ENV] = _pid_namespace() or ""
+        self._env = env
+        self._hide_the_tokens_of({})
         kwargs: dict[str, Any] = {}
         if os.name == "posix":
             # Its own session: the Ctrl-C a terminal sends to wfpy does not
@@ -605,6 +642,20 @@ class ModelHost:
             self.kill()
             raise
         self.python_version = str(hello.get("python") or "")
+
+    def _hide_the_tokens_of(self, request: dict[str, Any]) -> None:
+        """Have what the host says from now on hold no value of the variables
+        that ``request`` names for a token (``tokenEnv``, a LoRA's too), nor of
+        those whose name says they are secrets."""
+        asks = [request, *(request.get("loras") or [])]
+        named = {str(a["tokenEnv"]) for a in asks if isinstance(a, dict) and a.get("tokenEnv")}
+        if request and named <= self._token_names:
+            return
+        self._token_names |= named
+        # PWD is no password: the folder wfpy runs in, which errors name.
+        env = {name: value for name, value in self._env.items() if name != "PWD"}
+        given = {name: env[name].strip() for name in self._token_names if name in env}
+        self._text = AgentText(secret_values(env, given))
 
     def _hello(self, generations: Generations | None) -> dict[str, Any]:
         limit = f"HELLO_TIMEOUT_S = {HELLO_TIMEOUT_S:g} s"
@@ -929,6 +980,7 @@ class ModelHost:
         """Write request ``rid`` within ``timeout``, which ``limit`` names in
         the message of a host that does not read it."""
         line = json.dumps({**message, "id": rid}, default=str) + "\n"
+        self._hide_the_tokens_of(message)
         loras = message.get("loras")
         if message.get("download") or (
             isinstance(loras, list)
@@ -995,11 +1047,16 @@ class ModelHost:
         if not reply.get("ok"):
             error = reply.get("error") or {}
             lora, where = error.get("lora"), error.get("where")
+            engine_code = error.get("engineCode")
             raise ModelHostError(
                 str(error.get("code") or "failed"),
-                str(error.get("message") or ""),
+                self._text.masked(str(error.get("message") or "")),
                 lora=lora if isinstance(lora, str) else None,
                 where=where if isinstance(where, dict) else None,
+                released=error.get("released") is True,
+                engine_code=(
+                    self._text.masked(engine_code) if isinstance(engine_code, str) else None
+                ),
             )
         return reply
 
@@ -1212,7 +1269,7 @@ class ModelHost:
             "failed",
             f"model host '{self.spec.name}' answered with a line of more than "
             f"{STDOUT_LINE_BYTES:,} bytes, the protocol's limit, which wfpy does not read; "
-            f"it starts: {start}",
+            f"it starts: {self._text.masked(start)}",
         )
         pending.mark(done=True)
 
@@ -1229,9 +1286,15 @@ class ModelHost:
             progress = (
                 tuple(message.get(key) for key in _PROGRESS) if event == "downloading" else ()
             )
+            read, only = message.get("checking"), bool(message.get("checkOnly"))
+            held_up = next(((k, str(message[k]), only) for k in ("saving", "waiting")
+                            if message.get(k)), None)  # fmt: skip
+            if isinstance(read, dict) and (held_up is not None or only):
+                held_up = ("another-checks" if held_up else "checking", str(read.get("name")), only)
             # A dry look (``models needed --sizes``) fetches nothing: no
             # download state, its request bounded as a check.
-            pending.mark(event=event, progress=progress, dry=bool(message.get("dryRun")))
+            pending.mark(event=event, progress=progress, held_up=held_up,
+                         dry=bool(message.get("dryRun")))  # fmt: skip
             if pending.on_event is not None:
                 try:
                     pending.on_event(message)
@@ -1259,7 +1322,7 @@ class ModelHost:
             return list(self._stderr_tail)
 
     def _on_stderr(self, raw: bytes, cut: bool) -> None:
-        line = raw.decode("utf-8", "replace").rstrip()
+        line = self._text.masked(raw.decode("utf-8", "replace").rstrip())
         # Under the guard: the tail is read by another thread when the host
         # dies, and a deque changed while it is read raises.
         with self._guard:
@@ -2226,10 +2289,29 @@ def _stalled(host: ModelHost, rid: int) -> None:
     it answers within the grace. What it fetched is kept, and the next pull
     goes on from it."""
     spec = host.spec
+    limit = spec.limit("download_stall_s")
+    with host._guard:
+        pending = host._pending.get(rid)
+    held_up = pending.held_up if pending is not None else None
+    why = f"the download received nothing for {limit}"
+    if held_up is not None:
+        what, name, _ = held_up
+        why = {
+            "saving": f"the disk did not finish writing {name!r} within {limit}",
+            "checking": f"the disk gave no more of {name!r}, which wfpy was checking, for {limit}",
+            "another-checks": f"another wfpy is checking {name!r}, and read no more of it for "
+            f"{limit}",
+        }.get(what, f"another wfpy is fetching {name!r}, and nothing of it arrived for {limit}")
     ended = _stop(host, rid, spec.cancel_grace_s, spec.limit("cancel_grace_s"))
+    stopped = "" if ended is not None else ", and the host with it"
+    if held_up is not None and held_up[2]:
+        look = "look at that disk" if held_up[0] == "checking" else "let the other finish"
+        raise ModelHostTimeout(
+            f"{why}; the check was stopped{stopped}. A file it read to its end is not read "
+            f"again: {look}, then run the same command again"
+        )
     raise ModelHostTimeout(
-        f"the download received nothing for {spec.limit('download_stall_s')}; it was stopped"
-        + ("" if ended is not None else ", and the host with it")
+        f"{why}; {'it' if held_up is None else 'the download'} was stopped{stopped}"
         + ". The files it completed stay in the cache, with what it had of the files in "
         "flight: pull the model again (wfpy models pull) and the download goes on from them"
     )

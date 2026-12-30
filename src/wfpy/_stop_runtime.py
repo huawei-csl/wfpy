@@ -27,15 +27,19 @@ The second request stops it at once (``hard_stop``): the run's generations
 are cancelled, and the record and the trace are written as they stand (no
 checkpoint: the plan is not between two firings), side by side with what
 follows; every wait of the stop ends within ``STOP_WAITS_S`` of the second
-request, and the main thread's own bound is ``END_S`` past it. Under ``wfpy
-run``, where the process is the run (``the_process_is_the_run``), the model
-hosts are killed through their own path (which removes a download's partial
-files) and, side by side with them, every other process wfpy started that is
-still its descendant gets a SIGTERM, then a SIGKILL; the command then ends
-by SIGINT. A library caller gets ``RunStopped`` at once, naming the firings
-left to their threads: no process is signalled, the hosts are left to the
-registry's rules (they end with the last run of the process), and another
-run of the process keeps its hosts and its generations.
+request, and the main thread's own bound is ``END_S`` past it, ``LATE_S``
+more where what follows the waits has begun; the last writes of ``wfpy run``
+end by the same time (``RunControl.ends_by``). A line of either stop is
+waited for ``LINE_WAIT_S`` at most (``_stdio_runtime.say_at_a_stop``), never
+for a reader that has stopped reading. Under ``wfpy run``, where the
+process is the run (``the_process_is_the_run``), the model hosts are killed
+through their own path (which removes a download's partial files) and, side
+by side with them, every other process wfpy started that is still its
+descendant gets a SIGTERM, then a SIGKILL; the command then ends by SIGINT.
+A library caller gets ``RunStopped`` at once, naming the firings left to
+their threads: no process is signalled, the hosts are left to the registry's
+rules (they end with the last run of the process), and another run of the
+process keeps its hosts and its generations.
 
 Nothing in this module may block the main thread on a lock another thread
 holds, nor signal a process that is not wfpy's descendant: processes are
@@ -58,7 +62,7 @@ import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable
 
-from wfpy._stdio_runtime import say
+from wfpy._stdio_runtime import say_at_a_stop
 
 if TYPE_CHECKING:
     from wfpy._viewer_files import ViewerFiles
@@ -80,8 +84,13 @@ END_S = 0.5
 #: has begun (`RunControl.ending`): no wait, but work a run's threads can
 #: slow, when they keep the interpreter's lock busy (a firing making large
 #: values), past ``END_S``; the ledger's line and the live files are what
-#: it does first.
+#: it does first. All together, `RunControl.ends_by`: under ``wfpy run`` the
+#: process has ended ``STOP_WAITS_S + END_S + LATE_S`` (3.0 s) after the
+#: second request, whatever its reader or its disk does.
 LATE_S = 1.0
+#: What of ``LATE_S`` the main thread leaves the command under ``wfpy run``
+#: for its own last writes (`cli._interrupted`), which end by the same time.
+LAST_WRITES_S = 0.25
 
 #: The interpreter's switch interval during a stop at once under ``wfpy
 #: run``, whose process ends after it (`hard_stop`).
@@ -528,7 +537,9 @@ class RunStopped(KeyboardInterrupt):
     a step of its trace, ``steps`` the last), and ``left_running`` names the
     firings it left to their threads; ``finished`` says the run had ended,
     outputs and record written, before the stop could take hold, and
-    ``outputs`` are its outputs then (``None`` otherwise)."""
+    ``outputs`` are its outputs then (``None`` otherwise). ``ends_by`` is
+    when a stop at once has ended (``time.monotonic``), the last writes of
+    ``wfpy run`` too; ``None`` for a stop that is not at once."""
 
     def __init__(
         self,
@@ -539,6 +550,7 @@ class RunStopped(KeyboardInterrupt):
         steps: int = 0,
         left_running: list[str] | None = None,
         outputs: dict[str, Any] | None = None,
+        ends_by: float | None = None,
         resume_by: str | None = None,
         resumed_from_checkpoint: str | None = None,
     ) -> None:
@@ -560,6 +572,7 @@ class RunStopped(KeyboardInterrupt):
         self.steps = steps
         self.left_running = left
         self.outputs = outputs
+        self.ends_by = ends_by
         #: How the stopped run is resumed, as its record's ``resumeBy`` says
         #: (`_journal_runtime.resume_by`), and the checkpoint it was itself
         #: resumed from (``resumedFromCheckpoint``).
@@ -638,6 +651,11 @@ class RunControl:
         if self.hard_since is None:
             self.hard_since = time.monotonic()
         return self.hard_since + STOP_WAITS_S
+
+    def ends_by(self) -> float:
+        """When a stop at once has ended, all of it: the last writes of
+        ``wfpy run`` too (``RunStopped.ends_by``)."""
+        return self.stop_deadline() + END_S + LATE_S
 
     def claim_record(self, *, by_run: bool) -> bool:
         """Whether the caller writes the run's record: one side only does."""
@@ -866,8 +884,10 @@ def waited(control: RunControl) -> bool:
     """The main thread's wait, until the run's thread and the watcher have
     ended, or a stop at once is done (or past ``STOP_WAITS_S + END_S``,
     whose waits end by ``STOP_WAITS_S``; ``LATE_S`` more where it is doing
-    what follows them): whether it has. Reads plain attributes, sleeps on
+    what follows them, less, under ``wfpy run``, what the command's own last
+    writes have of it): whether it has. Reads plain attributes, sleeps on
     its own waker, takes no other lock."""
+    late_s = LATE_S - (LAST_WRITES_S if control.owns_process else 0.0)
     while True:
         if control.hard_started or control.stop.level >= 2:
             # Bounded from the first look, whether or not the watcher has
@@ -877,7 +897,7 @@ def waited(control: RunControl) -> bool:
             if control.hard_started and control.hard_done:
                 return True
             past = time.monotonic() - control.hard_since - STOP_WAITS_S - END_S
-            if past > 0 and not (control.ending and past < LATE_S):
+            if past > 0 and not (control.ending and past < late_s):
                 return True
             if not control.hard_started and control.done and control.watcher_done:
                 return True
@@ -895,6 +915,7 @@ def outcome(control: RunControl) -> Any:
             at_once=True,
             steps=control.steps,
             left_running=control.left_running,
+            ends_by=control.ends_by(),
             resume_by=control.resume_by,
             resumed_from_checkpoint=control.resumed_from_checkpoint,
         )
@@ -967,17 +988,6 @@ def _watch(control: RunControl) -> None:
             pass
 
 
-def _flush_stdout() -> None:
-    """Write out what stdout holds (a block, unless it is a terminal), so
-    that in a log of both streams each line of the stop on stderr comes
-    after what the run printed before it: called before every such line
-    (`tests/test_run_interrupts.py::test_a_line_of_the_stop_comes_after_what_stdout_held`)."""
-    try:
-        sys.stdout.flush()
-    except (OSError, ValueError):
-        pass
-
-
 #: What each kind of firing is, for the line of the first stop.
 def describe(actor: Any) -> str:
     kind = getattr(actor, "kind", "")
@@ -1003,14 +1013,7 @@ def _say_waiting(firings: list[Firing]) -> None:
     names = ", ".join(f"{f.instance} ({describe(f.actor)})" for f in firings[:6])
     if len(firings) > 6:
         names += f" and {len(firings) - 6} more"
-    # What the run printed before it comes before it in a log of both
-    # streams (stdout is a block, not a line, unless it is a terminal).
-    _flush_stdout()
-    say(
-        f"wfpy: stopping: waiting for {names} to end; press Ctrl-C again to stop at once",
-        file=sys.stderr,
-        flush=True,
-    )
+    say_at_a_stop(f"wfpy: stopping: waiting for {names} to end; press Ctrl-C again to stop at once")
 
 
 # ── A stop at once ───────────────────────────────────────────────────────
@@ -1105,14 +1108,11 @@ def hard_stop(control: RunControl) -> None:
             except Exception:  # noqa: BLE001 - the stop still ends
                 pass
         if not wrote and alive and not (control.run_dir / "run.wf-run.json").is_file():
-            _flush_stdout()  # what the run printed comes before, in a log of both
-            say(
+            say_at_a_stop(
                 f"wfpy: the run's record and trace were not written within {STOP_WAITS_S} s "
                 "(STOP_WAITS_S of a stop at once: a slow disk, or a trace too large to "
                 "write in it): what was not written is left out, nothing half written is "
-                "kept, and the run's journal holds every firing that ended",
-                file=sys.stderr,
-                flush=True,
+                "kept, and the run's journal holds every firing that ended"
             )
 
 
@@ -1141,8 +1141,7 @@ def _start_writing(
 
             if isinstance(exc, WritesGivenUp):
                 return  # past the deadline: `hard_stop` says the writes given up
-            _flush_stdout()  # what the run printed comes before, in a log of both
-            say(f"wfpy: the run's record was not written: {exc}", file=sys.stderr, flush=True)
+            say_at_a_stop(f"wfpy: the run's record was not written: {exc}")
 
     writer = threading.Thread(target=_write, name="wfpy-stop-record", daemon=True)
     try:
@@ -1177,11 +1176,8 @@ def end_the_processes(deadline: float) -> None:
         killer.start()
     term_wait_s = min(TERM_WAIT_S, max(0.0, deadline - time.monotonic() - 0.1))
     if end_descendants(term_wait_s, spare=spared) is None:
-        _flush_stdout()  # what the run printed comes before, in a log of both
-        say(
-            "wfpy: the processes this run started could not be listed: none of them was ended",
-            file=sys.stderr,
-            flush=True,
+        say_at_a_stop(
+            "wfpy: the processes this run started could not be listed: none of them was ended"
         )
     for killer in killers:
         killer.join(max(0.0, deadline - time.monotonic()))

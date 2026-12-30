@@ -17,6 +17,7 @@ from io import StringIO
 from pathlib import Path
 from typing import Any
 
+import libcst as cst
 import pytest
 
 from wfpy import run
@@ -24,6 +25,7 @@ from wfpy._graph_export import export_graph_json
 from wfpy._static_plan import static_graph_document
 from wfpy.cli import _find_workflows, _load_module, main
 from wfpy.partial import build_partial_graph
+from wfpy.rewrite import RewriteEngine, RewriteError
 from wfpy.runner import _build_workflow_graph
 from wfpy.sidecar import _handle_request
 
@@ -424,6 +426,33 @@ def test_an_end_given_with_getattr_is_written_as_that_port(tmp_path: Path) -> No
     assert answer.status == "ok", answer.message
     assert '    connect(getattr(n, "c.d"), "R")\n' in Path(path).read_text(encoding="utf-8")
     assert _ask(path, "connect", **ends).diagnostic["code"] == "duplicate_connection"
+
+
+@pytest.mark.parametrize("op", ["connect", "checkConnection"])
+def test_getattr_of_no_node_is_refused_as_an_unknown_node(tmp_path: Path, op: str) -> None:
+    """The node of `getattr(x, "Out")` is `x`: refused where the workflow
+    binds no `x`, and connected below the line that makes it."""
+    path = _file(
+        tmp_path,
+        """
+        @workflow(inputs={"In": str}, outputs={"R": str})
+        def flow():
+            b = Up()
+            connect("In", b.In)
+            a: Up = Up()
+        """,
+    )
+    before = Path(path).read_text(encoding="utf-8")
+    refused = _ask(path, op, from_expr='getattr(x, "Out")', to_expr="a.In")
+    assert (refused.status, refused.message) == ("error", "unknown node: x")
+    engine = RewriteEngine(path, cst.parse_module(before), before)
+    with pytest.raises(RewriteError, match="unknown node: x"):
+        engine.connect(from_expr='getattr(x, "Out")', to_expr="a.In")
+    assert Path(path).read_text(encoding="utf-8") == before
+    answer = _ask(path, op, from_expr="b.Out", to_expr='getattr(a, "In")')
+    assert (answer.status, (answer.diagnostic or {}).get("warnings")) == ("ok", None)
+    if op == "connect":
+        assert "b.Out -> a.In" in _drawn(_runtime(path))[1]
 
 
 def test_a_name_python_cannot_write_is_no_subtraction(tmp_path: Path) -> None:
