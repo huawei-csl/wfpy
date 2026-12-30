@@ -30,6 +30,7 @@ from wfpy import (
     agent,
     connect,
     guard,
+    if_,
     loop,
     run,
     source,
@@ -1424,7 +1425,7 @@ class TestWiring:
             thread.join(timeout=60)
         assert result == {"Out": [2]}
 
-    def test_a_run_in_which_nothing_fired_writes_no_queue_trace(self, tmp_path):
+    def test_a_run_in_which_nothing_fired_writes_a_trace_of_no_step(self, tmp_path):
         @workflow(inputs={"In": str}, outputs={"Out": str})
         def wf() -> None:
             node = Upper(tag="a")
@@ -1433,7 +1434,67 @@ class TestWiring:
 
         assert run(wf, {}, out_dir=tmp_path, run_id="nothing") == {"Out": None}
         assert (tmp_path / "nothing" / "run.wf-run.json").is_file()
-        assert not (tmp_path / "nothing" / "run.wf-queues.json").exists()
+        trace = json.loads((tmp_path / "nothing" / "run.wf-queues.json").read_text())
+        assert (trace["stepCount"], trace["steps"], trace["leftovers"]) == (0, [], [])
+
+    @pytest.mark.parametrize("where", ["loop", "if", "nested"])
+    def test_what_fires_inside_a_construct_is_no_step_and_is_in_the_journal(self, tmp_path, where):
+        @task
+        class Fails:
+            class Ports:
+                In = Port[str](direction="in")
+
+            @action(consumes={"In": 1})
+            def go(self, value: str) -> None:
+                raise RuntimeError("on purpose")
+
+        def pair(value: Any) -> None:
+            first, second = Upper(tag="a"), Fails()
+            connect(value, first.In)
+            connect(first.Out, second.In)
+
+        @workflow(inputs={"In": int})
+        def child() -> None:
+            pair("In")
+
+        @workflow(inputs={"In": int})
+        def wf() -> None:
+            if where == "loop":
+                items = loop([1, 2])
+                with items:
+                    pair(items.item)
+            elif where == "if":
+                c = if_(True)
+                with c.then:
+                    pair("In")
+            else:
+                c = child()
+                connect("In", c.In)
+
+        inputs = {} if where == "loop" else {"In": 1}
+        with pytest.raises(RuntimeError, match="on purpose"):
+            run(wf, inputs, out_dir=tmp_path, run_id="one")
+        trace = json.loads((tmp_path / "one" / "run.wf-queues.json").read_text())
+        assert (trace["stepCount"], trace["steps"]) == (0, [])
+        assert [left["count"] for left in trace["leftovers"]] == [1]
+        lines = (tmp_path / "one" / "run.wf-journal.jsonl").read_text().splitlines()[1:]
+        assert [json.loads(line)["actor"].split("/")[-1] for line in lines] == ["upper"]
+
+    def test_what_fires_while_a_loop_runs_is_in_no_step(self, tmp_path):
+        @workflow(outputs={"Out": str})
+        def wf() -> None:
+            items, node = loop([1, 2]), Upper(tag="a")
+            with items:
+                inner = Upper(tag="b")
+                connect(items.item, inner.In)
+                connect(inner.Out, node.In)
+            connect(node.Out, "Out")
+
+        run(wf, out_dir=tmp_path, run_id="one")
+        steps = json.loads((tmp_path / "one" / "run.wf-queues.json").read_text())["steps"]
+        fired = [step["actorInstanceName"] for step in steps]
+        # Each item, and the end of the list; `inner` and `node` in none.
+        assert fired == ["items"] * 3
 
     def test_a_task_that_consumes_nothing_does_not_stop(self, tmp_path):
         fired = 0

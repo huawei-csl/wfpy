@@ -232,8 +232,13 @@ are what the engine says:
 - `bytesKept` of a stopped pull's `end` is read from the disk, by `keep`.
 - `bytes` of a pull's `end` is what the engine says it fetched, null where it says
   nothing or fetched nothing.
-- The message of a download that failed ends with a line for the unfinished files
-  that wfpy did not remove, with their paths. It is the `detail` of a run's record.
+- The unfinished files that a download left, and that wfpy did not remove, are said
+  by `left`, the paths of the first three, and `leftCount`, how many there are.
+  Both are there only where it left some, in the event `downloaded` and in the
+  `end` of a pull that is `done`. The message of a download that failed, or that
+  was stopped for `download_stall_s`, ends with a line for them, which is the
+  `detail` of a run's record. At a Ctrl-C the line is on stderr alone: `wfpy: The
+  download left an unfinished file that wfpy did not remove: <path>`.
 
 A LoRA of such an engine is pulled with the model it is for: `wfpy models pull
 --lora ink --model oil`, the `pull` that `models needed` gives. Without `--model`

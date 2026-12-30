@@ -2772,6 +2772,7 @@ def _with_context(
         return failed_firing(exc, instance, name, table, revision, host, source)
     if not isinstance(exc, ModelHostError):
         failure = _reason_first(str(exc), instance, table, revision, loras, host, False)
+        failure = dataclasses.replace(failure, parts=getattr(exc, "parts", {}))
         error: Exception = type(exc)(failure.line())
     else:
         failure = _reason_first(str(exc), instance, table, revision, loras, host, exc.released)
@@ -3065,6 +3066,11 @@ class _DownloadLines:
             # none after it) is said before the end.
             self._say_restarts(event, self._lead("downloading", named))
             self.say(f"{self._lead('downloaded', named)}{download_end_said(event)}")
+            if event.get("left"):
+                from wfpy._model_host import left_said
+
+                lead = f"{self.prefix}: " if self.prefix else "  "
+                self.say(f"{lead}{left_said(event)}")
 
     def _checking(self, event: dict[str, Any], named: str) -> None:
         """An event of a check of files placed by hand, which downloads

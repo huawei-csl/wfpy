@@ -1373,10 +1373,11 @@ The process says each such file before it opens it (an audit hook of Python's, o
 the download, or that a crash left. That is for every end the host sees, and for
 the download's own watch where the host is gone. Where wfpy kills a host that
 does not answer, it removes what the processes hold open then. A file that a
-program or a library in C wrote is not known: where a download fails, those of
-the pattern, written since it began and that no process has open, are said once,
-each with its path, and stay. So is one that could not be removed. `discard` is
-never called by a download that failed: it removes what is kept too.
+program or a library in C wrote is not known: where a download has ended, well
+or not, those of the pattern, written since it began and that no process has
+open, are said once, each with its path, and stay. So is one that could not be
+removed. `discard` is never called by a download that failed: it removes what is
+kept too.
 
 A `fetch` that knows the place only as it runs says it with `job.partials`,
 which returns once the host has it and has told wfpy (the event `partials`).
@@ -1544,7 +1545,7 @@ the contract had not settled is settled here, for pull requests 5 to 7:
 | each output's own time | the fact `ms` of `job.wrote`, given by the engine: only it knows whether one call made several |
 | facts a line of the run prints | names kept for them: `framesMade`, `fps`, `fpsFrom`, `fileFps` in `job.wrote`; `steps`, `vaeTiling`, `framesRule`, `framesAsked`, `adaptersLoaded`, `loras` in `job.record` |
 | `weights_mb` of a very small model | 0 is what the engine said, never a figure wfpy cut |
-| what the download process is sent | the whole request of the contract, and the `partials`: with its host gone, it removes its own unfinished files |
+| what the download process is sent | the whole request of the contract, and the `partials`: with its host gone, it has a process of its own end it and remove its unfinished files, as the host would have |
 | the folder whose bytes are counted | goes: `job.progress` says them |
 | the refusal under `HF_HUB_OFFLINE`, the label of a LoRA in the events, `HF_HUB_DISABLE_PROGRESS_BARS`, `HF_HUB_CACHE` | the driver's. Whether the variable of `token_env` is set is wfpy's to check, for every engine |
 | `inspect` reads the machine | `job.torch_device` there; its refusal is caught by the driver and becomes a `why` |
