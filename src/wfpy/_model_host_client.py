@@ -1106,7 +1106,7 @@ class ModelHost:
                 parts=parts_read(error.get("parts"), self._text.masked),
                 looked=error.get("looked") is True,
             )
-        reply = {name: _masked(each, self._text.masked, name) for name, each in reply.items()}
+        reply = _masked(reply, self._text.masked)
         if pending.rests_on:
             reply["restsOn"] = pending.rests_on
         return reply
@@ -1357,7 +1357,7 @@ class ModelHost:
                          engine=str(message.get("engine") or ""))  # fmt: skip
             if pending.on_event is not None:
                 try:
-                    pending.on_event(_masked(message, self._text.masked, ""))
+                    pending.on_event(_masked(message, self._text.masked))
                 except Exception:  # noqa: BLE001 - a listener does not stop the reader
                     logger.warning(
                         "model host %s: an event listener failed", self.spec.name, exc_info=True
@@ -1473,24 +1473,44 @@ def _callers(skip: int, depth: int) -> list[str]:
     return names
 
 
-#: The fields of a reply and of an event that are wfpy's own names or words of
-#: the protocol, held to them before they are sent; and those it reads as a
-#: path, where they are one.
+#: What is said as it came in a reply or an event: wfpy's own names and words
+#: of the protocol, which it compares, and those it reads as a path, where they
+#: are one; and in each item of a list of the host's. Each in its own place and
+#: no other: an engine may give a fact any name.
 _NAMES = frozenset("agent event id keep key kind partials port".split())
 _PATHS = frozenset("cache file folder notesIn path restsOn".split())
+_ITEMS = {"models": {"key"}, "outputs": {"port", "path"}, "refusals": {"agent", "kind"}}
 
 
-def _masked(said: Any, masked: Callable[[str], str], field: str) -> Any:
-    """What a host answered in ``field``, or said in an event, with no value
-    of a secret in any text of it: an engine's reason, a note and a fact of
-    the record are said again as an error's message is."""
-    if isinstance(said, dict):
-        return {name: _masked(each, masked, name) for name, each in said.items()}
-    if isinstance(said, list):
-        return [_masked(each, masked, field) for each in said]
-    if not isinstance(said, str) or field in _NAMES or (field in _PATHS and os.path.isabs(said)):
-        return said
-    return masked(said)
+def _masked(message: dict[str, Any], masked: Callable[[str], str]) -> dict[str, Any]:
+    """A reply of a host's, or an event, with no value of a secret in any text
+    of it: an engine's reason, a note, and the facts it gives of a model and of
+    what it wrote, by their names too, are said again as an error's message
+    is."""
+
+    def whole(said: Any) -> Any:
+        if isinstance(said, dict):
+            return {whole(name): whole(each) for name, each in said.items()}
+        if isinstance(said, list):
+            return [whole(each) for each in said]
+        return masked(said) if isinstance(said, str) else said
+
+    def of(name: str, said: Any) -> Any:
+        if isinstance(said, list) and name in _PATHS:
+            return [of(name, each) for each in said]
+        if isinstance(said, list) and name in _ITEMS:
+            own = _ITEMS[name]
+            return [
+                {whole(k): of(k, v) if k in own else whole(v) for k, v in each.items()}
+                if isinstance(each, dict)
+                else whole(each)
+                for each in said
+            ]
+        if isinstance(said, str) and (name in _NAMES or name in _PATHS and os.path.isabs(said)):
+            return said
+        return whole(said)
+
+    return {name: of(name, said) for name, said in message.items()}
 
 
 def _exit_status(info: Any) -> int | None:
