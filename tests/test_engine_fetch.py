@@ -10,7 +10,6 @@ stops where a test holds it, at a file the test makes: never for a time."""
 from __future__ import annotations
 
 import contextlib
-import itertools
 import json
 import os
 import re
@@ -819,13 +818,18 @@ def test_a_folder_of_many_files_does_not_hold_the_end_of_a_download(
     """What it left is looked for within a bound: the folder is the engine's
     word, and may hold everything the person has."""
     (tmp_path / "a.part").touch()
+    end = time.monotonic() + 20
+
+    def on(name: str) -> Iterator[str]:
+        while time.monotonic() < end:
+            yield name
+        raise AssertionError("it read on")
 
     def endless(folder: str) -> Iterator[tuple[str, list[str], Iterable[str]]]:
-        if many == "files":
-            yield folder, [], itertools.repeat("a.part")
-        yield folder, [], ["a.part"]
-        while many != "files":
-            yield folder, [], ["b.txt" if many == "others" else "a.part"]
+        yield folder, [], on("a.part") if many == "files" else ["a.part"]
+        if many != "files":
+            for name in on("b.txt" if many == "others" else "a.part"):
+                yield folder, [], [name]
 
     monkeypatch.setattr(host_program.os, "walk", endless)
     late = many.startswith("past")
