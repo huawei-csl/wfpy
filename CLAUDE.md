@@ -268,6 +268,14 @@ Public API is re-exported from `src/wfpy/__init__.py`.
 ## Tests
 
 - `tests/conftest.py` provides env cleanup fixtures and `mock_invoke_agent`.
+- A session's tests have a home of their own (`HOME`, `XDG_CACHE_HOME`,
+  `XDG_CONFIG_HOME`), and no variable that names a cache of the tester's
+  (`HF_HOME`, `HF_HUB_CACHE`, `WFPY_MODEL_CACHE`):
+  `conftest.nothing_in_the_persons_home`, held by
+  `tests/test_the_persons_home.py`. A new variable that moves a cache goes in
+  `conftest._PERSONS`. A child process given an `env` of its own takes `HOME`
+  from `os.environ`, or it reaches the real home, whose Hugging Face cache the
+  stand-in hub refuses. Tests of a real agent take `in_the_persons_home`.
 - `pyproject.toml` keeps only a failed test's `tmp_path` folder, and for one
   session (`tmp_path_retention_policy`, `tmp_path_retention_count`): a run of
   the stop and download tests leaves about 130,000 files there, in a
