@@ -141,6 +141,7 @@ ELSEWHERE = '[models.elsewhere]\nmodel = "org/vega"\nhost = "nowhere"\n'
 
 
 def _needed(monkeypatch: pytest.MonkeyPatch, capsys: Any, *argv: str) -> tuple[int, Any, str]:
+    capsys.readouterr()  # a run before it may have said that it took long
     status = _cli(monkeypatch, "models", "needed", *argv)
     said = capsys.readouterr()
     out = said.out

@@ -14,13 +14,13 @@ import sys as _sys
 from pathlib import Path as _Path
 from typing import Any, Callable
 
-from wfpy._action_keys import keys_by_name, rows_of
+from wfpy._action_keys import keys_by_name, name_in, rows_of
 from wfpy.types import (
     PortDescriptor,
     PortInstance,
     Resource,
     extract_ports,
-    port_side_by_name,
+    port_side,
 )
 
 __all__ = [
@@ -501,7 +501,8 @@ def context(
 def _infer_direction(
     ports: dict[str, PortDescriptor],
 ) -> tuple[dict[str, PortDescriptor], dict[str, PortDescriptor]]:
-    """Split ports into inputs/outputs. 'inout' ports are classified by name heuristics.
+    """Split ports into inputs and outputs, by the direction each declares;
+    one that declares neither by its name (`types.port_side`).
 
     Each is under its name, the word its queues, a payload and a reply have
     for it; ``ports`` is keyed by the attribute, another word where the class
@@ -511,8 +512,7 @@ def _infer_direction(
     outputs: dict[str, PortDescriptor] = {}
     for attr, pd in ports.items():
         name = pd.name or attr
-        side = pd.direction if pd.direction in ("in", "out") else port_side_by_name(name)
-        (inputs if side == "in" else outputs).setdefault(name, pd)
+        (inputs if port_side(name, pd.direction) == "in" else outputs).setdefault(name, pd)
     return inputs, outputs
 
 
@@ -569,31 +569,14 @@ def _collect_actions(cls: type, ports: dict[str, PortDescriptor]) -> list[Action
         sig = inspect.signature(action_method)
         params = [p for p in sig.parameters.values() if p.name != "self"]
         # Build default consumes: one token per input port, matched by param position
-        input_ports_list = [
-            pd
-            for pd in ports.values()
-            if pd.direction in ("in", "inout")
-            and (pd.name or pd.attr_name).lower()
-            not in ("out", "output", "result", "report", "summary")
-        ]
-        consumes: dict[str, int] = {}
-        for i, param in enumerate(params):
-            if i < len(input_ports_list):
-                port_name = input_ports_list[i].name or input_ports_list[i].attr_name
-                consumes[port_name] = 1
+        inputs, outputs = _infer_direction(ports)
+        consumes = {port_name: 1 for port_name, _param in zip(inputs, params)}
 
-        # Produces: if method returns non-None, one token to first output port
-        output_ports_list = [
-            pd
-            for pd in ports.values()
-            if pd.direction in ("out",)
-            or (pd.name or pd.attr_name).lower() in ("out", "output", "result", "report", "summary")
-        ]
+        # Produces: if the method is annotated with a value, one token to each output port
         produces: dict[str, int] = {}
         return_annotation = sig.return_annotation
         if return_annotation is not inspect.Parameter.empty and return_annotation is not None:
-            for op in output_ports_list:
-                produces[op.name or op.attr_name] = 1
+            produces = dict.fromkeys(outputs, 1)
 
         actions.append(
             ActionDef(
@@ -1396,6 +1379,17 @@ def agent(
 # ═══════════════════════════════════════════════════════════════════════════
 
 
+def _ports_by_name(words: list[str], meta: TaskMeta) -> list[str]:
+    """The ports a ``viewer`` annotation gives by `words`, each by the name the
+    graph has for it, by which an editor finds a port of the node. A word is
+    an input's, else an output's; one of no port is given back."""
+    return [
+        named if (named := name_in(word, meta.input_ports)) in meta.input_ports
+        else name_in(word, meta.output_ports)
+        for word in words
+    ]
+
+
 def viewer(
     cls: type | None = None,
     *,
@@ -1431,7 +1425,7 @@ def viewer(
             )
         viewer_annotation: dict[str, Any] = {
             "action": action_name,
-            "inputs": inputs or [],
+            "inputs": _ports_by_name(inputs or [], meta),
         }
         if isinstance(viewType, str) and viewType.strip() != "":
             viewer_annotation["viewType"] = viewType
@@ -1537,10 +1531,10 @@ def streamblocks(
         if isinstance(network, str) and network.strip() != "":
             viewer_annotation["path"] = network
         if inputs:
-            viewer_annotation["inputs"] = list(inputs)
+            viewer_annotation["inputs"] = _ports_by_name(inputs, meta)
         elif facade == "design":
             # Fall back to the outputs, since a design's target is what it made.
-            viewer_annotation["inputs"] = [pd.attr_name for pd in meta.output_ports.values()]
+            viewer_annotation["inputs"] = list(meta.output_ports)
         meta.annotations["viewer"] = viewer_annotation
         return klass
 
@@ -2043,16 +2037,8 @@ def _process_workflow_class(
     if not in_names and not out_names:
         for attr, pd in ports.items():
             name = pd.name or attr
-            if pd.direction == "in":
-                in_names[name] = pd.port_type
-            elif pd.direction == "out":
-                out_names[name] = pd.port_type
-            else:
-                # Heuristic
-                if name.lower() in ("out", "output", "result", "report", "summary"):
-                    out_names[name] = pd.port_type
-                else:
-                    in_names[name] = pd.port_type
+            side = port_side(name, pd.direction)
+            (in_names if side == "in" else out_names)[name] = pd.port_type
 
     wf_def = WorkflowDef(
         name=cls.__name__,

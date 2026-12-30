@@ -2184,6 +2184,7 @@ def invoke_generation(
     revision: Any = None
     progress: Progress | None = None
     loras: list[tuple[LoraTable, float]] = []
+    to_get_it: list[str] = []
     try:
         payload = json.loads(payload_text)
         instance = str(plan_options.get("_wf_instance_path") or payload.get("instance") or "")
@@ -2241,7 +2242,8 @@ def invoke_generation(
             options=options,
         )
 
-        from wfpy._model_host_client import REGISTRY, generate
+        from wfpy._engine_look import found_missing
+        from wfpy._model_host_client import REGISTRY, ModelHostError, generate
 
         _refuse_what_is_held_back(table, loras, resolved.host)
         generations = plan_options.get("_wf_generations")
@@ -2397,6 +2399,9 @@ def invoke_generation(
                 on_load_event=on_load_event,
                 on_released=on_released,
             )
+        except ModelHostError as exc:
+            to_get_it = found_missing(exc, resolved, load, [lora for lora, _ in loras])
+            raise
         finally:
             said.close()
         # The lines of what it made take the place of the line of its steps.
@@ -2512,7 +2517,7 @@ def invoke_generation(
         source = plan_options.get("source_path")
         fetch_to = resolved.host if ours else None
         error = _with_context(
-            exc, instance, table, revision, loras, host_name, source, fetch_to, name
+            exc, instance, table, revision, loras, host_name, source, fetch_to, name, to_get_it
         )
         return "", [], error, debug_meta
     except BaseException:
@@ -2747,12 +2752,14 @@ def _with_context(
     source: Any = None,
     fetch_to: Any = None,
     name: str = "",
+    to_get_it: list[str] | None = None,
 ) -> Exception:
     """The same error, in the words a person reads and in the fields an
     editor reads: both of one `FailedGeneration`, which the error keeps as
     ``failure``. ``fetch_to``: the host whose cache a model or a LoRA that is
     not on this machine goes into, where it is wfpy's to fetch: the ways to
-    have it fetched are said. ``name`` is the agent's ``model=``."""
+    have it fetched are said. ``to_get_it``: what to do where it is its engine's.
+    ``name`` is the agent's ``model=``."""
     from wfpy._model_host_client import (
         ModelHostDied,
         ModelHostError,
@@ -2783,6 +2790,9 @@ def _with_context(
                 else _not_cached(exc, table, revision, fetch_to, source)
             )
             failure = dataclasses.replace(failure, said=said, parts=more, says_which=False)
+        elif to_get_it:
+            why = {"reason": f"{str(failure.said).removesuffix('.')}.", "fix": "\n".join(to_get_it)}
+            failure = dataclasses.replace(failure, said=in_parts([why]))
         error = ModelHostError(
             exc.code, failure.line(), lora=exc.lora, where=exc.where, released=exc.released,
             engine_code=exc.engine_code, parts=exc.parts,
@@ -3380,8 +3390,8 @@ def on_disk(table: ModelTable, host: Any) -> dict[str, Any] | None:
     `check_placed` has them read. Files that are here, of a model that no run
     can load for want of a place for its folder of links
     (``Listed.no_place``), are ``refused``, with ``refusedAtLoad``. None where
-    nothing is said to be needed: an engine that lists no files of the model
-    and does not look itself."""
+    the disk says nothing: an engine that lists no files of the model needs
+    none, or finds them itself (`_engine_look.looks`)."""
     from wfpy import _listed_files
     from wfpy._model_host import listed_missing
 
@@ -3398,9 +3408,7 @@ def on_disk(table: ModelTable, host: Any) -> dict[str, Any] | None:
                         path=model, filesTotal=None, bytesTotal=None)  # fmt: skip
         return said("not-cached", "a folder that does not exist", False)
     if not listed_files(table):
-        if "look" not in engine.data["answers"]:
-            return None
-        return said("unchecked", "only a run that loads the model looks for its files", None)
+        return None
     try:
         store = _store_of(table, host.env)
         found = store.look()

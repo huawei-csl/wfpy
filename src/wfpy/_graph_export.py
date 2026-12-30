@@ -9,7 +9,7 @@ from typing import Any
 from wfpy import _source_text
 from wfpy._workflow_instance import UnresolvedWorkflowInstance
 from wfpy.core import TaskMeta, WorkflowDef, declared_port_exts
-from wfpy.types import Resource, infer_resource_kind, port_side_by_name
+from wfpy.types import Resource, infer_resource_kind, port_side
 
 
 def _instance_type_name(instance: Any) -> str:
@@ -931,8 +931,7 @@ def names_on_both_sides(ports: Iterable[Mapping[str, Any]]) -> frozenset[str]:
 
 
 def _side_of(port: Mapping[str, Any]) -> str:
-    direction = str(port["direction"])
-    return direction if direction in ("in", "out") else port_side_by_name(port["name"])
+    return port_side(port["name"], str(port["direction"]))
 
 
 def port_id(node_id: str, name: str, side: str, both: Collection[str]) -> str:

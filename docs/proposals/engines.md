@@ -418,7 +418,7 @@ nothing from it:
 | Part | Comes with |
 | --- | --- |
 | `fetch`, with `job.partials`, `job.progress` and `job.scratch` | 6 |
-| `look` before a run (`needed`, `list --check`, `needed --sizes`). A run that loads the model asks it today | 6 |
+| `look` with `remote` (`needed --sizes`). `needed`, `list --check`, the check before a run and a load ask it with `remote` false | 6, with `fetch` |
 | `discard`, `search` and `inspect` of an engine | 6 |
 | the driver as an engine of a folder, and an installed package in its place | 5 to 8 |
 
@@ -725,7 +725,7 @@ for another agent.
 | `load` | `load_timeout_s` of the host's table, 900 s |
 | `generate` | the agent's `timeout_ms`, then `cancel_grace_s` |
 | `release` | 10 s. Past it, or where it raises, the model's process is ended |
-| `look` | the load's for a model; 10 s for a LoRA of a loaded model |
+| `look` | in a check, 180 s, or the host's `load_timeout_s` where that is less; at a load, the load's |
 | `fetch` | none, as long as bytes arrive: `download_stall_s` |
 | `search`, `inspect`, `discard` | 180 s |
 
@@ -1162,8 +1162,8 @@ kept once.
   held to the same rules by the same code when it is read.
 - **Whether they are here is said before a run**, from the disk: `wfpy run`
   refuses to start without them, and `models needed`, `list --check` and `pull`
-  say which are missing. An engine with a `look` of its own and no list is said
-  `not checked` there, never that nothing is missing.
+  say which are missing. An engine with a `look` of its own and no list is asked
+  it there (The commands).
 - **The code is `_listed_files.py`**, of the standard library alone: wfpy
   imports it, and the host's processes load it by its path. The host, each
   worker and the download process have one object of it each
@@ -1231,6 +1231,17 @@ It answers one of three things:
   An engine with a `fetch` says `partials` (The download).
 - **It cannot tell.** This refuses nothing, as today: the firing says the rest.
 
+A check before a run and a load ask the same look, hold its answer to this shape
+and say it in the same words. An answer of another shape is a fault of the
+engine, never a yes: a key that is none of these, two of the three answers in
+one, a `why` or an `unknown` that says nothing, a `folder` or a `file` that is no
+path, `files` that are not whole paths, an `unfinished` without its two whole
+numbers, a refusal about an agent that was not asked. The model's process is then
+ended, as after a load that raised. A refusal keeps it, warm for the load.
+
+`files` may be long: they go to wfpy in events before the reply (`looked`), so
+that no line of the protocol is too long for them.
+
 Beside any of them, `refusals`: what a load would refuse of the `asks`, in the
 form `wfpy models needed --json` has today.
 
@@ -1257,12 +1268,40 @@ wfpy's. When a look says yes, wfpy writes in its own cache folder
 (`~/.cache/wfpy/ready/`):
 
 - what was asked: the engine's folder and the times of its files (but
-  any `__pycache__`), the table without `token_env`, the
+  any `__pycache__`), the model and its `kind`, the table without `token_env`, the
   host's Python, the variables of `cache_env`;
-- the size of each path in `files`, where it links to, and the hash of those up
-  to 64 KB;
-- apart from these, which asks were answered with no refusal: of each its
-  `kind`, its inputs and the options of `look_reads`, and nothing else of it.
+- the size, times and inode of each path in `files`. One that changed since is
+  noticed, its rights changed or its old time put back included. The number of the
+  disk is not in a note, since it changes from one machine to another and at each
+  mount;
+- apart from these, which asks were answered with no refusal: of each its inputs
+  and the options of `look_reads`, and nothing else of it.
+
+A note holds for the question that was asked and by the files that its look named.
+A picture and a video of one model are two questions with a note each, and so is
+`list --check`, which asks for no agent where the engine makes more than one kind.
+
+The folder follows `XDG_CACHE_HOME` of wfpy's own environment. Where neither
+that nor `HOME` is a whole path, nobody says which folder is the person's: no
+note is kept, rather than one in the project. What was asked is kept as a hash,
+since a table and an environment may hold what is nobody's to read. Nothing is
+noted, and the look is asked each time, where wfpy could not hold the note to
+the disk:
+
+- the look named no `files`, or one that is no file;
+- one of them changed after the look began, or so little before it that a change
+  after it could have the same time (on a disk that keeps whole seconds, two
+  seconds);
+- the engine's folder or the model has more than 5,000 files. The commands then
+  say how many the look named.
+
+A note that cannot be read or written costs one more look and is no error.
+
+**A note goes where the model is found not to be here**, whoever finds it: a look
+of a check, the look of a load, what it refuses there included, and a `load` or a
+`generate` that says `not-cached`. All the notes of the model go, of each kind. So
+where a file is gone that the look read and did not name, one run fails at that
+agent, and the next is refused before it starts.
 
 Later, wfpy holds the note to the disk with the standard library. Two questions
 are kept apart:
@@ -1270,7 +1309,8 @@ are kept apart:
 - **Is the model here?** Yes, if the first two hold.
 - **Does it suit these agents?** Yes, if each ask was answered before. If one is
   new, a host is started and the look is given the noted `folder`: it answers
-  the refusals and looks for nothing.
+  the refusals of the new asks and names its files again. The note then rests on
+  the files of both answers. One that names none is not noted.
 
 A refusal is never noted. What an edit of an agent costs at the next run:
 
@@ -1605,7 +1645,7 @@ it:
 | Left | Today | Goes with |
 | --- | --- | --- |
 | LoRAs of an engine that is a folder | `needed` gives no command to fetch one (`pull` is null) | 6, with `fetch` |
-| engines with a `look` or a `fetch` of their own | `needed` and `list --check` say `not checked`, and `models pull` says that this wfpy cannot fetch for them yet | 6, with the asks |
+| engines with a `fetch` of their own | `needed`, `list --check` and a run ask their `look`, and `models pull` says that this wfpy cannot fetch for them yet | 6, with `fetch` |
 | `models search` and `inspect` of an engine | they say only that this wfpy cannot do it yet, or read its model's name as a hub's | 6 |
 | an agent that both the engine and the model's class refuse | a run says the engine's refusal alone, and `needed --sizes` says both: the class is the look's to know | 6 |
 | a real download by a run | tested with a server on this machine. `wfpy models pull` fetched MMAudio's seven files for real, stopped once and gone on with, by the same path | 7, in its check of the real model |
