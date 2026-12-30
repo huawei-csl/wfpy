@@ -1,5 +1,6 @@
 """The one reading of a port's declared type (`wfpy._port_types`): the form
-each way of writing a type gives, and which values a port of it takes."""
+each way of writing a type gives, which values a port of it takes, and which
+ports may be connected."""
 
 from __future__ import annotations
 
@@ -10,6 +11,7 @@ import decimal
 import enum
 import fractions
 import inspect
+import numbers
 import pathlib
 import sys
 import types
@@ -28,6 +30,8 @@ from wfpy._port_types import (
     UNION,
     UNREAD,
     Form,
+    feeds,
+    known_type,
     read,
     same_class,
     takes,
@@ -80,6 +84,14 @@ Doc = NewType("Doc", File)
 
 
 class Box(typing.Generic[T]):
+    pass
+
+
+class TextBox(Box[str], typing.Generic[T]):
+    pass
+
+
+class Named(list[str], typing.Generic[T]):
     pass
 
 
@@ -401,3 +413,143 @@ def test_a_class_loaded_twice_is_one_class(
         return Local
 
     assert not same_class(made(), made())  # two classes, one written place
+
+
+A_FOLDER = Resource(kind="folder")
+
+#: Two types that go together, the source first.
+FEEDS: dict[str, tuple[Any, Any]] = {
+    "one type": (int, int),
+    "no type on the one side": (None, int),
+    "no type on the other": (int, any),
+    "a type that is not known": ("Unknown", int),
+    "an int into a float": (int, float),
+    "an int into a complex": (int, complex),
+    "a fraction into a float": (fractions.Fraction, float),
+    "an enum of ints into an int": (Level, int),
+    "a class into its base": (LastBatch, Batch),
+    "a class into one made from it": (Batch, LastBatch),
+    "a new type into its base": (UserId, int),
+    "a union by one member": (Union[int, str], str),
+    "into a union, by one member": (int, Union[str, float]),
+    "two unions that share a member": (Union[int, str], Union[str, bytes]),
+    "an optional": (Optional[int], int),
+    "a literal into its class": (Literal["a", 3], str),
+    "a class into a literal": (str, Literal["a"]),
+    "None into None": (type(None), type(None)),
+    "None into any value": (type(None), Any),
+    "None into an optional": (type(None), Optional[int]),
+    "a bytearray into bytes": (bytearray, bytes),
+    "a list that does not say its items": (list, list[int]),
+    "a list into one that does not say its items": (list[int], list),
+    "lists of an int and of a float": (list[int], list[float]),
+    "a list of anything": (list[Any], list[int]),
+    "a list into a sequence": (list[int], typing.Sequence[int]),
+    "a list class of a person's": (Rows, list),
+    "a generic made from another": (TextBox[int], Box[str]),
+    "a generic list of a person's": (Named[int], list[str]),
+    "a tuple of any length": (tuple[int, ...], tuple[int, int, int]),
+    "a dict into a mapping": (dict[str, int], typing.Mapping[str, int]),
+    "a dict into the keys it gives": (dict[str, int], typing.Iterable[str]),
+    "a Map and a dict": (Map, dict[str, int]),
+    "a dict and a Map": (dict, Map),
+    "a typed dict into a dict": (Settings, dict),
+    "a named tuple into a tuple": (Point, tuple),
+    "a file into a file": (File, File),
+    "a file into one of an extension": (File, File(ext=".md")),
+    "a file into a resource that does not say": (File, Resource),
+    "a file into a text": (File, str),
+    "a file into a path": (File, pathlib.Path),
+    "a path into a file": (pathlib.Path, File),
+    "a path into a text": (pathlib.Path, str),
+    "a folder into a folder": (A_FOLDER, File(kind="dir")),
+    "a list of files into one of texts": (list[File], list[str]),
+    # An extension is its port's: `_connection_rules.refusal` holds it.
+    "two extensions": (File(ext=".md"), File(ext=".txt")),
+}
+
+#: Two types that do not.
+FEEDS_NOT: dict[str, tuple[Any, Any]] = {
+    "an int into a text": (int, str),
+    "a text into an int": (str, int),
+    "a float into an int": (float, int),
+    "a bool into an int": (bool, int),
+    "a bool into a float": (bool, float),
+    "an int into a bool": (int, bool),
+    "a decimal into a float": (decimal.Decimal, float),
+    "two classes": (Batch, Box),
+    "two unions that share None alone": (Optional[int], Optional[str]),
+    "None into an int": (type(None), int),
+    "a literal into another class": (Literal["a"], int),
+    "a literal of a bool into an int": (Literal[True], int),
+    "bytes into a text": (bytes, str),
+    "a list into a tuple": (list, tuple),
+    "a list into an item": (list[int], int),
+    "lists of an int and of a text": (list[int], list[str]),
+    "dicts of an int and of a text": (dict[str, int], dict[str, str]),
+    "tuples of two lengths": (tuple[int, int], tuple[int, int, int]),
+    "tuples of two orders": (tuple[int, str], tuple[str, int]),
+    "tuples of any length": (tuple[int, ...], tuple[str, ...]),
+    "a generic class of two types": (Box[int], Box[str]),
+    "a text into a file": (str, File),
+    "a text into a path": (str, pathlib.Path),
+    "an int into a file": (int, File),
+    "a file into an int": (File, int),
+    "a file into a list of files": (File, list[File]),
+    "a folder into a file": (A_FOLDER, File),
+    "a file into a folder": (File, A_FOLDER),
+    "an address into a file": (Resource(kind="url"), File(ext=".md")),
+    "a list of texts into one of files": (list[str], list[File]),
+}
+
+
+@pytest.mark.parametrize("name", FEEDS)
+def test_two_ports_whose_types_go_together(name: str) -> None:
+    source, target = FEEDS[name]
+    assert feeds(read(source), read(target))
+
+
+@pytest.mark.parametrize("name", FEEDS_NOT)
+def test_two_ports_whose_types_do_not(name: str) -> None:
+    source, target = FEEDS_NOT[name]
+    assert not feeds(read(source), read(target))
+
+
+def test_a_connection_is_not_refused_for_a_value_both_ports_take() -> None:
+    """The rule of a connection forbids nothing the rule of a firing would
+    let through, but ``None``, a text or a path that a port of files takes, and
+    a whole number on a port of floats, which goes into no port of ints."""
+    aside = (str, pathlib.Path, type(None))
+    values = [value for _, taken, _ in TAKES.values() for value in taken]
+    forms = {name: read(declared) for name, (declared, _, _) in TAKES.items()}
+    for source, one in forms.items():
+        for target, other in forms.items():
+            both = [v for v in values if takes(one, v) and takes(other, v)]
+            both = [v for v in both if type(v) not in aside]
+            if source in ("float", "complex"):
+                both = [v for v in both if not isinstance(v, (float, numbers.Rational))]
+            assert feeds(one, other) or not both, (source, target, both)
+
+
+def test_a_class_loaded_twice_feeds_itself() -> None:
+    loaded = [type("Batch", (), {"__module__": "flow"}) for _ in range(2)]
+    assert feeds(read(loaded[0]), read(loaded[1]))
+    made = type("LastBatch", (loaded[1],), {"__module__": "flow"})
+    assert feeds(read(made), read(loaded[0])) and feeds(read(loaded[0]), read(made))
+
+
+def test_a_class_that_cannot_say_what_it_is_feeds_every_port() -> None:
+    class RaisesWhenAsked(type):
+        def __subclasscheck__(cls, other: type) -> bool:
+            raise RuntimeError("asked")
+
+    class Unasked(metaclass=RaisesWhenAsked):
+        pass
+
+    assert feeds(read(Unasked), read(int)) and feeds(read(int), read(Unasked))
+
+
+def test_the_name_of_a_type_wfpy_knows() -> None:
+    assert known_type("typing.Any") is Any and known_type("File") is File
+    with pytest.raises(LookupError):
+        known_type("Batch")

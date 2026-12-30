@@ -1,8 +1,9 @@
 """What the type a port declares stands for, read once for every rule that asks.
 
-``read(declared)`` gives a `Form`, and ``takes(form, value)`` whether a port of
-that type takes a value: the rule of a firing. A rule about two ports compares
-two forms.
+``read(declared)`` gives a `Form`, ``takes(form, value)`` whether a port of
+that type takes a value, the rule of a firing, and ``feeds(source, target)``
+whether a port of the one type may be connected to one of the other, the rule
+of a connection.
 
 A type is read, never guessed. What this module does not know (a protocol, a
 name written as text that nothing here gives, a special form of ``typing`` with
@@ -126,7 +127,7 @@ def read(declared: Any, *, ext: str = "", names: Names | None = None) -> Form:
     be read is `UNREAD`."""
     if declared is None:
         return Form(OPEN, "Any")  # a port that declares no type
-    form = _read(declared, names or _plain_name, 0)
+    form = _read(declared, names or known_type, 0)
     if ext and form.kind == RESOURCE and form.ext != ext:
         form = dataclasses.replace(form, ext=ext)
     return form
@@ -284,7 +285,10 @@ def _known_names() -> dict[str, Any]:
 _KNOWN_NAMES = _known_names()
 
 
-def _plain_name(name: str) -> Any:
+def known_type(name: str) -> Any:
+    """What a name of Python's own types, of ``typing``'s or of wfpy's stands
+    for, written alone or after its module (``File``, ``typing.Any``). Raises
+    `LookupError` for any other."""
     return _KNOWN_NAMES[name]
 
 
@@ -437,3 +441,92 @@ def same_class(one: type, other: type) -> bool:
 def _file_of(cls: type) -> str | None:
     file = getattr(sys.modules.get(cls.__module__), "__file__", None)
     return os.path.realpath(file) if isinstance(file, str) else None
+
+
+# --- the rule of a connection --------------------------------------------------
+
+
+def feeds(source: Form, target: Form) -> bool:
+    """Whether a port of type ``source`` may be connected to one of type
+    ``target``.
+
+    A type that says nothing goes with every other. A class goes with its
+    bases and with what is made from it, and an ``int`` with a ``float``, but a
+    ``float`` not with an ``int``, nor a ``bool`` with a number (`takes`). A
+    union goes by one of its members, ``None`` aside, and a literal by the
+    class of its values. ``list`` goes with ``list[int]``, and ``list[int]``
+    not with ``list[str]``. A file does not go with a folder. A ``File`` or a
+    ``Path`` goes with a text, which is what it is when it arrives; a text goes
+    with no ``File``, since it may be any text. An extension is the port's own,
+    and not asked here (`_connection_rules.refusal`). Never raises."""
+    if source.is_open or target.is_open:
+        return True
+    if NONE in (source.kind, target.kind):
+        return all(any(one.kind == NONE for one in form.members()) for form in (source, target))
+    return any(_feeds(one, other) for one in _values_of(source) for other in _values_of(target))
+
+
+def _values_of(form: Form) -> tuple[Form, ...]:
+    """A union's members but ``None``, and of a literal the classes of its
+    values."""
+    found: list[Form] = []
+    for one in form.members():
+        if one.kind == LITERAL:
+            found.extend(_class(type(value), []) for value in one.values)
+        elif one.kind != NONE:
+            found.append(one)
+    return tuple(found)
+
+
+def _feeds(source: Form, target: Form) -> bool:
+    """`feeds` of one member of each."""
+    if source.kind == target.kind == RESOURCE:
+        return "" in (source.place, target.place) or source.place == target.place
+    if target.kind == RESOURCE:
+        return _is_kind_of(pathlib.Path, source.cls)
+    if source.kind == RESOURCE:
+        return _is_kind_of(str, target.cls) or _is_kind_of(pathlib.Path, target.cls)
+    one, other = (dict if form.cls is Map else form.cls for form in (source, target))
+    if one in _NUMBERS and other in _NUMBERS:
+        return _NUMBERS.index(one) <= _NUMBERS.index(other)
+    if bool in (one, other) and (one in _NUMBERS or other in _NUMBERS):
+        return False
+    if not (_is_kind_of(one, other) or _is_kind_of(other, one)):
+        return False
+    return _items_feed(source, target)
+
+
+#: Python's numbers, each of which goes with those after it.
+_NUMBERS = (int, float, complex)
+
+
+def _is_kind_of(cls: Any, base: Any) -> bool:
+    """Whether a value of ``cls`` is one of ``base``; True where a class cannot
+    say."""
+    try:
+        if base in _NUMBERS and cls is not bool:
+            number = {int: numbers.Integral, float: numbers.Real, complex: numbers.Complex}[base]
+            return issubclass(cls, number)
+        if base is bytes and cls in (bytearray, memoryview):
+            return True  # as `takes` has it
+        return issubclass(cls, base) or any(same_class(one, base) for one in cls.__mro__)
+    except Exception:  # a class that answers for its subclasses, and could not
+        return True
+
+
+def _items_feed(source: Form, target: Form) -> bool:
+    """`feeds` of what two containers, or two generics, hold, where both say it."""
+    if not source.items or not target.items:
+        return True
+    if source.cls is not target.cls and not (_is_pythons(source.cls) and _is_pythons(target.cls)):
+        return True  # what a person's generic is given need not be what its base holds
+    if source.any_length or target.any_length:
+        return all(feeds(one, other) for one in source.items for other in target.items)
+    if len(source.items) != len(target.items):
+        # Two tuples of two lengths; else a dict beside its keys, and the like.
+        return not (source.cls is tuple and target.cls is tuple)
+    return all(map(feeds, source.items, target.items))
+
+
+def _is_pythons(cls: type) -> bool:
+    return cls.__module__ in ("builtins", "collections", "collections.abc")
