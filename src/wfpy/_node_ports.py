@@ -880,8 +880,7 @@ class _Reader:
             return [*given, *put], True
         if _is_workflow(scope):
             # A class, which the workflow makes a node of, may be given to it.
-            values = [param.default] if param.default is not None else []
-            return [*given, *put, *values], _is_of_a_value(param)
+            return [*given, *put], _is_of_a_value(param)
         values, every = self._given_by_callers(scope, param)
         return [*given, *put, *values], every
 
