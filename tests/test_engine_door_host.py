@@ -358,7 +358,7 @@ _LOOKS = 'answers = ["look"]\n' + DATA
             _LOOKS,
             "def look(request, job): return {'refusals': [{'code': 'nope'}]}",
             "bad-options",
-            "the engine 'tones' does not take this model, and does not say why",
+            "The engine 'tones' does not take this model, and does not say why.",
         ),
         (
             _LOOKS,

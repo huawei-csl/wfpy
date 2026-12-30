@@ -1256,11 +1256,12 @@ A note holds for the question that was asked and by the files that its look name
 A picture and a video of one model are two questions with a note each, and so is
 `list --check`, which asks for no agent where the engine makes more than one kind.
 
-The folder follows `XDG_CACHE_HOME` of wfpy's own environment. Where neither that nor `HOME` is a whole path,
-nobody says which folder is the person's: no note is kept, rather than one in the
-project. What was asked is kept as a hash, since a table and an environment may
-hold what is nobody's to read. Nothing is noted, and the look is asked each time,
-where wfpy could not hold the note to the disk:
+The folder follows `XDG_CACHE_HOME` of wfpy's own environment. Where neither
+that nor `HOME` is a whole path, nobody says which folder is the person's: no
+note is kept, rather than one in the project. What was asked is kept as a hash,
+since a table and an environment may hold what is nobody's to read. Nothing is
+noted, and the look is asked each time, where wfpy could not hold the note to
+the disk:
 
 - the look named no `files`, or one that is no file;
 - one of them changed after the look began;

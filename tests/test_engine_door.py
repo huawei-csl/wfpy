@@ -1358,7 +1358,7 @@ def test_a_revision_reaches_the_engine_and_is_in_the_models_key(
     looks = """
 def look(request, job):
     log("look", request=request)
-    return {"ready": True}
+    return {}
 """
     data = 'answers = ["look"]\n' + DATA + "[table]\nrevision = {}\nvariant = {}\ntoken_env = {}\n"
     data += "[options]\nrevision = {}\nvariant = {}\n"
