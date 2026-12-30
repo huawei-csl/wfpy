@@ -1264,7 +1264,9 @@ noted, and the look is asked each time, where wfpy could not hold the note to
 the disk:
 
 - the look named no `files`, or one that is no file;
-- one of them changed after the look began;
+- one of them changed after the look began, or so little before it that a change
+  after it could have the same time (on a disk that keeps whole seconds, two
+  seconds);
 - the engine's folder or the model has more than 5,000 files. The commands then
   say how many the look named.
 

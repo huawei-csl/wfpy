@@ -42,6 +42,9 @@ VERSION = 1
 #: The most files wfpy holds a note to, of the engine's folder and of the
 #: model. An engine or a model of more has no note, and is looked for each time.
 MOST_FILES = MOST_LOOKED_FILES
+#: How many seconds pass before a file system that keeps whole seconds alone
+#: (FAT: two) gives a file that is changed again another time.
+COARSE_S = 2
 #: The most asks a note keeps, the last ones.
 MOST_ASKS = 200
 
@@ -268,15 +271,19 @@ def _facts(path: str, since: float | None = None) -> list[Any] | None:
     """What a file is known by: its size, times and inode, as those of the
     files an engine lists (`_listed_files`), behind any link. The number of its
     disk is left out, since it changes at each mount. None where it is no file,
-    or changed at ``since`` or later."""
+    or changed at ``since`` or later, or so little before it that a change after
+    it could have the same time: that file could not be told from this one."""
     try:
         if not os.path.isabs(path):
             return None
         at = os.stat(path)
         if not stat.S_ISREG(at.st_mode):
             return None
-        if since is not None and max(at.st_ctime, os.lstat(path).st_ctime) >= since:
-            return None
+        if since is not None:
+            changed = max(at.st_ctime_ns, os.lstat(path).st_ctime_ns)
+            whole = changed % 1_000_000_000 == 0
+            if changed / 1e9 + (COARSE_S if whole else 0) >= since:
+                return None
     except (OSError, ValueError):
         return None
     return [at.st_size, at.st_mtime_ns, at.st_ctime_ns, at.st_ino]

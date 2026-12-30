@@ -8,6 +8,7 @@ import json
 import os
 import shutil
 import time
+import types
 from pathlib import Path
 from typing import Any, Callable
 
@@ -319,6 +320,41 @@ def test_a_file_that_changed_while_the_look_read_it_is_not_noted(place: Place) -
     asked, answer = place.asked(), place.answer()
     assert not _ready_notes.write(asked, answer, [ASK], READS, place.environ, before)
     assert place.read() is None
+
+
+@pytest.mark.parametrize("grain", [1, 2])
+def test_a_file_as_young_as_its_disks_clock_is_not_noted(
+    place: Place, monkeypatch: pytest.MonkeyPatch, grain: int
+) -> None:
+    """On a disk that keeps whole seconds a file can change twice with one
+    time. A note says that a file is as it was, so none is written while a
+    change could still go unseen (as git does not trust its index of a file as
+    young as it)."""
+    clock = 1_700_000_001.5
+    changed: dict[str, float] = {}
+    real = os.stat
+
+    def stat(path: Any, **more: Any) -> Any:
+        at = real(path, **more)
+        when = int(changed.get(str(path), 1_600_000_000) // grain * grain)
+        its = {name: getattr(at, name) for name in ("st_mode", "st_size", "st_ino", "st_dev")}
+        return types.SimpleNamespace(**its, st_mtime_ns=when * 10**9, st_ctime_ns=when * 10**9)
+
+    def written(since: float) -> bool:
+        with monkeypatch.context() as patched:
+            patched.setattr(os, "stat", stat)
+            patched.setattr(os, "lstat", stat)
+            return _ready_notes.write(
+                asked, place.answer(), [ASK], READS, place.environ, since
+            )
+
+    asked = place.asked()
+    assert written(clock)
+    changed[str(place.plain)] = clock
+    looks = [clock + tenths / 10 for tenths in range(40)]
+    noted = [look for look in looks if written(look)]
+    # A change after a look that was noted has another time than this one's.
+    assert noted and all(look // grain > clock // grain for look in noted)
 
 
 def test_an_engine_of_too_many_files_has_no_note(

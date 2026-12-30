@@ -13,6 +13,7 @@ import itertools
 import json
 import os
 import shutil
+import sys
 import time
 from pathlib import Path
 from typing import Any
@@ -59,7 +60,8 @@ class Project:
     def __init__(self, base: Path) -> None:
         self.base, self.folder = base, base / "project"
         self.engine = self.folder / "engines" / "paint"
-        shutil.copytree(_engines.fake().folder, self.engine)
+        no_bytecode = shutil.ignore_patterns("__pycache__")
+        shutil.copytree(_engines.fake().folder, self.engine, ignore=no_bytecode)
         self.home = base / "paint"
         self.home.mkdir()
         (self.home / "version").write_text("v1")
@@ -96,16 +98,20 @@ class Project:
         body = [f"{name} = {name.capitalize()}()" for name in names]
         body += [f"connect('In{name}', {name}.Text)" for name in names]
         body += [f"connect({name}.Picture, 'Out{name}')" for name in names]
-        file = self.folder / "flow.py"
-        file.write_text(
-            _FLOW
-            % (
-                classes,
-                ", ".join(f"'In{name}': str" for name in names),
-                ", ".join(f"'Out{name}': File(ext='.png')" for name in names),
-                "\n    ".join(body),
-            )
+        return self.flow(
+            classes,
+            ", ".join(f"'In{name}': str" for name in names),
+            ", ".join(f"'Out{name}': File(ext='.png')" for name in names),
+            "\n    ".join(body),
         )
+
+    def flow(self, *parts: str) -> Path:
+        """Write the workflow, and remove what Python compiled of the one
+        before it: where both are written within one second and are of one
+        size, Python takes the old one for the new."""
+        file = self.folder / "flow.py"
+        file.write_text(_FLOW % parts)
+        Path(importlib.util.cache_from_source(str(file))).unlink(missing_ok=True)
         return file
 
     def run(self, *fires: str, **more: Any) -> Any:
@@ -367,7 +373,7 @@ def _film(project: Project, *, picture: bool) -> None:
         classes += _AGENT % ("oil", {}, "Oil")
         outs += ", 'Out': File(ext='.png')"
         body += "\n    oil = Oil()\n    connect('In', oil.Text)\n    connect(oil.Picture, 'Out')"
-    (project.folder / "flow.py").write_text(_FLOW % (classes, "'In': str", outs, body))
+    project.flow(classes, "'In': str", outs, body)
 
 
 def test_an_answer_for_a_picture_is_none_for_a_video(
@@ -440,11 +446,50 @@ def test_no_note_is_kept_where_nobody_says_the_persons_folder(
     (project.folder / "pyproject.toml").write_text("")
     monkeypatch.delenv("XDG_CACHE_HOME")
     monkeypatch.setenv("HOME", "home")
-    before = sorted(project.folder.rglob("*"))
+
+    def there() -> list[Path]:
+        """But for what Python compiles of ``flow.py``, as of any module."""
+        compiled = project.folder / "__pycache__"
+        found = project.folder.rglob("*")
+        return sorted(path for path in found if compiled not in (path, path.parent))
+
+    before = there()
     for _ in range(2):
         status, said = _wfpy(capsys, "models", "needed", "flow.py")
         assert status == 0 and "for oil: in the cache\n" in said and len(project.looks()) == 1
-    assert sorted(project.folder.rglob("*")) == before
+    assert there() == before
+
+
+def test_no_process_leaves_bytecode_in_an_engines_folder(
+    project: Project, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Nor in wfpy's own: a Python that may write it, as a person's does."""
+    monkeypatch.setattr(sys, "dont_write_bytecode", False)
+    monkeypatch.delenv("PYTHONDONTWRITEBYTECODE", raising=False)
+    (project.engine / "inner.py").write_text("ONE = 1\n")
+    project.does("from . import inner", "return here")
+    _needed(capsys)
+    project.run("oil")
+    assert list(project.folder.glob("__pycache__/flow.*.pyc"))  # it may, and does of the workflow
+    for folder in (project.engine, Path(_engines.fake().folder)):
+        assert not list(folder.rglob("*.pyc")), folder
+
+
+def test_a_workflow_written_twice_in_one_second_is_the_new_one(
+    project: Project, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The rows' own (`Project.flow`): Python runs what it compiled of a file
+    for as long as the file has the same second and the same size."""
+    monkeypatch.setattr(sys, "dont_write_bytecode", False)
+    file, second = project.folder / "flow.py", 1_700_000_000
+    os.utime(file, (second, second))
+    _needed(capsys)
+    size = file.stat().st_size
+    _film(project, picture=False)
+    os.utime(file, (second, second))
+    assert file.stat().st_size == size
+    _needed(capsys)
+    assert [asked["kind"] for asked in project.looks()] == ["image", "video"]
 
 
 # ── A load that finds it is not here ────────────────────────────────────
