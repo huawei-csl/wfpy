@@ -1344,10 +1344,18 @@ def _static_schedule(index: Any, chain: list[tuple[Any, ast.ClassDef]]) -> _Sche
     """The schedule of a class; None where it has none, and False where the
     source does not tell it: its body does more than give names values that are
     written out, or the class or its module does something else with it."""
+    from wfpy._agent_source import _facts
+
     for file in dict.fromkeys(file for file, _klass in chain):
-        for part in ast.walk(index.tree(file)):
-            if isinstance(part, ast.Attribute) and part.attr == "Schedule":
-                return False
+        tree = index.tree(file)
+        read = _facts(tree).read  # once for a module, however many nodes it has
+        if "a schedule used" not in read:
+            read["a schedule used"] = any(
+                isinstance(part, ast.Attribute) and part.attr == "Schedule"
+                for part in ast.walk(tree)
+            )
+        if read["a schedule used"]:
+            return False
     for _file, klass in chain:
         held = [stmt for stmt in klass.body if "Schedule" in _names_bound(stmt)]
         if not held:
