@@ -262,9 +262,6 @@ class ActorRecord:
     # from 3.11 the column (`_node_names.frame_position`); the rule of its
     # name reads the statement there (`WorkflowGraph.name_from_the_body`).
     made_at: tuple[int, int | None] | None = None
-    # Why a run refuses the node (`_action_keys.check_node`), in a graph that
-    # is only drawn (`WorkflowGraph.drawing`).
-    refused: str | None = None
 
 
 @dataclasses.dataclass
@@ -321,9 +318,6 @@ class WorkflowGraph:
         # (`core.declared_port_exts`), said as the port's `ext` in the export.
         self.port_exts: dict[tuple[str, str], str] = {}
         self.actors: dict[str, ActorRecord] = {}
-        # A graph made to be drawn though it does not build (`partial.py`)
-        # keeps a node a run refuses, and says why on it.
-        self.drawing = False
         self.connections: list[Connection] = []
         # Each `connect()` of two ports already joined, with the connection
         # that joined them first (`add_connection`): said once the builder
@@ -516,9 +510,9 @@ class WorkflowGraph:
     def register_actor(self, instance: Any, explicit_name: str = "") -> str:
         """Register an actor instance and return its assigned name. A node
         belongs to one graph, the one it is registered in first: the graph
-        being built when it was made (`_GraphOwner`). Refused is one whose
-        class has an action that never fires, by the keys of its
-        ``consumes`` (`_action_keys.check_node`)."""
+        being built when it was made (`_GraphOwner`). Warned of is one whose
+        class has an action with a key that names no port of it
+        (`_action_keys.check_node`)."""
         owner = _owner_of(instance)
         if owner is not None and owner.graph() is not self:
             raise TypeError(_foreign_node_message(instance, owner, self, None, None))
@@ -577,13 +571,8 @@ class WorkflowGraph:
         if name in self.actors:
             self.actors[name].made_at = self._body_position()
         self._creation_order.append(("actor", name))
-        refused = check_node(meta) if meta is not None else None
-        if refused is not None:
-            self.actors[name].refused = refused
-            if not self.drawing:
-                from wfpy._validation_runtime import refused as refusal
-
-                raise refusal(TypeError(refused))
+        if meta is not None:
+            check_node(meta)
         return name
 
     def rename_actor_instance(self, instance: Any, new_name: str) -> None:

@@ -3,15 +3,16 @@ names.
 
 A key is the port's name or the attribute that declares it (``X`` or ``A`` of
 ``A = Port[str](name="X")``). A class may have an action whose keys name ports
-only a subclass declares, so nothing is said of a key where the class is made:
-it is said of a node, whose class is the one that runs, when the node is put
-into a graph (`check_node`, from `graph.WorkflowGraph.register_actor`), and in
-the same words by the sidecar's drawing (`static_key_faults`)."""
+only a subclass declares, or only its base, so nothing is said of a key where
+the class is made: a node, whose class is the one that runs, is warned of when
+it is put into a graph (`check_node`, from `graph.WorkflowGraph.register_actor`),
+and in the same words by the sidecar's drawing (`static_key_faults`). A key
+stops no build: the node's other actions fire."""
 
 from __future__ import annotations
 
 import ast
-from typing import Any, Iterable, NamedTuple
+from typing import Any, Iterable
 
 from wfpy.types import port_side_by_name
 
@@ -20,15 +21,6 @@ CODE = "action_key"
 #: A port as a key is held to: its attribute, its name, and its direction as
 #: the class states it (`in`, `out`, or anything else for none).
 PortRow = tuple[str, str, str]
-
-
-class KeyFault(NamedTuple):
-    """A key that names no port its action can use, in words. ``refused`` for
-    one of ``consumes``: such an action never fires. One of ``produces``
-    is only warned of: its action fires, and its other ports are served."""
-
-    message: str
-    refused: bool
 
 
 def port_of_key(key: Any, side: str, ports: Iterable[PortRow]) -> str | None:
@@ -75,27 +67,35 @@ def keys_by_name(keys: dict[str, int], side: str, ports: list[PortRow]) -> dict[
     return named
 
 
-def key_faults(action: str, keyword: str, keys: Any, ports: list[PortRow]) -> list[KeyFault]:
+def key_faults(
+    action: str, keyword: str, keys: Any, ports: list[PortRow], written_in: str
+) -> list[str]:
     """What is wrong with ``keys``, the ``keyword`` (``consumes``,
     ``produces``) of ``action`` (``Up.go``) as `keys_by_name` gives them, for
-    a node whose class has ``ports``."""
+    a node whose class has ``ports``, a sentence for each. ``written_in`` is
+    the class whose body has the action, a base of the node's or itself."""
     if not isinstance(keys, dict):
         return []
     side = "in" if keyword == "consumes" else "out"
     names = {attr: name for attr, name, _direction in ports}
-    found: list[KeyFault] = []
+    owner = action.split(".", 1)[0]
+    # An action that waits for such a key never fires; one that gives such a
+    # key fires, and its other ports are served.
+    so = f"{action} can never fire" if keyword == "consumes" else action
+    of = f" The action is written in {written_in}." if written_in != owner else ""
+    found: list[str] = []
     for key, count in keys.items():
         attr = port_of_key(key, side, ports)
         if attr is None:
             text = _names_none(action, keyword, key, count, ports)
         elif names[attr] != key:
             text = (
-                f"{action}: {keyword} names the port {names[attr]!r} twice, as "
+                f"{so}: {keyword} names the port {names[attr]!r} twice, as "
                 f"{names[attr]!r} and as {key!r}. Write it once."
             )
         else:
             continue
-        found.append(KeyFault(text, keyword == "consumes"))
+        found.append(text + of)
     return found
 
 
@@ -121,6 +121,11 @@ def _names_none(action: str, keyword: str, key: Any, count: Any, ports: list[Por
     else:
         hint = f"Its {kind} ports are {', '.join(could[:-1])} and {could[-1]}"
     named = any(key in port[:2] for port in ports)
+    if keyword == "consumes":
+        if named:
+            # A connection into an output is one a run takes, and then it fires.
+            return f"{action} may never fire: {key!r} is an output port of {owner}. {hint}."
+        return f"{action} can never fire: {owner} has no port {key!r}. {hint}."
     what = f"an {other} port of {owner}" if named else f"no port of {owner}"
     return f"{action}: {keyword}={{{key!r}: {count!r}}} names {what}. {hint}."
 
@@ -148,31 +153,34 @@ def _runs_its_actions(kind: str, facade: Any) -> bool:
     )
 
 
-def check_node(meta: Any) -> str | None:
-    """Why a node of the class of ``meta`` cannot be in a graph: the first
-    key of an action's ``consumes`` that names no input port of it, in words.
-    A key of ``produces`` that names no output port is warned of here, at the
-    line of its action."""
+def check_node(meta: Any) -> None:
+    """Warn of each key of an action that names no port of the class of
+    ``meta``, that of a node, at the line of the action: once a class, as
+    Python counts a warning of one text and line. The run goes on."""
     facade = (meta.annotations.get("streamblocks") or {}).get("facade")
     if not _runs_its_actions(meta.kind, facade):
-        return None
+        return
     from wfpy._dropped_values import warn_at_the_action
 
     ports = rows_of(meta.ports)
-    refused: str | None = None
     for adef in meta.actions:
+        written_in = next(
+            (
+                klass.__name__
+                for klass in reversed(meta.cls.__mro__)
+                for held in vars(klass).values()
+                if getattr(getattr(held, "_wfpy_action", None), "fn", None) is adef.fn
+            ),
+            meta.name,
+        )
         for keyword, keys in (("consumes", adef.consumes), ("produces", adef.produces)):
-            for fault in key_faults(f"{meta.name}.{adef.name}", keyword, keys, ports):
-                if not fault.refused:
-                    warn_at_the_action(adef.fn, meta.cls, fault.message)
-                elif refused is None:
-                    refused = fault.message
-    return refused
+            for fault in key_faults(f"{meta.name}.{adef.name}", keyword, keys, ports, written_in):
+                warn_at_the_action(adef.fn, meta.cls, fault)
 
 
 def static_key_faults(
     index: Any, definition: Any, kind: str, ports: list[dict[str, Any]]
-) -> list[tuple[KeyFault, str, int]]:
+) -> list[tuple[str, str, int]]:
     """What `check_node` says of a node of class ``definition`` of the
     project, with the file and the line of the action, read from the source
     alone, ``ports`` as `_project_index.declared_ports` reads them all. Of an
@@ -200,9 +208,9 @@ def static_key_faults(
     owner = chain[0][1]
     if not _runs_its_actions(kind, _facade(owner)):
         return []
-    actions: dict[str, tuple[str, int, dict[str, Any]]] = {}
+    actions: dict[str, tuple[str, str, int, dict[str, Any]]] = {}
     for file, klass in reversed(chain):
-        own: dict[str, tuple[str, int, dict[str, Any]]] = {}
+        own: dict[str, tuple[str, str, int, dict[str, Any]]] = {}
         for stmt in klass.body:
             if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 own.pop(stmt.name, None)
@@ -212,20 +220,22 @@ def static_key_faults(
                     told = (
                         _keywords(by_word["action"]) if set(by_word) <= {"action", "guard"} else {}
                     )
-                    own[stmt.name] = (file, by_word["action"].lineno, told)
+                    own[stmt.name] = (klass.name, file, by_word["action"].lineno, told)
             elif isinstance(stmt, ast.Assign):
                 for target in stmt.targets:
                     if isinstance(target, ast.Name):
                         own.pop(target.id, None)
         actions.update(own)
-    found: list[tuple[KeyFault, str, int]] = []
-    for name, (file, line, given) in actions.items():
+    found: list[tuple[str, str, int]] = []
+    for name, (written_in, file, line, given) in actions.items():
         for keyword, side in (("consumes", "in"), ("produces", "out")):
             keys = _literal_keys(given.get(keyword))
             if keys is not None:
                 named = keys_by_name(keys, side, rows)
                 where = f"{owner.name}.{name}"
-                found.extend((f, file, line) for f in key_faults(where, keyword, named, rows))
+                found.extend(
+                    (f, file, line) for f in key_faults(where, keyword, named, rows, written_in)
+                )
     return found
 
 

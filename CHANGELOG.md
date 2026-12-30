@@ -1496,16 +1496,17 @@ and Claude Code a turn as well.
   `consumes={"A": 1}` for `A = Port[str](direction="in", name="X")`. Only the
   name `X` was read, and with `A` the action never fired, without a word. The
   same holds for `produces` and for the keys of a dict the action returns.
-  - A node whose action reads a port its class does not have is refused when
-    the workflow is built, before the run starts: `Up.go: consumes={'Inn': 1}
-    names no port of Up. Its input port is 'In'.` Before, such an action never
-    fired, and nothing said so. A port declared `direction="out"` is no port to
-    read from either. The class alone is not refused: a base class with `@task`
-    may name ports that its subclasses declare.
+  - A node with an action that reads a port its class does not have is warned
+    of, once a class, at the action's line: `Up.go can never fire: Up has no
+    port 'Inn'. Its input port is 'In'.` Nothing said so before. The run goes on
+    as it did, and the node's other actions fire: a class may have such an
+    action from a mixin, or from a base that has more ports. An action that
+    reads a port declared `direction="out"` fires only when something is
+    connected into that port, and is warned of too.
   - A key of `produces` that names no output port of the node's class is warned
     of. The action still fires, as before.
-  - The sidecar's graph, and the drawings of `wfpy plan --best-effort`, say
-    both on the node (`action_key`).
+  - The sidecar's graph, and the drawing of a file that does not import, say
+    both as a warning on the node (`action_key`).
   - `deleteEntityPort` and `renamePort` find the port an action's key names by
     the same rule.
 - `deleteEdge` takes the ends of a connection as `connect` does: by the ids of

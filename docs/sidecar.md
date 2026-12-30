@@ -282,19 +282,19 @@ tell them apart, and wfpy refuses the class where it is made. The graph is
 `port_name_shared`, in its `errors` and on each node of the class. Each of the
 two is still drawn, with an id and the edges of its own.
 
-An action of a node may name a port its class does not have. For a key of
-`consumes` a run refuses the node when its graph is built, since the action
-would never fire. The graph is `partial` then, and the node and the graph's
-`errors` say the run's words, code `action_key`, at the action. For a key of
-`produces` the run warns, and so does the node. Only a node is held to this: a
-class with `@task` may name ports that its subclasses declare. The graph says
-nothing where the source does not tell: keys or a port written by a name, or an
-action of a base that is in another package or is one of several.
+An action of a node may name a port its class does not have. With such a key in
+`consumes` the action can never fire; with one in `produces` its value goes
+nowhere. A run warns of either and goes on, and the node says the run's words as
+a warning, code `action_key`, at the action. The graph is not `partial` for it.
+Only a node is held to this: a class with `@task` may name ports that its
+subclasses declare. The graph says nothing where the source does not tell: keys or
+a port written by a name, or an action of a base that is in another package or is
+one of several.
 
 The codes of a graph's warnings: `port_without_direction`, `second_producer`,
 `duplicate_connection`, `name_withheld`, `block_not_read`, `type_not_read`,
-`end_not_read`. The codes of its errors: `syntax_error`, `port_name_shared`,
-`action_key` (a warning on a node, for a key of `produces`).
+`end_not_read`, `action_key`. The codes of its errors: `syntax_error`,
+`port_name_shared`.
 
 A nested workflow's node says the `*args` and `**kwargs` its body ran with in
 `meta.variadicParameters` (`name`, `variadic`: `positional` or `keyword`,

@@ -66,9 +66,10 @@ An **action** declares its token rates explicitly:
 - `produces={"Out": 1}` emits one token on `Out`, valued by the return.
 - A key is the name of a port of the class: the word it is declared with, or
   the one its `name=` gives. Where `consumes` names no input port of a node's
-  class, that action would never fire, and wfpy refuses the workflow before the
-  run starts. It warns of a key of `produces` that names no output port. A base
-  class may name ports that only its subclasses declare.
+  class, that action can never fire: wfpy warns of it at the action's line, and
+  the node's other actions fire. It warns of a key of `produces` that names no
+  output port too. Nothing is said of a base class alone, which may name ports
+  that only its subclasses declare.
 - The same two words name a port in a tool's `{in.<port>}` and `{out.<port>}`,
   in `mock_outputs`, in the `ports` of a validator or a language server, and in
   the prompt and the `roles` of a generation agent. The queues, the payload an

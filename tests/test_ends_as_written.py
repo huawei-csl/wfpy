@@ -4,16 +4,17 @@ The runtime's graph, the drawing of a file that does not import
 (`_static_plan`) and the sidecar's `exportGraph` join the same ports, whatever
 way Python has to write an end; what only a run can say is not drawn, and the
 graph says so. An edit takes an end by what a diagram shows, by its id or as an
-expression, and by the side it is asked for. An action of a node names a port
-of the node's class, or the workflow is refused.
+expression, and by the side it is asked for. An action with a key that names no
+port of its node's class is warned of, by a run and by the graph, and stops
+nothing.
 """
 
 from __future__ import annotations
 
+import subprocess
+import sys
 import textwrap
 import warnings
-from contextlib import redirect_stderr
-from io import StringIO
 from pathlib import Path
 from typing import Any
 
@@ -23,7 +24,7 @@ import pytest
 from wfpy import run
 from wfpy._graph_export import export_graph_json
 from wfpy._static_plan import static_graph_document
-from wfpy.cli import _find_workflows, _load_module, main
+from wfpy.cli import _find_workflows, _load_module
 from wfpy.partial import build_partial_graph
 from wfpy.rewrite import RewriteEngine, RewriteError
 from wfpy.runner import _build_workflow_graph
@@ -588,60 +589,65 @@ def test_a_returned_key_that_is_a_name_is_not_another_ports_attribute(tmp_path: 
     assert _run(_file(tmp_path, text), In="x", Other="b") == {"R": None, "S": ["x"]}
 
 
+def _said_of_keys(graph: dict[str, Any], flags: str, node: str = "n") -> list[tuple[str, str, int]]:
+    """What a graph says of the keys of a node's actions, on the node; nowhere
+    is it an error."""
+    found = next(n for n in graph["nodes"] if (n.get("label") or n["id"]) == node)
+    said = [
+        d for d in (found.get(flags) or {}).get("diagnostics") or [] if d["code"] == "action_key"
+    ]
+    assert not (found.get(flags) or {}).get("isErrored")
+    assert not graph.get("partial")
+    assert "can never fire" not in str(graph.get("errors") or [])
+    return [(d["severity"], d["message"], d["location"]["line"]) for d in said]
+
+
 @pytest.mark.parametrize(
     ("consumes", "words"),
     [
         (
             '{"Nope": 1, "B": 1}',
-            "Shown.go: consumes={'Nope': 1} names no port of Shown. "
+            "Shown.go can never fire: Shown has no port 'Nope'. "
             "Its input ports are 'X' (or 'A') and 'B'.",
         ),
         (
             '{"D": 1}',
-            "Shown.go: consumes={'D': 1} names an output port of Shown. "
+            "Shown.go may never fire: 'D' is an output port of Shown. "
             "Its input ports are 'X' (or 'A') and 'B'.",
         ),
         (
             '{"A": 1, "X": 1}',
-            "Shown.go: consumes names the port 'X' twice, as 'X' and as 'A'. Write it once.",
+            "Shown.go can never fire: consumes names the port 'X' twice, as 'X' and as 'A'. "
+            "Write it once.",
         ),
     ],
     ids=["none", "an output", "twice"],
 )
-def test_a_node_whose_action_reads_no_port_of_its_is_refused(
-    tmp_path: Path, consumes: str, words: str, monkeypatch: pytest.MonkeyPatch
+def test_a_node_whose_action_reads_no_port_of_its_is_warned_of(
+    tmp_path: Path, consumes: str, words: str
 ) -> None:
-    """At the build, before the run has a folder: such a node would wait for
-    ever. The class alone is made. The drawings keep the node and say it."""
-    path = _file(tmp_path, _keys(consumes=consumes))
-    _load_module(path)
-    with pytest.raises(TypeError) as refused:
-        _run(path, In="x", Other="b")
-    assert str(refused.value) == words
-    assert not (tmp_path / "out").exists()
+    """Once a class, at the action's line, in the run's words and in the
+    drawings': the node waits, and the run goes on. Of the class alone, which
+    is made, nothing is said."""
+    text = _keys(consumes=consumes)
+    path = _file(tmp_path, text.replace("    n = Shown()\n", "    n = Shown()\n    m = Shown()\n"))
+    line = _line_of(path, "@action(consumes={", last=True)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        _load_module(path)
+    with pytest.warns(UserWarning) as warned:
+        assert _run(path, In="x", Other="b") == {"R": None, "S": None}
+    assert {(w.filename, w.lineno, str(w.message)) for w in warned} == {(path, line, words)}
+    assert _said_of_keys(_sidecar(path), "metadata") == [("warning", words, line)]
+    assert _said_of_keys(_static(path), "meta") == [("warning", words, line)]
 
-    monkeypatch.setattr("sys.argv", ["wfpy", "run", path, "-i", "In=x"])
-    said = StringIO()
-    with redirect_stderr(said), pytest.raises(SystemExit) as ended:
-        main()
-    assert (ended.value.code, said.getvalue()) == (1, f"Error: {words}\n")
-
-    line = Path(path).read_text(encoding="utf-8").splitlines().index("    n = Shown()") + 1
-    at_action = _line_of(path, "@action(consumes={", last=True)
-    drawn = build_partial_graph(path, "flow", refused.value)
-    for graph, flags, prefix, at in (
-        (_sidecar(path), "metadata", "", at_action),
-        (_static(path), "meta", "", at_action),
-        (dict(drawn["graph"], errors=drawn["errors"]), "meta", "TypeError: ", line),
-    ):
-        node = next(n for n in graph["nodes"] if (n.get("label") or n["id"]) == "n")
-        said_on_it = [d for d in node[flags]["diagnostics"] if d["severity"] == "error"]
-        assert [(d["code"], d["message"]) for d in said_on_it] == [("action_key", words)]
-        assert node[flags]["isErrored"] and node[flags]["errorMessage"] == words
-        errors = [e for e in graph["errors"] if words in e["message"]]
-        assert [e["message"] for e in errors] == [prefix + words]
-        assert (errors[0].get("location") or errors[0])["line"] == at
-        assert len(_drawn(graph)[1]) == 4
+    ended = subprocess.run(
+        [sys.executable, "-m", "wfpy.cli", "run", path, "-i", "In=x"],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert (ended.returncode, ended.stderr.count(words)) == (0, 1), ended.stderr
 
 
 def _line_of(path: str, text: str, last: bool = False) -> int:
@@ -686,21 +692,153 @@ def test_an_action_of_a_base_may_name_the_ports_of_a_subclass(tmp_path: Path) ->
     # The base itself, as a node, waits for a port it does not have.
     path = _file(tmp_path, BASE.replace("MADE", "Base"))
     words = (
-        "Base.go: consumes={'In': 1} names no port of Base. "
+        "Base.go can never fire: Base has no port 'In'. "
         "Base has no input port: declare one in its class Ports."
     )
-    with pytest.warns(UserWarning, match="^Base.go: produces"), pytest.raises(TypeError) as refused:
+    with pytest.warns(UserWarning) as warned:
         _runtime(path)
-    assert str(refused.value) == words
-    assert words in str(_sidecar(path)["errors"])
+    assert words in [str(w.message) for w in warned]
+    assert words in [message for _s, message, _l in _said_of_keys(_sidecar(path), "metadata", "k")]
 
     # Its keys, held to the ports of a subclass that has others.
     path = _file(tmp_path, BASE.replace("MADE", "Kid").replace("        In = ", "        Text = "))
-    words = "Kid.go: consumes={'In': 1} names no port of Kid. Its input port is 'Text'."
-    with pytest.raises(TypeError) as refused:
+    words = (
+        "Kid.go can never fire: Kid has no port 'In'. Its input port is 'Text'. "
+        "The action is written in Base."
+    )
+    with pytest.warns(UserWarning) as warned:
         _runtime(path)
-    assert str(refused.value) == words
-    assert [e["message"] for e in _sidecar(path)["errors"]] == [words]
+    assert [str(w.message) for w in warned] == [words]
+    assert [m for _s, m, _l in _said_of_keys(_sidecar(path), "metadata", "k")] == [words]
+
+
+RESETS = """
+class Resets:
+    @action(consumes={"Reset": 1}, produces={})
+    def reset(self, _: str) -> None:
+        self._n = 0
+
+
+@task
+class Count(Resets):
+    _n: int = 0
+
+    class Ports:
+        In = Port[str](direction="in")
+        Out = Port[str](direction="out")
+
+    @action(consumes={"In": 1}, produces={"Out": 1})
+    def go(self, x: str) -> str:
+        self._n += 1
+        if x == "boom" and not MENDED:
+            raise RuntimeError("boom")
+        return f"{x}{self._n}"
+
+
+@workflow(inputs={"In": str}, outputs={"Out": str})
+def flow():
+    c = Count()
+    connect("In", c.In)
+    connect(c.Out, "Out")
+"""
+
+FEWER = """
+@task
+class Merge:
+    class Ports:
+        A = Port[str](direction="in")
+        B = Port[str](direction="in")
+        Out = Port[str](direction="out")
+
+    @action(consumes={"A": 1}, produces={"Out": 1})
+    def one(self, x: str) -> str:
+        return "a:" + x
+
+    @action(consumes={"B": 1}, produces={"Out": 1})
+    def two(self, x: str) -> str:
+        return "b:" + x
+
+
+@task
+class OnlyA(Merge):
+    class Ports:
+        A = Port[str](direction="in")
+        Out = Port[str](direction="out")
+
+
+@workflow(inputs={"In": str}, outputs={"Out": str})
+def flow():
+    c = OnlyA()
+    connect("In", c.A)
+    connect(c.Out, "Out")
+"""
+
+FED_BACK = """
+@task
+class Loop:
+    class Ports:
+        In = Port[str](direction="in")
+        State = Port[str](direction="out")
+        Out = Port[str](direction="out")
+
+    @action(consumes={"State": 1}, produces={"Out": 1})
+    def go(self, x: str) -> str:
+        return x + "7"
+
+
+@workflow(inputs={"In": str}, outputs={"Out": str})
+def flow():
+    c = Loop()
+    connect("In", c.State)
+    connect(c.Out, "Out")
+"""
+
+
+@pytest.mark.parametrize(
+    ("body", "gives", "words"),
+    [
+        (
+            RESETS.replace("MENDED", "True"),
+            "hi1",
+            "Count.reset can never fire: Count has no port 'Reset'. Its input port is 'In'. "
+            "The action is written in Resets.",
+        ),
+        (
+            FEWER,
+            "a:hi",
+            "OnlyA.two can never fire: OnlyA has no port 'B'. Its input port is 'A'. "
+            "The action is written in Merge.",
+        ),
+        (
+            FED_BACK,
+            "hi7",
+            "Loop.go may never fire: 'State' is an output port of Loop. Its input port is 'In'.",
+        ),
+    ],
+    ids=["a mixin", "fewer ports than its base", "fed through an output"],
+)
+def test_a_node_with_an_action_for_a_port_it_does_not_have_runs(
+    tmp_path: Path, body: str, gives: str, words: str
+) -> None:
+    """Its other actions fire, and the result is whole."""
+    path = _file(tmp_path, body)
+    with pytest.warns(UserWarning) as warned:
+        assert _run(path, In="hi") == {"Out": [gives]}
+    assert [str(w.message) for w in warned] == [words]
+    assert [m for _s, m, _l in _said_of_keys(_sidecar(path), "metadata", "c")] == [words]
+
+
+@pytest.mark.filterwarnings("ignore::UserWarning")
+def test_a_failed_run_of_a_node_with_such_an_action_resumes(tmp_path: Path) -> None:
+    path = _file(tmp_path, RESETS.replace("MENDED", "False"))
+    flow = _find_workflows(_load_module(path))["flow"]
+    with pytest.raises(RuntimeError, match="boom"):
+        run(flow, {"In": "boom"}, out_dir=tmp_path / "out")
+    (checkpoint,) = (tmp_path / "out").rglob("run.wf-checkpoint.json")
+    path = _file(tmp_path, RESETS.replace("MENDED", "True"))
+    mended = _find_workflows(_load_module(path))["flow"]
+    again = run(mended, {}, out_dir=tmp_path / "again", resume_from=checkpoint)
+    assert dict(again)["Out"] in (["boom1"], ["boom2"])
 
 
 PARENT = """
@@ -715,10 +853,8 @@ def flow():
 def test_a_node_of_a_nested_workflow_is_held_to_its_keys(tmp_path: Path) -> None:
     child = _keys(consumes='{"Nope": 1}').replace("def flow():", "def child():")
     path = _file(tmp_path, child + PARENT)
-    with pytest.raises(TypeError) as refused:
+    with pytest.warns(UserWarning, match="^Shown.go can never fire: Shown has no port 'Nope'."):
         _run(path, Go="x")
-    assert str(refused.value).startswith("Shown.go: consumes={'Nope': 1} names no port of Shown.")
-    assert not (tmp_path / "out").exists()
 
 
 def test_a_drawing_says_nothing_of_keys_it_cannot_read(tmp_path: Path) -> None:

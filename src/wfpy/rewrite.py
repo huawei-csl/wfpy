@@ -6592,24 +6592,22 @@ class RewriteEngine:
             whole = by_its_name and not self.faults and not index.faults
             if whole and reads_every_port(index, self.file_path, ref):
                 # A key of an action that names no port of the class: a run
-                # refuses the node, or warns, in these words
-                # (`_action_keys.check_node`).
+                # warns of it in these words (`_action_keys.check_node`).
                 for wrong, written_in, line in static_key_faults(
                     index, defined[ref][1], defined[ref][0], declared_by_ref[ref]
                 ):
                     of_file = str(Path(written_in).resolve())
-                    said_of_key: dict[str, Any] = {
-                        "severity": "error" if wrong.refused else "warning",
-                        "code": ACTION_KEY,
-                        "message": wrong.message,
-                        "location": {
-                            "file": self.file_path if of_file == here else of_file,
-                            "line": line,
-                        },
-                    }
-                    notices.append(said_of_key)
-                    if wrong.refused:
-                        refusals.setdefault(wrong.message, copy.deepcopy(said_of_key))
+                    notices.append(
+                        {
+                            "severity": "warning",
+                            "code": ACTION_KEY,
+                            "message": wrong,
+                            "location": {
+                                "file": self.file_path if of_file == here else of_file,
+                                "line": line,
+                            },
+                        }
+                    )
             if defined[ref] is not None:
                 # The runtime warns of a class whose inferred action drops
                 # what it returns when the class is made
@@ -6722,8 +6720,7 @@ class RewriteEngine:
                 if name.isidentifier() and last_of.get(name) is node and not node.get("unnamed"):
                     node["label"] = name
 
-        # A class wfpy refuses, or a node of it, is an error of the graph
-        # too, once a class.
+        # A class wfpy refuses is an error of the graph too, once a class.
         elsewhere: list[dict[str, Any]] = list(refusals.values())
         faulty: dict[Path, dict[str, list[Any]]] = {}
         reported: set[tuple[Path, str]] = set()
