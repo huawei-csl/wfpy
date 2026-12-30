@@ -597,8 +597,11 @@ beside `why`:
   stop, wfpy itself killed. One that another download has open stays. Where wfpy has
   to kill a host that does not answer, only those still open are removed.
 - What a program or a library in C wrote, wfpy does not know as yours: it leaves
-  such a file, and says it, with its path, in the message of the download that
-  failed. `discard` is where you remove those. wfpy never calls it by itself.
+  such a file, and says it with its path, however the download ended: in the
+  message of one that failed or was stopped for its silence, after the last line
+  of one that ended well, and on a line of its own at a Ctrl-C. It says nothing
+  where it had to kill the model's host, or wfpy itself was killed. `discard` is
+  where you remove those. wfpy never calls it by itself.
 - `keep` is for the files that the next `fetch` goes on from. wfpy tells the person
   how much of them there is.
 - Each is `*.` and an ending that no file of a model has. One of the two may be

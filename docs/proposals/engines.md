@@ -1372,10 +1372,11 @@ The process says each such file before it opens it (an audit hook of Python's, o
 the download, or that a crash left. That is for every end the host sees, and for
 the download's own watch where the host is gone. Where wfpy kills a host that
 does not answer, it removes what the processes hold open then. A file that a
-program or a library in C wrote is not known: where a download fails, those of
-the pattern, written since it began and that no process has open, are said once,
-each with its path, and stay. So is one that could not be removed. `discard` is
-never called by a download that failed: it removes what is kept too.
+program or a library in C wrote is not known: where a download has ended, well
+or not, those of the pattern, written since it began and that no process has
+open, are said once, each with its path, and stay. So is one that could not be
+removed. `discard` is never called by a download that failed: it removes what is
+kept too.
 
 A `fetch` that knows the place only as it runs says it with `job.partials`,
 which returns once the host has it and has told wfpy (the event `partials`).

@@ -96,7 +96,7 @@ from typing import IO, Any, Callable, Collection, Iterator
 
 from wfpy._agent_text import HostText, secret_values
 from wfpy._failure_fields import parts_read
-from wfpy._stdio_runtime import LINE_WAIT_S, within
+from wfpy._stdio_runtime import LINE_WAIT_S, say_at_a_stop, within
 
 logger = logging.getLogger("wfpy.model_host")
 
@@ -220,7 +220,12 @@ class ModelHostDied(RuntimeError):
 
 
 class ModelHostTimeout(TimeoutError):
-    """A load, a wait, a write or a generation took longer than its limit."""
+    """A load, a wait, a write or a generation took longer than its limit.
+    ``parts``: the fields its message was made of, as `ModelHostError`'s."""
+
+    def __init__(self, message: str, parts: dict[str, Any] | None = None) -> None:
+        super().__init__(message)
+        self.parts = parts or {}
 
 
 class ModelHostStartError(RuntimeError):
@@ -495,6 +500,9 @@ class _Pending:
         self.held_up: tuple[str, str, bool] | None = None
         #: The engine that makes the download itself, by the same event.
         self.engine = ""
+        #: The unfinished files that its download left when it was stopped, as
+        #: the message of its failure ends with them (`_and_left`).
+        self.left = ""
 
     def mark(
         self,
@@ -1088,7 +1096,7 @@ class ModelHost:
             engine_code = error.get("engineCode")
             raise ModelHostError(
                 str(error.get("code") or "failed"),
-                self._text.masked(str(error.get("message") or "")),
+                self._text.masked(str(error.get("message") or "")) + _and_left(pending),
                 lora=lora if isinstance(lora, str) else None,
                 where=where if isinstance(where, dict) else None,
                 released=error.get("released") is True,
@@ -1328,7 +1336,9 @@ class ModelHost:
             self._download_caches = self._download_caches | {(str(cache), str(partials))}
         with self._guard:
             pending = self._pending.get(rid) if isinstance(rid, int) else None
-        if pending is not None:
+        if message.get("event") == "left":
+            self._left(pending, message)
+        elif pending is not None:
             event = str(message.get("event"))
             if event == "looked":
                 pending.rests_on += message.get("restsOn") or []
@@ -1355,6 +1365,18 @@ class ModelHost:
         with self._events:
             self.event_counts[str(message.get("event"))] += 1
         self._event_wakers.wake()
+
+    def _left(self, pending: _Pending | None, message: dict[str, Any]) -> None:
+        """What a download that was stopped left on the disk and wfpy did not
+        remove: said by the failure of its request, or here where an interrupt
+        stopped it and nobody waits for its end."""
+        from wfpy._model_host import left_said
+
+        said = self._text.masked(left_said(message))
+        if pending is None or pending.interrupted:
+            say_at_a_stop(f"wfpy: {said}")
+        else:
+            pending.left = said
 
     def log_tail(self) -> list[str]:
         """The last lines of the host's log (``STDERR_TAIL``): what it and its
@@ -1435,6 +1457,10 @@ def _trace(text: str) -> None:
             trace.write(f"{time.time():.6f} pid {os.getpid()} {text}\n")
     except OSError:
         pass
+
+
+def _and_left(pending: _Pending | None) -> str:
+    return f"\n  {pending.left}" if pending is not None and pending.left else ""
 
 
 def _callers(skip: int, depth: int) -> list[str]:
@@ -2450,11 +2476,13 @@ def _stalled(host: ModelHost, rid: int) -> None:
     ended = _stop(host, rid, spec.cancel_grace_s, spec.limit("cancel_grace_s"))
     stopped = "" if ended is not None else ", and the host with it"
     if pending is not None and pending.engine:
-        raise ModelHostTimeout(
+        said = (
             f"the engine '{pending.engine}' reported no progress of its download for {limit}; "
             f"it was stopped{stopped}. Pull the model again (wfpy models pull): how much of it is "
             "kept is the engine's to say"
         )
+        parts = {"reason": said, "detail": pending.left} if pending.left else None
+        raise ModelHostTimeout(said + _and_left(pending), parts)
     if held_up is not None and held_up[2]:
         look = "look at that disk" if held_up[0] == "checking" else "let the other finish"
         raise ModelHostTimeout(
@@ -2498,6 +2526,7 @@ def _stop_load(host: ModelHost, rid: int, who: str = "the run") -> str:
     spec = host.spec
     downloading = _downloading(host, rid)
     grace = spec.limit("cancel_grace_s")
+    host.interrupt(rid)  # nobody waits for what its download left (``_left``)
     host.cancel(rid, timeout=min(CANCEL_WRITE_S, max(spec.cancel_grace_s, 0.1)), limit=grace)
     if downloading:
         return f"{who} was interrupted while the model was downloading; the download was cancelled"

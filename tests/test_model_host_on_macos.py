@@ -559,7 +559,8 @@ def test_an_unfinished_file_that_a_process_holds_is_not_what_a_download_left(
     with _holding(files[1]):
         left = host_program._opened_partials(said, places)
         assert [path for path, *_ in left] == [str(files[0])]
-        assert host_program._left_by_a_download(places, began) == [str(files[0])]
+        left_said = {"left": [str(files[0])], "leftCount": 1}
+        assert host_program._left_by_a_download(places, began) == left_said
 
 
 #: What a host does last (``group``), or a download whose host is gone: a

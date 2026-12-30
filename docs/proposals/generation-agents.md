@@ -1230,7 +1230,12 @@ the engine gives, `*.incomplete` for the Hugging Face hub's; for the files an
 engine lists the two are those of wfpy's own cache, where that pattern names
 only parts nobody can go on from; for a LoRA its `lora` name and `weightName`
 too), then every second with `bytes` and `seconds` so far,
-and `downloaded` at its end. Once the hub has said what the download will
+and `downloaded` at its end. What an engine's own download left of its
+unfinished files, and nobody removed, is in `left` (the paths of the first
+three) and `leftCount` of `downloaded`, or of the event `left` where the
+download was stopped, sent before the stop is over: wfpy says it in the
+message of the request, or by itself where an interrupt stopped the download
+and nobody waits for that message. Once the hub has said what the download will
 fetch (its `dry_run`, before the first byte), each `downloading` also has
 `filesTotal`, `filesCached`, `filesDone`, `bytesTotal`, `sizesUnknown`,
 `bytesCached`, `bytesDone`, `percent`, `bytesPerSecond` (over the last

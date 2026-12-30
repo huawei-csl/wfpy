@@ -10,6 +10,7 @@ stops where a test holds it, at a file the test makes: never for a time."""
 from __future__ import annotations
 
 import contextlib
+import itertools
 import json
 import os
 import re
@@ -17,7 +18,7 @@ import signal
 import subprocess
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -616,6 +617,116 @@ def test_an_unfinished_file_that_wfpy_cannot_remove_is_said_once(
         assert said.count(line) == said.count("b.part") == 1, said
     finally:
         locked.chmod(0o700)
+
+
+#: Two files that a library in C writes, which no audit of Python's sees, one
+#: with a line break in its name: closed, or open until its process ends.
+_IN_C = r"""import ctypes
+    libc = ctypes.CDLL(None); libc.fopen.restype = ctypes.c_void_p
+    for name in (b"/c.part", b"/d\n.part"):
+        opened = libc.fopen(os.fsencode(HOME) + name, b"w")
+        libc.fputs(b"x", ctypes.c_void_p(opened)); libc.fflush(ctypes.c_void_p(opened))
+        if %r: libc.fclose(ctypes.c_void_p(opened))
+    """
+
+
+def _left_line(paint: Paint) -> str:
+    names = f"{paint.home}/c.part, {paint.home}/d\\n.part"
+    return f"The download left unfinished files that wfpy did not remove: {names}"
+
+
+@_LINUX
+@pytest.mark.parametrize("by", ["pull", "json", "run"])
+def test_a_download_that_a_ctrl_c_stops_says_what_it_left(paint: Paint, by: str) -> None:
+    """On stderr, before the command's own last line: nobody waits for the end
+    of a download that was interrupted, and it is said all the same, once."""
+    paint.does(fetch=_IN_C % True + _HELD)
+    argv = ["models", "pull", "oil", *["--json-lines"] * (by == "json")]
+    if by == "run":
+        argv = ["run", "flow.py", "-i", "Inoil=a red kite", "--allow-model-download"]
+    with _holding(paint, *argv) as (proc, _, _):
+        proc.send_signal(signal.SIGINT)
+        out, err = proc.communicate(timeout=60)
+        assert proc.returncode == -signal.SIGINT, out + err
+    lines = err.splitlines()
+    assert lines.count(f"wfpy: {_left_line(paint)}") == (out + err).count("c.part") == 1, out + err
+    if by == "pull":
+        assert lines[-1].startswith("interrupted: the download was stopped."), err
+    if by == "json":
+        assert _lines(out)[-1]["outcome"] == "stopped"
+
+
+@_LINUX
+@pytest.mark.parametrize("by", ["pull", "run"])
+def test_a_download_that_is_stopped_for_its_silence_says_what_it_left(
+    paint: Paint, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch, by: str
+) -> None:
+    """In the message of its failure, as one that failed by itself does."""
+    monkeypatch.setattr(connectors, "DOWNLOAD_STALL_MIN_S", 0.1)
+    paint.does(fetch=_IN_C % True + _HELD)
+    paint.allows("[hosts.default]", "download_stall_s = 2", "cancel_grace_s = 10")
+    if by == "pull":
+        status, said = _wfpy(capsys, "models", "pull", "oil")
+        assert status == 1 and said.rstrip().endswith(f"\n  {_left_line(paint)}"), said
+    else:
+        with pytest.raises(ModelHostTimeout) as err:
+            paint.project.run("oil", allow_model_download=True)
+        assert f"\n  {_left_line(paint)}\n" in str(err.value)
+        fields = fields_of(err.value)
+        assert fields["detail"] == _left_line(paint) and "c.part" not in fields["reason"]
+        said = str(err.value) + capsys.readouterr().err
+    assert said.count("c.part") == 1, said
+
+
+@_LINUX
+@pytest.mark.parametrize("closed", [True, False], ids=["closed", "open"])
+@pytest.mark.parametrize("by", ["pull", "json", "run"])
+def test_a_download_that_ends_well_says_what_it_left(
+    paint: Paint, capsys: pytest.CaptureFixture[str], by: str, closed: bool
+) -> None:
+    paint.does(fetch=_IN_C % closed)
+    if by == "run":
+        paint.project.run("oil", allow_model_download=True)
+        said = capsys.readouterr().out
+        assert re.search(rf"\n\[wfpy\]\[agent\] \w+: {re.escape(_left_line(paint))}\n", said), said
+    else:
+        status, said = _wfpy(capsys, "models", "pull", "oil", *["--json-lines"] * (by == "json"))
+        assert status == 0, said
+    if by == "json":
+        end = _lines(said)[-1]
+        assert end["outcome"] == "done" and end["leftCount"] == 2
+        assert _left_line(paint).endswith(f": {', '.join(end['left'])}")
+    elif by == "pull":
+        assert f"\n  {_left_line(paint)}\noil: downloaded" in said, said
+    assert by == "json" or said.count("c.part") == 1, said
+    # The next one has nothing to say of them: they are not its own.
+    paint.weights.unlink()
+    until(lambda: time.time() - (paint.home / "c.part").stat().st_ctime > 0.05)
+    paint.does()
+    status, said = _wfpy(capsys, "models", "pull", "oil")
+    assert status == 0 and "c.part" not in said, said
+
+
+@pytest.mark.parametrize("many", ["folders", "files", "others"])
+def test_a_folder_of_many_files_does_not_hold_the_end_of_a_download(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, many: str
+) -> None:
+    """What it left is looked for within a bound: the folder is the engine's
+    word, and may hold everything the person has."""
+    (tmp_path / "a.part").touch()
+
+    def endless(folder: str) -> Iterator[tuple[str, list[str], Iterable[str]]]:
+        if many == "files":
+            yield folder, [], itertools.repeat("a.part")
+        yield folder, [], ["a.part"]
+        while many != "files":
+            yield folder, [], ["a.part" if many == "folders" else "b.txt"]
+
+    monkeypatch.setattr(host_program.os, "walk", endless)
+    monkeypatch.setattr(host_program, "LEFT_LOOK_S", 0.1)
+    places = [host_program.PartialFiles(str(tmp_path), "*.part")]
+    left = host_program._left_by_a_download(places, 0.0)
+    assert left == {"left": [str(tmp_path / "a.part")], "leftCount": 1}
 
 
 #: It always holds one unfinished file, and it is soon another.

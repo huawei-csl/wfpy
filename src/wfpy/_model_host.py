@@ -215,6 +215,10 @@ DOWNLOAD_ARG = "--download"
 #: (``_end_downloads``): well within the ten seconds wfpy gives a closing host
 #: before it kills its process group.
 DOWNLOAD_END_S = 3.0
+#: How long an ended download's folders are read for the unfinished files that
+#: it left (``_left_by_a_download``), and how many are said by their path.
+LEFT_LOOK_S = 1.0
+LEFT_SAID = 3
 #: How long the host waits for a download it stopped (SIGSTOP) to be stopped,
 #: before it reads the files the download has open.
 STOPPED_WAIT_S = 0.5
@@ -1843,12 +1847,19 @@ def _run_download(
         raise asker._gone("download")
     started = time.monotonic()
     began = time.time()
+
+    def tell(left: dict[str, Any]) -> None:
+        """What a download that was stopped left: no message of its own does."""
+        job.send("left", **left, **of)
+
     proc = subprocess.Popen(
         [sys.executable, "-I", os.path.abspath(__file__), DOWNLOAD_ARG, str(os.getpid())],
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
     )
     download = _Download(proc, partials, scratch=str(request.get("scratch") or ""))
+    if its_own:
+        download.began, download.tell = began, tell
 
     def told_where(where: dict[str, Any]) -> None:
         """The ``fetch`` says where its unfinished files will be, and opens
@@ -1902,6 +1913,7 @@ def _run_download(
             **of,
         )
 
+    stopped = True
     try:
         assert proc.stdin is not None
         keys = ("model", "tokenEnv", "kind", "dryRun", "sizes", "name")
@@ -1946,8 +1958,9 @@ def _run_download(
             # What it said between the last look at it and its end: a check of
             # a small file, or a fast download, is whole within one look.
             report()
+        stopped = False
     finally:
-        download.end(DOWNLOAD_END_S)
+        download.end(DOWNLOAD_END_S, stopped)
         for stream in (proc.stdin, proc.stdout):
             if stream is not None:
                 stream.close()
@@ -1965,7 +1978,7 @@ def _run_download(
         }
         its = {**no_answer, **{k: v for k, v in answer.items() if v}, "lora": of.get("lora")}
         if its_own:
-            _said_of_its_own(its, _left_by_a_download(download.partials, began))
+            _said_of_its_own(its, download.left)
         # What a look says is said of its model already, in its row.
         raise _error_of(its, before="" if request.get("dryRun") else f"{label}: ")
     if request.get("dryRun"):
@@ -1992,12 +2005,13 @@ def _run_download(
         seconds=round(seconds, 1),
         path=answer.get("path"),
         **_downloaded_fields(said.state, seconds),
+        **download.left,
         **of,
     )
     return None
 
 
-def _said_of_its_own(its: dict[str, Any], left: list[str]) -> None:
+def _said_of_its_own(its: dict[str, Any], left: dict[str, Any]) -> None:
     """The failure of an engine's own ``fetch``, as a run and a pull say it:
     not that nothing may be downloaded, which is what ``not-cached`` says of a
     load, and with the unfinished files that nobody removed."""
@@ -2005,12 +2019,19 @@ def _said_of_its_own(its: dict[str, Any], left: list[str]) -> None:
         its["code"] = "download-failed"
     if not left:
         return
-    more = f" and {len(left) - 3} more" if len(left) > 3 else ""
-    what = "an unfinished file" if len(left) == 1 else "unfinished files"
-    said = f"The download left {what} that wfpy did not remove: {', '.join(left[:3])}{more}"
+    said = left_said(left)
     parts = its.get("parts") or {"reason": its["message"]}
     detail = "\n".join(filter(None, [parts.get("detail"), said]))
     its.update(message=f"{its['message']}\n  {said}", parts={**parts, "detail": detail})
+
+
+def left_said(left: dict[str, Any]) -> str:
+    """The line for the files a download left (`_left_by_a_download`), in the
+    message of one that failed, and wfpy's own at every other end."""
+    files, count = left["left"], int(left["leftCount"])
+    more = f" and {count - len(files)} more" if count > len(files) else ""
+    what = "an unfinished file" if count == 1 else "unfinished files"
+    return f"The download left {what} that wfpy did not remove: {', '.join(files)}{more}"
 
 
 class _DownloadSaid:
@@ -2192,6 +2213,13 @@ class _Download:
         #: What its process said, the unfinished files it opened among it.
         self.said: _DownloadSaid | None = None
         self.scratch = scratch
+        #: When an engine's own ``fetch`` began (``time.time``); what is there
+        #: of its unfinished files once it has ended (`_left_by_a_download`),
+        #: and who is told where it was stopped, within the end: the host may
+        #: be ending too.
+        self.began: float | None = None
+        self.left: dict[str, Any] = {}
+        self.tell: Callable[[dict[str, Any]], None] | None = None
         self._lock = threading.Lock()
         self._ended = False
         with _DOWNLOADS_GUARD:
@@ -2204,10 +2232,10 @@ class _Download:
         self.partials.append(partials)
         _PLACES.add(partials)
 
-    def end(self, timeout: float) -> None:
+    def end(self, timeout: float, stopped: bool = True) -> None:
         """Kill the process if it runs, and remove its partial files, those
         it had closed too; wait no longer than ``timeout`` for an end under
-        way on another thread."""
+        way on another thread. ``stopped``: it did not end by itself."""
         if not self._lock.acquire(timeout=max(0.0, timeout)):
             return
         try:
@@ -2217,6 +2245,10 @@ class _Download:
                 if self.said is not None:
                     self.said.join(timeout)
                     _remove(_opened_partials(self.said.opened, self.partials))
+                if self.began is not None:
+                    self.left = _left_by_a_download(self.partials, self.began)
+                if stopped and self.left and self.tell is not None:
+                    self.tell(self.left)
                 _remove_scratch(self.scratch)
         finally:
             self._lock.release()
@@ -2282,27 +2314,43 @@ def _opened_partials(paths: list[str], places: list[PartialFiles]) -> list[tuple
     return [file for file in left if file[1:] not in held]
 
 
-def _left_by_a_download(places: list[PartialFiles], since: float) -> list[str]:
-    """The unfinished files that are there once a download has failed, by the
+def _left_by_a_download(places: list[PartialFiles], since: float) -> dict[str, Any]:
+    """The unfinished files that are there once a download has ended, by the
     names its engine gave: those written ``since`` it began, and that no
     process holds open. wfpy could not remove them, or did not know whose they
-    are (a program or a library in C opened them)."""
+    are (a program or a library in C opened them). The fields an event says
+    them in, ``LEFT_SAID`` by name; none where there is none. A folder of many
+    is read for ``LEFT_LOOK_S``: the download's end waits."""
     found = {}
+    until = time.monotonic() + LEFT_LOOK_S
     for place in places:
         folder, ending = partial_files(place)
         for root, _, names in os.walk(folder) if ending and os.path.isabs(folder) else ():
+            if time.monotonic() > until:
+                break
             for name in names:
+                if not name.endswith(ending):
+                    continue
+                if time.monotonic() > until:
+                    break
                 path = os.path.join(root, name)
                 try:
                     its = os.lstat(path)
                 except OSError:
                     continue
                 # A file's time is written by a clock that may be a little late.
-                if name.endswith(ending) and stat.S_ISREG(its.st_mode):
-                    if its.st_ctime >= since - 0.01:
-                        found[path] = (its.st_dev, its.st_ino)
+                if stat.S_ISREG(its.st_mode) and its.st_ctime >= since - 0.01:
+                    found[path] = (its.st_dev, its.st_ino)
     held = _held_open(set(found.values())) if found else set()
-    return sorted(path for path, file in found.items() if file not in held)
+    left = sorted(path for path, file in found.items() if file not in held)
+    if not left:
+        return {}
+    # A name may hold a line break, or bytes that are no text.
+    said = [
+        "".join(c if c.isprintable() else c.encode("unicode_escape").decode() for c in path)
+        for path in left[:LEFT_SAID]
+    ]
+    return {"left": said, "leftCount": len(left)}
 
 
 def _is_in(path: str, place: PartialFiles) -> bool:

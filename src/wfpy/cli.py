@@ -1605,6 +1605,8 @@ class _PullJson:
             # and any after the last of them.
             again = self.downloaded.get("restarted") or []
             fields["restarted"] = [*(self.checked or []), *again]
+            left = ("left", "leftCount")
+            fields.update({key: self.downloaded[key] for key in left if key in self.downloaded})
         self.line("end", outcome="done", **fields)
 
     def stopped(self, kept: tuple[int, int] | None = None) -> None:
