@@ -13,6 +13,9 @@ pytest.importorskip("acp")
 
 from wfpy.acp_client import ACPClient, invoke_opencode_acp
 
+# OpenCode is logged in in the home of whoever runs these.
+pytestmark = pytest.mark.usefixtures("in_the_persons_home")
+
 # Configure logging for tests
 logging.basicConfig(
     level=logging.INFO,
