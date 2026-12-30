@@ -208,6 +208,12 @@ def test_the_models_a_data_file_lists_are_said_with_no_host(
     assert found == {"host": None, "engine": "tones", "task": None, "words": [], "models": [row]}
     assert [m["model"] for m in _json(capsys, "search", "SMA", "ll")["models"]] == ["small"]
     assert _json(capsys, "search", "small", "big")["models"] == []
+    more = _LISTED + '[models.large]\nfiles = ["w.bin"]\n'
+    _engine(project.engine, "raise SystemExit('nobody asks it')", more)
+    names = [[m["model"] for m in _json(capsys, "search", *few)["models"]]
+             for few in ([], ["--limit", "1"], ["LAR"])]  # fmt: skip
+    assert names == [["small", "large"], ["small"], ["large"]]
+    project.lists()
 
     found = _json(capsys, "inspect", "small")
     assert (found["host"], found["model"], found["kind"]) == (None, "small", "audio")
@@ -230,18 +236,22 @@ def test_the_models_a_data_file_lists_are_said_with_no_host(
     assert not project.hosts
 
 
-@pytest.mark.parametrize("variable", ["HF_TOKEN", "MINE"])
+@pytest.mark.parametrize(
+    "variable, server",
+    [("HF_TOKEN", "huggingface.co"), ("MINE", "huggingface.co"), ("HF_TOKEN", "example.org")],
+)
 def test_a_token_for_the_files_a_data_file_lists_is_in_the_lines(
-    project: Project, capsys: pytest.CaptureFixture[str], variable: str
+    project: Project, capsys: pytest.CaptureFixture[str], variable: str, server: str
 ) -> None:
     """Nothing is asked with it. The hub's own variable for the hub's files goes
-    in the project's file, and any other in one's own."""
-    data = 'token_origin = "https://huggingface.co"\n' + _LISTED + "[table]\ntoken_env = {}\n"
+    in the project's file, and any other pair in one's own."""
+    data = f'token_origin = "https://{server}"\n{_LISTED}[table]\ntoken_env = {{}}\n'
     _engine(project.engine, "raise SystemExit('nobody asks it')", data)
     found = _json(capsys, "inspect", "small", "--token-env", variable)
     line = f'token_env = "{variable}"\n'
-    assert (line in found["table"]["lines"]) is (variable == "HF_TOKEN")
-    if variable == "MINE":
+    pair = (variable, server) == ("HF_TOKEN", "huggingface.co")
+    assert (line in found["table"]["lines"]) is pair
+    if not pair:
         path = json.dumps(str(project.engine))
         assert found["tokenTable"]["lines"] == (
             '[models.small]\nmodel = "small"\nengine = "tones"\n' + line
@@ -406,6 +416,25 @@ def test_what_an_engine_says_of_a_model_it_does_not_have_is_the_commands_error(
     status, said = _wfpy(capsys, "models", "inspect", "low", "--engine", "tones", "--json")
     assert status == 1 and said.startswith("Error: It has no such."), said
     assert "Traceback" not in said
+
+
+def test_what_an_agent_can_give_is_of_the_kind_the_model_makes(
+    project: Project, capsys: pytest.CaptureFixture[str]
+) -> None:
+    two = '[makes.image]\nextensions = [".png"]\ninputs = ["text", "reference"]\n'
+    data = DATA + two + "[options]\nseconds = {}\nsize = {}\nsteps = {}\n"
+    data += '[extra.voice]\ntype = "str"\nkinds = ["audio"]\n[extra.ink]\ntype = "str"\n'
+    for said, kind, kinds, taken in (
+        ("'kind': 'audio', ", "audio", ["audio"], ["seconds", "steps"]),
+        ("", None, ["audio", "image"], ["seconds", "size", "steps"]),
+    ):
+        project.has(f"{{{said}'checks': {{'verdict': 'runs'}}}}", data)
+        found = _json(capsys, "inspect", "low")
+        assert (found["kind"], list(found["inputs"])) == (kind, kinds)
+        assert found["options"]["taken"] == taken
+        assert ("size" in found["options"]["notTaken"]) is False
+    project.has("{'kind': 'image', 'checks': {'verdict': 'runs'}}", data)
+    assert list(_json(capsys, "inspect", "low")["options"]["extra"]) == ["ink"]
 
 
 def test_a_revision_that_only_an_agent_can_give_is_not_in_the_table(

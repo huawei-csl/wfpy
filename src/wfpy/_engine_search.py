@@ -368,7 +368,7 @@ def inspect_said(found: dict[str, Any]) -> list[str]:
         if options["extra"]:
             lines.append(f'  its own, in options["extra"]: {", ".join(options["extra"])}')
             lines += [f"    {name}: {form['written']}" for name, form in options["extra"].items()]
-    lines += hub.tables_said(found)
+    lines += hub._tables_said(found)
     its = (found.get("table") or {}).get("options")
     if its:
         lines.append(f"  and on the agent: options={hub._python(its)}")

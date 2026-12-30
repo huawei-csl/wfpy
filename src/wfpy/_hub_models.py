@@ -869,10 +869,10 @@ def inspect_said(found: dict[str, Any]) -> list[str]:
             lines.append(f"  shift: {shift['verdict']}, {shift['reason']}")
     if found.get("soundDropped"):
         lines.append(f"  sound: {found['soundDropped']}")
-    return lines + tables_said(found)
+    return lines + _tables_said(found)
 
 
-def tables_said(found: dict[str, Any]) -> list[str]:
+def _tables_said(found: dict[str, Any]) -> list[str]:
     """The end of an ``inspect``: the tables there are, and the ones to write."""
     lines = []
     if found.get("existing"):
