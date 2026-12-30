@@ -4572,7 +4572,13 @@ def _own_file_refused(file: str, exc: Exception) -> HostError:
         words = str(exc.msg) if isinstance(exc, SyntaxError) else _error_words(exc)
         said = f"does not load: {line}{_shown(words, lines=True)}"
         fix = "Install wfpy again."
-    return HostError("engine-missing", f"wfpy's file {file} {said}.\n  {fix}", where=place)
+    parts = InParts(
+        ("reason", f"wfpy's file {file} {said}."),
+        ("", "\n  "),
+        ("fix", fix),
+        case="wfpy-file", python=_this_python(),
+    )  # fmt: skip
+    return HostError("engine-missing", parts, where=place)
 
 
 def _listed_request(

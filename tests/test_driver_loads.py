@@ -339,8 +339,14 @@ def test_a_driver_that_does_not_load_is_said_with_its_reason(
     out = tmp_path / "out"
     which = "This was the engine 'diffusers' with the model 'm', on the host 'default'."
     assert f"Error: make: {why}\n  {fix}\n  {which}\n" in told(*_run_argv(source, out))
+    # The same in fields, for an editor.
     [record] = out.glob("*/run.wf-run.json")
-    assert why in json.loads(record.read_text())["error"]["message"]
+    error = json.loads(record.read_text())["error"]
+    assert f"{why}\n  {fix}" in error["message"]
+    assert (error["code"], error["case"]) == ("engine-missing", "wfpy-file")
+    assert (error["reason"], error["fix"]) == (why, fix)
+    assert (error["engine"], error["host"]) == ("diffusers", "default")
+    assert "packages" not in error and "command" not in error
 
 
 def _answer(copy: Path, entry: str, request: dict[str, object], *more: str) -> dict[str, Any]:

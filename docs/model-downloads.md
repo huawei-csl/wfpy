@@ -666,6 +666,7 @@ package that is there already.
 | `video-writer` | the packages that write an `.mp4` file |
 | `no-ffmpeg` | ffmpeg, though the package that brings it is there: `fix` says how to give the host one |
 | `engine-code` | nothing: the engine's own code cannot be loaded, and `detail` says why |
+| `wfpy-file` | a file of wfpy's own, which the host does not find, cannot read or cannot load: `reason` names it and says why |
 
 More codes and cases may come: a reader shows `reason` and `fix` of one it does
 not know. A text of more than 4,000 characters keeps its start and its end; a
