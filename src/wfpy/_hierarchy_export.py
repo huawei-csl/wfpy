@@ -62,7 +62,7 @@ def _export_instance(
     lineage: tuple[str, ...],
     instance: Any = None,
 ) -> dict[str, Any]:
-    from wfpy.graph import export_graph_json
+    from wfpy.graph import SecondProducer, TwoSources, export_graph_json
     from wfpy.runner import _build_workflow_graph, nested_workflow_arguments
 
     entry: dict[str, Any] = {
@@ -77,6 +77,11 @@ def _export_instance(
         args, kwargs = nested_workflow_arguments(instance)
         graph = _build_workflow_graph(wf_def, args, kwargs)
         exported = export_graph_json(graph)
+    except (SecondProducer, TwoSources) as exc:
+        if not path:
+            raise  # the root's own: `wfpy plan` says it, or draws it (`partial`)
+        entry["error"] = str(exc)
+        return entry
     except Exception as exc:  # an instance that does not elaborate is reported, not fatal
         entry["error"] = f"{type(exc).__name__}: {exc}"
         return entry

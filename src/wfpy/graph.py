@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
+from collections.abc import Iterable, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -84,23 +85,66 @@ def _definition_location(definition: Any) -> dict[str, Any]:
     return {"file": file, "line": start}
 
 
-# The kinds of node that read every producer connected into one input port:
-# a viewer takes every queue's tokens, a streamblocks node one from each.
-# Every other node reads the first producer's queue alone.
-READS_EVERY_PRODUCER = frozenset({"viewer", "streamblocks"})
+def in_two_branches(one: Sequence[str], other: Sequence[str]) -> bool:
+    """Whether two nodes are in the two branches of one ``if_``, of which a run
+    takes one: ``one`` and ``other`` are the blocks each is in, the outermost
+    first, each the construct's name and its branch (``i:then``)."""
+    parted = next(((a, b) for a, b in zip(one, other) if a != b), None)
+    return parted is not None and len({block.rpartition(":")[0] for block in parted}) == 1
 
 
-def second_producer_notice(port: str, first: str, second: str) -> str:
-    """What wfpy says of a second producer connected into one input port:
-    ``port`` the input (``t.In``), ``first`` the producer connected first
-    and ``second`` the other (``a.Out``, or a boundary input as ``"A"``).
-    The runtime's warning and the sidecar's are this one text."""
+def second_producer_refusal(
+    port: str,
+    first: str,
+    second: str,
+    into: str,
+    *,
+    branches: bool = False,
+    lines: Iterable[int | None] = (),
+    file: str | None = None,
+) -> str:
+    """Why a port with a connection into it takes no other: ``port`` the one
+    they go into (``t.In``, or the workflow's own output as ``"Out"``),
+    ``first`` the producer connected first and ``second`` the other
+    (``a.Out``, or a boundary input as ``"A"``), ``into`` what the port is of:
+    ``node``, ``output`` (the workflow's own) or ``control`` (an ``if_``'s
+    ``cond``, a ``loop``'s ``iter``). ``branches`` is `in_two_branches` of the
+    two producers: only one of them sends, so a node with a port for each would
+    wait for both, and it is not told to be made. ``lines`` are those of the two
+    ``connect()`` calls and ``file`` the file they are in, as far as known.
+    A run, a drawing and the sidecar's ``connect`` say this one text."""
+    known = list(dict.fromkeys(line for line in lines if isinstance(line, int)))
+    where = ""
+    if known:
+        where = "line " + str(known[0]) if len(known) == 1 else f"lines {known[0]} and {known[1]}"
+        where = f" See {where}{f' of {Path(file).name}' if file else ''}."
+    merge = "a node that merges them in front of"
+    each = ", with an input port and an action for each branch" if branches else ""
+    owner = port.split(".", 1)[0]
+    if into == "output":
+        write = f"Give the workflow an output for each, or put {merge} {port}{each}."
+    elif into == "control" or branches:
+        write = f"Put {merge} {owner}{each}."
+    else:
+        write = f"Give {owner} an input port for each, or put {merge} it."
     return (
-        f"{port}: {second} is connected into this input port after {first}. An input "
-        f"port reads one producer: the node reads {first} and never reads what "
-        f"{second} sends. Give the node an input port for each producer, or put a "
-        "node that merges them in front of it."
+        f"{second} cannot go into {port}: {first} is already connected to it.{where} "
+        f"Only one connection can go into a port. {write}"
     )
+
+
+class SecondProducer(ValueError):
+    """A workflow refused as it is built: two producers are connected into one
+    port. ``file`` and ``line`` are the later ``connect()``'s, and ``graph``
+    is the graph as the body made it, which a drawing shows with the error on
+    it (``partial.build_partial_graph``)."""
+
+    def __init__(self, message: str, graph: WorkflowGraph, connection: Connection) -> None:
+        super().__init__(message)
+        self.graph = graph
+        place = _said_at(connection)
+        self.file: str | None = place.get("file")
+        self.line: int | None = place.get("line")
 
 
 def duplicate_connection_notice(port: str, producer: str, first_line: int | None) -> str:
@@ -156,16 +200,13 @@ def _endpoint_text(endpoint: Any, control_names: dict[str, str] | None = None) -
 
 
 def warn_wiring_mistakes(graph: WorkflowGraph, module: str | None = None) -> None:
-    """Warn of each producer connected into an input port after another, and
-    of each ``connect()`` of two ports already joined, at the line of the
-    later ``connect()``, and of each ``connect()`` that carries nothing, since
-    it comes from an input port of a node whose action wfpy infers. None
-    changes the run: a node reads the first producer, and the other's tokens
-    stay in their queue (the queue trace's ``leftovers``); a pair joined twice
-    is one edge (`add_connection`). And of each ``if_()`` and ``loop()`` with
-    nothing to read, which does nothing.
-    Called once the builder has returned, when the nodes have the names the
-    workflow's locals give them.
+    """Warn of each ``connect()`` of two ports already joined, at the line of
+    the later ``connect()``, and of each ``connect()`` that carries nothing,
+    since it comes from an input port of a node whose action wfpy infers.
+    Neither changes the run: a pair joined twice is one edge
+    (`add_connection`). And of each ``if_()`` and ``loop()`` with nothing to
+    read, which does nothing. Called once the builder has returned, when the
+    nodes have the names the workflow's locals give them.
 
     ``module`` is the name of the module of the workflow's function, whose
     registry counts the warning as one raised there would be."""
@@ -209,44 +250,95 @@ def warn_wiring_mistakes(graph: WorkflowGraph, module: str | None = None) -> Non
             name = graph.control_local_names.get(node_id, made.name)
             warn(no_source_notice(made.kind, name), made.source)
 
-    kinds: dict[int, str] = {}
     inferred: dict[int, tuple[TaskMeta, Any]] = {}
     for record in graph.actors.values():
         meta = record.meta
-        kinds[id(record.instance)] = meta.kind if isinstance(meta, TaskMeta) else "workflow"
         action = inferred_action(meta) if isinstance(meta, TaskMeta) else None
         if isinstance(meta, TaskMeta) and action is not None:
             inferred[id(record.instance)] = (meta, action)
-    first: dict[tuple[Any, ...], Any] = {}
     for conn in graph.connections:
-        target, source = conn.to_port, conn.from_port
-        if isinstance(source, PortInstance) and id(source.actor_instance) in inferred:
-            meta, action = inferred[id(source.actor_instance)]
-            port = source.port_descriptor
-            name = port.name or port.attr_name
-            if port.direction == "in" and name not in action.produces:
-                outputs = [pd.attr_name for pd in meta.output_ports.values()]
-                message = nothing_carried_notice(
-                    names(source), name, names(target), meta.name, outputs
-                )
-                warn(message, conn.called_at or conn.source)
-        # A node's input port, or a control construct's (an `if_`'s `cond`,
-        # a `loop`'s `iter`), which reads its first producer too.
-        if isinstance(target, PortInstance):
-            if kinds.get(id(target.actor_instance)) in READS_EVERY_PRODUCER:
-                continue
-        elif not isinstance(target, ControlPortInstance):
+        source = conn.from_port
+        if not isinstance(source, PortInstance) or id(source.actor_instance) not in inferred:
             continue
-        key = _endpoint_key(target)
-        earlier = first.setdefault(key, conn.from_port)
+        meta, action = inferred[id(source.actor_instance)]
+        port = source.port_descriptor
+        name = port.name or port.attr_name
+        if port.direction == "in" and name not in action.produces:
+            outputs = [pd.attr_name for pd in meta.output_ports.values()]
+            message = nothing_carried_notice(
+                names(source), name, names(conn.to_port), meta.name, outputs
+            )
+            warn(message, conn.called_at or conn.source)
+
+
+def _said_at(conn: Connection) -> dict[str, Any]:
+    """Where a connection is said to be written: the line of its
+    ``connect()``, a helper's at the line of the body's call."""
+    return conn.called_at or conn.source or {}
+
+
+def second_producers(graph: WorkflowGraph) -> list[tuple[Connection, str]]:
+    """Each connection of *graph* into a port that has one already, in the
+    order the body makes them, with what wfpy says of it. An input port has
+    one producer, whatever the kind of its node, and so have an ``if_``'s
+    ``cond``, a ``loop``'s ``iter`` and an output of the workflow itself."""
+
+    def names(endpoint: Any) -> str:
+        return _endpoint_text(endpoint, graph.control_local_names)
+
+    first: dict[tuple[Any, ...], Connection] = {}
+    found: list[tuple[Connection, str]] = []
+    for conn in graph.connections:
         # By what the ends are, never by their text: two nodes may be
         # written alike (one name bound twice).
-        if _endpoint_key(earlier) == _endpoint_key(conn.from_port):
+        earlier = first.setdefault(_endpoint_key(conn.to_port), conn)
+        if earlier is conn:
             continue
-        message = second_producer_notice(
-            names(target), names(earlier), names(conn.from_port)
+        if isinstance(conn.to_port, str):
+            into = "output"
+        else:
+            into = "control" if isinstance(conn.to_port, ControlPortInstance) else "node"
+        at, before = _said_at(conn), _said_at(earlier)
+        same_file = before.get("file") == at.get("file")
+        message = second_producer_refusal(
+            names(conn.to_port),
+            names(earlier.from_port),
+            names(conn.from_port),
+            into,
+            branches=in_two_branches(
+                _blocks(graph, earlier.from_port), _blocks(graph, conn.from_port)
+            ),
+            lines=(before.get("line") if same_file else None, at.get("line")),
+            file=at.get("file"),
         )
-        warn(message, conn.called_at or conn.source)
+        found.append((conn, message))
+    return found
+
+
+def _blocks(graph: WorkflowGraph, endpoint: Any) -> tuple[str, ...]:
+    """The blocks that the node or the construct of ``endpoint`` is made in, as
+    `in_two_branches` reads them; none for a port of the workflow itself."""
+    scope: str | None = None
+    if isinstance(endpoint, ControlPortInstance):
+        scope = graph.control_nodes[endpoint.control_node_id].parent_scope_id
+    elif not isinstance(endpoint, str):
+        records = graph.actors.values()
+        node = endpoint.actor_instance
+        scope = next((record.scope_id for record in records if record.instance is node), None)
+    blocks: list[str] = []
+    while scope is not None and (held := graph.scopes.get(scope)) is not None:
+        if held.control_node_id is not None:
+            blocks.insert(0, f"{held.control_node_id}:{held.kind}")
+        scope = held.parent_id
+    return tuple(blocks)
+
+
+def refuse_second_producer(graph: WorkflowGraph) -> None:
+    """Refuse a workflow whose body connects two producers into one port, in
+    the words of the first such ``connect()``. Called once the builder has
+    returned, as `warn_wiring_mistakes` is, for the names it says."""
+    for conn, message in second_producers(graph):
+        raise SecondProducer(message, graph, conn)
 
 
 @dataclasses.dataclass

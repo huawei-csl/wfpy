@@ -136,7 +136,9 @@ class Ports:
   `run_out_dir()`, not `os.environ["WF_RUN_OUT_DIR"]`: the process's variable, which `run()`
   still sets, names only the run started last when two runs are at once in one process.
 - An output port **broadcasts**: wiring it to three consumers gives each its own copy of
-  the token. An input port does **not** fan in; see `wfpy-graph-composition`.
+  the token. An input port takes **one** connection: a second one is an error, and the
+  workflow does not start. For two producers, give the node an input port for each; see
+  `wfpy-graph-composition`.
 - **A token is a value of its own.** It is copied as it is sent and again for each task
   that reads it, so changing a list after it was sent, or the list an action was given,
   changes nothing another node reads. A number, text, `bytes`, a path, a date and a tuple of

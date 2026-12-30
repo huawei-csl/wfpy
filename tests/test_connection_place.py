@@ -207,7 +207,9 @@ MADE = {
     "an-if-that-leaves": "    if not YES:\n        return\n    x: Make = Make()\n",
     "an-if-s-then": '    cond = if_("Go")\n    with cond.then:\n        x = Make()\n',
     "a-loop-s-body": '    each = loop("Items")\n    with each:\n        x = Make()\n',
-    "below-a-connection": "    a = Make()\n    connect(a.Out, b.In)\n    x = Make()\n",
+    "below-a-connection": (
+        "    a = Make()\n    c = Take()\n    connect(a.Out, c.In)\n    x = Make()\n"
+    ),
     "made-again": "    x = Make()\n    x: Make = Make()\n",
     "read-below-its-block": "    if YES:\n        x = Make()\n    print(x)\n",
     "while-true-that-breaks": "    while True:\n        x = Make()\n        break\n",

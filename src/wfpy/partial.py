@@ -10,7 +10,9 @@ from wfpy._source_bytes import lenient_text
 from wfpy.graph import ActorRecord
 from wfpy.graph import export_graph_json
 from wfpy._node_names import BodyNames
-from wfpy.graph import TwoSources, WorkflowGraph, two_sources
+from wfpy.graph import (
+    SecondProducer, TwoSources, WorkflowGraph, second_producers, two_sources
+)
 
 
 @dataclass
@@ -53,7 +55,7 @@ def build_partial_graph(
     on the nodes it belongs to. Where that reading cannot be made either, a
     conservative AST-only stub keeps at least the node names.
     """
-    if isinstance(exc, TwoSources):
+    if isinstance(exc, (SecondProducer, TwoSources)):
         # The body ran to its end: the graph it made, the error on it.
         return _finalize_graph(exc.graph, [], partial=True)
     top_error = PartialError(message=_format_exc(exc), file=file_path)
@@ -672,6 +674,35 @@ def _mark_two_sources(
         errors.append(PartialError(message, str(place.get("file", "")), place.get("line"), 1))
 
 
+def _mark_second_producers(
+    data: dict[str, Any], graph: WorkflowGraph, errors: list[PartialError]
+) -> None:
+    """Say each connection into a port that has one already
+    (`graph.second_producers`) on the node of the port, at the later
+    ``connect()``, mark its edge, and add it to the graph's ``errors``, as the
+    drawings of the source do: the export of ``graph``, whose edges are its
+    connections one for one."""
+    exported = data["graph"]
+    nodes = {node["id"]: node for node in exported["nodes"]}
+    edges = {id(conn): edge for conn, edge in zip(graph.connections, exported["edges"])}
+    for conn, message in second_producers(graph):
+        edge = edges[id(conn)]
+        node = nodes[edge["toNode"]]
+        meta = node.setdefault("meta", {})
+        meta.setdefault("diagnostics", []).append(
+            {"severity": "error", "code": "second_producer", "message": message}
+        )
+        for flags in (meta, edge.setdefault("meta", {})):
+            flags["isErrored"] = True
+            flags.setdefault("errorMessage", message)
+        place = conn.called_at or conn.source or {}
+        if isinstance(place.get("line"), int):
+            # For the Problems panel, as a failed connect's.
+            at = {"file": place["file"], "line": place["line"], "column": 1}
+            node.setdefault("location", at)
+        errors.append(PartialError(message, str(place.get("file", "")), place.get("line"), 1))
+
+
 def _finalize_graph(
     graph: WorkflowGraph,
     errors: list[PartialError],
@@ -683,6 +714,7 @@ def _finalize_graph(
     if failed_connects:
         _apply_node_flags(data, failed_connects, errors, file_path)
     _mark_two_sources(data, graph, errors)
+    _mark_second_producers(data, graph, errors)
     data["partial"] = partial
     data["errors"] = [
         {"message": e.message, "file": e.file, "line": e.line, "column": e.column}

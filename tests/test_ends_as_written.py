@@ -267,16 +267,14 @@ class Named:
             """
     connect("Go", getattr(c := Up(), "In"))
     connect(c.Out, a.In)
-    connect(a.Out, b.In)
-    connect(b.Out, "R")
-    connect(getattr(Up(), "Out"), "R")
+    connect(getattr(Up(), "Out"), b.In)
+    connect(a.Out, "R")
 """,
             [
                 '"Go" -> c.In',
                 "c.Out -> a.In",
-                "a.Out -> b.In",
-                'b.Out -> "R"',
-                'up_3.Out -> "R"',
+                "up_3.Out -> b.In",
+                'a.Out -> "R"',
             ],
         ),
         (

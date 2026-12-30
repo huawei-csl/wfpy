@@ -1262,15 +1262,47 @@ and Claude Code a turn as well.
   switch interval. Measured: 300 KB ends 0.2 s after the second Ctrl-C with
   its record; 30 MB ends 2.1 to 2.5 s after it with the ledger's line, the
   line of the writes given up, no live file and nothing half written.
-- A second producer connected into one input port is warned of when the
-  graph is built: a `UserWarning` at the line of the later `connect()`,
-  naming the port and both producers (`t.In: b.Out is connected into this
-  input port after a.Out. ...`). The sidecar's graph puts the same text on
-  the node (`metadata.diagnostics`, code `second_producer`), as it does the
-  warning of a port without a direction. The run is unchanged: the node
-  reads the producer connected first. A viewer, which reads every producer,
-  is not warned of, nor in the sidecar's graph a node whose class it does
-  not read.
+- **A port takes one connection. A workflow that connects two outputs into
+  one port does not start.** An output can go to any number of inputs, and each
+  gets its own copy of every token. An input has exactly one connection into
+  it. Before, wfpy ran such a workflow: a node read the first output and never
+  the second, a viewer could leave what came on the second unshown, a
+  `@streamblocks(facade="instance")` node took one of each and used the last,
+  and an output of the workflow got the tokens of both, mixed as they came.
+  Now `wfpy run` and `wfpy plan` say it in one line, before anything runs:
+  `Error: b.Out cannot go into n.In: a.Out is already connected to it. See
+  lines 20 and 21 of flow.py. ...` (`run()` raises it as a `ValueError`). The
+  rule is the same for every node, a viewer included, for an `if_`'s `cond`, a
+  `loop`'s `iter` and an output of the workflow, in a nested workflow too. The
+  drawing shows the error on the node and on the second connection (code
+  `second_producer`), and an editor's `connect` refuses to write that
+  connection. The same `connect()` written twice is still one connection, with
+  its warning. A stopped or failed run of such a workflow is not resumed: the
+  resume says the same line. What to write instead:
+  - Give the node an input port for each output. A viewer with two input ports
+    shows what comes on either.
+  - Give the workflow an output for each.
+  - For the two branches of an `if_` that give one result, add a node that
+    merges them, with a port and an action for each branch. The message says
+    this alone for two such branches. The node passes on whichever comes:
+
+    ```python
+    @task
+    class Merge:
+        class Ports:
+            Then = Port[str](direction="in")
+            Else = Port[str](direction="in")
+            Out = Port[str](direction="out")
+
+        @action(consumes={"Then": 1}, produces={"Out": 1})
+        def from_then(self, value): return value
+
+        @action(consumes={"Else": 1}, produces={"Out": 1})
+        def from_else(self, value): return value
+    ```
+
+    One action that takes both ports is wrong here, and wfpy cannot see it: it
+    waits for a token on each, only one branch runs, and nothing comes out.
 - An action with one output port that returns a dict with no key of that
   port prints one line the first time each action of a node does it in a
   run, naming the node (by its path in a sub-workflow), the action, the
@@ -3239,13 +3271,6 @@ and Claude Code a turn as well.
     request with no end at all, for a file `connect` may not write and for an
     `expectedRevision` that is no longer the file's. It answers what `connect`
     answers to the same request.
-- A viewer with several producers on one port shows what each of them sends. A
-  picture or a file whose producer finished after the one connected first had
-  sent its last was never shown, and stayed in the run's `leftovers`; with a
-  first producer that sent nothing, the viewer showed none at all. A firing of
-  a viewer takes what waits, the producers in the order they are connected.
-  Nothing changes for the nodes that read the producer connected first. It was
-  so since the first release.
 - A model host that ended as it started could lose the reason it gave. The
   error said `exited with status 3` and nothing of the host's last lines,
   which say why (a library that is not installed, a path that is not

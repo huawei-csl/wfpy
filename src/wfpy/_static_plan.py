@@ -54,13 +54,14 @@ _NODE_CODES = (
     "end_not_read",
     "node_not_port",
     "port_name_shared",
+    "second_producer",
     "action_key",
     "not_iterable",
     "two_sources",
     "no_source",
 )
 #: Those that are a run's refusal, in its own words.
-_REFUSALS = ("port_name_shared", "node_not_port", "not_a_port", "not_iterable", "two_sources")
+_REFUSALS = ("port_name_shared", "node_not_port", "not_a_port", "not_iterable", "two_sources", "second_producer")
 
 
 class _Shown:
@@ -183,6 +184,7 @@ def _class_workflow_payload(
     `connections` its body writes as a literal list of name pairs, which the
     runtime connects as the workflow's own ports (`runner._build_workflow_graph`)."""
     from wfpy._project_index import workflow_ports
+    from wfpy.rewrite import _say_second_producers
 
     declared = workflow_ports(text, Path(file_path), cast(Any, node))
     if not declared:
@@ -241,7 +243,11 @@ def _class_workflow_payload(
                     "location": {"file": file_path, "line": statement.lineno},
                 }
             )
-    return {"workflow": node.name, "nodes": nodes, "edges": edges}
+    payload: dict[str, Any] = {"workflow": node.name, "nodes": nodes, "edges": edges}
+    refused = _say_second_producers(nodes, edges, lambda line: True)
+    if refused:
+        payload.update(partial=True, errors=refused)
+    return payload
 
 
 # ── From the static reading to the runtime's document ──────────────────
@@ -669,6 +675,7 @@ def _document(
         if name.isidentifier():
             graph.rename_control_node(record.node_id, name)
 
+    refused_edges: dict[int, str] = {}
     for edge in payload.get("edges", []):
         ends: list[Any] = []
         written_at = (edge.get("location") or {}).get("line")
@@ -687,16 +694,23 @@ def _document(
         if len(ends) != 2:
             continue  # an end on a name the workflow does not bind
         # A pair of ports joined twice is one edge, as in the runtime's graph.
-        graph.add_connection(
-            Connection(
-                from_port=cast(Any, ends[0]),
-                to_port=cast(Any, ends[1]),
-                scope_id=scopes.get(str(edge.get("scope", "scope:root")), "scope:root"),
-                source=_place(edge.get("location"), file_path),
-            )
+        connection = Connection(
+            from_port=cast(Any, ends[0]),
+            to_port=cast(Any, ends[1]),
+            scope_id=scopes.get(str(edge.get("scope", "scope:root")), "scope:root"),
+            source=_place(edge.get("location"), file_path),
         )
+        graph.add_connection(connection)
+        if (edge.get("metadata") or {}).get("isErrored"):
+            refused_edges[id(connection)] = edge["metadata"]["errorMessage"]
 
     document = export_graph_json(graph)
+    for connection, exported in zip(graph.connections, document["graph"]["edges"]):
+        if id(connection) in refused_edges:
+            exported["meta"] = {
+                "isErrored": True,
+                "errorMessage": refused_edges[id(connection)],
+            }
     written = {str(node.get("id")): node for node in document["graph"]["nodes"]}
     for position, node in enumerate(payload_nodes):
         drawn = written.get(str(doc_ids[position]))
