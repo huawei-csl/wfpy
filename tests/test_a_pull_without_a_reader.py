@@ -17,6 +17,7 @@ filled to their last byte before it starts, or a pseudo-terminal.
 
 from __future__ import annotations
 
+import argparse
 import json
 import os
 import re
@@ -27,7 +28,7 @@ import sys
 import threading
 import time
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
 
 import pytest
 
@@ -53,12 +54,14 @@ stub_python = diffusers_tests.stub_python
 #: What a bound is given beside its own length, for a machine whose
 #: processors are all taken: the bound itself is the code's.
 _LOADED_S = 4.0
-#: What a pull whose lines nobody reads says of it, once, after its stop.
+#: What a pull whose lines nobody reads says of it, once, after its stop,
+#: and the time it says it waits: what is left of the two bounds.
 _UNREAD = re.compile(
-    r"wfpy: nothing reads the lines of this pull\. The pull (is stopped|had ended)\. wfpy waits "
-    r"[1-3] more seconds? for a reader, then ends without sending the rest\. Press Ctrl-C again "
-    r"to end it now\.\n"
+    r"wfpy: nothing reads the lines of this pull\. The pull (is stopped|had ended|had failed)\. "
+    rf"wfpy waits {cli._LAST_WRITES_S - cli._UNREAD_S:g} more seconds for a reader, then ends "
+    r"without sending the rest\. Press Ctrl-C again to end it now\.\n"
 )
+_SLOW = "wfpy: the reader of this pull's lines is slow. The pull is stopped. "
 #: How long the end of a host and its download takes at most here: neither
 #: is stuck.
 _HOST_END_S = 3.0
@@ -71,7 +74,7 @@ _FILLER = b"."
 #: of a pull, each write of the command's own to a stream, and each Ctrl-C as a handler
 #: has it, wfpy's or Python's own.
 _COMMAND = """
-import faulthandler, fcntl, itertools, os, signal, sys, termios, time
+import argparse, faulthandler, fcntl, itertools, os, signal, sys, termios, time
 signal.signal(signal.SIGINT, signal.default_int_handler)
 faulthandler.dump_traceback_later(120, exit=True, file=open(sys.argv[1] + "/stacks", "w"))
 if os.isatty(0):
@@ -80,6 +83,8 @@ from wfpy import _generation_runtime, _stdio_runtime, cli
 
 from wfpy._model_host_client import ModelHost
 
+if os.environ.get("IGNORES_SIGINT"):
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
 marks, argv = sys.argv[1], sys.argv[2:]
 
 set_to, handler = signal.signal, signal.getsignal
@@ -97,7 +102,8 @@ def noted(by):
 
 signal.signal = lambda signum, by: set_to(signum, noted(by))
 signal.getsignal = lambda signum: getattr(handler(signum), "by", handler(signum))
-signal.signal(signal.SIGINT, signal.default_int_handler)
+if not os.environ.get("IGNORES_SIGINT"):
+    signal.signal(signal.SIGINT, signal.default_int_handler)
 for bound in ("_UNREAD_S", "_LAST_WRITES_S"):
     if "TEST" + bound in os.environ:
         setattr(cli, bound, float(os.environ["TEST" + bound]))
@@ -112,6 +118,20 @@ def marked(name, call):
         return given
     return _marked
 
+if hasattr(_generation_runtime, "_pull_events"):
+    pull_events = _generation_runtime._pull_events
+
+    def noted_events(*given, **how):
+        on_event = pull_events(*given, **how)
+
+        def _noted(event):
+            on_event(event)
+            if event.get("filesTotal"):
+                open(marks + "/figures", "w").close()
+
+        return _noted
+
+    _generation_runtime._pull_events = noted_events
 status_line, rewrites = _generation_runtime.status_line, itertools.count()
 
 def rewritten(text, *args, **how):
@@ -123,6 +143,30 @@ cli.print = marked("answer", print)
 if "LineWriter" in vars(_stdio_runtime):
     _stdio_runtime.LineWriter.make = marked("make", _stdio_runtime.LineWriter.make)
     cli.flush_stdout = marked("answer", cli.flush_stdout)
+if hasattr(cli, "_Pull"):
+    cli._Pull._hand_over_the_end = marked("make", cli._Pull._hand_over_the_end)
+if os.environ.get("SLOW_AT"):
+    # A step of the start that takes long, for a Ctrl-C in it.
+    of, step = (cli, "_is_lora") if os.environ["SLOW_AT"] == "lookup" else (
+        argparse.ArgumentParser, "parse_args")
+    began = getattr(of, step)
+
+    def taken(*args, **how):
+        given = began(*args, **how)
+        if not os.path.exists(marks + "/start"):
+            open(marks + "/start", "w").close()
+            time.sleep(1.0)
+        return given
+
+    setattr(of, step, taken)
+if os.environ.get("SLOW_TO_COUNT"):
+    kept = cli._kept_on_disk
+
+    def counted(where):
+        time.sleep(0.5)
+        return kept(where)
+
+    cli._kept_on_disk = counted
 if os.environ.get("SLOW_TO_FINISH"):
     finish = ModelHost._finish
 
@@ -145,15 +189,26 @@ cli.main()
 
 
 def _fill(fd: int) -> None:
-    """Write into *fd* until it takes not one byte more."""
-    os.set_blocking(fd, False)
-    for piece in (_FILLER * 4096, _FILLER):
-        try:
-            while True:
-                os.write(fd, piece)
-        except BlockingIOError:
-            pass
-    os.set_blocking(fd, True)
+    """Write into *fd* until it takes not one byte more, a moment later
+    either: a terminal hands on what it was given on a thread of the
+    kernel's. Through an opening of its own (Linux), so that a write of the
+    child's to the same terminal does not find it non-blocking."""
+    own = os.open(f"/dev/fd/{fd}", os.O_WRONLY | os.O_NOCTTY | os.O_NONBLOCK)
+    os.set_blocking(own, False)
+    try:
+        full = 0
+        while full < 3:
+            full += 1
+            for piece in (_FILLER * 4096, _FILLER):
+                try:
+                    while os.write(own, piece):
+                        full = 0
+                except BlockingIOError:
+                    pass
+            time.sleep(0.02)
+    finally:
+        os.set_blocking(own, True)
+        os.close(own)
 
 
 def _terminal_until(master: int, text: str, seconds: float = 60) -> str:
@@ -174,6 +229,7 @@ class _Pipe:
         self.end, self.given = os.pipe()
         self.parts: list[bytes] = []
         self._thread: threading.Thread | None = None
+        self._gone = False
         if stalled:
             _fill(self.given)
 
@@ -181,9 +237,19 @@ class _Pipe:
         self._thread = threading.Thread(target=self._read, daemon=True)
         self._thread.start()
 
+    def go(self) -> None:
+        """The reader goes away, and what is written after it finds none."""
+        self._gone = True
+        assert self._thread is not None
+        self._thread.join(30)
+        os.close(self.end)
+
     def _read(self) -> None:
-        while part := os.read(self.end, 65536):
-            self.parts.append(part)
+        while not self._gone:
+            if select.select([self.end], [], [], 0.05)[0]:
+                if not (part := os.read(self.end, 65536)):
+                    return
+                self.parts.append(part)
 
     def text(self) -> str:
         return b"".join(self.parts).lstrip(_FILLER).decode(errors="replace")
@@ -328,9 +394,12 @@ def _pull(
     terminal: int | None = None,
     host: str = "",
     more: dict[str, str] | None = None,
+    there: bool = True,
     **env: Any,
 ) -> _Command:
-    _publish(tmp_path, "org/vega")
+    """``wfpy models pull vega``, of a model the hub has, or has not."""
+    if there:
+        _publish(tmp_path, "org/vega")
     source = _project(tmp_path, python, _VEGA, host=host, **env)
     return _Command(
         tmp_path, source, "pull", "vega", *argv, stalled=stalled, terminal=terminal, more=more
@@ -402,6 +471,7 @@ def test_a_reader_that_reads_on_has_every_line_of_a_stopped_pull(
         WFPY_STUB_DOWNLOAD_S=20,
     )
     _in_flight(tmp_path, command)
+    command.until((command.marks / "figures").exists, "the first figures")
     command.host_and_download()
     command.ctrl_c()
     command.until_held("make")
@@ -415,6 +485,8 @@ def test_a_reader_that_reads_on_has_every_line_of_a_stopped_pull(
     events = _events(said)
     assert command.err.whole() == ""
     assert events[0]["event"] == "start" and events[-1]["outcome"] == "stopped", events
+    # Its figures are the last the host said, whose lines were not written.
+    assert events[-1]["filesTotal"] == 9, events
     assert events[-1]["bytesKept"] == sum(_wfpy_partials(tmp_path, "org/vega").values())
 
 
@@ -490,6 +562,111 @@ def test_a_ctrl_c_ends_a_pull_whose_last_line_nobody_reads(
     else:
         line = _UNREAD.fullmatch(err)
         assert line is not None and line[1] == "had ended" and out == "", err
+
+
+@pytest.mark.parametrize("then", ["read on", "ctrl-c", "ctrl-c, read on"])
+@pytest.mark.parametrize("how", [(), ("--json-lines",)], ids=["lines", "json-lines"])
+def test_a_failed_pull_says_its_error_whoever_stopped_reading(
+    tmp_path: Path, stub_python: str, how: tuple[str, ...], then: str
+) -> None:
+    """The hub has no such model, and nobody reads stdout: the error is on
+    stderr before any Ctrl-C, once, and the stop says that the pull had
+    failed. The lines of JSON have their ``end`` too for a reader that reads
+    on, the failure in it."""
+    command = _pull(tmp_path, stub_python, *how, stalled=("stdout",), there=False)
+    command.until(lambda: command.err.text().endswith("\n"), "the error")
+    error = command.err.text()
+    assert error.startswith("Error: ") and "org/vega" in error, error
+    if "ctrl-c" in then:
+        command.ctrl_c()
+    if "read on" in then:
+        command.out.read()
+    if then == "read on":
+        assert command.proc.wait(30) == 1
+    else:
+        command.ended_by_sigint(cli._LAST_WRITES_S + _LOADED_S)
+    out, err = command.out.whole(), command.err.whole()
+    assert err.startswith(error), err
+    after = err[len(error) :]
+    if "read on" in then and how:
+        end = _events(out)[-1]
+        assert end["event"] == "end" and end["outcome"] == "failed", end
+        assert error == f"Error: {end['message']}\n" and after == "", err
+    elif then == "read on":
+        assert after == "", err
+    elif how:
+        line = _UNREAD.fullmatch(after)
+        assert line is not None and line[1] == "had failed" and out == "", err
+    else:
+        assert after == (
+            "interrupted: the pull had failed already, and nothing of it was stopped\n"
+        )
+
+
+@pytest.mark.parametrize("at", ["arguments", "lookup"])
+@pytest.mark.parametrize("how", [(), ("--json-lines",)], ids=["lines", "json-lines"])
+def test_a_ctrl_c_before_the_download_began_says_so(
+    tmp_path: Path, stub_python: str, how: tuple[str, ...], at: str
+) -> None:
+    """While the command reads its arguments, or looks up the name: the lines
+    of JSON have their one ``end`` all the same."""
+    command = _pull(tmp_path, stub_python, *how, more={"SLOW_AT": at})
+    command.until((command.marks / "start").exists, "its start")
+    command.ctrl_c()
+    command.ended_by_sigint(_LOADED_S)
+    out, err = command.out.whole(), command.err.whole()
+    if not how:
+        assert err == "interrupted: the pull was stopped before its download began\n"
+        assert out == ""
+        return
+    (end,) = _events(out)
+    assert err == "" and end.pop("v") == 1
+    assert end == {
+        "event": "end",
+        "name": "vega",
+        "kind": "model",
+        "outcome": "stopped",
+        **dict.fromkeys(["filesDone", "filesTotal", "bytesDone", "bytesTotal", "bytesKept"]),
+    }
+
+
+@pytest.mark.parametrize("ended", ["done", "failed", "done, SIGINT ignored"])
+def test_a_reader_that_goes_once_the_pull_has_ended_stopped_nothing(
+    tmp_path: Path, stub_python: str, ended: str
+) -> None:
+    """Its last lines wait for a reader that closes the pipe: the pull did
+    what it did, and its status says it. Where SIGINT is ignored (a script's
+    job in the background) a reader that goes stops no pull at all."""
+    ignored = "ignored" in ended
+    command = _pull(
+        tmp_path,
+        stub_python,
+        "--json-lines",
+        stalled=() if ignored else ("stdout",),
+        there=ended != "failed",
+        more={"IGNORES_SIGINT": "1"} if ignored else None,
+        WFPY_STUB_DOWNLOAD_S=3 if ignored else 0,
+    )
+    if ignored:
+        command.until(lambda: '"start"' in command.out.text(), "its first line")
+        command.out.go()
+    else:
+        if ended == "done":
+            command.until_held("make")
+        else:
+            command.until(lambda: command.err.text().endswith("\n"), "the error")
+        os.close(command.out.end)
+        command.out.end = os.open(os.devnull, os.O_RDONLY)
+    code = command.proc.wait(60)
+    err = command.err.whole()
+    if ended == "failed":
+        assert code == 1 and err.startswith("Error: ") and err.count("\n") == 1, err
+        return
+    assert (code, err) == (
+        0,
+        "wfpy: the pull had ended. The reader of its last lines is gone\n",
+    )
+    assert not _no_whole_weights(tmp_path, "org/vega")
 
 
 def test_a_pull_whose_reader_is_gone_stops_with_nobody_reading_stderr(
@@ -667,12 +844,29 @@ def test_a_ctrl_c_while_the_hosts_are_killed_is_kept(tmp_path: Path, stub_python
     assert "Traceback" not in command.err.whole()
 
 
+def test_a_second_ctrl_c_leaves_the_end_its_moment(tmp_path: Path, stub_python: str) -> None:
+    """Pressed again while what the download kept is counted for the ``end``,
+    which its reader is there to take."""
+    command = _pull(
+        tmp_path, stub_python, "--json-lines", more={"SLOW_TO_COUNT": "1"}, WFPY_STUB_DOWNLOAD_S=20
+    )
+    _in_flight(tmp_path, command)
+    command.host_and_download()
+    command.ctrl_c()
+    command.until((command.marks / "make").exists, "the last line")
+    command.ctrl_c()
+    command.ended_by_sigint(cli._LAST_WRITES_S)
+    end = _events(command.out.whole())[-1]
+    assert end["event"] == "end" and end["outcome"] == "stopped", end
+    assert end["bytesKept"] == sum(_wfpy_partials(tmp_path, "org/vega").values())
+
+
 _SWALLOWED = """
 import signal, sys, time
 signal.signal(signal.SIGINT, signal.default_int_handler)
 from wfpy import cli
 
-with cli._interrupted_once():
+def command():
     said = "begun"
     while True:
         try:
@@ -683,6 +877,8 @@ with cli._interrupted_once():
                 time.sleep(0.05)
         except KeyboardInterrupt:
             said = "swallowed"
+
+cli._Interrupts().until(command, cli._models_interrupted)
 """
 
 
@@ -712,30 +908,94 @@ def test_a_command_that_loses_its_interrupt_is_ended_by_the_next_ones(tmp_path: 
         proc.wait(10)
 
 
-@pytest.mark.parametrize("reader", ["slow", "held", "nothing to write"])
-def test_only_a_line_held_for_the_whole_bound_is_said_not_to_be_read(
-    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch, reader: str
+_SWEPT = """
+import atexit, os, signal, sys
+signal.signal(signal.SIGINT, signal.default_int_handler)
+from wfpy import _generation_runtime, _model_host_client, _stdio_runtime, cli
+folder, ends = sys.argv[1:]
+sys.argv = ["wfpy", "models", "pull", "vega", "--json-lines"]
+whose = {cli.__file__, _stdio_runtime.__file__}
+at = seen = 0
+
+def point():
+    # Where CPython handles a signal: as a function begins, and as a call
+    # into C ends.
+    global seen
+    seen += 1
+    if seen == at:
+        sys.settrace(None)
+        sys.setprofile(None)
+        signal.raise_signal(signal.SIGINT)
+
+def begins(frame, event, arg):
+    if frame.f_code.co_filename in whose:
+        point()
+
+def ended(frame, event, arg):
+    if event == "c_return" and frame.f_code.co_filename in whose:
+        point()
+
+def _pulled(*given, **how):
+    os.write(2, b"ended ")
+    if ends == "failed":
+        raise ValueError("vega: no such model")
+    return {"downloaded": True, "path": "there", "files": 1, "bytes": 1}
+
+def swept(args, command=cli.cmd_models):
+    sys.setprofile(ended)
+    sys.settrace(begins)
+    command(args)
+
+cli._pulled, cli.cmd_models = _pulled, swept
+while True:
+    pid = os.fork()
+    if pid == 0:
+        break
+    code = os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1])
+    with open(f"{folder}/codes", "a") as fp:
+        fp.write(f"{code} ")
+    if at and code in (0, 1):
+        os._exit(0)  # there is no such point: all were swept
+    at += 1
+for fd in (1, 2):
+    os.dup2(os.open(f"{folder}/{at}-{fd}", os.O_WRONLY | os.O_CREAT), fd)
+if at == 0:
+    atexit.register(signal.raise_signal, signal.SIGINT)
+cli.main()
+"""
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="forks a process a point")
+@pytest.mark.parametrize("ends", ["done", "failed"])
+def test_a_ctrl_c_at_any_point_of_a_pull_ends_it_with_its_one_last_line(
+    tmp_path: Path, ends: str
 ) -> None:
-    """A reader that takes a line now and then is not said to take none,
-    however long they take together; nor is one that had every line there
-    was, while the last is not made yet."""
-    monkeypatch.setattr(cli, "_UNREAD_S", 1.0)
-    writer, sent, go = _stdio_runtime.LineWriter(), [], threading.Event()
-    began = time.monotonic()
-    if reader == "nothing to write":
-        writer.make(lambda: None)
-    else:
-        for _ in range(20):
-            writer.put(lambda: go.wait(0.1 if reader == "slow" else 30))
-        writer.put(lambda: sent.append(True))
-    cli._say_unread(writer, sent, "The pull is stopped.", by=began + 2.9)
-    said, took = capsys.readouterr().err, time.monotonic() - began
-    go.set()
-    writer.close()
-    if reader == "held":
-        assert _UNREAD.fullmatch(said) and took >= 1.0, said
-    else:
-        assert said == "" and took >= 1.9
+    """At each point of the command's own code, from its begin to its end,
+    where Python handles a signal, and in the interpreter's own end (the
+    first process): it ends by SIGINT, with one ``end`` that says what the
+    pull did, and no traceback."""
+    script = tmp_path / "swept.py"
+    script.write_text(_SWEPT)
+    ran = subprocess.run(
+        [sys.executable, str(script), str(tmp_path), ends],
+        cwd=tmp_path,
+        env=_child_env(tmp_path),
+        capture_output=True,
+        text=True,
+        timeout=600,
+        start_new_session=True,
+    )
+    assert ran.returncode == 0, ran.stderr
+    *codes, last = map(int, (tmp_path / "codes").read_text().split())
+    assert len(codes) > 50 and last == (ends == "failed"), (codes, last)
+    outcomes = []
+    for at, code in enumerate(codes):
+        out, err = ((tmp_path / f"{at}-{fd}").read_text() for fd in (1, 2))
+        (end,) = _events(out) or [{}]
+        outcomes.append(end.get("outcome"))
+        assert code == -signal.SIGINT and "Traceback" not in err, (at, code, out, err)
+        assert outcomes[-1] == (ends if "ended " in err else "stopped"), (at, out, err)
+    assert set(outcomes) == {"stopped", ends}
 
 
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="reads /proc")
@@ -767,6 +1027,166 @@ def test_a_killed_process_the_disk_holds_is_said_once_and_not_waited_for_twice(
         proc.wait(10)
     (tmp_path / f"{held}/task/1/stat").write_text("1 (python) X 1 1 0")
     assert _model_host_client._let_go(held)
+
+
+def _said_of_a_reader(
+    monkeypatch: pytest.MonkeyPatch, reads: Callable[[int], None], kept_s: float = 0
+) -> tuple[bool, list[str], str]:
+    """`_Pull._hand_over_the_end` of a pull whose stdout is a full pipe that
+    *reads* reads: whether the ``end`` was written, what stderr was told,
+    and what the pipe had after its filler."""
+    ours, theirs = os.pipe()
+    _fill(theirs)
+    told: list[str] = []
+    monkeypatch.setattr(cli, "_on_err", told.append)
+    monkeypatch.setattr(cli, "_kept_on_disk", lambda where: time.sleep(kept_s))
+    monkeypatch.setattr(cli, "_UNREAD_S", 1.5)
+    monkeypatch.setattr(cli, "_LAST_WRITES_S", 2.5)
+    stream = os.fdopen(theirs, "w")
+    monkeypatch.setattr(sys, "stdout", stream)
+    pull = cli._Pull(argparse.Namespace(name="vega", lora=False, json_lines=True))
+    reader = threading.Thread(target=reads, args=(ours,), daemon=True)
+    reader.start()
+    was = signal.getsignal(signal.SIGINT)
+    try:
+        written = pull._hand_over_the_end()
+    finally:
+        signal.signal(signal.SIGINT, was)
+    pull.err.make(lambda: None)
+    rest = b""
+    if written:
+        reader.join(60)
+        stream.close()
+        while part := os.read(ours, 65536):
+            rest += part
+    # What the writer still holds goes nowhere, and not into a closed pipe.
+    if not written:
+        nowhere = os.open(os.devnull, os.O_WRONLY)
+        os.dup2(nowhere, theirs)
+        os.close(nowhere)
+    os.close(ours)
+    return written, told, rest.lstrip(_FILLER).decode()
+
+
+@pytest.mark.parametrize("reader", ["slow", "stops", "none", "all read"])
+def test_a_reader_is_said_to_read_nothing_only_where_it_does(
+    monkeypatch: pytest.MonkeyPatch, reader: str
+) -> None:
+    """By what the pipe holds, not by a write that has not returned: that one
+    waits for a page of it, 4096 bytes, which a slow reader takes long to
+    read. The bound is counted from the last byte taken, and what is slow by
+    itself is not the reader's."""
+    stop = threading.Event()
+
+    def reads(fd: int) -> None:
+        if reader == "all read":
+            while select.select([fd], [], [], 0.5)[0] and os.read(fd, 65536) != b"":
+                pass
+            return
+        # A byte at a time, longer than both bounds and far from a page.
+        until = time.monotonic() + {"slow": 4.0, "stops": 2.0, "none": 0}[reader]
+        while time.monotonic() < until:
+            os.read(fd, 1)
+            time.sleep(0.05)
+        if reader == "slow":
+            os.read(fd, 8192)
+        stop.wait(0.1)
+
+    began = time.monotonic()
+    written, told, rest = _said_of_a_reader(monkeypatch, reads, 2.0 if reader == "all read" else 0)
+    took = time.monotonic() - began
+    nothing = [line for line in told if "nothing reads" in line]
+    if reader in ("slow", "all read"):
+        assert written and '"outcome": "stopped"' in rest and nothing == [], told
+        assert [line[: len(_SLOW)] for line in told] == ([_SLOW] if reader == "slow" else [])
+    else:
+        assert not written and len(nothing) == 1, told
+        assert "waits 1 more second for a reader" in nothing[0], nothing
+        # From the last byte, which came a moment before the 2 seconds.
+        assert took >= (4.2 if reader == "stops" else 2.5), took
+
+
+def test_what_a_pull_says_of_its_reader_has_the_codes_figures() -> None:
+    """The document's example is the line the code says, and the times beside
+    it, there and in the changelog, are the bounds."""
+    root = Path(__file__).resolve().parents[1]
+    unread, left = f"{cli._UNREAD_S:g}", f"{cli._LAST_WRITES_S - cli._UNREAD_S:g}"
+    document = (root / "docs" / "model-downloads.md").read_text(encoding="utf-8")
+    assert _UNREAD.search(document), "the example is not the line"
+    said = " ".join(document.split())
+    assert f"has taken nothing for {unread} seconds" in said
+    assert f"taken nothing for {cli._LAST_WRITES_S:g} seconds" in said
+    changes = " ".join((root / "CHANGELOG.md").read_text(encoding="utf-8").split())
+    assert f"after {unread} seconds that nothing reads the lines" in changes
+    assert f"{left} more seconds" in changes
+
+
+def test_a_fault_of_wfpys_own_has_its_end_and_its_traceback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]
+) -> None:
+    def _pulled(*given: Any) -> dict[str, Any]:
+        raise KeyError("size")
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(cli, "_pulled", _pulled)
+    monkeypatch.setattr(sys, "argv", ["wfpy", "models", "pull", "vega", "--json-lines"])
+    monkeypatch.setattr(sys, "stdout", sys.stdout)
+    monkeypatch.setattr(sys, "stderr", sys.stderr)
+    with pytest.raises(KeyError):
+        cli.main()
+    (end,) = _events(capfd.readouterr().out)
+    assert (end["outcome"], end["code"], end["message"]) == ("failed", "failed", "KeyError: 'size'")
+
+
+def test_what_stderr_is_told_is_never_written_to_stdout(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """``print(file=None)`` takes stdout, whose lines are JSON alone."""
+    monkeypatch.setattr(sys, "stderr", None)
+    cli._on_err("Error: no")
+    assert capsys.readouterr().out == ""
+
+
+def test_a_line_that_says_the_end_goes_before_the_progress_that_waits() -> None:
+    """Where a reader holds the line being written alone: a line that is
+    only being written now keeps those after it."""
+    writer, made, begun = _stdio_runtime.LineWriter(), [], threading.Event()
+    hold = threading.Event()
+
+    def held() -> None:
+        begun.set()
+        hold.wait(30)
+        made.append("held")
+
+    for held_s, order in ((0.0, ["held", "start", "far", "end"]), (0.5, ["held", "start", "end"])):
+        made.clear()
+        begun.clear()
+        hold.clear()
+        writer.HELD_S = 0.4 if held_s else 60.0
+        writer.put(held)
+        assert begun.wait(30)
+        writer.put(lambda: made.append("start"))
+        writer.put(lambda: made.append("far"), replaces=True)
+        time.sleep(held_s)
+        end = writer.leave(lambda: made.append("end"), last=True)
+        assert not end(0.01)
+        hold.set()
+        assert end(30)
+        assert made == order
+    writer.close()
+
+
+def test_an_error_beside_a_held_line_is_said_after_it() -> None:
+    """The lines of how far a check is, on stderr (`cli._lines_beside`): the
+    main thread says the error, and would wait for the stream behind the
+    line that is held, where Python handles no Ctrl-C."""
+    made: list[str] = []
+    for error in (ValueError, SystemExit):
+        with pytest.raises(error):
+            with cli._lines_beside() as lines:
+                lines.put(lambda: (time.sleep(0.3), made.append("far")))
+                raise error("no such engine")
+        assert made.pop() == "far"
 
 
 def test_a_line_writer_makes_each_write_in_its_order(caplog: pytest.LogCaptureFixture) -> None:

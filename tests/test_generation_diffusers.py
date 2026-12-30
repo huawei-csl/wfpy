@@ -5000,7 +5000,7 @@ def test_a_host_that_was_asked_no_download_is_killed_without_a_stop(
     monkeypatch.setattr(
         client,
         "_end_group",
-        lambda group, host, caches: (ended.append(group), end_group(group, host, caches)),
+        lambda group, *how: (ended.append(group), end_group(group, *how)),
     )
     folder = _pipeline(tmp_path / "models" / "m")
     with _stub_host(tmp_path, stub_python) as host:

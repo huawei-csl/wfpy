@@ -30,7 +30,7 @@ it:
   (`terminal_given`).
 - `LineWriter`, the lines of a command that waits for something else
   (``wfpy models pull``), written by a thread of their own: a reader that
-  has stopped reading holds that thread alone.
+  has stopped reading holds that thread alone. `Reader` says whether it has.
 - `keep_the_streams`, for a command of `wfpy` alone (the process is wfpy's): each
   stream is written a line at a time, as on a terminal, so that a task's own
   ``print`` is delivered as it is made; and the first write that finds its
@@ -148,6 +148,11 @@ def _begun(write: Callable[[], object]) -> Callable[[float], bool]:
         _thread.start_new_thread(_write, ())
     except RuntimeError:  # "can't start new thread"
         return lambda seconds: False
+    return _wait_for(made)
+
+
+def _wait_for(made: _thread.LockType) -> Callable[[float], bool]:
+    """The wait for a write whose thread releases *made* once it is made."""
 
     def _wait(seconds: float) -> bool:
         until = time.monotonic() + seconds
@@ -217,7 +222,12 @@ class LineWriter:
     thread's own last line waited for the stream behind it, for good. Here
     whoever has a line leaves it (`put`) and goes on. The command ends with
     `make`, which waits for its reader as a ``print`` does, but for a lock of
-    its own, a wait that a Ctrl-C interrupts."""
+    its own, a wait that a Ctrl-C interrupts, or with `leave`, whose wait has
+    a bound."""
+
+    #: How long a write is being made before it is taken for one that its
+    #: reader holds (`put`, ``last``).
+    HELD_S = 0.2
 
     def __init__(self) -> None:
         self._guard = _Guard()
@@ -227,6 +237,8 @@ class LineWriter:
         #: When the write being made began (``time.monotonic``), for whoever
         #: asks how long its reader holds it; None between two.
         self.began: float | None = None
+        #: How many writes were made: a reader took them (`Reader`).
+        self.made = 0
         self._more.acquire()
         _thread.start_new_thread(self._write_them, ())
 
@@ -244,40 +256,62 @@ class LineWriter:
                 write()
             except Exception:  # noqa: BLE001 - a line does not stop the next
                 logger.warning("a line could not be written", exc_info=True)
+            self.made += 1
             self.began = None
 
-    def put(self, write: Callable[[], object], *, replaces: bool = False) -> None:
+    def put(
+        self, write: Callable[[], object], *, replaces: bool = False, last: bool = False
+    ) -> None:
         """Leave *write* to be made after those before it. One that
         *replaces* takes the place of the last one waiting where that one
         does too (how far a download is: the figures of the line before it
-        are past), so that what waits for a reader stays small."""
+        are past), so that what waits for a reader stays small. The *last*
+        one, which says that it was stopped or failed, goes before those:
+        they are left out where a reader holds the line being written, so
+        that it has that first when it reads again."""
         with self._guard:
             if replaces and self._waiting and self._waiting[-1][1]:
                 self._waiting.pop()
+            began = self.began
+            if last and began is not None and time.monotonic() - began > self.HELD_S:
+                self._waiting = collections.deque(w for w in self._waiting if not w[1])
             self._waiting.append((write, replaces))
         try:
             self._more.release()
         except RuntimeError:  # woken already
             pass
 
-    def make(self, write: Callable[[], object]) -> None:
-        """*write*, made after those before it, and waited for as long as
-        its reader takes; what it raises is raised here. The main thread's
-        wait, which a Ctrl-C ends (the write is left to its thread)."""
-        raised: list[BaseException] = []
+    def leave(
+        self, write: Callable[[], object], *, last: bool = False
+    ) -> Callable[[float], bool]:
+        """Leave *write* as `put` does, and give the wait for it: called with
+        a number of seconds, whether it was made within them."""
         made = _thread.allocate_lock()
         made.acquire()
 
         def _made() -> None:
             try:
                 write()
-            except BaseException as exc:  # noqa: BLE001 - the caller's to handle
-                raised.append(exc)
             finally:
                 made.release()
 
-        self.put(_made)
-        while not made.acquire(True, _POLL_S):
+        self.put(_made, last=last)
+        return _wait_for(made)
+
+    def make(self, write: Callable[[], object]) -> None:
+        """*write*, made after those before it, and waited for as long as
+        its reader takes; what it raises is raised here. The main thread's
+        wait, which a Ctrl-C ends (the write is left to its thread)."""
+        raised: list[BaseException] = []
+
+        def _made() -> None:
+            try:
+                write()
+            except BaseException as exc:  # noqa: BLE001 - the caller's to handle
+                raised.append(exc)
+
+        made = self.leave(_made)
+        while not made(_POLL_S):
             pass
         if raised:
             raise raised[0]
@@ -285,6 +319,57 @@ class LineWriter:
     def close(self) -> None:
         """No write comes any more: the thread ends after the last one."""
         self.put(_no_more)
+
+
+def unread(stream: Any) -> int | None:
+    """How many bytes written to *stream* its reader has not taken yet, where
+    it is a pipe or a socket and the system says it (Linux); else None."""
+    if not sys.platform.startswith("linux"):
+        return None
+    import fcntl
+    import stat
+    import termios
+
+    try:
+        fd = stream.fileno()
+        kind = os.fstat(fd).st_mode
+        if stat.S_ISFIFO(kind):
+            asks = termios.FIONREAD
+        elif stat.S_ISSOCK(kind):
+            asks = termios.TIOCOUTQ
+        else:
+            return None
+        return int.from_bytes(fcntl.ioctl(fd, asks, bytes(4)), sys.byteorder)
+    except (AttributeError, OSError, ValueError):
+        return None
+
+
+class Reader:
+    """Whether the reader of the lines a `LineWriter` writes to a stream takes
+    anything of them. It is seen by what the stream holds (`unread`), which
+    each read makes less: a write to a full pipe returns only once a page of
+    it (4096 bytes) is free, long after a slow reader has begun to take it.
+    A socket says it a line at a time. Where the system does not say what a
+    stream holds, a line written is what a reader is seen to take."""
+
+    def __init__(self, writer: LineWriter, stream: Any) -> None:
+        self._writer = writer
+        self._stream = stream
+        self._seen: tuple[int, int | None] = (writer.made, unread(stream))
+        self._since = time.monotonic()
+
+    def idle(self) -> float:
+        """For how many seconds nothing was taken, and nothing written, as
+        far as this was asked: it is asked often."""
+        seen, now = (self._writer.made, unread(self._stream)), time.monotonic()
+        if seen != self._seen:
+            self._seen, self._since = seen, now
+        return now - self._since
+
+    def holds(self) -> bool:
+        """Whether a line waits for the reader now, not for what it says: a
+        reader that has taken all there was holds nothing."""
+        return self._writer.began is not None and self._seen[1] != 0
 
 
 def print_writable(text: str) -> None:

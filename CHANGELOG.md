@@ -1518,13 +1518,24 @@ and Claude Code a turn as well.
   so on the stream that is read, and gives up within 5 seconds the line
   that nobody reads. With `--json-lines`, where that line was all the stop
   said, a line on stderr now says after 2 seconds that nothing reads the
-  lines, and when the pull ends. The other `wfpy models` commands and `wfpy
+  lines, and that wfpy waits 3 more seconds for a reader. One that reads,
+  however slowly, is waited for and has its `end`. The other `wfpy models` commands and `wfpy
   engines` end the same way, also when the Ctrl-C comes while they print
   what they found, and how far a check of files placed by hand is holds
   back no model host. A second Ctrl-C now ends at once a model host that
   does not close, which took 10 seconds.
 - `wfpy models pull` into a pipe or a file: its lines came all together at
   its end. Each now comes as it is said.
+- What `wfpy models pull` says when it does not end as planned:
+  - A failure is on stderr whether or not anybody reads stdout, with
+    `--json-lines` too where its `end` found no reader. A Ctrl-C after it
+    says that the pull had failed.
+  - A Ctrl-C before the download began says so. It said that the files the
+    download had completed stay in the cache. With `--json-lines` there is an
+    `end` then too, and a Ctrl-C while the command starts or ends no longer
+    shows a Python traceback, in any `wfpy models` or `wfpy engines` command.
+  - A reader that goes once the pull has ended is said to have missed its
+    last lines. wfpy said that the pull had stopped.
 - A download that wfpy has ended while the disk still writes its file is said
   so, once, and wfpy no longer waits for it twice. Its process is gone as soon
   as the disk answers. wfpy said that it still ran, or nothing at all.

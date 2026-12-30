@@ -21,7 +21,6 @@ import importlib
 import importlib.util
 import json
 import logging
-import math
 import os
 import shlex
 import signal
@@ -35,8 +34,10 @@ from typing import Any, Callable, Iterator, NoReturn
 from wfpy._agent_text import in_one_line
 from wfpy._source_bytes import lenient_text
 from wfpy._stdio_runtime import (
+    _POLL_S,
     LINE_WAIT_S,
     LineWriter,
+    Reader,
     erase_status_line,
     flush_stderr,
     flush_stdout,
@@ -44,7 +45,6 @@ from wfpy._stdio_runtime import (
     last_writes,
     print_writable,
     say,
-    say_at_a_stop,
     within,
 )
 from wfpy._stop_runtime import RunStopped, the_process_is_the_run
@@ -654,118 +654,177 @@ def _end_as_python_does() -> NoReturn:
 
 
 def _models_interrupted(
-    *writes: Callable[[], object], waiting: Callable[[float], object] | None = None
+    *writes: Callable[[], object], first: Callable[[], bool] | None = None
 ) -> NoReturn:
     """End a `wfpy models` or `wfpy engines` command after a Ctrl-C as `wfpy
     run` ends after a first stop (`_interrupted`): *writes*, its last, made on
     threads this one waits for `_LAST_WRITES_S` at most, then the process
     ended by SIGINT, by Python's own ending, which flushes both streams, only
-    where all were made and both could be flushed: a line given up before
-    (`say_at_a_stop`) can hold one. Its model hosts are closed first, here: `atexit`, which
-    closes them, is not reached otherwise, and a further Ctrl-C ends the
-    process at once only when none is left, which a kill of wfpy could leave
-    stopped (`_interrupted_once`). *waiting*, called beside the writes with
-    the time they are waited for until, says that they wait
-    (`_say_unread`)."""
+    where all were made and both could be flushed: a line given up before can
+    hold one. Its model hosts are closed first, here: `atexit`, which closes
+    them, is not reached otherwise, and a further Ctrl-C ends the process at
+    once only when none is left, which a kill of wfpy could leave stopped
+    (`_Interrupts`). *first* is what a command waits for before those writes,
+    with a bound of its own and what a further Ctrl-C does meanwhile
+    (`_Pull._hand_over_the_end`); where it was not made, nothing else is
+    waited for."""
     from wfpy._model_host_client import REGISTRY
 
     REGISTRY.close_all()
+    given = first is None or first()
     _a_further_ctrl_c_ends_the_process()
-    by = time.monotonic() + _LAST_WRITES_S
-    if waiting is not None:
-        writes += (functools.partial(waiting, by),)
-    if last_writes(*writes, flush_stdout, flush_stderr, each_s=_LAST_WRITE_S, by=by):
-        _end_as_python_does()
+    if given:
+        by = time.monotonic() + _LAST_WRITES_S
+        if last_writes(*writes, flush_stdout, flush_stderr, each_s=_LAST_WRITE_S, by=by):
+            _end_as_python_does()
     within(LINE_WAIT_S, logging.shutdown)
     _end_by_sigint()
 
 
-#: How long the reader of a stopped pull's lines takes none of them before
-#: the person is told that it does not (`_say_unread`).
+#: How long the reader of a stopped pull's lines takes nothing before the
+#: person is told that it does not (`_Pull._hand_over_the_end`). It has the
+#: rest of `_LAST_WRITES_S` from then on.
 _UNREAD_S = 2.0
-
-
-def _say_unread(writer: LineWriter, sent: list[bool], what: str, by: float) -> None:
-    """The one line, on stderr, of a stopped ``wfpy models pull --json-lines``
-    whose reader takes no line for `_UNREAD_S`: without it the command says
-    nothing until it ends at *by*. A slow reader, which takes one now and
-    then, is not said; nor is anything once the last line is *sent*."""
-    asked = time.monotonic()
-    while not sent and (now := time.monotonic()) < by:
-        if now - max(asked, writer.began or now) < _UNREAD_S:
-            time.sleep(0.05)
-            continue
-        left = math.ceil(by - now)
-        more = f"{left} more second{'s' if left != 1 else ''}"
-        line = (
-            f"wfpy: nothing reads the lines of this pull. {what} wfpy waits {more} for a "
-            "reader, then ends without sending the rest. Press Ctrl-C again to end it now."
-        )
-        print(line, file=sys.stderr, flush=True)
-        return
-
 
 #: Past the longest a kill of a host's process group takes to be sent and to
 #: remove what its downloads were writing (`_model_host_client._end_group`).
 _KILL_S = 5.0
 
 
-@contextlib.contextmanager
-def _interrupted_once() -> Iterator[None]:
-    """For a `wfpy models` or `wfpy engines` command: the first Ctrl-C raises
-    `KeyboardInterrupt`, as Python's own handler does, and no other one does,
-    in the middle of what stops the command (the cancel, the close of its
-    model hosts, its last lines). The next one kills the hosts, on a thread,
-    which ends every wait for them: with their process groups, what their
-    downloads were writing removed (`ModelHost.kill`). One more ends the
-    process at once, once they are gone (one that comes before that is kept
-    for it), or where they are not after `_KILL_S`.
+class _Interrupts:
+    """The Ctrl-C of a `wfpy models` or `wfpy engines` command, from here to
+    the end of the process (`until`).
+
+    The first one raises `KeyboardInterrupt`, as Python's own handler does,
+    but only while the command does its work: one that comes before is raised
+    as the work begins, and one that comes after it, with everything said,
+    ends the process by SIGINT with nothing more to say. Raised there it
+    would find nobody that expects it, and end in Python's traceback.
+
+    No other one raises, in the middle of what stops the command (the
+    cancel, the close of its model hosts, its last lines). The next one kills
+    the hosts, on a thread, which ends every wait for them: with their
+    process groups, what their downloads were writing removed
+    (`ModelHost.kill`). One more ends the process at once, once they are gone
+    (one that comes before that is kept for it), or where they are not after
+    `_KILL_S`.
 
     Where SIGINT is not Python's own (ignored, by a script that runs the
     command in the background; a program's handler), it is left as it is."""
-    if (
-        threading.current_thread() is not threading.main_thread()
-        or signal.getsignal(signal.SIGINT) is not signal.default_int_handler
-    ):
-        yield
-        return
-    killing: list[float] = []
-    killed: list[bool] = []
-    again: list[bool] = []
 
-    def _kill_the_hosts() -> None:
-        client = sys.modules.get("wfpy._model_host_client")
-        registry = getattr(client, "REGISTRY", None)
+    def __init__(self, *, of_the_program: bool = False) -> None:
+        #: The process ends with the command: no caller has its handler back.
+        self._of_the_program = of_the_program and os.name == "posix"
+        self._raises = False
+        self._came = False
+        self._killing: list[float] = []
+        self._killed: list[bool] = []
+        self._again: list[bool] = []
+        if (
+            threading.current_thread() is threading.main_thread()
+            and signal.getsignal(signal.SIGINT) is signal.default_int_handler
+        ):
+            signal.signal(signal.SIGINT, self._first)
+
+    @classmethod
+    def of_main(cls) -> _Interrupts | None:
+        """For `main`, before it reads its arguments, which takes a moment:
+        the command's, where it has one and `main` is all the program does
+        (the ``wfpy`` script, ``python -m``)."""
+        caller = sys._getframe(2)
+        if caller.f_code.co_name != "<module>" or caller.f_globals.get("__name__") != "__main__":
+            return None
+        return cls(of_the_program=True) if sys.argv[1:2] in (["models"], ["engines"]) else None
+
+    def until(
+        self,
+        command: Callable[[], None],
+        stopped: Callable[[KeyboardInterrupt], NoReturn],
+    ) -> None:
+        """*command*, and *stopped* with the first Ctrl-C that comes before
+        it has ended, which ends the process."""
+        status: SystemExit | None = None
         try:
-            for host in registry.hosts() if registry is not None else ():
-                host.kill()
+            try:
+                self._raises = True
+                if self._came:
+                    self._stop()
+                try:
+                    command()
+                except SystemExit as exc:
+                    status = exc
+                self._raises = False
+            except KeyboardInterrupt as exc:
+                stopped(exc)
         finally:
-            killed.append(True)
-            if again:
-                signal.raise_signal(signal.SIGINT)
+            self._raises = False
+            self._give_back()
+        if self._came:
+            _models_interrupted()
+        if status is not None:
+            raise status
 
-    def _first(signum: int, frame: object) -> None:
-        signal.signal(signal.SIGINT, _further)
+    def _first(self, signum: int, frame: object) -> None:
+        self._came = True
+        if self._raises:
+            self._stop()
+
+    def _stop(self) -> NoReturn:
+        signal.signal(signal.SIGINT, self._further)
         raise KeyboardInterrupt
 
-    def _further(signum: int, frame: object) -> None:
-        if not killing:
-            killing.append(time.monotonic())
+    def _further(self, signum: int, frame: object) -> None:
+        if not self._killing:
+            self._killing.append(time.monotonic())
             try:
-                _thread.start_new_thread(_kill_the_hosts, ())
+                _thread.start_new_thread(self._kill_the_hosts, ())
             except RuntimeError:  # "can't start new thread"
-                killed.append(True)
+                self._killed.append(True)
             return
-        again.append(True)  # before the look: the kill looks at it after it has ended
-        if os.name == "posix" and (killed or time.monotonic() - killing[0] > _KILL_S):
+        # Before the look: the kill looks at it after it has ended.
+        self._again.append(True)
+        if os.name == "posix" and (
+            self._killed or time.monotonic() - self._killing[0] > _KILL_S
+        ):
             _end_at_once(signum, frame)
 
-    signal.signal(signal.SIGINT, _first)
-    try:
-        yield
-    finally:
-        if signal.getsignal(signal.SIGINT) in (_first, _further):
+    @staticmethod
+    def _hosts() -> list[Any]:
+        client = sys.modules.get("wfpy._model_host_client")
+        registry = getattr(client, "REGISTRY", None)
+        return list(registry.hosts()) if registry is not None else []
+
+    def _kill_the_hosts(self) -> None:
+        try:
+            for host in self._hosts():
+                host.kill()
+        finally:
+            self._killed.append(True)
+            if self._again:
+                signal.raise_signal(signal.SIGINT)
+
+    def _give_back(self) -> None:
+        """The command is done with SIGINT. Python's own handler would raise
+        in the last instants of the process, in the interpreter's end too."""
+        if signal.getsignal(signal.SIGINT) not in (self._first, self._further):
+            return
+        if not self._of_the_program:
             signal.signal(signal.SIGINT, signal.default_int_handler)
+        elif self._hosts():  # `atexit` closes them
+            signal.signal(signal.SIGINT, self._further)
+        else:
+            signal.signal(signal.SIGINT, _end_at_once)
+
+
+def _on_err(line: str) -> None:
+    """*line* on stderr, where there is one: `print` takes stdout for none."""
+    if sys.stderr is not None:
+        print(line, file=sys.stderr, flush=True)
+
+
+def _interrupts(args: argparse.Namespace) -> _Interrupts:
+    """The command's, taken by `main` already or now."""
+    return getattr(args, "interrupts", None) or _Interrupts()
 
 
 def _end_by_sigint() -> NoReturn:
@@ -1084,24 +1143,29 @@ def cmd_engines(args: argparse.Namespace) -> None:
     """`wfpy engines list|new|check`: what runs the models of a project's
     ``local`` agents, and the tools of whoever writes one (docs/engines.md).
     A Ctrl-C ends each as it ends a `wfpy models` command."""
-    with _interrupted_once():
-        _until_a_ctrl_c(lambda: _engines_command(args), args.engines_command)
+    _until_a_ctrl_c(args, _engines_command, args.engines_command)
 
 
-def _until_a_ctrl_c(command: Callable[[], None], what: str) -> None:
+def _until_a_ctrl_c(
+    args: argparse.Namespace, command: Callable[[argparse.Namespace], None], what: str
+) -> None:
     """*command*, and what it printed flushed here, not by the interpreter's
     exit, so that a Ctrl-C ends that wait too: it ends the process as
     `_models_interrupted` does, with a line that says *what* was stopped."""
-    try:
+
+    def flushed() -> None:
         try:
-            command()
+            command(args)
         except SystemExit:
             flush_stdout()
             raise
         flush_stdout()
-    except KeyboardInterrupt:
+
+    def stopped(stop: KeyboardInterrupt) -> NoReturn:
         line = f"interrupted: the {what} was stopped"
-        _models_interrupted(flush_stdout, lambda: print(line, file=sys.stderr, flush=True))
+        _models_interrupted(flush_stdout, lambda: _on_err(line))
+
+    _interrupts(args).until(flushed, stopped)
 
 
 def _engines_command(args: argparse.Namespace) -> None:
@@ -1163,15 +1227,14 @@ def cmd_models(args: argparse.Namespace) -> None:
     """`wfpy models list|pull|needed|search|inspect`: the generation models
     and their hosts. A Ctrl-C ends each as `_models_interrupted` does,
     wherever it comes, in a print to a reader that has stopped reading too."""
-    with _interrupted_once():
-        if args.models_command == "pull":
-            _models_pull(args)
-            return
-        command = {"needed": _models_needed, "search": _models_hub, "inspect": _models_hub}.get(
-            args.models_command, _models_list
-        )
-        checks = args.models_command == "needed" or getattr(args, "check", False)
-        _until_a_ctrl_c(lambda: command(args), "check" if checks else args.models_command)
+    if args.models_command == "pull":
+        _models_pull(args)
+        return
+    command = {"needed": _models_needed, "search": _models_hub, "inspect": _models_hub}.get(
+        args.models_command, _models_list
+    )
+    checks = args.models_command == "needed" or getattr(args, "check", False)
+    _until_a_ctrl_c(args, command, "check" if checks else args.models_command)
 
 
 def _models_list(args: argparse.Namespace) -> None:
@@ -1394,7 +1457,13 @@ def _lines_beside() -> Iterator[LineWriter]:
     stop with it. Every line is written before what comes after the check."""
     writer = LineWriter()
     try:
-        yield writer
+        try:
+            yield writer
+        except (Exception, SystemExit):
+            # An error is said after them, by the main thread: behind a line
+            # that is held it would wait where Python handles no Ctrl-C.
+            writer.make(flush_stderr)
+            raise
         writer.make(flush_stderr)
     finally:
         writer.close()
@@ -1450,15 +1519,22 @@ class _PullJson:
 
     VERSION = 1
 
-    def __init__(self, name: str, kind: str) -> None:
+    def __init__(self, name: str, kind: str | None = None) -> None:
         self.name = name
+        #: ``model`` or ``lora``; None until it was looked up.
         self.kind = kind
         self.host: str | None = None
+        #: The figures of the last event, written or not (`_Pull._watch`).
         self.last: dict[str, Any] = {}
         self.downloaded: dict[str, Any] | None = None
+        #: A line found no reader: that one and those after it went nowhere.
         self.reader_gone = False
-        #: The pull was interrupted: a reader found gone stops nothing more.
+        #: The reader gone stopped the pull.
+        self.stopped_it = False
+        #: The pull was interrupted, or has ended, well or not: a reader
+        #: found gone stops nothing more.
         self.stopping = False
+        self.over = False
         #: The ``end`` line is written, or being written: there is one.
         self.ended = False
         #: What a check of files placed by hand found wrong, before a
@@ -1469,8 +1545,9 @@ class _PullJson:
         """One line, on stdout kept (`keep_the_streams`), made by the pull's
         `LineWriter`: the first that finds its reader gone (an IDE's window
         closed, ``| head``) stops the pull as a Ctrl-C does, the download
-        ended and its partial files removed, unless it is the last line; the
-        lines after go to the null device."""
+        ended and its partial files removed, unless the pull is over; the
+        lines after go to the null device. The pull says so on stderr, once
+        it knows which of the two it was (`_Pull`)."""
         if self.ended:
             return
         self.ended = event == "end"
@@ -1479,8 +1556,8 @@ class _PullJson:
         if self.reader_gone or not getattr(sys.stdout, "lost", False):
             return
         self.reader_gone = True
-        if not self.ended and not self.stopping:
-            say_at_a_stop("wfpy: the pull stopped: the reader of its lines is gone")
+        if not self.over and not self.stopping:
+            self.stopped_it = True
             # The pull waits on the main thread, which the interrupt reaches
             # from this one (its lines' writer) as a Ctrl-C would.
             signal.raise_signal(signal.SIGINT)
@@ -1503,13 +1580,10 @@ class _PullJson:
                 revision=event.get("revision"),
             )
         elif kind == "downloading":
-            self.last = fields
             self.line("progress", **fields)
         elif kind == "downloaded" and event.get("checkOnly"):
-            self.last = fields
             self.checked = list(event.get("restarted") or [])
         elif kind == "downloaded":
-            self.last = fields
             self.downloaded = fields
 
     def done(self, reply: dict[str, Any]) -> None:
@@ -1591,28 +1665,94 @@ def _models_hub(args: argparse.Namespace) -> None:
 
 
 def _models_pull(args: argparse.Namespace) -> None:
+    """``wfpy models pull``."""
+    interrupts = _interrupts(args)
+    pull = _Pull(args)
+    try:
+        interrupts.until(pull.run, pull.stopped)
+    finally:
+        pull.out.close()
+        pull.err.close()
+
+
+#: What a pull that fails raises.
+_PULL_FAILS = (ValueError, RuntimeError, TimeoutError)
+
+
+class _Pull:
     """``wfpy models pull``: the lines a person reads, or with
     ``--json-lines`` the lines of JSON a program reads. All are written by
-    one `LineWriter`, never by the thread that reads the host nor by this
-    one, so that a reader that has stopped reading holds back neither the
-    download nor its stop."""
-    writer = LineWriter()
-    try:
-        _pull(args, writer)
-    finally:
-        writer.close()
+    a `LineWriter`, never by the thread that reads the host nor by this one,
+    so that a reader that has stopped reading holds back neither the download
+    nor its stop. stderr has a writer of its own: an error does not wait
+    behind lines on stdout that nobody reads."""
 
+    def __init__(self, args: argparse.Namespace) -> None:
+        self.args = args
+        self.out = LineWriter()
+        self.err = LineWriter()
+        # Before anything is looked up: a pull stopped then has its ``end``.
+        self.lines = _PullJson(args.name) if args.json_lines else None
+        #: The cache and model a download names: what its stop kept is read
+        #: there. Empty until one begins.
+        self.where: dict[str, Any] = {}
+        #: How the pull ended: the host's reply, or the failure's code and
+        #: message; neither until it has.
+        self.reply: dict[str, Any] | None = None
+        self.failure: tuple[str, str] | None = None
+        self._error_said = False
 
-def _pull(args: argparse.Namespace, writer: LineWriter) -> None:
-    lines: _PullJson | None = None
-    # The cache and model a download names: what its stop kept is read there.
-    where: dict[str, Any] = {}
-    #: The pull has ended, and its last line is written, or being written.
-    ended = False
+    @property
+    def over(self) -> bool:
+        return self.reply is not None or self.failure is not None
 
-    def watch(event: dict[str, Any]) -> None:
-        if event.get("event") == "downloading" and event.get("cache") is not None:
-            where.update(
+    # The pull ----------------------------------------------------------
+
+    def run(self) -> None:
+        args, lines, status = self.args, self.lines, 0
+        # Its progress is on the terminal's line; a reader of `--json-lines`
+        # that goes stops the pull (`_PullJson.line`).
+        keep_the_streams()
+        lora = self._lora()
+        try:
+            if args.host and not lora:
+                self.failure, status = _HOST_WITH_A_MODEL, 2
+            else:
+                self.reply = _pulled(args, lora, lines, self.out, self._watch)
+        except _PULL_FAILS as exc:
+            self.failure, status = _failure(exc), 1
+        except Exception as exc:
+            # A fault of wfpy's own: its traceback is for stderr, and the
+            # lines have their ``end`` all the same.
+            self.failure = "failed", f"{type(exc).__name__}: {exc}"
+            if lines is not None:
+                lines.over = True
+                self.out.leave(self._last_line, last=True)(_LAST_WRITE_S)
+            raise
+        if lines is not None:
+            lines.over = True
+        if self.failure is not None:
+            self._say_failed()
+            sys.exit(status)
+        self.out.make(self._last_line)
+        if lines is not None and lines.reader_gone:
+            self.err.make(self._say_reader_gone)
+
+    def _lora(self) -> bool:
+        lora = bool(self.args.lora) or _is_lora(self.args.name, self.args.workspace)
+        if self.lines is not None:
+            self.lines.kind = "lora" if lora else "model"
+        return lora
+
+    def _watch(self, event: dict[str, Any]) -> None:
+        """Each event as it comes, on the thread that reads the host: what a
+        stop says of the download, though its line waits for a reader."""
+        begins = event.get("event") == "downloading" and event.get("cache") is not None
+        if self.lines is not None and not begins and not event.get("dryRun"):
+            if event.get("event") in ("downloading", "downloaded"):
+                self.lines.last = event
+        if begins:
+            self.where.update(
                 cache=event.get("cache"),
                 model=event.get("model"),
                 kind="lora" if event.get("lora") else None,
@@ -1621,57 +1761,160 @@ def _pull(args: argparse.Namespace, writer: LineWriter) -> None:
                 check=event.get("checkOnly"),
             )
 
-    def say_failed(code: str, message: str) -> None:
-        erase_status_line()
-        if lines is not None:
-            lines.failed(code, message)
+    def _last_line(self) -> None:
+        """What stdout has last: how the pull ended, or that it was stopped."""
+        if self.reply is not None:
+            _pull_ended_said(self.args, self.reply, self.lines)
+        elif self.lines is None:
+            erase_status_line()
+            flush_stdout()
+        elif self.failure is not None:
+            self.lines.failed(*self.failure)
         else:
-            print(f"Error: {message}", file=sys.stderr, flush=True)
+            self.lines.stopped(_kept_on_disk(self.where))
 
-    def say_stopped() -> None:
-        if ended:
-            line = "interrupted: the pull had ended, and nothing of it was stopped"
-        elif where.get("check"):
-            line = (
-                "interrupted: the check was stopped. A file it read to its end is not read again"
+    def _say_failed(self) -> None:
+        """The failure, which is said whoever has stopped reading: as the
+        ``end`` of the lines of JSON, and on stderr where that has no reader,
+        or where there are no such lines. The lines on stdout before it are
+        waited for as long as their reader takes, as a ``print`` is."""
+        last = self.out.leave(self._last_line, last=True)
+        if self.lines is None:
+            # In a log of both streams the error comes after them.
+            last(_LAST_WRITE_S)
+            self.err.make(self._say_error)
+        reader = Reader(self.out, sys.stdout)
+        while not last(_POLL_S):
+            if reader.idle() >= _UNREAD_S and reader.holds():
+                self._leave_the_error()
+        if self.lines is not None and self.lines.reader_gone:
+            self.err.make(self._say_error)
+
+    def _leave_the_error(self) -> None:
+        if self.failure is not None and not self._error_said:
+            self.err.put(self._say_error)
+
+    def _say_error(self) -> None:
+        """Once, by stderr's writer alone."""
+        if self.failure is not None and not self._error_said:
+            self._error_said = True
+            _on_err(f"Error: {self.failure[1]}")
+
+    def _say_reader_gone(self) -> None:
+        if self.over:
+            _on_err("wfpy: the pull had ended. The reader of its last lines is gone")
+        else:
+            _on_err("wfpy: the pull stopped: the reader of its lines is gone")
+
+    # Its stop ----------------------------------------------------------
+
+    def stopped(self, stop: KeyboardInterrupt) -> NoReturn:
+        """After the first Ctrl-C, or the reader of the lines of JSON gone."""
+        if not self.over:
+            # It had failed, and its host was being closed.
+            failed = _failed_under(stop)
+            self.failure = _failure(failed) if failed is not None else None
+        if self.lines is None:
+            _models_interrupted(
+                lambda: self.out.make(self._last_line if self.reply is None else erase_status_line),
+                lambda: self.err.make(self._say_error),
+                lambda: self.err.make(self._say_stopped),
             )
+        self.lines.stopping = True
+        if self.lines.kind is None:
+            self._lora()
+        if self.lines.stopped_it:
+            self.err.put(self._say_reader_gone)
+        _models_interrupted(lambda: self.err.make(_nothing), first=self._hand_over_the_end)
+
+    def _hand_over_the_end(self) -> bool:
+        """The ``end`` of a stopped pull's lines, waited for as long as their
+        reader takes anything of what is before it, however little: it is
+        given up once nothing was taken for `_LAST_WRITES_S`, and whether it
+        was written is what this says. After `_UNREAD_S` of them the person
+        is told that nothing reads: without it the command says nothing until
+        it ends. One that waits long for a slow reader says so too. A further
+        Ctrl-C ends the wait, but not before `_LAST_WRITE_S` of it: two in a
+        row are common, and a reader that reads has the ``end`` by then."""
+        again: list[bool] = []
+        if os.name == "posix":
+            signal.signal(signal.SIGINT, lambda signum, frame: again.append(True))
+        last = self.out.leave(self._last_line, last=True)
+        reader, began = Reader(self.out, sys.stdout), time.monotonic()
+        how = "had failed" if self.failure is not None else "had ended"
+        how = how if self.over else "is stopped"
+        unread = slow = False
+        while not last(_POLL_S):
+            idle, waited = reader.idle(), time.monotonic() - began
+            if waited >= _LAST_WRITE_S:
+                _a_further_ctrl_c_ends_the_process()
+                if again:
+                    return False
+            if waited >= LINE_WAIT_S and reader.holds():
+                self._leave_the_error()
+            if idle >= _LAST_WRITES_S:
+                return False
+            if idle >= _UNREAD_S and reader.holds() and not unread:
+                unread = True
+                left = _LAST_WRITES_S - _UNREAD_S
+                more = f"{left:g} more second{'s' if left != 1 else ''}"
+                self._leave_said(
+                    f"wfpy: nothing reads the lines of this pull. The pull {how}. wfpy waits "
+                    f"{more} for a reader, then ends without sending the rest. Press Ctrl-C "
+                    "again to end it now."
+                )
+            elif idle < _UNREAD_S and waited >= _LAST_WRITES_S and not slow:
+                slow = True
+                self._leave_said(
+                    f"wfpy: the reader of this pull's lines is slow. The pull {how}. wfpy waits "
+                    "until the last line has room. Press Ctrl-C again to end it now, without "
+                    "that line."
+                )
+        if self.lines is not None and self.lines.reader_gone:
+            self._leave_the_error()
+        return True
+
+    def _leave_said(self, line: str) -> None:
+        self.err.put(lambda: _on_err(line))
+
+    def _say_stopped(self) -> None:
+        if self.failure is not None:
+            line = "interrupted: the pull had failed already, and nothing of it was stopped"
+        elif self.reply is not None:
+            line = "interrupted: the pull had ended, and nothing of it was stopped"
+        elif getattr(self.args, "discard", False):
+            line = "interrupted: the command was stopped. A file it had removed stays removed"
+        elif not self.where:
+            line = "interrupted: the pull was stopped before its download began"
+        elif self.where.get("check"):
+            line = "interrupted: the check was stopped. A file it read to its end is not read again"
         else:
-            line = _pull_stopped_said(_kept_on_disk(where))
-        print(line, file=sys.stderr, flush=True)
+            line = _pull_stopped_said(_kept_on_disk(self.where))
+        _on_err(line)
 
-    try:
-        lora = bool(args.lora) or _is_lora(args.name, args.workspace)
-        # Its progress is on the terminal's line; a reader of `--json-lines`
-        # that goes stops the pull (`_PullJson.line`).
-        keep_the_streams()
-        if args.json_lines:
-            lines = _PullJson(args.name, "lora" if lora else "model")
-        try:
-            if args.host and not lora:
-                failure, status = _HOST_WITH_A_MODEL, 2
-            else:
-                reply = _pulled(args, lora, lines, writer, watch)
-                failure = None
-        except (ValueError, RuntimeError, TimeoutError) as exc:
-            failure, status = (str(getattr(exc, "code", None) or "refused"), str(exc)), 1
-        ended = True
-        if failure is not None:
-            writer.make(functools.partial(say_failed, *failure))
-            sys.exit(status)
-        writer.make(functools.partial(_pull_ended_said, args, reply, lines))
-    except KeyboardInterrupt:
-        if lines is None:
-            _models_interrupted(lambda: writer.make(erase_status_line), say_stopped)
-        said = lines
-        said.stopping = True
-        sent: list[bool] = []
 
-        def end_line() -> None:
-            writer.make(lambda: said.stopped(_kept_on_disk(where)))
-            sent.append(True)
+def _nothing() -> None:
+    """What waits for the lines a `LineWriter` has."""
 
-        what = "The pull had ended." if ended else "The pull is stopped."
-        _models_interrupted(end_line, waiting=functools.partial(_say_unread, writer, sent, what))
+
+def _failure(exc: BaseException) -> tuple[str, str]:
+    return str(getattr(exc, "code", None) or "refused"), str(exc)
+
+
+def _failed_under(stop: BaseException) -> BaseException | None:
+    """The pull's failure on whose way out *stop* came, while its host was
+    being closed: one that had left the pull itself, not one that a wait
+    within it had handled."""
+    from wfpy._generation_runtime import pull_lora, pull_model
+
+    pulls = {pull.__code__ for pull in (pull_model, pull_lora, _pulled, _Pull.run)}
+    exc = stop.__context__
+    while exc is not None:
+        left = exc.__traceback__
+        if isinstance(exc, _PULL_FAILS) and left is not None and left.tb_frame.f_code in pulls:
+            return exc
+        exc = exc.__context__
+    return None
 
 
 #: ``wfpy models pull NAME --host H`` of a model: the code and the message.
@@ -2213,6 +2456,7 @@ def _elaborate_factory_for_display(factory: Any) -> Any:
 
 def main() -> None:
     """CLI entry point."""
+    interrupts = _Interrupts.of_main()
     parser = argparse.ArgumentParser(
         prog="wfpy",
         description="wfpy — Pythonic agentic workflows on actor-dataflow semantics",
@@ -2828,6 +3072,8 @@ def main() -> None:
     templates_parser.set_defaults(func=cmd_templates)
 
     args = parser.parse_args()
+    if interrupts is not None:
+        args.interrupts = interrupts
     args.func(args)
 
 
