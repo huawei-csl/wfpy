@@ -814,7 +814,7 @@ def test_a_remote_look_that_says_here_does_not_make_it_so(
 
 
 @pytest.mark.parametrize("by", ["run", "pull"])
-@pytest.mark.parametrize("fetch", ["raise job.error('download-failed', 'no answer')", "pass"])
+@pytest.mark.parametrize("fetch", ["raise job.error('download-failed', 'no answer')", "return"])
 def test_a_download_that_leaves_nothing_ends_the_note(
     paint: Paint, capsys: pytest.CaptureFixture[str], fetch: str, by: str
 ) -> None:
