@@ -1048,7 +1048,7 @@ def test_a_check_that_nobody_reads_goes_on_and_a_ctrl_c_ends_it(
     proc = project.start(*argv, "--json", stderr=full)
     os.close(full)
     try:
-        notes = [project.cache / "files" / f"{sha(data)}.checked" for data in (NET, VOICE)]
+        notes = [note_of(project.cache / "files" / sha(data)) for data in (NET, VOICE)]
         until(
             lambda: proc.poll() is not None
             or (all(note.exists() for note in notes) and not _processes(proc.pid))
