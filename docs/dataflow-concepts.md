@@ -64,6 +64,17 @@ An **action** declares its token rates explicitly:
   tokens bind to the method's parameters **by position, in port order** — the
   parameter names are documentation, not a lookup key.
 - `produces={"Out": 1}` emits one token on `Out`, valued by the return.
+- A key is the name of a port of the class: the word it is declared with, or
+  the one its `name=` gives. Where `consumes` names no input port of a node's
+  class, that action can never fire: wfpy warns of it at the action's line, and
+  the node's other actions fire. It warns of a key of `produces` that names no
+  output port too. Nothing is said of a base class alone, which may name ports
+  that only its subclasses declare.
+- The same two words name a port in a tool's `{in.<port>}` and `{out.<port>}`,
+  in `mock_outputs`, in the `ports` of a validator or a language server, in a
+  validator's `{input_<port>}`, and in the prompt and the `roles` of a
+  generation agent. The queues, the payload an
+  agent is given and the files of a run use the name.
 
 State the direction of every port: `direction="in"` or `direction="out"`. A
 port declared without one (`Port[int]()`, which is `direction="inout"`) is

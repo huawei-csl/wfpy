@@ -54,6 +54,7 @@ import wfpy._models_needed as _models_needed
 import wfpy._run_folder as _run_folder
 import wfpy._stop_runtime as _stop_runtime
 import wfpy._viewer_files as _viewer_files
+from wfpy._file_names import output_file
 from wfpy._stdio_runtime import say
 from wfpy._generation_runtime import GENERATION_TRANSPORTS, LocalModels
 from wfpy._generation_runtime import failed_firing as failed_generation
@@ -2719,12 +2720,8 @@ def _step_agent(
     _has_validators = bool(_lsp_configs) or bool(agent_spec.output_validators)
     _max_val_attempts = _max_validator_attempts(agent_spec) if _has_validators else 0
     
-    # Build agent input file path map for {input_<Port>} validator substitution
-    _agent_input_paths: dict[str, str] = {}
-    for _port_name, _fi_meta in file_inputs.items():
-        _path = _fi_meta.get("path") if isinstance(_fi_meta, dict) else None
-        if _path and isinstance(_path, str) and os.path.isfile(_path):
-            _agent_input_paths[_port_name] = _path
+    # The files a validator's {input_<port>} stands for
+    _agent_input_paths = _agent_val_runtime.input_paths_by_word(file_inputs, meta.input_ports)
     
     # For ACP mode, pass validators to the agent so it can validate itself
     _acp_validators = None
@@ -3356,9 +3353,8 @@ def _step_agent(
         for port_name, pd in meta.output_ports.items():
             if _is_resource_type(pd.port_type):
                 # All File outputs are now materialized into _agent_out_dir
-                out_file = (
-                    _agent_out_dir
-                    / f"{actor.name}__{port_name}__{actor.fire_count}{pd.ext or '.txt'}"
+                out_file = output_file(
+                    _agent_out_dir, actor.name, port_name, actor.fire_count, pd.ext or ".txt"
                 )
                 file_path = str(out_file)
                 if not out_file.exists():

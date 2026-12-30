@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from wfpy._agent_validation_runtime import _is_resource_type
+from wfpy._file_names import name_part
 from wfpy.core import TaskMeta
 from wfpy.graph import ControlNodeRecord
 
@@ -86,7 +87,7 @@ def _output_stem(plan: Any, port_name: str) -> str:
     (``sim__Log__0.log``); otherwise two siblings' ``Out`` are one file.
     """
 
-    return f"{plan.output_name_prefix}{port_name}{plan.output_name_suffix}"
+    return f"{plan.output_name_prefix}{name_part(port_name)}{plan.output_name_suffix}"
 
 
 def _serialize_non_file_outputs(
@@ -114,7 +115,7 @@ def _serialize_non_file_outputs(
         values = value if isinstance(value, list) else [value]
         if all(isinstance(v, str) and os.path.isfile(v) for v in values):
             continue
-        dst = out_dir / f"{port_name}.json"
+        dst = out_dir / f"{name_part(port_name)}.json"
         dst.write_text(json.dumps(value, default=str, indent=2))
 
 
