@@ -16,7 +16,7 @@ import sys
 import tempfile
 import time
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
 
 import pytest
 
@@ -937,6 +937,37 @@ def test_what_a_system_does_not_say_is_not_called_right(
     assert found["ok"] and said in _said(found, "passed")
 
 
+def test_what_an_engine_keeps_is_said_to_the_megabyte(
+    project: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The readings of a real run, of an engine that keeps 100 MB at each
+    load: the process grew by them and one page, and 101 was said, of two
+    readings that were each cut to whole MB."""
+    readings = iter([140284, 242684, 345088])
+    monkeypatch.setattr(_engine_trial, "off_the_card", lambda pid: next(readings))
+    _engine(project)
+    assert "It keeps 100 MB more of" in _said(_checks(capsys, "--real"), "failed")
+    assert not list(readings)
+
+
+def test_a_process_s_memory_is_what_linux_counts_and_not_what_it_estimates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """In kB, from the file whose figures are exact; from the other where a
+    system has not the first; and nothing where it has neither."""
+    process = tmp_path / "proc" / "7"
+    process.mkdir(parents=True)
+    monkeypatch.setattr(_engine_process, "Path", lambda path: tmp_path / path.lstrip("/"))
+    assert _engine_process.off_the_card(7) is None
+    (process / "status").write_text("VmRSS:\t  345600 kB\nRssAnon:\t  344576 kB\n")
+    assert _engine_process.off_the_card(7) == 344576
+    (process / "smaps_rollup").write_text(
+        "5581000-7ffd000 ---p 00000000 00:00 0    [rollup]\n"
+        "Rss:              352000 kB\nAnonymous:        345088 kB\nAnonHugePages:         0 kB\n"
+    )
+    assert _engine_process.off_the_card(7) == 345088
+
+
 def test_what_an_engine_prints_is_shown(project: Path, capsys: pytest.CaptureFixture[str]) -> None:
     """Below the check it came in, once, with no traceback: a fault has its
     line. A check downloads nothing and leaves no bytecode."""
@@ -1373,12 +1404,14 @@ def test_a_stopped_check_ends_its_host(
     fixture holds that none is left), and the check's folder is gone."""
     _engine(project)
 
-    def ends(*, again_at_once: bool) -> None:
+    def ends(*writes: Callable[[], object]) -> None:
+        for write in writes:
+            write()
         raise SystemExit(130)
 
     monkeypatch.setattr(tempfile, "tempdir", str(project))
     monkeypatch.setattr(_engine_trial.Trial, "_steps", lambda self, first: signal.raise_signal(by))
-    monkeypatch.setattr(cli, "_end_as_python_does", ends)
+    monkeypatch.setattr(cli, "_models_interrupted", ends)
     was = signal.signal(signal.SIGINT, signal.default_int_handler)
     try:
         ended, said = _wfpy(capsys, "engines", "check", "mine", "--real")

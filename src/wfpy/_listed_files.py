@@ -121,9 +121,11 @@ _SAY_S = 0.5
 _BLOCK = 1024 * 1024
 #: The most written before the disk is waited for. Without it a slow disk would
 #: have all of a large file left to write at its end, with no figure moving:
-#: this much takes 100 s at 5 MB/s, and wfpy ends a download that says nothing
-#: new for ``download_stall_s`` (300 s).
-_SYNC = 512 * 1024 * 1024
+#: this much takes 13 s at 5 MB/s, and wfpy ends a download that says nothing
+#: new for ``download_stall_s`` (300 s). It bounds the end of a stopped
+#: download too: a process that waits for its disk stays, killed, until the
+#: disk has answered (512 MB took 44 s on a busy one, 64 MB 10 to 19 s).
+_SYNC = 64 * 1024 * 1024
 #: The pauses before a file is asked again after a connection that failed. A
 #: byte more than ever before begins them anew: a download is bounded by its
 #: progress, not by its length.
@@ -1060,7 +1062,9 @@ class _Run:
 class _Aside:
     """A call the system may keep for as long as it likes, made on a thread of
     its own, so that the wait for it is ours. One that is left behind holds
-    its thread and no more, and keeps no process from its end."""
+    its thread, and the end of its process: a killed process whose thread
+    waits for an ``fsync`` is there until the disk has answered. It does
+    nothing more meanwhile, but its files and its lock are held."""
 
     def __init__(self, call: Callable[[], Any]) -> None:
         self._call = call
