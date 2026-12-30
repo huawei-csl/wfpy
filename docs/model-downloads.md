@@ -826,6 +826,9 @@ every file is as it was, the model is ready and no host is started for it. Where
 one changed, is gone, or the question is another one (another revision or
 variant, another engine, another Python of the host, another cache), the engine
 is asked again. A model found not to be here loses its notes, whoever finds it.
+What a look refused is not noted, so a model that has a refusal is asked again at
+each check. In `list --check` that is a Wan 2.1 model that makes video from text
+alone, since a Wan model is asked there of a picture too.
 A note says no more than the look did: neither reads a file's bytes.
 
 So a run whose models are all noted starts no host for its check (its host starts
