@@ -133,6 +133,56 @@ def test_an_answer_may_have_any_key(tmp_path: Path, host: ModelHost, op: str, va
 
 
 @pytest.mark.parametrize("op", ["search", "inspect"])
+@pytest.mark.parametrize(
+    "rest, takes",
+    [
+        ("'rating': float('nan')", "Its rating must be a finite number, or None."),
+        ("'of': [{'rating': float('-inf')}]", "Its of[0].rating must be a finite number, or"),
+        ("'rating': 10**400", "Its rating must be a finite number, or None."),
+        ("'rating': 10**5000", "It must return a dict of texts, numbers, true or false, lists"),
+        ("'weights': {'bytes': 10**400}", "Its weights.bytes must be a size, a number of 0 or"),
+        ("'weights': {'bytes': 1 << 63}", "Its weights.bytes must be a size, a number of 0 or"),
+        ("'toFetch': {'files': -1}", "Its toFetch.files must be a size, a number of 0 or more."),
+        ("'machine': {'memoryBytes': -0.5}", "Its machine.memoryBytes must be a size, a number"),
+    ],
+)
+def test_a_number_that_no_reader_could_take_is_said(
+    tmp_path: Path, host: ModelHost, op: str, rest: str, takes: str
+) -> None:
+    with pytest.raises(ModelHostError) as err:
+        _ask(host, _that(tmp_path, f"{{'models': [], {rest}}}"), op)
+    assert f"wfpy cannot use what its {op} returned. {takes}" in str(err.value), err.value
+
+
+def test_every_other_number_is_passed_on(tmp_path: Path, host: ModelHost) -> None:
+    said = "{'models': [], 'a': -3, 'b': 1.5e300, 'c': 10**300, 'bytes': 0, 'files': ['x']}"
+    assert _ask(host, _that(tmp_path, said), "search") == eval(said)  # noqa: S307
+
+
+def test_an_answer_that_no_line_holds_is_said_and_a_search_is_cut_at_its_limit(
+    tmp_path: Path, host: ModelHost
+) -> None:
+    rows = "{'models': [{'model': f'm{n}', 'reason': 'x' * 99} for n in range(5000)]}"
+    folder = _that(tmp_path, rows)
+    found = _ask(host, folder, "search", words=[], task=None, limit=7)
+    assert [row["model"] for row in found["models"]] == [f"m{n}" for n in range(7)]
+    for op, asked in (("search", {"limit": 4000}), ("inspect", {})):
+        with pytest.raises(ModelHostError) as err:
+            _ask(host, folder, op, **asked)
+        assert f"the engine 'tones' failed: wfpy cannot use what its {op} returned. It is " in (
+            str(err.value)
+        )
+        assert " characters as JSON, and may be 261,144 at most.\n  Detail: " in str(err.value)
+    most = 261_144 - len(json.dumps({"models": [], "card": {"text": ""}}))
+    whole = "{'models': [], 'card': {'text': 'x' * %d}}"
+    _that(tmp_path / "whole", whole % most)
+    assert len(_ask(host, tmp_path / "whole" / "e", "search")["card"]["text"]) == most
+    _that(tmp_path / "long", whole % (most + 1))
+    with pytest.raises(ModelHostError, match="It is 261,145 characters as JSON"):
+        _ask(host, tmp_path / "long" / "e", "search")
+
+
+@pytest.mark.parametrize("op", ["search", "inspect"])
 def test_an_engine_without_the_function_says_so(tmp_path: Path, host: ModelHost, op: str) -> None:
     folder = _that(tmp_path, "{}", '"look"')
     with pytest.raises(ModelHostError, match=f"the engine 'tones' has no {op}"):
@@ -581,6 +631,83 @@ def test_a_token_goes_to_no_engine_that_the_project_holds(
     table = _writes(project, found)
     host = connectors.HostTable(name="default")
     assert table.token_env == "MINE" and token_held_back(table, host) is None
+
+
+def test_a_key_of_its_own_is_in_the_json_and_a_name_of_a_form_reaches_no_terminal(
+    project: Project, capsys: pytest.CaptureFixture[str]
+) -> None:
+    form = "\x1b[31mhum"
+    project.has(f"{{'models': [{{'model': 'low', 'id': 7}}], 'id': 'abc', 'event': 'x', "
+                f"'forms': {{{form!r}: {{'verdict': 'runs'}}}}}}")  # fmt: skip
+    found = _json(capsys, "inspect", "low")
+    assert (found["id"], found["event"], list(found["forms"])) == ("abc", "x", [form])
+    found = _json(capsys, "search")
+    assert (found["id"], found["models"][0]["id"]) == ("abc", 7)
+    status, said = _wfpy(capsys, "models", "inspect", "low", "--engine", "tones")
+    assert status == 0 and "\x1b" not in said, said
+    assert "  form \\x1b[31mhum, of \\x1b[31mhum" in said.splitlines(), said
+
+
+def test_the_fault_of_an_answer_is_said_a_line_each(
+    project: Project, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project.has("{'models': 3}")
+    status, said = _wfpy(capsys, "models", "search", "--engine", "tones")
+    first, detail = said.splitlines()
+    assert status == 1 and first.startswith("Error: the engine 'tones' failed: wfpy cannot use")
+    assert detail == "  Detail: search returned {'models': 3}, of type dict", said
+    # And one that does not answer is named: it may ask no hub at all.
+    from wfpy import _model_host_client
+
+    monkeypatch.setattr(_model_host_client, "HUB_ANSWER_S", 0.2)
+    status, said = _wfpy(capsys, "models", "inspect", "low", "--engine", "tones")
+    assert status == 1 and said.startswith(
+        "Error: the answer of the engine 'tones' took longer than 0.2 s, wfpy's bound on wfpy "
+        "models inspect; the question was stopped"
+    ), said
+
+
+@pytest.mark.parametrize("why", ["there", "link", "mirror", "deep"])
+def test_the_lines_for_a_persons_own_file_are_enough_as_printed(
+    project: Project, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch, why: str
+) -> None:
+    """For an engine that lists its files: the person has one of its name, or
+    its folder by a link in the project; their address of the hub is a mirror;
+    or its folder is so deep that its line is a long one."""
+    data = f'token_origin = "https://huggingface.co"\n{_LISTED}[table]\ntoken_env = {{}}\n'
+    folder, variable = project.engine, "HF_TOKEN" if why == "mirror" else "MINE"
+    if why == "deep":
+        folder = project.folder.joinpath(*["d" * 100] * 5, "tones")
+        project.file.write_text(f"[engines.tones]\npath = {json.dumps(str(folder))}\n")
+    _engine(folder, "raise SystemExit('nobody asks it')", data)
+    if why == "mirror":
+        monkeypatch.setenv("HF_ENDPOINT", "https://mirror.example")
+    if why == "there":
+        _engine(project.folder.parent / "mine", CODE, DATA)
+        theirs = project.folder.parent / "mine"
+    elif why == "link":
+        theirs = project.folder / "link"
+        theirs.symlink_to(folder)
+        project.file.write_text("")
+    if why in ("there", "link"):
+        project.user.write_text(f"[engines.tones]\npath = {json.dumps(str(theirs))}\n")
+    asked = ("models", "inspect", "small", "--engine", "tones", "--token-env", variable)
+    status, said = _wfpy(capsys, *asked)
+    assert status == 0, said
+    # As a person pastes them.
+    of = said.partition("  and these lines for your own settings, ")[2].splitlines()[1:]
+    place = "  and in the table [engines.tones] that is there, set this line:"
+    at = of.index(place) if place in of else len(of)
+    assert (at < len(of)) is (why in ("there", "link")), said
+    settings = project.user.read_text() if at < len(of) else ""
+    if at < len(of):
+        [line] = of[at + 1 :]
+        settings = f"[engines.tones]\n{line.strip()}\n"
+    project.user.write_text(settings + "\n".join(line.strip() for line in of[:at]) + "\n")
+    table = _writes(project, _json(capsys, "inspect", "small", "--token-env", variable))
+    table = connectors.load_models(str(project.folder))["small"]
+    assert table.token_env == variable
+    assert token_held_back(table, connectors.HostTable(name="default")) is None
 
 
 def test_a_question_to_an_engine_holds_no_text_of_the_project(

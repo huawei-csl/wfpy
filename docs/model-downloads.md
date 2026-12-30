@@ -1231,10 +1231,12 @@ of its own named `diffusers`: the two commands then ask that one, with no
 `--variant` and `--dtype` are refused where the engine takes no such option.
 
 The JSON has the fields above. What an engine leaves out is null or not there, and
-a key of its own is passed on. These are of its `engine.toml`, whatever it answers:
+a key of its own is passed on, but one that wfpy has here (`host`, `memory`, `table`).
+`kinds`, of a model of a search, is what the engine answers, and of an engine that
+lists its files what its `engine.toml` says it makes. These are of its `engine.toml`,
+whatever it answers:
 
 - `engine`: its name (`diffusers` for the hub's models).
-- `kinds`, of a model of a search: what it makes.
 - `inputs`, of an inspected model: for each kind it makes, its `extensions`, the
   `inputs` an agent may give and those it `needs`.
 - `options`: `taken` and `notTaken`, wfpy's options for those kinds, and `extra`,
@@ -1247,7 +1249,9 @@ a key of its own is passed on. These are of its `engine.toml`, whatever it answe
 - `tokenTable`: as above, with the `model` and the `engine` too, which the
   person's own file must name for a token to go to an engine, and what else of
   `table` the engine reads as a text, such as the `revision`: its code chooses the
-  server by what it is given, so that text must be the person's own.
+  server by what it is given, so that text must be the person's own. Where that file
+  has a table of the engine already, `set` says the `table` and the `lines` to set in
+  it, since a file that has one table twice cannot be read.
 
 `--token-env` gives an engine the name of a variable, and its code sends the token
 where it likes. So wfpy asks nothing with that option of an engine that belongs to
