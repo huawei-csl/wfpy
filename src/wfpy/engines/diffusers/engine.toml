@@ -3,7 +3,7 @@ version = "1"
 about = "Pictures, video and sound from the diffusers models of the Hugging Face hub."
 python = ">=3.11"
 answers = ["look", "fetch", "discard", "search", "inspect"]
-look_reads = ["size", "seconds"]
+look_reads = { video = ["size"], audio = ["seconds"] }
 tasks = ["text-to-image", "image-to-image", "inpainting", "text-to-video", "image-to-video", "text-to-audio"]
 cache_env = ["HF_HUB_CACHE", "HUGGINGFACE_HUB_CACHE", "HF_HOME", "XDG_CACHE_HOME", "HOME"]
 

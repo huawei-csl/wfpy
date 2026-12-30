@@ -378,8 +378,8 @@ other than a line break or a tab is refused: a terminal would run it.
 | `version` | yes | the engine's own version, a text. It is in the run's record |
 | `about` | no | one sentence for a person |
 | `python` | no | the Python the host needs, `">=3.11"` |
-| `answers` | no | which of `look`, `fetch`, `discard`, `search`, `inspect` `engine.py` has, so that wfpy knows what it may ask without running it. wfpy calls the ones of `_engines.CALLED`, and `engines check` says so of the others |
-| `look_reads` | no | the options a look reads of an agent, such as `["size", "seconds"]`. An edit of any other option asks nothing anew. The inputs and the table always count |
+| `answers` | no | which of `look`, `fetch`, `discard`, `search`, `inspect` `engine.py` has, so that wfpy knows what it may ask without running it. wfpy calls the ones of `_engines.CALLED` of any engine, and `search` and `inspect` of its own alone until their commands take `--engine`; `engines check` says so |
+| `look_reads` | no | the options a look reads of an agent, such as `["size", "seconds"]`, or a table of them by kind, `{ video = ["size"], audio = ["seconds"] }`. An edit of any other option asks nothing anew. The inputs and the table always count |
 | `cache_env` | no | the environment variables that say where the engine's cache is. A note holds only while they are the same |
 | `tasks` | no | the words `wfpy models search --task` takes for this engine; any, where it is left out |
 | `[makes.<kind>]` | one at least | `kind` is `image`, `video` or `audio` |
@@ -495,7 +495,7 @@ version = "1"
 about = "Pictures, video and sound from the diffusers models of the Hugging Face hub."
 python = ">=3.11"
 answers = ["look", "fetch", "discard", "search", "inspect"]
-look_reads = ["size", "seconds"]
+look_reads = { video = ["size"], audio = ["seconds"] }
 tasks = ["text-to-image", "image-to-image", "inpainting", "text-to-video", "image-to-video", "text-to-audio"]
 cache_env = ["HF_HUB_CACHE", "HUGGINGFACE_HUB_CACHE", "HF_HOME", "XDG_CACHE_HOME", "HOME"]
 
@@ -704,7 +704,7 @@ The Python that runs it need not have wfpy.
 | `fetch(request, job)` | no | downloads a model, in the download process |
 | `discard(request, job)` | no | removes what a stopped download kept: `{"files": n, "bytes": n}` |
 | `search(request, job)` | no | `wfpy models search`, in the form `docs/model-downloads.md` gives |
-| `inspect(request, job)` | no | `wfpy models inspect`, the same |
+| `inspect(request, job)` | no | `wfpy models inspect`, the same. What a pull would fetch, wfpy asks the engine's `look` with `remote`, for the `revision` and the `variant` that `inspect` answered |
 
 A library is imported inside the functions that need it, not at the top of the
 file. Then a look costs no import.
@@ -744,6 +744,7 @@ A plain dict. For every function but `generate`, `start` and `release`:
 | `loras` | the LoRAs it will be used with: `name`, `model`, `revision`, `weight_name`, `file` |
 | `what` | `look` and `fetch` only: `"model"`, or `"lora"` for one LoRA, whose `name`, `model`, `revision` and `weight_name` these then are |
 | `remote` | `look` only: true where it may ask the engine's hub, fetching no weight. Such a look runs in the download process |
+| `sizes` | `look` with `remote` only: true where what a download would fetch is asked (`to_fetch`: `models needed --sizes`, `inspect`), false before a run, which needs only what a load would refuse |
 | `token` | the variable's name of `token_env`, for `fetch`, `look`, `inspect` |
 
 `search` gets `words`, `task` and `limit` instead, and `token`. `inspect` gets
@@ -1225,8 +1226,11 @@ It answers one of three things:
 - **It is here.** `files` is every path the answer rests on. That includes the
   small file that says which commit `main` is, and a module's own file where a
   class needs an extra package. For a LoRA, `file` is the one to load.
-- **It is not here.** With `remote`, `to_fetch` may say `files` and `bytes`.
-  An engine with a `fetch` says `partials` (The download).
+- **It is not here.** With `sizes`, `to_fetch` may say `files` and `bytes`.
+  An engine with a `fetch` says `partials` (The download). `unfinished` may say
+  more than its two numbers: `files` that are here, `of_files` in all, `no_size`
+  (the files whose size the hub does not give), `kept_files` and `kept_bytes` (what
+  the next download goes on from), and `since`, when the download began, a text.
 - **It cannot tell.** This refuses nothing, as today: the firing says the rest.
 
 A check before a run and a load ask the same look, hold its answer to this shape
@@ -1252,6 +1256,7 @@ form `wfpy models needed --json` has today.
 | `command`, `check` | a command to copy, or absent |
 | `detail` | the technical facts, said last |
 | `message` | the one sentence a load raises; the JSON's `refusedAtLoad` has it by kind, the first where agents differ |
+| `head` | the head line where no agent is named, in place of wfpy's |
 | `code`, `facts` | the error's code at a load; what a reader of the JSON gets as `refusedAtLoadParts`, by kind |
 
 wfpy writes the head line (`Agent 'animate' cannot use the model 'wan'.`, or
@@ -1279,6 +1284,8 @@ wfpy's. When a look says yes, wfpy writes in its own cache folder
 A note holds for the question that was asked and by the files that its look named.
 A picture and a video of one model are two questions with a note each, and so is
 `list --check`, which asks for no agent where the engine makes more than one kind.
+`wfpy models pull` has the question of `list --check`: the look after its
+download is noted, with no ask answered, since a pull asks nothing of an agent.
 
 The folder follows `XDG_CACHE_HOME` of wfpy's own environment. Where neither
 that nor `HOME` is a whole path, nobody says which folder is the person's: no
@@ -1308,8 +1315,10 @@ are kept apart:
 - **Is the model here?** Yes, if the first two hold.
 - **Does it suit these agents?** Yes, if each ask was answered before. If one is
   new, a host is started and the look is given the noted `folder`: it answers
-  the refusals of the new asks and names its files again. The note then rests on
-  the files of both answers. One that names none is not noted.
+  the refusals of the new asks and names its files again. `answered` says the
+  asks that the note holds, each by its `inputs`: what was looked at once for a
+  picture is not looked at again. The note then rests on the files of both
+  answers. One that names none is not noted.
 
 A refusal is never noted. What an edit of an agent costs at the next run:
 
@@ -1351,7 +1360,8 @@ written into them now.
 What may be removed is narrow, since a wrong pattern could take the weights
 another process is reading:
 
-- a pattern is `*.` and a plain ending, and nothing else;
+- a pattern is `*.` and a plain ending, and nothing else; `keep` may be the name
+  of one such file, where others beside it are another download's;
 - one that matches a file of the look's `files`, or a listed one, is refused;
 - a file is removed only under the folder named, only while the path names the
   same file, and only where the download process held it open.
@@ -1473,7 +1483,8 @@ has its place:
 | `folder_refusals`, `refused_before_load`, `packages_refused`, `longest_sound` | `look`, with the standard library first |
 | the hub's configs for a model not here (`hubLook`) | `look` with `remote` |
 | `--sizes` (`dryRun`, a cache of its own) | the same, in the download process, its cache in `job.scratch()` |
-| `noted_ready`, `never_fetched`, `hub_cache_of` | wfpy's note, a look at the cache's folders, and `cache_env` |
+| `noted_ready` | wfpy's note, and `cache_env` |
+| `never_fetched`, `hub_cache_of` | the host file's, which loads no driver: where the hub's cache is and whether it has anything of a model. wfpy asks them only of what it may not download, since its token is held back, so that no host is started for the refusal |
 | `loras_missing`, `fetch_loras` | `look` (its `file`) and `fetch` with `what = "lora"`, called by wfpy |
 | a LoRA attached in a generation, its room, its figures | `job.room`, then `job.holds` |
 | `adaptersLoaded`, its line, its time | `job.note` and `job.record` |
@@ -1637,7 +1648,7 @@ changes the same functions.
 | 3 | **Listed files.** The fetch, the cache folder, and the commands and the check for such engines, with a host only to download and to read what was placed by hand | 1,100 | 0 |
 | 4 | **For whoever writes an engine.** `wfpy engines new`, `check`, `list`; the template; `docs/engines.md`; a skill | 1,000 | 0 |
 | | *MMAudio in wfpy-generate: the engine, the Foley agent, a workflow. It begins after 2a with a text, has its video after 2b, and is whole after 3. It is the proof, by somebody outside, before the driver moves* | *400* | |
-| 5 | **The driver moves, whole.** Its text goes to `src/wfpy/engines/diffusers/`, loaded by its path behind the functions it has today: in a model's process, in a download from the hub, in the host for a check that the notes in the cache answer, and in wfpy for those notes and what a folder's configs refuse. Row 6 takes the last two away. The download process's own entry stays the host's, so that a fetch of listed files loads no driver. Behaviour unchanged | 500 | 6,000 |
+| 5 | **The driver moves, whole.** Its text goes to `src/wfpy/engines/diffusers/`, loaded by its path behind the functions it has today: in a model's process, in a download from the hub, in the host for a check that the notes in the cache answer, and in wfpy for those notes and what a folder's configs refuse. Row 6 took the last two away: the driver is loaded in a model's process and in a download process, and nowhere else. The download process's own entry stays the host's, so that a fetch of listed files loads no driver. Behaviour unchanged | 500 | 6,000 |
 | 6 | **The look, the download, the search.** wfpy's notes; the asks; refusals with their words; `needed`, `list --check` and the check before a run through them, so that they ask the look of an engine and do not say "not checked"; then `fetch`, `discard`, `search`, `inspect`. Opened one at a time, inside the one folder | 1,700 | 0 |
 | 7 | **The load and the generation.** `load`, `start` and `generate` behind the door; the closed lists go (`SAMPLERS`, `OWNED_ARGUMENTS`, the table's values) | 800 | 0 |
 | 8 | **The second package.** The folder moves to `engines/diffusers/`, with its `pyproject.toml`, CI for both, the release of both, the extras, and the line of a missing engine | 500 | the folder |

@@ -2300,15 +2300,15 @@ def test_every_look_and_download_asks_for_safetensors_and_no_code(
     # In the host and in its download process.
     assert len({entry["pid"] for entry in asked}) == 2
     assert all(e["disabled"] == {"implicit_token": "1", "telemetry": "1"} for e in asked)
-    # The run's check before it starts looks into the cache (the model is
-    # not there: it reads the hub's index and configs, no weight), then the
-    # load: a look into the cache, the download, and the look after it.
+    # The run's check before it starts finds no folder of the model in the
+    # cache, with no library (it reads the hub's index and configs, no
+    # weight), then the load: a look into the cache, the download, and the
+    # look after it.
     assert [entry["local_files_only"] for entry in asked if "local_files_only" in entry] == [
         True,
         True,
-        True,
     ]
-    assert len(asked) == 4
+    assert len(asked) == 3
     for entry in asked:
         assert entry["use_safetensors"] is True and entry["trust_remote_code"] is False
         assert entry["token"] is False and entry["variant"] == "fp16"
@@ -3399,8 +3399,6 @@ def test_a_long_hash_check_of_a_continued_file_is_progress_whatever_the_hub(
     link.unlink()
     blob.unlink()
     Path(str(blob) + driver.PARTIAL_SUFFIX).write_bytes(data[: len(data) // 2])
-    for note in blob.parent.parent.glob("wfpy-ready.*.json"):
-        note.unlink()
     _project(
         tmp_path,
         stub_python,
@@ -4219,8 +4217,9 @@ sent = {}
 def interrupt():
     while not hosts:
         time.sleep(0.01)
-    # The start of the download, and a first report of how far it is.
-    hosts[0].wait_for_event("downloading", 2, timeout=60)
+    # That of the look the check before the run asks of the hub (``dryRun``),
+    # the start of the download, and a first report of how far it is.
+    hosts[0].wait_for_event("downloading", 3, timeout=60)
     sent["children"] = children_of(hosts[0].pid)
     sent["at"] = time.monotonic()
     os.kill(os.getpid(), signal.SIGINT)
@@ -6948,6 +6947,8 @@ def test_the_load_goes_on_after_its_download(
         if kind.startswith("agent.generation.") and kinds[-1:] != [kind.rpartition(".")[2]]:
             kinds.append(kind.rpartition(".")[2])
     assert kinds == [
+        # The check found no folder of the model, and imported no library.
+        "starting",
         "loading",
         "downloading",
         "downloaded",
@@ -10510,8 +10511,11 @@ def test_a_discard_is_of_its_own_model_or_lora_file_alone(
     cache = str(tmp_path / "hub")
     monkeypatch.setattr(driver, "_hub_cache", lambda: cache)
     request = {**_ONE_REPOSITORY[discarded], "revision": "main"}
-    where = {"cache": cache, **request}
-    assert cli._kept_on_disk(where) == (10_000, 1)
+    said: set[tuple[str, str]] = set()
+    tally = driver._Tally(request, lambda line: None, lambda p: said.add(os.path.split(p)))
+    tally.start(cache)
+    tally.stop()
+    assert cli._kept_on_disk({"keeps": said}) == (10_000, 1)
     locks = tmp_path / "hub" / ".locks" / "models--org--m"
     locks.mkdir(parents=True, exist_ok=True)
     held = []
@@ -10521,7 +10525,7 @@ def test_a_discard_is_of_its_own_model_or_lora_file_alone(
             if which != discarded:
                 held.append(os.open(locks / f"{tag}.lock", os.O_RDWR | os.O_CREAT))
                 fcntl.flock(held[-1], fcntl.LOCK_EX)
-        gone = driver._discard(request, discarded)["discarded"]
+        gone = driver._drop_kept(cache, request, discarded)
     finally:
         for fd in held:
             os.close(fd)
@@ -10596,12 +10600,11 @@ def test_a_video_model_that_makes_sound_says_its_mp4_is_silent(
     )
     assert printed.count(line) == 1, printed
 
-    # A driver that does not load in wfpy's own process costs the words of the
-    # line, never the video its host made.
+    # The words are the engine's, said in the model's process: wfpy's own loads
+    # no driver for them.
     monkeypatch.delitem(sys.modules, f"{host_program.__name__}.driver")
     monkeypatch.setattr(host_program, "DRIVER_FILE", "/nowhere/driver.py")
     assert len(_run(film, tmp_path, source)["Video"]) == 2
-    line = "f: a video agent keeps only the picture, so its .mp4 has no sound.\n"
     assert capsys.readouterr().out.count(line) == 1
 
 

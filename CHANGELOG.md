@@ -70,6 +70,16 @@ and Claude Code a turn as well.
   and in `wfpy models needed --sizes`, its look may ask its own hub, so what the
   model cannot do is said before the download. `job.scratch()` gives any
   function a folder to work in that is gone afterwards.
+- **wfpy's own diffusers engine is asked as every other engine is.** Its look,
+  its download, `wfpy models search` and `inspect` go through the same functions
+  as another engine's (`look`, `fetch`, `discard`, `search`, `inspect`), in the
+  model's own process and in the download's: no engine's code runs in wfpy or in
+  its model host. The commands, their lines and their JSON stay, and
+  `wfpy models list --check --json` now gives the folder of a model of the hub that
+  is here (`path`). One that a run could not check is now said too (`not checked, and
+  the run starts all the same`). wfpy reads its old notes in the Hugging Face cache
+  (`wfpy-ready.*.json`) no more, and leaves them there. An engine can name the options its look reads by kind (`look_reads`),
+  and keep one unfinished file by its name (`job.partials(folder, keep=NAME)`).
 - **A token or a key of yours goes only where you paired it, and only through
   a host that the project did not change.** wfpy sends one to a server only
   where your own connectors file, kept outside the project, names the variable
@@ -269,10 +279,10 @@ and Claude Code a turn as well.
   first firing that fails minutes in; `--allow-missing-models`
   (`run(allow_missing_models=True)`) starts it all the same. The check's
   host is the run's, and the model's process it looked in is the one its
-  first load runs in. Where the library finds a model whole, its verdict is
-  noted in the cache (`wfpy-ready.<hex>.json`) and held to the disk by the
-  next check without the library: a run whose models are all there starts
-  no host for its check, and a model never fetched is refused without one.
+  first load runs in. Where the library finds a model whole, wfpy notes it
+  in its own cache folder and holds the note to the disk at the next check,
+  without the library: a run whose models are all there starts no host for
+  its check, and a model never fetched is refused without importing it.
   The firing's own refusal says "Fetch it first" where it said "Download
   it once".
 - A model to make pictures or video is found from wfpy itself.

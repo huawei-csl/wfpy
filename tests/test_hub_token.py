@@ -1042,25 +1042,6 @@ def test_a_model_in_part_here_is_looked_at_with_no_token(
     assert _received(tmp_path) == before and len(started) == 1
 
 
-def test_a_driver_that_does_not_load_sends_no_token(
-    tmp_path: Path,
-    stub_python: str,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-    started: list[ModelHost],
-) -> None:
-    """wfpy cannot look into the cache by itself then, and asks the host, with
-    neither the token nor the leave to download."""
-    from wfpy import _models_needed
-
-    monkeypatch.setattr(_models_needed, "driver_here", lambda: None)
-    source = _tables(tmp_path, monkeypatch, stub_python, False, Word("OTHER"))
-    assert _cli(monkeypatch, "models", "pull", "m", "--workspace", source) == 1
-    said = capsys.readouterr().err
-    assert said.startswith("Error: the model 'm' was not downloaded, to keep your token safe. ")
-    assert _received(tmp_path) == (0, set()) and len(started) == 1
-
-
 def test_a_model_that_is_a_folder_needs_no_token(
     tmp_path: Path, stub_python: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:

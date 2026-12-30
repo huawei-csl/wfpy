@@ -26,12 +26,11 @@ import contextvars
 import dataclasses
 import functools
 import json
-import os
 import shlex
 from pathlib import Path
 from typing import Any, Callable, ParamSpec, TypeVar
 
-from wfpy._engine_look import Look, looks, of_lora, of_model
+from wfpy._engine_look import Look, looks, of_lora, of_model, whom
 from wfpy._generation_progress import Looking
 from wfpy._model_host_client import REGISTRY
 from wfpy._stdio_runtime import say
@@ -54,28 +53,15 @@ class Entry:
     (``row``), with what the check sends its host."""
 
     row: dict[str, Any]
-    #: The host spec it is checked on; None for a folder or a file read
-    #: where it is (checked on this machine's disk).
+    #: The host spec it is checked on; None for a LoRA's folder or file, read
+    #: where it is.
     host: Any = None
-    #: The host's ``pull`` request, ``download`` false.
-    request: dict[str, Any] | None = None
-    #: For a folder whose agents ask what its load refuses (a reference, a
-    #: dtype by part) and whose answer needs the library: the ``pull`` that
-    #: asks its host, read where it is (``_model_host``'s pull of a folder).
-    folder_request: dict[str, Any] | None = None
-    #: What a load of it would be asked beyond the model: ``forms`` (an
-    #: agent gives it a reference), ``dtypeParts``, ``tasks`` (what each
-    #: agent asks of its class); `refused_before_load`.
-    asks: dict[str, Any] = dataclasses.field(default_factory=dict)
-    #: For a model of an engine of a folder, or a LoRA of one: its state read
-    #: from the disk, no host and none of the engine's code asked.
+    #: For a model or a LoRA whose state is read from the disk, no host and
+    #: none of an engine's code asked.
     on_disk: Callable[[], dict[str, Any]] | None = None
     #: For a model its engine finds itself, or a LoRA of one: the engine's
     #: own look, asked where wfpy's note of it does not answer.
     look: Look | None = None
-    #: What to do where its token may go to no one
-    #: (`_secret_pairs`): it is asked of no server then.
-    fix: list[str] = dataclasses.field(default_factory=list)
     #: The table of a model whose files its engine lists: those placed by hand
     #: are read for their hash by its host (`placed_checked`).
     table: Any = None
@@ -91,31 +77,15 @@ class Entry:
         return self.row.get("state") == NOT_HERE and self.held_back
 
     @property
-    def asks_the_load(self) -> bool:
-        """Its agents ask what its load refuses before any weight is read (a
-        reference, a dtype by part): asked whatever the run may download."""
-        if not self.asks:
-            return False
-        driver = driver_here()
-        return driver is None or bool(driver.asks_the_load(self.asks))
-
-    @property
     def refused_at_load(self) -> bool:
         """Its load would refuse what its agents ask, or its engine does not
         do it (``misfits``): what refuses a run as a missing model does."""
-        return bool(self.row.get("refusedAtLoad") or self.row.get("misfits"))
+        return bool(self.row.get("misfits"))
 
-
-def driver_here() -> Any | None:
-    """The driver of diffusers in wfpy's own process, for what it can say
-    without a host; None where it does not load (`_model_host._own_file`): the
-    host is asked then, which says why."""
-    from wfpy import _model_host
-
-    try:
-        return _model_host._driver()
-    except _model_host.HostError:
-        return None
+    def take(self, found: dict[str, Any]) -> None:
+        """What a check found, beside the refusals its row has already."""
+        unfit = [*(self.row.get("misfits") or []), *(found.pop("misfits", None) or [])]
+        self.row.update(found, **({"misfits": unfit} if unfit else {}))
 
 
 @dataclasses.dataclass
@@ -152,17 +122,17 @@ class Needed:
         }
 
 
-def shown_row(row: dict[str, Any], *, by_agent: bool = True) -> dict[str, Any]:
-    """A row as ``--json`` says it: its refusals as objects (`refusals_of`)
-    beside ``refusedAtLoad``, the host's facts they are made of left out.
-    What its engine does not do is in both: a reader of the JSON takes
+def shown_row(row: dict[str, Any]) -> dict[str, Any]:
+    """A row as ``--json`` says it: what its engine does not do for its agents
+    and what its load would refuse, as objects (``refusals``) and, by kind, in
+    the load's words (``refusedAtLoad``): a reader of the JSON takes
     ``refusals`` where ``refusedAtLoad`` says there are any."""
-    shown = {k: v for k, v in row.items() if k not in ("refusedAtLoadParts", "misfits")}
-    if row.get("refusedAtLoad") or row.get("misfits"):
-        shown["refusals"] = refusals_of(row, by_agent=by_agent)
-        misfits = reversed(row.get("misfits") or [])
+    shown = {k: v for k, v in row.items() if k != "misfits"}
+    if row.get("misfits"):
+        shown["refusals"] = refusals_of(row)
+        misfits = reversed(row["misfits"])
         by_kind = {no["kind"]: no.get("message") or no["reason"] for no in misfits}
-        shown["refusedAtLoad"] = {**by_kind, **(row.get("refusedAtLoad") or {})}
+        shown["refusedAtLoad"] = by_kind
     return shown
 
 
@@ -247,8 +217,7 @@ def of_plan(plan: Any, source: str, *, allow_model_download: bool = False) -> Ne
                 medium = gen.output_medium(actor.meta.output_ports) or "image"
                 revision = table.revision or agent_options.get("revision")
                 variant = table.variant or agent_options.get("variant")
-                forms = gen.load_forms(medium, actor.meta.input_ports, agent_options)
-                load = gen.load_request(resolved, medium, revision, variant, False, forms)
+                load = gen.load_request(resolved, medium, revision, variant, False)
                 found_loras = gen.resolve_loras(agent_options, source)
                 ins, outs = actor.meta.input_ports, actor.meta.output_ports
                 ask = gen.ask_of(instance, spec, ins, outs, engine_of(table))
@@ -265,87 +234,19 @@ def of_plan(plan: Any, source: str, *, allow_model_download: bool = False) -> Ne
                      "refusesRun": False}
                 )  # fmt: skip
                 continue
-            key = str(load["key"])
-            if table.runs_on is not None:
-                _of_an_engine(
-                    models, loras, key, resolved, ask, load, found_loras, source, unfit,
-                    revision, variant, allow_model_download,
-                )  # fmt: skip
-                continue
-            entry = models.get(key)
-            if entry is None:
-                entry = models[key] = _model_entry(
-                    table, resolved, revision, variant, load, source, allow_model_download
-                )
-            entry.row["agents"].append(instance)
-            if unfit:
-                entry.row.setdefault("misfits", []).extend(unfit)
-            if forms:
-                entry.row.setdefault("referenceFrom", []).append(instance)
-                entry.asks["forms"] = sorted({*entry.asks.get("forms", []), *forms})
-            if table.dtype_parts:
-                entry.asks["dtypeParts"] = dict(table.dtype_parts)
-            if medium == "video" and agent_options.get("size"):
-                # A size its model's sides may not take: its configs say
-                # before any weight (`driver.wan_size_factor`).
-                sizes = dict(entry.asks.get("frameSizes") or {})
-                # As the class was made: "1280 x 720" is a size too.
-                width, height = gen._parse_size(agent_options["size"]) or (0, 0)
-                sizes[instance] = f"{width}x{height}"
-                entry.asks["frameSizes"] = sizes
-            if medium == "audio" and agent_options.get("seconds") is not None:
-                # A length the model may not make: its configs say before
-                # any weight (`driver.longest_sound`).
-                lengths = dict(entry.asks.get("seconds") or {})
-                lengths[instance] = float(agent_options["seconds"])
-                entry.asks["seconds"] = lengths
-            if entry.asks_the_load:
-                # Asked with the model: what its load would refuse refuses
-                # the run as a missing model does.
-                entry.asks["name"] = table.name
-                if entry.request is None:
-                    entry.host = resolved.host
-                    entry.folder_request = {
-                        "op": "pull", "engine": table.engine, "model": entry.row["model"],
-                        "download": False, "key": key, **entry.asks,
-                    }  # fmt: skip
-                else:
-                    entry.request.update(entry.asks)
-            elif entry.request is None and entry.folder_request is None:
-                # A folder no agent asks a form or a dtype of: its host is
-                # asked only where a class of it calls a package unguarded,
-                # which only its host's interpreter can say (`_refused_here`).
-                entry.host = resolved.host
-                entry.folder_request = {
-                    "op": "pull", "engine": table.engine, "model": entry.row["model"],
-                    "download": False, "key": key, "name": table.name,
-                }  # fmt: skip
-            for lora, _weight in found_loras:
-                lora_key = (resolved.host, lora.name, gen._lora_id(lora), lora.revision,
-                            lora.weight_name)  # fmt: skip
-                lora_entry = loras.get(lora_key)
-                if lora_entry is None:
-                    lora_entry = loras[lora_key] = _lora_entry(
-                        lora, resolved, key, source, allow_model_download
-                    )
-                lora_entry.row["agents"].append(instance)
-            # What this agent asks of the model's class: what it makes, from
-            # what (`driver._check_class`), whichever host is asked.
-            asked_of = entry.request if entry.request is not None else entry.folder_request
-            tasks = entry.asks.setdefault("tasks", {})
-            tasks[instance] = ask.task
-            if asked_of is not None:
-                asked_of["tasks"] = tasks
+            _of_an_agent(
+                models, loras, resolved, ask, load, found_loras, source, unfit, revision, variant,
+                allow_model_download,
+            )  # fmt: skip
 
     walk(plan, set(), "")
     needed.entries = [*models.values(), *loras.values()]
     return needed
 
 
-def _of_an_engine(
+def _of_an_agent(
     models: dict[str, Entry],
     loras: dict[tuple[Any, ...], Entry],
-    key: str,
     resolved: Any,
     ask: Any,
     load: dict[str, Any],
@@ -356,60 +257,49 @@ def _of_an_engine(
     variant: Any,
     allow_model_download: bool,
 ) -> None:
-    """What an agent needs whose model runs on an engine of a folder. The
-    files an engine lists are wfpy's to fetch, by the grants of every model;
-    what an engine finds itself (`_engine_look`), a LoRA too, is the engine's
-    own to fetch, by the same grants, and where it cannot no permission lets a
-    run download it. An engine that lists no files, and does not look itself,
-    needs nothing, and is said only where an agent asks it for what it does
-    not do (``unfit``)."""
+    """What an agent needs. The files an engine lists are wfpy's to fetch, by
+    the grants of every model; what an engine finds itself (`_engine_look`), a
+    LoRA too, is the engine's own to fetch, by the same grants, and where it
+    cannot no permission lets a run download it. An engine that lists no files,
+    and does not look itself, needs nothing, and is said only where an agent
+    asks it for what it does not do (``unfit``)."""
     from wfpy import _generation_runtime as gen
 
-    table, instance = resolved.model, ask.agent
+    table, instance, key = resolved.model, ask.agent, str(load["key"])
     its_own = looks(table)
     if not its_own and gen.on_disk(table, resolved.host) is None and not unfit:
         return
     nothing = _said("ready", f"the {table.engine} engine downloads nothing", True)
     if key not in models:
-        entry = _model_entry(
-            table, resolved, revision, variant, load, source, allow_model_download
-        )
-        entry.request, entry.host, entry.table = None, resolved.host, table
+        entry = _model_entry(table, resolved, revision, variant, source, allow_model_download)
         if its_own:
-            entry.look, entry.table = of_model(resolved, load), None
+            entry.look = of_model(resolved, load)
             fetches = not entry.look.fix
         else:
+            entry.table = table
             fetches = bool(gen.listed_files(table))
             fetches = fetches and not gen.fetch_fault(table, resolved.host)
+            entry.on_disk = lambda: gen.on_disk(table, resolved.host) or nothing
         if not fetches:
             entry.row.update(_held_back())
-        if not its_own:
-            entry.on_disk = lambda: gen.on_disk(table, resolved.host) or nothing
         models[key] = entry
     entry = models[key]
     entry.row["agents"].append(instance)
+    if ask.task == "image-to-video":
+        entry.row.setdefault("referenceFrom", []).append(instance)
     if unfit:
         entry.row.setdefault("misfits", []).extend(unfit)
     elif entry.look is not None:
         # An engine is asked only what its data file takes.
         entry.look.ask(ask)
     for lora, _weight in found_loras:
-        lora_key = (resolved.host, lora.name, key)
+        # The hub's cache holds one copy of a LoRA, whichever model it is for;
+        # what another engine does with it is that engine's.
+        whose = key if table.runs_on is not None else ""
+        lora_key = (resolved.host, whose, lora.name, gen._lora_id(lora), lora.revision,
+                    lora.weight_name)  # fmt: skip
         if lora_key not in loras:
-            entry = _lora_entry(lora, resolved, key, source, False)
-            its_look = of_lora(resolved, load, lora) if entry.request is not None else None
-            entry.row.update(_held_back())
-            if its_look is not None and its_own:
-                entry.request, entry.look, entry.fix = None, its_look, []
-                if not its_look.fix:
-                    entry.row.update(
-                        pull=pull_argv(source, model=table, lora=lora.name),
-                        mayDownload=_may_download(lora.download, allow_model_download),
-                    )
-            elif entry.request is not None:
-                entry.request, unread = None, "only a run that loads the model looks for its files"
-                entry.on_disk = lambda: _said("unchecked", unread)
-            loras[lora_key] = entry
+            loras[lora_key] = _lora_entry(lora, resolved, load, source, allow_model_download)
         loras[lora_key].row["agents"].append(instance)
 
 
@@ -418,30 +308,11 @@ def _held_back() -> dict[str, Any]:
     return {"pull": None, "mayDownload": {"allowed": False, "by": None, "file": None}}
 
 
-def _entry(
-    row: dict[str, Any], table: Any, host: Any, request: dict[str, Any] | None, **of: Any
-) -> Entry:
-    """The entry of a model or a LoRA, asked of its host by ``request`` (None:
-    one read where it is), which downloads nothing (``of``, as
-    `_secret_pairs.token` takes it)."""
-    from wfpy import _generation_runtime as gen
-
-    if request is None:
-        return Entry(row=row, host=None, request=None)
-    request.update(gen._download_said(table, host, False, **of))
-    held = gen.token_held_back(table, host, **of)
-    if held:
-        row.update(_held_back())
-    fix = held.lines(gen.not_downloaded(table)) if held else []
-    return Entry(row=row, host=host, request=request, fix=fix)
-
-
 def _model_entry(
     table: Any,
     resolved: Any,
     revision: Any,
     variant: Any,
-    load: dict[str, Any],
     source: str,
     allow_model_download: bool,
 ) -> Entry:
@@ -474,29 +345,22 @@ def _model_entry(
         "bytesTotal": None,
         "filesTotal": None,
     }
-    request = None
-    if not local:
-        request = {
-            "op": "pull",
-            "engine": table.engine,
-            "model": model_id,
-            "revision": revision,
-            "variant": variant,
-            # Checked in the model's own process, which stays warm for the
-            # run's first load of it.
-            "key": load["key"],
-        }
-    return _entry(row, table, resolved.host, request)
+    return Entry(row=row, host=resolved.host)
 
 
 def _lora_entry(
-    lora: Any, resolved: Any, model_key: str, source: str, allow_model_download: bool
+    lora: Any, resolved: Any, load: dict[str, Any], source: str, allow_model_download: bool
 ) -> Entry:
+    """A LoRA: a folder or a file is read where it is; every other is its
+    model's engine's to find, and nobody's to say of one that does not look."""
     from wfpy import _generation_runtime as gen
 
     lora_id = gen._lora_id(lora)
     local = Path(lora_id).is_absolute()
-    pull = None if local else pull_argv(source, lora=lora.name, host=resolved.host.name)
+    table = resolved.model
+    # A hub's LoRA is pulled into a host's cache, an engine's own by its model.
+    whose = {"model": table} if table.runs_on is not None else {"host": resolved.host.name}
+    pull = None if local else pull_argv(source, lora=lora.name, **whose)
     row: dict[str, Any] = {
         "kind": "lora",
         "name": lora.name,
@@ -516,19 +380,20 @@ def _lora_entry(
         "bytesTotal": None,
         "filesTotal": None,
     }
-    request = None
-    if not local:
-        request = {
-            "op": "pull",
-            "engine": "diffusers",
-            "kind": "lora",
-            "name": lora.name,
-            "model": lora_id,
-            "revision": lora.revision,
-            "weightName": lora.weight_name,
-            "key": model_key,
-        }
-    return _entry(row, lora, resolved.host, request, within=resolved.model)
+    entry = Entry(row=row, host=resolved.host)
+    if local:
+        path = Path(lora_id)
+        entry.host = None
+        entry.on_disk = lambda: _said(*lora_on_disk(path, lora.weight_name))
+    elif looks(table):
+        entry.look = of_lora(resolved, load, lora)
+        if entry.look.fix:
+            row.update(_held_back())
+    else:
+        row.update(_held_back())
+        unread = "only a run that loads the model looks for its files"
+        entry.on_disk = lambda: _said("unchecked", unread)
+    return entry
 
 
 def _said(state: str, reason: str, cached: bool | None = None) -> dict[str, Any]:
@@ -580,11 +445,7 @@ def asked(pull: Callable[[], dict[str, Any]]) -> dict[str, Any]:
         return _said("unchecked", str(exc))
     except (ValueError, RuntimeError, TimeoutError) as exc:
         return _said("unchecked", str(exc))
-    refused = reply.get("refusedAtLoad")
     at_load: dict[str, Any] = {}
-    if isinstance(refused, dict) and refused:
-        at_load["refusedAtLoad"] = dict(refused)
-        at_load["refusedAtLoadParts"] = dict(reply.get("refusedAtLoadParts") or {})
     if isinstance(reply.get("refusedUnread"), str):
         # The hub's configs could not be read: no refusal on a check not made.
         # The code and the page of it, for an editor (`_failure_fields`).
@@ -628,22 +489,15 @@ def check(
     ask_hosts(needed, look_here(needed, only_held_back=only_held_back), sizes, generations)
 
 
-def _look_on_the_hub(needed: Needed, *, every: bool = False, asked: bool = True) -> None:
-    """Each model a run may download asked of the hub's index and configs
-    where it is not in the cache (``hubLook``, as ``inspect`` reads them, no
-    weight fetched): what its load would refuse is said before the download
-    of gigabytes, for every refusal before the load
-    (`driver.refused_before_load`). A model in the cache is read where it is. With
-    ``every`` (``models needed --sizes``) every model is read; ``models
-    needed`` without ``--sizes`` (``asked`` false) asks the hub nothing, and
-    says such a model ``refusedUnread`` (`hub_not_asked`)."""
+def _look_on_the_hub(needed: Needed, *, every: bool = False) -> None:
+    """Each model a run may download asked of its engine's hub where it is not
+    here, no weight fetched: what its load would refuse is said before the
+    download of gigabytes. With ``every`` (``models needed --sizes``) each LoRA
+    too, for what it would fetch; ``models needed`` without ``--sizes`` asks the
+    hub nothing, and says such a model ``refusedUnread`` (`hub_not_asked`)."""
     for entry in needed.entries:
-        if entry.held_back or not (every or asked):
-            continue
-        if entry.look is not None:
-            entry.look.remote = True
-        elif entry.request is not None and entry.row["kind"] == "model":
-            entry.request["hubLook"] = True
+        if entry.look is not None and not entry.held_back:
+            entry.look.remote = every or entry.row["kind"] == "model"
 
 
 def hub_not_asked(needed: Needed) -> None:
@@ -654,11 +508,11 @@ def hub_not_asked(needed: Needed) -> None:
     for entry in needed.entries:
         row = entry.row
         if (
-            (entry.request is not None or entry.look is not None)
+            entry.look is not None
             and row["kind"] == "model"
             and not entry.held_back
             and row.get("state") == NOT_HERE
-            and not row.get("refusedAtLoad")
+            and not row.get("misfits")
             and "refusedUnread" not in row
             and not row.get("hubLooked")
         ):
@@ -671,96 +525,30 @@ def hub_not_asked(needed: Needed) -> None:
 def look_here(
     needed: Needed, *, only_held_back: bool, on_entry: Callable[[Entry], None] | None = None
 ) -> list[Entry]:
-    """What this process can say without a host: a folder or a file on
-    this machine's disk, the files an engine lists, a model or a LoRA its
-    engine's look found, by wfpy's note of it (`_engine_look`), and one its
-    host's library found whole, by the note it left that holds to the disk
-    (`driver.noted_ready`, in the cache the host's environment names).
+    """What this process can say without a host: a LoRA's folder or file on this
+    machine's disk, the files an engine lists, a model or a LoRA its engine's
+    look found, by wfpy's note of it (`_engine_look`).
     The entries left for their hosts: listed files placed by hand are, since
     reading gigabytes for their hash is the download process's. ``on_entry``
     is told each as it is read."""
     left: list[Entry] = []
     for entry in needed.entries:
-        if (
-            only_held_back
-            and not entry.held_back
-            and not entry.asks_the_load
-            and not (entry.request or {}).get("hubLook")
-            and not (entry.look is not None and entry.look.remote)
-        ):
+        remote = entry.look is not None and entry.look.remote
+        if only_held_back and not entry.held_back and not remote:
             continue
         if on_entry is not None:
             on_entry(entry)
-        row = entry.row
         if entry.look is not None:
-            noted_here = entry.look.without_a_host()
-            if noted_here is None:
+            noted = entry.look.without_a_host()
+            if noted is None:
                 left.append(entry)
             else:
-                row.update(noted_here)
-            continue
-        if entry.on_disk is not None:
-            row.update(entry.on_disk())
-            if row.pop("placed", 0):
+                entry.row.update(noted)
+        elif entry.on_disk is not None:
+            entry.take(entry.on_disk())
+            if entry.row.pop("placed", 0):
                 left.append(entry)
-            continue
-        if entry.request is None:
-            path = Path(str(row["model"]))
-            if row["kind"] == "lora":
-                state, reason = lora_on_disk(path, row.get("weightName"))
-            elif path.is_dir():
-                state, reason = "ready", "a folder, loaded where it is"
-            else:
-                state, reason = NOT_HERE, "a folder that does not exist"
-            row.update(_said(state, reason, state != NOT_HERE))
-            if state == "ready" and entry.folder_request is not None:
-                # What its load would refuse, read here where the standard
-                # library can (`driver.folder_refusals`), else by its host.
-                if not _refused_here(row, str(path), entry.folder_request):
-                    left.append(entry)
-            continue
-        environ = {**os.environ, **dict(getattr(entry.host, "env", None) or {})}
-        driver = driver_here()
-        if driver is None:
-            left.append(entry)
-            continue
-        cache = driver.hub_cache_of(environ)
-        noted = driver.noted_ready(cache, entry.request)
-        # Read of every noted model, asked or not: a package a class of it
-        # calls unguarded is its host's interpreter's to say (`_refused_here`).
-        if noted is not None and _refused_here(
-            row, str(noted["path"]), entry.request, noted.get("tasks")
-        ):
-            row.update(_said("ready", "", True))
-            continue
-        # Nothing of it is here, and its token may not be sent: said with no
-        # host, which would be started for nothing.
-        never = driver.never_fetched(cache, entry.request) if entry.fix else ""
-        if never:
-            row.update(_said(NOT_HERE, never, False), fix=entry.fix)
-            continue
-        left.append(entry)
     return left
-
-
-def _refused_here(
-    row: dict[str, Any], folder: str, request: dict[str, Any], runs: list[str] | None = None
-) -> bool:
-    """What a load of ``request`` would refuse, read from ``folder`` here
-    (`driver.folder_refusals`), put in ``row``; ``runs``, what the
-    model's note says its class runs; False where it needs
-    the library or the host's interpreter (a class that calls a package
-    unguarded, `driver.CLASS_PACKAGES`), and the host is to be asked."""
-    from wfpy._model_host import _model_label
-
-    driver = driver_here()
-    refused = driver and driver.folder_refusals(folder, request, _model_label(request), runs=runs)
-    if refused is None:
-        return False
-    if refused:
-        row["refusedAtLoad"] = dict(refused)
-        row["refusedAtLoadParts"] = dict(refused.parts)
-    return True
 
 
 def placed_checked(
@@ -788,13 +576,12 @@ def ask_hosts(
     say_line: Any = None,
     on_entry: Callable[[Entry | None], None] | None = None,
 ) -> None:
-    """Each of ``entries`` asked of its host: a ``pull`` that downloads
-    nothing, with the model's key, so that a look of the library is made
-    in the model's own process. The caller holds a count of runs. A check of
-    files placed by hand says how far it is, on stdout as a run's lines or by
-    ``say_line``. ``on_entry`` is told each as it is asked, and None as such a
-    check begins, whose own lines say it."""
-    from wfpy._model_host_client import REGISTRY, Generations, pull
+    """Each of ``entries`` asked of its host: its engine's look, in the model's
+    own process, or a check of files placed by hand, which says how far it is,
+    on stdout as a run's lines or by ``say_line``. The caller holds a count of
+    runs. ``on_entry`` is told each as it is asked, and None as such a check
+    begins, whose own lines say it."""
+    from wfpy._model_host_client import Generations
 
     gens = generations if generations is not None else Generations()
     for entry in entries:
@@ -802,87 +589,13 @@ def ask_hosts(
             on_entry(entry if entry.table is None else None)
         row = entry.row
         if entry.look is not None:
-            found = entry.look.asked(gens, sizes)
-            unfit = [*(row.get("misfits") or []), *found.pop("misfits")]
-            row.update(found, **({"misfits": unfit} if unfit else {}))
+            entry.take(entry.look.asked(gens, sizes))
             continue
-        if entry.table is not None:
-            name = str(row["name"])
-            row.update(
-                placed_checked(entry.table, entry.host, gens, say_line=say_line,
-                               prefix=name if say_line else f"[wfpy] {name}")
-            )  # fmt: skip
-            continue
-        if entry.request is None:
-            # A folder whose agents ask a form of it: its host reads it where
-            # it is; whether it is there was said already.
-            assert entry.folder_request is not None
-            reason = row.get("reason")
-            folder_request, spec = entry.folder_request, entry.host
-
-            def asked_of_its_host(
-                request: dict[str, Any] = folder_request, spec: Any = spec
-            ) -> Any:
-                return _ask(request, spec, gens)
-
-            said = asked(asked_of_its_host)
-            if said.get("refusedAtLoad"):
-                row["refusedAtLoad"] = said["refusedAtLoad"]
-                row["refusedAtLoadParts"] = said.get("refusedAtLoadParts") or {}
-            elif said["state"] != "ready":
-                # Not asked: no refusal on a check not made.
-                row["refusedUnread"] = said["reason"]
-            row["reason"] = reason
-            continue
-        request = {**entry.request, **({"sizes": True} if sizes and not entry.fix else {})}
-        spec = entry.host
-
-        planned: list[dict[str, Any]] = []
-
-        def asked_of_the_host(
-            request: dict[str, Any] = request,
-            spec: Any = spec,
-            planned: list[dict[str, Any]] = planned,
-        ) -> Any:
-            host, _ = REGISTRY.host_for(spec, gens)
-
-            def on_event(event: dict[str, Any]) -> None:
-                if event.get("event") == "planned":
-                    planned.append(event)
-
-            return pull(host, request, on_event=on_event, generations=gens)
-
-        row.update(asked(asked_of_the_host))
-        if entry.fix and row["state"] == NOT_HERE:
-            row["fix"] = entry.fix
-        if planned and planned[-1].get("filesTotal") is not None:
-            # The hub's dry look: the whole of what it would fetch, unknown
-            # where a file's size is.
-            look = planned[-1]
-            row["filesTotal"] = look.get("filesTotal")
-            row["bytesTotal"] = None if look.get("sizesUnknown") else look.get("bytesTotal")
-
-
-def _ask(request: dict[str, Any], spec: Any, gens: Any) -> Any:
-    from wfpy._model_host_client import REGISTRY, pull
-
-    host, _ = REGISTRY.host_for(spec, gens)
-    return pull(host, request, generations=gens)
-
-
-def _size_said(entry: Entry) -> str:
-    from wfpy._generation_runtime import _size
-
-    unfinished = entry.row.get("unfinished")
-    if isinstance(unfinished, dict):
-        return (
-            f"a download that did not finish, {_size(unfinished.get('bytesHave'))} of "
-            f"{_size(unfinished.get('bytesTotal'))} here"
-        )
-    reason = str(entry.row.get("reason") or "")
-    if entry.request is None:
-        return reason or "not found on this machine"
-    return f"not in the Hugging Face cache of host '{entry.row['host']}'"
+        name = str(row["name"])
+        entry.take(
+            placed_checked(entry.table, entry.host, gens, say_line=say_line,
+                           prefix=name if say_line else f"[wfpy] {name}")
+        )  # fmt: skip
 
 
 def refusal(needed: Needed, source: str) -> str:
@@ -916,10 +629,12 @@ def refusal(needed: Needed, source: str) -> str:
                 f"    Its download did not finish: {_size(unfinished.get('bytesHave'))} of "
                 f"{_size(unfinished.get('bytesTotal'))} are here."
             )
-        if entry.look is not None:  # in its engine's words, a download or not
+        if entry.look is not None and entry.look.of_the_hub:
+            if not isinstance(unfinished, dict):
+                lines.append(f"    Detail: not in the Hugging Face cache of host '{row['host']}'.")
+        elif entry.look is not None or not isinstance(unfinished, dict):
+            # In its engine's words, a download that did not finish too.
             lines.append(f"    Detail: {str(row['reason']).removesuffix('.')}.")
-        elif not isinstance(unfinished, dict):
-            lines.append(f"    Detail: {_size_said(entry).removesuffix('.')}.")
         lines += [f"    {line}" for line in row.get("fix") or []]
         if row["pull"]:
             pulls.append(shlex.join(_short_pull(row["pull"], source, here)))
@@ -960,246 +675,31 @@ def refusal(needed: Needed, source: str) -> str:
     return "\n".join(lines)
 
 
-def refusals_of(row: dict[str, Any], *, by_agent: bool = True) -> list[dict[str, Any]]:
-    """Each refusal of a model's load (``refusedAtLoad``) as a person reads
-    it, one object each (``refusals`` in ``models needed --json`` and
-    ``list --check --json``): ``kind`` (``image-to-video``, ``dtype``,
-    ``packages``, ``inputs``, ``task``, ``size``, ``length``, ``links``), ``agent``
-    (the agent refused, or None where the refusal is the model's, any agent of it, or
-    no agent is named, as in ``list --check``), ``agents`` (the model's
-    agents in the workflow), ``model`` (the table's name), ``reason`` (plain
-    sentences: who, and what is wrong), ``fix`` (what to do), ``command``
-    (a command to copy that fixes it, or None), ``check`` (a command that checks a model, or None)
-    and ``detail`` (the technical facts: the load's own words). Made from
-    the host's facts (``refusedAtLoadParts``); the text of a refusal is
-    made from these (`refusal_lines`), so the two never differ."""
-    refused = row.get("refusedAtLoad") or {}
-    parts = row.get("refusedAtLoadParts") or {}
-    name = str(row.get("name"))
-    agents = [str(a) for a in row.get("agents") or []]
-    # What an engine does not do for an agent, by its data file
-    # (`_engines.misfits`) or its own look: in these words already.
-    said: list[dict[str, Any]] = [
-        {**{k: v for k, v in no.items() if k != "message"}, "agents": agents}
-        for no in row.get("misfits") or []
-    ]
-
-    def one(kind: str, agent: Any, reason: str, fix: str, **more: Any) -> None:
-        said.append({
-            "kind": kind, "agent": agent, "agents": agents, "model": name, "reason": reason,
-            "fix": fix, "command": more.get("command"), "check": more.get("check"),
-            "detail": str((parts.get(kind) or {}).get("detail") or refused[kind]),
-        })  # fmt: skip
-
-    def who(agent: Any, how: str = " as it is set up") -> str:
-        # The person's agent first; where none is named, the model's.
-        if agent is not None:
-            return f"Agent '{agent}' cannot use the model '{name}'."
-        if by_agent and agents:
-            named = ", ".join(f"'{a}'" for a in agents)
-            whom = "Agent" if len(agents) == 1 else "Agents"
-            return f"{whom} {named} cannot use the model '{name}'."
-        return f"The model '{name}' cannot load{how}."
-
-    for kind in refused:
-        facts = parts.get(kind) or {}
-        case = facts.get("case")
-        if case == "package":
-            dists = list(facts.get("packages") or [])
-            named = " and ".join(f"'{d}'" for d in dists)
-            them = "them" if len(dists) > 1 else "it"
-            missing = (
-                f"The model host '{facts.get('host')}' is missing the Python "
-                f"package{'s' if len(dists) > 1 else ''} {named}, which this model needs"
-            )
-            if kind == "image-to-video":
-                for agent in (row.get("referenceFrom") or agents) if by_agent else [None]:
-                    lead = (
-                        who(agent)
-                        if agent
-                        else (f"An agent that gives the model '{name}' a picture cannot use it.")
-                    )
-                    whose = f"of '{agent}'" if agent else "of such an agent"
-                    one(kind, agent, f"{lead} {missing} to make video from a picture.",
-                        f"Install {them}, or remove the picture input {whose}.",
-                        command=facts.get("install"))  # fmt: skip
-            else:
-                install = facts.get("install")
-                fix = f"Install {them} with: {install}" if install else f"Install {them}."
-                if facts.get("fetches"):
-                    # Said before the command, which ends the line: what is
-                    # copied from it is the command alone.
-                    fix = (
-                        "This package downloads more models by itself the first time, and wfpy "
-                        f"cannot show that download. To install it: {install}"
-                    )
-                one(kind, None, f"{who(None, '')} {missing}.", fix, command=install)
-        elif kind == "image-to-video":
-            check = "wfpy models inspect <org/name> --task image-to-video"
-            for agent in (row.get("referenceFrom") or agents) if by_agent else [None]:
-                if agent is None:
-                    lead = f"An agent that gives the model '{name}' a picture cannot use it."
-                    gives, whose = "", "such an agent"
-                else:
-                    lead, whose = who(agent), f"'{agent}'"
-                    gives = f", and '{agent}' gives it a picture"
-                if case == "unread":
-                    reason = (
-                        f"{lead} wfpy could not read whether this model can make video from a "
-                        f"picture{gives}."
-                    )
-                    fix = f"Check that the model's files are whole, or give {whose} another model."
-                else:
-                    reason = f"{lead} This model makes video from text only{gives}."
-                    fix = (
-                        f"Give {whose} a model that makes video from a picture, or remove its "
-                        "picture input."
-                    )
-                one(kind, agent, reason, fix, check=check)
-        elif kind == "dtype":
-            part = facts.get("part")
-            table = f"[models.{name}]"
-            if case == "no-such-part":
-                reason = (
-                    f"{who(None)} Its table sets a dtype for a part '{part}', which it has not."
-                )
-                fix = f"In dtype of {table}, name only its parts: {', '.join(facts['parts'])}."
-            else:
-                at = f" in {facts['dtype']}" if facts.get("dtype") else " at a dtype of its own"
-                reason = f"{who(None)} It cannot load its part '{part}'{at}."
-                takes = list(facts.get("takes") or [])
-                fix = (
-                    f'Give the model one dtype (dtype = "bfloat16" in {table}), or set a dtype '
-                    f"of its own only for {', '.join(takes)}."
-                    if takes
-                    else f'Give the model one dtype (dtype = "bfloat16" in {table}).'
-                )
-            one(kind, None, reason, fix)
-        elif kind == "inputs":
-            one(kind, None, f"{who(None, '')} {facts.get('reason')}", "Choose another model.")
-        elif kind == "links":
-            from wfpy._listed_files import NO_PLACE, NO_PLACE_FIX
-
-            one(kind, None, f"{who(None, '')} {NO_PLACE}", NO_PLACE_FIX)
-        elif kind == "task":
-            of_agents = dict(facts.get("agents") or {}) if by_agent else {}
-            for agent, asked_of in sorted(of_agents.items()) or [(None, facts)]:
-                reason, fix, to_check = _task_said(asked_of, agent)
-                one(kind, agent, f"{who(agent, '')} {reason}", fix, check=to_check)
-        elif kind == "size":
-            multiple = facts.get("multiple")
-            nearest = dict(facts.get("takes") or {})
-            wanted = sorted(dict(facts.get("asked") or {}).items())
-            for agent, size in wanted if by_agent else [(None, None)]:
-                if agent is None:
-                    reason = (
-                        f"{who(None, '')} This model makes videos whose width and height "
-                        f"divide by {multiple}."
-                    )
-                    fix = (
-                        f"Use a width and a height that divide by {multiple} in "
-                        "options['size']."
-                    )
-                    one(kind, None, reason, fix)
-                    continue
-                use = " or ".join(nearest.get(agent) or [])
-                one(kind, agent,
-                    f"{who(agent)} This model makes videos whose width and height divide by "
-                    f"{multiple}, and '{agent}' asks for {size}.",
-                    f"Use {use} in options['size'] of '{agent}'.")  # fmt: skip
-        elif kind == "length":
-            most = facts.get("longest")
-            asked = dict(facts.get("asked") or {})
-            for agent, seconds in sorted(asked.items()) if by_agent else [(None, None)]:
-                if agent is None:
-                    reason = f"{who(None, '')} This model makes at most {most} seconds of sound."
-                    fix = f"Ask for {most} seconds or less in options['seconds']."
-                else:
-                    reason = (
-                        f"{who(agent)} This model makes at most {most} seconds of sound, and "
-                        f"'{agent}' asks for {seconds:g}."
-                    )
-                    fix = f"Ask for {most} seconds or less in options['seconds'] of '{agent}'."
-                one(kind, agent, reason, fix)
-        else:
-            one(kind, None, f"{who(None)}", "Read the detail.")
+def refusals_of(row: dict[str, Any]) -> list[dict[str, Any]]:
+    """What refuses a model's agents, as a person reads it, one object each
+    (``refusals`` in ``models needed --json`` and ``list --check --json``):
+    ``kind`` (a word of the engine's, or ``links``), ``agent`` (the agent
+    refused, or None where the refusal is the model's, any agent of it, or no
+    agent is named, as in ``list --check``), ``agents`` (the model's agents in
+    the workflow), ``model`` (the table's name), ``reason`` (plain sentences:
+    who, and what is wrong), ``fix`` (what to do), ``command`` (a command to
+    copy that fixes it, or None), ``check`` (a command that checks a model, or
+    None) and ``detail`` (the technical facts: the load's own words). They are
+    what an engine does not do for an agent, by its data file
+    (`_engines.misfits`), what its look says that a load would refuse
+    (`Look.asked`), and of listed files that they have no place for their
+    folder (`_generation_runtime.on_disk`), in these words already but for whom
+    the last is of (``of_whom``); the text of a refusal is made of them
+    (`refusal_lines`)."""
+    agents = [str(agent) for agent in row.get("agents") or []]
+    said = []
+    for no in row.get("misfits") or []:
+        said.append({**{k: v for k, v in no.items() if k not in ("message", "of_whom")},
+                     "agents": agents})  # fmt: skip
+        if no.get("of_whom"):
+            who = whom(agents, f"model '{row['name']}'", "")
+            said[-1]["reason"] = f"{who} {no['reason']}"
     return said
-
-
-#: What a model makes, and the file types of the ports an agent makes it at.
-_MAKES = {
-    "image": ("pictures", ".png, .jpg or .webp"),
-    "video": ("videos", ".mp4 or .gif"),
-    "audio": ("sounds", ".wav, .flac, .mp3 or .ogg"),
-}
-
-
-def _task_said(facts: dict[str, Any], agent: str | None) -> tuple[str, str, str | None]:
-    """Why a model's class does not do what an agent asks of it
-    (`driver._check_class`), what to do, and the command that checks
-    another model: what the model is for first, then the agent."""
-    from wfpy._hub_models import TASKS
-
-    case, task = facts.get("case"), str(facts.get("task") or "")
-    who = f"'{agent}'" if agent is not None else "the agent"
-    check = f"wfpy models inspect <org/name> --task {task}" if task in TASKS else None
-    if case == "makes":
-        wanted, _ = _MAKES["image" if task == "inpainting" else task.rpartition("-")[2]]
-        if facts.get("makes") is None:
-            return (
-                f"wfpy cannot make {wanted} with this model.",
-                f"Give {who} a model that makes {wanted}.",
-                check,
-            )
-        makes, exts = _MAKES[str(facts.get("makes"))]
-        return (
-            f"This model makes {makes}, and the outputs of {who} are {wanted}.",
-            f"Give {who} a model that makes {wanted}, or make its outputs {makes} ({exts}).",
-            check,
-        )
-    if case == "needs-picture":
-        return (
-            f"This model makes a video from a picture, and {who} gives it none.",
-            f"Give {who} a picture input, or a model that makes video from text.",
-            check,
-        )
-    if case == "not-text-to-image" and agent is None:
-        return (
-            "wfpy cannot make a picture, a video or a sound with this model.",
-            "Choose another model.",
-            None,
-        )
-    if case == "not-text-to-image":
-        return (
-            "This model can only change a picture. wfpy needs one that can also make a picture "
-            "from text."
-            if facts.get("fromPicture")
-            else "This model does not make pictures from text, and wfpy needs one that does.",
-            f"Give {who} a model that makes pictures from text.",
-            "wfpy models inspect <org/name> --task text-to-image",
-        )
-    if case == "no-such-form":
-        mask = facts.get("form") == "inpainting"
-        cannot = "repaint a part of a picture" if mask else "start from a picture"
-        given = "a picture and a mask" if mask else "a picture"
-        remove = "mask" if mask else "picture"
-        return (
-            f"This model cannot {cannot}, and {who} gives it {given}.",
-            f"Give {who} a model that can, or remove its {remove} input.",
-            check,
-        )
-    if case == "not-cancellable":
-        return (
-            "wfpy runs only models it can stop part way through, and it cannot stop this one.",
-            "Choose another model.",
-            check,
-        )
-    return (
-        "The diffusers library of its model host does not have the code this model needs, and "
-        "wfpy runs no code that comes with a model.",
-        "Choose another model, or install a newer diffusers in the Python of the model host.",
-        check,
-    )
 
 
 def refusal_lines(refusals: list[dict[str, Any]]) -> list[str]:
@@ -1322,7 +822,7 @@ def check_before_run(
         looking.closed = True
         looking.close()
     for entry in left:
-        if entry.look is not None and entry.row["state"] == "unchecked":
+        if entry.look is not None and entry.row.get("state") == "unchecked":
             name, reason = entry.row["name"], entry.row["reason"]
             say(f"[wfpy] {name}: not checked, and the run starts all the same: {reason}")
     if needed.missing() or needed.refused():

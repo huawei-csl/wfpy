@@ -985,6 +985,20 @@ def _never_given(driver: Any, cls: Any) -> list[str]:
     ]  # fmt: skip
 
 
+def _tasks_run(driver: Any, diffusers: Any, cls: type) -> list[str]:
+    """The tasks a pipeline class runs, by the load's own rule, among those
+    that make what it makes."""
+    runs = []
+    for task, (_tag, kind) in driver.HUB_TASKS.items():
+        if kind == driver._medium_of(cls):
+            try:
+                driver._check_class(diffusers, cls.__name__, task, "")
+            except driver.HostError:
+                continue
+            runs.append(task)
+    return runs
+
+
 def _never_given_hold(driver: Any) -> list[str]:
     """`driver.NEVER_GIVEN` against the library: of each pipeline class
     diffusers exports that the load's rule of its class (`_check_class`)
@@ -1009,7 +1023,7 @@ def _never_given_hold(driver: Any) -> list[str]:
                     continue
             except Exception:  # noqa: BLE001 - a dummy of a missing backend
                 continue
-            for task in driver._tasks_run(diffusers, {"_class_name": name}):
+            for task in _tasks_run(driver, diffusers, cls):
                 called = driver._check_class(diffusers, name, task, "")
                 never = tuple(_never_given(driver, called))
                 if never:

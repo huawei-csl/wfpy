@@ -3264,13 +3264,12 @@ classes, no weight and no config, and refuses a class:
 The second is refused as `inputs`, the others as `task`.
 An image agent's call is the auto class's, so Kandinsky 2.2's, Wuerstchen's
 and Stable Cascade's combined pipelines, which take a prompt alone, are not
-refused for what their decoders need. The rule needs the library, so a look
-without it (wfpy's own, or the host's with no worker) knows the answer only
-from the model's note: the library's look notes the tasks its class runs
-(`tasks` of `wfpy-ready.<hex>.json`), and a task not there, a note without
-them or a folder is asked of the library, in the model's own worker, which
-its first load then uses. `list --check`, which names no agent, does not ask
-it of a folder, so that a folder starts no process there.
+refused for what their decoders need. The rule needs the library, so what the
+standard library reads of the cache cannot say it: the library's look does, in
+the model's own worker, which its first load then uses, and wfpy's note keeps
+which asks were answered (docs/model-downloads.md, "The note of a model found
+whole"). `list --check`, which names no agent, does not ask it of a folder, so
+that a folder starts no process there.
 
 One table holds what the signature does not say, a default of None without
 which the call raises whatever else it is given (`NEVER_GIVEN`):

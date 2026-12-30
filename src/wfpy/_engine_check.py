@@ -316,7 +316,7 @@ def _code_checks(aim: Target, engine: Engine | None, spec: HostSpec) -> Iterator
     if later:
         yield unchecked(
             "functions",
-            f"This version of wfpy does not call {listed(later)}. A later one will.",
+            f"This version of wfpy does not call {listed(later)} of your engine. A later one will.",
         )
     if unsaid and engine is not None:
         yield failed(

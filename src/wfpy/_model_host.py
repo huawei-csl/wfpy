@@ -556,9 +556,6 @@ class Engine:
 
     name = ""
 
-    #: Whether ``search`` and ``inspect`` that name no engine ask this one.
-    answers_the_hub = False
-
     def start(self, host: Host) -> None:
         """Ready a worker for its requests: its libraries imported."""
         return None
@@ -580,14 +577,6 @@ class Engine:
 
     def before_the_pool(self, request: dict[str, Any]) -> None:
         """In the host: between a load's reply and its entry into the pool."""
-        return None
-
-    def checked_here(
-        self, request: dict[str, Any], host: Host, label: str
-    ) -> dict[str, Any] | None:
-        """In the host: a check's answer (a ``pull`` that neither downloads
-        nor discards) that needs no worker and no library. None where the
-        model's worker has to look."""
         return None
 
     def load(self, request: dict[str, Any], job: Job) -> Any:
@@ -644,9 +633,9 @@ class Engine:
             return None, ""
 
     def hub(self, op: str, request: dict[str, Any], job: Job) -> dict[str, Any]:
-        """A question to the hub of models (``search``, ``inspect``): no
-        weight fetched, nothing written to the cache."""
-        raise HostError("bad-request", f"the {self.name} engine asks no hub")
+        """A question about models that no table names (``search``,
+        ``inspect``): no weight fetched, nothing written to its cache."""
+        raise HostError("bad-request", f"the engine '{self.name}' has no {op}")
 
 
 def _torch_device(torch: Any, host: Host) -> str:
@@ -749,25 +738,6 @@ def _first_line(exc: BaseException) -> str:
     return lines[0] if lines else type(exc).__name__
 
 
-def _blob_bytes(folder: str) -> int:
-    """The bytes under a repository's ``blobs`` folder, files being written
-    included: what a download has fetched so far. A whole file can be a link
-    to the cache's shared store (huggingface_hub 2.8), and counts as the file
-    it links to."""
-    total = 0
-    try:
-        with os.scandir(folder) as entries:
-            for entry in entries:
-                try:
-                    if entry.is_file():
-                        total += entry.stat().st_size
-                except OSError:
-                    pass
-    except OSError:
-        return 0
-    return total
-
-
 class PartialFiles(NamedTuple):
     """Where a download's unfinished files are and how they are named, as
     its engine says: what a kill of the download removes of the files it
@@ -799,20 +769,26 @@ def partial_files(where: tuple[str, str] | str) -> tuple[str, str]:
 def _held_partials(folder: Any, remove: Any, keep: Any) -> dict[str, str]:
     """Where an engine's unfinished files are, as its ``look`` or its
     ``fetch`` says it: the ``folder``, and the patterns of those to ``remove``
-    when a download is ended and of those to ``keep``. A ``ValueError`` says
-    what is wrong with it, for whoever wrote the engine: a wrong pattern could
-    take a file that another process reads."""
+    when a download is ended and of those to ``keep``, or the name of one file
+    to keep where the others there are another download's. A ``ValueError``
+    says what is wrong with it, for whoever wrote the engine: a wrong pattern
+    could take a file that another process reads."""
     if not isinstance(folder, (str, os.PathLike)) or not os.path.isabs(folder):
         raise ValueError("The folder of its partials must be a whole path.")
     where = {"folder": os.fspath(folder)}
     for name, pattern in (("remove", remove), ("keep", keep)):
         if pattern is None or pattern == "":
             continue
-        ending = partial_files((where["folder"], pattern))[1] if isinstance(pattern, str) else ""
+        ending = ""
+        if isinstance(pattern, str):
+            one = name == "keep" and pattern == os.path.basename(pattern) and "*" not in pattern
+            its = "*" + os.path.splitext(pattern)[1] if one else pattern
+            ending = partial_files((where["folder"], its))[1]
         if not ending:
             raise ValueError(
                 f"The {name} of its partials is {_start_of(_shown(repr(pattern)), 80)}, and it "
-                "must be '*.' and an ending that no model file has, as '*.part'."
+                "must be '*.' and an ending that no model file has, as '*.part'"
+                + (", or the name of one such file." if name == "keep" else ".")
             )
         where[name] = pattern
     if len(where) == 1:
@@ -1631,22 +1607,96 @@ def no_network_said(environ: collections.abc.Mapping[str, str]) -> str:
     )
 
 
+# The hub's cache, as its library lays it out: for the driver, and for wfpy
+# before it starts a host. The standard library only.
+
+#: The note of a download of wfpy's, in the model's folder of the Hugging
+#: Face cache (beside ``blobs``, ``refs`` and ``snapshots``, which are all
+#: the hub's own tools read there): that a pull began, what it wanted, when.
+#: What the cache holds is read from the cache, never from the note; the
+#: note is removed beside a model that is whole (``_drop_pull_note``).
+PULL_NOTE = "wfpy-pull.json"
+
+
+def hub_cache_of(environ: Any) -> str:
+    """The Hugging Face cache a process of ``environ`` reads, by the hub's
+    own rule (``huggingface_hub.constants``: ``HF_HUB_CACHE``, the older
+    ``HUGGINGFACE_HUB_CACHE``, ``HF_HOME``, ``XDG_CACHE_HOME``, each read as
+    ``os.getenv`` reads it, ``~`` and ``$VAR`` expanded), without importing
+    it; ``check_real_model.py --drift`` holds it to the hub's value."""
+
+    def expanded(path: str) -> str:
+        if path.startswith("~") and (path == "~" or path[1] == os.sep):
+            home = environ.get("HOME")
+            path = (home if home is not None else os.path.expanduser("~")) + path[1:]
+
+        def var(match: re.Match[str]) -> str:
+            name = match.group(1) or match.group(2)
+            value = environ.get(name)
+            return match.group(0) if value is None else value
+
+        return re.sub(r"\$(?:(\w+)|\{([^}]*)\})", var, path, flags=re.ASCII)
+
+    default_home = os.path.join(expanded("~"), ".cache")
+    home = expanded(
+        environ.get(
+            "HF_HOME", os.path.join(environ.get("XDG_CACHE_HOME", default_home), "huggingface")
+        )
+    )
+    legacy = environ.get("HUGGINGFACE_HUB_CACHE", os.path.join(home, "hub"))
+    return expanded(environ.get("HF_HUB_CACHE", legacy))
+
+
+def _repo_folder(cache: str, model: str) -> str:
+    return os.path.join(cache, "models--" + model.replace("/", "--"))
+
+
+def never_fetched(cache: str, model: str) -> str:
+    """Why a model or a LoRA of the hub is not in ``cache``, where nothing of
+    it is: no folder, or a model's index alone. Empty where something is, and
+    the library's look says what. wfpy asks it, with no host started, of what
+    it may not download (`_generation_runtime._never_fetched`)."""
+    folder = _repo_folder(cache, model)
+    if not os.path.isdir(folder):
+        return f"the cache has no folder of it ({folder})"
+    return _index_only(folder) or ""
+
+
+def _index_only(folder: str) -> str | None:
+    """Why the model is not in the cache, where its folder holds only what
+    diffusers fetches before the snapshot (its ``model_index.json``, in a
+    snapshot or more) and no note of a download that did not finish: a pull
+    stopped before the hub's plan, or a look of another program. None
+    otherwise, the library's look then saying it."""
+    snapshots = os.path.join(folder, "snapshots")
+    try:
+        if any(n.startswith(PULL_NOTE[: -len(".json")]) for n in os.listdir(folder)):
+            return None
+        revisions = os.listdir(snapshots)
+    except OSError:
+        return None
+    held = []
+    for revision in revisions:
+        for root, _dirs, names in os.walk(os.path.join(snapshots, revision)):
+            held += [os.path.join(root, n) for n in names]
+    if not held or any(os.path.basename(p) != "model_index.json" for p in held):
+        return None
+    return (
+        f"the cache holds only its model_index.json, which diffusers fetches before the "
+        f"model's files ({folder}): the model was never fetched"
+    )
+
+
 def _run_download(
     request: dict[str, Any],
     job: Job,
     partials: PartialFiles,
-    written: str,
     asker: _Worker | None = None,
     keep: str = "",
 ) -> dict[str, Any] | None:
-    """Download a model or a LoRA into the folder of ``partials`` (the
-    cache the asking worker's hub reads), in a process of the host's own that
-    a cancel, or the death of the worker that asked (``asker``), ends at
-    once, with its partial files. Its bytes so far are those in the folder
-    ``written``. The Hugging Face hub writes each file under a
-    temporary name and renames it once whole, so a download ended at any
-    point leaves whole files and pieces, never a file that reads as whole:
-    the cache check (``_cached``) then finds the model incomplete.
+    """Download a model or a LoRA into the folder of ``partials``, in a
+    process of the host's own that a cancel, or the death of the worker that
+    asked (``asker``), ends at once, with its partial files.
 
     A model whose files its engine lists (``files`` in the request,
     `_listed_request`) is fetched by wfpy's own store into its own folder,
@@ -1658,35 +1708,22 @@ def _run_download(
     kept, if not beside them (``Listed.notes_said``): ``notesIn`` a folder, or
     ``notKept``, by this process alone (`_ListedFiles`), until the host ends.
 
-    A model of an engine with a ``fetch`` (``fetch`` in the request, what the
-    function is given) is fetched by that function, in the same process. How
+    Every other is fetched by its engine's ``fetch`` (``fetch`` in the request,
+    what the function is given), the driver's from the hub, in the same process. How
     far it is, and what may be on the disk that ``partials`` does not name, it
     says itself (`_Fetching`); ``keep`` is the pattern of what a stop leaves
     for the next download. With ``dryRun`` its ``look`` is asked there in
     place of it, which may ask its hub: what it found is returned."""
     host = job.host
-    lora = request.get("kind") == "lora"
     listed = bool(request.get("files"))
     #: What its engine's own ``fetch`` is given.
     its_own = request.get("fetch")
-    label = _lora_label(request) if lora else _model_label(request)
-    if listed or its_own:
-        label = str(request.get("name") or label)
+    label = str(request.get("label") or request.get("name") or _model_label(request))
     check = request.get("check")
     # Of its own hub, an engine says it itself.
-    no_network = "" if check or its_own else no_network_said(os.environ)
-    if no_network and listed:
-        raise HostError("download-failed", f"{label}: {no_network}")
+    no_network = no_network_said(os.environ) if listed and not check else ""
     if no_network:
-        what = "LoRA" if lora else "model"
-        offline = os.environ["HF_HUB_OFFLINE"]
-        raise HostError(
-            "download-failed",
-            f"HF_HUB_OFFLINE={offline} in the environment of host '{host.name}' forbids the "
-            f"download of the {what} {label}: remove it from the host's environment, or "
-            f"copy the {what}'s folder of the Hugging Face cache from a machine that has it",
-            lora=_lora_name(request) if lora else None,
-        )
+        raise HostError("download-failed", f"{label}: {no_network}")
     token_env = request.get("tokenEnv")
     if token_env and not os.environ.get(str(token_env)):
         why = InParts(
@@ -1696,14 +1733,13 @@ def _run_download(
             ("fix", f"set it, or remove token_env if {label} needs no token"),
         )  # fmt: skip
         raise HostError("download-failed", why)
-    before = 0 if listed or its_own else _blob_bytes(written)
     # A LoRA's events name it: the run says which download it is.
     of = (
         {"lora": _lora_name(request), "weightName": request.get("weightName")}
         if request.get("kind") == "lora"
         else {}
     )
-    if its_own:
+    if its_own and not request.get("hub"):
         # An engine makes this download itself, and says how far it is.
         of = {**of, "engine": request["engine"]["name"]}
     # A dry look's events say so (``dryRun``): it fetches nothing, so the
@@ -1731,21 +1767,12 @@ def _run_download(
     if asker is not None and asker.ended:
         raise asker._gone("download")
     started = time.monotonic()
-    # The hub's progress bars would fill the host's stderr with carriage
-    # returns: the events say how far the download is instead.
-    env = dict(os.environ, HF_HUB_DISABLE_PROGRESS_BARS="1")
-    if request.get("dryRun") and request.get("dryCache"):
-        # A dry look through a cache of its own (`_dry_look`).
-        env["HF_HUB_CACHE"] = str(request["dryCache"])
     proc = subprocess.Popen(
         [sys.executable, "-I", os.path.abspath(__file__), DOWNLOAD_ARG, str(os.getpid())],
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
-        env=env,
     )
-    download = _Download(
-        proc, partials, scratch=str(request.get("dryCache") or request.get("scratch") or "")
-    )
+    download = _Download(proc, partials, scratch=str(request.get("scratch") or ""))
 
     def told_where(where: dict[str, Any]) -> None:
         """The ``fetch`` says where its unfinished files will be, and opens
@@ -1768,9 +1795,7 @@ def _run_download(
 
     def added() -> int:
         """What the download has added on disk."""
-        if listed or its_own:
-            return int((said.state or {}).get("written") or 0)
-        return max(0, _blob_bytes(written) - before)
+        return int((said.state or said.checks or {}).get("written") or 0)
 
     told: dict[str, Any] | None = None
 
@@ -1788,13 +1813,13 @@ def _run_download(
             bytes=added(),
             seconds=round(now - started, 1),
             **_progress_fields(state, rate.per_second(), rate.seen()),
-            # With no plan, the hash checks alone: progress all the same.
+            # With no plan, a hub's hash checks: progress all the same.
             **(
                 {
                     "bytesChecked": int(checks.get("checked") or 0),
                     "checking": checks.get("checking"),
                 }
-                if checks
+                if checks and "checked" in checks
                 else {}
             ),
             **of,
@@ -1802,10 +1827,8 @@ def _run_download(
 
     try:
         assert proc.stdin is not None
-        fields = (
-            "model", "revision", "variant", "tokenEnv", "kind", "weightName", "dryRun", "name"
-        )
-        asked = {k: request.get(k) for k in fields}
+        keys = ("model", "tokenEnv", "kind", "dryRun", "sizes", "name")
+        asked = {k: request.get(k) for k in keys}
         if listed:
             asked.update(
                 files=request["files"], engine=request.get("engine"), check=check,
@@ -1860,16 +1883,17 @@ def _run_download(
             "message": f"the download process ended with status {proc.returncode} and no answer",
         }
         its = {**no_answer, **{k: v for k, v in answer.items() if v}, "lora": of.get("lora")}
-        raise _error_of(its, before=f"{label}: ")
+        # What a look says is said of its model already, in its row.
+        raise _error_of(its, before="" if request.get("dryRun") else f"{label}: ")
     if request.get("dryRun"):
         # A dry look (``wfpy models needed --sizes``): what a download would
         # fetch, said once; nothing was fetched.
-        look = answer.get("planned")
-        job.send(
-            "planned",
-            **(_progress_fields(look, None) if isinstance(look, dict) else {}),
-            **of,
-        )
+        size = (answer.get("found") or {}).get("to_fetch") or {}
+        plan = {
+            "filesTotal": size.get("files"), "bytesTotal": size.get("bytes"),
+            "sizesUnknown": int(size.get("bytes") is None),
+        }  # fmt: skip
+        job.send("planned", **(plan if size else {}), **of)
         # Its end, as every ``downloading`` has one: nothing fetched.
         job.send(
             "downloaded",
@@ -1893,8 +1917,9 @@ def _run_download(
 class _DownloadSaid:
     """What a download process says on its stdout, read on a thread of its
     own: a ``progress`` line every ``DOWNLOAD_SAMPLE_S`` once it knows what
-    it will fetch (``state``, the last one), where it does not a ``check``
-    line of its hash checks (``checks``), and its answer, the last line. A
+    it will fetch (``state``, the last one), where a hub does not say it a
+    ``check`` line of the bytes written and the hash checks (``checks``), and
+    its answer, the last line. A
     ``partials`` line of an engine's ``fetch`` goes to ``told_where``."""
 
     def __init__(
@@ -2267,9 +2292,9 @@ def _continued_at_the_hosts_end(pid: int) -> bool:
 
 def _download_main(host: int) -> None:
     """A download process: reads its request on stdin, fetches what it asks
-    for (``_fetch_listed``, ``_fetch_by_its_engine``, ``_hub_download``), and
-    writes one JSON line, its answer, on the stdout it was given. What a
-    library prints goes to its stderr, the host's. It ends with its host, pid
+    for (``_fetch_listed``, ``_fetch_by_its_engine``), and writes one JSON
+    line, its answer, on the stdout it was given. What a library prints
+    goes to its stderr, the host's. It ends with its host, pid
     ``host``: its parent is watched, as a host watches wfpy. The host gives
     its pid rather than this reading it, since a host that died before this
     read it would leave the parent this read (a subreaper, or init) and
@@ -2308,11 +2333,9 @@ def _download_main(host: int) -> None:
         if request.get("fetch"):
             _kept_from_its_forks(answer_fd, asked.fileno())
             answer = _fetch_by_its_engine(request, send, asked, caches)
-        elif request.get("files"):
+        else:
             caches.append(PartialFiles(str(request["cache"]), str(request["partials"])))
             answer = _fetch_listed(request, lambda state: send({"progress": state}))
-        else:
-            answer = _driver()._hub_download(request, send, caches)
     except HostError as exc:  # a file of wfpy's that does not load
         answer = {"ok": False, **exc.in_reply()}
     try:
@@ -2371,7 +2394,10 @@ class _Fetching:
     def __init__(
         self, send: Callable[[dict[str, Any]], None], asked: IO[bytes], caches: list[PartialFiles]
     ) -> None:
-        self._send, self._asked, self._caches = send, asked, caches
+        #: A line as the host reads it: wfpy's own driver says more of its
+        #: files than ``progress`` takes.
+        self.send = send
+        self._asked, self._caches = asked, caches
         self._asking = threading.Lock()
         self._guard = threading.Lock()
         self._figures: dict[str, int] = {}
@@ -2384,7 +2410,7 @@ class _Fetching:
         meanwhile that neither would remove."""
         with self._asking:
             self._caches.append(PartialFiles(where["folder"], where.get("remove", "")))
-            self._send({"partials": where})
+            self.send({"partials": where})
             if not self._asked.readline():
                 raise HostError("download-failed", "the model host ended")
 
@@ -2408,7 +2434,7 @@ class _Fetching:
         files, size = now.get("files"), now.get("bytes_total")
         here = self._first.get("bytes_done", 0)
         self._sent_at, self._unsent = time.monotonic(), False
-        self._send({"progress": {
+        self.send({"progress": {
             "filesTotal": files,
             "filesCached": None if files is None else self._first.get("files_done", 0),
             "filesDone": now.get("files_done", None if files is None else 0),
@@ -2431,6 +2457,7 @@ class _EnginesHost:
         self.memory_mb = said.get("memoryMb")
         self.headroom_mb = float(said.get("headroomMb") or 0)
         self.scratch = scratch
+        self.looks = True
 
 
 def _fetch_by_its_engine(
@@ -2443,7 +2470,8 @@ def _fetch_by_its_engine(
     its ``look`` that may ask its hub, and the answer. What either raises is
     said as in the model's process (`FolderEngine._call`). Its notes go to the
     host's log."""
-    engine = FolderEngine(str(request["engine"]["folder"]))
+    # No folder is said of the driver, which is beside this file.
+    engine = _engine_in(str(request["engine"].get("folder") or DRIVER_FOLDER))
     engine.about = dict(request["engine"])
     host: Any = _EnginesHost(request["host"], str(request.get("scratch") or ""))
     engine.start(host)
@@ -2455,12 +2483,13 @@ def _fetch_by_its_engine(
     door = _EngineJob(engine, host, Request(None, "fetch"), given, fetching=fetching)
     try:
         if dry:
-            found = engine._looked(given, door, str(given["what"]), remote=True)
+            sizes = bool(request.get("sizes"))
+            found = engine._looked(given, door, str(given["what"]), remote=True, sizes=sizes)
             return {"ok": True, "found": found}
         assert fetching is not None
-        engine._call("fetch", given, door)
+        path = engine._call("fetch", given, door)
         fetching.last()
-        return {"ok": True, "path": None}
+        return {"ok": True, "path": path if isinstance(path, str) else None}
     finally:
         for note in door.notes + door.notes_once:
             sys.stderr.write(f"{engine.name}: {note}\n")
@@ -2555,6 +2584,8 @@ class _WorkerHost:
         self.max_concurrent = 1
         #: Where its engine's functions work (``job.scratch``).
         self.scratch = ""
+        #: Started to look for its model, which may never be loaded.
+        self.looks = False
         #: What the host's other processes held of the device when the
         #: generation in flight was sent (``_past_the_budget``).
         self.others_mb = 0
@@ -2713,17 +2744,14 @@ class _WorkerHost:
         job: Job,
         cache: str,
         partials: str,
-        written: str,
         keep: str = "",
     ) -> dict[str, Any]:
         """Have the host download into ``cache`` (``_run_download``): the
         download is the host's child, which ends with the host. ``partials``
         is the pattern of its unfinished files there, which a kill removes,
-        ``keep`` of those a stop leaves for the next one, and ``written`` the
-        folder whose bytes are what it has fetched. The host's answer, with
-        what an engine's look ``found`` that was asked in its place."""
-        fields = {"request": request, "cache": cache, "partials": partials, "written": written,
-                  "keep": keep}  # fmt: skip
+        and ``keep`` of those a stop leaves for the next one. The host's answer,
+        with what an engine's look ``found`` that was asked in its place."""
+        fields = {"request": request, "cache": cache, "partials": partials, "keep": keep}
         answer = self._raise_for(self.ask(job.cancel.id, {"ask": "download", **fields}))
         self.listed_files.remember(answer)
         return answer
@@ -3167,6 +3195,7 @@ def _worker_main(engine_name: str, host: int) -> None:
             whost.headroom_mb = float(message.get("headroomMb") or 0)
             whost.max_concurrent = int(message.get("maxConcurrent") or 1)
             whost.scratch = str(message.get("scratch") or "")
+            whost.looks = bool(message.get("looks"))
             try:
                 if engine is None:
                     raise no_engine
@@ -3361,6 +3390,7 @@ class _Worker:
         engine: WorkerEngine,
         label: str,
         cancel: Request | None = None,
+        looks: bool = False,
     ) -> None:
         self.host = host
         self.key = key
@@ -3427,7 +3457,8 @@ class _Worker:
             # by a bound of its own.
             self.call(
                 "setup",
-                {**host.worker_settings(), "scratch": self.scratch, "about": engine.about},
+                {**host.worker_settings(), "scratch": self.scratch, "about": engine.about,
+                 "looks": looks},  # fmt: skip
                 what="start",
                 cancel=cancel,
                 kill_after=0.0,
@@ -3834,22 +3865,11 @@ class WorkerEngine(Engine):
         about = request.get("engine")
         if isinstance(about, dict) and about.get("files"):
             return self._pull_listed(request, about["files"], job)
-        listed = bool(request.get("formsWhereNamed"))
-        if (key or listed) and not request.get("download") and not request.get("discard"):
-            # A run's check (``wfpy models needed``, ``run()``), or ``list
-            # --check``'s (``formsWhereNamed``, no key). A note of the
-            # library's verdict that holds, or no folder of the model in the
-            # cache at all, answers it here: no worker, no library. A host
-            # whose interpreter lacks the engine's packages says that first,
-            # as the worker would (their specs found, nothing imported).
-            answer = _in_the_host(self.folder or self.name).checked_here(request, host, label)
-            if answer is not None:
-                return answer
-        what = "look" if self.folder else "pull"
+        what = "look" if isinstance(about, dict) else "pull"
         if key and not request.get("download") and not request.get("discard"):
-            # Else the library's look, in the model's own worker, which
-            # stays, empty and warm, for its load.
-            owned = host.worker_for(key, self, label, None)
+            # In the model's own worker, which stays, empty and warm, for its
+            # load.
+            owned = host.worker_for(key, self, label, None, looks=True)
             try:
                 reply = owned.call(
                     "pull",
@@ -3869,7 +3889,7 @@ class WorkerEngine(Engine):
                 host.unclaim(owned)
             return {k: v for k, v in reply.items() if k not in ("id", "ok")}
         # A worker of its own, which loads nothing and ends with the pull.
-        worker = _Worker(host, f"pull:{request.get('model')}", self, label)
+        worker = _Worker(host, f"pull:{request.get('model')}", self, label, looks=True)
         try:
             reply = worker.call(
                 "pull",
@@ -3900,7 +3920,7 @@ class WorkerEngine(Engine):
             found, fetched = listed_files.brought(
                 listed,
                 bool(request.get("download")),
-                lambda more: _run_download({**asked, **more}, job, partials, ""),
+                lambda more: _run_download({**asked, **more}, job, partials),
                 checks_all=True,
             )
         except listed_files.store.Refused as exc:
@@ -4384,7 +4404,16 @@ _LOOKED = {"folder": "here", "file": "here", "files": "here", "why": "not here",
 #: Its two texts, and what each says. One that says nothing would read as a yes.
 _SAYS_WHY = {"why": "what is missing", "unknown": "why look cannot tell"}
 #: What a refusal of a ``look`` says, beside its ``facts``, each a text.
-_REFUSAL = ("kind", "agent", "reason", "fix", "command", "check", "detail", "message", "code")
+_REFUSAL = ("kind", "agent", "reason", "fix", "command", "check", "detail", "message", "code",
+            "head")  # fmt: skip
+#: What else an ``unfinished`` may count, beside its ``bytes`` and ``of``, as
+#: the JSON of the commands says each; ``since`` is the time its download began.
+_UNFINISHED = {"files": "filesHave", "of_files": "filesTotal", "no_size": "sizesUnknown",
+               "kept_files": "partialsKept", "kept_bytes": "bytesKept"}  # fmt: skip
+
+
+#: What a command calls a model that is not here (`cli._CHECK_SAID`).
+NOT_IN_CACHE = "not in the cache"
 
 
 def _say_files(job: Job, files: list[str]) -> None:
@@ -4423,6 +4452,8 @@ class FolderEngine(Engine):
         #: The file of each LoRA its look found (`_lora_key`), "" of one it
         #: named none of.
         self._loras: dict[str, str] = {}
+        #: When its last look began.
+        self._looked_at = 0.0
 
     def torch(self) -> Any:
         return self._torch
@@ -4698,7 +4729,7 @@ class FolderEngine(Engine):
                 raise
             found = self._refused(self._looked(asked, door, what), lora)
             if found["why"]:
-                said = self._not_fetched(found["why"])
+                said = self._not_fetched(asked, what, found["why"])
                 raise HostError("download-failed", said, lora=lora, looked=True)
         if found["why"]:
             raise HostError("not-cached", found["why"], lora=lora, looked=True)
@@ -4723,7 +4754,12 @@ class FolderEngine(Engine):
         """Whether it can download this: never what is a folder of the person's."""
         return self._answers("fetch") and not os.path.isabs(asked["model"])
 
-    def _not_fetched(self, why: str) -> str:
+    def _called(self, asked: dict[str, Any], what: str) -> dict[str, Any]:
+        """What a download of it is called where the name of its table is not
+        enough (``label``)."""
+        return {}
+
+    def _not_fetched(self, asked: dict[str, Any], what: str, why: str) -> str:
         """Its ``fetch`` returned, and its ``look`` finds nothing."""
         return (
             f"the engine '{self.name}' said that its download is done, and does not find what it "
@@ -4731,27 +4767,29 @@ class FolderEngine(Engine):
         )
 
     def _fetch(
-        self, asked: dict[str, Any], job: Job, what: str, found: dict[str, Any], dry: bool = False
-    ) -> dict[str, Any]:
-        """Its ``fetch`` (``dry``: its look that may ask its hub), run by the
-        host in a process of its own, given what the look before it was."""
+        self, asked: dict[str, Any], job: Job, what: str, found: dict[str, Any], dry: bool = False,
+        sizes: bool = False,
+    ) -> dict[str, Any]:  # fmt: skip
+        """Its ``fetch`` (``dry``: its look that may ask its hub, and with
+        ``sizes`` what it would fetch), run by the host in a process of its
+        own, given what the look before it was."""
         where = found["partials"] or {}
         wanted = {
             "fetch": {**asked, "what": what}, "engine": self.about, "kind": what,
             "name": asked["name"], "model": asked["model"],
             "revision": asked.get("revision") or asked["table"].get("revision"),
             "weightName": asked.get("weight_name"), "tokenEnv": asked["token"],
-            **({"dryRun": True} if dry else {}),
+            **({"dryRun": True, "sizes": sizes} if dry else {}), **self._called(asked, what),
         }  # fmt: skip
         answer: dict[str, Any] = job.host.download(
-            wanted, job, where.get("folder", ""), where.get("remove", ""), "",
-            keep=where.get("keep", ""),
-        )  # fmt: skip
+            wanted, job, where.get("folder", ""), where.get("remove", ""), where.get("keep", "")
+        )
         return answer
 
     def _looked(
-        self, asked: dict[str, Any], job: _EngineJob, what: str = "model", remote: bool = False
-    ) -> dict[str, Any]:
+        self, asked: dict[str, Any], job: _EngineJob, what: str = "model", remote: bool = False,
+        sizes: bool = False,
+    ) -> dict[str, Any]:  # fmt: skip
         """Its own look, with no word to its hub but for a ``remote`` one, in
         the download process, and its answer held to the contract's shape
         (docs/proposals/engines.md, "`look`"), each key there:
@@ -4759,7 +4797,9 @@ class FolderEngine(Engine):
         it is here; ``why``, ``unfinished``, ``to_fetch`` and ``partials``
         where it is not; ``unknown`` where the look cannot tell; ``refusals``
         beside any of them."""
-        answer = self._call("look", {**asked, "what": what, "remote": remote}, job)
+        its = {"what": what, "remote": remote, **({"sizes": sizes} if remote else {})}
+        self._looked_at = time.time()
+        answer = self._call("look", {**asked, **its}, job)
 
         def must(holds: bool, takes: str) -> None:
             if not holds:
@@ -4809,7 +4849,13 @@ class FolderEngine(Engine):
         must(unfinished is None or isinstance(unfinished, dict), counts)
         if unfinished is not None:
             must(all(type(unfinished.get(key)) is int for key in ("bytes", "of")), counts)
-            keys(unfinished, ("bytes", "of"), "Its unfinished")
+            keys(unfinished, ("bytes", "of", *_UNFINISHED, "since"), "Its unfinished")
+            more = [unfinished[key] for key in _UNFINISHED if key in unfinished]
+            must(all(type(n) is int and n >= 0 for n in more), "The rest are whole numbers too.")
+            must(
+                isinstance(unfinished.get("since", ""), str),
+                "Its since must be the time its download began, a text.",
+            )
         found["unfinished"] = unfinished
         refusals = given.get("refusals", [])
         must(
@@ -4869,7 +4915,7 @@ class FolderEngine(Engine):
         def download(more: dict[str, Any]) -> None:
             files = self.about["files"]
             wanted = {**_listed_request(self.name, request, files), **more}
-            host.download(wanted, job, *host.listed_files.partials(), "")
+            host.download(wanted, job, *host.listed_files.partials())
 
         self._find(asked, door, bool(request.get("download")), download, job)
         self.fetch_loras(request, job)
@@ -4945,6 +4991,7 @@ class FolderEngine(Engine):
             return self._discard({**asked, "what": what}, door)
         if request.get("folder"):
             asked["folder"] = str(request["folder"])
+            asked["answered"] = list(request.get("answered") or [])
         elif what == "model":
             self._find_folder(asked, door)
         found = self._looked(asked, door, what)
@@ -4955,9 +5002,11 @@ class FolderEngine(Engine):
             found = self._looked(asked, door, what)
             reply["downloaded"] = True
             if found["why"]:
-                raise HostError("download-failed", self._not_fetched(found["why"]))
+                raise HostError(
+                    "download-failed", self._not_fetched(asked, what, found["why"])
+                )
         elif found["why"] and (request.get("hubLook") or request.get("sizes")):
-            found, more = self._asked_its_hub(asked, job, what, found)
+            found, more = self._asked_its_hub(asked, job, what, found, bool(request.get("sizes")))
             reply.update(more)
         if found["refusals"]:
             reply["refusals"] = found["refusals"]
@@ -4965,22 +5014,32 @@ class FolderEngine(Engine):
             return {**reply, "cached": False, "unknown": found["unknown"]}
         if found["why"]:
             left = found["unfinished"]
-            more = {"bytesHave": left["bytes"], "bytesTotal": left["of"]} if left else {}
-            more = {"unfinished": more} if more else {}
-            return {**reply, "cached": False, "reason": found["why"], **more}
+            more = {}
+            if left:
+                more = {"bytesHave": left["bytes"], "bytesTotal": left["of"]}
+                more.update({to: left[key] for key, to in _UNFINISHED.items() if key in left})
+                more.update({"startedAt": _shown(left["since"])} if "since" in left else {})
+                more = {"unfinished": more}
+            # What only says the state again is no reason.
+            why = "" if found["why"] == NOT_IN_CACHE else found["why"]
+            return {**reply, "cached": False, "reason": why, **more}
         path = found["file"] if what == "lora" else found["folder"] or asked["folder"]
         if len(found["files"]) <= MOST_LOOKED_FILES:
             _say_files(job, found["files"])
-        return {**reply, "path": path and os.path.abspath(path), "files": len(found["files"])}
+        return {
+            **reply, "path": path and os.path.abspath(path), "files": len(found["files"]),
+            "lookedAt": self._looked_at,
+        }  # fmt: skip
 
     def _asked_its_hub(
-        self, asked: dict[str, Any], job: Job, what: str, found: dict[str, Any]
+        self, asked: dict[str, Any], job: Job, what: str, found: dict[str, Any], sizes: bool
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         """What its look says that may ask its hub, of what is not here: what
-        a load would refuse is known before the download then. Where the hub
+        a load would refuse is known before the download then, and with
+        ``sizes`` what the download would fetch. Where the hub
         could not be asked, what the look here said, and why."""
         try:
-            looked = self._fetch(asked, job, what, found, dry=True)["found"]
+            looked = self._fetch(asked, job, what, found, dry=True, sizes=sizes)["found"]
         except HostError as exc:
             page = (exc.parts or {}).get("page")
             more = {"refusedUnread": exc.message, "refusedUnreadCode": exc.code}
@@ -4988,7 +5047,7 @@ class FolderEngine(Engine):
         if looked["unknown"]:
             return found, {"refusedUnread": looked["unknown"]}
         # It is still not here, whatever that look says of its hub.
-        looked["why"] = looked["why"] or found["why"]
+        looked["why"] = found["why"]
         looked["unfinished"] = looked["unfinished"] or found["unfinished"]
         size = looked["to_fetch"]
         whole = {to: size[key] for key, to in (("files", "filesTotal"), ("bytes", "bytesTotal"))
@@ -5004,6 +5063,42 @@ class FolderEngine(Engine):
             raise self._answered("discard", answer, takes)
         kept = {"partialsKept": gone["files"], "bytesKept": gone["bytes"]}
         return {"cached": False, "discarded": kept if gone["files"] else None}
+
+    def hub(self, op: str, request: dict[str, Any], job: Job) -> dict[str, Any]:
+        """Its ``search`` or its ``inspect``. What a download of an inspected
+        model would fetch (``toFetch``), its ``look`` that may ask its hub
+        says, of the revision and the variant its ``inspect`` settled on."""
+        self.about = dict(request.get("engine") or self.about)
+        if not self._answers(op):
+            return super().hub(op, request, job)
+        asked: dict[str, Any]
+        if op == "search":
+            asked = {key: request.get(key) for key in ("words", "task", "limit")}
+            asked["token"] = request.get("tokenEnv")
+            answer = self._call("search", asked, _EngineJob(self, job.host, job.cancel, asked))
+        else:
+            asked = {**self._asked(request), "prefer_variant": bool(request.get("preferVariant"))}
+            answer = self._call("inspect", asked, _EngineJob(self, job.host, job.cancel, asked))
+        try:
+            said = json.loads(json.dumps(answer)) if isinstance(answer, dict) else None
+        except (TypeError, ValueError, RecursionError):
+            said = None
+        if said is None:
+            takes = "It must return a dict of texts, numbers, true or false, lists and dicts."
+            raise self._answered(op, answer, takes)
+        found: dict[str, Any] = said
+        refused = (found.get("checks") or {}).get("verdict") == "refused"
+        if op == "inspect" and self._answers("look") and self._fetches(asked) and not refused:
+            its = {key: found[key] for key in ("revision", "variant") if key in found}
+            table = {k: v for k, v in {**asked["table"], **its}.items() if v is not None}
+            asked = {**asked, "table": table}
+            try:
+                it = self._fetch(asked, job, "model", {"partials": None}, dry=True, sizes=True)
+                looked = it["found"]
+                found["toFetch"] = looked["to_fetch"] or None
+            except HostError:
+                pass  # its size is not known
+        return found
 
     # Its LoRAs --------------------------------------------------------------
 
@@ -5555,23 +5650,25 @@ class _FakeCues(FolderEngine):
             time.sleep(_POLL_S)
 
 
-def _engine_in(folder: str) -> FolderEngine:
-    return _FakeCues(folder) if folder == _FAKE_FOLDER else FolderEngine(folder)
-
-
 #: The driver's name: every other engine is a folder's (`_engine_in`).
 DRIVER = "diffusers"
-#: Its code, beside this file.
-DRIVER_FILE = os.path.join(os.path.dirname(_FAKE_FOLDER), "diffusers", "driver.py")
+#: Its folder, beside this file, and its code.
+DRIVER_FOLDER = os.path.join(os.path.dirname(_FAKE_FOLDER), "diffusers")
+DRIVER_FILE = os.path.join(DRIVER_FOLDER, "driver.py")
+
+
+def _engine_in(folder: str) -> FolderEngine:
+    if folder == DRIVER_FOLDER:
+        its: FolderEngine = _driver().DiffusersEngine()
+        return its
+    return _FakeCues(folder) if folder == _FAKE_FOLDER else FolderEngine(folder)
 
 
 def _driver() -> Any:
     """The driver of diffusers, loaded by its path the first time this
-    process asks for it: a model's process that runs it, a download from the
-    hub, the host for a check that the notes in the cache answer, and wfpy
-    for those notes, for a folder's configs, and for whether the cache has
-    anything of a model whose token is held back. Nothing else does, and
-    nothing of another engine's model. It reads this file's names from ``_host``,
+    process asks for it: a model's process that runs it, and a download from
+    the hub, or a look there. Nothing else does, neither the host nor wfpy,
+    and nothing of another engine's model. It reads this file's names from ``_host``,
     this module itself. A driver that does not load is a `HostError`
     (`_own_file`), in a host's process the answer of its request. A file that
     ``WFPY_DRIVER_TRACE`` names gets a line for each load: its process and
@@ -5590,27 +5687,11 @@ def _driver() -> Any:
     return sys.modules[name]
 
 
-class _DriverInTheHost(Engine):
-    """What answers in the host for the driver. Its code is loaded there for
-    one thing: a check that the notes in the cache answer with no worker."""
-
-    name = DRIVER
-    answers_the_hub = True
-
-    def checked_here(
-        self, request: dict[str, Any], host: Host, label: str
-    ) -> dict[str, Any] | None:
-        said: dict[str, Any] | None = _driver().DiffusersEngine().checked_here(
-            request, host, label
-        )
-        return said
-
-
 def _in_the_host(engine: str) -> Engine:
     """What answers in the host for an engine, by its name or its folder:
     `Engine`'s calls that say "In the host". No engine's code is loaded for
-    it, but the driver's for a check (`_DriverInTheHost`)."""
-    return _DriverInTheHost() if engine == DRIVER else _engine_in(engine)
+    it, and the driver has none of these."""
+    return Engine() if engine == DRIVER else _engine_in(engine)
 
 
 def _engine_of(said: Any) -> Engine:
@@ -5620,7 +5701,7 @@ def _engine_of(said: Any) -> Engine:
     folder share nothing here."""
     if isinstance(said, dict):
         folder = str(said.get("folder") or "")
-        if not os.path.isabs(folder):
+        if not os.path.isabs(folder) and said.get("name") != DRIVER:
             raise HostError("bad-request", f"the engine's folder {folder!r} is not absolute")
         return WorkerEngine(str(said.get("name")), folder, said)
     found = ENGINES.get(str(said or ""))
@@ -5631,7 +5712,7 @@ def _engine_of(said: Any) -> Engine:
 
 #: The host's side of the engines a request may name without a folder, by
 #: name: each runs its models in workers.
-ENGINES: dict[str, Engine] = {DRIVER: WorkerEngine(DRIVER)}
+ENGINES: dict[str, Engine] = {DRIVER: WorkerEngine(DRIVER, about={"name": DRIVER})}
 
 
 
@@ -5706,8 +5787,6 @@ class Host:
         #: The worker of each model, by key (``worker_for``), and the lock
         #: that starts one of a key at a time.
         self._workers: dict[str, _Worker] = {}
-        #: The engines' patterns said to be refused (``_say_a_pattern_refused``).
-        self._patterns_said: set[tuple[str, str]] = set()
         self._starting: dict[str, threading.Lock] = {}
         #: A CUDA context of a worker of the host, as last measured, and how.
         self._context_mb: int | None = None
@@ -5738,9 +5817,12 @@ class Host:
             "maxConcurrent": self.max_concurrent,
         }
 
-    def worker_for(self, key: str, engine: WorkerEngine, label: str, job: Job | None) -> _Worker:
+    def worker_for(
+        self, key: str, engine: WorkerEngine, label: str, job: Job | None, looks: bool = False
+    ) -> _Worker:
         """The worker of model ``key``, started if it has none: two agents
-        that name one model share it, and its model."""
+        that name one model share it, and its model. ``looks``: it is asked
+        only whether the model is here."""
         with self._guard:
             starting = self._starting.setdefault(key, threading.Lock())
         with starting:
@@ -5753,7 +5835,8 @@ class Host:
             if job is not None:
                 # Its process is started before its load: said as it begins.
                 job.send("starting")
-            worker = _Worker(self, key, engine, label, job.cancel if job is not None else None)
+            cancel = job.cancel if job is not None else None
+            worker = _Worker(self, key, engine, label, cancel, looks)
             if job is not None:
                 job.start_s = worker.start_s
             with self._guard:
@@ -5904,14 +5987,11 @@ class Host:
                 request = dict(ask.get("request") or {})
                 if request.get("fetch"):
                     request["scratch"] = self.scratch_place()
-                else:
-                    self._say_a_pattern_refused(worker.engine, partials)
                 try:
                     found = _run_download(
                         request,
                         job,
                         partials,
-                        str(ask.get("written") or ""),
                         worker,
                         keep=str(ask.get("keep") or ""),
                     )
@@ -5924,25 +6004,6 @@ class Host:
             return {"ok": False, "code": "cancelled"}
         except HostError as exc:
             return {"ok": False, **exc.in_reply()}
-
-    def _say_a_pattern_refused(self, engine: str, partials: PartialFiles) -> None:
-        """Say once, in the host's log, that an engine's pattern of its
-        partial files is not taken (``partial_files``): nothing is removed
-        by it, and no other sign says so."""
-        said = (engine, partials.pattern)
-        if partial_files(partials)[1]:
-            return
-        with self._guard:
-            if said in self._patterns_said:
-                return
-            self._patterns_said.add(said)
-        sys.stderr.write(
-            f"model host: engine '{engine}' names its unfinished downloads {partials.pattern!r}, "
-            "which wfpy does not use: it must be '*.' and an ending that no model file has, "
-            f"such as {HUB_PARTIALS!r}. A download that is stopped leaves its unfinished files "
-            "on the disk\n"
-        )
-        sys.stderr.flush()
 
     def _room_for(
         self, ask: dict[str, Any], job: Job | None, worker: _Worker, model: Any
@@ -7240,13 +7301,10 @@ class Host:
             self._end(rid)
 
     def hub(self, op: str, rid: Any, message: dict[str, Any]) -> dict[str, Any]:
-        """``search`` and ``inspect``: a question to the hub of models, in a
-        worker of its own (the hub's library and diffusers are an engine's),
-        which a cancel kills."""
-        asked = message.get("engine") or next(
-            (name for name in ENGINES if _in_the_host(name).answers_the_hub), ""
-        )
-        engine = _engine_of(asked)
+        """``search`` and ``inspect``: a question to an engine, in a worker
+        of its own (the hub's library and diffusers are an engine's), which a
+        cancel kills."""
+        engine = _engine_of(message.get("engine"))
         request = self._begin(rid, str(message.get("model") or op), op)
         try:
             return engine.hub(op, message, Job(self, request))

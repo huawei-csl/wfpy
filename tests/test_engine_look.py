@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import os
 import sys
+import time
 from pathlib import Path
 from typing import Any, Iterator
 
@@ -79,6 +80,18 @@ _TWO = [{"agent": "a", "inputs": ["text"], "options": {}}, {"agent": "b", "input
                 "unfinished": {"bytesHave": 3, "bytesTotal": 9},
             },
         ),
+        (
+            "{'why': 'half', 'unfinished': {'bytes': 3, 'of': 9, 'files': 1, 'of_files': 4,"
+            " 'no_size': 0, 'kept_files': 2, 'kept_bytes': 5, 'since': 'today'}}",
+            {
+                "cached": False,
+                "reason": "half",
+                "unfinished": {
+                    "bytesHave": 3, "bytesTotal": 9, "filesHave": 1, "filesTotal": 4,
+                    "sizesUnknown": 0, "partialsKept": 2, "bytesKept": 5, "startedAt": "today",
+                },
+            },
+        ),
         ("{'unknown': 'the hub is away'}", {"cached": False, "unknown": "the hub is away"}),
         (
             "{'folder': '/m', 'refusals': [{'kind': 'size', 'agent': 'b', 'reason': 'Too big.',"
@@ -107,7 +120,11 @@ def test_a_check_says_what_the_look_said(
     tmp_path: Path, host: ModelHost, answer: str, says: dict[str, Any]
 ) -> None:
     folder = _that(tmp_path, f"return {answer}")
+    began = time.time()
     reply = host.request(_check(folder, asks=_TWO), timeout=30)
+    # When its look began: a file that changed after it is not what it read.
+    if reply["cached"]:
+        assert began <= reply.pop("lookedAt") <= time.time()
     assert {k: v for k, v in reply.items() if k not in ("id", "ok")} == {**_HERE, **says}
     assert not _log(folder, "load")
 
@@ -117,7 +134,10 @@ def test_a_check_says_what_the_look_said(
     [
         ({}, {"what": "model", "model": "m", "folder": None, "asks": []}),
         ({"asks": _TWO}, {"asks": _TWO, "kind": "audio"}),
-        ({"folder": "/noted"}, {"model": "m", "folder": "/noted"}),
+        (
+            {"folder": "/noted", "answered": [{"inputs": ["text"]}]},
+            {"model": "m", "folder": "/noted", "answered": [{"inputs": ["text"]}]},
+        ),
         ({"model": "/mine"}, {"model": "/mine", "folder": "/mine"}),
         ({"table": {"voice": "x"}, "tokenEnv": "T"}, {"table": {"voice": "x"}, "token": "T"}),
         (
@@ -169,6 +189,8 @@ def test_a_loras_file_is_said(tmp_path: Path, host: ModelHost) -> None:
         ("{'why': 'no', 'unknown': 'no'}", "It must say one thing: the model is here"),
         ("{'unfinished': {'bytes': 1, 'of': 2}}", "An answer with unfinished must say why too."),
         ("{'why': 'no', 'unfinished': {'bytes': 1, 'of': 2, 'x': 1}}", "Its unfinished has no 'x'"),
+        ("{'why': 'no', 'unfinished': {'bytes': 1, 'of': 2, 'files': -1}}", "The rest are whole"),
+        ("{'why': 'no', 'unfinished': {'bytes': 1, 'of': 2, 'since': 3}}", "Its since must be"),
         ("{'why': 'no', 'unfinished': 7}", "Its unfinished must be a dict with bytes and of,"),
         ("{'why': 'no', 'unfinished': {'bytes': 1}}", "Its unfinished must be a dict with bytes"),
         ("{'to_fetch': {'files': 1}}", "An answer with to_fetch must say why too."),

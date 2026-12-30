@@ -352,7 +352,7 @@ def test_no_figure_is_said_before_the_store_has_looked(
     )
     table = connectors.load_models(project.folder)["hum"]
     asked = {"name": "hum", "model": "small", "engine": "tones", "files": gen.listed_files(table)}
-    host_program._run_download(asked, job, ours.partials(), "")
+    host_program._run_download(asked, job, ours.partials())
     assert [event for event, _ in events][:: len(events) - 1] == ["downloading", "downloaded"]
     assert len(events) > 2 and all("filesTotal" in fields for _, fields in events[1:])
 
@@ -393,7 +393,7 @@ def test_the_last_figures_are_said_of_a_download_that_ends_between_two_looks(
     if placed:
         project.place()
         asked["check"] = TOTAL
-    host_program._run_download(asked, job, ours.partials(), "")
+    host_program._run_download(asked, job, ours.partials())
     (event, last), (end, _) = events[-2:]
     assert (event, end) == ("downloading", "downloaded")
     assert (last["bytesDone"], last["filesDone"], last["percent"]) == (TOTAL, 2, 100.0)

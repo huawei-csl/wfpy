@@ -495,6 +495,18 @@ def test_what_an_engine_only_keeps_is_not_removed(paint: Paint) -> None:
     assert _left(paint) == ["a.half", "a.part", "another.part"]
 
 
+@_LINUX
+def test_a_file_kept_by_its_name_is_counted_alone(paint: Paint) -> None:
+    """Others of that ending are of another download into the folder."""
+    (paint.home / "another.half").write_bytes(b"x" * 9_000)
+    named = "job.partials(HOME, remove='*.part'); job.partials(HOME, keep='a.half')\n    "
+    paint.does("pass", named + _HELD)
+    with _holding(paint, "models", "pull", "oil") as (proc, _, _):
+        proc.send_signal(signal.SIGINT)
+        assert "4 KB of 1 file is kept" in proc.communicate(timeout=60)[1]
+    assert _left(paint) == ["a.half", "another.half", "another.part"]
+
+
 @pytest.mark.parametrize(
     "where, says",
     [
@@ -504,6 +516,10 @@ def test_what_an_engine_only_keeps_is_not_removed(paint: Paint) -> None:
         ("'folder': HOME, 'remove': '*'", "The remove of its partials is '*'"),
         ("'folder': HOME, 'remove': '*.safetensors'", "an ending that no model file has"),
         ("'folder': HOME, 'keep': 7", "The keep of its partials is 7"),
+        ("'folder': HOME, 'keep': 'x/a.part'", "'*.part', or the name of one such file."),
+        ("'folder': HOME, 'keep': 'oil.safetensors'", "The keep of its partials is 'oil.safete"),
+        ("'folder': HOME, 'keep': 'oil'", "The keep of its partials is 'oil'"),
+        ("'folder': HOME, 'remove': 'a.part'", "The remove of its partials is 'a.part'"),
         ("'folder': HOME, 'keep': '*.a', 'remove': '*.a'", "must be two endings"),
     ],
 )  # fmt: skip
@@ -723,7 +739,8 @@ def test_the_size_of_a_download_is_asked_of_the_engine(
     row = _needed(capsys, "--sizes")[1]["needed"][0]
     assert (row["filesTotal"], row["bytesTotal"], row["state"]) == (2, 5 << 20, "not-cached")
     here, remote = paint.asked()
-    assert (here["remote"], remote["remote"]) == (False, True)
+    assert (here["remote"], remote["remote"], remote["sizes"]) == (False, True, True)
+    assert "sizes" not in here
     # That look may take long, and end the process it is in: not the model's.
     assert host_program.DOWNLOAD_ARG in remote["argv"] and here["pid"] != remote["pid"]
     status, said = _wfpy(capsys, "models", "needed", "flow.py", "--sizes")
@@ -738,7 +755,8 @@ def test_what_a_load_would_refuse_is_known_before_a_run_downloads(
     with pytest.raises(Exception, match="It draws no kite") as err:
         paint.project.run("oil", allow_model_download=True)
     assert "Ask for a boat." in str(err.value)
-    assert [x["function"] for x in paint.asked()] == ["look", "look"]
+    asked = paint.asked()
+    assert [(x["function"], x.get("sizes")) for x in asked] == [("look", None), ("look", False)]
     assert not paint.weights.exists()
 
 
@@ -766,6 +784,16 @@ def test_a_remote_look_that_says_here_does_not_make_it_so(
     status, needed = _needed(capsys, "--sizes")
     (row,) = needed["needed"]
     assert (status, row["state"]) == (1, "not-cached") and "no weights in" in row["reason"]
+
+
+def test_what_a_pull_found_is_noted(paint: Paint, capsys: pytest.CaptureFixture[str]) -> None:
+    """``models list --check`` after a pull is given the folder, and asks only
+    what a load refuses, which no pull asks; after that it asks nobody."""
+    assert _wfpy(capsys, "models", "pull", "oil")[0] == 0
+    assert [x["folder"] for x in paint.asked("look")] == [None, None]
+    assert _checked(capsys)[1]["oil"]["state"] == "ready"
+    assert [(x["function"], x["folder"]) for x in paint.asked()] == [("look", str(paint.home))]
+    assert _checked(capsys)[1]["oil"]["state"] == "ready" and not paint.asked()
 
 
 @pytest.mark.parametrize("by", ["run", "pull"])

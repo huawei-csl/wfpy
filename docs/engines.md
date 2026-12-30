@@ -524,7 +524,9 @@ run is then refused before it starts, with your words.
   its check. Without `files` it asks before every run, and with more than 5,000
   too: it then says how many you named.
 - **Name in `look_reads` the options that you read** from `asks`. When an agent
-  changes one, wfpy asks again. It asks again for a new input too.
+  changes one, wfpy asks again. It asks again for a new input too. Where you read
+  another option for each kind, name them by kind:
+  `look_reads = { video = ["size"], audio = ["seconds"] }`.
 - **Name in `cache_env` the variables that move the store**, so that another
   store is another question.
 - **Be quick, and fetch nothing.** Before a run a look has 180 seconds, or the
@@ -594,7 +596,8 @@ beside `why`:
 - `keep` is for the files that the next `fetch` goes on from. wfpy tells the person
   how much of them there is.
 - Each is `*.` and an ending that no file of a model has. One of the two may be
-  left out.
+  left out. `keep` may also be the name of one such file, where the others in the
+  folder are another download's.
 - Where only `fetch` knows the folder, call `job.partials(folder, remove="*.part")`
   in it, **before** you open such a file.
 
@@ -618,8 +621,9 @@ file of a download that still runs.
 A `look` may ask your model's server where `request["remote"]` is true, and
 nowhere else. It still fetches no weight. It is asked so before a run that will
 download, and by `wfpy models needed --sizes`: say there what the `load` would
-refuse, so that nobody waits for a model that cannot do it, and how much there is
-to fetch, in `"to_fetch": {"files": 2, "bytes": 5000000}` beside `why`.
+refuse, so that nobody waits for a model that cannot do it. Where
+`request["sizes"]` is true, say how much there is to fetch too, in
+`"to_fetch": {"files": 2, "bytes": 5000000}` beside `why`.
 
 ### Files that you list
 
@@ -820,5 +824,5 @@ status is 1, and the standard error says why.
 ## What this version does not call
 
 The contract, [proposals/engines.md](proposals/engines.md), names two functions
-more: `search` and `inspect`. This version of wfpy reads their names in `answers`
-and does not call them. Leave them out.
+more: `search` and `inspect`. This version of wfpy reads their names in `answers`,
+and calls them of its own engine `diffusers` alone. Leave them out.

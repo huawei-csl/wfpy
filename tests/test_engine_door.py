@@ -149,6 +149,8 @@ def _no_connectors_of_this_machine(tmp_path: Path, monkeypatch: pytest.MonkeyPat
         ('answers = ["fetch"]\n' + DATA, "answers has 'fetch' and no 'look'"),
         ('answers = ["train"]\n' + DATA, "answers has 'train'. It takes look, fetch"),
         ('look_reads = ["steps"]\n' + DATA, "look_reads has 'steps', which is no option"),
+        ('look_reads = { film = [] }\n' + DATA, "look_reads has 'film', which is no kind"),
+        ('look_reads = { audio = ["no"] }\n' + DATA, "look_reads.audio has 'no', which is no"),
         (DATA + '[models."../x"]\nfiles = ["a"]\n', "[models.../x]: a model's name is letters"),
         (DATA + '[models.m]\nfiles = ["a"]\n', "[models.m] lists 'a', which no [files.\"a\"]"),
         (
@@ -369,11 +371,10 @@ def test_any_value_at_any_key_is_read_or_said() -> None:
     assert 200 < refused < tried
 
 
-def test_the_answers_called_are_those_the_hosts_code_calls() -> None:
-    """`CALLED` says of a data file's ``answers`` which this wfpy asks."""
+def test_the_answers_are_those_the_hosts_code_calls() -> None:
     code = Path(host_program.__file__).read_text(encoding="utf-8")
     called = set(re.findall(r'\._call\("(\w+)"', code))
-    assert called & set(_engines.ANSWERS) == set(_engines.CALLED)
+    assert called >= set(_engines.ANSWERS) >= set(_engines.CALLED)
 
 
 def test_an_engine_written_for_a_newer_wfpy_is_refused_by_its_contract(tmp_path: Path) -> None:

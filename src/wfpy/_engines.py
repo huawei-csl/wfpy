@@ -57,8 +57,8 @@ RESERVED = ("fake", "http")
 INPUTS = ("text", "reference", "mask", "video", "sound")
 #: The functions of ``engine.py`` a data file may say it has.
 ANSWERS = ("look", "fetch", "discard", "search", "inspect")
-#: Those of them that this wfpy calls. A data file may name the others: a later
-#: wfpy calls them.
+#: Those that this wfpy asks of an engine of a project or a package: no command
+#: names one for a search or an inspect yet, which ask the driver's alone.
 CALLED = ("look", "fetch", "discard")
 
 _TOP = (
@@ -194,14 +194,22 @@ class Engine:
         """Whether a model of it can be downloaded."""
         return bool(self.data["models"]) or "fetch" in self.data["answers"]
 
+    def look_reads(self, kind: str) -> list[str]:
+        """The options its look reads of an agent whose model is to make
+        ``kind``; of every kind, where none is said."""
+        reads: dict[str, list[str]] = self.data["look_reads"]
+        its = [reads.get("", []), *([reads.get(kind, [])] if kind else reads.values())]
+        return list(dict.fromkeys(option for options in its for option in options))
+
     def host_said(self, model: str) -> dict[str, Any]:
         """What a request tells the host of it: the host reads no TOML, and
-        has no table of engines of its own."""
+        has no table of engines of its own. The driver has no ``folder``: a
+        host that is shown wfpy at another path (a container) has its own."""
         entry = self.data["models"].get(model) or {}
         rules = {**self.data["extra"], **self.data["options"]}
         return {
             "name": self.name,
-            "folder": self.folder,
+            "folder": "" if self.folder == str(OWN_FOLDER / DEFAULT) else self.folder,
             "contract": self.data["contract"],
             "version": self.data["version"],
             "python": self.data["python"],
@@ -703,6 +711,30 @@ def _parsed(text: bytes) -> dict[str, Any]:
     return found
 
 
+def _look_reads(
+    found: dict[str, Any], own: dict[str, Any], makes: dict[str, Any], notes: _Notes
+) -> dict[str, list[str]]:
+    """The options a look reads of an agent, by what the model is to make: a
+    list is for every kind, kept under ``""``."""
+    given = found.get("look_reads", [])
+    by_kind = given if isinstance(given, dict) else {"": given}
+    reads: dict[str, list[str]] = {}
+    for kind, options in by_kind.items():
+        if kind and makes and kind not in makes:
+            its = f"look_reads has '{kind}', which is no kind that [makes] has."
+            notes.add(its, "look_reads")
+        said = f"look_reads.{kind}" if kind else "look_reads"
+        reads[kind] = _texts(options, said, notes, "look_reads")
+        for key in reads[kind]:
+            # An option with a mistake of its own is one all the same.
+            theirs, ours = found.get("options"), found.get("extra")
+            named = isinstance(ours, dict) and key in ours and "refused" not in own.get(key, {})
+            if not (named or isinstance(theirs, dict) and key in theirs):
+                its = f"{said} has '{key}', which is no option of [options] or [extra]."
+                notes.add(its, "look_reads")
+    return reads
+
+
 def _content(found: dict[str, Any], name: str, notes: _Notes) -> dict[str, Any]:
     """The content of an ``engine.toml``, each key held to the contract."""
     from wfpy._generation_runtime import KINDS
@@ -752,14 +784,7 @@ def _content(found: dict[str, Any], name: str, notes: _Notes) -> dict[str, Any]:
     if "fetch" in answers and models:
         its = "answers has 'fetch', and wfpy fetches the files of [models]. Keep one."
         notes.add(its, "answers")
-    look_reads = _texts(found.get("look_reads", []), "look_reads", notes, "look_reads")
-    for key in look_reads:
-        # An option with a mistake of its own is one all the same.
-        theirs, ours = found.get("options"), found.get("extra")
-        named = isinstance(ours, dict) and key in ours and "refused" not in own.get(key, {})
-        if not (named or isinstance(theirs, dict) and key in theirs):
-            its = f"look_reads has '{key}', which is no option of [options] or [extra]."
-            notes.add(its, "look_reads")
+    look_reads = _look_reads(found, own, makes, notes)
     table: dict[str, dict[str, Any]] = {}
     with notes.of("table"):
         table = _table_keys(found, notes)
@@ -1089,12 +1114,14 @@ class Finder:
 
 @functools.lru_cache(maxsize=1)
 def driver() -> Engine:
-    """What the ``diffusers`` driver takes. Its folder has no ``engine.py``:
-    its code is a ``driver.py`` that the host file loads (``_driver``), and a
-    table of it has no `Engine` (`find`): this is for the check of an agent,
-    and for the feature ``agentTransports``."""
-    data = _data((OWN_FOLDER / DEFAULT / DATA_FILE).read_bytes(), DEFAULT)
-    return Engine(DEFAULT, "", data, "wfpy", "wfpy's own")
+    """The ``diffusers`` driver. Its folder has no ``engine.py``: its code is a
+    ``driver.py`` that the host file loads (``_driver``), and a table of it has
+    no `Engine` (`find`), since its load has a request of its own. This is for
+    the check of an agent, for its look (`_engine_look`), and for the feature
+    ``agentTransports``."""
+    folder = OWN_FOLDER / DEFAULT
+    data = _data((folder / DATA_FILE).read_bytes(), DEFAULT)
+    return Engine(DEFAULT, str(folder), data, "wfpy", "wfpy's own")
 
 
 def shipped() -> dict[str, Engine | EngineRefused]:
