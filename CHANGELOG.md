@@ -1122,6 +1122,34 @@ and Claude Code a turn as well.
     its limits.
 
 ### Changed
+- A `loop` given or sent a value it cannot go through is an error. `loop(5)`
+  is refused when the graph is built (`loop() needs a list, and it was given
+  5.`), and a number or `None` sent to `iter` stops the run (`s.Out sent 5 to
+  the loop l, which needs a list.`), the value still on its queue. Each was
+  taken for an empty list, without a word. The `out` of an `if_` or a `loop`
+  may send `None`, so one connected into `iter` can now stop a run. Going on
+  from the checkpoint of such a run would stop there again, so it is refused
+  in those words, and the run's record names the last step before the value was
+  sent (`resumableAtStep`).
+- An `if_` with a condition written in its call and a producer connected into
+  its `cond`, and a `loop` with a list and a producer into its `iter`, are
+  refused before the run: `p.Out cannot go into c.cond: c already has the
+  condition written in if_(...).`, with the two lines and what to do. Both were
+  used, the written value at a moment nothing in the graph says. The three
+  drawings show the error (code `two_sources`), and the sidecar's `connect`,
+  `checkConnection` and `updateNodeParameter` refuse to write it. `if_()` and
+  `if_(None)` have nothing written, and take a connection as before.
+- `if_()` and `loop()` need no argument. One that nothing is connected to does
+  nothing, and the run and the drawings warn of it. It was a `TypeError`.
+- A node given to `if_()` or `loop()` in place of one of its ports is refused
+  when the graph is built (`if_() is given the node 'p', not one of its ports:
+  give an output port (p.Out)`). `if_(p)` was always true.
+- `None` sent to an `if_`'s `cond` is false: the `else_` block runs. It was
+  taken off its queue and neither block ran. The `out` of a finished `loop`
+  sends `None`, so `if_(l.out)` runs `else_`; it always ran `then`.
+- A run of a workflow with a port given to `if_()` or `loop()` that an earlier
+  build of wfpy stopped is not resumed: the graph has a connection more, and
+  the refusal says that another build made it.
 - A run stopped at once is continued from its journal: `wfpy run
   --resume-from <run>` with no `--at-step` (`run(resume_from=<run folder>)`)
   of a run with no checkpoint keeps every firing whose journal line is
@@ -1526,6 +1554,26 @@ and Claude Code a turn as well.
   (code `inferred_action_reads_less`). Such a class still runs.
 
 ### Fixed
+- A condition given as a port was always true, and a loop given a port never
+  ran its body: `if_(p.Out)` took `then` whatever `p` sent, and
+  `loop(s.Out)` went through nothing, with no error. The port is now the
+  producer, as `docs/sidecar.md` says: `c = if_(p.Out)` is `c = if_()` with
+  `connect(p.Out, c.cond)`, and `l = loop(s.Out)` is `connect(s.Out, l.iter)`.
+  - Every drawing has the connection: `wfpy plan --format graph`, the
+    sidecar's, and that of a file that does not import.
+  - A port of a node of another workflow, or of none, is refused as
+    `connect()` refuses it.
+  - The sidecar's `deleteEdge` takes the port out of the call, and so does
+    `deleteNode` of its node, which left a name that no longer existed.
+    `connect` of the same two ports is refused as a second connection.
+  - `createIf`, `createLoop`, `wrapInIf` and `wrapInLoop` refuse an input
+    port, a node in place of its port, and a value no loop can go through.
+  - `if_` and `loop` imported by another name (`import if_ as branch`) are
+    drawn as such in the sidecar's graph, and a function of the project's own
+    named `loop` or `if_` is not.
+- A value whose truth or whose items cannot be read, sent to an `if_` or a
+  `loop`, stays on its queue when the run stops, and the run's record names
+  the construct.
 - **`wfpy run` and `wfpy plan` no longer run an older copy of a file.** A
   workflow, or a module it imports from the project, saved twice within a
   second with the same size (a digit changed, a name for another of its

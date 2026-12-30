@@ -131,7 +131,8 @@ def test_a_run_of_another_wfpy_is_told_so(
         "twice once, and names a node made without a name (in a comprehension, in a "
         "connect()) from its definition, and a node, an if_ or a loop by the name the "
         "statement that makes it binds it to, which a later second name does not change, "
-        "and gives a nested workflow's output port no queue of its own. "
+        "and gives a nested workflow's output port no queue of its own, and connects a "
+        "port given to if_() or loop(). "
         "If the source did not change, run the workflow "
         "again from its start: a resume, at a step too, takes the graph the run had. If it "
         "did, an action's code can change before a resume; its wiring cannot."
@@ -216,4 +217,4 @@ def test_a_run_records_the_scheme_of_its_graph(tmp_path: Path) -> None:
     run_dir = _failed_run(tmp_path)
     checkpoint = json.loads((run_dir / "run.wf-checkpoint.json").read_text())
     head = json.loads((run_dir / "run.wf-journal.jsonl").read_text().splitlines()[0])["header"]
-    assert checkpoint["graphScheme"] == head["graphScheme"] == GRAPH_SCHEME == 2
+    assert checkpoint["graphScheme"] == head["graphScheme"] == GRAPH_SCHEME == 3

@@ -939,19 +939,19 @@ OTHERS: dict[str, tuple[str, str, dict[str, Any], list[tuple[str, str]]]] = {
         "    match Make():\n        case x:\n            pass\n",
         "createIf",
         {"name": "c", "condition_expr": "x.Out"},
-        [],
+        [("x.Out", "1.cond")],
     ),
     "createLoop-of-a-capture": (
         "    match Make():\n        case x:\n            pass\n",
         "createLoop",
         {"name": "c", "iterable_expr": "x.Out"},
-        [],
+        [("x.Out", "1.iter")],
     ),
     "wrapInIf-of-a-capture": (
         "    match Make():\n        case x:\n            pass\n    zz = Take()\n",
         "wrapInIf",
         {"node_names": ["zz"], "condition_expr": "x.Out"},
-        [],
+        [("x.Out", "1.cond")],
     ),
     "wrapInIf-both-ends": (
         JOINED,
@@ -1080,13 +1080,13 @@ OTHERS: dict[str, tuple[str, str, dict[str, Any], list[tuple[str, str]]]] = {
         "    x: Make = Make()\n",
         "createIf",
         {"name": "c", "condition_expr": "x.Out"},
-        [],
+        [("x.Out", "1.cond")],
     ),
     "createLoop": (
         "    x: Make = Make()\n",
         "createLoop",
         {"name": "c", "iterable_expr": "x.Out"},
-        [],
+        [("x.Out", "1.iter")],
     ),
 }
 
