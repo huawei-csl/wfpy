@@ -218,6 +218,9 @@ class LineWriter:
         self._waiting: collections.deque[tuple[Callable[[], object], bool]] = collections.deque()
         #: Released by whoever leaves a write; held while there is none.
         self._more = _thread.allocate_lock()
+        #: When the write being made began (``time.monotonic``), for whoever
+        #: asks how long its reader holds it; None between two.
+        self.began: float | None = None
         self._more.acquire()
         _thread.start_new_thread(self._write_them, ())
 
@@ -230,10 +233,12 @@ class LineWriter:
                 continue
             if write is _no_more:
                 return
+            self.began = time.monotonic()
             try:
                 write()
             except Exception:  # noqa: BLE001 - a line does not stop the next
                 logger.warning("a line could not be written", exc_info=True)
+            self.began = None
 
     def put(self, write: Callable[[], object], *, replaces: bool = False) -> None:
         """Leave *write* to be made after those before it. One that

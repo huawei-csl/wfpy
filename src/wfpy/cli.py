@@ -21,6 +21,7 @@ import importlib
 import importlib.util
 import json
 import logging
+import math
 import os
 import shlex
 import signal
@@ -652,7 +653,9 @@ def _end_as_python_does() -> NoReturn:
     raise KeyboardInterrupt from None
 
 
-def _models_interrupted(*writes: Callable[[], object]) -> NoReturn:
+def _models_interrupted(
+    *writes: Callable[[], object], waiting: Callable[[float], object] | None = None
+) -> NoReturn:
     """End a `wfpy models` or `wfpy engines` command after a Ctrl-C as `wfpy
     run` ends after a first stop (`_interrupted`): *writes*, its last, made on
     threads this one waits for `_LAST_WRITES_S` at most, then the process
@@ -661,16 +664,45 @@ def _models_interrupted(*writes: Callable[[], object]) -> NoReturn:
     (`say_at_a_stop`) can hold one. Its model hosts are closed first, here: `atexit`, which
     closes them, is not reached otherwise, and a further Ctrl-C ends the
     process at once only when none is left, which a kill of wfpy could leave
-    stopped (`_interrupted_once`)."""
+    stopped (`_interrupted_once`). *waiting*, called beside the writes with
+    the time they are waited for until, says that they wait
+    (`_say_unread`)."""
     from wfpy._model_host_client import REGISTRY
 
     REGISTRY.close_all()
     _a_further_ctrl_c_ends_the_process()
     by = time.monotonic() + _LAST_WRITES_S
+    if waiting is not None:
+        writes += (functools.partial(waiting, by),)
     if last_writes(*writes, flush_stdout, flush_stderr, each_s=_LAST_WRITE_S, by=by):
         _end_as_python_does()
     within(LINE_WAIT_S, logging.shutdown)
     _end_by_sigint()
+
+
+#: How long the reader of a stopped pull's lines takes none of them before
+#: the person is told that it does not (`_say_unread`).
+_UNREAD_S = 2.0
+
+
+def _say_unread(writer: LineWriter, sent: list[bool], what: str, by: float) -> None:
+    """The one line, on stderr, of a stopped ``wfpy models pull --json-lines``
+    whose reader takes no line for `_UNREAD_S`: without it the command says
+    nothing until it ends at *by*. A slow reader, which takes one now and
+    then, is not said; nor is anything once the last line is *sent*."""
+    asked = time.monotonic()
+    while not sent and (now := time.monotonic()) < by:
+        if now - max(asked, writer.began or now) < _UNREAD_S:
+            time.sleep(0.05)
+            continue
+        left = math.ceil(by - now)
+        more = f"{left} more second{'s' if left != 1 else ''}"
+        line = (
+            f"wfpy: nothing reads the lines of this pull. {what} wfpy waits {more} for a "
+            "reader, then ends without sending the rest. Press Ctrl-C again to end it now."
+        )
+        say(line, file=sys.stderr, flush=True)
+        return
 
 
 #: Past the longest a kill of a host's process group takes to be sent and to
@@ -1048,11 +1080,31 @@ def cmd_connectors(args: argparse.Namespace) -> None:
     print(f"user file: {user_file()}" + (f"  workspace file: {workspace_file(root)}" if root else ""))
 
 
-@_interrupted_once()
 def cmd_engines(args: argparse.Namespace) -> None:
     """`wfpy engines list|new|check`: what runs the models of a project's
     ``local`` agents, and the tools of whoever writes one (docs/engines.md).
-    A Ctrl-C ends it as it ends a `wfpy models` command."""
+    A Ctrl-C ends each as it ends a `wfpy models` command."""
+    with _interrupted_once():
+        _until_a_ctrl_c(lambda: _engines_command(args), args.engines_command)
+
+
+def _until_a_ctrl_c(command: Callable[[], None], what: str) -> None:
+    """*command*, and what it printed flushed here, not by the interpreter's
+    exit, so that a Ctrl-C ends that wait too: it ends the process as
+    `_models_interrupted` does, with a line that says *what* was stopped."""
+    try:
+        try:
+            command()
+        except SystemExit:
+            flush_stdout()
+            raise
+        flush_stdout()
+    except KeyboardInterrupt:
+        line = f"interrupted: the {what} was stopped"
+        _models_interrupted(flush_stdout, lambda: print(line, file=sys.stderr, flush=True))
+
+
+def _engines_command(args: argparse.Namespace) -> None:
     import json as _json
 
     from wfpy import _engine_check, _engine_tools
@@ -1095,8 +1147,7 @@ def cmd_engines(args: argparse.Namespace) -> None:
         if sigterm:
             print("The check was ended by a SIGTERM.", file=sys.stderr)
             sys.exit(128 + sigterm[0])
-        line = f"interrupted: the {command} was stopped"
-        _models_interrupted(flush_stdout, lambda: print(line, file=sys.stderr, flush=True))
+        raise
     except (_engine_check.NotFound, _engine_tools.NotMade, SettingRefused) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         sys.exit(1)
@@ -1119,19 +1170,8 @@ def cmd_models(args: argparse.Namespace) -> None:
         command = {"needed": _models_needed, "search": _models_hub, "inspect": _models_hub}.get(
             args.models_command, _models_list
         )
-        try:
-            try:
-                command(args)
-            except SystemExit:
-                flush_stdout()
-                raise
-            # Here, not by the interpreter's exit: a Ctrl-C ends this wait.
-            flush_stdout()
-        except KeyboardInterrupt:
-            checks = args.models_command == "needed" or getattr(args, "check", False)
-            what = "check" if checks else args.models_command
-            line = f"interrupted: the {what} was stopped"
-            _models_interrupted(flush_stdout, lambda: print(line, file=sys.stderr, flush=True))
+        checks = args.models_command == "needed" or getattr(args, "check", False)
+        _until_a_ctrl_c(lambda: command(args), "check" if checks else args.models_command)
 
 
 def _models_list(args: argparse.Namespace) -> None:
@@ -1289,12 +1329,13 @@ def _models_needed(args: argparse.Namespace) -> None:
     left = _models_needed.look_here(needed, only_held_back=False)
     if left:
         # One count of runs for the rest: its hosts are started once, and
-        # end with it (`_models_interrupted` closes them after a Ctrl-C).
-        REGISTRY.run_started()
+        # end with it, before any wait for a reader of the check's lines
+        # (`_models_interrupted` closes them after a Ctrl-C).
         with _lines_beside() as lines:
+            REGISTRY.run_started()
             say_line = functools.partial(_on_stderr, lines)
             _models_needed.ask_hosts(needed, left, sizes=args.sizes, say_line=say_line)
-        REGISTRY.run_finished()
+            REGISTRY.run_finished()
     if not args.sizes:
         _models_needed.hub_not_asked(needed)
     status = 0 if needed.starts_run() else 1
@@ -1590,7 +1631,14 @@ def _pull(args: argparse.Namespace, writer: LineWriter) -> None:
             _models_interrupted(lambda: writer.make(end_status_line), say_stopped)
         said = lines
         said.stopping = True
-        _models_interrupted(lambda: writer.make(lambda: said.stopped(_kept_on_disk(where))))
+        sent: list[bool] = []
+
+        def end_line() -> None:
+            writer.make(lambda: said.stopped(_kept_on_disk(where)))
+            sent.append(True)
+
+        what = "The pull had ended." if ended else "The pull is stopped."
+        _models_interrupted(end_line, waiting=functools.partial(_say_unread, writer, sent, what))
 
 
 #: ``wfpy models pull NAME --host H`` of a model: the code and the message.
@@ -1769,18 +1817,15 @@ def _placed_checked(table: Any, workspace: str) -> dict[str, Any]:
         host = resolve(types.SimpleNamespace(model=table.name), {"source_path": workspace}).host
     except ValueError as exc:
         return {"state": "unchecked", "ready": False, "cached": None, "reason": str(exc)}
-    REGISTRY.run_started()
-    try:
-        with _lines_beside() as lines:
+    with _lines_beside() as lines:
+        say_line = functools.partial(_on_stderr, lines)
+        REGISTRY.run_started()
+        try:
             return placed_checked(
-                table,
-                host,
-                Generations(),
-                prefix=table.name,
-                say_line=functools.partial(_on_stderr, lines),
+                table, host, Generations(), prefix=table.name, say_line=say_line
             )
-    finally:
-        REGISTRY.run_finished()
+        finally:
+            REGISTRY.run_finished()
 
 
 def _model_check(row: dict[str, Any], workspace: str) -> dict[str, Any]:

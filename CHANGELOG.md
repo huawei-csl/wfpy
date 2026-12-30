@@ -1422,10 +1422,13 @@ and Claude Code a turn as well.
   does, and the progress lines that wait for a reader are one, the last.
   One Ctrl-C stops the download, keeps what it had as after any stop, says
   so on the stream that is read, and gives up within 5 seconds the line
-  that nobody reads. The other `wfpy models` commands end the same way,
-  also when the Ctrl-C comes while they print what they found. A second
-  Ctrl-C now ends at once a model host that does not close, which took 10
-  seconds.
+  that nobody reads. With `--json-lines`, where that line was all the stop
+  said, a line on stderr now says after 2 seconds that nothing reads the
+  lines, and when the pull ends. The other `wfpy models` commands and `wfpy
+  engines` end the same way, also when the Ctrl-C comes while they print
+  what they found, and how far a check of files placed by hand is holds
+  back no model host. A second Ctrl-C now ends at once a model host that
+  does not close, which took 10 seconds.
 - `wfpy models pull` into a pipe or a file: its lines came all together at
   its end. Each now comes as it is said.
 - On Python 3.10, how far a download is was cut to one character on a

@@ -53,6 +53,12 @@ stub_python = diffusers_tests.stub_python
 #: What a bound is given beside its own length, for a machine whose
 #: processors are all taken: the bound itself is the code's.
 _LOADED_S = 4.0
+#: What a pull whose lines nobody reads says of it, once, after its stop.
+_UNREAD = re.compile(
+    r"wfpy: nothing reads the lines of this pull\. The pull (is stopped|had ended)\. wfpy waits "
+    r"[1-3] more seconds? for a reader, then ends without sending the rest\. Press Ctrl-C again "
+    r"to end it now\.\n"
+)
 #: How long the end of a host and its download takes at most here: neither
 #: is stuck.
 _HOST_END_S = 3.0
@@ -62,7 +68,8 @@ _FILLER = b"."
 #: The command, with its terminal its own where it has one, and what a row
 #: waits for before it goes on written to a file: each rewrite of the status
 #: line as it begins and returns, the main thread's wait for the last line
-#: of a pull, and its write of what stdout holds.
+#: of a pull, its write of what stdout holds, and each Ctrl-C as wfpy's
+#: handler has it.
 _COMMAND = """
 import faulthandler, fcntl, os, signal, sys, termios, time
 signal.signal(signal.SIGINT, signal.default_int_handler)
@@ -74,6 +81,23 @@ from wfpy import _generation_runtime, _stdio_runtime, cli
 from wfpy._model_host_client import ModelHost
 
 marks, argv = sys.argv[1], sys.argv[2:]
+
+set_to, handler = signal.signal, signal.getsignal
+
+def noted(by):
+    if not callable(by) or by is signal.default_int_handler:
+        return by
+    def _noted(signum, frame):
+        with open(marks + "/ctrl-c", "a") as fp:
+            fp.write("!")
+        return by(signum, frame)
+    _noted.by = by
+    return _noted
+
+signal.signal = lambda signum, by: set_to(signum, noted(by))
+signal.getsignal = lambda signum: getattr(handler(signum), "by", handler(signum))
+for bound in ("_UNREAD_S", "_LAST_WRITES_S"):
+    setattr(cli, bound, float(os.environ.get("TEST" + bound, getattr(cli, bound))))
 
 def marked(name, call):
     def _marked(*args):
@@ -105,7 +129,7 @@ if os.environ.get("STOPPED_AT_ITS_CLOSE"):
         close(host)
 
     ModelHost.close = marked("close", stopped_and_closed)
-sys.argv = ["wfpy", "models", *argv]
+sys.argv = ["wfpy", *argv]
 cli.main()
 """
 
@@ -163,8 +187,8 @@ class _Pipe:
 
 
 class _Command:
-    """``wfpy models ...`` in a child process, the streams named in
-    *stalled* held back."""
+    """``wfpy models ...`` (or *of* another command) in a child process, the
+    streams named in *stalled* held back."""
 
     started: list[_Command] = []
 
@@ -173,6 +197,7 @@ class _Command:
         tmp_path: Path,
         source: str,
         *argv: str,
+        of: str = "models",
         stalled: tuple[str, ...] = (),
         terminal: int | None = None,
         more: dict[str, str] | None = None,
@@ -189,7 +214,7 @@ class _Command:
             env["TERM"] = "xterm"
         given = (self.out.given, self.err.given) if terminal is None else (terminal, terminal)
         self.proc = subprocess.Popen(
-            [sys.executable, str(script), str(self.marks), *argv],
+            [sys.executable, str(script), str(self.marks), of, *argv],
             cwd=str(Path(source).parent),
             stdin=subprocess.DEVNULL if terminal is None else terminal,
             stdout=given[0],
@@ -233,7 +258,17 @@ class _Command:
         return self.pids
 
     def ctrl_c(self) -> None:
-        self.proc.send_signal(signal.SIGINT)  # nothing where it has ended
+        """One more, and until its handler has it: of two that come before
+        the main thread runs again, as on a loaded machine, Python calls the
+        handler for one alone. Nothing where the command has ended."""
+        noted = self.marks / "ctrl-c"
+        had = noted.stat().st_size if noted.exists() else 0
+        self.proc.send_signal(signal.SIGINT)
+        deadline = time.monotonic() + 30
+        while self.proc.poll() is None and not (noted.exists() and noted.stat().st_size > had):
+            assert time.monotonic() < deadline, "the Ctrl-C reached no handler"
+            time.sleep(0.005)
+        assert noted.exists(), "the first Ctrl-C was Python's own to handle"
 
     def ended_by_sigint(self, seconds: float) -> None:
         """Within *seconds*, its host and download gone too."""
@@ -332,6 +367,12 @@ def test_a_ctrl_c_ends_a_pull_whose_reader_stopped_reading(
         elif name == "stderr" and not how and presses == 1:
             assert "interrupted: the download was stopped" in said, said
             assert re.search(r"with .* of 1 file in flight", said), said
+        elif name == "stderr" and how and presses == 1:
+            # The person is told why it does not end yet.
+            line = _UNREAD.fullmatch(said)
+            assert line is not None and line[1] == "is stopped", said
+        elif name == "stderr" and how:
+            assert said == "", said  # a stop that waits no longer
 
 
 @pytest.mark.parametrize("how", [(), ("--json-lines",)], ids=["lines", "json-lines"])
@@ -339,12 +380,20 @@ def test_a_reader_that_reads_on_has_every_line_of_a_stopped_pull(
     tmp_path: Path, stub_python: str, how: tuple[str, ...]
 ) -> None:
     """Within the bound of the last writes: in their order, the stop's line
-    last, and Python's own end."""
-    command = _pull(tmp_path, stub_python, *how, stalled=("stdout",), WFPY_STUB_DOWNLOAD_S=20)
+    last, and Python's own end, as soon as they are read. One that is slow,
+    but reads, is not said to take nothing."""
+    command = _pull(
+        tmp_path,
+        stub_python,
+        *how,
+        stalled=("stdout",),
+        more={"TEST_UNREAD_S": "30", "TEST_LAST_WRITES_S": "60"},
+        WFPY_STUB_DOWNLOAD_S=20,
+    )
     _in_flight(tmp_path, command)
     command.host_and_download()
     command.ctrl_c()
-    assert _gone_within(command.pids, 30)
+    command.until_held("make")
     command.out.read()
     command.ended_by_sigint(cli._LAST_WRITES_S + _LOADED_S)
     said = command.out.whole()
@@ -353,6 +402,7 @@ def test_a_reader_that_reads_on_has_every_line_of_a_stopped_pull(
         assert "interrupted: the download was stopped" in command.err.whole()
         return
     events = _events(said)
+    assert command.err.whole() == ""
     assert events[0]["event"] == "start" and events[-1]["outcome"] == "stopped", events
     assert events[-1]["bytesKept"] == sum(_wfpy_partials(tmp_path, "org/vega").values())
 
@@ -404,9 +454,10 @@ def test_a_reader_that_stopped_reading_does_not_hold_the_download(
     assert events[2]["outcome"] == "done" and events[2]["files"] == 9, events
 
 
+@pytest.mark.parametrize("reads_on", [False, True], ids=["not read", "read on"])
 @pytest.mark.parametrize("how", [(), ("--json-lines",)], ids=["lines", "json-lines"])
 def test_a_ctrl_c_ends_a_pull_whose_last_line_nobody_reads(
-    tmp_path: Path, stub_python: str, how: tuple[str, ...]
+    tmp_path: Path, stub_python: str, how: tuple[str, ...], reads_on: bool
 ) -> None:
     """The download has ended and its last line waits for its reader. The
     lines of JSON have one ``end`` whatever comes after it, for a reader
@@ -414,17 +465,20 @@ def test_a_ctrl_c_ends_a_pull_whose_last_line_nobody_reads(
     command = _pull(tmp_path, stub_python, *how, stalled=("stdout",))
     command.until_held("make")
     command.ctrl_c()
-    if how:
+    if reads_on:
         command.out.read()
     command.ended_by_sigint(cli._LAST_WRITES_S + _LOADED_S)
     assert not _no_whole_weights(tmp_path, "org/vega")
-    err = command.err.whole()
-    if how:
-        events = _events(command.out.whole())
+    err, out = command.err.whole(), command.out.whole()
+    if not how:
+        assert err == "interrupted: the pull had ended, and nothing of it was stopped\n"
+    elif reads_on:
+        events = _events(out)
         assert [e.get("outcome") for e in events if e["event"] == "end"] == ["done"], events
         assert events[-1]["event"] == "end" and err == "", err
     else:
-        assert err == "interrupted: the pull had ended, and nothing of it was stopped\n"
+        line = _UNREAD.fullmatch(err)
+        assert line is not None and line[1] == "had ended" and out == "", err
 
 
 def test_a_pull_whose_reader_is_gone_stops_with_nobody_reading_stderr(
@@ -446,16 +500,26 @@ def test_a_pull_whose_reader_is_gone_stops_with_nobody_reading_stderr(
 
 @pytest.mark.parametrize("presses", [1, 4])
 @pytest.mark.parametrize("stalled", [("stdout",), ("stderr",), ("stdout", "stderr")], ids="+".join)
+@pytest.mark.parametrize(
+    ("of", "argv"),
+    [("models", ["list", "--check"]), ("engines", ["check", "fake", "--real", "--json"])],
+    ids=["models", "engines"],
+)
 def test_a_ctrl_c_ends_a_check_whose_reader_stopped_reading(
-    tmp_path: Path, stub_python: str, stalled: tuple[str, ...], presses: int
+    tmp_path: Path,
+    stub_python: str,
+    of: str,
+    argv: list[str],
+    stalled: tuple[str, ...],
+    presses: int,
 ) -> None:
-    """``models list --check`` while it waits for its host."""
+    """While it waits for its host."""
     _publish(tmp_path, "org/vega")
     slow = tmp_path / "slow-python"
     slow.write_text(f'#!/bin/sh\nsleep 5\nexec {stub_python} "$@"\n')
     slow.chmod(0o755)
     source = _project(tmp_path, str(slow), _VEGA)
-    command = _Command(tmp_path, source, "list", "--check", stalled=stalled)
+    command = _Command(tmp_path, source, *argv, of=of, stalled=stalled)
     command.pids = _children_within(command.proc.pid, 60)
     assert command.pids
     for _ in range(presses):
@@ -466,14 +530,21 @@ def test_a_ctrl_c_ends_a_check_whose_reader_stopped_reading(
         assert command.err.whole() == "interrupted: the check was stopped\n"
 
 
-def test_a_ctrl_c_ends_a_list_nobody_reads(tmp_path: Path, stub_python: str) -> None:
+@pytest.mark.parametrize(
+    ("of", "argv", "stopped"),
+    [("models", ["list", "--check"], "check"), ("engines", ["list"], "list")],
+    ids=["models", "engines"],
+)
+def test_a_ctrl_c_ends_a_list_nobody_reads(
+    tmp_path: Path, stub_python: str, of: str, argv: list[str], stopped: str
+) -> None:
     """The check has ended, and the main thread writes the list itself."""
     source = _project(tmp_path, stub_python, '[models.sketch]\nengine = "fake"\n')
-    command = _Command(tmp_path, source, "list", "--check", stalled=("stdout",))
+    command = _Command(tmp_path, source, *argv, of=of, stalled=("stdout",))
     command.until_held("flush")
     command.ctrl_c()
     command.ended_by_sigint(cli._LAST_WRITES_S + _LOADED_S)
-    assert command.err.whole() == "interrupted: the check was stopped\n"
+    assert command.err.whole() == f"interrupted: the {stopped} was stopped\n"
 
 
 @pytest.mark.parametrize("held", ["ctrl-s", "not read"])
@@ -529,9 +600,15 @@ def test_a_ctrl_c_typed_on_a_terminal_held_by_ctrl_s_shows_the_stop(
 
 
 def test_a_stopped_pull_whose_reader_goes_away_ends(tmp_path: Path, stub_python: str) -> None:
-    """While the stop's last lines wait for it: it stopped nothing."""
+    """While the stop's last lines wait for it: it stopped nothing, and it is
+    not waited for."""
     command = _pull(
-        tmp_path, stub_python, "--json-lines", stalled=("stdout",), WFPY_STUB_DOWNLOAD_S=20
+        tmp_path,
+        stub_python,
+        "--json-lines",
+        stalled=("stdout",),
+        more={"TEST_UNREAD_S": "4"},
+        WFPY_STUB_DOWNLOAD_S=20,
     )
     _in_flight(tmp_path, command)
     command.host_and_download()
@@ -620,6 +697,32 @@ def test_a_command_that_loses_its_interrupt_is_ended_by_the_next_ones(tmp_path: 
     finally:
         proc.kill()
         proc.wait(10)
+
+
+@pytest.mark.parametrize("reader", ["slow", "held", "nothing to write"])
+def test_only_a_line_held_for_the_whole_bound_is_said_not_to_be_read(
+    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch, reader: str
+) -> None:
+    """A reader that takes a line now and then is not said to take none,
+    however long they take together; nor is one that had every line there
+    was, while the last is not made yet."""
+    monkeypatch.setattr(cli, "_UNREAD_S", 1.0)
+    writer, sent, go = _stdio_runtime.LineWriter(), [], threading.Event()
+    began = time.monotonic()
+    if reader == "nothing to write":
+        writer.make(lambda: None)
+    else:
+        for _ in range(20):
+            writer.put(lambda: go.wait(0.1 if reader == "slow" else 30))
+        writer.put(lambda: sent.append(True))
+    cli._say_unread(writer, sent, "The pull is stopped.", by=began + 2.9)
+    said, took = capsys.readouterr().err, time.monotonic() - began
+    go.set()
+    writer.close()
+    if reader == "held":
+        assert _UNREAD.fullmatch(said) and took >= 1.0, said
+    else:
+        assert said == "" and took >= 1.9
 
 
 def test_a_line_writer_makes_each_write_in_its_order(caplog: pytest.LogCaptureFixture) -> None:
