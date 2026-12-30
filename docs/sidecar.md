@@ -213,7 +213,7 @@ A direction written by a name (`direction=OUT`) is stated, and this reading
 does not follow the name: the port is drawn by its name, no warning is given
 for it, and no connection is refused for it.
 
-Two wiring mistakes the runtime warns of when the graph is built are said on
+Three wiring mistakes the runtime warns of when the graph is built are said on
 the node too, in the runtime's words and at the later `connect()`: a producer
 connected into an input port after another (code `second_producer`, on the
 node of the input, an `if_`'s `cond` and a `loop`'s `iter` included; not for a
@@ -222,6 +222,9 @@ viewer, which reads every producer), and a
 the node the connection goes into, or on its producer when it goes into an
 output of the workflow). The second of two such `connect()` calls is one edge
 with the first, here and at run time: the graph has one edge for the pair.
+A third is said in the same way: a `connect()` out of an input port of a class
+whose `action` wfpy infers (code `nothing_carried`, on that node), since the
+action gives its value to the output ports alone.
 Only what the source shows is said: nothing is said of a `connect()` inside
 a helper function, which the runtime warns of.
 
@@ -315,8 +318,11 @@ bases or one from another package, or one that another line changes; and nothing
 of an action whose keys are written by a name.
 
 The codes of a graph's warnings: `port_without_direction`, `second_producer`,
-`duplicate_connection`, `name_withheld`, `block_not_read`, `type_not_read`,
-`end_not_read`, `action_key`. The codes of its errors: `syntax_error`,
+`duplicate_connection`, `nothing_carried`, `name_withheld`, `block_not_read`,
+`type_not_read`, `end_not_read`, `action_key`, and, for a class whose `action`
+wfpy infers, `inferred_action_without_output` (what it returns goes nowhere) and
+`inferred_action_reads_less` (it has fewer parameters than the class has inputs,
+so it never reads some of them). The codes of its errors: `syntax_error`,
 `port_name_shared`, `node_not_port`, `not_a_port`.
 
 A nested workflow's node says the `*args` and `**kwargs` its body ran with in
@@ -753,9 +759,11 @@ too: `{in.In}` and `{out.Out}` in a tool's `cmd` and `args`, as in the templates
 of a generation agent, `{input_In}` in the `args` of an agent's
 `output_validators`, and `In` in the `inputs` of a `@viewer` or a
 `@streamblocks`. Where the file computes a part of these (a name, a call, an
-f-string), its value is followed through the files of the project. The rename is
-refused (`port_used_by_name`, with the `line`, and the `file` where it is
-another) where that part names the port, or where wfpy cannot tell.
+f-string), its value is followed through the files of the project, a list that a
+loop, a `with` or a function fills among them. The rename is refused
+(`port_used_by_name`, with the `line` that names the port or is not read, and the
+`file` where it is another) where that part names the port, or where wfpy cannot
+tell.
 
 `deleteEntityPort` (`{"entityType": "TaskA", "portName": "Out"}`) takes the port
 out of its agent's `mock_outputs`, out of the `ports` of its `output_validators`

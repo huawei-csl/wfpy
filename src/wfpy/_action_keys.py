@@ -318,9 +318,7 @@ def told_whole(index: Any, definition: Any) -> bool:
     decorator that is not wfpy's, of a metaclass, or of a base that changes
     its subclasses, or that is not followed, may have others."""
     read = _static_actions(index, definition)
-    return read is not None and all(
-        _told_whole(index.tree(file), klass) for file, klass in read[0]
-    )
+    return read is not None and all(_told_whole(index.tree(file), klass) for file, klass in read[0])
 
 
 def _told_whole(tree: ast.Module, klass: ast.ClassDef) -> bool:

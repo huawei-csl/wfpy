@@ -1099,7 +1099,8 @@ def cmd_models(args: argparse.Namespace) -> None:
                 print(f"{'':<47} {line}".rstrip())
         elif "state" in row:
             said = _CHECK_SAID[row["state"]]
-            print(f"{'':<47} {said}" + (f": {row['reason']}" if row["reason"] else ""))
+            reason = str(row["reason"]).replace("\n", "\n" + " " * 48)
+            print(f"{'':<47} {said}" + (f": {reason}" if reason else ""))
         for line in row.get("fix") or []:
             print(f"{'':<47} {line}")
         from wfpy._models_needed import refusal_lines
@@ -1414,6 +1415,8 @@ def _models_hub(args: argparse.Namespace) -> None:
     except Exception as exc:
         own = isinstance(exc, _hub_models.HubQuestionRefused)
         told = str(exc) if own else told_to_the_person(exc)
+        # What its host has not is said in wfpy's words too.
+        own = own or getattr(exc, "code", None) == "engine-missing"
         if told is None:
             raise
         # The hub's words in it (an error of the hub's, a file's name) through
@@ -1574,7 +1577,7 @@ def _kept_on_disk(where: dict[str, Any]) -> tuple[int, int] | None:
     count, read from its note in the cache once the download has ended (a
     stop waits for its end), or, of files an engine lists, from their store
     (``look``); None where no download began or no note says."""
-    from wfpy import _model_host
+    from wfpy._models_needed import driver_here
 
     if not where.get("cache") or not where.get("model"):
         return None
@@ -1583,10 +1586,11 @@ def _kept_on_disk(where: dict[str, Any]) -> tuple[int, int] | None:
         return int(found["bytesKept"]), int(found["partialsKept"])
     cache = str(where["cache"])
     asked = {key: where.get(key) for key in ("model", "kind", "weightName")}
-    notes = _model_host._pull_notes(cache, asked, any_revision=True)
-    if not notes:
+    driver = driver_here()
+    notes = driver and driver._pull_notes(cache, asked, any_revision=True)
+    if not driver or not notes:
         return None
-    sizes = [_model_host._size_of(p["path"]) for p in _model_host._notes_partials(cache, notes)]
+    sizes = [driver._size_of(p["path"]) for p in driver._notes_partials(cache, notes)]
     return sum(sizes), sum(1 for n in sizes if n)
 
 
@@ -1711,7 +1715,7 @@ def _model_check(row: dict[str, Any], workspace: str, looking: Any) -> dict[str,
             looking.entry(None)
             found.update(_placed_checked(table, workspace))
         return found or said("ready", str(nothing_to_pull(table)), True)
-    from wfpy._model_host import folder_refusals
+    from wfpy._models_needed import driver_here
 
     # The states of a host's answer (`_models_needed.asked`), as `wfpy
     # models needed` says them too; and what the load would refuse before
@@ -1726,7 +1730,8 @@ def _model_check(row: dict[str, Any], workspace: str, looking: Any) -> dict[str,
         if not folder.is_dir():
             return said("not-cached", "a folder that does not exist", False)
         found = said("ready", "a folder, loaded where it is", True)
-        refused = folder_refusals(str(folder), asks, str(row["name"]))
+        driver = driver_here()
+        refused = driver and driver.folder_refusals(str(folder), asks, str(row["name"]))
         if refused is None:
             # A class of it calls a package unguarded: its host's
             # interpreter says whether it has it.

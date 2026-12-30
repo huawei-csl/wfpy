@@ -41,6 +41,7 @@ from wfpy._drawable_source import (
     mark_faults,
     syntax_fault,
 )
+from wfpy._dropped_values import nothing_carried_notice
 from wfpy._source_bytes import SourceError, SourceFile, lenient_text, read_source
 from wfpy._source_repair import SourceFault
 from wfpy.graph import (
@@ -2350,14 +2351,18 @@ def _wiring_notices(
     *,
     second_producers: bool,
     unknown: set[str] = frozenset(),  # type: ignore[assignment]
+    given_out: dict[str, tuple[str, list[str]]] | None = None,
+    of_class: str = "",
 ) -> list[dict[str, Any]]:
     """The warnings of node ``node_id`` of a static graph, in the order the
     source writes its edges, in the runtime's words
     (`graph.warn_wiring_mistakes`), each at the later `connect()`: a
     `connect()` of two ports already joined, on the node it goes into (on its
-    producer when it goes into a boundary output), and, with
-    ``second_producers``, each producer connected into one of its input
-    ports after another.
+    producer when it goes into a boundary output), with
+    ``second_producers`` each producer connected into one of its input ports
+    after another, and each one out of an input port of it that carries
+    nothing (``given_out``, of a node of class ``of_class``, as
+    `_dropped_values.static_inputs_given_out` reads them).
 
     Only what the source shows is said. An edge on a name bound to more than
     one node (``unknown``) is left out, as a node the runtime knows by an
@@ -2404,6 +2409,13 @@ def _wiring_notices(
                     )
                 )
             continue
+        out_of = str(source.get("port", "")) if source.get("nodeId") == node_id else ""
+        if given_out and source.get("kind") == "node" and out_of in given_out:
+            port, outputs = given_out[out_of]
+            message = nothing_carried_notice(pair[0], port, pair[1], of_class, outputs)
+            notices.append(
+                placed({"severity": "warning", "code": "nothing_carried", "message": message}, edge)
+            )
         if not second_producers or target.get("kind") != "node" or target.get("nodeId") != node_id:
             continue
         port_name = str(target.get("port", ""))
@@ -5283,8 +5295,8 @@ class RewriteEngine:
             return _Makings(common)
         if given in written:
             return _Makings()
-        told = {} if unread or unmade else {ref: (words[0], lines[ref]) for ref, words in held.items()}
-        return _Makings([], unmade, unread, told, not makings)
+        otherwise = {ref: (words[0], lines[ref]) for ref, words in held.items()}
+        return _Makings([], unmade, unread, {} if unread or unmade else otherwise, not makings)
 
     def _port_not_read(
         self, workflow: str | None, given: str, side: str, written: str, shown: bool, did: str
@@ -7097,34 +7109,32 @@ class RewriteEngine:
                             },
                         }
                     )
+            given_out: dict[str, tuple[str, list[str]]] = {}
             if defined[ref] is not None:
                 # The runtime warns of a class whose inferred action drops
-                # what it returns when the class is made
+                # what it returns, or reads not every input, when it is made
                 # (`_dropped_values.say_of_the_class`): the same words here.
-                from wfpy._dropped_values import static_inferred_action
+                from wfpy._dropped_values import static_inferred_action, static_inputs_given_out
 
-                dropped = static_inferred_action(
-                    index, defined[ref][1], defined[ref][0], declared_by_ref[ref]
+                about = (index, defined[ref][1], defined[ref][0], declared_by_ref[ref])
+                at = str(Path(defined[ref][1].file).resolve())
+                notices.extend(
+                    {
+                        "severity": "warning",
+                        "code": code,
+                        "message": message,
+                        "location": {"file": self.file_path if at == here else at, "line": line},
+                    }
+                    for code, message, line in static_inferred_action(*about)
                 )
-                if dropped is not None:
-                    at = str(Path(defined[ref][1].file).resolve())
-                    notices.append(
-                        {
-                            "severity": "warning",
-                            "code": "inferred_action_without_output",
-                            "message": dropped[0],
-                            "location": {
-                                "file": self.file_path if at == here else at,
-                                "line": dropped[1],
-                            },
-                        }
-                    )
+                given_out = static_inputs_given_out(*about)
             # The runtime warns of a producer connected into an input port
-            # after another, and of two ports joined twice
-            # (`graph.warn_wiring_mistakes`), when the graph is built; nothing
-            # is run here, so the graph says it on the node, in the runtime's
-            # words and at the later `connect()`. A second producer only of a
-            # node whose kind is known: a viewer reads them all.
+            # after another, of two ports joined twice, and of a connection
+            # that carries nothing (`graph.warn_wiring_mistakes`), when the
+            # graph is built; nothing is run here, so the graph says it on the
+            # node, in the runtime's words and at the later `connect()`. A
+            # second producer only of a node whose kind is known: a viewer
+            # reads them all.
             control_node = any(entry.get("control") for entry in declared_by_ref[ref])
             notices.extend(
                 _wiring_notices(
@@ -7133,6 +7143,8 @@ class RewriteEngine:
                     second_producers=control_node
                     or (defined[ref] is not None and defined[ref][0] not in READS_EVERY_PRODUCER),
                     unknown=unknown,
+                    given_out=given_out,
+                    of_class=defined[ref][1].name if defined[ref] is not None else "",
                 )
             )
             node["ports"] = ports
