@@ -1123,7 +1123,7 @@ def _with_nothing_in_its_closure() -> Any:
         (lambda self, a, b: not b, {0}),
         (lambda self, a, b: a is b, set()),
         (lambda self, a, b, more=1: True, {0, 1, 2}),
-        (lambda self, a, b: self.a or self.of(b=1), {0}),
+        (lambda self, a, b: self.a or self.of(b), {0}),
         (lambda self, a, b: self.mode in ("not a one", "bb"), {1}),
         (lambda self, a, b: self.mode in {"not a one", "bb"}, {1}),
         (lambda self, a, b: any(f"{one} b" for one in self.all), {0}),
