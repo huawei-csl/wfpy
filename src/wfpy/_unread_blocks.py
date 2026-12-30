@@ -37,7 +37,7 @@ from __future__ import annotations
 import ast
 import builtins
 import sys
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -52,6 +52,10 @@ END_NOT_READ = "end_not_read"
 # (the first is the code of `partial`, which replays the body).
 NODE_NOT_PORT = "node_not_port"
 NOT_A_PORT = "not_a_port"
+# A `loop()` given a value it cannot go through (`loop(5)`).
+NOT_ITERABLE = "not_iterable"
+# An `if_` or a `loop` with a value written in its call and a connection.
+TWO_SOURCES = "two_sources"
 # What a call may write when what it is bound to is not known.
 _UNKNOWN = "unknown"
 
@@ -240,10 +244,7 @@ class Reader:
         `held_by` every name that has held that node and `current` those that
         do; `lines` a line of each function whose names they are, the one
         with the `connect()` first."""
-        from wfpy._action_keys import _static_actions, _told_whole
         from wfpy._agent_source import wfpy_name
-        from wfpy._project_index import declared_as, declared_ports, reads_every_port
-        from wfpy.graph import no_port_message, node_not_port_message
 
         tree = self.index.tree(self.file)
         if tree is None:
@@ -262,6 +263,93 @@ class Reader:
         written_out = _no_port_written_out(role, text)
         if written_out is not None:
             return NOT_A_PORT, written_out
+        return self._node_for_a_port(tree, frames, role, text, ref, held_by, current)
+
+    def refused_given(
+        self,
+        control: str,
+        text: str,
+        ref: str | None,
+        held_by: set[str],
+        current: set[str],
+        lines: list[int],
+    ) -> tuple[str, str] | None:
+        """The code and the words of a run's refusal of what an `if_` or a
+        `loop` (``control``: `if`, `loop`) is given, ``text``, whatever the
+        run does: a node, given for one of its ports, or for a `loop` a value
+        written out that it cannot go through; None where only a run can say,
+        and for what a run takes. The rest as in `refused_end`."""
+        from wfpy.graph import given_node_message, not_a_list_message
+
+        # The value first: most calls are given one a run takes, and whether
+        # every run comes to the call is a walk of the whole body.
+        value = None
+        if ref is None:
+            if control == "if":
+                return None
+            try:
+                value = ast.literal_eval(text)
+            except (ValueError, TypeError, SyntaxError, MemoryError, RecursionError):
+                return None
+            if value is None or hasattr(type(value), "__iter__"):
+                return None
+        tree = self.index.tree(self.file)
+        functions = [_function_at(tree, line) for line in lines] if tree is not None else []
+        frames = [function for function in functions if function is not None]
+        if tree is None or not frames or len(frames) < len(functions):
+            return None
+        if not all(_every_run_comes_to(frame, line) for frame, line in zip(frames, lines)):
+            return None
+        call = "if_()" if control == "if" else "loop()"
+        at = {"file": self.file, "line": lines[0]}
+        if ref is None:
+            return NOT_ITERABLE, not_a_list_message(value, at)
+        return self._node_for_a_port(
+            tree, frames, "source", text, ref, held_by, current,
+            lambda node, ports: given_node_message(call, node, ports, at),
+        )  # fmt: skip
+
+    def every_run_comes_to(self, workflow: int | None, lines: list[int]) -> bool:
+        """Whether every run of the function whose `def` is at line
+        ``workflow`` comes to each of ``lines``, which are lines of its own and
+        no other function's, with a `connect` that is wfpy's."""
+        tree = self.index.tree(self.file)
+        bound = self.index.binding(self.file, "connect")
+        function = _function_at(tree, workflow) if tree is not None and workflow else None
+        return (
+            tree is not None
+            and function is not None
+            and (bound is None or (isinstance(bound, External) and "wfpy" in bound.module))
+            and not _times_bound(function, "connect")
+            and all(
+                _function_at(tree, line) is function and _every_run_comes_to(function, line)
+                for line in lines
+            )
+        )
+
+    def _node_for_a_port(
+        self,
+        tree: ast.Module,
+        frames: list[ast.AST],
+        role: str,
+        text: str,
+        ref: str | None,
+        held_by: set[str],
+        current: set[str],
+        words: Callable[[str, list[str]], str] | None = None,
+    ) -> tuple[str, str] | None:
+        """`refused_end` of an end that is a node, in ``words`` (of the
+        node's name and its ports of that side) where it is no `connect()`."""
+        from wfpy._action_keys import _static_actions, _told_whole
+        from wfpy._agent_source import wfpy_name
+        from wfpy._project_index import (
+            control_kind,
+            declared_as,
+            declared_ports,
+            reads_every_port,
+        )
+        from wfpy.graph import no_port_message, node_not_port_message
+
         # A name bound once holds what the reading says wherever it is read.
         # A node's type given for a node (`connect(Up, b.In)`) is no local's.
         a_type = ref is None and text.isidentifier()
@@ -275,9 +363,13 @@ class Reader:
         made_of = ref.split("(")[0].split(".")[0].strip()
         if any(_times_bound(frame, made_of) for frame in frames):
             return None
-        if ref in ("loop", "if_"):
-            if a_type or wfpy_name(tree, ast.Name(ref, ast.Load())) != ref:
+        control = control_kind(self.index, self.file, ref)
+        if control is not None or ref in ("loop", "if_"):
+            if a_type or (
+                control is None and wfpy_name(tree, ast.Name(ref, ast.Load())) != ref
+            ):
                 return None
+            made_of = {"if": "if_", "loop": "loop"}.get(control or "", ref)
         else:
             found = declared_as(self.index, self.file, ref)
             if found is None:
@@ -315,9 +407,10 @@ class Reader:
             (name for name in current if not name.startswith("_")),
             key=lambda name: _first_place(frames[0], name),
         )
-        return NODE_NOT_PORT, node_not_port_message(
-            role, named[0] if named else made_of, ports
-        )
+        name = named[0] if named else made_of
+        if words is not None:
+            return NODE_NOT_PORT, words(name, ports)
+        return NODE_NOT_PORT, node_not_port_message(role, name, ports)
 
     def connects(self, line: int | None) -> range:
         """The lines of the function defined at `line` (its `def`) that a run
@@ -389,6 +482,9 @@ class Reader:
             top = dotted.split(".")[0]
             if any(dotted.startswith(f"{m}.") for m in _WFPY_NODE_MODULES):
                 return self._wfpy_writes(dotted, seen)
+            if top == "wfpy" and (last := dotted.rsplit(".", 1)[-1]) in _GRAPH_CALLS:
+                # `branch(...)` of `from wfpy import if_ as branch`.
+                return frozenset({_GRAPH_CALLS[last]})
             if top == "wfpy" or top in _STDLIB:
                 return frozenset()
             # A module of the project imported whole (`import pkg.mod`).
@@ -531,13 +627,16 @@ def _every_run_comes_to(function: ast.AST, line: int) -> bool:
     of its own block or of an `if_`'s or a `loop`'s, and is refused if that
     raises: no `return` before it, and no other `with`, which may take the
     error (`with suppress(TypeError):`)."""
-    made = {
-        target.id
-        for part in _own_parts(function)
-        if isinstance(part, ast.Assign) and _makes_construct(part.value)
-        for target in part.targets
-        if isinstance(target, ast.Name) and _times_bound(function, target.id) == 1
-    }
+
+    def made_once(name: str) -> bool:
+        makes = any(
+            isinstance(part, ast.Assign)
+            and _makes_construct(part.value)
+            and any(isinstance(target, ast.Name) and target.id == name for target in part.targets)
+            for part in _own_parts(function)
+        )
+        return makes and _times_bound(function, name) == 1
+
     for part in _own_parts(function):
         if isinstance(part, ast.Return) and part.lineno < line:
             return False
@@ -550,7 +649,7 @@ def _every_run_comes_to(function: ast.AST, line: int) -> bool:
                     entered = entered.value
                 if not (
                     _makes_construct(entered)
-                    or (isinstance(entered, ast.Name) and entered.id in made)
+                    or (isinstance(entered, ast.Name) and made_once(entered.id))
                 ):
                     return False
     return True

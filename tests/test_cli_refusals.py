@@ -518,6 +518,78 @@ def flow():
 _NO_WFPY = "0.0.0+not.this.wfpy"
 
 
+_CONSTRUCTS = """
+from wfpy import Port, action, connect, guard, if_, loop, task, workflow
+
+
+@task
+class Send:
+    value: object
+    sent: bool = False
+
+    class Ports:
+        Out = Port[object](direction="out")
+
+    @action(consumes={}, produces={"Out": 1})
+    @guard(lambda self: not self.sent)
+    def send(self):
+        self.sent = True
+        return self.value
+
+
+@workflow(outputs={"Seen": object})
+def flow():
+    p = Send(value=5)
+"""
+
+
+@pytest.mark.parametrize(
+    ("body", "said"),
+    [
+        (["x = loop(5)"], "loop() needs a list, and it was given 5. See line 23 of flow.py."),
+        (
+            ["x = loop(p.Out)"],
+            "p.Out sent 5 to the loop x, which needs a list. See line 23 of flow.py.",
+        ),
+        (
+            ["x = loop()", "connect(p.Out, x.iter)"],
+            "p.Out sent 5 to the loop x, which needs a list. See line 24 of flow.py.",
+        ),
+        (
+            ["x = if_(p)"],
+            "if_() is given the node 'p', not one of its ports: give an output port (p.Out). "
+            "See line 23 of flow.py.",
+        ),
+        (
+            ["x = if_(True)", "connect(p.Out, x.cond)"],
+            "p.Out cannot go into x.cond: x already has the condition written in if_(...). "
+            "See lines 23 and 24 of flow.py. It can have one or the other. Write if_() to use "
+            "what p.Out sends, or take the connection out.",
+        ),
+    ],
+    ids=["a number written", "a number given", "a number connected", "a node", "two sources"],
+)
+def test_what_a_construct_cannot_use_is_one_line_with_the_file_s_line(
+    tmp_path: Path, body: list[str], said: str
+) -> None:
+    text = _CONSTRUCTS + "".join(f"    {line}\n" for line in [*body, 'connect(x.out, "Seen")'])
+    (tmp_path / "flow.py").write_text(text)
+    done = _wfpy(tmp_path, "run", "flow.py", "--out-dir", "out", "--run-id", "r")
+    assert done.returncode == 1, done.stderr
+    assert "Traceback" not in done.stderr, done.stderr
+    assert done.stderr.splitlines()[-1] == f"Error: {said}"
+    if "sent 5" not in said:
+        assert _folders(tmp_path / "out") == []
+        return
+    # Going on from its checkpoint would stop there again, and says so.
+    again = _wfpy(tmp_path, "run", "flow.py", "--out-dir", "out", "--resume-from", "out/r")
+    assert again.returncode == 1 and "Traceback" not in again.stderr, again.stderr
+    assert (
+        "cannot be resumed: what p.Out sent to the loop x is no list, and it is still on the "
+        "loop's queue, so the run would stop there again. Change what sends it"
+    ) in again.stderr.splitlines()[-1]
+
+
 @pytest.mark.parametrize("by", ["another wfpy", "this wfpy"])
 @pytest.mark.parametrize("at_step", [False, True], ids=["checkpoint", "at a step"])
 def test_a_resume_of_another_wfpy_s_run_is_refused_in_one_line(

@@ -243,6 +243,10 @@ that emitted nothing is immediately visible, and `leftovers` names the queues th
 held tokens at the end: a node waiting on its other inputs, or a queue nothing reads. A
 queue inside a sub-workflow is there too, named by the path of the instance it is in, as
 the firing journal names that instance's nodes: `child/inner:copy.Out-->two.A`, with
-`"instancePath": ["child", "inner"]`. If the file is not there at all, no node fired. Work backwards from the first empty queue to
-the action that should have filled it, and check it against the action-return rules in
+`"instancePath": ["child", "inner"]`. A loop (each item), an `if_` and a nested workflow
+are one step, as they end. What fires while one runs has none: its own nodes, and with a
+loop or an `if_` any other node that is ready. So a `stepCount` of 0 says that no step was
+completed, not that nothing fired. `run.wf-journal.jsonl` has a line for each firing that
+ended, and `leftovers` says what waits. Work backwards from the first empty queue to the
+action that should have filled it, and check it against the action-return rules in
 `wfpy-actor-authoring`.

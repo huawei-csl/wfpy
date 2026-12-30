@@ -174,7 +174,7 @@ SHOWN = {
         *("i.cond", "a.Out", "b.Out", "control"),
     ),
     "a loop's iter": Form(
-        "each = loop([])\nconnect(a.Out, each.iter)  #1\nconnect(b.Out, each.iter)  #!",
+        "each = loop()\nconnect(a.Out, each.iter)  #1\nconnect(b.Out, each.iter)  #!",
         *("each.iter", "a.Out", "b.Out", "control"),
     ),
     "the workflow's own output": Form(
@@ -221,7 +221,7 @@ SHOWN = {
         branches=True,
     ),
     "a loop in each branch, into a construct": Form(
-        "last = loop([])\n"
+        "last = loop()\n"
         "i = if_(True)\n"
         "with i.then:\n"
         "    t = loop([1])\n"
@@ -732,16 +732,15 @@ def test_a_workflow_written_as_a_class_is_refused_at_its_connections(tmp_path: P
 # --- the command line -----------------------------------------------------------
 
 
-@pytest.mark.parametrize(
-    "argv",
-    [
-        ["plan"],
-        ["plan", "--format", "graph"],
-        ["plan", "--format", "graph", "--hierarchy"],
-        ["models", "needed"],
-    ],
-    ids=" ".join,
+COMMANDS = (
+    ["plan"],
+    ["plan", "--format", "graph"],
+    ["plan", "--format", "graph", "--hierarchy"],
+    ["models", "needed"],
 )
+
+
+@pytest.mark.parametrize("argv", COMMANDS, ids=" ".join)
 def test_the_command_line_says_the_refusal_in_one_line(tmp_path: Path, argv: list[str]) -> None:
     """``wfpy run`` is a row of `tests/test_cli_refusals.py`."""
     case = SHOWN["a task"]
@@ -750,6 +749,19 @@ def test_the_command_line_says_the_refusal_in_one_line(tmp_path: Path, argv: lis
     done = _plan(path, *argv[:command], "flow.py", "--workflow", "flow", *argv[command:])
     assert (done.returncode, done.stdout) == (2 if argv[0] == "models" else 1, "")
     assert done.stderr == f"Error: {case.said()}\n"
+
+
+@pytest.mark.parametrize("argv", COMMANDS, ids=" ".join)
+def test_the_command_line_says_two_sources_of_a_construct_in_one_line(
+    tmp_path: Path, argv: list[str]
+) -> None:
+    """A value written in `if_(...)` beside a connection into it."""
+    path = Form("i = if_(True)\nconnect(a.Out, i.cond)", *_AB).written(tmp_path)
+    command = 2 if argv[0] == "models" else 1
+    done = _plan(path, *argv[:command], "flow.py", "--workflow", "flow", *argv[command:])
+    assert (done.returncode, done.stdout) == (2 if argv[0] == "models" else 1, "")
+    assert done.stderr.startswith("Error: a.Out cannot go into i.cond: i already has the condition")
+    assert done.stderr.count("\n") == 1
 
 
 # --- a resume of a run whose file has a second producer now ----------------------
@@ -809,7 +821,7 @@ def test_a_resume_is_refused_in_the_same_words(
 WIRED = """\
 n = Up()
 i = if_(None)
-each = loop([])
+each = loop()
 show = Show()
 named = Named()
 m = n

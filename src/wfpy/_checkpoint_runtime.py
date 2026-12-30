@@ -519,10 +519,13 @@ def write_checkpoint(
     source_path: str | None,
     run_id: str,
     error: dict[str, Any],
+    stays: str | None = None,
 ) -> Path | None:
     """Write ``run.wf-checkpoint.json`` for a run that stopped: whole or not
     at all (`_run_artifacts._write_text_atomic`). None when a stop at once
-    gave up on the writes into the run's folder (`cut_writes`)."""
+    gave up on the writes into the run's folder (`cut_writes`). ``stays`` is
+    why a resume from it would stop at once in the same place
+    (``graph.ControlRefused``): it is then not resumable, and says so."""
     problems: list[str] = []
     state = capture(plan, problems)
     context = {
@@ -535,13 +538,15 @@ def write_checkpoint(
         "version": VERSION,
         "wfpyVersion": wfpy_version(),
         "graphScheme": GRAPH_SCHEME,
+        "controlScheme": CONTROL_SCHEME,
         "runId": run_id,
         "workflowName": workflow_name,
         "sourcePath": source_path,
         "graph": graph_fingerprint(plan),
         "failed": error,
-        "resumable": not problems,
+        "resumable": not problems and stays is None,
         **({"notResumable": problems} if problems else {}),
+        **({"stopsAgain": stays} if stays is not None else {}),
         "plan": state,
         "context": context,
     }
@@ -571,8 +576,16 @@ def wfpy_version() -> str:
 #: beside the version (`graphScheme` of the checkpoint and the journal's
 #: header), so that a run of a build of the same version that read it
 #: otherwise is told so. 2: a nested workflow's output port has no queue of
-#: its own (`runner._Outlet`). A run that records none was made before it.
-GRAPH_SCHEME = 2
+#: its own (`runner._Outlet`). 3: a port given to `if_()` or `loop()` is a
+#: connection (`graph.if_`), where it was a value. A run that records none was
+#: made before both.
+GRAPH_SCHEME = 3
+
+#: How wfpy runs an `if_` or a `loop` inside another, recorded in the
+#: checkpoint (`controlScheme`). 2: each opens its own scope alone, and reads
+#: a value written in it each time the scope around it runs
+#: (`runner._start_scope`). A checkpoint that records none was made before it.
+CONTROL_SCHEME = 2
 
 
 def graph_changed(where: Path, recorded: Any, scheme: Any = None) -> str:
@@ -606,7 +619,8 @@ def graph_changed(where: Path, recorded: Any, scheme: Any = None) -> str:
         "names a node made without a name (in a comprehension, in a connect()) from its "
         "definition, and a node, an if_ or a loop by the name the statement that makes it "
         "binds it to, which a later second name does not change, and gives a nested "
-        "workflow's output port no queue of its own. If the source "
+        "workflow's output port no queue of its own, and connects a port given to if_() "
+        "or loop(). If the source "
         "did not change, run the workflow again from its start: a resume, at a step too, "
         "takes the graph the run had. If it did, an "
         "action's code can change before a resume; its wiring cannot."
@@ -665,6 +679,66 @@ def _read_whole(checkpoint_path: Path) -> dict[str, Any]:
     return checkpoint
 
 
+def runs_constructs_otherwise(plan: Any, checkpoint: dict[str, Any]) -> bool:
+    """Whether the run of *checkpoint* ran the workflow's `if_` and `loop`
+    inside others by another rule than this wfpy's (`CONTROL_SCHEME`). What it
+    left out of an inner one its checkpoint does not say; its journal says
+    which firings ended, and this wfpy's rule the ones that are left."""
+    return checkpoint.get("controlScheme") != CONTROL_SCHEME and _constructs_in_constructs(plan)
+
+
+def _constructs_in_constructs(plan: Any) -> bool:
+    return any(
+        (actor.control is not None and plan.scopes[actor.scope_id].parent_id is not None)
+        or (actor.sub_plan is not None and _constructs_in_constructs(actor.sub_plan))
+        for actor in plan.actors
+    )
+
+
+def _stopped_in_scopes_below(plan: Any, saved: dict[str, Any]) -> bool:
+    """Whether *saved* (from :func:`capture`) stopped a construct running a
+    scope that is not its own.
+
+    A wfpy before `CONTROL_SCHEME` 2 opened, with a loop's body or a branch,
+    every scope below it. A value written in an inner construct reads as used
+    there, and the scope it was running in is held by the outer one: nothing
+    says whether it is still to run for this item, and a resume that took it
+    as it stands left its nodes out."""
+    actors = saved.get("actors") or {}
+    for actor in plan.actors:
+        entry = actors.get(actor.name) or {}
+        if actor.control is not None and "pending" in entry:
+            if not set(entry["pending"]["scopes"]) <= set(actor.control.scopes.values()):
+                return True
+        if actor.sub_plan is not None and "subPlan" in entry:
+            if _stopped_in_scopes_below(actor.sub_plan, entry["subPlan"]):
+                return True
+    return False
+
+
+def _not_from_here(checkpoint_path: Path) -> str:
+    """Why a run `_stopped_in_scopes_below` is not continued from its
+    checkpoint, and what to do. The run's own journal is taken in its place
+    where it has one (`runner.run`): what comes here has none, or is where
+    the run being continued started."""
+    from wfpy._journal_runtime import continues
+
+    said = (
+        f"{checkpoint_path}: this wfpy cannot go on from this checkpoint. An earlier wfpy made "
+        "it, inside a loop or a branch that holds another if_ or loop, and it does not say "
+        "which of the inner ones were still to run. "
+    )
+    if continues(checkpoint_path.parent):
+        return said + (
+            f"Continue the run that made it, {checkpoint_path.parent}, whose journal says what "
+            "it had done; or run the workflow again from its start."
+        )
+    return said + (
+        "The run has no journal beside it to go on from. Continue it with the wfpy that made "
+        "it, or run the workflow again from its start."
+    )
+
+
 def restore_checkpoint(
     plan: Any, workflow_name: str, checkpoint_path: Path, checkpoint: dict[str, Any]
 ) -> None:
@@ -674,7 +748,8 @@ def restore_checkpoint(
             f"{checkpoint_path} is a run of {checkpoint.get('workflowName')!r}, "
             f"not {workflow_name!r}"
         )
-    if not checkpoint.get("resumable", False):
+    stays = checkpoint.get("stopsAgain")
+    if checkpoint.get("notResumable") or not (stays or checkpoint.get("resumable", False)):
         reasons = "; ".join(checkpoint.get("notResumable") or ["no reason recorded"])
         raise ValueError(
             f"{checkpoint_path} cannot be resumed: {reasons}. Its run cannot be continued "
@@ -687,6 +762,14 @@ def restore_checkpoint(
                 checkpoint_path, checkpoint.get("wfpyVersion"), checkpoint.get("graphScheme")
             )
         )
+    if stays:
+        raise ValueError(
+            f"{checkpoint_path} cannot be resumed: {stays}. Change what sends it, then run the "
+            "workflow again from its start, or at a step before it was sent (--at-step; the "
+            "record's resumableAtStep is the last one)"
+        )
+    if _stopped_in_scopes_below(plan, checkpoint["plan"]):
+        raise ValueError(_not_from_here(checkpoint_path))
     context = checkpoint.get("context") or {}
     try:
         restore(plan, checkpoint["plan"])

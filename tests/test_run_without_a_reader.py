@@ -351,8 +351,12 @@ def test_a_reader_gone_before_the_firing_ends_changes_nothing(tmp_path: Path, si
     record = _record(run_dir)
     assert not list(run_dir.glob("*.live.json"))
     # A trace has the steps the run made: none for a run stopped at once
-    # in its first firing, with a reader as without.
-    assert (run_dir / "run.wf-queues.json").is_file() == (signals < 2)
+    # in its first firing, with a reader as without. Nothing waits: the
+    # firing had taken its input (the record's `taken`).
+    trace = json.loads((run_dir / "run.wf-queues.json").read_text(encoding="utf-8"))
+    assert trace["stepCount"] == len(trace["steps"]) == (2, 1, 0)[signals]
+    if signals == 2:
+        assert trace["leftovers"] == []
     if signals == 0:
         # No signal: the run goes on, and finishes.
         assert code == 0
@@ -670,7 +674,7 @@ def test_a_model_host_after_the_reader_went(tmp_path: Path, signals: int) -> Non
         assert Path(path).read_bytes().startswith(b"\x89PNG")
     else:
         # The first stop cancels the generation: the firing did not happen
-        # (and with no step, there is no trace, as with a reader). It was
+        # (and the trace has no step, as with a reader). It was
         # stopped, not failed, so it is no cause of the stop.
         assert code == -signal.SIGINT
         error = record["error"]

@@ -56,9 +56,12 @@ _NODE_CODES = (
     "port_name_shared",
     "second_producer",
     "action_key",
+    "not_iterable",
+    "two_sources",
+    "no_source",
 )
-# Those of them whose message is a refusal of wfpy's, no fault of the syntax.
-_REFUSALS = ("port_name_shared", "second_producer")
+#: Those that are a run's refusal, in its own words.
+_REFUSALS = ("port_name_shared", "node_not_port", "not_a_port", "not_iterable", "two_sources", "second_producer")
 
 
 class _Shown:
@@ -710,21 +713,12 @@ def _document(
             }
     written = {str(node.get("id")): node for node in document["graph"]["nodes"]}
     for position, node in enumerate(payload_nodes):
-        if position not in declared:
-            # An `if_`, a `loop` or a port of the workflow: a second producer
-            # is all the reading says of one that a run refuses.
-            refused = [
-                said
-                for said in (node.get("metadata") or {}).get("diagnostics") or []
-                if said.get("code") == "second_producer"
-            ]
-            if refused:
-                noted = written[str(doc_ids[position])].setdefault("meta", {})
-                noted.setdefault("diagnostics", []).extend(refused)
-                noted["isErrored"] = True
-                noted["errorMessage"] = refused[0]["message"]
+        drawn = written.get(str(doc_ids[position]))
+        if drawn is None:
             continue
-        drawn = written[str(doc_ids[position])]
+        if position not in declared:  # an `if_` or a `loop`
+            _add_said(drawn.setdefault("meta", {}), node)
+            continue
         runtime_kind, defined_at, directions = declared[position]
         owner = str(node.get("id"))
         drawn["ports"] = [
@@ -758,25 +752,32 @@ def _document(
             meta["source"] = place
         if defined_at:
             meta["referencedSource"] = defined_at
-        # What the static reading flagged: a class of a file that does not parse,
-        # a name it does not know (`nameWithheld`).
-        flags = node.get("metadata")
-        if isinstance(flags, dict) and flags.get("nameWithheld"):
-            meta["nameWithheld"] = flags["nameWithheld"]
-        said = [
-            d
-            for d in (flags.get("diagnostics") or [] if isinstance(flags, dict) else [])
-            if isinstance(d, dict) and d.get("code") in _NODE_CODES
-        ]
-        if said:
-            meta["diagnostics"] = [*(meta.get("diagnostics") or []), *said]
-        if isinstance(flags, dict) and flags.get("isErrored"):
-            meta["isErrored"] = True
-            fault = str(flags.get("errorMessage", ""))
-            is_refusal = any(d["code"] in _REFUSALS and d.get("message") == fault for d in said)
-            meta["errorMessage"] = fault if is_refusal else f"SyntaxError: {fault}"
+        _add_said(meta, node)
         drawn["meta"] = meta
     return document, doc_ids
+
+
+def _add_said(meta: dict[str, Any], node: dict[str, Any]) -> None:
+    """Put in ``meta`` what the static reading flagged on ``node``: a class of a
+    file that does not parse, a name it does not know (`nameWithheld`), what a
+    run refuses."""
+    flags = node.get("metadata")
+    if not isinstance(flags, dict):
+        return
+    if flags.get("nameWithheld"):
+        meta["nameWithheld"] = flags["nameWithheld"]
+    said = [
+        d
+        for d in flags.get("diagnostics") or []
+        if isinstance(d, dict) and d.get("code") in _NODE_CODES
+    ]
+    if said:
+        meta["diagnostics"] = [*(meta.get("diagnostics") or []), *said]
+    if flags.get("isErrored"):
+        meta["isErrored"] = True
+        fault = str(flags.get("errorMessage", ""))
+        refused = any(d["code"] in _REFUSALS and d.get("message") == fault for d in said)
+        meta["errorMessage"] = fault if refused else f"SyntaxError: {fault}"
 
 
 def _names_in_ids(owner: str, ports: list[dict[str, Any]]) -> dict[str, str]:
@@ -848,7 +849,7 @@ def _add_errors_elsewhere(errors: list[dict[str, Any]], payload: dict[str, Any])
             continue
         place = (_resolved(str(location.get("file", ""))), location.get("line"))
         message = str(error.get("message", ""))
-        refused = error.get("code") in (*_REFUSALS, "node_not_port", "not_a_port")
+        refused = error.get("code") in _REFUSALS
         # What importing the file raised may be this refusal, at the class.
         if place in seen or (refused and any(message in str(e["message"]) for e in errors)):
             continue
