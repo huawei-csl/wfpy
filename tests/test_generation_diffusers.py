@@ -51,6 +51,7 @@ from wfpy import File, Port, action, agent, connect, guard, run, task, workflow
 from wfpy import _generation_runtime as gen
 from wfpy import _model_host as host_program
 from wfpy import _model_host_client as _client_module
+from wfpy._failure_fields import fields_of
 from wfpy._generation_progress import Progress
 from wfpy._model_host_client import (
     CLOSE_WAIT_S,
@@ -369,6 +370,16 @@ def _project(
     source = root / "flow.py"
     source.write_text("# the run's source: its workspace holds the model tables\n")
     return str(source)
+
+
+def _pulls_needed(flow: Any, source: str) -> list[Any]:
+    """The ``pull`` of each row of ``wfpy models needed --json``."""
+    from wfpy import _models_needed
+    from wfpy.runner import _build_workflow_graph, build_plan
+
+    wf_def = flow._wfpy_workflow
+    plan = build_plan(_build_workflow_graph(wf_def), wf_def)
+    return [entry.row["pull"] for entry in _models_needed.of_plan(plan, source).entries]
 
 
 def _folder_model(tmp_path: Path, name: str = "m", table: str = "", **layout: Any) -> str:
@@ -769,10 +780,10 @@ def test_a_reference_whose_white_is_unknown_is_refused(
     with pytest.raises(ModelHostError) as err:
         _run(flow, tmp_path, source, {"Reference": picture})
     assert err.value.code == "bad-input"
-    assert f"the reference image {picture} {said}" in str(err.value)
+    assert f"the reference image {said}" in str(err.value)
     assert (
         "and wfpy cannot know which value is white: save it as an 8-bit or 16-bit greyscale "
-        "image, or as RGB. This was the engine "
+        f"image, or as RGB. The image is {picture}. This was the engine "
     ) in str(err.value)
     assert _events(tmp_path, "pipe.call") == []
 
@@ -2250,7 +2261,7 @@ def test_a_hub_model_with_code_of_its_own_is_refused(tmp_path: Path, stub_python
     with pytest.raises(ModelHostError) as err:
         gen.pull_model("m", workspace=str(Path(source).parent))
     assert err.value.code == "unsafe-model"
-    assert "it asks to run code of its own, which wfpy never does" in str(err.value)
+    assert "the model asks to run code of its own, which wfpy never does" in str(err.value)
     # diffusers reads the model's model_index.json first, fetched into the
     # cache by the hub, and refuses before the snapshot: nothing else.
     assert [e["files"] for e in _events(tmp_path, "download.files")] == [["model_index.json"]]
@@ -2389,6 +2400,12 @@ def test_a_run_downloads_only_with_one_of_three_permissions(
         assert "wfpy models pull vega" in message
         assert "--allow-model-download" in message
         assert "download = true in [models.vega]" in message
+        # What `wfpy models needed --json` gives as the pull, given here too.
+        fields = fields_of(err.value)
+        project = str(Path(source).parent)
+        assert (fields["store"], fields["command"]) == ("hub", "wfpy models pull vega")
+        assert fields["pull"] == ["wfpy", "models", "pull", "vega", "--workspace", project]
+        assert [fields["pull"]] == _pulls_needed(flow, source)
         assert not _snapshot(tmp_path, "org/vega").exists()
         assert _events(tmp_path, "download.files") == []
         return
@@ -2613,6 +2630,9 @@ def test_each_end_of_a_json_lines_pull_writes_the_fields_the_document_names(
     ends["done"] = end("vega")
     whole = end("vega")
     ends["failed"] = end("vega", "--host", "other")
+    # What an editor opens for the person, only where there is one: a gated
+    # model's page, a file that a server keeps back and its address.
+    documented["failed"] -= {"page", "address", "file"}
     for outcome, line in ends.items():
         assert line["outcome"] == outcome, (outcome, line)
         assert set(line) - common == documented[outcome], (outcome, line)
@@ -6174,6 +6194,11 @@ def test_a_lora_not_in_the_cache_is_not_downloaded_without_leave(
     assert "LoRA 'style' (org/style) is not in the Hugging Face cache of host 'default'" in message
     assert "wfpy models pull --lora style" in message
     assert "download = true in [loras.style] of" in message
+    fields = fields_of(err.value)
+    assert fields["lora"] == {"name": "style", "id": "org/style"}
+    assert (fields["store"], fields["command"]) == ("hub", "wfpy models pull --lora style")
+    # As `wfpy models needed --json` gives it, after the model's own row, a folder.
+    assert [None, fields["pull"]] == _pulls_needed(flow, source)
     assert _events(tmp_path, "download.files") == []
     assert _events(tmp_path, "pipe.call") == []
 
@@ -8021,7 +8046,7 @@ def test_an_mp4_needs_the_video_extra_and_is_refused_before_a_step(
     tmp_path: Path, stub_python: str, no_video_python: str
 ) -> None:
     """Without imageio diffusers would fall back to OpenCV, and without an
-    ffmpeg it raises after the steps: the engine says what to install before
+    ffmpeg it raises after the steps: the engine says what is missing before
     the first step. A .gif needs Pillow alone."""
     folder = _video_pipeline(tmp_path / "models" / "v")
     with _stub_host(tmp_path, no_video_python) as host:
@@ -8039,9 +8064,10 @@ def test_an_mp4_needs_the_video_extra_and_is_refused_before_a_step(
         with pytest.raises(ModelHostError) as no_exe:
             host.request(_video_generate(tmp_path, folder, {"steps": 1}), timeout=60)
     assert no_exe.value.code == "engine-missing"
-    assert "imageio-ffmpeg finds no ffmpeg: RuntimeError: No ffmpeg exe could be found" in str(
-        no_exe.value
-    )
+    said = str(no_exe.value)
+    assert "the package imageio-ffmpeg is installed there, and gives no ffmpeg. Install" in said
+    assert "Detail: RuntimeError: No ffmpeg exe could be found" in said
+    assert "pip install" not in said and "wfpy[video]" not in said
     assert len(_events(tmp_path, "pipe.call")) == 1
 
 
@@ -8106,9 +8132,8 @@ def test_an_image_agent_on_a_video_model_is_told_so(tmp_path: Path, stub_python:
         with pytest.raises(ModelHostError) as err:
             host.request(_load(folder, variant=None), timeout=60)
     assert err.value.code == "unsupported-pipeline"
-    assert "it is a video model (CogVideoXPipeline), and the agent's output ports are images" in (
-        str(err.value)
-    )
+    says = "the model is a video model (CogVideoXPipeline), and the agent's output ports are images"
+    assert says in str(err.value)
 
 
 def test_a_video_refuses_a_sampler_a_lora_and_the_engine_s_own_arguments(

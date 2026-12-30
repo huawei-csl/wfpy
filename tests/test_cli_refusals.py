@@ -264,7 +264,7 @@ def _told() -> dict[str, tuple[BaseException, bool]]:
     or of the person's code (its traceback kept)."""
     from wfpy import _model_host_client as client
     from wfpy._engines import EngineRefused
-    from wfpy._generation_runtime import UnknownModel
+    from wfpy._generation_runtime import InputRefused, UnknownModel
     from wfpy._http_media_runtime import Failure
     from wfpy._model_host import ERROR_CODES
     from wfpy._models_needed import ModelsMissing
@@ -297,6 +297,7 @@ def _told() -> dict[str, tuple[BaseException, bool]]:
         "a host that could not start": (client.ModelHostStartError("no python"), True),
         "a host interrupted": (client.ModelHostInterrupted("interrupted"), True),
         "an http-media failure": (Failure("the server said 500"), True),
+        "a generation's input with no file": (InputRefused("the file does not exist"), True),
         "a file a token names, gone": (FileGone("output 'Out' of k names ..."), True),
         "wfpy's own request to its host": (client.ModelHostError("bad-request", "?"), False),
         "a ValueError of a task": (ValueError("a task's own"), False),
@@ -320,6 +321,7 @@ _TOLD_ROWS = [
     "a host that could not start",
     "a host interrupted",
     "an http-media failure",
+    "a generation's input with no file",
     "a file a token names, gone",
     "wfpy's own request to its host",
     "a ValueError of a task",
@@ -381,9 +383,10 @@ def test_a_refused_setting_of_the_connectors_file_is_one_line(tmp_path: Path) ->
     )
     assert done.returncode == 1, done.stderr
     assert "Traceback" not in done.stderr, done.stderr
+    # Met by a firing: the agent, what is wrong, and then the file.
     assert done.stderr.splitlines()[-1] == (
-        f"Error: {project / '.wfpy' / 'connectors.toml'}: [models.ok]: residency must be "
-        "one of auto, firing, run, not 'bogus'"
+        "Error: paint: [models.ok]: residency must be one of auto, firing, run, not 'bogus'. "
+        f"The file is {project / '.wfpy' / 'connectors.toml'}"
     )
 
 

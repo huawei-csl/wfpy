@@ -847,15 +847,25 @@ def static_agent(
 class Verdict:
     """What wfpy's decorator does with a class, as its source says it:
     ``refusal`` is the text of the exception it raises (``exception`` its
-    type), ``unchecked`` why the source does not say what it would be
-    given. Neither: it takes the class."""
+    type, ``place`` the ``argument`` of the decorator and the ``option`` it
+    is of, where it is of one), ``unchecked`` why the source does not say
+    what it would be given. Neither: it takes the class."""
 
     refusal: str | None = None
     exception: str | None = None
+    place: dict[str, str] = dataclasses.field(default_factory=dict)
     unchecked: str | None = None
     #: With ``unchecked``: the class is not made, for the decorator refuses a
     #: base of it, which that base's own verdict says.
     unmade: bool = False
+
+
+def _refused(exc: Exception) -> Verdict:
+    """The decorator's refusal, and the field it is of (what
+    `_generation_runtime.refusal_of` says on the exception)."""
+    said = (("argument", "refused_argument"), ("option", "refused_option"))
+    place = {name: str(of) for name, mark in said if (of := getattr(exc, mark, None))}
+    return Verdict(refusal=str(exc), exception=type(exc).__name__, place=place)
 
 
 class _Unread(Exception):
@@ -1719,7 +1729,7 @@ def _decorate(
     try:
         applied = wfpy.agent(*args, **kwargs) if call is not None else wfpy.agent
     except Exception as exc:
-        return Verdict(refusal=str(exc), exception=type(exc).__name__), None
+        return _refused(exc), None
     try:
         made = _stand_in(text, tree, node)
     except _BaseRefused as exc:
@@ -1733,5 +1743,5 @@ def _decorate(
     try:
         decorated = applied(made)
     except Exception as exc:
-        return Verdict(refusal=str(exc), exception=type(exc).__name__), None
+        return _refused(exc), None
     return Verdict(), decorated
