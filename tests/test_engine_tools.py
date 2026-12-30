@@ -1212,7 +1212,8 @@ def test_a_listed_model_is_downloaded_by_what_the_check_says(
     status, said = _wfpy(capsys, *check)
     name = "small" if asked == "no table" else "m"
     assert status == 1 and not server.asked, said
-    assert f"The model '{name}' is not on this computer: 1 of its 1 files is missing" in said
+    missing = f"the folder {cache} is not there: 1 of its 1 files is missing"
+    assert f"The model '{name}' is not on this computer: {missing}" in said
     assert "Missing model files: the engine says so, and loads nothing." in said
     assert "HF_HUB_OFFLINE" not in said, "a variable of the check's own"
     wanted = re.search(r"write this in (\S+):\n(.+?)\n +Then run this", said, re.S)
