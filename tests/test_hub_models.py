@@ -40,6 +40,9 @@ from test_generation_diffusers import (
     _video_pipeline,
 )
 from wfpy import _hub_models, _model_host_client
+from wfpy import _model_host as host_program
+
+driver = host_program._driver()
 
 pytestmark = pytest.mark.skipif(os.name != "posix", reason="a virtual environment's bin/python")
 
@@ -329,9 +332,7 @@ def test_inspect_cuts_a_long_card_and_marks_it_the_publishers(
 
 
 def _hub_models_card_bytes() -> int:
-    from wfpy import _model_host
-
-    return _model_host.CARD_BYTES
+    return driver.CARD_BYTES
 
 
 @pytest.mark.parametrize(
@@ -1108,12 +1109,12 @@ def test_the_loads_words_show_a_models_names_with_their_escapes() -> None:
     diffusers = types.SimpleNamespace(StableDiffusionXLPipeline=type("P", (), {}))
     index = {"_class_name": "StableDiffusionXLPipeline", f"x{ESCAPES}": [f"m{ESCAPES}", "C"]}
     with pytest.raises(_model_host.HostError) as err:
-        _model_host._check_classes(index, "m", diffusers)
+        driver._check_classes(index, "m", diffusers)
     assert not any(ch in err.value.message for ch in "\x1b\x07\u202e")
     assert "'m\\x1b]0;PWNED" in err.value.message
     # A name that prints is said as written, as before.
     with pytest.raises(_model_host.HostError) as err:
-        _model_host._check_classes(
+        driver._check_classes(
             {"_class_name": "StableDiffusionXLPipeline", "r": ["my_code", "R"]}, "m", diffusers
         )
     assert "has my_code.R, which the model's model_index.json names for r." in err.value.message
@@ -1304,8 +1305,6 @@ def test_a_search_or_an_inspect_keeps_off_xet_and_bounds_its_hub_calls(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    from wfpy import _model_host
-
     _image(tmp_path, "org/vega", 9)
     workspace = _workspace(tmp_path, stub_python)
     assert _hub(monkeypatch, capsys, "search", "vega", "--workspace", workspace)[0] == 0
@@ -1313,9 +1312,9 @@ def test_a_search_or_an_inspect_keeps_off_xet_and_bounds_its_hub_calls(
     hub_calls = [e for e in _log(tmp_path) if e["event"].startswith("hub.") and "xet" in e]
     assert hub_calls and all(e["xet"] is False for e in hub_calls)
     (info,) = [e for e in _log(tmp_path) if e["event"] == "hub.model_info"]
-    assert info["timeout"] == _model_host.INFO_S
+    assert info["timeout"] == driver.INFO_S
     headers = [e for e in _log(tmp_path) if e["event"] == "hub.header"]
-    assert headers and all(0 < e["timeout"] <= _model_host.HEADER_S for e in headers)
+    assert headers and all(0 < e["timeout"] <= driver.HEADER_S for e in headers)
     hf = tmp_path / "hf"
     assert not any(p.name == "xet" for p in hf.rglob("*")) if hf.exists() else True
     _nothing_in_the_cache(tmp_path)
@@ -1327,9 +1326,7 @@ def test_a_card_or_an_index_past_its_bound_is_not_fetched(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    from wfpy import _model_host
-
-    _image(tmp_path, "org/vega", 9, card="x" * (_model_host.HUB_FILE_MOST + 1))
+    _image(tmp_path, "org/vega", 9, card="x" * (driver.HUB_FILE_MOST + 1))
     workspace = _workspace(tmp_path, stub_python)
     status, found, _ = _hub(
         monkeypatch, capsys, "inspect", "org/vega", "--workspace", workspace, "--json"
@@ -1343,7 +1340,7 @@ def test_a_card_or_an_index_past_its_bound_is_not_fetched(
     ]  # fmt: skip
     assert "README.md" not in fetched and "model_index.json" in fetched
     index = tmp_path / "hub" / "org--vega" / "files" / "model_index.json"
-    index.write_text(index.read_text() + " " * _model_host.HUB_FILE_MOST)
+    index.write_text(index.read_text() + " " * driver.HUB_FILE_MOST)
     (tmp_path / "stub.jsonl").unlink()
     status, found, _ = _hub(
         monkeypatch, capsys, "inspect", "org/vega", "--workspace", workspace, "--json"
@@ -1395,13 +1392,11 @@ class _FakeHub:
 def _in_process_search(monkeypatch: pytest.MonkeyPatch, hub: _FakeHub, limit: int) -> Any:
     import types
 
-    from wfpy import _model_host
-
     monkeypatch.setitem(sys.modules, "huggingface_hub", hub)
     monkeypatch.setenv("HF_HUB_DISABLE_XET", "1")
     engine = types.SimpleNamespace(_modules=lambda host: (None, types.SimpleNamespace()))
     job = types.SimpleNamespace(host=types.SimpleNamespace(name="default"))
-    return _model_host._hub_search(engine, {"task": "text-to-image", "limit": limit}, job)
+    return driver._hub_search(engine, {"task": "text-to-image", "limit": limit}, job)
 
 
 def test_a_search_asks_for_at_most_its_rows_and_waits_for_the_listing_at_most_its_bound(
@@ -1411,9 +1406,9 @@ def test_a_search_asks_for_at_most_its_rows_and_waits_for_the_listing_at_most_it
 
     hub = _FakeHub()
     _in_process_search(monkeypatch, hub, 500)
-    assert hub.calls[0]["limit"] == _model_host.SEARCH_MOST
+    assert hub.calls[0]["limit"] == driver.SEARCH_MOST
     assert hub.calls[0]["token"] is False
-    monkeypatch.setattr(_model_host, "LISTING_S", 0.05)
+    monkeypatch.setattr(driver, "LISTING_S", 0.05)
     with pytest.raises(_model_host.HostError) as err:
         _in_process_search(monkeypatch, _FakeHub(wait=2.0), 5)
     assert err.value.code == "hub-unreachable"
@@ -1423,23 +1418,21 @@ def test_a_search_asks_for_at_most_its_rows_and_waits_for_the_listing_at_most_it
 def test_the_headers_are_read_within_their_count_their_deadline_and_each_ones_timeout(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from wfpy import _model_host
-
     def weights(count: int) -> dict[str, Any]:
         return {"unet": {"files": [f"w{i}.safetensors" for i in range(count)], "bytes": 2}}
 
     hub = _FakeHub()
-    said = _model_host._hub_loaded(
-        hub, "org/m", COMMIT, weights(_model_host.HEADERS_MOST + 1), "float16", False, "open"
+    said = driver._hub_loaded(
+        hub, "org/m", COMMIT, weights(driver.HEADERS_MOST + 1), "float16", False, "open"
     )
     assert said["loadedFrom"] == "sizes" and hub.calls == []
-    assert f"more than the {_model_host.HEADERS_MOST} inspect reads" in said["loadedWhy"]
-    said = _model_host._hub_loaded(hub, "org/m", COMMIT, weights(3), "float16", False, "open")
+    assert f"more than the {driver.HEADERS_MOST} inspect reads" in said["loadedWhy"]
+    said = driver._hub_loaded(hub, "org/m", COMMIT, weights(3), "float16", False, "open")
     assert said["loadedFrom"] == "headers"
-    assert all(0 < c["timeout"] <= _model_host.HEADER_S for c in hub.calls)
-    monkeypatch.setattr(_model_host, "HEADERS_S", 0.2)
+    assert all(0 < c["timeout"] <= driver.HEADER_S for c in hub.calls)
+    monkeypatch.setattr(driver, "HEADERS_S", 0.2)
     slow = _FakeHub(wait=0.15)
-    said = _model_host._hub_loaded(slow, "org/m", COMMIT, weights(5), "float16", False, "open")
+    said = driver._hub_loaded(slow, "org/m", COMMIT, weights(5), "float16", False, "open")
     assert said["loadedFrom"] == "sizes" and "longer than 0.2 s" in said["loadedWhy"]
     assert len(slow.calls) < 5 and all(c["timeout"] <= 0.2 for c in slow.calls)
 
@@ -1576,12 +1569,10 @@ def test_a_licence_link_is_kept_only_as_a_web_page_and_said_the_publishers(
 ) -> None:
     import types
 
-    from wfpy import _model_host
-
     info = types.SimpleNamespace(
         card_data=types.SimpleNamespace(license_name="n", license_link=link)
     )
-    named = _model_host._licence_named(info, "org/m", COMMIT)
+    named = driver._licence_named(info, "org/m", COMMIT)
     assert named == {"licenseName": "n", "licenseLink": said, "licenseBy": "publisher"}
 
 
@@ -1767,7 +1758,7 @@ def test_a_class_whose_call_needs_an_argument_no_agent_gives_is_refused_by_name(
             pass
 
     with pytest.raises(host.HostError) as err:
-        host._check_kind(WanAnimatePipeline, "video", "org/a")
+        driver._check_kind(WanAnimatePipeline, "video", "org/a")
     assert err.value.code == "unsupported-pipeline"
     assert err.value.message == (
         "org/a: This model needs 'pose_video' and 'face_video'. wfpy's diffusers engine can give "
@@ -1781,17 +1772,17 @@ def test_a_class_whose_call_needs_an_argument_no_agent_gives_is_refused_by_name(
             pass
 
     with pytest.raises(host.HostError) as err:
-        host._check_kind(Cosmos2_5_TransferPipeline, "video", "org/x")
+        driver._check_kind(Cosmos2_5_TransferPipeline, "video", "org/x")
     assert err.value.message == (
         "org/x: This model needs 'controls'. wfpy's diffusers engine can give a model only a "
         "prompt, a picture or a mask. Choose another model. Detail: "
         "Cosmos2_5_TransferPipeline's call raises without 'controls'."
     )
-    host._check_kind(KandinskyV22Pipeline, "image", "org/k")
-    assert "Cosmos2_5_TransferPipeline" not in host.CLASS_PACKAGES
+    driver._check_kind(KandinskyV22Pipeline, "image", "org/k")
+    assert "Cosmos2_5_TransferPipeline" not in driver.CLASS_PACKAGES
     for name in ("Cosmos2TextToImagePipeline", "Cosmos2VideoToWorldPipeline"):
-        assert host.CLASS_PACKAGES[name] == (("cosmos_guardrail", "cosmos_guardrail"),)
-    facts = host.packages_lacking(["Cosmos2TextToImagePipeline"], "default")
+        assert driver.CLASS_PACKAGES[name] == (("cosmos_guardrail", "cosmos_guardrail"),)
+    facts = driver.packages_lacking(["Cosmos2TextToImagePipeline"], "default")
     if facts is not None:  # cosmos_guardrail not installed here, as on most hosts
         assert facts["packages"] == ["cosmos_guardrail"]
         assert (
@@ -2131,7 +2122,7 @@ def test_a_model_whose_class_does_not_do_what_its_agent_asks_refuses_the_run(
     case: str,
     where: str,
 ) -> None:
-    """The load's own rule of a model's class (`_model_host._check_class`)
+    """The load's own rule of a model's class (`driver._check_class`)
     is asked before a run, with what the agent makes and whether it gives a
     picture: from the hub (nothing is downloaded), of a folder, and of a
     model in the cache, whose note says what its class runs. The refusal
@@ -2259,12 +2250,11 @@ def test_the_words_of_a_size_with_no_agent_and_of_a_package_that_downloads_more(
 
 
 def test_each_class_said_to_raise_without_an_input_does(stub_python: str) -> None:
-    """`_model_host.NEVER_GIVEN` holds what a signature does not say, so a
+    """`driver.NEVER_GIVEN` holds what a signature does not say, so a
     wrong entry refuses a model that runs, and a missing one lets a model be
     downloaded that cannot: each entry's call, of the stand-in (which the
     drift check holds to the library), raises with a prompt alone and names
     each argument, and no other class of the stand-ins raises so."""
-    from wfpy import _model_host as host
 
     said = subprocess.run(
         [stub_python, "-c",
@@ -2283,8 +2273,8 @@ def test_each_class_said_to_raise_without_an_input_does(stub_python: str) -> Non
     raised = json.loads(said.stdout)
     # DiffEdit raises too, and no agent's model is of it (no auto class).
     assert "mask_image" in raised.pop("StableDiffusionDiffEditPipeline")
-    assert set(raised) == set(host.NEVER_GIVEN)
-    for name, arguments in host.NEVER_GIVEN.items():
+    assert set(raised) == set(driver.NEVER_GIVEN)
+    for name, arguments in driver.NEVER_GIVEN.items():
         assert all(f"`{a}`" in raised[name] for a in arguments), raised[name]
 
 

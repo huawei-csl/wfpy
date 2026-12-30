@@ -5,7 +5,7 @@ memory, the options its call takes, its card, and the ``[models.*]`` table
 to write). Their JSON is the contract of ``docs/model-downloads.md``, which
 the shipped skill ``wfpy-generation-models`` and an IDE read.
 
-Every fact is asked of a model host (``_model_host._hub_search``,
+Every fact is asked of a model host (``driver._hub_search``,
 ``_hub_inspect``), in a worker of its own: the hub's library and diffusers
 are the host's interpreter's, never wfpy's, and the verdict is the load's
 own checks applied to ``model_index.json`` and the repository's listing,
@@ -26,7 +26,7 @@ from typing import Any
 
 from wfpy.connectors import HUB_TOKENS
 
-#: The forms ``--task`` takes (`_model_host.HUB_TASKS`).
+#: The forms ``--task`` takes (`driver.HUB_TASKS`).
 TASKS = (
     "text-to-image",
     "image-to-image",

@@ -37,9 +37,12 @@ from wfpy import (
     tool,
     workflow,
 )
+from wfpy import _model_host as host_program
 from wfpy.cli import _load_module
 from wfpy.graph import export_graph_json
 from wfpy.runner import _build_workflow_graph
+
+driver = host_program._driver()
 
 
 def leftovers(out_dir: Path, run_id: str) -> list[dict[str, Any]]:
@@ -2799,7 +2802,7 @@ class TestGenerationModels:
         folder = tmp_path / "empty"
         folder.mkdir()
         with pytest.raises(_model_host.HostError) as load:
-            _model_host._model_index(str(folder), "org/odd", "the repository")
+            driver._model_index(str(folder), "org/odd", "the repository")
         assert (odd["verdict"], odd["table"]) == ("refused", None)
         assert odd["reason"].split(": ")[:2] == load.value.message.split(": ")[:2]
         _, shut, _ = _hub(

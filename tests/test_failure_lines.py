@@ -24,9 +24,11 @@ from unittest import mock
 import pytest
 
 from wfpy import _generation_runtime
-from wfpy import _model_host as driver
+from wfpy import _model_host as host_program
 from wfpy._model_host import HostError
 from wfpy.connectors import LoraTable, ModelTable
+
+driver = host_program._driver()
 
 #: What is seen of a failure where there is little room.
 SEEN = 65
