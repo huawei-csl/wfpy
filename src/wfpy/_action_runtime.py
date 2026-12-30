@@ -304,12 +304,7 @@ def _try_fire_action(
 
     effective_produces = adef.produces
     if effective_produces is None:
-        effective_produces = {
-            port_name: 1
-            for port_name, pd in actor.meta.output_ports.items()
-            if pd.direction in ("out",)
-            or (pd.name or pd.attr_name).lower() in ("out", "output", "result", "report", "summary")
-        }
+        effective_produces = dict.fromkeys(actor.meta.output_ports, 1)
 
     if isinstance(result, dict) and adef.produces:
         result = _by_port_names(actor.meta, adef.produces, result)
