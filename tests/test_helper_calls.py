@@ -1241,6 +1241,22 @@ def test_what_a_run_refuses_of_a_value_given_to_a_helper_is_said(
     assert [e["message"] for e in _static(path)["errors"][1:]] == [str(refused.value)]
 
 
+@pytest.mark.parametrize("decorator", ["functools.lru_cache", "functools.cache"])
+@pytest.mark.parametrize("makes", ["loop([1, 2])", "if_(True)"])
+def test_a_construct_of_a_decorated_helper_is_not_said_to_have_nothing(
+    written: Any, decorator: str, makes: str
+) -> None:
+    """The body's call `of()` gives nothing; the helper's own does."""
+    helper = f"import functools\n@{decorator}\ndef of():\n    return {makes}\n"
+    path = written(helper, "    made = of()\n")
+    run, warned = _run(path)
+    sidecar, static = _sidecar(path), _static(path)
+    assert warned == []
+    assert _drawn(sidecar) == _drawn(static) == _drawn(run)
+    assert _said(sidecar) == _on_nodes(sidecar) == []
+    assert _said(static) == _on_nodes(static) == []
+
+
 @pytest.mark.parametrize("form", NOT_READ)
 def test_a_call_that_is_not_read_is_said_and_draws_no_wrong_edge(written: Any, form: str) -> None:
     helpers, body, edges, says, nodes = NOT_READ[form]

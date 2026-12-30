@@ -5173,6 +5173,8 @@ class RewriteEngine:
         name = str(node.get("id", ""))
         if call is None or call[0].args:
             return None
+        if self._control_kind(_expr_to_code(call[0].func)) is None:
+            return None  # a decorated helper's call: what it makes may be given a value
         port = "cond" if kind == "if" else "iter"
         ends = [edge.get("to") or {} for edge in edges]
         if any((to.get("nodeId"), to.get("port")) == (name, port) for to in ends):
