@@ -2565,11 +2565,15 @@ place more, about 0.2 s to start), which stops the download, reads and removes
 its files and kills it by the host's own code (`_Download.end`), within the same
 3 s. That process reads what the download says in the host's place: first each
 unfinished file that an engine's own `fetch` has opened, before the stop, then
-each that it opens yet, so that one it had closed is removed too. It removes the
-folder the engine works in (`<scratch>`, empty where there is none). It loads
-no library, is in the host's process group, which wfpy ends whole when only the
-host died, and ends with the download: past 5 s (`END_LATE_S` more) it kills the download as it is and
-ends. Nobody has to wait for it: both are orphans, which the system reaps.
+each that it opens yet, so that one it had closed is removed too. The download
+says them on a thread of its own, so that a process that reads nothing does not
+hold it past the 10 s below. It ends the programs that the `fetch` started, and
+removes the folder the engine works in (`<scratch>`, empty where there is none).
+It loads no library, is in the host's process group, which wfpy ends whole when
+only the host died, and ends with the download: past 5 s (`END_LATE_S` more) it
+kills the download as it is, removes what the download had closed and that
+folder, for 2 s at most (`END_LATE_S`), and ends. Nobody has to wait for it: both
+are orphans, which the system reaps.
 Its command line holds the path of the cache's folder, which any user of the
 computer can read in `ps` while it runs (about 0.2 s, 5 s at most once it
 runs). Of the download's environment it is given only what a Python needs to
@@ -2577,8 +2581,9 @@ start (`END_DOWNLOAD_ENV`: where its libraries are, and the locale): the rest
 holds the person's secrets, the token of the download's server among them, and
 it asks no server.
 Where no process can be started, or that one has not ended the download within
-10 s (`END_FROM_OUTSIDE_S`), the download removes the same files itself and
-ends, and a file that another of its threads opens in between stays.
+10 s (`END_FROM_OUTSIDE_S`), the download ends its programs and that process,
+removes the same files itself and ends, and a file that another of its threads
+opens in between stays.
 Until it is ended, the lines it writes for its host have no reader, which its
 fetch is not told: the error of such a write was read as the server's
 connection, dropped, and the server was asked again.

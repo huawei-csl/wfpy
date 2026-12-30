@@ -15,6 +15,7 @@ import os
 import re
 import signal
 import subprocess
+import sys
 import threading
 import time
 from collections.abc import Iterable, Iterator
@@ -715,7 +716,9 @@ def test_a_download_that_a_ctrl_c_stops_says_what_it_left(paint: Paint, by: str)
 
 
 @_LINUX
-@pytest.mark.parametrize("raised_in", ["another thread", "the thread that waits"])
+@pytest.mark.parametrize(
+    "raised_in", ["another thread", "the thread that waits", "that thread, of no run"]
+)
 def test_what_a_stopped_download_left_is_said_before_its_request_is_dropped(
     paint: Paint,
     capsys: pytest.CaptureFixture[str],
@@ -724,8 +727,8 @@ def test_what_a_stopped_download_left_is_said_before_its_request_is_dropped(
 ) -> None:
     """It may be heard while the request that was interrupted is still there:
     here always, since the request is dropped once it has been heard."""
-    drop, waited = client._drop, client._loaded_or_past
-    raises = raised_in == "the thread that waits"
+    drop, waited, pull = client._drop, client._loaded_or_past, client.pull
+    raises = raised_in != "another thread"
 
     def dropped(host: ModelHost, rid: int, generations: Any) -> None:
         assert not (paint.home / "holding").exists() or host.wait_for_event("left")
@@ -743,6 +746,11 @@ def test_what_a_stopped_download_left_is_said_before_its_request_is_dropped(
         for rid in list(host._pending):
             host.interrupt(rid)
 
+    def of_no_run(*args: Any, generations: Any, **kwargs: Any) -> Any:
+        return pull(*args, **kwargs)
+
+    if raised_in.endswith("of no run"):
+        monkeypatch.setattr(client, "pull", of_no_run)
     monkeypatch.setattr(client, "_drop", dropped)
     monkeypatch.setattr(client, "_loaded_or_past", interrupted)
     paint.does(fetch=_IN_C % True + _HELD)
@@ -907,11 +915,9 @@ _PROGRAM = """import subprocess, sys
 def test_a_program_that_a_fetch_started_ends_with_the_host(
     paint: Paint, killed: str, session: bool
 ) -> None:
-    """With the unfinished files that it holds, whoever is there to end it: the
-    host, which knows its group, or the download, which knows its own. A host
-    whose stdin a fork of wfpy still holds ends by its watch of wfpy."""
-    if session and killed != "wfpy-and-host":
-        pytest.skip("a program that left the group is no more the host's to end")
+    """With the unfinished files that it holds, whoever is there to end the
+    download, and in a group of its own too. A host whose stdin a fork of wfpy
+    still holds ends by its watch of wfpy."""
     paint.does(fetch=_PROGRAM % session + _HELD)
     program = 0
     try:
@@ -938,20 +944,124 @@ def test_a_program_that_a_fetch_started_ends_with_the_host(
             os.kill(program, signal.SIGKILL)
 
 
+#: It starts its program again each time that it ends, as one does for a server
+#: that went. Each holds an unfinished file open.
+_AGAIN = """import subprocess, threading
+    def again():
+        while True:
+            argv = ["sh", "-c", "exec 3> $$.part; sleep 600"]
+            subprocess.run(argv, cwd=HOME, start_new_session=%s)
+    threading.Thread(target=again, daemon=True).start()
+    while not [n for n in os.listdir(HOME) if n[0].isdigit()]: time.sleep(0.01)
+    """
+
+
 @_LINUX
-def test_a_program_ends_though_the_host_had_a_word_for_a_wfpy_that_is_gone(paint: Paint) -> None:
-    """The host says what a download left, and nobody reads it."""
-    paint.does(fetch=_PROGRAM % False + _IN_C % True + _HELD)
-    program = 0
+@pytest.mark.parametrize("session", [False, True], ids=["in-the-group", "in-its-own"])
+@pytest.mark.parametrize("killed", ["wfpy", "wfpy-and-host", "stopped"])
+def test_a_program_that_a_fetch_starts_again_ends_with_the_download(
+    paint: Paint, killed: str, session: bool
+) -> None:
+    """It is looked for once the download is stopped, and can start no more."""
+    paint.does(fetch=_AGAIN % session + _HELD)
+
+    def programs() -> list[int]:
+        found = []
+        for pid in filter(str.isdigit, os.listdir("/proc")):
+            with contextlib.suppress(OSError):
+                if os.readlink(f"/proc/{pid}/cwd") == str(paint.home) and _alive(int(pid)):
+                    found.append(int(pid))
+        return found
+
     try:
-        with _holding(paint, "models", "pull", "oil") as (proc, _, _):
-            program = int((paint.home / "program").read_text())
-            proc.kill()
+        with _holding(paint, "models", "pull", "oil") as (proc, host, _):
+            assert len(programs()) == 2  # the shell and what it started
+            if killed == "wfpy-and-host":
+                os.kill(host, signal.SIGSTOP)
+            proc.send_signal(signal.SIGINT if killed == "stopped" else signal.SIGKILL)
             proc.wait(60)
-            until(lambda: not _alive(program))
-        assert _left(paint) == ["a.half", "another.part", "c.part", "d\n.part"]
+            if killed == "wfpy-and-host":
+                os.kill(host, signal.SIGKILL)
+        until(lambda: not programs())
+        until(lambda: _left(paint) == ["a.half", "another.part"])
     finally:
+        for pid in programs():
+            os.kill(pid, signal.SIGKILL)
+
+
+@_LINUX
+def test_a_program_that_another_started_before_its_stop_ends_too() -> None:
+    """They are looked for again once each that was found is stopped."""
+    both = [subprocess.Popen(["sleep", "600"]) for _ in range(2)]
+    pids = [proc.pid for proc in both]
+    looks = iter([pids[:1]])
+    try:
+        host_program._end_programs(lambda: next(looks, pids), [], time.monotonic() + 30)
+        assert [proc.wait(30) for proc in both] == [-signal.SIGKILL] * 2
+    finally:
+        for proc in both:
+            proc.kill()
+            proc.wait()
+
+
+@_LINUX
+@pytest.mark.parametrize("killed", ["wfpy", "wfpy-held"])
+def test_a_program_that_outlived_its_fetch_ends_with_the_host(paint: Paint, killed: str) -> None:
+    """No download is left to end it by, so it goes with what is left of the
+    host's group: by the end of the host's stdin, and by its watch of wfpy."""
+    holds = "open(HOME + '/holding', 'w').close(); _wait('go')"
+    look = f"{_PARTIALS}\n    if os.path.exists(HOME + '/program'): {holds}"
+    paint.does(look, _PROGRAM % False + "return")
+    proc, program = paint.start("models", "pull", "oil"), 0
+    try:
+        until(lambda: proc.poll() is not None or (paint.home / "holding").exists())
+        host, program = _processes(proc.pid)[""], int((paint.home / "program").read_text())
+        assert _alive(program)
+        with open(f"/proc/{host}/fd/0" if killed == "wfpy-held" else os.devnull, "wb"):
+            proc.kill()
+            proc.communicate(timeout=60)
+            until(lambda: not _alive(program) and not _alive(host))
+        assert _left(paint) == []
+    finally:
+        proc.kill()
+        proc.communicate(timeout=60)
         if program and _alive(program):
+            os.kill(program, signal.SIGKILL)
+
+
+#: A host that has a line for a wfpy that is gone, as it ends, and a program of
+#: an engine's in its group.
+_LAST_WORD = """
+import importlib.util, subprocess, sys
+spec = importlib.util.spec_from_file_location("host", sys.argv[1])
+host = sys.modules["host"] = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(host)
+print(subprocess.Popen(["sleep", "600"], stderr=subprocess.DEVNULL).pid, file=sys.stderr)
+host.Host.release_all = lambda self: self.send({"event": "released"})
+del sys.argv[1:]
+host.main()
+"""
+
+
+@_LINUX
+def test_a_program_ends_though_the_host_had_a_word_for_a_wfpy_that_is_gone() -> None:
+    """The line stays in the host's stdout, whose flush then fails."""
+    reader, writer = os.pipe()
+    os.close(reader)
+    try:
+        done = subprocess.run(
+            [sys.executable, "-I", "-c", _LAST_WORD, str(host_program.__file__)],
+            stdin=subprocess.DEVNULL, stdout=writer, stderr=subprocess.PIPE, text=True,
+            start_new_session=True, timeout=60,
+        )  # fmt: skip
+    finally:
+        os.close(writer)
+    program = int(done.stderr.splitlines()[0])
+    try:
+        assert (done.returncode, done.stderr) == (0, f"{program}\n")
+        until(lambda: not _alive(program))
+    finally:
+        if _alive(program):
             os.kill(program, signal.SIGKILL)
 
 

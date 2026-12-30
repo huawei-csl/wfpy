@@ -4873,8 +4873,8 @@ def test_a_download_of_many_threads_is_stopped_whole_before_its_files_are_read(
 #: signal ends that wait, nor stops the thread in it (state ``D``). It is the
 #: wait of a ``vfork``, whose child shares the download's descriptors and
 #: opens the partial file, here a FIFO, which has its descriptor once the test
-#: opens the other end. The child is in a group of its own, which no stop of
-#: the download reaches. Says the child's pid.
+#: opens the other end. The child is in a group of its own, which no stop
+#: reaches before the download's files are read. Says the child's pid.
 _HELD_IN_AN_OPEN = """
 import ctypes, os, sys, threading, time
 libc = ctypes.CDLL(None, use_errno=True)
@@ -5025,7 +5025,8 @@ def test_a_removal_held_past_the_stops_deadline_is_followed_by_a_read(
     with _held_in_an_open(tmp_path) as (proc, opened, waited_for, let_go):
         _stop_or_end("host", proc, tmp_path, 0.3)
         assert proc.wait(timeout=30) == -signal.SIGKILL
-    assert removed == [["a.incomplete"], ["b.incomplete"]]
+    # The child that stands for the disk is asked for its files too: none.
+    assert [names for names in removed if names] == [["a.incomplete"], ["b.incomplete"]]
     assert (opened.exists(), waited_for.exists()) == (False, False)
 
 
@@ -5850,7 +5851,7 @@ def test_a_host_that_reads_no_more_is_no_error_of_the_fetch(tmp_path: Path) -> N
 #: A download, and the process that ends it, which a disk holds in its work.
 _HELD_IN_ITS_END = """
 import importlib.util, os, subprocess, sys, time
-if len(sys.argv) == 3:
+if len(sys.argv) == 4:
     subprocess.Popen([*sys.orig_argv, "ends"])
     time.sleep(600)
 spec = importlib.util.spec_from_file_location("the_host_file", sys.argv[1])
@@ -5859,15 +5860,26 @@ sys.modules["the_host_file"] = host
 spec.loader.exec_module(host)
 host.DOWNLOAD_END_S = host.END_LATE_S = 0.1
 host._stop_download = lambda *held: time.sleep(600)
-host._end_download_main(os.getppid(), host.PartialFiles(sys.argv[2]))
+if sys.argv[3] == "its removal too":
+    host._remove_scratch = lambda *held: time.sleep(600)
+folder, scratch = sys.argv[2], sys.argv[2] + "/scratch"
+os.mkdir(scratch)
+open(folder + "/closed.x", "w").close()
+said, says = os.pipe()
+os.write(says, ('{"opened": ["%s/closed.x"]}\\n' % folder).encode())
+os.dup2(said, 0)
+host._end_download_main(os.getppid(), host.PartialFiles(folder, "*.x"), scratch=scratch)
 """
 
 
-def test_what_ends_a_download_from_outside_has_a_bound(tmp_path: Path) -> None:
+@pytest.mark.parametrize("held", ["its stop", "its removal too"])
+def test_what_ends_a_download_from_outside_has_a_bound(tmp_path: Path, held: str) -> None:
     """It may have stopped the download when a disk holds it: past its bound
-    it kills the download, which nobody else would continue, and ends."""
+    it kills the download, which nobody else would continue, and ends. What
+    the download had closed goes all the same, and its folder to work in."""
+    argv = [str(host_program.__file__), str(tmp_path), held]
     download = subprocess.Popen(
-        [sys.executable, "-I", "-c", _HELD_IN_ITS_END, str(host_program.__file__), str(tmp_path)],
+        [sys.executable, "-I", "-c", _HELD_IN_ITS_END, *argv],
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         start_new_session=True,
@@ -5877,6 +5889,57 @@ def test_what_ends_a_download_from_outside_has_a_bound(tmp_path: Path) -> None:
         said, _ = download.communicate(timeout=60)
         assert (download.returncode, said) == (-signal.SIGKILL, b"")
         assert _until_none_in_the_group_of(download.pid) == {}
+        assert os.listdir(tmp_path) == (["scratch"] if held == "its removal too" else [])
+    finally:
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(download.pid, signal.SIGKILL)
+        download.wait(timeout=30)
+
+
+#: A download whose host is gone. The process that it starts to end it is
+#: ``argv[2]``, which reads nothing, as one that a disk holds; what it has to
+#: say is more than a pipe holds.
+_NOBODY_READS = """
+import importlib.util, os, sys
+spec = importlib.util.spec_from_file_location("the_host_file", sys.argv[1])
+host = importlib.util.module_from_spec(spec)
+sys.modules["the_host_file"] = host
+spec.loader.exec_module(host)
+host.__file__, host.END_FROM_OUTSIDE_S = sys.argv[2], 0.3
+folder = sys.argv[3]
+opened = [f"{folder}/{n}{'long' * 50}.x" for n in range(600)]
+for name in opened:
+    open(name, "w").close()
+held = open(folder + "/held.x", "w")
+def say_to(pipe):
+    text = "".join(opened).encode()
+    try:
+        while text:
+            text = text[os.write(pipe, text):]
+    except BrokenPipeError:
+        pass  # its reader is ended
+host._end_from_outside([host.PartialFiles(folder, "*.x")], opened, "", say_to)
+print("ended", end="", flush=True)
+os._exit(0)
+"""
+
+
+def test_a_download_ends_itself_where_nobody_reads_what_it_opened(tmp_path: Path) -> None:
+    """Within the bound it has on the process that is to end it, which it then
+    ends, and with its files."""
+    reads_nothing, folder = tmp_path / "ends.py", tmp_path / "here"
+    reads_nothing.write_text("import time; time.sleep(600)")
+    folder.mkdir()
+    argv = [str(host_program.__file__), str(reads_nothing), str(folder)]
+    download = subprocess.Popen(
+        [sys.executable, "-I", "-c", _NOBODY_READS, *argv],
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True,
+    )  # fmt: skip
+    try:
+        said, _ = download.communicate(timeout=60)
+        assert (download.returncode, said) == (0, b"ended")
+        assert _until_none_in_the_group_of(download.pid) == {}
+        assert os.listdir(folder) == []
     finally:
         with contextlib.suppress(ProcessLookupError):
             os.killpg(download.pid, signal.SIGKILL)
