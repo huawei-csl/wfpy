@@ -1402,6 +1402,10 @@ SIZED = {
         + "".join(f"xs.append(Other())\nconnect(m.A, xs[{i}].Plain)\n" for i in range(n))
     ),
     "calls of a function": lambda n: "".join(f"x{i} = Take()\nwire(m, x{i})\n" for i in range(n)),
+    "a function each": lambda n: "".join(
+        f"x{i} = Take()\n\ndef go{i}():\n    connect(m.A, x{i}.Plain)\n\ngo{i}()\n"
+        for i in range(n)
+    ),
     "words computed": lambda n: (
         "w = Take()\nx = w\n" + "for p in ('Plain',):\n" + "    connect(m.A, getattr(x, p))\n" * n
     ),
@@ -1452,6 +1456,35 @@ def test_a_rename_reads_a_body_of_300_nodes_once(
     assert path.read_text(encoding="utf-8").count(".New)") == 150
     assert len(read["trees"]) == 1
     assert len(read["bodies"]) == len({id(fn) for fn in read["bodies"]}) <= 2
+
+
+def test_what_a_name_holds_is_read_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    path = _write(tmp_path, SIZED["a name of a name"](100))
+    names, read = [], _node_ports._Reader._read_name
+    monkeypatch.setattr(
+        _node_ports._Reader, "_read_name", lambda self, name: names.append(name) or read(self, name)
+    )
+
+    answer = _edit(path, "renamePort")
+
+    assert (answer["status"], answer["warnings"]) == ("ok", []), answer
+    assert len(names) == len({id(name) for name in names}) == 200
+
+
+def test_the_calls_of_a_function_are_read_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    top = "def every(a, x):\n" + "    connect(a.A, x.Plain)\n" * 50
+    path = _write(tmp_path, "".join(f"x{i} = Take()\nevery(m, x{i})\n" for i in range(50)), top=top)
+    given, argument = [], _node_ports._argument
+    monkeypatch.setattr(
+        _node_ports, "_argument", lambda *call: given.append(call) or argument(*call)
+    )
+
+    answer = _edit(path, "renamePort")
+
+    assert (answer["status"], answer["warnings"]) == ("ok", []), answer
+    assert path.read_text(encoding="utf-8").count(".New)") == len(given) == 50
 
 
 def test_a_rename_reads_each_of_50_files_once(
