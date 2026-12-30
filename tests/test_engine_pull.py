@@ -334,6 +334,47 @@ def test_no_figure_is_said_before_the_store_has_looked(
     assert len(events) > 2 and all("filesTotal" in fields for _, fields in events[1:])
 
 
+@pytest.mark.parametrize("placed", [True, False], ids=["a-check", "a-fetch"])
+def test_the_last_figures_are_said_of_a_download_that_ends_between_two_looks(
+    project: Project, monkeypatch: pytest.MonkeyPatch, placed: bool
+) -> None:
+    """An editor's bar is drawn from them: it would stay at the first look's."""
+
+    class Looked(host_program._DownloadSaid):
+        """One whose first figures are all that is seen of it while it runs."""
+
+        first, last, ended = None, None, False
+
+        @property
+        def state(self) -> Any:  # type: ignore[override]
+            return self.last if self.ended else self.first
+
+        @state.setter
+        def state(self, said: Any) -> None:
+            self.first, self.last = self.first or said, said
+
+        def join(self, timeout: float) -> None:
+            super().join(timeout)
+            self.ended = True
+
+    monkeypatch.setattr(host_program, "_DownloadSaid", Looked)
+    events: list[tuple[str, dict[str, Any]]] = []
+    job: Any = types.SimpleNamespace(
+        host=types.SimpleNamespace(name="default"),
+        cancel=types.SimpleNamespace(cancelled=threading.Event()),
+        send=lambda event, **fields: events.append((event, fields)),
+    )
+    table = connectors.load_models(project.folder)["hum"]
+    asked = {"name": "hum", "model": "small", "engine": "tones", "files": gen.listed_files(table)}
+    if placed:
+        project.place()
+        asked["check"] = TOTAL
+    host_program._run_download(asked, job, host_program._listed_partials(), "")
+    (event, last), (end, _) = events[-2:]
+    assert (event, end) == ("downloading", "downloaded")
+    assert (last["bytesDone"], last["filesDone"], last["percent"]) == (TOTAL, 2, 100.0)
+
+
 def test_a_part_that_does_not_match_is_said_and_fetched_again(
     project: Project, capsys: pytest.CaptureFixture[str]
 ) -> None:

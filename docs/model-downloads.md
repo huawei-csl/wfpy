@@ -132,7 +132,8 @@ Each has `"v": 1`, `"event"`, `"name"` (the name pulled) and `"kind"`
   when a download begins. A model already whole in the cache has no `start`:
   its first line is its `end`.
 - `{"event": "progress", ...}` once a second, with the fields of the table
-  above, and `seconds`.
+  above, and `seconds`. One more comes at its end where the figures changed
+  since, so that the last one has the whole.
 - `{"event": "end", "outcome": ...}`, once, last:
   - `"done"`: `downloaded` (false for a model that was in the cache
     already), `path`, `files`, `bytes`, and for a download `seconds`,
