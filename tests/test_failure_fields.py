@@ -887,21 +887,24 @@ def test_no_piece_of_a_secret_is_in_the_line_or_a_field(
 def test_no_piece_of_a_secret_is_in_what_a_host_that_ended_had_said(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Its last lines, where neither line has the secret whole."""
-    monkeypatch.setenv("MOON_TOKEN", SECRET)
+    """Its last lines, where neither line has the secret whole. No piece of
+    this one is digits alone: the line names a process, whose id may hold
+    those."""
+    secret = "tok-h8q2w7z5k9x3v6j4"
+    monkeypatch.setenv("MOON_TOKEN", secret)
     command = _command(tmp_path, "mine", "x")
     python = tmp_path / "python"
-    python.write_text(f"#!/bin/sh\necho 'It refused {SECRET[:9]}\n  {SECRET[9:]}.' >&2\nexit 3\n")
+    python.write_text(f"#!/bin/sh\necho 'It refused {secret[:9]}\n  {secret[9:]}.' >&2\nexit 3\n")
     python.chmod(0o755)
     tables = tmp_path / "project" / ".wfpy" / "connectors.toml"
     tables.write_text(tables.read_text() + f'[hosts.default]\npython = "{python}"\n')
     line, error = _run_again(command, tmp_path)
     assert "It refused <MOON_TOKEN>." in line, line
-    _holds_no_piece(line, error)
+    _holds_no_piece(line, error, secret)
 
 
-def _holds_no_piece(line: str, error: dict[str, Any]) -> None:
+def _holds_no_piece(line: str, error: dict[str, Any], secret: str = SECRET) -> None:
     everything = line + json.dumps(error)
     assert "<MOON_TOKEN>" in line and "<MOON_TOKEN>" in error["reason"], error["reason"][-300:]
-    pieces = [SECRET[at : at + 4] for at in range(len(SECRET) - 3)]
+    pieces = [secret[at : at + 4] for at in range(len(secret) - 3)]
     assert not [piece for piece in pieces if piece in everything], everything[-600:]

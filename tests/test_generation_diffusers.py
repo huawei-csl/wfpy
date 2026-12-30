@@ -47,7 +47,7 @@ import pytest
 
 import fake_engine
 import wfpy
-from wfpy import File, Port, action, agent, connect, guard, run, task, workflow
+from wfpy import File, Port, _ready_notes, action, agent, connect, guard, run, task, workflow
 from wfpy import _generation_runtime as gen
 from wfpy import _model_host as host_program
 from wfpy import _model_host_client as _client_module
@@ -8170,9 +8170,13 @@ def test_list_check_reads_what_a_load_refuses_with_no_process_of_a_model(
         + _video_model(tmp_path, "folder", cls="WanPipeline", **WAN_T2V)
     )
     source = _project(tmp_path, stub_python, tables)
+    notes = Path(str(_ready_notes.notes_folder(os.environ)))
+    before = set(notes.glob("*.json"))
     for name in ("vega", "cog", "wan"):
         assert _cli(monkeypatch, "models", "pull", name, "--workspace", source) == 0
     capsys.readouterr()
+    # Each pull ended with its note: without one its look imports the library.
+    assert len(set(notes.glob("*.json")) - before) == 3
     imported = len(_events(tmp_path, "diffusers.imported"))
     monkeypatch.chdir(Path(source).parent)
     assert _cli(monkeypatch, "models", "list", "--check", "--json") == 0

@@ -761,8 +761,11 @@ Leave out what you do not know:
 | `card` | `{"text": "..."}`, what its publisher wrote of it |
 
 Everything in both answers is text, numbers, `True` or `False`, lists and dicts. A key
-that is not here is given to whoever reads `--json`. wfpy asks your `look` how much there
-is to download, with `remote` and `sizes`. Load nothing here, and fetch no weight.
+that is not here is given to whoever reads `--json`, whatever its name. A number is no
+`nan` and no infinity, and one that says bytes is 0 or more. An answer has at most
+260,000 characters as JSON, and of `models` wfpy takes the first `limit`. wfpy asks your
+`look` how much there is to download, with `remote` and `sizes`. Load nothing here, and
+fetch no weight.
 
 For `inspect`, `request["token"]` is the name of the variable that the person gave
 with `--token-env`, or `None`. With that option wfpy asks nothing of an engine that

@@ -9,13 +9,14 @@ from __future__ import annotations
 import os
 import sys
 import time
+import types
 from pathlib import Path
 from typing import Any, Iterator
 
 import pytest
 
 from test_engine_door import _ABC, _LISTED, CODE, DATA, _engine, _load, _log
-from wfpy import _engines, _models_needed
+from wfpy import _engines, _model_host, _models_needed, _ready_notes
 from wfpy._model_host_client import REGISTRY, HostSpec, ModelHost, ModelHostError
 
 _LOOKS = 'answers = ["look"]\n' + DATA
@@ -158,6 +159,30 @@ def test_a_look_is_given_what_the_contract_says(
     assert request["remote"] is False
 
 
+def test_the_files_a_download_wrote_last_are_old_enough_to_note(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A download ends as it writes its last file, and a file as young as the
+    look is not noted: the look after a download waits that long, or a model
+    just pulled is asked for again, in a process of its own, at the next
+    check. Here nothing passes between the file and the look but the wait."""
+    folder = _that(tmp_path, "return {}")
+    engine, weights = _model_host.FolderEngine(str(folder)), tmp_path / "weights"
+    monkeypatch.setattr(engine, "_fetch", lambda *_: weights.write_bytes(b"w"))
+    here, not_here = {"files": [str(weights)]}, {"why": "not in the cache"}
+    monkeypatch.setattr(engine, "_call", lambda *_: here if weights.exists() else not_here)
+    request = _check(folder, download=True)
+    request["engine"]["answers"] = ["look", "fetch"]
+    job: Any = types.SimpleNamespace(
+        host=None, cancel=_model_host.Request("1", "pull"), send=lambda *_, **__: None
+    )
+    reply = engine.pull(request, job)
+    assert (reply["downloaded"], reply["files"]) == (True, 1)
+    environ = {"XDG_CACHE_HOME": str(tmp_path / "notes")}
+    asked, since = _ready_notes.Question("model", "engine"), reply["lookedAt"] - _model_host.CLOCK_S
+    assert _ready_notes.write(asked, here, [], [], environ, since)
+
+
 def test_a_loras_file_is_said(tmp_path: Path, host: ModelHost) -> None:
     folder = _that(tmp_path, "return {'file': '/l/ink.safetensors', 'files': ['/l/main']}")
     reply = host.request(_check(folder, kind="lora"), timeout=30)
@@ -196,6 +221,7 @@ def test_a_loras_file_is_said(tmp_path: Path, host: ModelHost) -> None:
         ("{'to_fetch': {'files': 1}}", "An answer with to_fetch must say why too."),
         ("{'why': 'no', 'to_fetch': 7}", "Its to_fetch must be a dict with files and bytes,"),
         ("{'why': 'no', 'to_fetch': {'files': -1}}", "Its to_fetch must be a dict with files"),
+        ("{'why': 'no', 'to_fetch': {'bytes': 1 << 63}}", "Its to_fetch must be a dict with files"),
         ("{'why': 'no', 'to_fetch': {'size': 1}}", "Its to_fetch has no 'size': it has files,"),
         ("{'partials': {'folder': '/m'}}", "An answer with partials must say why too."),
         ("{'why': 'no', 'partials': '/m'}", "Its partials must be a dict."),

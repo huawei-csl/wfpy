@@ -1710,8 +1710,10 @@ def _models_hub(args: argparse.Namespace) -> None:
         if told is None:
             raise
         # The hub's words in it (an error of the hub's, a file's name) through
-        # the one door of the hub's text to a terminal; wfpy's own, a line each.
-        lines = told.split("\n") if own else [told]
+        # the one door of the hub's text to a terminal; wfpy's own, a line each,
+        # and the detail of an engine's fault (`_model_host._shown`) on its own.
+        first, mark, detail = told.partition("\n  Detail: ")
+        lines = told.split("\n") if own else [first, *([f"  Detail: {detail}"] if mark else [])]
         said_lines = "\n".join(_hub_models.shown(line, 2000) for line in lines)
         print(f"Error: {said_lines}", file=sys.stderr)
         sys.exit(1)
