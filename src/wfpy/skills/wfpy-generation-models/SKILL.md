@@ -169,6 +169,9 @@ folder with `pyproject.toml` or `.git`; make `.wfpy/` if it is not there), as
   where the weights fit only in the machine's memory, and `token_env` for a gated model
   inspected with a token. The host, its device and its limits belong to the machine, not
   to the model.
+- **`tokenTable` is the person's to add.** `inspect` gives it where `--token-env` named a
+  variable other than `HF_TOKEN`, which no project's file may name. Show its `lines` and
+  its `file`, their own settings, and let them add the lines.
 - **A card that loads a part at another dtype** (Wan's cards: the VAE in float32, and
   the image-to-video one its image encoder too): write that part, and only a part that
   `inspect`'s `partsWithDtype` names, as `dtype = { vae = "float32" }`; add `default`

@@ -14,6 +14,9 @@ A field is added to these, never renamed or given another meaning; each line
 of `--json-lines` carries `"v": 1`, which a change that a reader must know of
 raises.
 
+Where the rest of a generation is (its model's process starting, the load, the
+steps) is `docs/generation-progress.md`.
+
 ## How far a download is
 
 A download first asks the hub what it will fetch (huggingface_hub's own
@@ -132,7 +135,8 @@ Each has `"v": 1`, `"event"`, `"name"` (the name pulled) and `"kind"`
   when a download begins. A model already whole in the cache has no `start`:
   its first line is its `end`.
 - `{"event": "progress", ...}` once a second, with the fields of the table
-  above, and `seconds`.
+  above, and `seconds`. One more comes at its end where the figures changed
+  since, so that the last one has the whole.
 - `{"event": "end", "outcome": ...}`, once, last:
   - `"done"`: `downloaded` (false for a model that was in the cache
     already), `path`, `files`, `bytes`, and for a download `seconds`,
@@ -368,17 +372,23 @@ at 0 and at 1 alike. A Ctrl-C ends the command as it ends `list --check`.
   them; `path`, where it is here: its folder, or the folder of all such files
   where they came with another model and its own is not made yet. `pull` and `mayDownload` are as
   for every other model, and so is a run whose files are missing. Files placed
-  by hand and not read yet are in `reason` too, beside those missing. Two cases
-  have `fix`, what to do as a list of lines, with `pull` null and `mayDownload`
-  not allowed, `--allow-model-download` included. In one the model's table
-  names a token (`token_env`) that wfpy does not send, since a project's file
-  names it, or since the engine, which says which server gets it, is the
-  project's own and not one the user has (docs/proposals/engines.md, Trust and
-  safety). In the other the host's environment says to use no network
-  (`HF_HUB_OFFLINE`). An engine that looks for its files itself (`answers` has `look`) gives its model
+  by hand and not read yet are in `reason` too, beside those missing. An engine that looks for its files itself (`answers` has `look`) gives its model
   the state `unchecked`, which refuses nothing: its code runs only in a run
   that loads the model. An engine that lists no files and has no `look` needs
   none, and is left out. `list --check` says the same of the model's table.
+- `fix`: what to do as a list of lines, where wfpy downloads nothing whatever
+  allows it; `pull` is null then and `mayDownload` not allowed,
+  `--allow-model-download` included. In one case the table names a token
+  (`token_env`) that wfpy sends to no one, since only the person's own file may
+  say so: for a model or a LoRA of the hub, a project's file names a variable
+  that is not the hub's own (`HF_TOKEN`), or its host gives the hub another
+  address (docs/proposals/generation-agents.md, Trust and safety); for files an
+  engine lists, a project's file names the variable, or the engine, which says
+  which server gets it, is the project's own and not one the user has
+  (docs/proposals/engines.md, Trust and safety). The hub is asked nothing then,
+  `--sizes` included. In the other case, of files an engine lists, the host's
+  environment says to use no network (`HF_HUB_OFFLINE`). `list --check` has it
+  too.
 - `referenceFrom`: the agents that give the model a reference image (a
   video agent with an image input).
 - `refusedAtLoad`: what the model's load would refuse before reading any
@@ -624,8 +634,11 @@ project. `search` gives the hub no token. `inspect` gives it the token a
 pull gives: the value of the variable `--token-env` names, in the host's
 environment, and none without it; a token in `HF_TOKEN` or the hub's own
 login (`hf auth login`) is never sent by itself, for a pull, a run or
-`inspect`. The table `inspect` proposes then names that variable as
-`token_env`, so that what `inspect` could read, a pull can fetch.
+`inspect`. The lines `inspect` proposes then name that variable as
+`token_env`, so that what `inspect` could read, a pull can fetch: the hub's own
+variable in `table`, any other in `tokenTable`. No token goes to another
+address that the project gives the hub (`HF_ENDPOINT`): that is an `Error:`
+line, with the lines for the person's own file.
 `--variant` names a variant of the repository's weights: one it has not is
 an `Error:` line, and no table names it.
 
@@ -851,5 +864,9 @@ whole, escaped by JSON.
   `model`, `revision` pinned to the commit, `variant` (`--variant`, else
   `fp16` where the repository has it), `offload = "model"` where the
   memory verdict says so, and `token_env` for a gated model inspected with
-  `--token-env`; `pull` is the command that fetches it once
+  `--token-env HF_TOKEN`; `pull` is the command that fetches it once
   written. Nothing is written by the command.
+- `tokenTable`: for a gated model inspected with `--token-env` and a variable
+  that is not the hub's own, which no project's file may name: the `lines`
+  (`token_env`, in a table of the same `name`) to append to the person's own
+  connectors file, `file`, as they are, beside `table` in the workspace's.
