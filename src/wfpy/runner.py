@@ -752,6 +752,10 @@ class RuntimeActor:
         # at (`_tokens.Asked`). Not checkpointed: made again.
         self.guard_copies: dict[str, _tokens.Asked] = {}
 
+        # By action, which tokens its guard never reads, with the code that
+        # says so (`_action_runtime._unread`). Not checkpointed: found again.
+        self.guard_unread: dict[str, tuple[Any, frozenset[int]]] = {}
+
         # Conversation history used for UI/debug overlays; only stateful agents
         # feed it back into subsequent requests.
         self.chat_history: list[dict[str, str]] = []

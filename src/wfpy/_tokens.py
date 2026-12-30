@@ -8,7 +8,8 @@ reads. Both ends of a queue hold that, by copies and not by a convention:
   token: it is shared by the queues of every consumer, and no task's code ever
   holds it, so nothing can change it while it waits.
 - **At each read by a task's own code** (`own`) the token is copied again: the
-  action works on a copy of its own, and a guard looks at one of its own.
+  action works on a copy of its own, and a guard looks at one of its own. A
+  guard whose code never names a token is given that one as it is (`unread_by`).
 
 The token itself is what a failed firing gives back, what the checkpoint and
 the journal write and what the journal's digest is made of, so each of them
@@ -31,13 +32,16 @@ closure, its defaults), what a ``weakref`` leads to, and the ``bytearray`` a
 
 from __future__ import annotations
 
+import builtins
 import collections
 import contextlib
 import copyreg
 import datetime
 import decimal
+import dis
 import enum
 import fractions
+import inspect
 import io
 import ipaddress
 import itertools
@@ -567,6 +571,80 @@ def _said_of(exc: _NotCopied, whole: Any) -> tuple[str, str]:
 
 # ── What a guard looks at ────────────────────────────────────────────────
 
+#: By these, code comes at a variable without naming it: a call's variables
+#: all at once, code made of a text, or the frame of a call.
+_ALL_VARIABLES: tuple[Any, ...] = (
+    *(builtins.locals, builtins.vars, builtins.eval, builtins.exec, builtins.breakpoint),
+    *(sys._getframe, sys._current_frames),
+    *(inspect.currentframe, inspect.stack, inspect.trace, inspect.getargvalues),
+)
+_ALL_VARIABLES_NAMES = {found.__name__ for found in _ALL_VARIABLES} | {
+    *("set_trace", "f_locals", "f_back", "tb_frame")
+}
+
+#: A function whose call takes its arguments in one, or runs nothing yet.
+_NOT_ONE_BY_ONE = (
+    *(inspect.CO_VARARGS, inspect.CO_VARKEYWORDS, inspect.CO_GENERATOR),
+    *(inspect.CO_COROUTINE, inspect.CO_ASYNC_GENERATOR),
+)
+
+
+def unread_by(guard: Any) -> frozenset[int]:
+    """Which of its tokens *guard* never reads, by their places after ``self``:
+    ``image`` of ``lambda self, image: len(self._pictures) < self._count``.
+
+    Read from the code Python runs, and never guessed: whatever is in doubt is
+    read. That is a parameter the code names in any way (a function inside it
+    too, or a text: a query finds its caller's variables by those), each one
+    where the code can come at its variables without their names, and each one
+    of a guard that is not a plain function.
+
+    Two things no reading of this code shows: a function it calls that looks at
+    its caller's frame, and ``locals`` held by an object (``self.look``). So the
+    token itself is handed over, and no stand-in: each finds what was sent."""
+    if type(guard) is not types.FunctionType or hasattr(guard, "__wrapped__"):
+        return frozenset()
+    code = guard.__code__
+    if any(code.co_flags & flag for flag in _NOT_ONE_BY_ONE):
+        return frozenset()
+    names, words = _names_in(code)
+    held = [guard.__globals__.get(name) for name in names]
+    held += [*(guard.__defaults__ or ()), *(guard.__kwdefaults__ or {}).values()]
+    for cell in guard.__closure__ or ():
+        with contextlib.suppress(ValueError):  # nothing is in it yet
+            held.append(cell.cell_contents)
+    if any(one is way for one in held for way in _ALL_VARIABLES):
+        return frozenset()
+    if (names | words) & _ALL_VARIABLES_NAMES:
+        return frozenset()
+    said = words.union(code.co_cellvars)
+    for step in dis.get_instructions(code):
+        # Any but one that names an attribute or a global, whatever it does, and
+        # whichever a Python to come has. One may be of two variables.
+        if step.opcode not in dis.hasname:
+            both = step.argval if isinstance(step.argval, tuple) else (step.argval,)
+            said.update(one for one in both if isinstance(one, str))
+    parameters = code.co_varnames[1 : code.co_argcount]
+    return frozenset(place for place, name in enumerate(parameters) if name not in said)
+
+
+def _names_in(code: types.CodeType) -> tuple[set[str], set[str]]:
+    """The globals and attributes the code names, and the words of the texts it
+    uses, with those of the functions inside it."""
+    names, words = set(code.co_names), set[str]()
+    used = [step.argval for step in dis.get_instructions(code) if step.opcode in dis.hasconst]
+    while used:
+        one = used.pop()
+        if type(one) is str:  # on 3.10 the name of a function inside is one
+            words.update(re.findall(r"\w+", one.replace("<locals>", "")))
+        elif type(one) is tuple or type(one) is frozenset:
+            used.extend(one)
+        elif type(one) is types.CodeType:
+            inside = _names_in(one)
+            names |= inside[0]
+            words |= inside[1]
+    return names, words
+
 
 class Asked:
     """The tokens a guard is asked about, and the copy of them it looks at.
@@ -583,17 +661,24 @@ class Asked:
     where equality does not say (an array has no one truth). So it is with a
     picture of Pillow: its pixels are copied in less time than two pictures are
     compared.
+
+    A token the guard never reads (*unread*, by `unread_by`) is given to it as
+    it is: nothing in the guard can change it.
     """
 
-    def __init__(self, tokens: list[Any], where: str) -> None:
+    def __init__(self, tokens: list[Any], where: str, unread: frozenset[int]) -> None:
         self._tokens = tokens
         self._where = where
+        self._unread = unread
         self._kept: list[Any] | None = None
         self._compares = True
 
-    def about(self, tokens: list[Any]) -> bool:
-        """Whether these are the same tokens, and not equal ones."""
-        return len(tokens) == len(self._tokens) and all(map(operator.is_, tokens, self._tokens))
+    def about(self, tokens: list[Any], unread: frozenset[int]) -> bool:
+        """Whether these are the same tokens, and not equal ones, for a guard
+        that leaves the same ones unread."""
+        if unread != self._unread or len(tokens) != len(self._tokens):
+            return False
+        return all(map(operator.is_, tokens, self._tokens))
 
     def copies(self) -> list[Any]:
         """What the guard is to look at now."""
@@ -601,7 +686,10 @@ class Asked:
         if kept is not None:
             return kept
         copies: list[Any] = []
-        for token in self._tokens:
+        for place, token in enumerate(self._tokens):
+            if place in self._unread:
+                copies.append(token)
+                continue
             memo: dict[int, Any] = {}
             copies.append(sealed(token, self._where, memo))
             if _A_PICTURE in memo:

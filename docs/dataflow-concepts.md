@@ -121,9 +121,11 @@ action would, and *peeks* without consuming: if it's false, the token stays for
 another action. It looks at a copy of the token, so a guard that changes what it
 is given changes nothing the action, or another node, reads.
 
-It is asked again each time any node fires, for as long as its token waits. A large
-picture or array is copied for it each time: where such a token may wait long, send
-what the guard asks about (its size) on a port of its own, and ask about that.
+It is asked again each time any node fires, for as long as its token waits. A guard
+that never reads the token (`lambda self, image: len(self.pictures) < self.count`)
+costs no copy of it. One that reads a large picture or array has it copied each time:
+where such a token may wait long, send what the guard asks about (its size) on a port
+of its own, and ask about that.
 
 ```python
 from wfpy import action, guard

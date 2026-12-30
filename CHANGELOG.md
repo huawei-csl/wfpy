@@ -1144,6 +1144,10 @@ and Claude Code a turn as well.
   `self` there is not copied. A large list, array or picture costs the time and
   the memory of a copy as it is sent and of one for each task that reads it;
   text, `bytes`, numbers, dates and a `File` cost nothing.
+- A value that waits on a guard is copied for the guard only if the guard reads
+  it. `lambda self, image: len(self._pictures) < self._count` never looks at
+  `image`, so a large picture that waits its turn there costs no copy each time
+  another node fires. A guard that may read its value in any way has a copy.
 - A run stopped at once is continued from its journal: `wfpy run
   --resume-from <run>` with no `--at-step` (`run(resume_from=<run folder>)`)
   of a run with no checkpoint keeps every firing whose journal line is
