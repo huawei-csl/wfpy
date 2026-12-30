@@ -6,6 +6,7 @@ like RuntimeActor, FifoPlan, TaskMeta, AgentSpec, and PortDescriptor.
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from typing import Any, Iterator
 
@@ -313,25 +314,56 @@ def every_field_of_a_failure_is_in_its_line(monkeypatch: pytest.MonkeyPatch) -> 
     monkeypatch.setattr(FailedGeneration, "fields", fields)
 
 
+#: What says where a home, its caches and its settings are, for wfpy and for the
+#: libraries of a model host, as whoever runs the tests has it.
+_PERSONS = {
+    name: os.environ.get(name)
+    for name in (
+        *("HOME", "XDG_CACHE_HOME", "XDG_CONFIG_HOME"),
+        *("HF_HOME", "HF_HUB_CACHE", "HUGGINGFACE_HUB_CACHE", "WFPY_MODEL_CACHE"),
+    )
+}
+
+
 @pytest.fixture(scope="session", autouse=True)
 def nothing_in_the_persons_home(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Path]:
-    """The home of whoever runs the tests is theirs: wfpy keeps its notes and
-    the files it fetched in its ``.cache``, and reads the connectors file, whose
-    `[connectors.opencode]` an agent that names no connector takes, in its
-    ``.config``. A session's tests, and the processes they start, have a home of
-    their own, for a fixture of a whole module too; a test that sets one of
-    these variables has the folder it says. Held by
+    """The home of whoever runs the tests is theirs: wfpy keeps what it fetched
+    in its ``.cache``, a host's hub the models it downloaded, and an agent that
+    names no connector takes the `[connectors.opencode]` of its ``.config``. A
+    session's tests, and the processes they start, have a home of their own, for
+    a fixture of a whole module too, and no cache the tester's variables name; a
+    test that sets one of these has the folder it says. A test does not have to
+    say it, since one that goes wrong writes where it never meant to: a model
+    was downloaded into a tester's cache by a test of a download that is
+    refused, with a wfpy that did not refuse it. Held by
     ``tests/test_the_persons_home.py``."""
     home = tmp_path_factory.mktemp("home")
-    folders = {
-        "HOME": home,
-        "XDG_CACHE_HOME": home / ".cache",
-        "XDG_CONFIG_HOME": home / ".config",
-    }
+    own = {"HOME": home, "XDG_CACHE_HOME": home / ".cache", "XDG_CONFIG_HOME": home / ".config"}
     with pytest.MonkeyPatch.context() as session:
-        for name, folder in folders.items():
-            session.setenv(name, str(folder))
+        for name in _PERSONS:
+            if name in own:
+                session.setenv(name, str(own[name]))
+            else:
+                session.delenv(name, raising=False)
         yield home
+
+
+@pytest.fixture(scope="module")
+def in_the_persons_home(nothing_in_the_persons_home: Path) -> Iterator[None]:
+    """For tests that drive a real agent, which is logged in in the home of
+    whoever runs them (`tests/test_acp_simple.py`). wfpy's own connectors file
+    of that home is still not read."""
+    from wfpy import connectors
+
+    file = nothing_in_the_persons_home / ".config" / "wfpy" / "connectors.toml"
+    with pytest.MonkeyPatch.context() as module:
+        for name, value in _PERSONS.items():
+            if value is None:
+                module.delenv(name, raising=False)
+            else:
+                module.setenv(name, value)
+        module.setattr(connectors, "user_file", lambda: file)
+        yield
 
 
 @pytest.fixture

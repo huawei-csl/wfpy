@@ -14,7 +14,7 @@ from __future__ import annotations
 import ast
 from typing import Any, Iterable
 
-from wfpy.types import port_side_by_name
+from wfpy.types import port_side, port_side_by_name
 
 CODE = "action_key"
 
@@ -106,7 +106,7 @@ def _names_none(action: str, keyword: str, key: Any, count: Any, ports: list[Por
     owner = action.split(".", 1)[0]
     words: dict[str, list[str]] = {}
     for attr, name, direction in ports:
-        if (direction if direction in ("in", "out") else port_side_by_name(name)) == side:
+        if port_side(name, direction) == side:
             others = words.setdefault(name, [])
             if attr != name:
                 others.append(attr)
@@ -284,8 +284,7 @@ def static_may_use(
         return True
     name = next(str(port["name"]) for port in ports if port["attr"] == attr)
     if not actions:
-        # An inferred action gives its value to each port of an output's name.
-        return side == "out" and port_side_by_name(name) == "out"
+        return False  # an inferred action goes by the directions declared
     for *_place, given in actions.values():
         value = given.get("consumes" if side == "in" else "produces")
         if value is None:
