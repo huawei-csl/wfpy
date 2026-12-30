@@ -2549,7 +2549,12 @@ does for its download: it stops the group (`SIGSTOP` to the group), waits
 until each of its processes is stopped (`GROUP_STOPPED_WAIT_S`, 0.5 s),
 reads which partial files they have open, kills the group, removes those
 files, and waits for the killed processes to be gone (`GROUP_GONE_WAIT_S`,
-2 s, after which it logs a warning naming them). It removes a file only in
+2 s, after which it logs one warning naming them, and does not wait for them
+again). A killed process whose thread waits in the kernel for the disk, in an
+`fsync`, is gone only once the disk has answered: it runs nothing more, but
+its files and its locks are held until then, whatever has ended meanwhile,
+wfpy included. Every thread of a process is looked at for this, since its
+first one is dead at once. It removes a file only in
 a cache the host named for a download, and named as the host said (the
 `cache` and the `partials` of its `downloading` event, kept for each host; a
 pattern that is not `*.` and a suffix, or whose suffix is a model file's, as
