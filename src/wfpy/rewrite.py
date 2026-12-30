@@ -2283,7 +2283,7 @@ def _touches(edge: dict[str, Any], names: set[str]) -> bool:
     )
 
 
-def _drawn_end(end: dict[str, Any]) -> str:
+def _written_end(end: dict[str, Any]) -> str:
     """An end of a static graph's edge as a `connect()` writes it."""
     if end.get("kind") == "workflow":
         return f'"{end.get("port", "")}"'
@@ -2344,7 +2344,7 @@ def _wiring_notices(
         if _touches(edge, unknown):
             continue
         source, target = edge.get("from") or {}, edge.get("to") or {}
-        pair = (_drawn_end(source), _drawn_end(target))
+        pair = (_written_end(source), _written_end(target))
         on_this = (target.get("kind") == "node" and target.get("nodeId") == node_id) or (
             target.get("kind") != "node"
             and source.get("kind") == "node"
@@ -4395,7 +4395,7 @@ class RewriteEngine:
         lines = [place.get("line") for place in (made_at, at)]
         if beside is None or not self._unread_reader().every_run_comes_to(self._line_of(fn), lines):
             return None
-        producer = _drawn_end(beside.get("from") or {})
+        producer = _written_end(beside.get("from") or {})
         message = two_sources_message(kind, name, producer, made_at, at)
         text, may_be_none = written
         if may_be_none:
@@ -4416,13 +4416,15 @@ class RewriteEngine:
     ) -> dict[str, Any] | None:
         """What a run warns of the `if_()` or the `loop()` (`kind`) drawn as
         `node` that nothing feeds (`graph.no_source_notice`). Said where the
-        source shows it: nothing of the body is left unread, and the body does
-        no more with the construct than enter its blocks and read its outputs."""
+        source shows it: the body does no more with the construct, in any block
+        of it, than enter its blocks and read its outputs."""
         call = self._call_of(node)
         name = str(node.get("id", ""))
-        if call is None or call[0].args or self.__dict__.get("_unread_blocks"):
+        if call is None or call[0].args:
             return None
-        if any((edge.get("to") or {}).get("nodeId") == name for edge in edges):
+        port = "cond" if kind == "if" else "iter"
+        ends = [edge.get("to") or {} for edge in edges]
+        if any((to.get("nodeId"), to.get("port")) == (name, port) for to in ends):
             return None
         try:
             body = _ast_parse(cst.Module([fn]).code)
@@ -4506,7 +4508,7 @@ class RewriteEngine:
             # the value takes its place.
             if (to.get("nodeId"), to.get("port")) != (name, port) or at == node.get("location"):
                 continue
-            producer = _drawn_end(edge.get("from") or {})
+            producer = _written_end(edge.get("from") or {})
             raise RewriteError(
                 message=two_sources_message(kind, name, producer, None, at),
                 diagnostic={

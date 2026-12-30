@@ -891,6 +891,13 @@ def test_an_edit_gives_no_construct_a_second_source(tmp_path: Path, op: str, row
     assert file.read_bytes() == before
 
 
+def test_a_body_that_sends_to_the_loop_s_out_is_no_second_source(tmp_path: Path) -> None:
+    body = 'l = loop([1, 2])\nwith l:\n    k = Tag(tag="k")\n    connect(l.item, k.In)\n'
+    file = _file(tmp_path, body + '    connect(k.Out, l.out)\nconnect(l.out, "Seen")')
+    _ran(file, tmp_path)
+    assert not _sidecar(file).get("errors")
+
+
 @pytest.mark.parametrize("call", ["if_()", "if_(None)", "loop()", "loop(None)"])
 def test_a_call_with_nothing_written_is_connected(tmp_path: Path, call: str) -> None:
     file = _file(tmp_path, SOURCES + f'x = {call}\nconnect(p.Out, "Then")')
@@ -1050,6 +1057,16 @@ def test_a_loop_of_the_project_s_own_is_no_construct(
     assert file.read_text() == before
 
 
+def test_a_method_named_loop_is_no_construct(tmp_path: Path) -> None:
+    kit = "class Kit:\n    def loop(self, port: object) -> object:\n        return port\n"
+    file = tmp_path / "wf.py"
+    head = HEAD.replace("@task\nclass Send", kit + "\n\n@task\nclass Send", 1)
+    file.write_text(written("kit = Kit()\np = Send(values=[1])\nx = kit.loop(p.Out)", head))
+    assert _ran(file, tmp_path) == {}
+    graph = _sidecar(file)
+    assert graph["edges"] == [] and not graph.get("errors")
+
+
 # ── Rows of the review ────────────────────────────────────────────────
 
 
@@ -1087,11 +1104,12 @@ def test_a_port_of_a_type_the_source_does_not_tell_is_connected(tmp_path: Path) 
     assert (edge["to"]["nodeId"], edge["to"]["port"]) == ("c", "cond")
 
 
-def test_deleting_the_producer_of_two_constructs_empties_both(tmp_path: Path) -> None:
-    file = _file(tmp_path, "p = Send(values=[0])\nc = if_(p.Out)\nd = if_(p.Out)")
+@pytest.mark.parametrize("between", ["\n", "; "], ids=["two-lines", "one-line"])
+def test_deleting_the_producer_of_two_constructs_empties_both(tmp_path: Path, between: str) -> None:
+    file = _file(tmp_path, f"p = Send(values=[0])\nc = if_(p.Out){between}d = if_(p.Out)")
     reply = _edit(file, "deleteNode", workflow="flow", name="p")
     assert reply.status == "ok", reply.message
-    assert _body(file) == "c = if_()\nd = if_()"
+    assert _body(file) == f"c = if_(){between}d = if_()"
 
 
 def test_the_out_of_a_finished_loop_is_a_none_which_is_false(tmp_path: Path) -> None:

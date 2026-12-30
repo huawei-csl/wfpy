@@ -200,11 +200,7 @@ def warn_wiring_mistakes(graph: WorkflowGraph, module: str | None = None) -> Non
         )
         warn(message, again.called_at or again.source)
 
-    fed = {
-        conn.to_port.control_node_id
-        for conn in graph.connections
-        if isinstance(conn.to_port, ControlPortInstance)
-    }
+    fed = {_construct_fed(conn) for conn in graph.connections}
     for node_id, made in graph.control_nodes.items():
         if made.empty and node_id not in fed:
             name = graph.control_local_names.get(node_id, made.name)
@@ -1244,6 +1240,15 @@ class TwoSources(ValueError):
         self.line: int | None = place.get("line")
 
 
+def _construct_fed(conn: Connection) -> str | None:
+    """The `if_` or the `loop` that reads what ``conn`` sends, by its ``cond``
+    or its ``iter``; none for its ``out``, which a body may send to."""
+    into = conn.to_port
+    if isinstance(into, ControlPortInstance) and into.port_name in ("cond", "iter"):
+        return into.control_node_id
+    return None
+
+
 def two_sources(graph: WorkflowGraph) -> list[tuple[ControlNodeRecord, Connection, str]]:
     """Each `if_` and `loop` of *graph* with a value written in its call and a
     connection into it, with that connection and what wfpy says of it. The two
@@ -1253,14 +1258,14 @@ def two_sources(graph: WorkflowGraph) -> list[tuple[ControlNodeRecord, Connectio
     found: list[tuple[ControlNodeRecord, Connection, str]] = []
     seen: set[str] = set()
     for conn in graph.connections:
-        into = conn.to_port
-        if not isinstance(into, ControlPortInstance) or into.control_node_id in seen:
+        fed = _construct_fed(conn)
+        if fed is None or fed in seen:
             continue
-        record = graph.control_nodes.get(into.control_node_id)
+        record = graph.control_nodes.get(fed)
         if record is None or (record.condition is None and record.iterable is None):
             continue
-        seen.add(into.control_node_id)
-        name = graph.control_local_names.get(into.control_node_id, record.name)
+        seen.add(fed)
+        name = graph.control_local_names.get(fed, record.name)
         said = two_sources_message(
             record.kind,
             name,
@@ -1277,10 +1282,9 @@ def refuse_two_sources(graph: WorkflowGraph) -> None:
     (`two_sources`). Called once the builder has returned, as
     `warn_wiring_mistakes` is, for the names it says."""
     for conn in graph.connections:
-        if isinstance(conn.to_port, ControlPortInstance):
-            record = graph.control_nodes.get(conn.to_port.control_node_id)
-            if record is not None and record.fed_at is None:
-                record.fed_at = conn.called_at or conn.source
+        record = graph.control_nodes.get(_construct_fed(conn) or "")
+        if record is not None and record.fed_at is None:
+            record.fed_at = conn.called_at or conn.source
     for _record, conn, said in two_sources(graph):
         raise TwoSources(said, graph, conn)
 
