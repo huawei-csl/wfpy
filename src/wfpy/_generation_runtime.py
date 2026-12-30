@@ -1744,12 +1744,30 @@ def fetch_fault(table: ModelTable, host: Any) -> list[str]:
     """Why wfpy fetches none of the files the table's engine lists, whatever
     lets it download, and what to do, a line each: its token may not be sent
     (`token_held_back`), or the environment of its host says to use no
-    network."""
+    network, or names a cache that cannot be written."""
     from wfpy._model_host import no_network_said
 
     held = token_held_back(table, host)
+    if held:
+        return held.lines(not_downloaded(table), _shut_too(table, host))
     offline = no_network_said({**os.environ, **dict(host.env)})
-    return held.lines(not_downloaded(table)) if held else [offline] if offline else []
+    return [offline] if offline else _shut_fault(table, host)
+
+
+def _shut_fault(table: ModelTable, host: Any) -> list[str]:
+    """The same of a cache that cannot be written, or is not there: why, and
+    what to do."""
+    if not listed_files(table):
+        return []
+    store = _store_of(table, host.env)
+    return [*store.shut_said()] if store.looks_shut() else []
+
+
+def _shut_too(table: ModelTable, host: Any) -> str:
+    """Why the cache takes nothing either, for the refusal of a token, which
+    comes first and says what to do: a fetch that is let go would meet it
+    next. "" where it takes the files."""
+    return "".join(_shut_fault(table, host)[:1])
 
 
 def token_held_back(table: ModelTable | LoraTable, host: Any, **of: Any) -> HeldBack | None:
@@ -2332,6 +2350,10 @@ def invoke_generation(
                 say(f"[wfpy][agent] {instance}: {_left_out(out, name)}")
             for ended in loaded.get("endedEmpty") or []:
                 say(f"[wfpy][agent] {instance}: {_ended_empty(ended, name)}")
+            links = str(loaded.get("linksIn") or "")
+            # Once a run: each of its models loaded there would say it.
+            if links and (generations is None or generations.is_first("linksIn", links)):
+                say(f"[wfpy][agent] {instance}: {_links_said(links)}")
             for made in loaded.get("madeRoom") or []:
                 say(f"[wfpy][agent] {instance}: {_made_room(made, name)}")
             start_ms = int(loaded.get("startMs") or 0)
@@ -2997,10 +3019,20 @@ class _DownloadLines:
         lead = f"{self.prefix}: " if self.prefix else "  "
         if event.get("cache") is not None:
             self.last, self.restarts = time.monotonic(), 0
+            again = "wfpy does this once"
+            if event.get("notesIn"):
+                again = (
+                    "wfpy cannot write in that folder, so it keeps its notes in "
+                    f"{event['notesIn']}"
+                )
+            elif event.get("notKept"):
+                again = (
+                    "wfpy can write neither in that folder nor in your own cache folder, so "
+                    "every run checks them again"
+                )
             self.say(
                 f"{self.prefix or named}: checking {_size(event.get('bytesToCheck'))} of files "
-                f"placed by hand, in {os.path.join(str(event['cache']), 'files')}. wfpy does this "
-                "once"
+                f"placed by hand, in {os.path.join(str(event['cache']), 'files')}. {again}"
             )
             return
         self._say_restarts(event, lead)
@@ -3219,12 +3251,23 @@ def _refuse_what_is_held_back(
             raise ModelHostError("not-cached", "", lora=lora.name)
 
 
-def _no_token_sent(held: HeldBack, table: ModelTable | LoraTable, exc: Exception) -> InParts:
+def _no_token_sent(
+    held: HeldBack, table: ModelTable | LoraTable, exc: Exception, shut: str = ""
+) -> InParts:
     """A model or a LoRA whose token may not be sent: why, then what to do
-    (`_secret_pairs`), and what the host that looked for it said."""
-    told = held.told(not_downloaded(table))
-    told.detail = str(exc) or None
-    return _parts_of(told)
+    (`_secret_pairs`), and what the host that looked for it said, with
+    ``shut`` (`_shut_too`)."""
+    return _parts_of(held.told(not_downloaded(table), " ".join(filter(None, [str(exc), shut]))))
+
+
+def _not_fetched(exc: Exception, what: str, shut: list[str]) -> InParts:
+    """A model that wfpy fetches for no run, whatever allows it, since its
+    cache cannot be written: why, then what to do (`_shut_fault`)."""
+    from wfpy._model_host import InParts
+
+    why, *ways = shut
+    reason = f"the {what} is not on this machine: {exc}\n  {why}"
+    return InParts(("reason", reason), *(("fix", f"\n  {way}") for way in ways))
 
 
 def _ways(pull: str, source: Any, allow: str) -> list[tuple[str, str]]:
@@ -3255,7 +3298,10 @@ def _not_cached(
     store = {"store": "listed-files" if listed else "hub"}
     held = token_held_back(table, host)
     if held:
-        return _no_token_sent(held, table, exc), store
+        return _no_token_sent(held, table, exc, _shut_too(table, host)), store
+    shut = _shut_fault(table, host)
+    if shut:
+        return _not_fetched(exc, f"model '{table.name}'", shut), store
     at = f" at {str(revision)[:7]}" if revision else ""
     # The name resolves as the agent's model= does: the table, or the hub id.
     command = shlex.join(pull_argv("", model=table, revision=revision))
@@ -3314,9 +3360,13 @@ def _store_of(table: ModelTable, env: Any) -> Any:
     """The store of the files the table's engine lists (`listed_files`), in
     the cache its host keeps them in (``env``, of the host's table)."""
     from wfpy import _listed_files
+    from wfpy._model_host_client import REGISTRY
 
-    cache = _listed_files.cache_root({**os.environ, **dict(env)})
-    return _listed_files.Listed(table.engine, _model_id(table), listed_files(table), cache)
+    environ = {**os.environ, **dict(env)}
+    cache = _listed_files.cache_root(environ)
+    return _listed_files.Listed(
+        table.engine, _model_id(table), listed_files(table), cache, environ, REGISTRY.unwritten
+    )
 
 
 def on_disk(table: ModelTable, host: Any) -> dict[str, Any] | None:
@@ -3327,9 +3377,11 @@ def on_disk(table: ModelTable, host: Any) -> dict[str, Any] | None:
     download of it kept a part of a file, and ``fix`` (what to do, a line each)
     where nothing lets wfpy fetch it (`fetch_fault`). Files placed by hand that
     nobody read for their hash yet are ``unchecked``, with ``placed`` (bytes):
-    `check_placed` has them read. None where nothing is said
-    to be needed: an engine that lists no files of the model and does not look
-    itself."""
+    `check_placed` has them read. Files that are here, of a model that no run
+    can load for want of a place for its folder of links
+    (``Listed.no_place``), are ``refused``, with ``refusedAtLoad``. None where
+    nothing is said to be needed: an engine that lists no files of the model
+    and does not look itself."""
     from wfpy import _listed_files
     from wfpy._model_host import listed_missing
 
@@ -3355,12 +3407,15 @@ def on_disk(table: ModelTable, host: Any) -> dict[str, Any] | None:
     except _listed_files.Refused as exc:
         return said("unchecked", exc.message, None)
     more: dict[str, Any] = {k: found[k] for k in ("filesTotal", "bytesTotal")}
+    # Before a check, which can take minutes and would change nothing of it.
+    nowhere = "" if found["missing"] else store.no_place()
+    if nowhere:
+        return said("refused", "", True, path=store.where(), refusedAtLoad={"links": nowhere},
+                    **more)  # fmt: skip
     if found["here"]:
         # Its folder is made at its pull or its load. Every file can be here
         # before it, fetched for another model that lists them too.
-        made = os.path.isdir(found["folder"])
-        path = found["folder"] if made else os.path.join(store.cache, "files")
-        return said("ready", "", True, path=path, **more)
+        return said("ready", "", True, path=store.where(), **more)
     if not found["missing"]:
         placed = int(found["bytesUnchecked"])
         return said("unchecked", f"{_size(placed)} of files placed by hand are not checked yet",
@@ -3378,8 +3433,12 @@ def on_disk(table: ModelTable, host: Any) -> dict[str, Any] | None:
 def _listed_pull(table: ModelTable, host: Any, download: bool) -> dict[str, Any]:
     """The ``pull`` of a model whose files its engine lists: those placed by
     hand are read for their hash, whatever ``download`` says."""
+    from wfpy._model_host_client import REGISTRY
+
     assert table.runs_on is not None
+    notes = dict(REGISTRY.unwritten)
     return {
+        **({"unwritten": notes} if notes else {}),
         "op": "pull",
         "engine": table.runs_on.host_said(_model_id(table)),
         "name": table.name,
@@ -3405,6 +3464,8 @@ def check_placed(
         )
     finally:
         lines.close()
+    # What could be written nowhere, for `on_disk`.
+    REGISTRY.unwritten.update(reply.pop("unwritten", {}))
     return reply
 
 
@@ -3419,6 +3480,15 @@ def _discard_listed(table: ModelTable, env: Any) -> dict[str, Any]:
     except _listed_files.Refused as exc:
         raise ModelHostError(exc.code, exc.message) from None
     return {"discarded": gone if gone["partialsKept"] else None, "listed": True}
+
+
+def _links_said(folder: str) -> str:
+    """Where the links to a model's files are when neither their cache nor
+    the person's own folder takes them."""
+    return (
+        f"the links to the model's files are in {folder} for this run, because wfpy can make them "
+        "neither beside the files nor in your own cache folder. It removes them when it ends"
+    )
 
 
 def _not_pulled(
@@ -3500,7 +3570,7 @@ def pull_model(
     ``writer``, where given, writes them (`_pull_events`)."""
     import types
 
-    from wfpy import connectors
+    from wfpy import _listed_files, connectors
     from wfpy._model_host_client import REGISTRY, Generations, pull
 
     served = connectors.load_models(workspace).get(name)
@@ -3533,10 +3603,16 @@ def pull_model(
                     "bytes": found["bytesTotal"]}  # fmt: skip
         if found["state"] == "unchecked" and "placed" not in found:
             raise ValueError(str(found["reason"]))
+        if found["state"] == "refused":
+            raise ValueError(
+                f"the model '{name}' is in the cache, but no run can load it. "
+                f"{_listed_files.NO_PLACE} {_listed_files.NO_PLACE_FIX}\n"
+                f"  Detail: {found['refusedAtLoad']['links']}"
+            )
         if found.get("fix"):
             held = token_held_back(table, resolved.host)
             if held:
-                raise held.told(not_downloaded(table))
+                raise held.told(not_downloaded(table), _shut_too(table, resolved.host))
             why = f"the model '{name}' is not on this machine: {found['reason']}"
             raise ValueError("\n  ".join([why, *found["fix"]]))
         ours = _listed_pull(table, resolved.host, download)
@@ -3560,12 +3636,13 @@ def pull_model(
     }
     never = "" if held is None or ours or discard else _never_fetched(request, resolved.host)
     if never:
-        reply = {"cached": False, "reason": never}
+        reply: dict[str, Any] = {"cached": False, "reason": never}
     else:
         REGISTRY.run_started()
         try:
             host, _ = REGISTRY.host_for(resolved.host, generations)
             reply = pull(host, request, on_event=on_event, generations=generations)
+            REGISTRY.unwritten.update(reply.pop("unwritten", {}))
         finally:
             _pull_lines_end(lines, writer)
             REGISTRY.run_finished()
@@ -3573,7 +3650,7 @@ def pull_model(
         # Files placed by hand that are not the listed ones, where nothing
         # may be downloaded in their place.
         if held:
-            raise held.told(not_downloaded(table))
+            raise held.told(not_downloaded(table), _shut_too(table, resolved.host))
         raise ValueError(f"the model '{name}' is not on this machine: {reply.get('reason')}")
     return {
         **reply,
@@ -3662,7 +3739,7 @@ def pull_lora(
     generations = Generations()
     never = "" if held is None or discard else _never_fetched(request, spec)
     if never:
-        reply = {"cached": False, "reason": never}
+        reply: dict[str, Any] = {"cached": False, "reason": never}
     else:
         REGISTRY.run_started()
         try:

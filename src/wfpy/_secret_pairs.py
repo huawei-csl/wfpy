@@ -107,17 +107,19 @@ class HeldBack:
         if self.command:
             self.fix += ["If you trust this, name the host yourself:", f"  {self.command}"]
 
-    def lines(self, lead: str) -> list[str]:
+    def lines(self, lead: str, detail: str = "") -> list[str]:
         """``lead``, which says who and what was not done, with the reason
-        after it, then what to do, a line each."""
-        return [f"{lead}{self.safe}. {self.why}", *self.fix]
+        after it, then what to do, a line each, and last ``detail``, what else
+        is in the way."""
+        last = [f"Detail: {detail}"] if detail else []
+        return [f"{lead}{self.safe}. {self.why}", *self.fix, *last]
 
-    def told(self, lead: str) -> Told:
+    def told(self, lead: str, detail: str = "") -> Told:
         """The same as a refusal (``connectors.Told``)."""
         from wfpy.connectors import Told
 
         reason, *fix = self.lines(lead)
-        return Told(reason, "\n".join(fix), command=self.command)
+        return Told(reason, "\n".join(fix), command=self.command, detail=detail or None)
 
 
 def held_back(secret: Secret | None) -> HeldBack | None:
