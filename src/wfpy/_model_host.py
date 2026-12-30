@@ -881,13 +881,21 @@ def _partials(
 
 def _remove(partials: list[tuple[str, int, int]]) -> None:
     """Remove each partial file whose path still names the file read."""
-    for path, device, inode in partials:
+    for path, *file in partials:
         try:
-            now = os.stat(path, follow_symlinks=False)
-            if (now.st_dev, now.st_ino) == (device, inode):
+            if _is_still(path, *file):
                 os.unlink(path)
         except OSError:
             pass
+
+
+def _is_still(path: str, device: int, inode: int) -> bool:
+    """Whether ``path`` names the file that was read there."""
+    try:
+        now = os.lstat(path)
+    except OSError:
+        return False
+    return (now.st_dev, now.st_ino) == (device, inode)
 
 
 # ── macOS: a process's files and state, from libproc ─────────────────────
@@ -2281,9 +2289,9 @@ class _Download:
                 if self.began is not None:
                     by = max(deadline, time.monotonic() + 0.1)
                     self.left = _left_by_a_download(self.partials, self.began, by)
+                _remove_scratch(self.scratch)
                 if stopped and self.left and self.tell is not None:
                     self.tell(self.left)
-                _remove_scratch(self.scratch)
         finally:
             self._lock.release()
             with _DOWNLOADS_GUARD:
@@ -2352,12 +2360,12 @@ def _left_by_a_download(
     places: list[PartialFiles], since: float, by: float = math.inf
 ) -> dict[str, Any]:
     """The unfinished files that are there once a download has ended, by the
-    names its engine gave: those written ``since`` it began, and that no
-    process holds open. wfpy could not remove them, or did not know whose they
-    are (a program or a library in C opened them). The fields an event says
-    them in, ``LEFT_SAID`` by name; none where there is none. A folder of many
-    is read for ``LEFT_LOOK_S``, and not past ``by``: the download's end
-    waits."""
+    names its engine gave: those written ``since`` it began, that no process
+    holds open and that are there still, since a program may go on. wfpy could
+    not remove them, or did not know whose they are (a program or a library in
+    C opened them). The fields an event says them in, ``LEFT_SAID`` by name;
+    none where there is none. A folder of many is read for ``LEFT_LOOK_S``, and
+    not past ``by``: the download's end waits."""
     found = {}
     until = min(by, time.monotonic() + LEFT_LOOK_S)
     for place in places:
@@ -2379,7 +2387,7 @@ def _left_by_a_download(
                 if stat.S_ISREG(its.st_mode) and its.st_ctime >= since - 0.01:
                     found[path] = (its.st_dev, its.st_ino)
     held = _held_open(set(found.values())) if found else set()
-    left = sorted(path for path, file in found.items() if file not in held)
+    left = sorted(p for p, file in found.items() if file not in held and _is_still(p, *file))
     if not left:
         return {}
     # A name may hold a line break, or bytes that are no text.
