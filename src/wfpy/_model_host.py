@@ -8194,7 +8194,10 @@ def main() -> None:
         host.release_all()
         shutil.rmtree(host.scratch, ignore_errors=True)
         _remove_links()
-        out.flush()
+        try:
+            out.flush()
+        except (OSError, ValueError):
+            pass  # a word for a wfpy that was gone is still in it
         _end_programs(lambda: list(_PLACES), of_the_group=True)
     # Not a return: a generation still running on a thread must not keep the
     # process, whose wfpy has gone.

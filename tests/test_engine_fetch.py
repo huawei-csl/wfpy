@@ -839,6 +839,23 @@ def test_a_program_that_a_fetch_started_ends_with_the_host(
             os.kill(program, signal.SIGKILL)
 
 
+@_LINUX
+def test_a_program_ends_though_the_host_had_a_word_for_a_wfpy_that_is_gone(paint: Paint) -> None:
+    """The host says what a download left, and nobody reads it."""
+    paint.does(fetch=_PROGRAM % False + _IN_C % True + _HELD)
+    program = 0
+    try:
+        with _holding(paint, "models", "pull", "oil") as (proc, _, _):
+            program = int((paint.home / "program").read_text())
+            proc.kill()
+            proc.wait(60)
+            until(lambda: not _alive(program))
+        assert _left(paint) == ["a.half", "another.part", "c.part", "d\n.part"]
+    finally:
+        if program and _alive(program):
+            os.kill(program, signal.SIGKILL)
+
+
 def test_a_fetch_that_says_a_place_waits_for_the_host() -> None:
     """It may open such a file once the host knows, and not before; with the
     host gone it goes no further."""
