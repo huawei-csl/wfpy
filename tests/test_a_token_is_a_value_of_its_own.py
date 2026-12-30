@@ -9,6 +9,7 @@ from __future__ import annotations
 import ast
 import asyncio
 import collections
+import collections.abc
 import copy
 import dataclasses
 import enum
@@ -692,6 +693,19 @@ class Holds:
         self.lock = threading.Lock()
 
 
+class NoCopy(collections.abc.Mapping[str, int]):
+    """A mapping of a person's own, with no ``copy()``."""
+
+    def __getitem__(self, key: str) -> int:
+        return 1
+
+    def __iter__(self) -> Any:
+        return iter("a")
+
+    def __len__(self) -> int:
+        return 1
+
+
 def _items() -> Any:
     yield 1
 
@@ -722,6 +736,18 @@ REFUSED: list[tuple[Callable[[], Any], str, str, str]] = [
         "A ValueError",
         "a lock",
         "Send its text, str(error), or an exception that holds only data.",
+    ),
+    (
+        lambda: types.MappingProxyType(collections.UserDict(a=threading.Lock())),
+        "A mappingproxy",
+        "a lock",
+        f"{_DATA} lock in the node that uses it.",
+    ),
+    (
+        lambda: types.MappingProxyType(NoCopy()),
+        "A mappingproxy",
+        "",
+        f"{_DATA} mappingproxy in the node that uses it. Python says: AttributeError",
     ),
     (
         lambda: sys._getframe(),
@@ -1010,6 +1036,21 @@ def test_one_value_held_twice_is_one_in_the_copy_and_a_loop_ends() -> None:
     record.items.append(record)
     copied = tokens.own(record)
     assert copied.items[0] is copied and copied is not record
+
+
+def test_a_long_list_is_copied_whole_a_part_at_a_time(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Whatever part holds what must be copied, and at a part's end."""
+    monkeypatch.setattr(tokens, "_AT_ONCE", 4)
+    for length in range(14):
+        for place in range(length):
+            value: list[Any] = list(range(length))
+            value[place] = [place]
+            for whole in (value, tuple(value)):
+                copied = tokens.own(whole)
+                assert copied == whole and copied[place] is not value[place]
+        assert tokens.own(list(range(length))) == list(range(length))
+        numbers = tuple(range(length))
+        assert tokens.own(numbers) is numbers
 
 
 def test_a_value_made_on_the_way_is_not_taken_for_another() -> None:

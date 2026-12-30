@@ -30,6 +30,7 @@ import collections
 import contextlib
 import copyreg
 import io
+import itertools
 import operator
 import pathlib
 import re
@@ -80,12 +81,12 @@ def _copy(value: Any, memo: dict[int, Any]) -> Any:
     known = memo.get(id(value), memo)
     if known is not memo:
         return known
-    copier = _COPIERS.get(cls)
-    if copier is not None:
-        return copier(value, memo)
     if issubclass(cls, type):
         return value
+    copier = _COPIERS.get(cls)
     try:
+        if copier is not None:
+            return copier(value, memo)
         by_the_class = getattr(value, "__deepcopy__", None)
         if by_the_class is not None:
             # One that returns the value itself says that nothing can change
@@ -115,15 +116,30 @@ def _keep(value: Any, memo: dict[int, Any]) -> None:
 # ── The containers of Python ─────────────────────────────────────────────
 
 
+#: The items looked at in one call into C, which holds the interpreter's lock:
+#: a list of any length leaves the other threads their turns (a stop's).
+_AT_ONCE = 1 << 16
+
+
 def _list(value: list[Any], memo: dict[int, Any]) -> list[Any]:
-    new: list[Any]
-    if _AS_IT_IS.issuperset(map(type, value)):
-        new = memo[id(value)] = value.copy()
-        return new
-    new = memo[id(value)] = []
-    for item in value:
-        new.append(item if type(item) in _AS_IT_IS else _copy(item, memo))
+    new: list[Any] = []
+    memo[id(value)] = new
+    for start in range(0, len(value), _AT_ONCE):
+        part = value[start : start + _AT_ONCE]
+        if _AS_IT_IS.issuperset(map(type, part)):
+            new.extend(part)
+        else:
+            for item in part:
+                new.append(item if type(item) in _AS_IT_IS else _copy(item, memo))
     return new
+
+
+def _nothing_can_change(items: Iterable[Any]) -> bool:
+    kinds = map(type, items)
+    while part := set(itertools.islice(kinds, _AT_ONCE)):
+        if not part <= _AS_IT_IS:
+            return False
+    return True
 
 
 def _dict(value: dict[Any, Any], memo: dict[int, Any]) -> dict[Any, Any]:
@@ -137,7 +153,7 @@ def _dict(value: dict[Any, Any], memo: dict[int, Any]) -> dict[Any, Any]:
 
 
 def _tuple(value: tuple[Any, ...], memo: dict[int, Any]) -> tuple[Any, ...]:
-    if _AS_IT_IS.issuperset(map(type, value)):
+    if _nothing_can_change(value):
         return value
     items = tuple(_copy(item, memo) for item in value)
     # A value that holds itself through this tuple was copied on the way.
@@ -156,7 +172,7 @@ def _set(value: set[Any], memo: dict[int, Any]) -> set[Any]:
 
 
 def _frozenset(value: frozenset[Any], memo: dict[int, Any]) -> frozenset[Any]:
-    if _AS_IT_IS.issuperset(map(type, value)):
+    if _nothing_can_change(value):
         return value
     new = memo[id(value)] = frozenset(_copy(item, memo) for item in value)
     return new
