@@ -829,7 +829,10 @@ the file, a block, or what a function is given.
   an object that is given the node, a function that is given `locals()`, and a
   helper that the file defines twice or that has a decorator.
 - It is one on one way through the workflow and another class's on the other: it
-  is renamed, and said. A deletion is refused at that line.
+  is renamed, and said. A deletion is refused at that line. So it is for a name
+  that `usedIn` has and a line that wfpy does not read gives, where another line
+  gives it too, or that one is in a loop or in a workflow with parameters:
+  `usedIn` does not say which line, or which turn, made the node.
 - The word itself is computed (`getattr(x, p)`): the entry's `line` is the one
   that gives the word, or the `getattr`'s where no line has it written whole.
 
@@ -852,6 +855,11 @@ These are not followed, and no entry says them:
 - a port got by a `getattr` or an `attrgetter` that the file hands on
   (`partial(getattr, x)("In")`, `map(attrgetter("In"), nodes)`), or by another
   call that gives an attribute (`operator.methodcaller("__getattr__", "In")(x)`);
+- a class that another file imports beside another thing of that name (`try: from
+  tasks import TaskA`, `except ImportError: TaskA = None`) or gets from a registry
+  which a third file keeps, and in any file a node that a `for` takes from a `map`
+  of a `lambda`, an `attrgetter` of two names or a dotted one, `case
+  TaskA(In=port)`, and what `exec` runs;
 - a file that is not in `usedIn`, and one outside the project.
 
 `reorderEntityPorts` puts a definition's ports in the order a diagram draws
