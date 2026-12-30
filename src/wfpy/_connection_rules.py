@@ -26,7 +26,16 @@ import dataclasses
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Iterable, Mapping
 
-from wfpy._port_types import RESOURCE, UNREAD, Form, feeds, known_type, known_unbound, read
+from wfpy._port_types import (
+    RESOURCE,
+    UNREAD,
+    Form,
+    feeds,
+    known_type,
+    known_unbound,
+    read,
+    said_apart,
+)
 from wfpy.types import port_side
 
 if TYPE_CHECKING:
@@ -152,9 +161,10 @@ def refusal(
         change = "Give the two ports one type, or put a node between them that converts the value."
         if source.type.cls is str and target.type.kind == RESOURCE:
             change = f"If it is the path of a file, declare {source.text} as a File too."
+        gives, takes = said_apart(source.type, target.type)
         return TYPE_MISMATCH, (
-            f"{source.text} cannot go into {target.text}: it gives {source.type.text}, "
-            f"and {target.text} takes {target.type.text}.{at} {change}"
+            f"{source.text} cannot go into {target.text}: it gives {gives}, "
+            f"and {target.text} takes {takes}.{at} {change}"
         )
     if source.ext and target.ext and not extension_goes(source.ext, target.ext):
         gives, takes = extension(source.ext), extension(target.ext)

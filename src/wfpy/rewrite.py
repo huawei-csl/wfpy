@@ -62,7 +62,7 @@ from wfpy._connection_rules import (
     refusal,
     type_written,
 )
-from wfpy._port_types import Form
+from wfpy._port_types import Form, feeds, said_apart
 from wfpy._source_text import python_literal, writable_between
 from wfpy._sure_names import (
     Doubt,
@@ -4337,9 +4337,9 @@ class RewriteEngine:
     def _note_refused_arguments(
         self, call: cst.Call, flow: _Flow, simple: cst.CSTNode, bindings: dict[str, str] | None
     ) -> None:
-        """Say, on the graph at its line and on each node it names, a
-        `connect()` that a run refuses for the arguments it is given: nothing
-        is drawn for it."""
+        """Say, on the graph at its line and on each node it names, a call of
+        wfpy's `connect`, by whatever name, that a run refuses for the
+        arguments it is given: nothing is drawn for it."""
         from wfpy._unread_blocks import WRONG_ARGUMENTS, refused_entry
 
         positions = self._source_positions()
@@ -4349,7 +4349,10 @@ class RewriteEngine:
         line = at.start.line
         names = [arg.keyword.value for arg in call.args if arg.keyword is not None]
         message = self._unread_reader().refused_arguments(
-            len(call.args) - len(names), names, flow.lines_to(line)
+            self._resolve_expr_code(call.func, bindings),
+            len(call.args) - len(names),
+            names,
+            flow.lines_to(line),
         )
         if message is None:
             return
@@ -4747,6 +4750,8 @@ class RewriteEngine:
                                 flow.no_node.add(target.value)
                         continue
 
+                    # `c = connect(a.Out, to=b.In)`.
+                    self._note_refused_arguments(call, flow, simple, bindings)
                     if isinstance(target, cst.Name):
                         callee = self._resolve_expr_code(call.func, bindings)
                         makes, why = self._call_makes_node(callee)
@@ -4801,9 +4806,8 @@ class RewriteEngine:
                         continue
 
                     call = simple.value
-                    if self._resolve_expr_code(call.func, bindings) != "connect":
-                        continue
-                    given_ends = _connect_ends(call)
+                    named_so = self._resolve_expr_code(call.func, bindings) == "connect"
+                    given_ends = _connect_ends(call) if named_so else None
                     if given_ends is None:
                         self._note_refused_arguments(call, flow, simple, bindings)
                         continue
@@ -7746,8 +7750,10 @@ class RewriteEngine:
             details["sourceScope"] = scope_of[written["from"]["nodeId"]]
             details["targetScope"] = scope_of[written["to"]["nodeId"]]
         elif refused.code == TYPE_MISMATCH:
-            details["sourceType"] = source.type.text
-            details["targetType"] = target.type.text
+            gives, takes = source.type, target.type
+            of_one = feeds(gives, takes)  # refused for their extensions
+            texts = (gives.text, takes.text) if of_one else said_apart(gives, takes)
+            details["sourceType"], details["targetType"] = texts
             if source.ext and target.ext:
                 details["sourceExt"], details["targetExt"] = source.ext, target.ext
         self._set_module(module)

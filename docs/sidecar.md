@@ -129,7 +129,9 @@ file that does not import. It is one a reader can draw:
   every run refuses it, the graph says so in the run's words, as an error of
   code `node_not_port` or `not_a_port` at that line, on the node too, and is
   `partial`. So it does of a `connect()` not given a source and a target
-  (`connect(a.Out, to=b.In)`), code `wrong_arguments`, on each node it names.
+  (`connect(a.Out, to=b.In)`), code `wrong_arguments`, on each node it names,
+  by another name too (`wfpy.connect(...)`, `from wfpy import connect as link`)
+  where the file shows that it is wfpy's.
 - Only the statements of the builder's own body are read (with a `with`
   scope's and those of a helper function of the same file it calls), never a
   Python `if`, `for`, `while` or `try` block: a node made or a `connect()`

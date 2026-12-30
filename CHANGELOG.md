@@ -1260,9 +1260,11 @@ and Claude Code a turn as well.
 - A diagram says a `connect()` that is not given a source and a target
   (`connect(a.Out, to=b.In)`), in the words of the run that refuses it: an error
   at its line and on the nodes it names, code `wrong_arguments`. It drew that one
-  as a connection, and said nothing of one with too few ends or too many. The
-  diagram of a file that does not import no longer calls a node given for its
-  port a `SyntaxError`.
+  as a connection, and said nothing of one with too few ends or too many. A
+  `connect` by another name (`wfpy.connect`, `from wfpy import connect as link`)
+  is held to the same where the file shows that it is wfpy's. The diagram of a
+  file that does not import no longer calls a node given for its port a
+  `SyntaxError`.
 - The sidecar's drawing of a large workflow is much faster: it read the workflow
   again for each connection. A chain of 50 nodes took 10.7 s of processor time
   and takes 0.5 s.

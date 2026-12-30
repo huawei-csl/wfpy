@@ -21,6 +21,7 @@ from typing import Any
 import libcst as cst
 import pytest
 
+import wfpy
 from wfpy import run
 from wfpy._graph_export import export_graph_json
 from wfpy._static_plan import static_graph_document
@@ -432,6 +433,27 @@ def flow():
 """
 
 
+#: wfpy's `connect` under other names, and helpers that call it.
+CONNECTS = """
+import wfpy
+import wfpy as w
+from wfpy import connect as link
+
+joined = link
+read_of = wfpy.connect
+
+
+def short(x):
+    connect(x.Out, to="R")
+
+
+def by(x, given):
+    given(x.Out, to="R")
+
+
+"""
+
+
 def _errored(nodes: list[dict[str, Any]], noted: str) -> dict[str, str]:
     """The nodes marked with an error, each with what it says; `noted` is where
     the sidecar's graph and the document keep it."""
@@ -512,6 +534,19 @@ def test_an_end_that_is_no_port_is_said_as_a_run_refuses_it(
         ("connect()", []),
         ("short(b)", ["b"]),
         ("with loop([1]):\n        connect(a.Out, to=b.In)", ["a", "b"]),
+        # By another name, and with what it gives back kept.
+        ("wfpy.connect(a.Out, to=b.In)", ["a", "b"]),
+        ("w.connect(b.In)", ["b"]),
+        ("link(a.Out, b.In, a.In)", ["a", "b"]),
+        ("joined(a.Out, to=b.In)", ["a", "b"]),
+        ("read_of(a.Out, to=b.In)", ["a", "b"]),
+        ("c = connect(a.Out, to=b.In)", ["a", "b"]),
+        ("c = d = connect(a.Out, to=b.In)", ["a", "b"]),
+        ("c: object = wfpy.connect(b.In)", ["b"]),
+        ("c, d = 1, link(a.Out, to=b.In)", ["a", "b"]),
+        ('kept = {}; kept["c"] = connect(b.In)', ["b"]),
+        ("c = short(b)", ["b"]),
+        ("by(b, link)", ["b"]),
     ],
 )
 def test_a_connection_of_no_source_and_target_is_said_as_a_run_refuses_it(
@@ -519,7 +554,7 @@ def test_a_connection_of_no_source_and_target_is_said_as_a_run_refuses_it(
 ) -> None:
     """It is not drawn, and the graph says why."""
     text = NO_PORT.replace("LINE", line)
-    path = _file(tmp_path, NAMED + f'def short(x):\n    connect(x.Out, to="R")\n\n\n{text}')
+    path = _file(tmp_path, NAMED + CONNECTS + text)
     refusal = _refused_by_a_run(path)
     assert str(refusal).startswith("connect() ")
 
@@ -528,7 +563,9 @@ def test_a_connection_of_no_source_and_target_is_said_as_a_run_refuses_it(
     assert graph["partial"] is True
     assert (said["severity"], said["message"]) == ("error", refusal)
     assert said["code"] == "wrong_arguments"
-    wrong = 'connect(x.Out, to="R")' if line == "short(b)" else line.rpartition("\n")[2].strip()
+    wrong = line.rpartition("\n")[2].strip()
+    if "(b)" in line or line.startswith("by("):
+        wrong = 'given(x.Out, to="R")' if line.startswith("by(") else 'connect(x.Out, to="R")'
     written = Path(path).read_text(encoding="utf-8").splitlines()
     assert written[said["location"]["line"] - 1].strip() == wrong
     assert len(graph["edges"]) == 2
@@ -550,13 +587,57 @@ def test_a_connection_of_no_source_and_target_is_said_as_a_run_refuses_it(
         "connect(a.Out, *[b.In])",
         'connect(a.Out, **{"target": b.In})',
         "connect(source=a.Out, target=b.In)",
+        "c = connect(a.Out, b.In)",
+        "wfpy.connect(source=a.Out, target=b.In)",
+        "def link(x, to): pass\n    link(a.Out, to=b.In)",
+        "import sqlite3 as wfpy; db = wfpy.connect(':memory:', timeout=1.0); db.close()",
+        "with contextlib.suppress(TypeError):\n        c = connect(a.Out, to=b.In)",
+        "print(a, sep='')",
     ],
 )
 def test_no_arguments_a_run_takes_are_said_to_be_refused(tmp_path: Path, line: str) -> None:
     text = NO_PORT.replace("LINE", line).replace('    connect("Go", b.In)\n', "")
     if "def connect" in line:  # the workflow's other connection is that one's too
         text = text.replace('    connect(b.Out, "R")\n', "")
-    path = _file(tmp_path, NAMED + text)
+    path = _file(tmp_path, NAMED + CONNECTS + text)
+    _runtime(path)
+    graph = _sidecar(path)
+    assert not graph.get("partial")
+    assert {e["severity"] for e in graph.get("errors") or []} <= {"warning"}
+
+
+@pytest.mark.parametrize(
+    ("above", "line"),
+    [
+        ("def link(x, to): pass", "link(a.Out, to=b.In)"),
+        ("link = other", "link(a.Out, to=b.In)"),
+        ("if True: link = other", "link(a.Out, to=b.In)"),
+        ("near = connect; near = other", "near(a.Out, to=b.In)"),
+        ("near = other\nif False: near = connect", "near(a.Out, to=b.In)"),
+        ("near, more = other, connect", "near(a.Out, to=b.In)"),
+        ("near = other", "near(a.Out, to=b.In)"),
+        ("near = (lambda given: other)(connect)", "near(a.Out, to=b.In)"),
+        ("near = {'connect': other}['connect']", "near(a.Out, to=b.In)"),
+        ("import sqlite3", "db = sqlite3.connect(':memory:', timeout=1.0); db.close()"),
+        ("from sqlite3 import connect as link", "link(':memory:', timeout=1.0).close()"),
+        ("wfpy.connect = other", "wfpy.connect(a.Out, to=b.In)"),
+        ("w.connect = other", "c = wfpy.connect(a.Out, to=b.In)"),
+        ("wfpy.connect = other; from wfpy import connect as link", "link(a.Out, to=b.In)"),
+        ("setattr(wfpy, 'connect', other)", "wfpy.connect(a.Out, to=b.In)"),
+        (
+            "from unittest import mock; mock.patch('wfpy.connect', other).start()",
+            "w.connect(a.Out, to=b.In)",
+        ),
+    ],
+)
+def test_a_connect_the_file_does_not_show_to_be_wfpys_is_left_to_the_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, above: str, line: str
+) -> None:
+    """The workflow runs."""
+    monkeypatch.setattr(wfpy, "connect", wfpy.connect)  # as it was, after the file's
+    text = NO_PORT.replace("LINE", line).replace('    connect("Go", b.In)\n', "")
+    names = f"{CONNECTS}def other(x, to): pass\n\n\n{above}\n\n\n"
+    path = _file(tmp_path, NAMED + names + text)
     _runtime(path)
     graph = _sidecar(path)
     assert not graph.get("partial")

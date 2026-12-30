@@ -17,6 +17,7 @@ import builtins
 import collections
 import collections.abc
 import dataclasses
+import enum
 import inspect
 import numbers
 import os
@@ -58,12 +59,14 @@ CLASS = "class"
 @dataclasses.dataclass(frozen=True)
 class Form:
     """What a declared type stands for. ``kind`` is one of the constants
-    above, and ``text`` the type as a person reads it (``list[int]``,
-    ``int | None``, ``File(ext=".md")``): a type that names itself says its
-    name there (``list[Tree]``), and a long text is cut (`_LONGEST`)."""
+    above, and ``text`` the type as a person reads it."""
 
     kind: str
-    text: str
+    #: The type as its file writes it (``list[int]``, ``int | None``,
+    #: ``File(ext=".md")``), one that names itself by its name
+    #: (``list[Tree]``). Before the name of each class that is no builtin is
+    #: the module it is of, set apart (`_of_module`): `said_apart` says it.
+    written: str
     cls: Any = None
     items: tuple[Form, ...] = ()
     #: ``tuple[X, ...]``: any number of them.
@@ -74,6 +77,12 @@ class Form:
     #: The name of the ``NewType`` the port declares, which its values do not
     #: show: ``UserId`` for ``NewType("UserId", int)``, read as ``int``.
     new_type: str = ""
+
+    @property
+    def text(self) -> str:
+        """The type as a person reads it, a long one cut (`_LONGEST`). Two
+        types that an error says side by side are `said_apart`."""
+        return _cut(_plain(self.written))
 
     @property
     def is_open(self) -> bool:
@@ -119,6 +128,8 @@ _ANY_VALUE = (Any, object, builtins.any, inspect.Parameter.empty)
 _DEEPEST = 12
 #: The most characters of a type that an error quotes.
 _LONGEST = 120
+#: How far before the place where two types part a quote of them begins.
+_BEFORE = 30
 #: The types that hold the one being read, the outermost first.
 _Inside = tuple[Any, ...]
 
@@ -136,8 +147,6 @@ def read(declared: Any, *, ext: str = "", names: Names | None = None) -> Form:
     form = _read(declared, names or known_type, ())
     if ext and form.kind == RESOURCE and form.ext != ext:
         form = dataclasses.replace(form, ext=ext)
-    if len(form.text) > _LONGEST:
-        form = dataclasses.replace(form, text=f"{form.text[: _LONGEST - 3]}...")
     return form
 
 
@@ -150,14 +159,14 @@ def _read(declared: Any, names: Names, inside: _Inside) -> Form:
         return Form(UNREAD, _named(declared))
 
 
-def _said_by_name(form: Form, name: str, named: Any, inside: _Inside) -> Form:
-    """``form``, what ``name`` stands for. Its text is the name where the type
-    ``named`` is one of those it is inside of, or says that name in its own
-    text: written out, a type that names itself has no end."""
-    word = name.rpartition(".")[2]
-    says_it = form.text != word and re.search(rf"\b{re.escape(word)}\b", form.text)
+def _said_by_name(form: Form, name: str, module: str, named: Any, inside: _Inside) -> Form:
+    """``form``, what ``name`` stands for in ``module``. Its text is the name
+    where the type ``named`` is one of those it is inside of, or says that name
+    in its own text: written out, a type that names itself has no end."""
+    word, text = name.rpartition(".")[2], _plain(form.written)
+    says_it = text != word and re.search(rf"\b{re.escape(word)}\b", text)
     if says_it or any(named is one for one in inside):
-        return dataclasses.replace(form, text=name)
+        return dataclasses.replace(form, written=_of_module(name, module))
     return form
 
 
@@ -171,7 +180,8 @@ def _read_one(declared: Any, names: Names, inside: _Inside) -> Form:
     if any(declared is one for one in _ANY_VALUE):
         return Form(OPEN, "Any")
     if isinstance(declared, Resource):
-        return _resource(type(declared), declared.kind, declared.ext, declared.as_type())
+        text = _with_its_module(type(declared), declared.as_type())
+        return _resource(type(declared), declared.kind, declared.ext, text)
     if isinstance(declared, Map):
         return Form(CONTAINER, "Map", cls=Map)
     if isinstance(declared, typing.TypeVar):
@@ -179,10 +189,12 @@ def _read_one(declared: Any, names: Names, inside: _Inside) -> Form:
     # `type Doc = File`, whose value is read when it is asked for.
     if type(declared).__name__ == "TypeAliasType":
         form = _read(declared.__value__, names, inside)
-        return _said_by_name(form, declared.__name__, declared, inside[:-1])
+        name = declared.__name__
+        return _said_by_name(form, name, _module_of(declared), declared, inside[:-1])
     if (of := getattr(declared, "__supertype__", None)) is not None:
         form = _read(of, names, inside)
-        return dataclasses.replace(form, new_type=str(declared.__name__), text=declared.__name__)
+        name = str(declared.__name__)
+        return dataclasses.replace(form, new_type=name, written=_with_its_module(declared, name))
 
     origin, arguments = typing.get_origin(declared), typing.get_args(declared)
     if type(origin).__name__ == "TypeAliasType":
@@ -214,14 +226,15 @@ def _argument(argument: Any, names: Names, inside: _Inside) -> Form | None:
 
 def _parameters(forms: list[Form]) -> Form:
     """The parameters of a ``Callable``, which no rule asks."""
-    return Form(UNREAD, f"[{', '.join(form.text for form in forms)}]")
+    return Form(UNREAD, f"[{', '.join(form.written for form in forms)}]")
 
 
 def _class(cls: type, arguments: list[Form | None]) -> Form:
     if issubclass(cls, Resource):
-        return _resource(cls, getattr(cls, "kind", ""), getattr(cls, "ext", ""), cls.__name__)
+        text = _with_its_module(cls, cls.__name__)
+        return _resource(cls, getattr(cls, "kind", ""), getattr(cls, "ext", ""), text)
     if issubclass(cls, pathlib.PurePath):
-        return Form(RESOURCE, cls.__name__, cls=cls)
+        return Form(RESOURCE, _with_its_module(cls, cls.__name__), cls=cls)
     if getattr(cls, "_is_protocol", False) and cls.__module__ not in (
         "typing",
         "collections.abc",
@@ -230,9 +243,9 @@ def _class(cls: type, arguments: list[Form | None]) -> Form:
         return Form(UNREAD, cls.__name__)
     any_length = bool(arguments) and arguments[-1] is None
     items = tuple(argument for argument in arguments if argument is not None)
-    text = "Map" if cls is Map else cls.__name__
+    text = "Map" if cls is Map else _with_its_module(cls, cls.__name__)
     if items:
-        inside = [item.text for item in items] + (["..."] if any_length else [])
+        inside = [item.written for item in items] + (["..."] if any_length else [])
         text += f"[{', '.join(inside)}]"
     if typing.is_typeddict(cls):  # a dict, whose class no value is of
         return Form(CONTAINER, text, cls=dict)
@@ -271,20 +284,27 @@ def _type_variable(variable: Any, inside: _Inside) -> Form:
 
 def _union(members: list[Form]) -> Form:
     flat: list[Form] = []
-    said: list[str] = []
+    said: dict[str, str] = {}
     for member in members:
         flat.extend(one for one in member.members() if one not in flat)
-        texts = [one.text for one in member.members()]
-        if member.text != " | ".join(texts):
-            texts = [member.text]  # a union said by its name (`Json`)
-        said.extend(text for text in texts if text not in said)
+        texts = [one.written for one in member.members()]
+        if member.written != " | ".join(texts):
+            texts = [member.written]  # a union said by its name (`Json`)
+        for text in texts:
+            said.setdefault(_plain(text), text)
     if len(flat) == 1:
         return flat[0]
-    return Form(UNION, " | ".join(said), items=tuple(flat))
+    return Form(UNION, " | ".join(said.values()), items=tuple(flat))
 
 
 def _literal(values: tuple[Any, ...]) -> Form:
-    return Form(LITERAL, f"Literal[{', '.join(map(repr, values))}]", values=tuple(values))
+    said = [
+        _with_its_module(type(value), f"{type(value).__name__}.{value.name}")
+        if isinstance(value, enum.Enum)
+        else repr(value)
+        for value in values
+    ]
+    return Form(LITERAL, f"Literal[{', '.join(said)}]", values=tuple(values))
 
 
 def _named(declared: Any) -> str:
@@ -293,6 +313,92 @@ def _named(declared: Any) -> str:
     except Exception:
         return type(declared).__name__
     return str(text).replace("typing.", "").replace("wfpy.types.", "")
+
+
+# --- the text of a type -------------------------------------------------------
+
+#: What is round the module of a name in `Form.written`.
+_ROUND = "\0"
+
+
+def _of_module(name: str, module: str) -> str:
+    """``name`` with the module it is of before it, where one is known."""
+    return f"{_ROUND}{module}.{_ROUND}{name}" if module else name
+
+
+def _with_its_module(made: Any, name: str) -> str:
+    """``name``, which begins with that of the class or the ``NewType``
+    ``made``, with what it is made in before it: its module, and the class or
+    the function there."""
+    module = _module_of(made)
+    try:
+        held_by = made.__qualname__.replace("<locals>.", "").rpartition(".")[0]
+    except Exception:  # one with no such name
+        held_by = ""
+    return _of_module(name, f"{module}.{held_by}" if module and held_by else module)
+
+
+def _module_of(made: Any) -> str:
+    """The module that makes ``made``, as another imports it: a workflow's file,
+    which wfpy loads under a name of its own, by the file's. ``""`` for a
+    builtin, and for what does not say."""
+    try:
+        module = getattr(made, "__module__", None)
+        if not isinstance(module, str) or module == "builtins":
+            return ""
+        if module == "wfpy.types":
+            return "wfpy"
+        file = _file_of(made) if module.startswith("__") else None
+        return pathlib.Path(file).stem if file else module
+    except Exception:  # a class that answers for its attributes, and could not
+        return ""
+
+
+def _plain(written: str) -> str:
+    """A `Form.written` without the modules."""
+    return "".join(written.split(_ROUND)[::2])
+
+
+def _modules_in(written: str) -> dict[int, str]:
+    """The modules of a `Form.written`, each by the place of its name in the
+    text without them."""
+    pieces = written.split(_ROUND)
+    return {len("".join(pieces[:at:2])): pieces[at] for at in range(1, len(pieces), 2)}
+
+
+def _cut(text: str) -> str:
+    return f"{text[: _LONGEST - 3]}..." if len(text) > _LONGEST else text
+
+
+def said_apart(one: Form, other: Form) -> tuple[str, str]:
+    """The texts of two types that an error says side by side: never one text
+    for both. Two types of one name have their modules (``list[a.Item]``,
+    ``list[b.Item]``), and two that part after what a cut leaves are quoted
+    from a little before that place."""
+    if one.text != other.text:
+        return one.text, other.text
+    whole = _plain(one.written), _plain(other.written)
+    if whole[0] == whole[1]:
+        modules = _modules_in(one.written), _modules_in(other.written)
+        whole = _with_modules(whole[0], *modules), _with_modules(whole[0], *reversed(modules))
+    if whole[0] == whole[1]:
+        # A function that makes the class was called twice.
+        return one.text, f"another {other.text}"
+    if _cut(whole[0]) != _cut(whole[1]):
+        return _cut(whole[0]), _cut(whole[1])
+    shared = os.path.commonprefix(whole)
+    start = len(shared) - _BEFORE
+    if word := re.compile(r"\b\w").search(shared, start):
+        start = word.start()
+    return _cut(f"...{whole[0][start:]}"), _cut(f"...{whole[1][start:]}")
+
+
+def _with_modules(text: str, modules: dict[int, str], others: dict[int, str]) -> str:
+    """``text`` with each of ``modules`` that ``others`` have not at its place."""
+    for at in sorted(modules, reverse=True):
+        if modules[at] != others.get(at):
+            text = f"{text[:at]}{modules[at]}{text[at:]}"
+    return text
 
 
 # --- a type written as text ---------------------------------------------------
@@ -338,6 +444,29 @@ def known_unbound(name: str) -> Any:
 _WORDS = frozenset({"File", "Resource", "Map", "file", "resource"})
 
 
+@dataclasses.dataclass(frozen=True)
+class _NamesOf:
+    """The names of ``module`` (`names_where`): what it binds each to, None
+    where that is not known."""
+
+    module: str
+    bound: collections.abc.Mapping[str, Any] | None
+
+    def __call__(self, written: str) -> Any:
+        if self.bound is None:
+            raise LookupError(written)
+        head, *rest = written.split(".")
+        if head not in self.bound:
+            return known_unbound(written)
+        found = self.bound[head]
+        for part in rest:
+            try:
+                found = getattr(found, part)
+            except AttributeError as missing:
+                raise LookupError(written) from missing
+        return found
+
+
 def names_where(made: Any) -> Names:
     """What a name stands for in a type written as text in the module of
     ``made``, a class or a function: what the module binds it to, else
@@ -350,22 +479,7 @@ def names_where(made: Any) -> Names:
         bound = getattr(sys.modules.get(module), "__dict__", None)
     if "<locals>" in getattr(made, "__qualname__", ""):
         bound = None
-
-    def known(written: str) -> Any:
-        if bound is None:
-            raise LookupError(written)
-        head, *rest = written.split(".")
-        if head not in bound:
-            return known_unbound(written)
-        found = bound[head]
-        for part in rest:
-            try:
-                found = getattr(found, part)
-            except AttributeError as missing:
-                raise LookupError(written) from missing
-        return found
-
-    return known
+    return _NamesOf(_module_of(made), bound)
 
 
 def _read_text(text: str, names: Names, inside: _Inside) -> Form:
@@ -393,7 +507,8 @@ def _of_node(node: ast.expr, names: Names, inside: _Inside) -> Form:
             named = names(written)
         except LookupError:
             return unread
-        return _said_by_name(_read(named, names, inside), written, named, inside)
+        form, module = _read(named, names, inside), getattr(names, "module", "")
+        return _said_by_name(form, written, module, named, inside)
     if isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr):
         return _union([_of_node(side, names, inside) for side in (node.left, node.right)])
     if isinstance(node, ast.Call):
@@ -446,7 +561,7 @@ def _called(node: ast.Call, names: Names) -> Form | None:
     except ValueError:
         return None
     made = cls(*arguments, **keywords)
-    return _resource(cls, made.kind, made.ext, made.as_type())
+    return _resource(cls, made.kind, made.ext, _with_its_module(cls, made.as_type()))
 
 
 # --- the rule of a firing -----------------------------------------------------
@@ -521,7 +636,7 @@ def same_class(one: type, other: type) -> bool:
     )
 
 
-def _file_of(cls: type) -> str | None:
+def _file_of(cls: Any) -> str | None:
     file = getattr(sys.modules.get(cls.__module__), "__file__", None)
     return os.path.realpath(file) if isinstance(file, str) else None
 

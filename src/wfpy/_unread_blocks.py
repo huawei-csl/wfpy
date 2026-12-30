@@ -170,6 +170,8 @@ class Reader:
         self.file = Path(file_path).resolve()
         self.index = index
         self._read: dict[tuple[str, str], frozenset[str]] = {}
+        # Whether a name this file calls is wfpy's `connect`.
+        self._connect: dict[str, bool] = {}
 
     def block(self, stmt: cst.CSTNode) -> tuple[list[str], list[str]]:
         """What `stmt` writes of the graph (`connections`, `nodes`, `if_ or
@@ -226,40 +228,45 @@ class Reader:
             return None, self._why_unknown(dotted)
         return False, None
 
-    def _frames_of_a_connect(self, lines: list[int]) -> list[ast.AST] | None:
-        """The functions at `lines`, the one with the `connect()` first, where
-        every run comes to it and it is wfpy's: the file may have one of its
-        own, that takes nodes. None where that is not so."""
-        from wfpy._agent_source import wfpy_name
-
+    def _frames_of_a_connect(
+        self, lines: list[int], callee: str = "connect"
+    ) -> list[ast.AST] | None:
+        """The functions at `lines`, the one with the call of `callee` first,
+        where every run comes to it and it is wfpy's `connect`: the file may
+        have one of its own, that takes nodes. None where that is not so."""
         tree = self.index.tree(self.file)
-        functions = [_function_at(tree, line) for line in lines] if tree is not None else []
-        frames = [function for function in functions if function is not None]
-        if tree is None or not frames or len(frames) != len(lines):
+        if tree is None:
+            return None
+        if callee not in self._connect:
+            self._connect[callee] = _is_wfpys_connect(tree, callee)
+        if not self._connect[callee]:
+            return None
+        frames = [function for line in lines if (function := _function_at(tree, line)) is not None]
+        if not frames or len(frames) != len(lines):
             return None
         if not all(_every_run_comes_to(frame, line) for frame, line in zip(frames, lines)):
             return None
-        if wfpy_name(tree, ast.Name("connect", ast.Load())) != "connect" or any(
-            _times_bound(frame, "connect") for frame in frames
-        ):
-            return None
-        return frames
+        head = callee.partition(".")[0]
+        return None if any(_times_bound(frame, head) for frame in frames) else frames
 
-    def refused_arguments(self, by_place: int, names: list[str], lines: list[int]) -> str | None:
-        """What a run says of a `connect()` given `by_place` values and those of
-        `names`, where they are no source and target (`connect(a.Out,
-        to=b.In)`); None where they are, or where not every run comes to it.
-        `lines` are `refused_end`'s."""
+    def refused_arguments(
+        self, callee: str, by_place: int, names: list[str], lines: list[int]
+    ) -> str | None:
+        """What a run says of a call of `callee`, wfpy's `connect` under the
+        name the file gives it, given `by_place` values and those of `names`,
+        where they are no source and target (`connect(a.Out, to=b.In)`). None
+        where they are, where the file does not show that it is wfpy's, and
+        where not every run comes to it. `lines` are `refused_end`'s."""
         from wfpy.graph import connect
 
-        if self._frames_of_a_connect(lines) is None:
-            return None
         given: tuple[list[Any], dict[str, Any]] = ([None] * by_place, dict.fromkeys(names))
         try:
             inspect.signature(connect).bind(*given[0], **given[1])
             return None
         except TypeError:
             pass
+        if self._frames_of_a_connect(lines, callee) is None:
+            return None
         try:
             connect(*given[0], **given[1])  # Python's own words: its body is not reached
         except TypeError as refused:
@@ -507,6 +514,54 @@ class Reader:
                     if dotted is not None:
                         writes |= self._writes(file, dotted, seen)
         return frozenset(writes)
+
+
+def _is_wfpys_connect(tree: ast.Module, callee: str) -> bool:
+    """Whether `callee`, as a call in the file `tree` writes it, is wfpy's
+    `connect` by the names of the file's top level: imported, under another
+    name too (`from wfpy import connect as link`), given another name there
+    (`link = connect`), or read of the module (`wfpy.connect`, `w.connect`)."""
+    from wfpy._agent_source import module_bindings, wfpy_name
+
+    if not all(part.isidentifier() for part in callee.split(".")):
+        return False
+    name = ast.parse(callee, mode="eval").body
+    for _ in range(8):
+        if wfpy_name(tree, name) == "connect":
+            return not _replaces_connect(tree)
+        bound = module_bindings(tree, name.id) if isinstance(name, ast.Name) else []
+        if len(bound) != 1 or not isinstance(given := bound[0].stmt, ast.Assign):
+            return False
+        name = given.value
+    return False
+
+
+def _replaces_connect(tree: ast.Module) -> bool:
+    """Whether the file puts another `connect` in the place of wfpy's:
+    `wfpy.connect = ...`, `setattr(wfpy, "connect", ...)`,
+    `patch("wfpy.connect")`."""
+    parts = list(ast.walk(tree))
+    modules = {
+        alias.asname or "wfpy"
+        for part in parts
+        if isinstance(part, ast.Import)
+        for alias in part.names
+        if alias.name == "wfpy" or (alias.name.startswith("wfpy.") and alias.asname is None)
+    }
+
+    def is_wfpy(part: ast.AST) -> bool:
+        return isinstance(part, ast.Name) and part.id in modules
+
+    def replaces(part: ast.AST) -> bool:
+        if isinstance(part, ast.Attribute):
+            written = not isinstance(part.ctx, ast.Load)
+            return written and part.attr == "connect" and is_wfpy(part.value)
+        if not isinstance(part, ast.Call):
+            return False
+        texts = {given.value for given in part.args if isinstance(given, ast.Constant)}
+        return "wfpy.connect" in texts or ("connect" in texts and any(map(is_wfpy, part.args)))
+
+    return any(map(replaces, parts))
 
 
 def _times_bound(function: ast.AST, name: str) -> int:
