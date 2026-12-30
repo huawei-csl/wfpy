@@ -9,7 +9,8 @@ reads. Both ends of a queue hold that, by copies and not by a convention:
   holds it, so nothing can change it while it waits.
 - **At each read by a task's own code** (`own`) the token is copied again: the
   action works on a copy of its own, and a guard looks at one of its own. A
-  guard whose code never names a token is given that one as it is (`unread_by`).
+  guard whose code never reads a token is given the token itself, with the two
+  limits `unread_by` says.
 
 The token itself is what a failed firing gives back, what the checkpoint and
 the journal write and what the journal's digest is made of, so each of them
@@ -608,9 +609,14 @@ def unread_by(guard: Any) -> frozenset[int]:
     where the code can come at its variables without their names, and each one
     of a guard that is not a plain function.
 
-    Two things no reading of this code shows: a function it calls that looks at
-    its caller's frame, and ``locals`` held by an object (``self.look``). So the
-    token itself is handed over, and no stand-in: each finds what was sent."""
+    Two things no reading of this code shows. One is a function it calls that
+    looks at its caller's frame. The other is one of `_ALL_VARIABLES` that the
+    guard calls by another name, unless that is a global of its module, a
+    default or a variable of its closure as the guard is first asked: an
+    attribute of an object or a module, an item of a dict or a list, a
+    ``partial``, a global set during the run. So the token itself is handed
+    over, and no stand-in: each finds what was sent. What it changes there stays
+    changed, for the action and for every other node."""
     if type(guard) is not types.FunctionType or hasattr(guard, "__wrapped__"):
         return frozenset()
     code = guard.__code__
@@ -671,8 +677,8 @@ class Asked:
     picture of Pillow: its pixels are copied in less time than two pictures are
     compared.
 
-    A token the guard never reads (*unread*, by `unread_by`) is given to it as
-    it is: nothing in the guard can change it.
+    A token the guard's code never reads (*unread*, by `unread_by`) is given to
+    it as it is.
     """
 
     def __init__(self, tokens: list[Any], where: str, unread: frozenset[int]) -> None:

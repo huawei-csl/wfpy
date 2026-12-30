@@ -279,7 +279,7 @@ them: `@guard(lambda self, outcome: outcome.ok)`.
 **Keep it pure.** A guard is called to *test* the action, not to fire it, and it is called
 again on every pass of the scheduler while the token waits (measured: three calls for one
 token). One that mutates state corrupts the run. Count in the action, on the way round.
-The value it is given is a copy: what it does to that, no action and no other node reads.
+The value it reads is a copy: what it does to that, no action and no other node reads.
 
 **A guard returns `True` or `False`.** Anything else is read as Python reads a condition
 (`None`, a guard with no `return`, as false; the text `"no"` as true), and the run prints

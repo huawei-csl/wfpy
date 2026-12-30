@@ -1144,10 +1144,15 @@ and Claude Code a turn as well.
   `self` there is not copied. A large list, array or picture costs the time and
   the memory of a copy as it is sent and of one for each task that reads it;
   text, `bytes`, numbers, dates and a `File` cost nothing.
-- A value that waits on a guard is copied for the guard only if the guard reads
-  it. `lambda self, image: len(self._pictures) < self._count` never looks at
-  `image`, so a large picture that waits its turn there costs no copy each time
-  another node fires. A guard that may read its value in any way has a copy.
+- A value that waits on a guard is copied for the guard only if the guard's code
+  reads it, or may. `lambda self, image: len(self._pictures) < self._count` never
+  looks at `image`: it is given the value itself, so a large picture that waits
+  its turn there costs no copy each time another node fires. Two ways to the
+  value do not show in a guard's code, and a change made by one is read by the
+  action and the other nodes: a function the guard calls that looks into the
+  guard's variables (`sys._getframe`), and `locals`, `eval` or the like under
+  another name, reached through an object, a module, a dict, a list or a
+  `partial`, or set during the run.
 - A run stopped at once is continued from its journal: `wfpy run
   --resume-from <run>` with no `--at-step` (`run(resume_from=<run folder>)`)
   of a run with no checkpoint keeps every firing whose journal line is
@@ -1561,7 +1566,7 @@ and Claude Code a turn as well.
   input.** The journal recorded what the action had made of the input, so the
   replay stopped there, with `its inputs differ from the original run's`, and
   every firing after it was done again.
-- A guard that changes the value it is given changes nothing. The action, the
+- A guard that changes the value it reads changes nothing. The action, the
   node's other guards and the other nodes read the value as it was sent; before,
   each time the guard was asked changed it further, and could make it true.
 - A workflow with an input and an output of one name (an image in, an image
