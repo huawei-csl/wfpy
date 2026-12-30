@@ -309,6 +309,28 @@ ANY = ("HF_ENDPOINT", "HUGGINGFACE_CO_STAGING", "HTTPS_PROXY", "https_proxy", "N
        "NO_LIST_HAS_THIS")  # fmt: skip
 
 
+@pytest.mark.parametrize("lora", [False, True], ids=["model", "lora"])
+def test_a_pull_that_sends_no_token_has_one_line_of_json(
+    tmp_path: Path,
+    stub_python: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    lora: bool,
+) -> None:
+    """Its ``end``, with the refusal a person reads, whole: no download began,
+    and none of its words is on stderr too."""
+    source = _tables(tmp_path, monkeypatch, stub_python, lora, WORDS["the project sets a proxy"])
+    pull = ("models", "pull", *(["--lora", "style"] if lora else ["m"]), "--workspace", source)
+    assert _cli(monkeypatch, *pull) == 1
+    told = capsys.readouterr().err
+    assert _cli(monkeypatch, *pull, "--json-lines") == 1
+    said = capsys.readouterr()
+    end = json.loads(said.out)
+    assert (end["event"], end["outcome"], end["code"]) == ("end", "failed", "refused")
+    assert told == f"Error: {end['message']}\n" and "HTTPS_PROXY" in told and not said.err
+    assert _received(tmp_path) == (0, set())
+
+
 @pytest.mark.parametrize("name", ANY)
 def test_any_variable_a_project_sets_for_a_host_keeps_the_token_here(
     tmp_path: Path,
