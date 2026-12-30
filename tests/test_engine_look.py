@@ -267,7 +267,7 @@ def test_a_check_of_files_the_engine_lists_runs_none_of_its_code(
     reply = host.request(asked, timeout=30)
     assert (reply["cached"], reply["reason"]) == (
         False,
-        "1 of its 1 files is missing (w.bin), 1 KB",
+        f"the folder {tmp_path / 'cache'} is not there: 1 of its 1 files is missing (w.bin), 1 KB",
     )
     placed = tmp_path / "cache" / "files" / _ABC
     placed.parent.mkdir(parents=True)
