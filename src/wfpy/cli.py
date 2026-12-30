@@ -1515,7 +1515,8 @@ def _needed_said(needed: Any) -> None:
             print(f"    {_unfinished_said(row)}")
         if row.get("filesTotal") is not None:
             size = _size(row["bytesTotal"]) if row.get("bytesTotal") is not None else "size unknown"
-            print(f"    the whole: {row['filesTotal']} files, {size}")
+            files = f"{row['filesTotal']} file{'s' if row['filesTotal'] != 1 else ''}"
+            print(f"    the whole: {files}, {size}")
         may = row["mayDownload"]
         if not row.get("ready"):
             if may["allowed"]:
@@ -1548,6 +1549,8 @@ class _PullJson:
         #: ``model`` or ``lora``; None until it was looked up.
         self.kind = kind
         self.host: str | None = None
+        #: The engine that downloads it itself, in every line from ``start``.
+        self.engine: dict[str, str] = {}
         #: The figures of the last event, written or not (`_Pull._watch`).
         self.last: dict[str, Any] = {}
         self.downloaded: dict[str, Any] | None = None
@@ -1576,7 +1579,7 @@ class _PullJson:
             return
         self.ended = event == "end"
         said = {"v": self.VERSION, "event": event, "name": self.name, "kind": self.kind}
-        print(json.dumps({**said, **fields}), flush=True)
+        print(json.dumps({**said, **fields, **self.engine}), flush=True)
         if self.reader_gone or not getattr(sys.stdout, "lost", False):
             return
         self.reader_gone = True
@@ -1590,8 +1593,10 @@ class _PullJson:
         if event.get("dryRun"):
             return  # a dry look fetches nothing: no line
         kind = event.get("event")
+        if event.get("engine"):
+            self.engine = {"engine": str(event["engine"])}
         fields = {k: v for k, v in event.items() if k not in ("id", "event", "lora")}
-        if kind == "downloading" and event.get("cache") is not None:
+        if kind == "downloading" and "cache" in event:
             if self.checked is not None:
                 return  # begun by its check
             if event.get("checkOnly"):
@@ -1617,6 +1622,11 @@ class _PullJson:
             "files": reply.get("files"),
             "bytes": reply.get("bytes"),
         }
+        if reply.get("byItsEngine"):
+            self.engine = {"engine": str(reply["engine"])}
+            # What its engine says it fetched: wfpy counts no byte of it.
+            fetched = self.downloaded or {}
+            fields["bytes"] = fetched.get("bytes") if "bytesDone" in fetched else None
         if self.downloaded is not None:
             fields["seconds"] = self.downloaded.get("seconds")
             fields["bytesPerSecond"] = self.downloaded.get("bytesPerSecond")
@@ -1745,6 +1755,8 @@ class _Pull:
         try:
             if args.host and not lora:
                 self.failure, status = _HOST_WITH_A_MODEL, 2
+            elif args.model and not lora:
+                self.failure, status = _MODEL_WITH_A_MODEL, 2
             else:
                 self.reply = _pulled(args, lora, lines, self.out, self._watch)
         except _PULL_FAILS as exc:
@@ -1775,18 +1787,26 @@ class _Pull:
     def _watch(self, event: dict[str, Any]) -> None:
         """Each event as it comes, on the thread that reads the host: what a
         stop says of the download, though its line waits for a reader."""
-        begins = event.get("event") == "downloading" and event.get("cache") is not None
+        begins = event.get("event") == "downloading" and "cache" in event
         if self.lines is not None and not begins and not event.get("dryRun"):
             if event.get("event") in ("downloading", "downloaded"):
                 self.lines.last = event
+        if event.get("event") in ("downloading", "partials") and event.get("keep"):
+            # An engine that downloads itself says what a stop keeps.
+            kept = (str(event["cache"]), str(event["keep"]))
+            self.where.setdefault("keeps", set()).add(kept)
+        if event.get("event") == "downloaded" and not event.get("dryRun"):
+            self.where["ended"] = True
         if begins:
             self.where.update(
+                ended=False,
                 cache=event.get("cache"),
                 model=event.get("model"),
                 kind="lora" if event.get("lora") else None,
                 weightName=event.get("weightName"),
                 look=event.get("look"),
                 check=event.get("checkOnly"),
+                engine=event.get("engine"),
             )
 
     def _last_line(self) -> None:
@@ -1916,8 +1936,14 @@ class _Pull:
             line = "interrupted: the pull was stopped before its download began"
         elif self.where.get("check"):
             line = "interrupted: the check was stopped. A file it read to its end is not read again"
+        elif self.where.get("ended"):
+            line = (
+                "interrupted: the check after the download was stopped. The download itself had "
+                "ended, and a later pull checks it again"
+            )
         else:
-            line = _pull_stopped_said(_kept_on_disk(self.where))
+            kept = _kept_on_disk(self.where)
+            line = _pull_stopped_said(kept, by_its_engine=bool(self.where.get("engine")))
         _on_err(line)
 
 
@@ -1956,6 +1982,12 @@ _HOST_WITH_A_MODEL: _Failure = (
     "host its [models.*] table names",
     {},
 )
+#: ``wfpy models pull NAME --model M`` of a model.
+_MODEL_WITH_A_MODEL: _Failure = (
+    "refused",
+    "--model goes with a LoRA: it names the model the LoRA is for",
+    {},
+)
 
 
 def _pulled(
@@ -1971,10 +2003,10 @@ def _pulled(
 
     how: dict[str, Any] = {"workspace": args.workspace, "revision": args.revision}
     if lora:
-        how["host"] = args.host
+        how.update(host=args.host, model=args.model)
     if lines is not None:
         lines.host = (
-            lora_host(args.workspace, args.host).name
+            lora_host(args.workspace, args.host, args.model).name
             if lora
             else _model_host_name(args.name, args.workspace)
         )
@@ -1996,6 +2028,9 @@ def _pull_ended_said(
         lines.done(reply)
     elif reply.get("nothingToPull"):
         print(f"{name}: the {reply['engine']} engine downloads nothing")
+    elif reply.get("byItsEngine"):
+        what = "downloaded" if reply.get("downloaded") else "on this machine already"
+        print(f"{name}: {what}" + (f", in {reply['path']}" if reply.get("path") else ""))
     else:
         from wfpy._generation_runtime import _size
 
@@ -2009,14 +2044,19 @@ def _pull_ended_said(
     flush_stdout()
 
 
-def _pull_stopped_said(kept: tuple[int, int] | None) -> str:
+def _pull_stopped_said(kept: tuple[int, int] | None, *, by_its_engine: bool) -> str:
     """The line of a pull stopped, with what its download kept on disk."""
     from wfpy._generation_runtime import _size
 
-    in_flight = ","
+    in_flight, size = ",", ""
     if kept is not None and kept[0]:
-        files = f"{kept[1]} file{'s' if kept[1] != 1 else ''}"
-        in_flight = f", with {_size(kept[0])} of {files} in flight,"
+        size = f"{_size(kept[0])} of {kept[1]} file{'s' if kept[1] != 1 else ''}"
+        in_flight = f", with {size} in flight,"
+    if by_its_engine:
+        again = "A later pull starts again, or goes on from what the engine kept"
+        if size:
+            again = f"{size} is kept, and a later pull goes on from it"
+        return f"interrupted: the download was stopped. {again}"
     return (
         "interrupted: the download was stopped. The files it completed stay in the cache"
         f"{in_flight} and a later pull goes on from them"
@@ -2027,9 +2067,13 @@ def _kept_on_disk(where: dict[str, Any]) -> tuple[int, int] | None:
     """The bytes wfpy's partial files of a stopped download hold, and their
     count, read from its note in the cache once the download has ended (a
     stop waits for its end), or, of files an engine lists, from their store
-    (``look``); None where no download began or no note says."""
+    (``look``), or, of an engine that downloads itself, by the names it gave
+    (``keeps``); None where no download began or no note says."""
     from wfpy._models_needed import driver_here
 
+    if where.get("engine"):
+        found = [_kept_in(folder, pattern) for folder, pattern in sorted(where.get("keeps") or ())]
+        return (sum(size for size, _ in found), sum(n for _, n in found)) if found else None
     if not where.get("cache") or not where.get("model"):
         return None
     if where.get("look") is not None:
@@ -2045,6 +2089,21 @@ def _kept_on_disk(where: dict[str, Any]) -> tuple[int, int] | None:
     return sum(sizes), sum(1 for n in sizes if n)
 
 
+def _kept_in(folder: str, pattern: str) -> tuple[int, int]:
+    """The bytes and the count of the files of ``pattern`` (``*.`` and an
+    ending) in ``folder`` and below it, no link followed."""
+    size = count = 0
+    for root, _, names in os.walk(folder):
+        for name in names:
+            path = os.path.join(root, name)
+            if name.endswith(pattern[1:]) and not os.path.islink(path):
+                try:
+                    size, count = size + os.path.getsize(path), count + 1
+                except OSError:
+                    pass  # it went meanwhile
+    return size, count
+
+
 def _discarded_said(name: str, reply: dict[str, Any], lines: _PullJson | None) -> None:
     """``wfpy models pull --discard``: what was removed, or that nothing was."""
     from wfpy._generation_runtime import _size
@@ -2052,13 +2111,20 @@ def _discarded_said(name: str, reply: dict[str, Any], lines: _PullJson | None) -
     gone = reply.get("discarded") or {}
     partials, size = int(gone.get("partialsKept") or 0), int(gone.get("bytesKept") or 0)
     if lines is not None:
+        if reply.get("byItsEngine"):
+            lines.engine = {"engine": str(reply["engine"])}
         lines.line("end", outcome="discarded", partialsKept=partials, bytesKept=size)
         return
     unchecked = (
         " (whether a pull of it was in flight is not checked on Windows)"
-        if os.name == "nt" and not reply.get("listed")
+        if os.name == "nt" and not reply.get("listed") and not reply.get("byItsEngine")
         else ""
     )
+    if reply.get("byItsEngine"):
+        in_files = f"{partials} file{'s' if partials != 1 else ''}"
+        said = f"removed what a stopped download left: {_size(size)} in {in_files}"
+        print(f"{name}: {said if gone else 'no stopped download left anything: nothing to remove'}")
+        return
     if not gone:
         print(f"{name}: no download of wfpy's that did not finish: nothing to remove{unchecked}")
         return
@@ -2372,7 +2438,19 @@ def cmd_templates(args: argparse.Namespace) -> None:
 
 
 def cmd_plan(args: argparse.Namespace) -> None:
-    """Execute the 'plan' sub-command — export plan JSON."""
+    """Execute the 'plan' sub-command — export plan JSON. A workflow refused
+    for its wiring is one ``Error:`` line and exit 1, as ``wfpy run`` says
+    it, where it is not drawn with the error on it (``--best-effort``)."""
+    from wfpy.graph import ConnectionRefused, TwoSources
+
+    try:
+        _plan(args)
+    except (ConnectionRefused, TwoSources) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        sys.exit(1)
+
+
+def _plan(args: argparse.Namespace) -> None:
     from wfpy.runner import build_plan, export_plan_json, _build_workflow_graph
     from wfpy.graph import export_graph_json
     from wfpy.partial import build_partial_graph
@@ -2975,6 +3053,12 @@ def main() -> None:
     )
     models_pull.add_argument(
         "--host", default=None, help="The host whose cache a LoRA goes in (a LoRA only)"
+    )
+    models_pull.add_argument(
+        "--model",
+        default=None,
+        help="The model a LoRA is for (a LoRA only): it goes in the cache of that model's host, "
+        "and is downloaded by that model's engine where it downloads its LoRAs itself",
     )
     models_pull.add_argument("--revision", default=None, help="The revision (default: the table's)")
     models_pull.add_argument(

@@ -239,8 +239,10 @@ accepted and does nothing, and nobody is told: leave it out.
 | `weights_mb(request, job)` | before the load: how much memory the model will take. Optional; see Memory |
 | `release(model, job)` | when the memory is needed for another model. Optional |
 | `look(request, job)` | before a run, by `wfpy models needed` and `wfpy models list --check`, and before the load: is the model on this computer? Only where you do not list its files. Optional; see An engine that looks for its files |
+| `fetch(request, job)` | to download a model or a LoRA that `look` says is not here: by `wfpy models pull`, and before a load where the run may download. Optional; see An engine that downloads its files |
+| `discard(request, job)` | to remove what a stopped download left, by `wfpy models pull --discard`. Optional; see the same |
 
-`load`, `weights_mb` and `look` are given:
+`load`, `weights_mb`, `look`, `fetch` and `discard` are given:
 
 | Key | What it holds |
 |---|---|
@@ -250,7 +252,7 @@ accepted and does nothing, and nobody is told: leave it out.
 | `table` | what the table sets, of the keys you list in `[table]` |
 | `folder` | the folder of the model's files, or `None` where wfpy does not know it |
 | `asks` | what agents want of the model, a list: `[{"agent": "bark", "inputs": ["text", "video"], "options": {"steps": 8}}]`. For `load` it has one, the agent that fires |
-| `loras` | the LoRAs it will be used with, a list: each has `name`, `model` and `file` |
+| `loras` | the LoRAs it will be used with, a list: each has `name`, `model` and, where your `look` found it, `file` |
 | `token` | the name of the variable that holds the person's token for a hub, or `None`. Never print what is in it |
 
 `generate` is given:
@@ -261,7 +263,7 @@ accepted and does nothing, and nobody is told: leave it out.
 | `inputs` | the path of each file given: `reference`, `mask`, `video`, `sound` |
 | `options` | what the agent wrote. `job.option(name)` gives your default too |
 | `outputs` | for each file to write: `path`, `ext`, `seed` and `port` |
-| `loras` | the LoRAs to use this time, each with its `file` and its `weight` |
+| `loras` | the LoRAs to use this time, each with its `weight` and, where your `look` found it, its `file` |
 | `agent`, `fire`, `attempt` | which agent, which of its firings, and which try, both from 0 |
 
 Write each file at its `path`, and nowhere else. It is a hidden name: wfpy looks
@@ -283,6 +285,9 @@ other file: one that you write beside them stays in the person's folder.
 | `job.torch_device(torch)` | the device to use, and from then on wfpy measures PyTorch's memory |
 | `job.holds(weights_mb=, call_mb=)` | what the model takes, for an engine without PyTorch |
 | `job.room(mb, what, advice="")` | asks for room in the middle of a generation |
+| `job.scratch()` | a folder to work in, the same one at each ask of a call. wfpy removes it when the function has returned, or its process has ended |
+| `job.partials(folder, remove=, keep=)` | in `fetch` only: where its unfinished files are, where your `look` could not say it |
+| `job.progress(files=, files_done=, files_here=, bytes_total=, bytes_done=, bytes_here=)` | in `fetch` only: how far the download is |
 | `job.cancelled(wait=0)` | whether a stop was asked. With `wait`, it waits that many seconds for one |
 | `job.Cancelled` | what `job.step` raises at a stop. Let it pass |
 | `job.host` | `name`, `device`, `threads`, `memory_mb` and `headroom_mb` of the host |
@@ -299,6 +304,8 @@ engine, model and host it was. The codes you will use:
 | `bad-input` | a file or a text that cannot be used |
 | `bad-options` | options that do not go together |
 | `not-cached` | a model whose files are not here |
+| `no-access` | a download that the person must first ask for: an account, terms to accept, a token |
+| `download-failed` | a download that did not end well |
 | `device-unsupported` | a card, or a Mac, that your library does not run on |
 | `blank-output` | a model that made nothing |
 
@@ -340,6 +347,8 @@ ends. A load that is stopped has one second to end.
 | `generate` | the agent's `timeout_ms` |
 | `release` | 10 seconds, then the process is ended |
 | `start`, `weights_mb` | the load's; 300 seconds where wfpy only asks how large a model is |
+| `look`, `discard` | 180 seconds |
+| `fetch` | none, while `job.progress` says more than before; it is stopped after `download_stall_s` of the host with no more said, 300 seconds |
 
 wfpy ends what is past its limit. Give your own waits a shorter one, so that
 your engine can say what it waited for: a request to a server its timeout, a
@@ -456,8 +465,8 @@ There are three ways to say where a model is:
    This is the best way for a model with a few known files.
 2. **Your engine answers for them,** where its library has a store of its own.
    Write `answers = ["look"]` and a function `look`; see An engine that looks for
-   its files, below. `wfpy models pull` cannot download for such an engine yet:
-   say in your README how a person gets the files.
+   its files, below. With a function `fetch` too, `wfpy models pull` downloads
+   them; without one, say in your README how a person gets the files.
 3. **The person gives a folder:** `model = "/models/mine"` in the table. `load`
    finds it in `request["folder"]`. An engine that lists its files takes none.
 
@@ -500,7 +509,7 @@ It returns one of three answers:
 | Answer | What it means |
 |---|---|
 | `{"folder": ..., "files": [...]}` | the model is here. `load` finds the folder in `request["folder"]`. `files` are all the files that the answer rests on, each by its whole path. Both may be left out: `{}` says that it is here too |
-| `{"why": "..."}` | it is not here, and what is missing. A run then does not start. `"unfinished": {"bytes": 2000000, "of": 5000000}` beside it says how much of a download is here |
+| `{"why": "..."}` | it is not here, and what is missing. A run then does not start. `"unfinished": {"bytes": 2000000, "of": 5000000}` beside it says how much of a download is here. For `partials` and `to_fetch` see the next part |
 | `{"unknown": "..."}` | you cannot tell, and why. A run starts all the same |
 
 Return one of the three, and no other key: `{"why": ""}` or a key written wrong
@@ -534,8 +543,95 @@ run is then refused before it starts, with your words.
   name is gone, wfpy does not know before the run, and the run fails at that agent.
   It asks you again before the next one.
 - For a LoRA, `request["what"]` is `"lora"`, and `name`, `model`, `revision` and
-  `weight_name` are the LoRA's. Return its `file` in place of a folder. For a
-  model `what` is `"model"`.
+  `weight_name` are the LoRA's. Return its `file` in place of a folder: `load` and
+  `generate` find it in their `loras`. For a model `what` is `"model"`.
+
+### An engine that downloads its files
+
+```toml
+answers = ["look", "fetch", "discard"]
+```
+
+```python
+def fetch(request, job):
+    import os
+    import their_store
+
+    folder = their_store.folder(request["model"])
+    size = their_store.size(request["model"])
+    token = os.environ.get(request["token"] or "")
+    done = 0
+    try:
+        with open(folder / "weights.part", "wb") as part:
+            for piece in their_store.download(request["model"], token=token, timeout=30):
+                part.write(piece)
+                done += len(piece)
+                job.progress(bytes_done=done, bytes_total=size)
+    except their_store.TermsNotAccepted:
+        raise job.error("no-access", "Accept the model's terms on its page first.")
+    os.replace(part.name, folder / "weights.safetensors")
+```
+
+`fetch` is given what `look` was, with `what`. It returns when the files are here:
+wfpy then asks `look` again, and a model that `look` still does not find is a
+download that failed. Where it cannot download, it raises `job.error`.
+
+It runs in a process of its own, which has no model and which wfpy ends when the
+person stops. `start` was not called there. Download in Python, not with a program
+that you start: wfpy ends this process alone and removes its files alone, and a
+program would go on until the model's host ends, wfpy itself killed too. Two
+workflows may download one model at once: give each its own unfinished file, or
+take a lock.
+
+**Say what a stop leaves.** The `look` that says "not here" gives,
+beside `why`:
+
+```python
+"partials": {"folder": str(folder), "remove": "*.part", "keep": "*.half"}
+```
+
+- `remove` is for the files that nobody can go on with. wfpy removes those that your
+  Python code opened to write, however the download ended: an error, a crash, a
+  stop, wfpy itself killed. One that another download has open stays. Where wfpy has
+  to kill a host that does not answer, only those still open are removed.
+- What a program or a library in C wrote, wfpy does not know as yours: it leaves
+  such a file, and says it, with its path, in the message of the download that
+  failed. `discard` is where you remove those. wfpy never calls it by itself.
+- `keep` is for the files that the next `fetch` goes on from. wfpy tells the person
+  how much of them there is.
+- Each is `*.` and an ending that no file of a model has. One of the two may be
+  left out.
+- Where only `fetch` knows the folder, call `job.partials(folder, remove="*.part")`
+  in it, **before** you open such a file.
+
+**Call `job.progress` often.** The person sees it, and it is how wfpy knows that
+the download lives: a download that says nothing new for the host's
+`download_stall_s`, 300 seconds, is stopped. Leave out what you do not know. The
+figures are of the whole: `bytes_done` and `files_done` count what was here before
+the download began too. Say how much that was in `bytes_here` and `files_here`:
+the person reads it as "here already", and it is left out of the speed.
+
+The person's token is in the variable that `request["token"]` names. Write
+`token_env = {}` in `[table]`. wfpy gives you the name only where the person's own
+connectors file has it, with `engine`, your engine's name, in the model's table,
+and names the folder of an engine that belongs to a project. The hub's own
+`HF_TOKEN` is no exception here, since your code says where it goes. No `fetch` is
+called without it, nor through a host that a project's file changed (Files that
+you list). Nor where the project's file sets a text that you read, as a `mirror`
+of your `[table]`, the `model` or the `revision`, and the person's own file does
+not set the same: any of them could send the token elsewhere. A number, a `bool`
+and a key with `values` do not matter. wfpy says the lines that the person writes.
+Send the token to your model's server and to nobody else, and never print it.
+
+`discard(request, job)` removes what stopped downloads left of the model, and
+returns `{"files": 2, "bytes": 5000000}`, what it removed. It must not take the
+file of a download that still runs.
+
+A `look` may ask your model's server where `request["remote"]` is true, and
+nowhere else. It still fetches no weight. It is asked so before a run that will
+download, and by `wfpy models needed --sizes`: say there what the `load` would
+refuse, so that nobody waits for a model that cannot do it, and how much there is
+to fetch, in `"to_fetch": {"files": 2, "bytes": 5000000}` beside `why`.
 
 ### Files that you list
 
@@ -623,7 +719,8 @@ It then looks at what this page asks of an engine:
   fails where two values make the same;
 - a stop ends the work, leaves nothing, and the model goes on working;
 - an empty text and a broken file do not end the process;
-- a model whose files are missing is refused in words;
+- a model whose files are missing is refused in words (it downloads nothing: try
+  your `fetch` with `wfpy models pull`);
 - `look`, where you have one, says that the model is here, and names files that
   are there;
 - the memory that wfpy counts is what an NVIDIA card says, and a release gives it
@@ -677,6 +774,7 @@ can give:
       "refusedExtra": {},
       "otherExtra": false,
       "table": {},
+      "downloads": false,
       "fault": "the engine 'horn' is not there: there is no folder engines/horn.\n  Set the path of [engines.horn] to the folder that holds its engine.toml."
     },
     "tones": {
@@ -705,7 +803,8 @@ can give:
       "otherExtra": false,
       "table": {
         "voice": {"type": "str", "values": ["deep", "bright"], "default": "deep"}
-      }
+      },
+      "downloads": false
     }
   }
 }
@@ -723,6 +822,7 @@ can give:
 | `refusedExtra` | names that an agent may not write in `extra`, each with what to use instead, or `""` |
 | `otherExtra` | `true` where it takes other names in `extra` too, and checks them itself |
 | `table` | what a `[models.*]` table may set for it, beside wfpy's own keys |
+| `downloads` | `true` where `wfpy models pull` can download its models: the files it lists, or by its `fetch` |
 | `replaces` | there only where it takes the place of another engine of its name: which one |
 | `fault` | there only where it cannot be used: why, and what to do. It then makes nothing. A path in it is short below the folder that the command runs in |
 
@@ -734,8 +834,6 @@ status is 1, and the standard error says why.
 
 ## What this version does not call
 
-The contract, [proposals/engines.md](proposals/engines.md), names four functions
-more: `fetch`, `discard`, `search` and `inspect`. This version of wfpy reads
-their names in `answers` and does not call them. Leave them out. The files that
-you list need none of them. `job.scratch`, `job.partials` and `job.progress` of
-the contract are not there yet.
+The contract, [proposals/engines.md](proposals/engines.md), names two functions
+more: `search` and `inspect`. This version of wfpy reads their names in `answers`
+and does not call them. Leave them out.

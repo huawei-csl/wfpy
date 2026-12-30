@@ -18,8 +18,10 @@ from pathlib import Path
 
 import libcst as cst
 
+from wfpy._connect_calls import own_parts, times_bound
 from wfpy._project_index import (
     Definition,
+    External,
     ProjectIndex,
     _module_statements,
     _ref_binding,
@@ -95,13 +97,29 @@ def _written_over(tree: ast.Module, name: str, *, method: bool) -> bool:
             return True
         return method and not isinstance(value, ast.Constant)
 
+    def names(value: ast.expr) -> bool:
+        """``value`` holds the names of a module (`globals()`, `vars(kit)`,
+        `kit.__dict__`), or, for a method, of any object: `self.__dict__`
+        holds no function of a module."""
+        word = _word(value)
+        if word not in ("globals", "vars", "__dict__"):
+            return False
+        of: ast.AST = value
+        if word == "vars" and isinstance(value, ast.Call) and value.args:
+            of = value.args[0]
+        elif word != "__dict__":
+            return True
+        while isinstance(of, (ast.Attribute, ast.Subscript, ast.Call)):
+            of = of.func if isinstance(of, ast.Call) else of.value
+        return method or not isinstance(of, ast.Name) or of.id in modules
+
     for part in ast.walk(tree):
         if isinstance(part, ast.Attribute) and not isinstance(part.ctx, ast.Load):
             of = part.value.id if isinstance(part.value, ast.Name) else ""
             if part.attr == name and (method or of in modules):
                 return True
         elif isinstance(part, ast.Subscript) and not isinstance(part.ctx, ast.Load):
-            if _word(part.value) in ("globals", "vars", "__dict__") and said(part.slice):
+            if names(part.value) and said(part.slice):
                 return True
         elif isinstance(part, ast.Call):
             word = _word(part.func)
@@ -112,9 +130,9 @@ def _written_over(tree: ast.Module, name: str, *, method: bool) -> bool:
                 if said(part.args[0]):
                     return True
             elif word == "update" and isinstance(part.func, ast.Attribute):
-                if _word(part.func.value) in ("globals", "vars", "__dict__"):
-                    names = {keyword.arg for keyword in part.keywords}
-                    if name in names or part.args or None in names:
+                if names(part.func.value):
+                    given = {keyword.arg for keyword in part.keywords}
+                    if name in given or part.args or None in given:
                         return True
     return False
 
@@ -146,9 +164,10 @@ class Helpers:
 
     def of(self, callee: str, made_by: str | None = None) -> Helper | None:
         """The function that a call of ``callee`` runs, or None where it is
-        not known, or is not one that runs as it is written (a decorated one,
-        a generator). ``made_by`` is the call that makes the object that
-        ``callee`` begins with, a method of which it is, or its ``__call__``."""
+        not known, or is not one that runs as it is written (a generator, one
+        that a decorator may turn into another). ``made_by`` is the call that
+        makes the object that ``callee`` begins with, a method of which it is,
+        or its ``__call__``."""
         key = (callee, made_by)
         if key not in self._found:
             self._put_over = False
@@ -168,9 +187,10 @@ class Helpers:
         if isinstance(found, Definition) and not called:
             tree = self.index.tree(found.file)
             function = _in_force(tree.body, found.name) if tree is not None else None
-            if isinstance(function, ast.ClassDef) or not self._plain(function):
+            if not isinstance(function, ast.FunctionDef) or not _runs_when_called(function):
                 return None
-            assert isinstance(function, ast.FunctionDef)
+            if not all(self._gives_it_back(found.file, d) for d in function.decorator_list):
+                return None
             if self._over(found.file, found.name, method=False):
                 return None
             return Helper(found.file, function.lineno, False)
@@ -203,12 +223,33 @@ class Helpers:
         )
         return self._put_over
 
-    @staticmethod
-    def _plain(function: ast.stmt | None) -> bool:
+    def _gives_it_back(self, file: Path, decorator: ast.expr) -> bool:
+        """Whether ``decorator``, written in ``file``, gives the function it is
+        given, so that a call runs that one: `functools.wraps(...)`, or a
+        function of the project whose every `return` gives its parameter
+        (`def listed(f): ALL.append(f); return f`)."""
+        text = ast.unparse(decorator.func if isinstance(decorator, ast.Call) else decorator)
+        found, called = _ref_binding(self.index, file, text)
+        if called:
+            return False
+        if isinstance(found, External):
+            whole = ".".join(part for part in (found.module, found.name) if part)
+            return isinstance(decorator, ast.Call) and whole == "functools.wraps"
+        if not isinstance(found, Definition) or isinstance(decorator, ast.Call):
+            return False
+        tree = self.index.tree(found.file)
+        function = _in_force(tree.body, found.name) if tree is not None else None
+        if not isinstance(function, ast.FunctionDef) or function.decorator_list:
+            return False
+        if not _runs_when_called(function) or not isinstance(function.body[-1], ast.Return):
+            return False
+        params = [*function.args.posonlyargs, *function.args.args]
+        returned = [part.value for part in own_parts(function) if isinstance(part, ast.Return)]
         return (
-            isinstance(function, ast.FunctionDef)
-            and not function.decorator_list
-            and _runs_when_called(function)
+            bool(params)
+            and times_bound(function, params[0].arg) == 1
+            and all(isinstance(v, ast.Name) and v.id == params[0].arg for v in returned)
+            and not self._over(found.file, found.name, method=False)
         )
 
     def _method(self, owner: str, name: str, *, on_class: bool = False) -> Helper | None:

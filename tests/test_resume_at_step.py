@@ -337,9 +337,9 @@ def test_refusals(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="takes no inputs"):
         run(flow, {"In": 1}, out_dir=str(out), resume_from=str(out / "first"), at_step=1)
 
-    @workflow(outputs={"Out": int})
+    @workflow(inputs={"In": int}, outputs={"Out": int})
     def rewired():
-        connect("Out", "Out")
+        connect("In", "Out")
 
     rewired._wfpy_workflow.name = "flow"  # the same workflow, wired differently
     with pytest.raises(ValueError, match="graph changed"):

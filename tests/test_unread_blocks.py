@@ -131,6 +131,23 @@ def parent() -> None:
     c = child()
     connect("data", c.data)
     connect(c.res, "res")
+
+
+def staged():
+    @workflow(inputs={"data": str}, outputs={"res": str})
+    def stage() -> None:
+        connect("data", "res")
+
+    return stage
+
+
+@workflow(inputs={"data": str}, outputs={"r1": str})
+def makes_by_a_factory() -> None:
+    a = Up()
+    connect("data", a.In)
+    connect(a.Out, "r1")
+    for _ in range(1):
+        extra = staged()()
 """
 
 # workflow -> (the warnings of the graph: (line, what it says is written),
@@ -152,6 +169,7 @@ EXPECTED: dict[str, tuple[list[tuple[int, str]], list[str], int]] = {
     "a_list_that_makes_nodes": ([], [], 2),
     "child": ([(96, "The connections written in the `for`")], ["a"], 1),
     "parent": ([], [], 2),
+    "makes_by_a_factory": ([(121, "The nodes written in the `for`")], [], 2),
 }
 
 

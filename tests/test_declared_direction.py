@@ -144,13 +144,13 @@ def test_a_sink_whose_input_is_named_as_an_output_drops_no_token(tmp_path: Path)
 
 
 def test_an_input_named_as_an_output_is_no_source_of_an_inferred_action(tmp_path: Path) -> None:
-    """A connection from it would carry nothing, so `connect` refuses it."""
+    """`connect` refuses a connection from it, as a run does."""
     ports = ['Report = Port[str](direction="in")', 'Text = Port[str](direction="out")']
     path = _task(tmp_path, ports, "Report", "Text")
     before = path.read_text(encoding="utf-8")
     ends = {
         "from_port": {"type": "actor", "actor": "up", "port": "Report"},
-        "to_port": {"type": "workflow", "name": "Also"},
+        "to_port": {"type": "workflow", "name": "Said"},
     }
     for op in ("checkConnection", "connect"):
         request = {"file": str(path), "op": f"wfpy.{op}", "args": {"workflow": "flow", **ends}}
@@ -168,7 +168,7 @@ from wfpy import File, Port, workflow
 class flow:
     class Ports:
         Made = Port[File](direction="out", name="Report", ext=".md")
-        Given = Port[str](direction="in", name="Report")
+        Given = Port[File](direction="in", name="Report")
 
     connections = [("Report", "Report")]
 """
@@ -190,8 +190,9 @@ def test_an_input_of_a_workflow_class_is_not_read_for_its_output(tmp_path: Path)
 
 # ── What a run that changed says ──────────────────────────────────────
 #
-# A file written before the declared direction was the side runs, and may
-# give less than it did: the class, the run and the drawing say so.
+# A file written before the declared direction was the side may connect a port
+# that is an input now, and is refused, or run and give less than it did: the
+# class, the run and the drawing say so.
 
 FLOW = """
 from wfpy import Port, action, connect, task, workflow
@@ -257,70 +258,90 @@ def _line(path: Path, text: str) -> int:
     return next(i for i, line in enumerate(lines, 1) if text in line)
 
 
+OWN = '@action(consumes={"In": 1}, produces={"Report": 1})\n    ' + TAKES_ONE
+
+
 @pytest.mark.parametrize(
-    ("ports", "lines", "end", "cure"),
+    ("ports", "action", "lines", "end", "cure"),
     [
         (
             [IN, REPORT, OUT],
+            TAKES_ONE,
             ['connect("Go", t.In)', 'connect(t.Report, "S")', 'connect(t.Out, "R")'],
-            't.Report gives "S"',
-            "Connect t.Out instead.",
+            "t.Report",
+            " Use t.Out.",
         ),
         (
             [IN, REPORT, OUT],
+            TAKES_ONE,
             ['connect("Go", t.In)', "u = Upper()", "connect(t.Report, u.X)", 'connect(u.Y, "S")'],
-            "t.Report gives u.X",
-            "Connect t.Out instead.",
+            "t.Report",
+            " Use t.Out.",
         ),
         (
             [IN, REPORT],
+            TAKES_ONE,
             ['connect("Go", t.In)', 'connect(t.Report, "S")'],
-            't.Report gives "S"',
-            "T has none: declare one.",
+            "t.Report",
+            "",
         ),
         (
             [IN, REPORT, OUT, 'Kept = Port[str](direction="out", name="More")'],
+            TAKES_ONE,
             ['connect("Go", t.In)', 'connect(t.Report, "S")', 'connect(t.Out, "R")'],
-            't.Report gives "S"',
-            "Connect t.Out or t.Kept instead.",
+            "t.Report",
+            " Use t.Out or t.Kept.",
         ),
         (
             [IN, 'Kept = Port[str](direction="in", name="Report")', OUT],
+            TAKES_ONE,
             ['connect("Go", t.In)', 'connect(t.Kept, "S")', 'connect(t.Out, "R")'],
-            't.Kept gives "S"',
-            "Connect t.Out instead.",
+            "t.Kept",
+            " Use t.Out.",
+        ),
+        (
+            [IN, REPORT],
+            OWN,
+            ['connect("Go", t.In)', 'connect(t.Report, "S")'],
+            "t.Report",
+            "",
         ),
     ],
-    ids=["a workflow's output", "a node", "no output", "two outputs", "a named port"],
+    ids=[
+        "a workflow's output",
+        "a node",
+        "no output",
+        "two outputs",
+        "a named port",
+        "its own @action",
+    ],
 )
-def test_a_connection_that_carries_nothing_is_said(
-    tmp_path: Path, ports: list[str], lines: list[str], end: str, cure: str
+def test_a_connection_out_of_an_input_is_refused(
+    tmp_path: Path, ports: list[str], action: str, lines: list[str], end: str, cure: str
 ) -> None:
-    path = _changed(tmp_path, ports, lines)
+    """What the action returns goes to the outputs alone. A run and the
+    drawing say it in one text, which names the ports that give."""
+    path = _changed(tmp_path, ports, lines, action)
+    line = _line(path, f"connect({end},")
+    said = f"{end} cannot give a value: it is an input of t. See line {line} of changed.py.{cure}"
 
-    given, warned = _run(path, {"Go": "a"})
+    with pytest.raises(ValueError) as refused:
+        _run(path, {"Go": "a"})
 
-    assert given["S"] is None
-    (said,) = [one for one in warned if "nothing" in one[0]]
-    line = _line(path, f"connect({end.partition(' ')[0]}")
-    assert said == (
-        f"{end} nothing: 'Report' is an input of T. "
-        f"What T.action returns goes to its output ports. {cure}",
-        line,
+    assert str(refused.value) == said
+    answer = _handle_request(
+        {"file": str(path), "op": "wfpy.exportWorkflowGraph", "args": {"workflow": "flow"}}
     )
-    assert ("nothing_carried", *said) in _drawn(path, "t")
+    errors = (answer.diagnostic or {})["graph"]["errors"]
+    assert [(error["code"], error["message"]) for error in errors] == [
+        ("invalid_source_direction", said)
+    ]
 
 
 @pytest.mark.parametrize(
     ("ports", "action", "lines"),
     [
         ([IN, OUT], TAKES_ONE, ['connect("Go", t.In)', 'connect(t.Out, "S")']),
-        # An action that names its ports gives to an input's word, as before.
-        (
-            [IN, REPORT],
-            '@action(consumes={"In": 1}, produces={"Report": 1})\n    ' + TAKES_ONE,
-            ['connect("Go", t.In)', 'connect(t.Report, "S")'],
-        ),
         # One name on both sides: the value goes out by the name.
         (
             [IN, 'Took = Port[str](direction="in", name="Out")', OUT],
@@ -328,9 +349,9 @@ def test_a_connection_that_carries_nothing_is_said(
             ['connect("Go", t.In)', 'connect("Two", t.Took)', 'connect(t.Out, "S")'],
         ),
     ],
-    ids=["an output", "its own @action", "one name on both sides"],
+    ids=["an output", "one name on both sides"],
 )
-def test_a_connection_that_carries_is_not_said(
+def test_a_connection_out_of_an_output_carries(
     tmp_path: Path, ports: list[str], action: str, lines: list[str]
 ) -> None:
     path = _changed(tmp_path, ports, lines, action)
@@ -338,8 +359,8 @@ def test_a_connection_that_carries_is_not_said(
     given, warned = _run(path, {"Go": "a", **({"Two": "b"} if len(lines) == 3 else {})})
 
     assert given["S"] == ["ar"]
-    assert not [said for said, _line in warned if "gives" in said]
-    assert "nothing_carried" not in [code for code, _said, _line in _drawn(path, "t")]
+    assert warned == []
+    assert _drawn(path, "t") == []
 
 
 @pytest.mark.parametrize(

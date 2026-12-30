@@ -58,28 +58,45 @@ and Claude Code a turn as well.
   files, in `~/.cache/wfpy/ready`, so a run whose models are noted starts no
   process for its check. A file that changed ends the note, and so does a load
   that finds the model missing. `wfpy engines check NAME --real` tries the look.
-- **A token or a key of yours goes only where you paired it, and only through
-  a host that the project did not change.** wfpy sends one to a server only
-  where your own connectors file, kept outside the project, names the variable
-  and the server for that model, or where the pair is wfpy's own: `HF_TOKEN`
-  for the Hugging Face hub, `OPENAI_API_KEY` for OpenAI's own address. This
-  holds for a model or a LoRA of the hub, the files an engine lists, `wfpy
-  models inspect --token-env` and the key of an `http-media` server. A project
-  whose file names another variable or another server gets none. Nor does one
-  that puts the model on another host than your file does (`default` where
-  yours says nothing), or that sets a `python` or anything in the `env` of that
-  host, unless your own file sets the same: wfpy asks nothing of the server,
-  and says what to write in your own file or to take out of the project's; a
-  firing says it in the run's record too, in `reason` and `fix`. A host that a
-  project changed still runs what needs no token, and what is on your machine
-  already runs. Where both files name a variable, yours is sent.
-  `wfpy models inspect --token-env` gives another variable than `HF_TOKEN` in
-  lines for your own file (`tokenTable`). An `HF_ENDPOINT` of yours that is
-  empty or no web address is refused where a token would go to it, with what
-  to do. This is what wfpy itself sends, by what the settings files say. A
-  project's own code (its workflow with an `endpoint=` in it, its engines, the
-  `python` and the `env` of its hosts) runs with your whole environment, and
-  wfpy does not shut it in: use only a project you trust.
+- **An engine can download its models itself**, with a `fetch` of its own.
+  `wfpy models pull` calls it, and so does a run that may download. The look is
+  asked again after it. It runs in the host's download process, as the hub's
+  downloads do: a stop ends it, with the model still loaded. It says how far it
+  is (`job.progress`), and which unfinished files a stop removes and which it
+  keeps (`partials` of its look, or `job.partials`). wfpy removes the first
+  however the download ended, and says those it could not. `wfpy engines list
+  --json` and the feature `agentTransports` say whether an engine downloads
+  (`downloads`). `wfpy models pull --discard` calls its `discard`. LoRAs are
+  found and fetched the same way, and `load` and `generate` are given the file
+  of each: `wfpy models pull --lora NAME --model MODEL`. Before a run downloads,
+  and in `wfpy models needed --sizes`, its look may ask its own hub, so what the
+  model cannot do is said before the download. `job.scratch()` gives any
+  function a folder to work in that is gone afterwards.
+- **A token or a key of yours goes only where you paired it, and only through a
+  host that the project did not change.** wfpy sends one to a server only where
+  your own connectors file, kept outside the project, names the variable and
+  the server for that model, or where the pair is wfpy's own: `HF_TOKEN` for
+  the Hugging Face hub, `OPENAI_API_KEY` for OpenAI's own address. This holds
+  for a model or a LoRA of the hub, the files an engine lists, `wfpy models
+  inspect --token-env` and the key of an `http-media` server. A project whose
+  file names another variable or another server gets none. Nor does one that
+  puts the model on another host than your file does (`default` where yours
+  says nothing), or that sets a `python` or anything in the `env` of that host,
+  unless your own file sets the same. An engine that downloads its models
+  itself chooses the server by what it reads, so it gets none either where the
+  project's file sets a text for it (a `mirror`, the `model`) that yours does
+  not. wfpy asks nothing of the server, and says what to write in your own file
+  or to take out of the project's; a firing says it in the run's record too, in
+  `reason` and `fix`. A host that a project changed still runs what needs no
+  token, and what is on your machine already runs. Where both files name a
+  variable, yours is sent. `wfpy models inspect --token-env` gives another
+  variable than `HF_TOKEN` in lines for your own file (`tokenTable`). An
+  `HF_ENDPOINT` of yours that is empty or no web address is refused where a
+  token would go to it, with what to do. This is what wfpy itself sends, by
+  what the settings files say. A project's own code (its workflow with an
+  `endpoint=` in it, its engines, the `python` and the `env` of its hosts) runs
+  with your whole environment, and wfpy does not shut it in: use only a project
+  you trust.
 - Tools for whoever writes an engine. `wfpy engines list [--json]` says the
   engines a project can use: what each makes and from what, where it is, and
   which one it is used in place of. `wfpy engines new NAME [--kind
@@ -1122,6 +1139,38 @@ and Claude Code a turn as well.
     its limits.
 
 ### Changed
+- **A value that cannot be copied stops the run where it is sent on a port**: a
+  generator, an open file, a lock, a socket, a database connection, or an
+  object that holds one. Each node has its own copy of a token now (see Fixed),
+  and these have none. Before, one object went to every consumer: of two nodes
+  that read one generator, each got a part of it, and nothing said so. The
+  error names the node, the port and what to send instead: `Error: A generator
+  cannot go on a port (reader.Lines): wfpy gives each node its own copy of a
+  token, and this has none. Send a list of its items.` The firing that sent it
+  does not happen, so a resume fires it again, with your correction. An input
+  given to `run()` is refused the same way, before the run starts. A port that
+  nothing reads takes any value, as before.
+  - A picture that Pillow opened from a file of several frames or sizes (an
+    animated GIF, an icon) is refused too, since it reads each from its
+    file: send its path, a `File`. Any other is copied whole, with a PNG's
+    `text` or a TIFF's tags.
+- A token is a copy of what was sent, and no longer the same object: a node that
+  finds the end of a stream by `value is DONE` finds it where `DONE` is `None`,
+  an enum member or a bare `object()`, and not where it is an instance of your
+  own class. `value == DONE` does not find one either, unless its class has an
+  `__eq__`, as a dataclass has. A class copies itself by `__deepcopy__`, and one that returns
+  `self` there is not copied. A large list, array or picture costs the time and
+  the memory of a copy as it is sent and of one for each task that reads it;
+  text, `bytes`, numbers, dates and a `File` cost nothing.
+- A value that waits on a guard is copied for the guard only if the guard's code
+  reads it, or may. `lambda self, image: len(self._pictures) < self._count` never
+  looks at `image`: it is given the value itself, so a large picture that waits
+  its turn there costs no copy each time another node fires. Two ways to the
+  value do not show in a guard's code, and a change made by one is read by the
+  action and the other nodes: a function the guard calls that looks into the
+  guard's variables (`sys._getframe`), and `locals`, `eval` or the like under
+  another name, reached through an object, a module, a dict, a list or a
+  `partial`, or set during the run.
 - A `loop` given or sent a value it cannot go through is an error. `loop(5)`
   is refused when the graph is built (`loop() needs a list, and it was given
   5.`), and a number or `None` sent to `iter` stops the run (`s.Out sent 5 to
@@ -1139,6 +1188,25 @@ and Claude Code a turn as well.
   drawings show the error (code `two_sources`), and the sidecar's `connect`,
   `checkConnection` and `updateNodeParameter` refuse to write it. `if_()` and
   `if_(None)` have nothing written, and take a connection as before.
+- **A port used as a value in a workflow's body is refused before the run**:
+  `p.Out is a port, not the value it sends. See line 12 of flow.py.`, with what
+  to write. `if_(p.Out == "PASS")` compared the port, so it was false for every
+  value `p` sent, and `not p.Out`, `p.Out and q.Out` and `if p.Out:` were
+  constants too, without a word. A port in `==`, `!=`, `<`, `<=`, `>`, `>=` or
+  `in`, one that is tested (`not`, `and`, `or`, `bool()`, `if`, `while`,
+  `assert`) and one that is computed with are errors. The drawings show the same
+  words (code `port_not_a_value`), and no edit of the sidecar writes such an
+  expression. A helper that may be given no port asks `if port is not None:`,
+  not `if port:` or `if port != None:`, and one that asks whether two ports are
+  the same compares their texts, `str(a) == str(b)`, which now differ for an
+  input and an output of one name too. Outside a body, as in a test, a port
+  compares as before.
+- `p.Out is True` runs, since Python asks an object nothing for `is`, and is
+  false for every value: the drawings warn of it (code `port_never_the_same`),
+  and of `is` between two ports.
+- The sidecar's `updateNodeParameter` of an `if_`'s condition or a `loop`'s list
+  refuses what `createIf` and `createLoop` refuse (`loop(5)`, a node for its
+  port, an input port).
 - `if_()` and `loop()` need no argument. One that nothing is connected to does
   nothing, and the run and the drawings warn of it. It was a `TypeError`.
 - A node given to `if_()` or `loop()` in place of one of its ports is refused
@@ -1213,15 +1281,99 @@ and Claude Code a turn as well.
   switch interval. Measured: 300 KB ends 0.2 s after the second Ctrl-C with
   its record; 30 MB ends 2.1 to 2.5 s after it with the ledger's line, the
   line of the writes given up, no live file and nothing half written.
-- A second producer connected into one input port is warned of when the
-  graph is built: a `UserWarning` at the line of the later `connect()`,
-  naming the port and both producers (`t.In: b.Out is connected into this
-  input port after a.Out. ...`). The sidecar's graph puts the same text on
-  the node (`metadata.diagnostics`, code `second_producer`), as it does the
-  warning of a port without a direction. The run is unchanged: the node
-  reads the producer connected first. A viewer, which reads every producer,
-  is not warned of, nor in the sidecar's graph a node whose class it does
-  not read.
+- **A port takes one connection. A workflow that connects two outputs into
+  one port does not start.** An output can go to any number of inputs, and each
+  gets its own copy of every token. An input has exactly one connection into
+  it. Before, wfpy ran such a workflow: a node read the first output and never
+  the second, a viewer could leave what came on the second unshown, a
+  `@streamblocks(facade="instance")` node took one of each and used the last,
+  and an output of the workflow got the tokens of both, mixed as they came.
+  Now `wfpy run` and `wfpy plan` say it in one line, before anything runs:
+  `Error: b.Out cannot go into n.In: a.Out is already connected to it. See
+  lines 20 and 21 of flow.py. ...` (`run()` raises it as a `ValueError`). The
+  rule is the same for every node, a viewer included, for an `if_`'s `cond`, a
+  `loop`'s `iter` and an output of the workflow, in a nested workflow too. The
+  drawing shows the error on the node and on the second connection (code
+  `second_producer`), and an editor's `connect` refuses to write that
+  connection. A stopped or failed run of such a workflow is not resumed: the
+  resume says the same line. What to write instead:
+  - Give the node an input port for each output. A viewer with two input ports
+    shows what comes on either.
+  - Give the workflow an output for each.
+  - For the two branches of an `if_` that give one result, add a node that
+    merges them, with a port and an action for each branch. The message says
+    this alone for two such branches. The node passes on whichever comes:
+
+    ```python
+    @task
+    class Merge:
+        class Ports:
+            Then = Port[str](direction="in")
+            Else = Port[str](direction="in")
+            Out = Port[str](direction="out")
+
+        @action(consumes={"Then": 1}, produces={"Out": 1})
+        def from_then(self, value): return value
+
+        @action(consumes={"Else": 1}, produces={"Out": 1})
+        def from_else(self, value): return value
+    ```
+
+    One action that takes both ports is wrong here, and wfpy cannot see it: it
+    waits for a token on each, only one branch runs, and nothing comes out.
+- **A connection is held to the two ports it joins. A workflow with one that
+  breaks a rule below does not start.** Before, a run checked none of them: the
+  value was lost, or came as another type, and the run ended as if it had
+  worked. Now `wfpy run` and `wfpy plan` say the first such connection in one
+  line, before anything runs (`Error: t.Text cannot go into n.Count: it gives
+  str, and n.Count takes int. See line 24 of flow.py. ...`; `run()` raises it as
+  a `ValueError`), in a nested workflow too. The drawing shows the error, with
+  the code given here, on the node and on the connection, and an editor's
+  `connect` and `checkConnection` refuse the connection in the same words,
+  however they are given its ends.
+  - From an output to an input (`invalid_source_direction`,
+    `invalid_target_direction`). A port that says `direction="inout"` may stand
+    on either side. One that says no direction stands on the side its name gives
+    and on no other; the message says the `direction=` to write.
+  - Only ports the workflow declares (`port_not_declared`): `connect("Nope",
+    a.In)` in a workflow whose `inputs=` has no `Nope`, and the same of its
+    outputs. A workflow that declares no input, or no output, still gets those
+    it connects.
+  - Not from one branch of an `if_` into the other, nor from one `loop` into
+    another (`cross_scope_disallowed`): the one may run without the other. A
+    node in a block still goes with every node outside of it.
+  - Two ports of types that go together (`type_mismatch`). A `str` does not go
+    into an `int`, nor a `list[str]` into a `list[int]`, nor a `bool` into a
+    number. An `int` goes into a `float`, a class into its base and back, and
+    `File` and `Path` into each other and into a `str`. A `str` goes into no
+    `File`: declare the port that gives the path as a `File` too. Where either
+    type is not said, or is `Any` or `object`, nothing is refused.
+  - A file whose name ends as the input says (`type_mismatch`), where both ports
+    declare an extension: a `.png` does not go into a `.json`. A `.report.json`
+    does, and a `.json` does not go into a `.report.json`. Capitals and a missing
+    first dot (`ext="json"`) do not count, and `.yml` is not `.yaml`.
+  - Once (`duplicate_connection`): the same `connect()` written twice was one
+    connection with a warning, and is an error at the second.
+- A diagram says a `connect()` that is not given a source and a target
+  (`connect(a.Out, to=b.In)`), in the words of the run that refuses it: an error
+  at its line and on the nodes it names, code `wrong_arguments`. It drew that one
+  as a connection, and said nothing of one with too few ends or too many. A
+  `connect` by another name (`wfpy.connect`, `from wfpy import connect as link`)
+  is held to the same where the file shows that it is wfpy's. The diagram of a
+  file that does not import no longer calls a node given for its port a
+  `SyntaxError`.
+- A diagram draws a connection by whatever name the file has for wfpy's
+  `connect`: `wfpy.connect(a.Out, b.In)`, `from wfpy import connect as link`, an
+  import in the workflow's body, and wherever a line makes it: `c =
+  connect(...)`, `return connect(...)`, two in a tuple, a comprehension over a
+  list that is written out. The sidecar left each out without a word, though a
+  run makes it. These are held to the same rules, and an editor deletes them and
+  refuses to write them twice as it does a plain one. Where only a run can say
+  whether a line connects (`many and connect(...)`, a comprehension over a
+  name), the diagram says that it may lack a connection, code `block_not_read`.
+- The sidecar's drawing of a large workflow is much faster: it read the workflow
+  again for each connection. A chain of 50 nodes took 10.7 s of processor time
+  and takes 0.5 s.
 - An action with one output port that returns a dict with no key of that
   port prints one line the first time each action of a node does it in a
   run, naming the node (by its path in a sub-workflow), the action, the
@@ -1526,11 +1678,10 @@ and Claude Code a turn as well.
   `if_` or a `loop` inside another, is continued from its journal, not from
   its checkpoint, which does not say what is left of the inner one; with no
   journal, one that stopped inside such a construct is refused.
-- A connection written out of an input port of a class whose `action` wfpy
-  infers carries nothing, where the input is called `Out`, `Output`, `Result`,
-  `Report` or `Summary`. The action gives its value to the output ports alone,
-  and such a port is now an input, as it declares (see "The direction a port
-  declares is its side", under Fixed). For this class,
+- An input called `Out`, `Output`, `Result`, `Report` or `Summary` gives no value
+  of a class whose `action` wfpy infers. The action gives its value to the output
+  ports alone, and such a port is now an input, as it declares (see "The direction
+  a port declares is its side", under Fixed). For this class,
 
   ```python
   @task
@@ -1544,14 +1695,14 @@ and Claude Code a turn as well.
           return In + "!"
   ```
 
-  `connect(r.Report, "Said")` gave `Said` the value `a!`, and gives it nothing
-  now: write `connect(r.Out, "Said")`. The action takes its parameters from the
-  inputs in the order they are declared, so with `Report` written above `In` its
-  `In` is given the value of `Report`. wfpy warns of both, and the sidecar's
-  graph has the same words on the node: at the `connect()` (code
-  `nothing_carried`), and at the `action` that has fewer parameters than its class
-  has inputs, with the input that each parameter takes and those it never reads
-  (code `inferred_action_reads_less`). Such a class still runs.
+  `connect(r.Report, "Said")` gave `Said` the value `a!`, and is refused now, as
+  every connection out of an input is: write `connect(r.Out, "Said")`. The action
+  takes its parameters from the inputs in the order they are declared, so with
+  `Report` written above `In` its `In` is given the value of `Report`. wfpy warns
+  of an `action` that has fewer parameters than its class has inputs, with the
+  input that each parameter takes and those it never reads, and the sidecar's
+  graph has the same words on the node (code `inferred_action_reads_less`). Such
+  a class still runs.
 
 ### Fixed
 - **The sidecar draws the connections a helper function writes.** For
@@ -1562,18 +1713,22 @@ and Claude Code a turn as well.
   further call. Each call is read with what it gives now: by position, by
   keyword, by default, through another helper, a method, or a function of
   another file of the project.
+  - `wfpy.connect` or another name of it in a helper, a helper that is given
+    `connect`, and a helper called in a `print(...)`, a tuple or a list
+    (`[wire(a, x) for x in (b, c)]`) are read too.
   - A call the sidecar cannot read (`wire(*pair)`, a helper that calls
-    itself, a decorated one, a context manager, a lambda, a constructor that
-    connects, a function imported in the body) draws no edge, and the graph
-    says so at the line of the call: "This drawing may lack the connections
-    of `wire(...)` at line 20".
+    itself, one under a decorator that may change it, a context manager, a
+    lambda, a constructor that connects, a function imported in the body)
+    draws no edge, and the graph says so at the line of the call: "This
+    drawing may lack the connections of `wire(...)` at line 20".
   - A name bound again by the statement that gives it to the helper
     (`cur = then(cur)`) gives the helper the node it held before.
   - A helper that may return early (`if n < 1: return None`) or that has a
     decorator still has the node it makes in the drawing, with its type.
   - A warning of a line in another file names that file.
-  - Two producers of one port, or a pair connected twice, through a helper
-    are said at the line of the body's call, in the run's words.
+  - A connection of a helper that a run refuses (a second one into a port, a
+    pair connected twice, two types that do not go together) is an error of
+    the drawing too, at the line of the body's call, in the run's words.
   - `connect` refuses a pair that a helper joins already
     (`duplicate_connection`), where it wrote a second connection.
     `deleteEdge` of such an edge says which call writes it
@@ -1582,6 +1737,26 @@ and Claude Code a turn as well.
     named `x.In` of `n`, which gave a false second producer where `n.x` was
     set to another node between two connections. It is left out and said
     (`end_not_read`).
+- **What one node does to a value no longer changes what another reads.** One
+  output connected to two nodes gave both the same list: where one appended to
+  it, the other read the longer list or not, as they happened to fire. A task
+  that went on filling a list it had sent changed the tokens still waiting:
+  `[1]`, `[1, 2]` and `[1, 2, 3]` all came out as `[1, 2, 3]`. So it was for a
+  value of `run(inputs=...)`, whose caller found their own list changed, for
+  what a nested workflow, an `if_` or a `loop` hands on, and for the outputs
+  `run()` returns. A value is copied as it is sent, and again for each task that
+  reads it.
+- **A failed run is resumed with the value that was sent.** An action that
+  changed its input and then raised left the changed one in the checkpoint: sent
+  `[1]`, it was given `[1, 'added']` at the resume, and gave `[1, 'added',
+  'added']`.
+- **A run again at a step (`--at-step`) goes past an action that changes its
+  input.** The journal recorded what the action had made of the input, so the
+  replay stopped there, with `its inputs differ from the original run's`, and
+  every firing after it was done again.
+- A guard that changes the value it reads changes nothing. The action, the
+  node's other guards and the other nodes read the value as it was sent; before,
+  each time the guard was asked changed it further, and could make it true.
 - A condition given as a port was always true, and a loop given a port never
   ran its body: `if_(p.Out)` took `then` whatever `p` sent, and
   `loop(s.Out)` went through nothing, with no error. The port is now the
@@ -1699,8 +1874,8 @@ and Claude Code a turn as well.
     port 'Inn'. Its input port is 'In'.` Nothing said so before. The run goes on
     as it did, and the node's other actions fire: a class may have such an
     action from a mixin, or from a base that has more ports. An action that
-    reads a port declared `direction="out"` fires only when something is
-    connected into that port, and is warned of too.
+    reads a port declared `direction="out"` never fires either, and is warned of
+    too.
   - A key of `produces` that names no output port of the node's class is warned
     of. The action still fires, as before.
   - The sidecar's graph, and the drawing of a file that does not import, say
@@ -1720,17 +1895,10 @@ and Claude Code a turn as well.
 - `connect` and `checkConnection` refuse an end given as a port (`from_port`,
   `to_port`) that is declared on the other side, as they refuse one given by an
   id (`invalid_source_direction`, `invalid_target_direction`). `connect` wrote
-  such a connection, which carried nothing. One that an action uses all the
-  same, by a key of `consumes` that is the name of an output or one of
-  `produces` that is the name of an input, is still written, and so is one that a
-  nested workflow joins so. A string that names an output of the workflow as the
-  source, or an input as the target, is written as before, and the reply warns of
-  it (`port_of_the_other_side`).
+  such a connection, which carried nothing. A string that names an output of the
+  workflow as the source, or an input as the target, is refused too.
   - A port declared `direction="inout"` is accepted on either side in every
     form. By an id or an expression it was held to the side its name gives.
-  - A port declared with no direction is written on either side when it is given
-    as a port, as before, and the reply now warns of it
-    (`port_without_direction`) and says what to write.
 - `{input_<port>}` in the `args` of an agent's `output_validators` may be the
   attribute of an input with a name of its own, as well as the name. The
   attribute stayed in the command as text.
@@ -2485,12 +2653,8 @@ and Claude Code a turn as well.
   `definitionParams`), and `--hierarchy` elaborates each instance with its
   own.
 - A `connect()` of two ports already connected (`connect(a.Out, t.In)`
-  written twice) is one connection, and is warned of when the graph is
-  built: a `UserWarning` at the line of the later `connect()`, naming the
-  port, the producer and the line of the first (`t.In: a.Out is connected
-  into this port a second time; it was connected at line 18 already. ...`).
-  The sidecar's graph puts the same text on the node (code
-  `duplicate_connection`) and has one edge for the pair. Before, each
+  written twice) is refused when the graph is built (see Changed), and the
+  drawing has one edge for the pair. Before, each
   `connect()` made a queue of the same id: every token was sent into both,
   the node read the first, and the other's token was left under the id of
   the queue read, without a word; a boundary output had each token twice,
@@ -2530,7 +2694,7 @@ and Claude Code a turn as well.
   already connected to b.In at line 20. ...`). Where a node's name is bound
   more than once (in two branches, or again further down) only the block the
   new `connect()` goes in is read. Before, `connect` wrote the second
-  `connect()`, which the runtime ignores with a warning.
+  `connect()`.
 - A node belongs to one graph, the graph of the workflow body that made
   it, and `connect()` refuses an end on a node of another graph, at its
   line, naming the node, the graph it belongs to and the boundary port as
@@ -2562,11 +2726,11 @@ and Claude Code a turn as well.
   (`wfpyVersion`). A resume of a run whose graph is not the one the source
   gives now says, for a run of another wfpy (or of one before 1.5.0, which
   recorded none), that this wfpy's graph of the same source can differ
-  (two ports connected twice are joined once; a node made without a name,
+  (a node made without a name,
   a node bound to a second name, and an `if_` or a `loop`, are named
   otherwise) and to run the workflow again from its start, instead of
   blaming the wiring. A checkpoint or a journal of a run before 1.5.0 is
-  refused so whenever its graph had a pair joined twice, a node made
+  refused so whenever its graph had a node made
   without a name, a node bound to a second name, or a named `if_` or
   `loop`.
 - The sidecar's `exportWorkflowGraph` draws a workflow written as a class:
@@ -3198,13 +3362,6 @@ and Claude Code a turn as well.
     request with no end at all, for a file `connect` may not write and for an
     `expectedRevision` that is no longer the file's. It answers what `connect`
     answers to the same request.
-- A viewer with several producers on one port shows what each of them sends. A
-  picture or a file whose producer finished after the one connected first had
-  sent its last was never shown, and stayed in the run's `leftovers`; with a
-  first producer that sent nothing, the viewer showed none at all. A firing of
-  a viewer takes what waits, the producers in the order they are connected.
-  Nothing changes for the nodes that read the producer connected first. It was
-  so since the first release.
 - A model host that ended as it started could lose the reason it gave. The
   error said `exited with status 3` and nothing of the host's last lines,
   which say why (a library that is not installed, a path that is not

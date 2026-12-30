@@ -20,10 +20,10 @@ from typing import Any
 
 import pytest
 
-import wfpy._action_runtime as action_runtime
 import wfpy._invoke_runtime as invoke_runtime
 import wfpy._journal_runtime as journal_runtime
 import wfpy._step_external_runtime as external_runtime
+import wfpy._tokens as tokens
 import wfpy.runner as runner
 from wfpy import File, Port, action, agent, connect, run, task, tool, workflow
 from wfpy._checkpoint_runtime import decode
@@ -196,7 +196,7 @@ def test_a_failure_between_two_output_ports_leaves_neither(
 ) -> None:
     """The first port's token was queued when the second's failed (its
     overlay record, as a copy of a file can): neither is left."""
-    real = action_runtime._record_edge_token
+    real = tokens._record_edge_token
     broken = {"on": True}
 
     def record(plan: Any, q: Any, value: Any) -> None:
@@ -204,7 +204,7 @@ def test_a_failure_between_two_output_ports_leaves_neither(
             raise Broken("the second port")
         real(plan, q, value)
 
-    monkeypatch.setattr(action_runtime, "_record_edge_token", record)
+    monkeypatch.setattr(tokens, "_record_edge_token", record)
     checkpoint, outputs = _fail_then_resume(
         fork, tmp_path, {"Text": "x"}, lambda: broken.update(on=False)
     )

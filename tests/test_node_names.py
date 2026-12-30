@@ -73,7 +73,7 @@ def rebound_in_an_if() -> None:
     connect(p.Out, "res")
 
 
-@workflow(inputs={"data": str}, outputs={"res": str})
+@workflow(inputs={"data": str}, outputs={"res": str, "res2": str})
 def deleted_in_an_if() -> None:
     p = Up()
     connect("data", p.In)

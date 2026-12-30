@@ -42,6 +42,18 @@ def flow():
     connect(e.Out, "Out")
 """
 
+#: Two producers into one port.
+_TWICE = _FLOW + """
+
+@workflow(inputs={"In": str})
+def twice():
+    a, b, e = Echo(), Echo(), Echo()
+    connect("In", a.In)
+    connect("In", b.In)
+    connect(a.Out, e.In)
+    connect(b.Out, e.In)
+"""
+
 
 def _wfpy(cwd: Path, *argv: str) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
@@ -59,6 +71,7 @@ def project(tmp_path: Path) -> Path:
     done = _wfpy(tmp_path, "run", "flow.py", "-i", "In=x", "--out-dir", "out", "--run-id", "ok")
     assert done.returncode == 0, done.stderr
     (tmp_path / "a-file").write_text("")
+    (tmp_path / "twice.py").write_text(_TWICE)
     for folder, text in _NOT_CHECKPOINTS.items():
         (tmp_path / folder).mkdir()
         (tmp_path / folder / "run.wf-checkpoint.json").write_text(text)
@@ -141,6 +154,12 @@ _CASES = {
         ["-i", "In=x", "--resume-context-from", "{tmp}/nowhere.json"],
         "Error: --resume-context-from: no file {tmp}/nowhere.json",
     ),
+    "a connection a rule forbids": (
+        ["{tmp}/twice.py", "--workflow", "twice", "-i", "In=x"],
+        "Error: b.Out cannot go into e.In: a.Out is already connected to it. See lines 30 and "
+        "31 of twice.py. Only one connection can go into a port. Give e an input port for "
+        "each, or put a node that merges them in front of it.",
+    ),
 }
 
 
@@ -154,8 +173,10 @@ def test_a_refused_command_line_is_one_line_and_leaves_no_run(
     argv = [word.replace("{tmp}", tmp) for word in argv]
     if "--out-dir" not in argv:
         argv += ["--out-dir", "out"]
+    if not argv[0].endswith(".py"):
+        argv.insert(0, "flow.py")
     before = _folders(project / "out")
-    done = _wfpy(project, "run", "flow.py", *argv, *(["--verbose"] if verbose else []))
+    done = _wfpy(project, "run", *argv, *(["--verbose"] if verbose else []))
     assert done.returncode == 1, done.stderr
     lines = [line for line in done.stderr.splitlines() if line.strip()]
     assert lines[-1] == said.replace("{tmp}", tmp), done.stderr
@@ -268,8 +289,10 @@ def _told() -> dict[str, tuple[BaseException, bool]]:
     from wfpy._http_media_runtime import Failure
     from wfpy._model_host import ERROR_CODES
     from wfpy._models_needed import ModelsMissing
+    from wfpy._tokens import TokenNotCopied
     from wfpy._validation_runtime import FileGone, refused
     from wfpy.connectors import Refusal, SettingRefused
+    from wfpy.graph import SECOND_PRODUCER, Connection, ConnectionRefused, WorkflowGraph
 
     rows: dict[str, tuple[BaseException, bool]] = {
         "refused by run()": (refused(ValueError("no such input")), True),
@@ -299,6 +322,14 @@ def _told() -> dict[str, tuple[BaseException, bool]]:
         "an http-media failure": (Failure("the server said 500"), True),
         "a generation's input with no file": (InputRefused("the file does not exist"), True),
         "a file a token names, gone": (FileGone("output 'Out' of k names ..."), True),
+        "a connection a rule forbids": (
+            ConnectionRefused(
+                *("b.Out cannot ...", WorkflowGraph("flow"), Connection("A", "Out")),
+                SECOND_PRODUCER,
+            ),
+            True,
+        ),
+        "a value that cannot be copied, on a port": (TokenNotCopied("A lock cannot go on"), True),
         "wfpy's own request to its host": (client.ModelHostError("bad-request", "?"), False),
         "a ValueError of a task": (ValueError("a task's own"), False),
         "a RuntimeError of wfpy": (RuntimeError("a bug"), False),
@@ -323,6 +354,8 @@ _TOLD_ROWS = [
     "an http-media failure",
     "a generation's input with no file",
     "a file a token names, gone",
+    "a connection a rule forbids",
+    "a value that cannot be copied, on a port",
     "wfpy's own request to its host",
     "a ValueError of a task",
     "a RuntimeError of wfpy",
@@ -539,8 +572,21 @@ def flow():
             "See lines 23 and 24 of flow.py. It can have one or the other. Write if_() to use "
             "what p.Out sends, or take the connection out.",
         ),
+        (
+            ["x = if_(p.Out == 5)"],
+            "p.Out is a port, not the value it sends. See line 23 of flow.py. It cannot be "
+            "compared here. Let a node compare the value and send the result, and give if_() "
+            "that node's port.",
+        ),
     ],
-    ids=["a number written", "a number given", "a number connected", "a node", "two sources"],
+    ids=[
+        "a number written",
+        "a number given",
+        "a number connected",
+        "a node",
+        "two sources",
+        "a port compared",
+    ],
 )
 def test_what_a_construct_cannot_use_is_one_line_with_the_file_s_line(
     tmp_path: Path, body: list[str], said: str

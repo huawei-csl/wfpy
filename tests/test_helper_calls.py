@@ -25,7 +25,7 @@ import pytest
 from wfpy._graph_export import export_graph_json
 from wfpy._static_plan import static_graph_document
 from wfpy.cli import _find_workflows, _load_module
-from wfpy.graph import ControlRefused
+from wfpy.graph import ConnectionRefused, ControlRefused
 from wfpy.runner import _build_workflow_graph
 from wfpy.sidecar import _handle_request
 
@@ -130,6 +130,22 @@ A_TO_B, C_TO_D = "a.Out -> b.In", "c.Out -> d.In"
 
 #: The forms that are read: the module's helpers, the body, the run's edges.
 FORMS: dict[str, tuple[str, str, list[str]]] = {
+    "in a list": (
+        WIRE,
+        FOUR + "    [wire(x, y) for x, y in ((a, b), (c, d))]\n",
+        [A_TO_B, C_TO_D],
+    ),
+    "two on one line": (WIRE, FOUR + "    wire(a, b), wire(c, d)\n", [A_TO_B, C_TO_D]),
+    "`connect` by another name, in a helper": (
+        "from wfpy import connect as link\n" + WIRE.replace("connect", "link"),
+        TWO + "    wire(a, b)\n",
+        [A_TO_B],
+    ),
+    "an `if_` given a port that a name of the helper holds": (
+        "def choose(x):\n    port = x\n    return if_(port)\n",
+        "    a = Src()\n    when = choose(a.Out)\n",
+        ["a.Out -> when.cond"],
+    ),
     "by position": (WIRE, FOUR + "    wire(a, b)\n    wire(c, d)\n", [A_TO_B, C_TO_D]),
     "with the names of the first call's nodes": (
         "def wire(a, b):\n    connect(a.Out, b.In)\n",
@@ -300,6 +316,37 @@ FORMS: dict[str, tuple[str, str, list[str]]] = {
         ["src.Out -> b.In"],
     ),
     "on one line": ("def wire(x, y): connect(x.Out, y.In)\n", TWO + "    wire(a, b)\n", [A_TO_B]),
+    "beside an object that fills its own names": (
+        "class Kept:\n    def __setstate__(self, state):\n        self.__dict__.update(state)\n"
+        "        vars(self)['wire'] = state\n" + WIRE,
+        TWO + "    wire(a, b)\n",
+        [A_TO_B],
+    ),
+    "under a decorator that gives it back": (
+        "ALL = []\ndef listed(f):\n    ALL.append(f)\n    return f\n@listed\n" + WIRE,
+        TWO + "    wire(a, b)\n",
+        [A_TO_B],
+    ),
+    "under `functools.wraps`": (
+        "import functools\n@functools.wraps(connect)\n" + WIRE,
+        TWO + "    wire(a, b)\n",
+        [A_TO_B],
+    ),
+    "given `connect` as a parameter": (
+        "def wire(x, y, by):\n    by(x.Out, y.In)\n",
+        TWO + "    wire(a, b, connect)\n",
+        [A_TO_B],
+    ),
+    "with `connect` for a default": (
+        "def wire(x, y, *, by=connect):\n    by(x.Out, y.In)\n",
+        TWO + "    wire(a, b)\n",
+        [A_TO_B],
+    ),
+    "a port it is given, by a name of its own": (
+        "def wire(x, y):\n    o = x\n    connect(o, y.In)\n",
+        TWO + "    wire(a.Out, b)\n",
+        [A_TO_B],
+    ),
     "ends at its return": (
         WIRE + "    return\n    connect(x.Err, y.More)\n",
         TWO + "    wire(a, b)\n",
@@ -550,6 +597,22 @@ NOT_READ: dict[str, tuple[str, str, list[str], str, list[str]]] = {
         "fan",
         ["dst"],
     ),
+    "a method of what another gives": (
+        "class Kit:\n    def wire(self, x, y):\n        connect(x.Out, y.In)\n"
+        "        return self\n",
+        THREE + "    Kit().wire(a, b).wire(b, c)\n",
+        [A_TO_B],
+        "Kit().wire(a, b).wire",
+        ["b", "c"],
+    ),
+    "a class in it that connects": (
+        "def wire(x, y):\n    class Join:\n        def __init__(self):\n"
+        "            connect(x.Out, y.In)\n    Join()\n",
+        TWO + "    wire(a, b)\n",
+        [],
+        "in the `class` at",
+        ["a", "b"],
+    ),
     "a connection below a `return`": (
         "def wire(x, y, z=None):\n    connect(x.Out, y.In)\n    if z is None:\n        return\n"
         "    connect(y.Out, z.In)\n",
@@ -697,15 +760,8 @@ NOT_READ: dict[str, tuple[str, str, list[str], str, list[str]]] = {
         "choose",
         ["when"],
     ),
-    "an `if_` given a port that a name of the helper holds": (
-        "def choose(x):\n    port = x\n    return if_(port)\n",
-        "    a = Src()\n    when = choose(a.Out)\n",
-        [],
-        "choose",
-        ["when"],
-    ),
     "an `if_` given one of two ports": (
-        "def choose(x, y):\n    return if_(x if x else y)\n",
+        "def choose(x, y):\n    return if_(x if x is not None else y)\n",
         "    a, c = Src(), Src()\n    when = choose(a.Out, c.Out)\n",
         [],
         "choose",
@@ -719,7 +775,7 @@ NOT_READ: dict[str, tuple[str, str, list[str], str, list[str]]] = {
         ["a", "when"],
     ),
     "an `if_` of a decorated helper": (
-        "def plain(f):\n    return f\n@plain\ndef choose(x):\n    return if_(x.Out)\n",
+        "def plain(f):\n    return lambda x: f(x)\n@plain\ndef choose(x):\n    return if_(x.Out)\n",
         "    a = Src()\n    when = choose(a)\n",
         [],
         "choose",
@@ -732,26 +788,12 @@ NOT_READ: dict[str, tuple[str, str, list[str], str, list[str]]] = {
         "far_node",
         ["a"],
     ),
-    "in a list": (
-        WIRE,
-        FOUR + "    [wire(x, y) for x, y in ((a, b), (c, d))]\n",
-        [],
-        "wire",
-        [],
-    ),
     "a node of a list": (
         "",
         "    n = [Dst()]\n    a = Src()\n    connect(a.Out, n[0].In)\n",
         [],
         "`n[0].In` says which port",
         ["a"],
-    ),
-    "two on one line": (
-        WIRE,
-        FOUR + "    wire(a, b), wire(c, d)\n",
-        [],
-        "wire",
-        ["a", "b", "c", "d"],
     ),
     # What the module or the body puts in the place of a function.
     "a walrus in the head of an `if`": (
@@ -820,6 +862,13 @@ NOT_READ: dict[str, tuple[str, str, list[str], str, list[str]]] = {
         "wires_of_helpers.far",
         ["a", "b"],
     ),
+    "a function another file's names are given": (
+        OTHER + "wires_of_helpers.__dict__.update(far=other)\n",
+        TWO + "    far(a, b)\n",
+        [],
+        "far",
+        ["a", "b"],
+    ),
     "a function put in the module's names": (
         WIRE + OTHER + "globals()['wire'] = other\n",
         TWO + "    wire(a, b)\n",
@@ -865,20 +914,6 @@ NOT_READ: dict[str, tuple[str, str, list[str], str, list[str]]] = {
     ),
     "imported in the helper": (
         "def wire(x, y):\n    from wires_of_helpers import far as join\n    join(x, y)\n",
-        TWO + "    wire(a, b)\n",
-        [],
-        "wire",
-        ["a", "b"],
-    ),
-    "`connect` by another name": (
-        "from wfpy import connect as link\n",
-        TWO + "    link(a.Out, b.In)\n",
-        [],
-        "link",
-        ["a", "b"],
-    ),
-    "`connect` by another name, in a helper": (
-        "from wfpy import connect as link\n" + WIRE.replace("connect", "link"),
         TWO + "    wire(a, b)\n",
         [],
         "wire",
@@ -958,7 +993,7 @@ NOT_READ: dict[str, tuple[str, str, list[str], str, list[str]]] = {
         ["a", "b"],
     ),
     "one that connects, under a decorator, kept": (
-        "def seen(f):\n    return f\n@seen\n"
+        "def seen(f):\n    return lambda x: f(x)\n@seen\n"
         "def make(x):\n    made = Dst()\n    connect(x.Out, made.In)\n    return made\n",
         "    a = Src()\n    b = make(a)\n    connect(b.Out, 'Out')\n",
         ['b.Out -> "Out"'],
@@ -1053,7 +1088,8 @@ AGAIN: dict[str, tuple[str, str]] = {
     "with a type": (BACK, APART + "    a: object = wire(a, b)\n"),
     "both, twice": (
         ON,
-        "    q = Src()\n    p = Dst()\n    p = wire(q, p)\n    q = Src()\n    p = wire(q, p)\n",
+        "    q = Src()\n    p = Dst()\n    p = wire(q, p)\n"
+        "    q, p = Src(), Dst()\n    p = wire(q, p)\n",
     ),
     "to itself": ("", TWO + "    a = a\n    connect(a.Out, b.In)\n"),
     "to what it is given": (SAME, APART + "    a = same(a)\n    connect(a.Out, b.In)\n"),
@@ -1105,6 +1141,13 @@ def _run(path: Path) -> tuple[dict[str, Any], list[tuple[int, str]]]:
         flow = _find_workflows(_load_module(str(path)))["flow"]
         graph = export_graph_json(_build_workflow_graph(flow._wfpy_workflow))["graph"]
     return dict(graph), [(w.lineno, str(w.message)) for w in said if w.category is UserWarning]
+
+
+def _refused(path: Path) -> str:
+    """What a run says of a connection of the file, for which it does not start."""
+    with pytest.raises(ConnectionRefused) as refused:
+        _run(path)
+    return str(refused.value)
 
 
 def _sidecar(path: Path) -> dict[str, Any]:
@@ -1194,14 +1237,17 @@ def test_a_name_bound_again_gives_the_helper_what_it_held(written: Any, form: st
 @pytest.mark.parametrize("op", ["checkConnection", "connect"])
 def test_a_connection_no_run_has_is_no_duplicate(written: Any, op: str) -> None:
     """`cur.Out` to `cur.In` below `cur = then(cur)`: before, it was refused
-    as the helper's own."""
+    as the helper's own. It is another connection, into the port the helper
+    fed, which is why a run refuses it."""
     path = written(THEN, "    cur = Dst()\n    cur = then(cur)\n")
     args = {"workflow": "flow", "from_expr": "cur.Out", "to_expr": "cur.In"}
     answer = _handle_request({"file": str(path), "op": f"wfpy.{op}", "args": args})
-    assert answer.status == "ok", answer.message
-    if op == "connect":
-        assert _drawn(_run(path)[0])[1] == ["cur.Out -> cur.In", "dst.Out -> cur.In"]
-        assert _drawn(_sidecar(path))[1] == _drawn(_run(path)[0])[1]
+    assert (answer.status, answer.diagnostic["code"]) == ("error", "second_producer")
+    text = path.read_text(encoding="utf-8")
+    path.write_text(text + "    connect(cur.Out, cur.In)\n", encoding="utf-8")
+    line = len(text.splitlines())
+    refused = _refused(path).replace(f"See lines {line} and {line + 1} of", f"See line {line} of")
+    assert answer.message == refused and "cur.Out cannot go into cur.In: dst.Out is" in refused
 
 
 @pytest.mark.parametrize(
@@ -1564,11 +1610,94 @@ def _notices(graph: dict[str, Any]) -> list[tuple[int, str]]:
 def test_two_connections_of_one_port_are_said_as_the_run_says_them(
     written: Any, body: str, count: int
 ) -> None:
-    """At the line of the body's call, never at the helper's own `connect()`."""
+    """An error at the line of the body's call, never at the helper's own
+    `connect()`, in the words of the run, which refuses the file."""
     path = written("def wire(a, b):\n    connect(a.Out, b.In)\n", body)
-    _graph, warned = _run(path)
-    assert len(warned) == count
-    assert _notices(_sidecar(path)) == warned
+    sidecar, static = _sidecar(path), _static(path)
+    said = [(e["severity"], e["message"]) for e in sidecar.get("errors") or []]
+    if not count:
+        assert _run(path) and said == [] and _notices(sidecar) == []
+        return
+    refused = _refused(path)
+    lines = path.read_text(encoding="utf-8").splitlines()
+    assert said == [("error", refused)]
+    assert refused in [e["message"] for e in static["errors"]]
+    assert _notices(sidecar) == [(len(lines), refused)]
+
+
+NUM = """@task
+class Num:
+    class Ports:
+        In = Port[int](direction="in")
+
+    @action(consumes={"In": 1})
+    def go(self, value: int) -> None: ...
+
+
+"""
+
+#: A connection of a helper that a run refuses, whatever the helper is.
+REFUSED = {
+    "a second producer, by a helper of a helper": (
+        WIRE + "def both(x, y):\n    wire(x, y)\n",
+        THREE + "    both(a, c)\n    both(b, c)\n",
+    ),
+    "a second producer, by another file's helper": ("", THREE + "    far(a, c)\n    far(b, c)\n"),
+    "a second producer, beside the body's own": (
+        WIRE,
+        THREE + "    connect(a.Out, c.In)\n    wire(b, c)\n",
+    ),
+    "the wrong way round": (
+        "def wire(x, y):\n    connect(y.In, x.Out)\n",
+        TWO + "    wire(a, b)\n",
+    ),
+    "another type": (NUM + WIRE, "    a = Src()\n    n = Num()\n    wire(a, n)\n"),
+}
+
+
+@pytest.mark.parametrize("form", REFUSED)
+def test_a_helper_s_connection_a_run_refuses_is_an_error_at_the_call(
+    written: Any, form: str
+) -> None:
+    path = written(*REFUSED[form])
+    refused = _refused(path)
+    call = len(path.read_text(encoding="utf-8").splitlines())
+    sidecar, static = _sidecar(path), _static(path)
+    [said] = sidecar["errors"]
+    assert (said["severity"], said["message"]) == ("error", refused)
+    assert (said.get("location") or said)["line"] == call
+    assert refused in [e["message"] for e in static["errors"]]
+
+
+@pytest.mark.parametrize(
+    ("lines", "on"),
+    [
+        ("    if on:\n        return\n    connect(x.Out, y.In)\n", True),
+        ("    if on:\n        connect(x.Out, y.In)\n", False),
+        ("    return\n    connect(x.Out, y.In)\n", True),
+    ],
+)
+def test_a_helper_s_connection_only_a_run_can_say_is_no_error(
+    written: Any, lines: str, on: bool
+) -> None:
+    """The run makes the body's connection alone, and refuses nothing."""
+    body = THREE + f"    connect(a.Out, c.In)\n    wire(b, c, {on})\n"
+    path = written(f"def wire(x, y, on):\n{lines}", body)
+    run, warned = _run(path)
+    assert _drawn(run)[1] == ["a.Out -> c.In"] and warned == []
+    drawn = _sidecar(path)
+    assert _drawn(drawn)[1] == _drawn(_static(path))[1] == ["a.Out -> c.In"]
+    assert [e for e in drawn.get("errors") or [] if e["severity"] == "error"] == []
+
+
+def test_a_helper_s_connection_below_a_raise_is_no_error(written: Any) -> None:
+    """The run ends at the `raise`: a second connection is not what it says."""
+    helper = "def wire(x, y):\n    raise ValueError('off')\n    connect(x.Out, y.In)\n"
+    path = written(helper, THREE + "    connect(a.Out, c.In)\n    wire(b, c)\n")
+    with pytest.raises(ValueError, match="off"):
+        _run(path)
+    said = _sidecar(path).get("errors") or []
+    assert [error for error in said if error["severity"] == "error"] == []
 
 
 def test_two_helpers_with_the_same_names_say_nothing_twice(written: Any) -> None:
@@ -1643,7 +1772,7 @@ def test_an_edit_does_not_write_or_delete_what_a_helper_writes(
         )
         assert (answer.status, answer.diagnostic["code"]) == ("error", "duplicate_connection")
         assert answer.message.startswith(
-            f"{source} is already connected to {target} by {name}(...) at line {line}. "
+            f"{source} is already connected to {target}. See line {line} of helped.py. "
         )
         assert answer.diagnostic["details"]["line"] == line
     answer = _handle_request(

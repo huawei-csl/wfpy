@@ -317,7 +317,9 @@ def test_an_editor_is_told_what_each_engine_takes() -> None:
     engines = feature["engines"]
     assert {"diffusers", "fake"} <= set(engines)
     said = engines["diffusers"]
-    assert set(said) == {"kinds", "options", "extra", "refusedExtra", "otherExtra", "table"}
+    keys = {"kinds", "options", "extra", "refusedExtra", "otherExtra", "table", "downloads"}
+    assert set(said) == keys
+    assert (said["downloads"], engines["fake"]["downloads"]) == (True, False)
     assert said["kinds"]["audio"]["inputs"] == ["text"]
     assert said["options"]["steps"] == feature["transports"]["local"]["options"]["steps"]
     assert said["refusedExtra"]["generator"] == "options['seed']" and said["otherExtra"] is True
