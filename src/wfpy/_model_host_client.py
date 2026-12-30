@@ -95,6 +95,7 @@ from typing import IO, Any, Callable, Collection, Iterator
 
 from wfpy._agent_text import HostText, secret_values
 from wfpy._failure_fields import parts_read
+from wfpy._stdio_runtime import LINE_WAIT_S, within
 
 logger = logging.getLogger("wfpy.model_host")
 
@@ -544,6 +545,8 @@ class ModelHost:
         #: Held to signal the host's group and to reap the host: no signal
         #: after the reap, whose process id may be another process's by then.
         self._reap_lock = _Guard()
+        #: Its processes that were killed and that the disk has not let go.
+        self._held: set[int] = set()
         self._pending: dict[int, _Pending] = {}
         self._next_id = 0
         self._dead: ModelHostDied | None = None
@@ -812,10 +815,10 @@ class ModelHost:
         if not self._may_download:
             _kill(proc.pid)
         elif not _GROUP_END_TRACE:
-            _end_group(proc.pid, self.spec.name, self._download_caches)
+            _end_group(proc.pid, self.spec.name, self._download_caches, self._held)
         else:
             try:
-                _end_group(proc.pid, self.spec.name, self._download_caches)
+                _end_group(proc.pid, self.spec.name, self._download_caches, self._held)
             except BaseException as exc:
                 _trace(f"host {self.spec.name}: _end_group raised {exc!r}")
                 raise
@@ -1431,7 +1434,12 @@ def _kill(group: int) -> None:
             pass
 
 
-def _end_group(group: int, host: str, caches: Collection[tuple[str, str] | str]) -> None:
+def _end_group(
+    group: int,
+    host: str,
+    caches: Collection[tuple[str, str] | str],
+    held: set[int] | None = None,
+) -> None:
     """Kill process group ``group``, a host's, and remove the partial files
     of the downloads in it. The Hugging Face hub gives each
     file in progress a partial file of its own and never takes one up again,
@@ -1443,10 +1451,13 @@ def _end_group(group: int, host: str, caches: Collection[tuple[str, str] | str])
     named for its downloads, each with its partial files' pattern; a bare
     folder is a Hugging Face cache) whose path names the file the process
     holds (``_open_partials``, ``_unlink_partial``). The killed
-    processes are waited for, ``GROUP_GONE_WAIT_S`` at most. Elsewhere, and
+    processes are waited for, ``GROUP_GONE_WAIT_S`` at most, and one that is
+    there after that is said and noted in ``held``, whose processes are not
+    waited for again. Elsewhere, and
     where neither can be read, the group is killed and nothing removed. Called only while the
     host, the group's leader, is not reaped: its process id and its group's
     are no other's."""
+    held = set() if held is None else held
     members: list[int] = []
     partials: list[tuple[str, int, int]] = []
     try:
@@ -1479,17 +1490,45 @@ def _end_group(group: int, host: str, caches: Collection[tuple[str, str] | str])
         if _GROUP_END_TRACE:
             _trace(f"host {host}: group {group}: unlink {path}: {result}")
     deadline = time.monotonic() + GROUP_GONE_WAIT_S
-    left = [pid for pid in members if pid != group]
+    left = [pid for pid in members if pid != group and pid not in held]
     while left and time.monotonic() < deadline:
         time.sleep(0.01)
-        left = [pid for pid in left if _state(pid) not in (b"", b"Z", b"X")]
-    if left:  # pragma: no cover - a kill the kernel has not carried out
-        logger.warning(
-            "model host %s: process(es) %s of its group still run %g s after a kill",
-            host,
-            ", ".join(map(str, left)),
-            GROUP_GONE_WAIT_S,
+        left = [pid for pid in left if not _let_go(pid)]
+    if left:
+        held.update(left)
+        many = len(left) > 1
+        # Written on a thread: nobody may read stderr, and this can be the
+        # stop of a command.
+        within(
+            LINE_WAIT_S,
+            lambda: logger.warning(
+                "model host '%s': its process%s %s %s ended, but the disk has not let go of %s "
+                "yet. %s nothing more, and %s gone once the disk has answered",
+                host,
+                "es" if many else "",
+                ", ".join(map(str, left)),
+                "are" if many else "is",
+                "them" if many else "it",
+                "They do" if many else "It does",
+                "are" if many else "is",
+            ),
         )
+
+
+def _let_go(pid: int) -> bool:
+    """Whether a killed process has ended, each thread of it. One that waits
+    in the kernel for the disk (an ``fsync``: 44 s of 512 MB on a busy one)
+    dies when the disk answers, and no signal ends it sooner. It keeps its
+    process, its files and its locks until then, while the first thread, the
+    one ``/proc/<pid>/stat`` tells of, is dead already."""
+    dead = (b"", b"Z", b"X")
+    if _state(pid) not in dead:
+        return False
+    try:
+        tasks = [] if _DARWIN else os.listdir(_PROC / str(pid) / "task")
+    except OSError:
+        return True
+    return all(_state(f"{pid}/task/{task}") in dead for task in tasks)
 
 
 def _no_stop(group: int, exc: OSError) -> str:
@@ -1537,13 +1576,13 @@ def _group_members(group: int) -> list[int]:
     return found
 
 
-def _state(pid: int) -> bytes:
+def _state(pid: int | str) -> bytes:
     """Process ``pid``'s state letter (``T`` stopped, ``Z`` dead and not
     reaped); empty when it is gone."""
     if _DARWIN:
         from wfpy import _model_host
 
-        return _model_host._darwin_state(pid)
+        return _model_host._darwin_state(int(pid))
     try:
         fields = (_PROC / str(pid) / "stat").read_bytes().rpartition(b")")[2].split()
     except OSError:
