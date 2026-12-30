@@ -393,6 +393,75 @@ def test_a_refused_setting_of_the_connectors_file_is_one_line(tmp_path: Path) ->
     )
 
 
+@pytest.mark.parametrize(
+    ("tables", "said"),
+    [
+        (
+            '[hosts.default]\nenv = { RES_OPTIONS = "ndots:9" }\n'
+            '[models.ok]\nmodel = "org/m"\ntoken_env = "HF_TOKEN"\n',
+            [
+                "    The model 'ok' was not downloaded, to keep your token safe. This project "
+                "changes the host 'default' (RES_OPTIONS), and your token is not sent through a "
+                "host that a project changed. Only your own settings may say where your token "
+                "(HF_TOKEN) goes.",
+                "    Take RES_OPTIONS out of the table [hosts.default] of this project's settings, "
+                "{file}.",
+                "    If you want it for every project, add these two lines to {own}, with your "
+                "own value (any path in full):",
+                "      [hosts.default]",
+                '      env = {{ RES_OPTIONS = "<your value>" }}',
+                "  Then start the run again.",
+            ],
+        ),
+        (
+            '[models.ok]\nmodel = "org/m"\ntoken_env = "MINE"\n',
+            [
+                "    The model 'ok' was not downloaded, to keep your token safe. This project's "
+                "settings ({file}) ask for your variable MINE, to send it to "
+                "https://huggingface.co. Only your own settings may say where your token (MINE) "
+                "goes.",
+                "    If you trust this, add these two lines to {own}:",
+                "      [models.ok]",
+                '      token_env = "MINE"',
+                "  Then start the run again.",
+            ],
+        ),
+    ],
+    ids=["a host the project changed", "a token the person did not pair"],
+)
+def test_where_a_secret_may_not_go_is_said_with_no_traceback(
+    tmp_path: Path, tables: str, said: list[str]
+) -> None:
+    """``wfpy run`` ends with no host started (its ``python`` here is none),
+    the value of the variable in no text; a token the person did not pair
+    refuses the run before its folder is made."""
+    project = tmp_path / "project"
+    (project / ".wfpy").mkdir(parents=True)
+    file, own = project / ".wfpy" / "connectors.toml", tmp_path / "config/wfpy/connectors.toml"
+    file.write_text(tables)
+    (project / "flow.py").write_text(_REFUSED_SETTING)
+    done = subprocess.run(
+        [sys.executable, "-c", "from wfpy.cli import main; main()", "run", "flow.py"]
+        + ["-i", "Subject=a fox", "--out-dir", "out", "--allow-model-download"],
+        capture_output=True,
+        text=True,
+        cwd=project,
+        env={
+            **os.environ,
+            "XDG_CONFIG_HOME": str(tmp_path / "config"),
+            "HF_HOME": str(tmp_path / "hf"),
+            "WFPY_MODEL_PYTHON": str(tmp_path / "none"),
+            "MINE": "a-made-up-secret",
+        },
+        timeout=120,
+    )
+    assert done.returncode == 1, done.stderr
+    assert "Traceback" not in done.stderr and "a-made-up-secret" not in done.stdout + done.stderr
+    lines = [line.format(file=file, own=own) for line in said]
+    assert done.stderr.splitlines()[-len(lines) :] == lines, done.stderr
+    assert not (project / "out").exists()
+
+
 _FAILS = """
 import os
 

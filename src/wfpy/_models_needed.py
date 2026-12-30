@@ -69,7 +69,7 @@ class Entry:
     #: from the disk, no host and none of the engine's code asked.
     on_disk: Callable[[], dict[str, Any]] | None = None
     #: What to do where its token may go to no one
-    #: (`_generation_runtime.token_fault`): it is asked of no server then.
+    #: (`_secret_pairs`): it is asked of no server then.
     fix: list[str] = dataclasses.field(default_factory=list)
     #: The table of a model whose files its engine lists: those placed by hand
     #: are read for their hash by its host (`placed_checked`).
@@ -356,17 +356,17 @@ def _of_an_engine(
     from wfpy import _generation_runtime as gen
 
     table = resolved.model
-    if gen.on_disk(table, resolved.host.env) is None and not unfit:
+    if gen.on_disk(table, resolved.host) is None and not unfit:
         return
     nothing = _said("ready", f"the {table.engine} engine downloads nothing", True)
     if key not in models:
         entry = _model_entry(
             table, resolved, revision, variant, load, source, allow_model_download
         )
-        if not gen.listed_files(table) or gen.fetch_fault(table, resolved.host.env):
+        if not gen.listed_files(table) or gen.fetch_fault(table, resolved.host):
             entry.row.update(_held_back())
         entry.request, entry.host, entry.table = None, resolved.host, table
-        entry.on_disk = lambda: gen.on_disk(table, resolved.host.env) or nothing
+        entry.on_disk = lambda: gen.on_disk(table, resolved.host) or nothing
         models[key] = entry
     models[key].row["agents"].append(instance)
     if unfit:
@@ -388,18 +388,22 @@ def _held_back() -> dict[str, Any]:
     return {"pull": None, "mayDownload": {"allowed": False, "by": None, "file": None}}
 
 
-def _entry(row: dict[str, Any], table: Any, host: Any, request: dict[str, Any] | None) -> Entry:
+def _entry(
+    row: dict[str, Any], table: Any, host: Any, request: dict[str, Any] | None, **of: Any
+) -> Entry:
     """The entry of a model or a LoRA, asked of its host by ``request`` (None:
-    one read where it is), which downloads nothing."""
+    one read where it is), which downloads nothing (``of``, as
+    `_secret_pairs.token` takes it)."""
     from wfpy import _generation_runtime as gen
 
     if request is None:
         return Entry(row=row, host=None, request=None)
-    request.update(gen._download_said(table, host, False))
-    fault = gen.token_fault(table, host)
-    if fault:
+    request.update(gen._download_said(table, host, False, **of))
+    held = gen.token_held_back(table, host, **of)
+    if held:
         row.update(_held_back())
-    return Entry(row=row, host=host, request=request, fix=fault)
+    fix = held.lines(gen.not_downloaded(table)) if held else []
+    return Entry(row=row, host=host, request=request, fix=fix)
 
 
 def _model_entry(
@@ -494,7 +498,7 @@ def _lora_entry(
             "weightName": lora.weight_name,
             "key": model_key,
         }
-    return _entry(row, lora, resolved.host, request)
+    return _entry(row, lora, resolved.host, request, within=resolved.model)
 
 
 def _said(state: str, reason: str, cached: bool | None = None) -> dict[str, Any]:
@@ -684,6 +688,12 @@ def look_here(
         ):
             row.update(_said("ready", "", True))
             continue
+        # Nothing of it is here, and its token may not be sent: said with no
+        # host, which would be started for nothing.
+        never = driver.never_fetched(cache, entry.request) if entry.fix else ""
+        if never:
+            row.update(_said(NOT_HERE, never, False), fix=entry.fix)
+            continue
         left.append(entry)
     return left
 
@@ -720,7 +730,7 @@ def placed_checked(
         lambda: gen.check_placed(table, host, generations, prefix=prefix, say_line=say_line)
     )
     if said["state"] in ("ready", NOT_HERE):
-        said = gen.on_disk(table, host.env) or said
+        said = gen.on_disk(table, host) or said
         said.pop("placed", None)
     return said
 
@@ -902,7 +912,7 @@ def refusals_of(row: dict[str, Any], *, by_agent: bool = True) -> list[dict[str,
     """Each refusal of a model's load (``refusedAtLoad``) as a person reads
     it, one object each (``refusals`` in ``models needed --json`` and
     ``list --check --json``): ``kind`` (``image-to-video``, ``dtype``,
-    ``packages``, ``inputs``, ``task``, ``size``, ``length``), ``agent``
+    ``packages``, ``inputs``, ``task``, ``size``, ``length``, ``links``), ``agent``
     (the agent refused, or None where the refusal is the model's, any agent of it, or
     no agent is named, as in ``list --check``), ``agents`` (the model's
     agents in the workflow), ``model`` (the table's name), ``reason`` (plain
@@ -1012,6 +1022,10 @@ def refusals_of(row: dict[str, Any], *, by_agent: bool = True) -> list[dict[str,
             one(kind, None, reason, fix)
         elif kind == "inputs":
             one(kind, None, f"{who(None, '')} {facts.get('reason')}", "Choose another model.")
+        elif kind == "links":
+            from wfpy._listed_files import NO_PLACE, NO_PLACE_FIX
+
+            one(kind, None, f"{who(None, '')} {NO_PLACE}", NO_PLACE_FIX)
         elif kind == "task":
             of_agents = dict(facts.get("agents") or {}) if by_agent else {}
             for agent, asked_of in sorted(of_agents.items()) or [(None, facts)]:

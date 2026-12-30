@@ -282,7 +282,7 @@ class Trial:
         from wfpy._models_needed import NOT_HERE, placed_checked
 
         name = self.table.name
-        found = on_disk(self.table, self.theirs.env)
+        found = on_disk(self.table, self.theirs)
         if found is not None and found.get("placed"):
             read = placed_checked(
                 self.table, self.spec, Generations(), prefix=name, say_line=self.tell
@@ -292,7 +292,7 @@ class Trial:
                 return failed("load", f"{said} {sentence(str(read['reason']))}")
             # Asked anew by the person's own settings: that this check uses no
             # network is no reason for them to change one.
-            found = on_disk(self.table, self.theirs.env)
+            found = on_disk(self.table, self.theirs)
         if found is None or found["state"] != NOT_HERE:
             return None
         lines = [
@@ -1048,7 +1048,7 @@ class Trial:
             if _grew(kept):
                 return failed(
                     "release",
-                    f"It keeps {(kept[-1] or 0) - (kept[-2] or 0):,} MB more of the computer's "
+                    f"It keeps {_grown_mb(kept):,} MB more of the computer's "
                     "memory each time it is loaded and released. Something of yours still holds "
                     "the model: a global of your module, a cache, a hook.",
                 )
@@ -1070,10 +1070,16 @@ class Trial:
 # ── Saying it ─────────────────────────────────────────────────────────────
 
 
+def _grown_mb(kept: list[int | None]) -> int:
+    """How much more the last release kept than the one before it, in MB, of
+    two readings in kB (`off_the_card`); 0 where either was not made."""
+    before, after = kept[-2:]
+    return 0 if before is None or after is None else round((after - before) / 1024)
+
+
 def _grew(kept: list[int | None]) -> bool:
     """Whether the last release kept more than the one before it."""
-    before, after = kept[-2:]
-    return before is not None and after is not None and after - before > GROWS_MB
+    return _grown_mb(kept) > GROWS_MB
 
 
 def _goes_back(steps: list[tuple[int, int]]) -> str:

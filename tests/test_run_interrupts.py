@@ -1107,6 +1107,12 @@ def _project(tmp_path: Path, endpoint: str = "http://127.0.0.1:9/v1") -> Path:
         f'[models.media]\nengine = "http"\nmodel = "x"\nendpoint = "{endpoint}"\n'
         'api_key_env = "WFPY_TEST_MEDIA_KEY"\napi = "openai"\n'
     )
+    # The person's own file sends the key there (`_secret_pairs`).
+    own = tmp_path / "config" / "wfpy" / "connectors.toml"
+    own.parent.mkdir(parents=True, exist_ok=True)
+    own.write_text(
+        f'[models.media]\nendpoint = "{endpoint}"\napi_key_env = "WFPY_TEST_MEDIA_KEY"\n'
+    )
     source = root / "flow.py"
     source.write_text(_FLOW)
     return source
