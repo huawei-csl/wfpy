@@ -663,8 +663,14 @@ def test_a_name_python_cannot_write_is_no_subtraction(tmp_path: Path) -> None:
     assert "getattr" not in Path(path).read_text(encoding="utf-8")
 
 
-def test_a_failed_connection_by_getattr_marks_its_node(tmp_path: Path) -> None:
-    path = _file(tmp_path, FLOW + '    connect(getattr(a, "Nope"), b.In)\n')
+@pytest.mark.parametrize(
+    "line",
+    ['connect(getattr(a, "Nope"), b.In)', "connect(target=b.In, source=a.Nope)"],
+)
+def test_a_failed_connection_marks_its_node_however_it_is_written(
+    tmp_path: Path, line: str
+) -> None:
+    path = _file(tmp_path, FLOW + f"    {line}\n")
     with pytest.raises(AttributeError) as raised:
         _runtime(path)
 
@@ -672,7 +678,9 @@ def test_a_failed_connection_by_getattr_marks_its_node(tmp_path: Path) -> None:
 
     marked = {node["label"]: bool(node["meta"].get("isErrored")) for node in graph["nodes"]}
     assert marked == {"a": True, "b": False}
-    assert [edge["meta"]["isErrored"] for edge in graph["edges"]] == [True]
+    [edge] = graph["edges"]
+    assert edge["meta"]["isErrored"]
+    assert (edge["fromNode"][-2:], edge["toNode"][-2:]) == (":a", ":b")
 
 
 # ── A key of an action's consumes and produces ─────────────────────────
