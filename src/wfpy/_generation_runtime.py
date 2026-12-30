@@ -111,23 +111,6 @@ _MEDIA = tuple(KINDS)
 _PICTURES = ("image", "video")
 
 
-#: The names ``options["sampler"]`` takes: wfpy's table of samplers, each a
-#: scheduler of diffusers and the configuration it sets
-#: (``driver.SAMPLERS``, which holds the same names).
-SAMPLERS = (
-    "euler",
-    "euler-a",
-    "heun",
-    "dpm++-2m",
-    "dpm++-2m-karras",
-    "dpm++-2m-sde",
-    "dpm++-2m-sde-karras",
-    "unipc",
-    "ddim",
-    "lcm",
-)
-
-
 @dataclasses.dataclass(frozen=True)
 class OptionRule:
     """What one key of ``options=`` takes."""
@@ -142,6 +125,9 @@ class OptionRule:
 
 
 #: The keys of ``options=``, by transport and medium (the proposal's table).
+#: What a value of a key may be beyond its type and wfpy's widest bounds (the
+#: names of the samplers) is an engine's to say, in its data file, and so are
+#: the names of ``extra`` that it sets itself (``_engines.misfits``).
 OPTIONS: dict[str, OptionRule] = {
     "size": OptionRule("size", _BOTH, media=_PICTURES),
     "seed": OptionRule("int", _BOTH, low=0),
@@ -183,39 +169,6 @@ LORA_WEIGHTS = (-4.0, 4.0)
 #: table: ``org/name``.
 _HUB_ID = HUB_ID
 
-#: The arguments of a pipeline's call that the local transport sets itself,
-#: which ``options["extra"]`` may not set, each with what to use in its
-#: place (empty: nothing, the transport's own).
-OWNED_ARGUMENTS = {
-    "prompt": "the agent's prompt=",
-    "negative_prompt": "options['negative_prompt']",
-    "width": "options['size']",
-    "height": "options['size']",
-    "num_inference_steps": "options['steps']",
-    "guidance_scale": "options['guidance']",
-    "strength": "options['strength']",
-    "image": "an image input with the role 'reference'",
-    "mask_image": "an image input with the role 'mask'",
-    "num_images_per_prompt": "one output port for each image",
-    "generator": "options['seed']",
-    "output_type": "the output port's extension",
-    "return_dict": "",
-    "callback_on_step_end": "",
-    "callback_on_step_end_tensor_inputs": "",
-    "callback": "",
-    "callback_steps": "",
-    "num_frames": "options['frames']",
-    "frames": "options['frames']",
-    "frame_rate": "options['fps']",
-    "num_videos_per_prompt": "one output port for each video",
-    "num_waveforms_per_prompt": "one output port for each sound",
-    "audio_end_in_s": "options['seconds']",
-    "audio_length_in_s": "options['seconds']",
-    "audio_duration_s": "options['seconds']",
-    "audio_duration": "options['seconds']",
-    "duration": "options['seconds']",
-}
-
 #: Why an option is not for a kind, by kind, where the kind alone does not
 #: say it: the decorator's refusal adds it (`_check_options`), and the model
 #: host refuses a video's ``sampler`` and ``loras`` in the same words
@@ -232,24 +185,6 @@ _ONE_KIND_WHY: dict[str, dict[str, str]] = {"video": {
         "took it) is held to image pipelines, and to no video model's transformer"
     ),
 }}  # fmt: skip
-
-#: The arguments ``OWNED_ARGUMENTS`` names that only one kind's pipeline
-#: takes: an agent of the other kind is told the transport sets it for that
-#: kind, not to use an option it does not take.
-_OWNED_BY_KIND = {
-    "num_frames": "video",
-    "frames": "video",
-    "frame_rate": "video",
-    "num_videos_per_prompt": "video",
-    "num_images_per_prompt": "image",
-    "mask_image": "image",
-    "num_waveforms_per_prompt": "audio",
-    "audio_end_in_s": "audio",
-    "audio_length_in_s": "audio",
-    "audio_duration_s": "audio",
-    "audio_duration": "audio",
-    "duration": "audio",
-}
 
 #: Fields that say the agent converses or uses tools, which a model would not
 #: do: refused when given a value other than their default, all in one message.
@@ -326,13 +261,11 @@ AGENT_TRANSPORTS_VERSION = 1
 
 #: What each option is beside its type, range and kind: ``negative_prompt``
 #: is a template, as the prompt is; ``strength`` needs an image input with
-#: the role ``reference`` (`_check_inputs`, `_check_template`).
+#: the role ``reference`` (`_check_inputs`, `_check_template`). The value in
+#: force when an agent gives none is the default engine's (its data file).
 _OPTION_NOTES: dict[str, dict[str, Any]] = {
     "negative_prompt": {"template": True},
     "strength": {"needsRole": "reference"},
-    # A video's decode runs out of a GPU of 32 GB untiled at CogVideoX's
-    # defaults: on unless the agent turns it off (it is for video only).
-    "vae_tiling": {"default": True},
 }
 #: The roles a picture can have in this version: ``control`` is a name only
 #: (it needs a ControlNet), and ``mask`` needs a ``reference``. A ``local``
@@ -355,17 +288,25 @@ _TRANSPORT_KINDS = {LOCAL_TRANSPORT: _MEDIA, HTTP_MEDIA_TRANSPORT: ("image",)}
 
 
 def _option_schema(transport: str) -> dict[str, dict[str, Any]]:
+    """What each option takes: of wfpy's closed list, and for ``local`` what
+    the default engine's data file says of an option's values, of its default
+    and of the names of ``extra`` it refuses."""
+    from wfpy import _engines
+
     kinds = _TRANSPORT_KINDS[transport]
+    engine = _engines.driver() if transport == LOCAL_TRANSPORT else None
+    engines_own = engine.data["options"] if engine is not None else {}
     schema: dict[str, dict[str, Any]] = {}
     for key, rule in OPTIONS.items():
         media = [m for m in rule.media if m in kinds]
         if transport not in rule.transports or not media:
             continue
         entry: dict[str, Any] = {"type": rule.kind, "kinds": media}
+        its = engines_own.get(key, {})
         if rule.kind == "sampler":
-            # A name of wfpy's table: a string, one of the names it holds.
             entry["type"] = "str"
-            entry["values"] = list(SAMPLERS)
+        if "values" in its:
+            entry["values"] = list(its["values"])
         if rule.kind == "loras":
             # A table an editor knows, of LoRA names to weights: each name a
             # [loras.*] table, a hub id or a folder or file, resolved at the
@@ -377,10 +318,10 @@ def _option_schema(transport: str) -> dict[str, dict[str, Any]]:
                 "min": LORA_WEIGHTS[0],
                 "max": LORA_WEIGHTS[1],
             }
-        if key == "extra" and transport == LOCAL_TRANSPORT:
-            # The arguments of the pipeline's call the transport sets itself,
-            # which the decorator refuses (`_check_extra`).
-            entry["refusedKeys"] = list(OWNED_ARGUMENTS)
+        if key == "extra" and engine is not None:
+            # The arguments of the pipeline's call that the engine sets
+            # itself, which the check before a run refuses.
+            entry["refusedKeys"] = list(engine.refused_extra())
         if transport == HTTP_MEDIA_TRANSPORT:
             from wfpy._http_media_runtime import DEFAULT_API, DIALECTS, OWNED_FIELDS
 
@@ -413,6 +354,8 @@ def _option_schema(transport: str) -> dict[str, dict[str, Any]]:
                 for ext in exts
             }  # fmt: skip
         entry.update(_OPTION_NOTES.get(key, {}))
+        if "default" in its:
+            entry["default"] = its["default"]
         schema[key] = entry
     return schema
 
@@ -467,9 +410,10 @@ def agent_transports() -> dict[str, Any]:
       it is for, and its bounds and notes: ``default``, the value in force
       when the agent gives none (``vae_tiling``: true, for a video), ``values``,
       the only strings a
-      ``str`` takes (``sampler``: the names of wfpy's table), and
-      ``refusedKeys``, the keys a ``table`` refuses (``extra``: the
-      arguments of the pipeline's call the transport sets itself). A bound is what the decorator
+      ``str`` takes (``sampler``), and ``refusedKeys``, the keys a ``table``
+      refuses (``extra``: the arguments of the pipeline's call that the
+      engine sets itself). ``local``'s default, values and refused keys are
+      those of the default engine's data file. A bound is what the decorator
       takes; an engine may refuse a value within it that its model or the
       machine cannot make, and the run says so.
     - ``aliases``: every name ``transport=`` takes, to its canonical name.

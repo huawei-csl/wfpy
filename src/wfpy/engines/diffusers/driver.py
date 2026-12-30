@@ -169,8 +169,8 @@ GIF_MAX_FPS = 100
 #: ``tokenizer.json``: T5's, CogVideoX's.
 _SENTENCEPIECE_NEEDS = (("sentencepiece", "sentencepiece"), ("google.protobuf", "protobuf"))
 #: The arguments of a call the engine sets itself, or would, which
-#: ``options["extra"]`` may not give (``_generation_runtime.OWNED_ARGUMENTS``
-#: refuses them when the class is made).
+#: ``options["extra"]`` may not give. ``engine.toml`` says them to wfpy, which
+#: refuses them before a run.
 _OWNED_ARGUMENTS = (
     "prompt",
     "negative_prompt",
@@ -205,8 +205,8 @@ _OWNED_ARGUMENTS = (
 #: made is the size asked (with it, the call makes the nearest size of its
 #: own table and resizes the frames back).
 _VIDEO_OWNED_ARGUMENTS = ("use_resolution_binning",)
-#: The samplers of ``options["sampler"]`` (``_generation_runtime.SAMPLERS``
-#: holds the same names): a scheduler class of diffusers, made for one call
+#: The samplers of ``options["sampler"]`` (``engine.toml`` says their names to
+#: wfpy): a scheduler class of diffusers, made for one call
 #: from the configuration of the pipeline's own scheduler with these values
 #: set over it. A value an entry does not set is the model's own.
 SAMPLERS: dict[str, tuple[str, dict[str, Any]]] = {

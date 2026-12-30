@@ -431,7 +431,8 @@ def options_taken(
     longest_sound: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """The options of ``_generation_runtime.OPTIONS`` that give an argument
-    of a pipeline's call (``OWNED_ARGUMENTS``), split into those this call
+    of a pipeline's call (the default engine's data file says which argument
+    each gives, ``Engine.refused_extra``), split into those this call
     takes and those it does not: an option the call does not take is
     refused by the engine. ``fps`` is a video file's rate, taken whatever
     the call takes. ``shift`` is the scheduler's (the host's ``shift``:
@@ -440,10 +441,11 @@ def options_taken(
     frame counts a video comes back as, said in ``forms.frames.rule``;
     ``longest_sound`` the most seconds of sound the model makes (the host's
     ``longestSound``, from its configs), said in ``forms.seconds``."""
-    from wfpy._generation_runtime import LOCAL_TRANSPORT, OPTIONS, OWNED_ARGUMENTS
+    from wfpy import _engines
+    from wfpy._generation_runtime import LOCAL_TRANSPORT, OPTIONS
 
     gives: dict[str, list[str]] = {}
-    for argument, said in OWNED_ARGUMENTS.items():
+    for argument, said in _engines.driver().refused_extra().items():
         match = _OPTION_SAID.fullmatch(said)
         if match:
             gives.setdefault(match.group(1), []).append(argument)
@@ -581,21 +583,20 @@ def _memory(reply: dict[str, Any], spec: Any) -> dict[str, Any]:
     return said
 
 
-#: The dtypes ``--dtype`` takes: a load's, ``auto`` left out (it is what
-#: ``inspect`` counts without the option).
-DTYPES = ("float16", "bfloat16", "float32")
-
-
 def _dtype_asked(given: list[str]) -> tuple[str | None, dict[str, str]]:
     """``--dtype``, each given once: a dtype, the model's (at most one), or
-    ``PART=DTYPE``, a part's."""
+    ``PART=DTYPE``, a part's. ``auto`` is none: it is what ``inspect`` counts
+    without the option."""
+    from wfpy._engines import SHARED_WORDS
+
+    dtypes = [word for word in SHARED_WORDS["dtype"] if word != "auto"]
     default: str | None = None
     parts: dict[str, str] = {}
     for entry in given:
         part, _, value = entry.rpartition("=")
-        if value not in DTYPES:
+        if value not in dtypes:
             raise HubQuestionRefused(
-                f"--dtype {entry!r}: the dtype is none of {', '.join(DTYPES)}"
+                f"--dtype {entry!r}: the dtype is none of {', '.join(dtypes)}"
             )
         if not part:
             if default is not None:

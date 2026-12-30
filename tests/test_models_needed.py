@@ -43,7 +43,6 @@ from test_generation_diffusers import (
 )
 from wfpy import _model_host as host_program
 from wfpy import _models_needed, connect, workflow
-from wfpy._generation_runtime import SAMPLERS
 from wfpy._model_host_client import REGISTRY, ModelHostError
 from wfpy._models_needed import ModelsMissing
 from wfpy._validation_runtime import told_to_the_person
@@ -871,7 +870,8 @@ def test_wfpy_run_says_the_refusal_as_an_error_and_exit_1(
         (
             '{"sampler": "eular"}',
             "Agent 'p' uses the sampler 'eular', which does not exist.",
-            f"Use one of {', '.join(SAMPLERS)}.",
+            "Use one of euler, euler-a, heun, dpm++-2m, dpm++-2m-karras, dpm++-2m-sde, "
+            "dpm++-2m-sde-karras, unipc, ddim, lcm.",
         ),
         (
             '{"extra": {"num_inference_steps": 4}}',

@@ -2912,8 +2912,9 @@ says that this variable forbids the download.
     `size` resizes the reference; inpainting without a `size` keeps the
     reference's, to the multiple of the pipeline's factor below it.
   - **`sampler`** names a scheduler of wfpy's table (`SAMPLERS` in the
-    host), each a scheduler class of diffusers and the values it sets:
-    `euler` (`EulerDiscreteScheduler`), `euler-a`
+    driver, whose data file says the names to wfpy), each a scheduler class
+    of diffusers and the values it sets: `euler`
+    (`EulerDiscreteScheduler`), `euler-a`
     (`EulerAncestralDiscreteScheduler`), `heun` (`HeunDiscreteScheduler`),
     `dpm++-2m` and `dpm++-2m-sde` (`DPMSolverMultistepScheduler`, with
     `algorithm_type` `dpmsolver++` or `sde-dpmsolver++`, order 2), each also
@@ -4783,7 +4784,9 @@ of them mean nothing (see The decorator).
     `roles` an image input can have and what each needs, the `values` a
     string takes, which `sampler` gives as the names of wfpy's table, and
     the `refusedKeys` of a table, which `extra` gives as the arguments of
-    the pipeline's call that the transport sets itself, and a table's
+    the pipeline's call that the engine sets itself (this default, these
+    values and these keys are read from the data file of the default engine,
+    `engines/diffusers/engine.toml`), and a table's
     `keys` and `valueType`, which `loras` gives as `lora` names, each
     resolved at the firing, to numbers from -4 to 4). A bound is what
     the decorator takes: an engine may refuse a value within it that its

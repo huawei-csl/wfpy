@@ -584,8 +584,6 @@ class Grant:
 #: ``transport="http-media"`` asks for, ``_http_media_runtime``), or an engine
 #: of a folder (``[engines.*]``) or a package (``_engines.find``).
 DEFAULT_ENGINE = "diffusers"
-_DTYPES = ("auto", "float16", "bfloat16", "float32")
-_OFFLOADS = ("none", "model", "sequential", "group")
 #: What a model host does with a loaded model between firings
 #: (``residency``): ``auto`` keeps the models that fit together and releases
 #: an idle one, the least recently used first, when a load needs its room;
@@ -902,19 +900,34 @@ def _dtype_parts_of(value: Any) -> dict[str, Any]:
     return dict(value) if isinstance(value, dict) else {"default": value}
 
 
-def _read_dtype(read: _Table) -> tuple[str, tuple[tuple[str, str], ...]]:
+def _words(key: str, engine: Engine | None) -> tuple[str, ...]:
+    """The words a table may give for ``key`` (``dtype``, ``offload``): of
+    wfpy's own those that the data file of ``engine`` lists, or all of them
+    where the table's engine is not known."""
+    from wfpy import _engines
+
+    words = _engines.SHARED_WORDS[key]
+    if engine is None:
+        return words
+    taken = engine.data["table"][key]["values"]
+    return tuple(word for word in words if word in taken)
+
+
+def _read_dtype(
+    read: _Table, allowed: tuple[str, ...]
+) -> tuple[str, tuple[tuple[str, str], ...]]:
     """A model table's ``dtype``: its default and its parts, each one of
-    ``_DTYPES``; a part's name is a component's (a folder of the model), so
+    ``allowed``; a part's name is a component's (a folder of the model), so
     one that names no such folder is refused by the load, which knows
     them."""
     value = read.table.get("dtype", "auto")
     if not isinstance(value, dict):
-        return read.one_of("dtype", "auto", _DTYPES), ()
+        return read.one_of("dtype", "auto", allowed), ()
     parts: list[tuple[str, str]] = []
     for part, given in value.items():
-        if not isinstance(given, str) or given not in _DTYPES:
+        if not isinstance(given, str) or given not in allowed:
             raise SettingRefused(
-                f"{read.where('dtype')}: dtype.{part} must be one of {', '.join(_DTYPES)}, "
+                f"{read.where('dtype')}: dtype.{part} must be one of {', '.join(allowed)}, "
                 f"not {given!r}"
             )
         if part != "default" and not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", str(part)):
@@ -1202,13 +1215,13 @@ def _models(
             # is refused wherever it is, never left to the model it joins.
             read.check({**_MODEL_KEYS, **_HTTP_MODEL_KEYS})
             for key, allowed in (
-                ("offload", _OFFLOADS),
+                ("offload", _words("offload", None)),
                 ("residency", RESIDENCIES),
             ):
                 if key in table:
                     read.one_of(key, allowed[0], allowed)
             if "dtype" in table:
-                _read_dtype(read)
+                _read_dtype(read, _words("dtype", None))
             grants.append(
                 _grant(
                     read,
@@ -1235,7 +1248,10 @@ def _models(
             _Table("models", name, {k: v for k, v in table.items() if k in _MODEL_KEYS}, files
                    ).check(_MODEL_KEYS)  # fmt: skip
         token_env, token_env_file = _token_env_in_force(read, users, given.get(name, {}))
-        dtype, dtype_parts = _read_dtype(read)
+        # The default engine's table is held to its data file here; another
+        # engine's was above, but where that engine cannot be used.
+        its = _engines.driver() if runs_on is None and fault is None else None
+        dtype, dtype_parts = _read_dtype(read, _words("dtype", its))
         found[name] = ModelTable(
             name=name,
             source=source,
@@ -1245,7 +1261,7 @@ def _models(
             variant=table.get("variant"),
             dtype=dtype,
             dtype_parts=dtype_parts,
-            offload=read.one_of("offload", "none", _OFFLOADS),
+            offload=read.one_of("offload", "none", _words("offload", its)),
             vae_tiling=bool(table.get("vae_tiling", False)),
             host=table.get("host", "default"),
             download=bool(table.get("download", False)),

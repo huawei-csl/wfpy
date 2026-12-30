@@ -315,24 +315,29 @@ def _unfit(made: Any, engine: Any = None) -> list[str]:
     return _engines.lines(_engines.misfits(engine, ask, "m"))
 
 
-def test_a_sampler_is_a_name_of_wfpys_table() -> None:
+def test_a_sampler_is_a_name_of_the_engines_data_file() -> None:
     """The names are the engine's to know: another is refused before the run,
     not where the class is made."""
-    for name in gen.SAMPLERS:
+    from wfpy import _engines
+
+    names = _engines.driver().data["options"]["sampler"]["values"]
+    for name in names:
         assert _unfit(_illustrator(options={"sampler": name})) == []
     assert _unfit(_illustrator(options={"sampler": "dpmpp_2m"})) == [
         "Agent 'i' uses the sampler 'dpmpp_2m', which does not exist.",
-        f"  Use one of {', '.join(gen.SAMPLERS)}.",
+        f"  Use one of {', '.join(names)}.",
     ]
     with pytest.raises(TypeError, match="option 'sampler' must be a string, not 2"):
         _illustrator(options={"sampler": 2})
-    # The host's table has the same names, and only the local transport
-    # takes the option.
-    assert tuple(driver.SAMPLERS) == gen.SAMPLERS
+    # The driver has a scheduler for each, and only the local transport takes
+    # the option.
+    assert list(driver.SAMPLERS) == names
     assert gen.OPTIONS["sampler"].transports == ("local",)
 
 
 def test_extra_arguments_are_json_and_not_the_transports_own() -> None:
+    from wfpy import _engines
+
     _illustrator(
         options={"extra": {"guidance_rescale": 0.7, "clip_skip": None, "timesteps": [999, 500]}}
     )
@@ -354,8 +359,8 @@ def test_extra_arguments_are_json_and_not_the_transports_own() -> None:
             _illustrator(options={"extra": {"eta": value}})
     with pytest.raises(TypeError, match="is not the name of an argument"):
         _illustrator(options={"extra": {"not a name": 1}})
-    # The transport's own arguments are one list, the host's and wfpy's.
-    assert set(driver._OWNED_ARGUMENTS) == set(gen.OWNED_ARGUMENTS)
+    # The driver's code refuses those its data file says.
+    assert set(driver._OWNED_ARGUMENTS) == set(_engines.driver().refused_extra())
 
 
 def test_a_size_takes_up_to_its_bound_on_a_side() -> None:

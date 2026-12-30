@@ -352,7 +352,10 @@ def test_a_sampler_is_one_of_the_names_said() -> None:
     decorator takes any (a model may be another engine's), and the check
     before a run refuses the others (tests/test_agent_and_its_engine.py)."""
     said = LOCAL["options"]["sampler"]
-    assert said["values"] == list(gen.SAMPLERS)
+    assert said["values"] == [
+        "euler", "euler-a", "heun", "dpm++-2m", "dpm++-2m-karras", "dpm++-2m-sde",
+        "dpm++-2m-sde-karras", "unipc", "ddim", "lcm",
+    ]  # fmt: skip
     for name in said["values"]:
         _class(options={"sampler": name})
     for other in ("Euler", "dpm++", "", "karras"):
@@ -365,7 +368,8 @@ def test_extra_on_local_refuses_the_keys_said() -> None:
     itself are refused, each before a run; another key is taken."""
     said = LOCAL["options"]["extra"]
     assert said["type"] == "table"
-    assert said["refusedKeys"] == list(gen.OWNED_ARGUMENTS)
+    assert said["refusedKeys"] == list(FEATURE["engines"]["diffusers"]["refusedExtra"])
+    assert len(said["refusedKeys"]) == 27
     for key in said["refusedKeys"]:
         assert f"options['extra']['{key}']" in _unfit(_class(options={"extra": {key: 1}}))[0]
     assert not _unfit(_class(options={"extra": {"clip_skip": 2, "guidance_rescale": 0.7}}))

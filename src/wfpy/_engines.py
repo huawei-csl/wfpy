@@ -92,6 +92,13 @@ SHARED_KEYS = {
     "vae_tiling": "bool",
     "token_env": "str",
 }
+#: The words of the two that take one of a few, in the order a refusal says
+#: them. They mean the same for every engine, so no data file can add one: an
+#: engine lists those it takes.
+SHARED_WORDS = {
+    "dtype": ("auto", "float16", "bfloat16", "float32"),
+    "offload": ("none", "model", "sequential", "group"),
+}
 _MAKES_SAID = {"image": "pictures", "video": "video", "audio": "sound"}
 _INPUT_SAID = {
     "text": "text",
@@ -221,6 +228,11 @@ class Engine:
             "files": {name: self.data["files"][name] for name in entry.get("files", [])},
         }
 
+    def refused_extra(self) -> dict[str, str]:
+        """The names of ``options["extra"]`` that the engine sets itself, each
+        with what to use in its place (empty: nothing)."""
+        return {k: r["refused"] for k, r in self.data["extra"].items() if "refused" in r}
+
     def described(self) -> dict[str, Any]:
         """The engine as an editor reads it (the feature ``agentTransports``,
         ``engines``): its kinds with what each can be given and needs, and its
@@ -232,7 +244,7 @@ class Engine:
             "kinds": {kind: dict(makes) for kind, makes in self.data["makes"].items()},
             "options": {k: dict(rule) for k, rule in self.data["options"].items()},
             "extra": {k: dict(r) for k, r in own.items() if k != "*" and "refused" not in r},
-            "refusedExtra": {k: r["refused"] for k, r in own.items() if "refused" in r},
+            "refusedExtra": self.refused_extra(),
             "otherExtra": "*" in own,
             "table": {k: dict(rule) for k, rule in self.data["table"].items()},
             "downloads": self.fetches(),
@@ -544,7 +556,7 @@ def _table_keys(found: dict[str, Any], notes: _Notes) -> dict[str, dict[str, Any
             shared = SHARED_KEYS.get(name)
             base = None if shared is None else {"type": shared}
             rule = _rule(entry, where, base, [], notes, *at)
-            among = {"dtype": connectors._DTYPES, "offload": connectors._OFFLOADS}.get(name)
+            among = SHARED_WORDS.get(name)
             if among is not None:
                 values = rule.setdefault("values", list(among))
                 _texts(values, f"{where}: values", notes, *at, "values", among=among)
@@ -1197,8 +1209,6 @@ def misfits(engine: Engine, ask: Ask, model: str) -> list[dict[str, Any]]:
     ``inputs`` or ``options``), ``agent``, ``model``, ``reason``, ``fix``,
     ``command``, ``check`` and ``detail``. Read from the data file: nothing is
     started."""
-    from wfpy._generation_runtime import SAMPLERS
-
     data = engine.data
     who, its_model = f"Agent '{ask.agent}'", f"its model '{model}'"
     makes_it = _MAKES_SAID[ask.kind]
@@ -1256,7 +1266,8 @@ def misfits(engine: Engine, ask: Ask, model: str) -> list[dict[str, Any]]:
             no("options", f"{who} sets options['{name}'], which {its_model} does not take{made}.",
                f"Remove it, or choose another model for '{ask.agent}'.")  # fmt: skip
         elif name == "sampler" and value not in rule.get("values", [value]):
-            known = f"which {its_model} does not take" if value in SAMPLERS else ""
+            others = driver().data["options"]["sampler"]["values"]
+            known = f"which {its_model} does not take" if value in others else ""
             no("options", f"{who} uses the sampler '{value}', {known or 'which does not exist'}.",
                f"Use one of {', '.join(rule['values'])}.")  # fmt: skip
         else:

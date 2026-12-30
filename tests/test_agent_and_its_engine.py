@@ -295,21 +295,145 @@ def test_the_four_refusals_of_the_driver_are_made_before_the_run(ask: Any, said:
     assert [no["reason"] for no in _engines.misfits(_engines.driver(), ask, "m")] == [said]
 
 
-def test_the_drivers_data_file_says_what_wfpy_holds_of_it() -> None:
-    """The driver's lists are still in `_generation_runtime`: the data file
-    is held to them until they leave."""
-    data = _engines.driver().data
+def test_the_drivers_data_file_says_what_its_code_and_wfpy_hold() -> None:
+    """The data file's lists are those of the driver's code, and its options
+    have the types and the bounds of wfpy's closed list."""
+    data, driver = _engines.driver().data, _driver()
     options = gen._option_schema("local")
     for name, rule in data["options"].items():
         theirs = {k: v for k, v in rule.items() if k in options[name]}
         ours = {k: v for k, v in options[name].items() if k in rule}
         assert (name, theirs) == (name, ours)
     assert set(options) - set(data["options"]) == {"seed", "roles", "extra"}
-    refused = {k: rule for k, rule in data["extra"].items() if "refused" in rule}
-    assert {k: rule["refused"] for k, rule in refused.items()} == gen.OWNED_ARGUMENTS
-    assert {k: r["kinds"][0] for k, r in refused.items() if "kinds" in r} == gen._OWNED_BY_KIND
+    assert options["sampler"]["values"] == list(driver.SAMPLERS)
+    assert options["extra"]["refusedKeys"] == list(driver._OWNED_ARGUMENTS)
+    kinds = {k: rule["kinds"] for k, rule in data["extra"].items() if "kinds" in rule}
+    assert {k for k, of in kinds.items() if of == ["video"]} == {
+        "num_frames", "frames", "frame_rate", "num_videos_per_prompt",
+    }  # fmt: skip
+    assert {k for k, of in kinds.items() if of == ["image"]} == {
+        "num_images_per_prompt", "mask_image",
+    }  # fmt: skip
+    assert {k for k, of in kinds.items() if of == ["audio"]} == {
+        "num_waveforms_per_prompt", "audio_end_in_s", "audio_length_in_s", "audio_duration_s",
+        "audio_duration", "duration",
+    }  # fmt: skip
+    assert len(kinds) == 12
     for kind, makes in data["makes"].items():
         assert makes["extensions"] == list(gen.KINDS[kind].exts)
+    # Of wfpy's words for a table, the driver takes each.
+    for key, words in _engines.SHARED_WORDS.items():
+        assert set(data["table"][key]["values"]) == set(words)
+    assert tuple(data["table"]["offload"]["values"]) == driver._OFFLOADS
+
+
+def _another_driver(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The default engine with another data file: a sampler more and one less,
+    another name for the frames of a call, one that ``extra`` may give, tiling
+    off, and fewer words for a table."""
+    text = (_engines.OWN_FOLDER / "diffusers" / _engines.DATA_FILE).read_text()
+    for before, after in (
+        ('"heun", ', '"huen", '),
+        ("num_frames = { refused = \"options['frames']\"",
+         "clip_length = { refused = \"options['frames']\""),
+        ("generator = { refused = \"options['seed']\" }\n", ""),
+        ("vae_tiling = { default = true }", "vae_tiling = { default = false }"),
+        (', "float16", "bfloat16"], default', ', "float16"], default'),
+        ('"sequential", "group"]', '"sequential"]'),
+    ):  # fmt: skip
+        assert text.count(before) == 1, before
+        text = text.replace(before, after)
+    data = _engines._data(text.encode(), "diffusers")
+    engine = _engines.Engine("diffusers", str(tmp_path), data, "wfpy", "wfpy's own")
+    monkeypatch.setattr(_engines, "driver", lambda: engine)
+
+
+def test_what_the_default_engine_takes_is_read_from_its_data_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Its samplers, the arguments of a call it sets itself, the value of an
+    option in force without one, and what a model's table may say: wfpy has no
+    list of its own, so another data file is another answer everywhere."""
+    from wfpy import _hub_models
+
+    def reasons(engine: _engines.Engine, **options: Any) -> list[str]:
+        ask = _ask("image", ext=".png", **options)
+        return [f"{no['reason']} {no['fix']}" for no in _engines.misfits(engine, ask, "m")]
+
+    before = gen.agent_transports()["transports"]["local"]["options"]
+    _another_driver(tmp_path, monkeypatch)
+    driver = _engines.driver()
+    options = gen.agent_transports()["transports"]["local"]["options"]
+    assert [n for n in before["sampler"]["values"] if n not in options["sampler"]["values"]] == [
+        "heun"
+    ]
+    assert options["sampler"]["values"][2] == "huen"
+    assert options["vae_tiling"] == {"type": "bool", "kinds": ["video"], "default": False}
+    assert set(before["extra"]["refusedKeys"]) ^ set(options["extra"]["refusedKeys"]) == {
+        "num_frames", "clip_length", "generator",
+    }  # fmt: skip
+    same = set(before) - {"sampler", "vae_tiling", "extra"}
+    assert {k: before[k] for k in same} == {k: options[k] for k in same}
+
+    assert reasons(driver, sampler="huen", extra={"generator": 1, "num_frames": 2}) == []
+    [said] = reasons(driver, sampler="heun")
+    assert "uses the sampler 'heun', which does not exist. Use one of euler, euler-a, huen," in said
+    # To an engine that takes others, a sampler of the default one exists.
+    fake = _engines.fake()
+    rule = {**fake.data["options"]["sampler"], "values": ["plain"]}
+    data = {**fake.data, "options": {**fake.data["options"], "sampler": rule}}
+    other = _engines.Engine("other", str(tmp_path), data, "project", "")
+    assert reasons(other, sampler="huen") == [
+        "Agent 'bark' uses the sampler 'huen', which its model 'm' does not take. Use one of plain."
+    ]
+    assert reasons(other, sampler="heun") == [
+        "Agent 'bark' uses the sampler 'heun', which does not exist. Use one of plain."
+    ]
+    asks = ["prompt", "clip_length", "width", "height"]
+    assert "frames" in _hub_models.options_taken(asks, "video")["taken"]
+    assert "frames" in _hub_models.options_taken(["prompt", "num_frames"], "video")["notTaken"]
+
+    file = tmp_path / "connectors.toml"
+    for key, must in (
+        ('dtype = "bfloat16"', "dtype must be one of auto, float16, float32, not 'bfloat16'"),
+        ('dtype = { vae = "bfloat16" }', "dtype.vae must be one of auto, float16, float32, not"),
+        ('offload = "group"', "offload must be one of none, model, sequential, not 'group'"),
+    ):
+        file.write_text(f'[models.a]\nmodel = "o/a"\n{key}\n')
+        with pytest.raises(connectors.SettingRefused, match=re.escape(must)):
+            connectors.load_models(user=tmp_path / "none.toml", workspace=file)
+        # A table that only limits a model says no engine: wfpy's words.
+        file.write_text(f"[models.a]\n{key}\n")
+        assert connectors.load_models(user=tmp_path / "none.toml", workspace=file) == {}
+    file.write_text('[models.a]\nmodel = "o/a"\ndtype = "float16"\noffload = "model"\n')
+    [table] = connectors.load_models(user=tmp_path / "none.toml", workspace=file).values()
+    assert (table.dtype, table.offload) == ("float16", "model")
+
+
+def test_a_table_of_another_engine_is_held_to_its_own_words(tmp_path: Path) -> None:
+    """An engine that lists fewer words than wfpy has, and one that lists no
+    ``offload``: a table that gives none is taken, whatever the engine's list
+    leaves out; and where the engine cannot be used, wfpy's words hold."""
+    folder = tmp_path / "hum"
+    folder.mkdir()
+    (folder / "engine.py").write_text(CODE)
+    file = tmp_path / "connectors.toml"
+    engine = f"[engines.hum]\npath = {json.dumps(str(folder))}\n"
+
+    def read(line: str) -> Any:
+        file.write_text(f'{engine}[models.a]\nengine = "hum"\n{line}\n')
+        return connectors.load_models(user=tmp_path / "none.toml", workspace=file)["a"]
+
+    (folder / "engine.toml").write_text(
+        f'{DATA}\n[table]\noffload = {{ values = ["model", "group"] }}\n'
+    )
+    assert (read("").offload, read('offload = "group"').offload) == ("none", "group")
+    with pytest.raises(connectors.SettingRefused, match="offload must be one of model, group"):
+        read('offload = "none"')
+    (folder / "engine.toml").write_text("contract = 1\n")
+    assert read('offload = "group"').engine_fault is not None
+    with pytest.raises(connectors.SettingRefused, match="one of none, model, sequential, group"):
+        read('offload = "disk"')
 
 
 def test_an_editor_is_told_what_each_engine_takes() -> None:
