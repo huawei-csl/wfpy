@@ -1105,6 +1105,14 @@ def _checked(project: Project, lead: str, *, size: str = "3 MB", again: bool = F
     ]
 
 
+def _of_checks(said: str) -> list[str]:
+    """The lines of ``said`` that are of such a check, the same on a slow
+    machine: without how far it is, and each apart where two threads wrote
+    theirs at once."""
+    apart = re.sub(r"(?<=[^\n])(?=\[wfpy\])", "\n", said)
+    return [line for line in _timeless(apart) if "check" in line and "%" not in line]
+
+
 def _own(project: Project) -> Path:
     (own,) = at_home(project.folder.parent / "home")
     return own
@@ -1145,9 +1153,9 @@ def test_a_run_uses_a_cache_that_cannot_be_written(
         for run in (1, 2):
             capfd.readouterr()
             assert _run(project.folder, tmp_path / "runs", allow_missing_models=not before)["Sound"]
-            said = _timeless(capfd.readouterr().out)
+            said = _of_checks(capfd.readouterr().out)
             lines = _checked(project, "[wfpy] hum" if before else "[wfpy][agent] hum")
-            assert [line for line in said if "check" in line] == (lines if run == 1 else [])
+            assert said == (lines if run == 1 else [])
             assert len(hosts) == run
             assert not REGISTRY.unwritten
     assert len(project.server.asked) == asked
@@ -1173,9 +1181,9 @@ def test_a_cache_is_checked_every_run_where_no_folder_takes_a_note(
             REGISTRY.unwritten.clear()  # another process
             capfd.readouterr()
             assert _run(project.folder, tmp_path / "runs", allow_missing_models=not before)["Sound"]
-            said = _timeless(capfd.readouterr().out)
+            said = _of_checks(capfd.readouterr().out)
             lead = "[wfpy] hum" if before else "[wfpy][agent] hum"
-            assert [line for line in said if "check" in line] == _checked(project, lead, again=True)
+            assert said == _checked(project, lead, again=True)
 
 
 @pytest.fixture
@@ -1695,7 +1703,7 @@ def test_a_file_of_two_models_is_read_once_in_a_cache_that_cannot_be_written(
         request.getfixturevalue("no_home")
     with shut(project.cache):
         status, said = _wfpy(capfd, "models", "list", "--check")
-    lines = [line for line in _timeless(said) if "check" in line]
+    lines = _of_checks(said)
     assert status == 0, said
     assert lines == [
         *_checked(project, "hum", again=again),
