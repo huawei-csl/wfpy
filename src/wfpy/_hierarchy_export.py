@@ -62,7 +62,7 @@ def _export_instance(
     lineage: tuple[str, ...],
     instance: Any = None,
 ) -> dict[str, Any]:
-    from wfpy.graph import SecondProducer, export_graph_json
+    from wfpy.graph import ConnectionRefused, export_graph_json
     from wfpy.runner import _build_workflow_graph, nested_workflow_arguments
 
     entry: dict[str, Any] = {
@@ -77,7 +77,7 @@ def _export_instance(
         args, kwargs = nested_workflow_arguments(instance)
         graph = _build_workflow_graph(wf_def, args, kwargs)
         exported = export_graph_json(graph)
-    except SecondProducer as exc:
+    except ConnectionRefused as exc:
         if not path:
             raise  # the root's own: `wfpy plan` says it, or draws it (`partial`)
         entry["error"] = str(exc)

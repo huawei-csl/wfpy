@@ -2322,11 +2322,11 @@ def cmd_plan(args: argparse.Namespace) -> None:
     """Execute the 'plan' sub-command — export plan JSON. A workflow refused
     for its wiring is one ``Error:`` line and exit 1, as ``wfpy run`` says
     it, where it is not drawn with the error on it (``--best-effort``)."""
-    from wfpy.graph import SecondProducer
+    from wfpy.graph import ConnectionRefused
 
     try:
         _plan(args)
-    except SecondProducer as exc:
+    except ConnectionRefused as exc:
         print(f"Error: {exc}", file=sys.stderr)
         sys.exit(1)
 

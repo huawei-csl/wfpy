@@ -1038,13 +1038,6 @@ OTHERS: dict[str, tuple[str, str, dict[str, Any], list[tuple[str, str]]]] = {
         {"node_names": ["x"], "condition_expr": '"Go"'},
         [("a.Out", "x.In"), ("x.Out", "b.In")],
     ),
-    "wrapInIf-of-a-node-a-scope-reads": (
-        '    x = Make()\n    cond = if_("Go")\n    with cond.then:\n        c = Take()\n'
-        "        connect(x.Out, c.In)\n",
-        "wrapInIf",
-        {"node_names": ["x"], "condition_expr": '"Go"'},
-        [("x.Out", "c.In")],
-    ),
     "wrapInIf-of-a-node-an-if-reads": (
         "    x = Make()\n    if YES:\n        connect(x.Out, b.In)\n",
         "wrapInIf",
@@ -1100,6 +1093,23 @@ def test_the_other_ops_leave_a_file_that_builds(file: Path, row: str) -> None:
     assert _warned(reply) == []
     assert _edges(file) == edges
     ast.parse(file.read_text(encoding="utf-8"))
+
+
+def test_a_node_wrapped_away_from_what_reads_it_is_said_by_the_drawing(file: Path) -> None:
+    """Wrapping `x` puts it in another branch than `c`, which reads it: the
+    line is written as it was, and a run and the drawing refuse it."""
+    file.write_text(
+        HEAD + '    x = Make()\n    cond = if_("Go")\n    with cond.then:\n        c = Take()\n'
+        "        connect(x.Out, c.In)\n",
+        encoding="utf-8",
+    )
+    assert _ask(file, "wrapInIf", node_names=["x"], condition_expr='"Go"').status == "ok"
+    with pytest.raises(ValueError, match="x.Out cannot go into c.In") as refused:
+        _edges(file)
+    graph = _ask(file, "exportWorkflowGraph").diagnostic["graph"]
+    assert [(e["code"], e["message"]) for e in graph["errors"]] == [
+        ("cross_scope_disallowed", str(refused.value))
+    ]
 
 
 IN_AN_IF = f"is made inside an 'if' block (line {{1}}). {FAILS}"

@@ -26,13 +26,16 @@ import dataclasses
 import os
 import warnings
 from pathlib import Path
-from typing import Iterator, Mapping, cast
+from typing import TYPE_CHECKING, Iterator, Mapping, cast
 
 from wfpy._source_bytes import SourceError
 from wfpy._source_bytes import source_text as read_source_text
 from wfpy._source_repair import SourceFault, repair_source
 from wfpy._source_text import signature_parameters
 from wfpy.types import resource_names, shared_name_refusal, type_ext, type_text
+
+if TYPE_CHECKING:
+    from wfpy._connection_rules import PortOf
 
 # Folders that hold no project source: environments, caches, build output.
 _SKIP_DIRS = {
@@ -736,6 +739,75 @@ def declared_as(index: ProjectIndex, file: str | Path, ref: str) -> tuple[str, D
         if workflow is not None and is_workflow_function(workflow):
             return "workflow", bound
     return None
+
+
+def ports_told(
+    index: ProjectIndex, file: str | Path, ref: str
+) -> tuple[str, list[PortOf]] | None:
+    """Every port of what ``ref`` names in module ``file``, as a rule of a
+    connection asks of them (`_connection_rules`), and what it is: ``if`` or
+    ``loop``, ``workflow``, or the decorator of a class. None where the source
+    does not tell them all: what is not of the project, a class that is not
+    certain (`_action_keys.class_told`), a workflow whose ``inputs=`` or
+    ``outputs=`` is no dict of names written out, one written as a class."""
+    from wfpy._action_keys import class_told
+    from wfpy._connection_rules import PortOf, type_written
+
+    ports = declared_ports(index, file, ref)
+    if ports is None:
+        return None
+    if ports and "control" in ports[0]:
+        return str(ports[0]["control"]), []
+    of = declared_as(index, file, ref)
+    if of is None:
+        return None
+    kind, definition = of
+    node = index.definition_node(definition)
+    if isinstance(node, ast.ClassDef):
+        if kind == "workflow" or not reads_every_port(index, file, ref):
+            return None
+        if not class_told(index, definition):
+            return None
+    elif not isinstance(node, ast.FunctionDef) or not names_its_ports(node):
+        return None
+    told: list[PortOf] = []
+    for port in ports:
+        declared = str(port.get("declared", port["direction"]))
+        told.append(
+            PortOf(
+                attr=str(port["attr"]),
+                direction=declared,
+                type=type_written(index, str(port["file"]), str(port["type"])),
+                name=str(port["name"]),
+                # A direction written by a name (`direction=OUT`) is not read.
+                either_side=not declared or (declared == "inout" and bool(port.get("stated"))),
+                ext=str(port.get("ext") or ""),
+            )
+        )
+    return kind, told
+
+
+def names_its_ports(node: ast.FunctionDef | ast.ClassDef) -> bool:
+    """Whether the ``inputs=`` and ``outputs=`` that ``@workflow`` is given on
+    ``node``, or on the workflow a factory builds, are dicts of names written
+    out."""
+    if isinstance(node, ast.FunctionDef) and not is_workflow_function(node):
+        node = factory_workflow(node) or node
+    for decorator in node.decorator_list:
+        if not isinstance(decorator, ast.Call) or _decorator_name(decorator) != "workflow":
+            continue
+        for keyword in decorator.keywords:
+            if keyword.arg is None:
+                return False
+            if keyword.arg in ("inputs", "outputs") and not (
+                isinstance(keyword.value, ast.Dict)
+                and all(
+                    isinstance(key, ast.Constant) and isinstance(key.value, str)
+                    for key in keyword.value.keys
+                )
+            ):
+                return False
+    return True
 
 
 def _ref_binding(

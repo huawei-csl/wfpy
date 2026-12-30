@@ -22,11 +22,29 @@ from __future__ import annotations
 import ast
 import traceback
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, Callable, cast
 
+from wfpy._action_keys import class_told
+from wfpy._connection_rules import (
+    CONNECTION_CODES,
+    THE_WORKFLOW,
+    End,
+    end_of_workflow,
+    type_written,
+)
 from wfpy._drawable_source import drawable_source, fault_owner, owner_of
 from wfpy._graph_export import export_graph_json, name_ports, names_on_both_sides, port_id
-from wfpy._project_index import ProjectIndex, _decorator_name, declared_as, declared_ports
+from wfpy._port_types import Form
+from wfpy._project_index import (
+    Definition,
+    ProjectIndex,
+    _decorator_name,
+    declared_as,
+    declared_ports,
+    names_its_ports,
+    reads_every_port,
+    workflow_ports,
+)
 from wfpy._source_bytes import SourceError
 from wfpy._source_bytes import source_text as read_source_text
 from wfpy._source_repair import SourceFault
@@ -54,11 +72,11 @@ _NODE_CODES = (
     "end_not_read",
     "node_not_port",
     "port_name_shared",
-    "second_producer",
     "action_key",
+    *CONNECTION_CODES,
 )
 # Those of them whose message is a refusal of wfpy's, no fault of the syntax.
-_REFUSALS = ("port_name_shared", "second_producer")
+_REFUSALS = ("port_name_shared", *CONNECTION_CODES)
 
 
 class _Shown:
@@ -180,8 +198,7 @@ def _class_workflow_payload(
     its `Ports`, each on the side the runtime takes it for) and the
     `connections` its body writes as a literal list of name pairs, which the
     runtime connects as the workflow's own ports (`runner._build_workflow_graph`)."""
-    from wfpy._project_index import workflow_ports
-    from wfpy.rewrite import _say_second_producers
+    from wfpy.rewrite import _refused_edges, _say_refused_edges
 
     declared = workflow_ports(text, Path(file_path), cast(Any, node))
     if not declared:
@@ -241,10 +258,43 @@ def _class_workflow_payload(
                 }
             )
     payload: dict[str, Any] = {"workflow": node.name, "nodes": nodes, "edges": edges}
-    refused = _say_second_producers(nodes, edges, lambda line: True)
+    refused = _say_refused_edges(
+        nodes,
+        _refused_edges(
+            nodes, edges, lambda line: True, _own_ends(node, declared, index, Path(file_path))
+        ),
+    )
     if refused:
         payload.update(partial=True, errors=refused)
     return payload
+
+
+def _own_ends(
+    node: ast.ClassDef, declared: list[dict[str, Any]], index: ProjectIndex, file: Path
+) -> Callable[[dict[str, Any], bool], End]:
+    """What the source declares of an end of a connection of a workflow written
+    as a class (`RewriteEngine._static_ends`): nothing where it does not tell
+    every port."""
+    told = names_its_ports(node) and (
+        bool(workflow_ports(index.text(file) or "", file, cast(Any, node)))
+        or (
+            reads_every_port(index, file, node.name)
+            and class_told(index, Definition(file.resolve(), node.name))
+        )
+    )
+    sides: dict[str, dict[str, tuple[Form, str]]] = {"in": {}, "out": {}}
+    for port in declared:
+        kind = type_written(index, str(port.get("file", file)), str(port.get("type", "any")))
+        ends = sides[str(port["direction"])]
+        ends.setdefault(str(port["name"]), (kind, str(port.get("ext") or "")))
+
+    def end(written: dict[str, Any], giving: bool) -> End:
+        name = str(written.get("port", ""))
+        if not told:
+            return End(f'"{name}"', THE_WORKFLOW)
+        return end_of_workflow(name, giving, sides["in"], sides["out"])
+
+    return end
 
 
 # ── From the static reading to the runtime's document ──────────────────
@@ -711,12 +761,12 @@ def _document(
     written = {str(node.get("id")): node for node in document["graph"]["nodes"]}
     for position, node in enumerate(payload_nodes):
         if position not in declared:
-            # An `if_`, a `loop` or a port of the workflow: a second producer
-            # is all the reading says of one that a run refuses.
+            # An `if_`, a `loop` or a port of the workflow: a connection into
+            # it is all the reading says of one that a run refuses.
             refused = [
                 said
                 for said in (node.get("metadata") or {}).get("diagnostics") or []
-                if said.get("code") == "second_producer"
+                if said.get("code") in CONNECTION_CODES
             ]
             if refused:
                 noted = written[str(doc_ids[position])].setdefault("meta", {})

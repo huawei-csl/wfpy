@@ -1176,8 +1176,7 @@ and Claude Code a turn as well.
   `loop`'s `iter` and an output of the workflow, in a nested workflow too. The
   drawing shows the error on the node and on the second connection (code
   `second_producer`), and an editor's `connect` refuses to write that
-  connection. The same `connect()` written twice is still one connection, with
-  its warning. A stopped or failed run of such a workflow is not resumed: the
+  connection. A stopped or failed run of such a workflow is not resumed: the
   resume says the same line. What to write instead:
   - Give the node an input port for each output. A viewer with two input ports
     shows what comes on either.
@@ -1203,6 +1202,41 @@ and Claude Code a turn as well.
 
     One action that takes both ports is wrong here, and wfpy cannot see it: it
     waits for a token on each, only one branch runs, and nothing comes out.
+- **A connection is held to the two ports it joins. A workflow with one that
+  breaks a rule below does not start.** Before, a run checked none of them: the
+  value was lost, or came as another type, and the run ended as if it had
+  worked. Now `wfpy run` and `wfpy plan` say the first such connection in one
+  line, before anything runs (`Error: t.Text cannot go into n.Count: it gives
+  str, and n.Count takes int. See line 24 of flow.py. ...`; `run()` raises it as
+  a `ValueError`), in a nested workflow too. The drawing shows the error, with
+  the code given here, on the node and on the connection, and an editor's
+  `connect` and `checkConnection` refuse the connection in the same words,
+  however they are given its ends.
+  - From an output to an input (`invalid_source_direction`,
+    `invalid_target_direction`). A port that says `direction="inout"` may stand
+    on either side. One that says no direction stands on the side its name gives
+    and on no other; the message says the `direction=` to write.
+  - Only ports the workflow declares (`port_not_declared`): `connect("Nope",
+    a.In)` in a workflow whose `inputs=` has no `Nope`, and the same of its
+    outputs. A workflow that declares no input, or no output, still gets those
+    it connects.
+  - Not from one branch of an `if_` into the other, nor from one `loop` into
+    another (`cross_scope_disallowed`): the one may run without the other. A
+    node in a block still goes with every node outside of it.
+  - Two ports of types that go together (`type_mismatch`). A `str` does not go
+    into an `int`, nor a `list[str]` into a `list[int]`, nor a `bool` into a
+    number. An `int` goes into a `float`, a class into its base and back, and
+    `File` and `Path` into each other and into a `str`. A `str` goes into no
+    `File`: declare the port that gives the path as a `File` too. Where either
+    type is not said, or is `Any` or `object`, nothing is refused.
+  - Two ports of one extension (`type_mismatch`), where both declare one: a
+    `.png` does not go into a `.json`. Capitals do not count, and `.yml` is not
+    `.yaml`.
+  - Once (`duplicate_connection`): the same `connect()` written twice was one
+    connection with a warning, and is an error at the second.
+- The sidecar's drawing of a large workflow is much faster: it read the workflow
+  again for each connection. A chain of 50 nodes took 10.7 s of processor time
+  and takes 0.5 s.
 - An action with one output port that returns a dict with no key of that
   port prints one line the first time each action of a node does it in a
   run, naming the node (by its path in a sub-workflow), the action, the
@@ -1566,8 +1600,8 @@ and Claude Code a turn as well.
     port 'Inn'. Its input port is 'In'.` Nothing said so before. The run goes on
     as it did, and the node's other actions fire: a class may have such an
     action from a mixin, or from a base that has more ports. An action that
-    reads a port declared `direction="out"` fires only when something is
-    connected into that port, and is warned of too.
+    reads a port declared `direction="out"` never fires either, and is warned of
+    too.
   - A key of `produces` that names no output port of the node's class is warned
     of. The action still fires, as before.
   - The sidecar's graph, and the drawing of a file that does not import, say
@@ -1587,17 +1621,10 @@ and Claude Code a turn as well.
 - `connect` and `checkConnection` refuse an end given as a port (`from_port`,
   `to_port`) that is declared on the other side, as they refuse one given by an
   id (`invalid_source_direction`, `invalid_target_direction`). `connect` wrote
-  such a connection, which carried nothing. One that an action uses all the
-  same, by a key of `consumes` that is the name of an output or one of
-  `produces` that is the name of an input, is still written, and so is one that a
-  nested workflow joins so. A string that names an output of the workflow as the
-  source, or an input as the target, is written as before, and the reply warns of
-  it (`port_of_the_other_side`).
+  such a connection, which carried nothing. A string that names an output of the
+  workflow as the source, or an input as the target, is refused too.
   - A port declared `direction="inout"` is accepted on either side in every
     form. By an id or an expression it was held to the side its name gives.
-  - A port declared with no direction is written on either side when it is given
-    as a port, as before, and the reply now warns of it
-    (`port_without_direction`) and says what to write.
 - `{input_<port>}` in the `args` of an agent's `output_validators` may be the
   attribute of an input with a name of its own, as well as the name. The
   attribute stayed in the command as text.
@@ -2324,12 +2351,8 @@ and Claude Code a turn as well.
   `definitionParams`), and `--hierarchy` elaborates each instance with its
   own.
 - A `connect()` of two ports already connected (`connect(a.Out, t.In)`
-  written twice) is one connection, and is warned of when the graph is
-  built: a `UserWarning` at the line of the later `connect()`, naming the
-  port, the producer and the line of the first (`t.In: a.Out is connected
-  into this port a second time; it was connected at line 18 already. ...`).
-  The sidecar's graph puts the same text on the node (code
-  `duplicate_connection`) and has one edge for the pair. Before, each
+  written twice) is refused when the graph is built (see Changed), and the
+  drawing has one edge for the pair. Before, each
   `connect()` made a queue of the same id: every token was sent into both,
   the node read the first, and the other's token was left under the id of
   the queue read, without a word; a boundary output had each token twice,
@@ -2369,7 +2392,7 @@ and Claude Code a turn as well.
   already connected to b.In at line 20. ...`). Where a node's name is bound
   more than once (in two branches, or again further down) only the block the
   new `connect()` goes in is read. Before, `connect` wrote the second
-  `connect()`, which the runtime ignores with a warning.
+  `connect()`.
 - A node belongs to one graph, the graph of the workflow body that made
   it, and `connect()` refuses an end on a node of another graph, at its
   line, naming the node, the graph it belongs to and the boundary port as
@@ -2401,11 +2424,11 @@ and Claude Code a turn as well.
   (`wfpyVersion`). A resume of a run whose graph is not the one the source
   gives now says, for a run of another wfpy (or of one before 1.5.0, which
   recorded none), that this wfpy's graph of the same source can differ
-  (two ports connected twice are joined once; a node made without a name,
+  (a node made without a name,
   a node bound to a second name, and an `if_` or a `loop`, are named
   otherwise) and to run the workflow again from its start, instead of
   blaming the wiring. A checkpoint or a journal of a run before 1.5.0 is
-  refused so whenever its graph had a pair joined twice, a node made
+  refused so whenever its graph had a node made
   without a name, a node bound to a second name, or a named `if_` or
   `loop`.
 - The sidecar's `exportWorkflowGraph` draws a workflow written as a class:

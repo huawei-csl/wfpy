@@ -10,7 +10,7 @@ from wfpy._source_bytes import lenient_text
 from wfpy.graph import ActorRecord
 from wfpy.graph import export_graph_json
 from wfpy._node_names import BodyNames
-from wfpy.graph import SecondProducer, WorkflowGraph, second_producers
+from wfpy.graph import ConnectionRefused, WorkflowGraph, refused_connections
 
 
 @dataclass
@@ -53,7 +53,7 @@ def build_partial_graph(
     on the nodes it belongs to. Where that reading cannot be made either, a
     conservative AST-only stub keeps at least the node names.
     """
-    if isinstance(exc, SecondProducer):
+    if isinstance(exc, ConnectionRefused):
         # The body ran to its end: the graph it made, the error on it.
         return _finalize_graph(exc.graph, [], partial=True)
     top_error = PartialError(message=_format_exc(exc), file=file_path)
@@ -653,33 +653,34 @@ def _apply_node_flags(
                     break
 
 
-def _mark_second_producers(
+def _mark_refused_connections(
     data: dict[str, Any], graph: WorkflowGraph, errors: list[PartialError]
 ) -> None:
-    """Say each connection into a port that has one already
-    (`graph.second_producers`) on the node of the port, at the later
-    ``connect()``, mark its edge, and add it to the graph's ``errors``, as the
-    drawings of the source do: the export of ``graph``, whose edges are its
-    connections one for one."""
+    """Say each connection that a run refuses (`graph.refused_connections`) on
+    the node it goes into, at its ``connect()``, mark its edge, and add it to
+    the graph's ``errors``, as the drawings of the source do: the export of
+    ``graph``, whose edges are its connections one for one. The later of two of
+    one pair of ports is none of them: the edge of the first is marked."""
     exported = data["graph"]
     nodes = {node["id"]: node for node in exported["nodes"]}
     edges = {id(conn): edge for conn, edge in zip(graph.connections, exported["edges"])}
-    for conn, message in second_producers(graph):
-        edge = edges[id(conn)]
+    for refused in refused_connections(graph):
+        edge = edges[id(refused.edge)]
         node = nodes[edge["toNode"]]
         meta = node.setdefault("meta", {})
         meta.setdefault("diagnostics", []).append(
-            {"severity": "error", "code": "second_producer", "message": message}
+            {"severity": "error", "code": refused.code, "message": refused.message}
         )
         for flags in (meta, edge.setdefault("meta", {})):
             flags["isErrored"] = True
-            flags.setdefault("errorMessage", message)
-        place = conn.called_at or conn.source or {}
+            flags.setdefault("errorMessage", refused.message)
+        place = refused.connection.called_at or refused.connection.source or {}
         if isinstance(place.get("line"), int):
             # For the Problems panel, as a failed connect's.
             at = {"file": place["file"], "line": place["line"], "column": 1}
             node.setdefault("location", at)
-        errors.append(PartialError(message, str(place.get("file", "")), place.get("line"), 1))
+        file, line = str(place.get("file", "")), place.get("line")
+        errors.append(PartialError(refused.message, file, line, 1))
 
 
 def _finalize_graph(
@@ -692,7 +693,7 @@ def _finalize_graph(
     data = export_graph_json(graph)
     if failed_connects:
         _apply_node_flags(data, failed_connects, errors, file_path)
-    _mark_second_producers(data, graph, errors)
+    _mark_refused_connections(data, graph, errors)
     data["partial"] = partial
     data["errors"] = [
         {"message": e.message, "file": e.file, "line": e.line, "column": e.column}

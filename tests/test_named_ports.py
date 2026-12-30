@@ -461,14 +461,16 @@ def test_a_name_that_is_another_ports_attribute(tmp_path: Path) -> None:
 
 # ── Refused, and never a guess ─────────────────────────────────────────
 
+_NO_SOURCE = "b.A cannot give a value: it is an input of b. Use b.B."
+_NO_TARGET = "b.B cannot take a value: it is an output of b. Use b.A."
 
 @pytest.mark.parametrize(
     ("source", "target", "code", "said"),
     [
         ("a.Out", "b.Nothing", "port_not_found", "'Both' has no port 'Nothing'"),
         ("a.Nothing", "b.X", "port_not_found", "'Plain' has no port 'Nothing'"),
-        ("b.A", "t.L", "invalid_source_direction", "source port is not an output"),
-        ("a.Out", "b.B", "invalid_target_direction", "target port is not an input"),
+        ("b.A", "t.L", "invalid_source_direction", _NO_SOURCE),
+        ("a.Out", "b.B", "invalid_target_direction", _NO_TARGET),
     ],
 )
 def test_an_end_that_is_no_port_is_refused(

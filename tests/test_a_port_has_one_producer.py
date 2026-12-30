@@ -19,7 +19,6 @@ from __future__ import annotations
 import json
 import subprocess
 import sys
-import warnings
 from pathlib import Path
 from typing import Any
 
@@ -28,7 +27,7 @@ import pytest
 from wfpy import run
 from wfpy._validation_runtime import told_to_the_person
 from wfpy.cli import _load_module
-from wfpy.graph import SecondProducer, second_producer_refusal
+from wfpy.graph import ConnectionRefused, second_producer_refusal
 from wfpy.sidecar import _handle_request
 
 HEAD = """\
@@ -279,7 +278,6 @@ SHOWN = {
     "a third producer": Form(
         "n = Up()\n"
         "connect(a.Out, n.In)  #1\n"
-        "connect(a.Out, n.In)\n"
         "connect(b.Out, n.In)  #!\n"
         'connect("A", n.In)',
         *_AB,
@@ -332,11 +330,11 @@ RUN_ONLY = {
 }
 
 
-def _refusal(path: Path, out: Path) -> SecondProducer:
+def _refusal(path: Path, out: Path) -> ConnectionRefused:
     module = _load_module(str(path))
-    with pytest.raises(SecondProducer) as refused, warnings.catch_warnings():
-        warnings.simplefilter("ignore")  # the pair joined twice, of one row
+    with pytest.raises(ConnectionRefused) as refused:
         run(module.flow, {"A": "x", "B": "y"}, out_dir=out)
+    assert refused.value.code == "second_producer"
     return refused.value
 
 
@@ -694,7 +692,7 @@ def test_every_connection_of_a_graph_is_checked_however_it_was_made(tmp_path: Pa
         context._current_graph.add_connection(Connection(a.Out, i.cond))
         module.connect(b.Out, i.cond)
 
-    with pytest.raises(SecondProducer, match=r"^b\.Out cannot go into i\.cond: a\.Out is "):
+    with pytest.raises(ConnectionRefused, match=r"^b\.Out cannot go into i\.cond: a\.Out is "):
         _build_workflow_graph(flow._wfpy_workflow)
 
 
@@ -799,7 +797,7 @@ def test_a_resume_is_refused_in_the_same_words(
     path.write_text(RESUMED + "    connect(b.Out, t.In)\n", encoding="utf-8")
     monkeypatch.delenv("FAILS")
     step = {"at_step": 0} if by == "step" else {}
-    with pytest.raises(SecondProducer, match=r"^b\.Out cannot go into t\.In: a\.Out is already"):
+    with pytest.raises(ConnectionRefused, match=r"^b\.Out cannot go into t\.In: a\.Out is already"):
         run(_load_module(str(path)).flow, out_dir=out, resume_from=str(out / "failed"), **step)
     assert [folder.name for folder in out.iterdir() if folder.is_dir()] == ["failed"]
 

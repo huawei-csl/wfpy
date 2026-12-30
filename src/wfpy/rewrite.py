@@ -42,14 +42,26 @@ from wfpy._drawable_source import (
 )
 from wfpy._source_bytes import SourceError, SourceFile, lenient_text, read_source
 from wfpy._source_repair import SourceFault
-from wfpy.graph import (
-    duplicate_connection_notice,
-    duplicate_connection_refusal,
-    in_two_branches,
-    second_producer_refusal,
-)
+from wfpy.graph import SECOND_PRODUCER, in_two_branches, second_producer_refusal
 from wfpy._action_keys import CODE as ACTION_KEY
 from wfpy._action_keys import port_of_key, rows_declared, static_key_faults
+from wfpy._connection_rules import (
+    CROSS_SCOPE,
+    DUPLICATE,
+    THE_WORKFLOW,
+    TYPE_MISMATCH,
+    WRONG_SOURCE,
+    WRONG_TARGET,
+    End,
+    PortOf,
+    duplicate_refusal,
+    end_of_control,
+    end_of_node,
+    end_of_workflow,
+    refusal,
+    type_written,
+)
+from wfpy._port_types import Form
 from wfpy._source_text import python_literal, writable_between
 from wfpy._sure_names import (
     Doubt,
@@ -1058,19 +1070,6 @@ def _read_port_id(text: str) -> tuple[str, str | None, str] | None:
         side = {"in": "out", "input": "out", "out": "in", "output": "in"}.get(own[1])
         return "", side, own[2]
     return None
-
-
-def _sides_drawn(nodes: list[dict[str, Any]], owner: str, word: str) -> set[str]:
-    """The sides of a connection the port `word` of the node `owner`, or of
-    the workflow (`owner` empty), is drawn on among `nodes`."""
-    sides: set[str] = set()
-    for node in nodes:
-        at = "" if node.get("kind") in ("wf-input", "wf-output") else str(node["id"])
-        if at == owner:
-            for port in node.get("ports") or []:
-                if port_word(at, port) == word:
-                    sides.add(str(port["direction"]))
-    return sides
 
 
 def own_port_name(expr: str) -> str | None:
@@ -2242,60 +2241,6 @@ def _written_end(end: dict[str, Any]) -> str:
     return f"{end.get('nodeId', '')}.{end.get('port', '')}"
 
 
-#: The code of a second producer into one port (`graph.SecondProducer`).
-SECOND_PRODUCER = "second_producer"
-
-
-def _wiring_notices(
-    node_id: str,
-    edges: list[dict[str, Any]],
-    *,
-    unknown: set[str] = frozenset(),  # type: ignore[assignment]
-) -> list[dict[str, Any]]:
-    """The warnings of node ``node_id`` of a static graph, in the order the
-    source writes its edges, in the runtime's words
-    (`graph.warn_wiring_mistakes`), each at the later `connect()`: a
-    `connect()` of two ports already joined, on the node it goes into (on its
-    producer when it goes into a boundary output).
-
-    Only what the source shows is said. An edge on a name bound to more than
-    one node (``unknown``) is left out, as a node the runtime knows by an
-    alias (``q = p``) is another name here and a `connect()` inside a helper
-    is read with the helper's parameters: the runtime warns of those, this
-    reading withholds them."""
-
-    joined: dict[tuple[str, str], dict[str, Any]] = {}
-    notices: list[dict[str, Any]] = []
-    if node_id in unknown:
-        return []
-    for edge in edges:
-        if _touches(edge, unknown):
-            continue
-        source, target = edge.get("from") or {}, edge.get("to") or {}
-        pair = (_written_end(source), _written_end(target))
-        on_this = (target.get("kind") == "node" and target.get("nodeId") == node_id) or (
-            target.get("kind") != "node"
-            and source.get("kind") == "node"
-            and source.get("nodeId") == node_id
-        )
-        earlier_edge = joined.setdefault(pair, edge)
-        if earlier_edge is edge or not on_this:
-            continue
-        line = (earlier_edge.get("location") or {}).get("line")
-        message = duplicate_connection_notice(
-            pair[1], pair[0], line if isinstance(line, int) else None
-        )
-        notice: dict[str, Any] = {
-            "severity": "warning",
-            "code": "duplicate_connection",
-            "message": message,
-        }
-        if isinstance(edge.get("location"), dict):
-            notice["location"] = dict(edge["location"])
-        notices.append(notice)
-    return notices
-
-
 def _is_port_of(end: dict[str, Any], node: dict[str, Any]) -> str:
     """What the port an edge goes into is of (`graph.second_producer_refusal`):
     the workflow, a control construct, or a node."""
@@ -2330,67 +2275,111 @@ def _known_edges(
     ]
 
 
-def _from_two_branches(
-    drawn: dict[str, dict[str, Any]], one: dict[str, Any], other: dict[str, Any]
-) -> bool:
-    """`graph.in_two_branches` of the nodes of two ends, among those `drawn`."""
-    first, second = (
-        str(drawn.get(str(end.get("nodeId")), {}).get("scope", "")).split("/")
-        for end in (one, other)
-    )
-    return in_two_branches(first, second)
+@dataclasses.dataclass(frozen=True)
+class _RefusedEdge:
+    """An edge of a static graph that a run refuses: the code and the words of
+    `graph.refused_connections`. ``edge`` is the later one of two; ``other`` is
+    the earlier, for a port that has a producer and for a pair joined twice."""
+
+    edge: dict[str, Any]
+    code: str
+    message: str
+    other: dict[str, Any] | None = None
 
 
-def _say_second_producers(
+def _written_line(edge: dict[str, Any]) -> int | None:
+    """The line of the `connect()` of an edge."""
+    line = (edge.get("location") or {}).get("line")
+    return line if isinstance(line, int) else None
+
+
+def _refused_edges(
     nodes: list[dict[str, Any]],
     edges: list[dict[str, Any]],
     comes_to: Callable[[int], bool],
-) -> list[dict[str, Any]]:
-    """Say each edge of a static graph into a port that has one already, as a
-    run refuses it (`graph.refuse_second_producer`), in its words and at the
-    later `connect()`: an error on the node of the port (an output of the
-    workflow is a node of the drawing too), the edge marked, and the errors
-    given back for the graph.
+    end_of: Callable[[dict[str, Any], bool], End],
+    said_line: Callable[[dict[str, Any]], int | None] = _written_line,
+) -> list[_RefusedEdge]:
+    """The edges of a static graph that a run refuses
+    (`graph.refused_connections`), each at its `connect()`, in the run's words,
+    with the lines ``said_line`` gives. ``end_of`` describes an end as the
+    source declares its port, a source where it is asked with True.
 
-    Only what the source shows is said (`_known_edges`)."""
+    Only what the source shows is said: nothing at a line a run may not come to
+    (``comes_to``), a helper's among them, and nothing of two connections that
+    meet at a port of a name this reading does not know the node of
+    (`_known_edges`)."""
+    certain = {id(edge) for edge in _known_edges(nodes, edges, comes_to)}
     drawn = {str(node.get("id", "")): node for node in nodes}
     first: dict[str, dict[str, Any]] = {}
+    joined: dict[tuple[str, str], dict[str, Any]] = {}
+    found: list[_RefusedEdge] = []
+    for edge in edges:
+        line = _written_line(edge)
+        if line is None or not comes_to(line):
+            continue
+        source, target = edge["from"], edge["to"]
+        file = edge["location"].get("file")
+        port, producer = _written_end(target), _written_end(source)
+        before: dict[str, Any] | None = None
+        if id(edge) in certain:
+            twin = joined.setdefault((producer, port), edge)
+            if twin is not edge:
+                message = duplicate_refusal(
+                    producer, port, lines=(said_line(twin), said_line(edge)), file=file
+                )
+                found.append(_RefusedEdge(edge, DUPLICATE, message, twin))
+                continue
+            before = first.setdefault(port, edge)
+        giver = end_of(source, True)
+        said = refusal(giver, end_of(target, False), line=said_line(edge), file=file)
+        if said is not None:
+            found.append(_RefusedEdge(edge, *said))
+        elif before is not None and before is not edge:
+            message = second_producer_refusal(
+                port,
+                _written_end(before["from"]),
+                producer,
+                _is_port_of(target, drawn.get(str(target.get("nodeId")), {})),
+                branches=in_two_branches(end_of(before["from"], True).scopes, giver.scopes),
+                lines=(said_line(before), said_line(edge)),
+                file=file,
+            )
+            found.append(_RefusedEdge(edge, SECOND_PRODUCER, message, before))
+    return found
+
+
+def _say_refused_edges(
+    nodes: list[dict[str, Any]], refused: list[_RefusedEdge]
+) -> list[dict[str, Any]]:
+    """Say each refused edge on the node it goes into (an output of the workflow
+    is a node of the drawing too), and mark the edge: of two that join one
+    pair of ports the first, which stands for both. The errors are given back
+    for the graph."""
+    drawn = {str(node.get("id", "")): node for node in nodes}
     errors: list[dict[str, Any]] = []
-    for edge in _known_edges(nodes, edges, comes_to):
-        source, target, location = edge["from"], edge["to"], edge["location"]
-        port = _written_end(target)
-        earlier = first.setdefault(port, edge)
-        if _written_end(earlier["from"]) == _written_end(source):
-            continue  # the pair again is one edge (`_wiring_notices`)
+    for one in refused:
+        error = {
+            "severity": "error",
+            "code": one.code,
+            "message": one.message,
+            "location": dict(one.edge["location"]),
+        }
+        target = one.edge["to"]
         node = drawn.get(
             f"wf:output:{target['port']}" if target["kind"] == "workflow" else target["nodeId"]
         )
-        if node is None:
-            continue  # no output of a workflow written as a class
-        message = second_producer_refusal(
-            port,
-            _written_end(earlier["from"]),
-            _written_end(source),
-            _is_port_of(target, node),
-            branches=_from_two_branches(drawn, earlier["from"], source),
-            lines=(earlier["location"]["line"], location["line"]),
-            file=location["file"],
-        )
-        error = {
-            "severity": "error",
-            "code": SECOND_PRODUCER,
-            "message": message,
-            "location": dict(location),
-        }
+        edge = one.other if one.code == DUPLICATE and one.other is not None else one.edge
         for marked in (node, edge):
+            if marked is None:
+                continue  # an output that a workflow written as a class does not declare
             noted = marked.get("metadata")
             if not isinstance(noted, dict):
                 noted = marked["metadata"] = {}
-            if marked is node:
-                noted.setdefault("diagnostics", []).append(error)
+            noted.setdefault("diagnostics", []).append(copy.deepcopy(error))
             noted["isErrored"] = True
-            noted.setdefault("errorMessage", message)
-        errors.append(copy.deepcopy(error))
+            noted.setdefault("errorMessage", one.message)
+        errors.append(error)
     return errors
 
 
@@ -2995,6 +2984,12 @@ class RewriteEngine:
         # (`diagnostic.warnings`): an @agent class it could not check, or
         # one the decorator refuses as the edit leaves it.
         self.warnings: list[dict[str, Any]] = []
+        # Whether both ports of the connection this engine wrote last are read
+        # from the source: its sides and its types were compared.
+        self.ends_known = False
+        # The blocks each node of a reading is in (`_blocks_inside`), by the
+        # node's `id()`, beside the node: None where they are not known.
+        self._blocks_of: dict[int, tuple[dict[str, Any], tuple[str, ...] | None]] = {}
         self._read_origins: tuple[str, Origins] | None = None
         self._call_makes: dict[str, bool | None] = {}
         # The sidecar's `checkConnection`: a `connect` nothing is written of.
@@ -3116,8 +3111,13 @@ class RewriteEngine:
 
     def _resource_names(self) -> ResourceNames | None:
         """The names the file gives wfpy's resource types (`resource_names`),
-        as it reads now: an edit not yet saved may have imported one."""
-        return resource_names(self.module.code if self._updated else self.source_text)
+        as it reads now: an edit not yet saved may have imported one. Read once
+        for the module as it stands: every port of a drawing asks."""
+        cached = getattr(self, "_resource_names_cache", None)
+        if cached is None or cached[0] is not self.module:
+            names = resource_names(self.module.code if self._updated else self.source_text)
+            cached = self._resource_names_cache = (self.module, names)
+        return cached[1]
 
     def _resolve_module_file_path(self, module_name: str) -> str:
         """Resolve a Python module to a local file path.
@@ -4399,6 +4399,23 @@ class RewriteEngine:
                     end["nodeId"] = final.get(key, "")
                     end["ref"] = instance_to_type.get(end["nodeId"], "")
 
+    def _blocks_inside(
+        self, stmt: cst.With, flow: _Flow, bindings: dict[str, str] | None
+    ) -> tuple[str, ...] | None:
+        """The blocks a node made inside the `with` of a construct is in, the
+        outermost first, as a run has them: those the construct was made in,
+        wherever its `with` is written, then its own. None where the construct
+        is not known (`with loop([1]):`)."""
+        if len(stmt.items) != 1:
+            return None
+        head, _dot, branch = self._resolve_expr_code(stmt.items[0].item, bindings).partition(".")
+        key = flow.lookup(head)
+        made = flow.made.get(key) if key is not None else None
+        outside = self._blocks_of[id(made)][1] if made is not None else None
+        if outside is None or branch not in ("", "then", "else_"):
+            return None
+        return (*outside, f"{key}:{branch}")
+
     def _collect_static_graph_items(
         self,
         body: cst.IndentedBlock,
@@ -4409,12 +4426,14 @@ class RewriteEngine:
         scope: str = "scope:root",
         flow: _Flow | None = None,
         workflow_fn: cst.FunctionDef | None = None,
+        blocks: tuple[str, ...] | None = (),
         _top: bool = False,
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, str]]:
         """The nodes, the edges and each node's type of a workflow's body,
         read in the order it runs: each name stands, at each statement, for
         the node it holds there (`_Flow`), and each node is named, once the
-        body is read, as the run names it (`_node_names`, `_name_nodes`)."""
+        body is read, as the run names it (`_node_names`, `_name_nodes`).
+        `blocks` are those a node made here is in (`_blocks_inside`)."""
         nodes: list[dict[str, Any]] = []
         edges: list[dict[str, Any]] = []
         instance_to_type: dict[str, str] = {}
@@ -4461,6 +4480,7 @@ class RewriteEngine:
             node["_type"] = callee.rsplit(".", 1)[-1].split("(")[0].strip()
             node["_at"] = current.call_site or _place(at)
             current.made[node["_key"]] = node
+            self._blocks_of[id(node)] = (node, blocks)
 
         def _loc(node: cst.CSTNode) -> dict[str, Any] | None:
             # Best-effort source location from libcst PositionProvider metadata.
@@ -4489,6 +4509,7 @@ class RewriteEngine:
                     positions=positions,
                     scope=child_scope,
                     flow=flow,
+                    blocks=self._blocks_inside(stmt, flow, bindings),
                 )
                 nodes.extend(nested_nodes)
                 edges.extend(nested_edges)
@@ -4521,6 +4542,7 @@ class RewriteEngine:
                                 positions=positions,
                                 scope=scope,
                                 flow=inner,
+                                blocks=blocks,
                             )
                             nodes.extend(nested_nodes)
                             edges.extend(nested_edges)
@@ -4636,6 +4658,7 @@ class RewriteEngine:
                                 positions=positions,
                                 scope=scope,
                                 flow=flow.helper(_place(simple.value)),
+                                blocks=blocks,
                             )
                             nodes.extend(nested_nodes)
                             edges.extend(nested_edges)
@@ -4925,131 +4948,26 @@ class RewriteEngine:
                 return f"{control}.{port}"
         raise RewriteError(message="Invalid port spec")
 
-    def end_given(self, given: str, side: str, workflow: str | None = None) -> tuple[str, bool]:
+    def end_given(self, given: str, side: str) -> tuple[str, bool]:
         """One end of a connection as a request gives it, by an id of the
-        graph this engine draws of `workflow` (`n:b:p:Out`, `wf:in:Text`) or
-        by an expression (`b.Out`): the end as an expression, and whether its
-        port may stand on `side` of a connection, `out` for the source. It
-        may where no declaration says its side.
+        graph this engine draws (`n:b:p:Out`, `wf:in:Text`) or by an
+        expression (`b.Out`): the end as an expression, and whether an id may
+        stand on `side` of a connection, `out` for the source. As text, the id
+        of an input would be the output of its name.
 
         An id is read from its start, where its parts are known: what is left
-        is the port, whatever its name holds (a workflow's may be `a:p:b`).
-        The side is the port's own, as it is drawn, and an id that says
-        another one (of a diagram drawn before an edit) is no such port's."""
+        is the port, whatever its name holds (a workflow's may be `a:p:b`)."""
         text = given.strip()
         of_id = _read_port_id(text)
-        said: str | None = None
         if of_id is not None:
             owner, said, word = of_id
             text = f"{owner}.{word}" if owner else python_literal(word)
-        else:
-            name = own_port_name(text)
+            return text, said in (None, side)
+        if own_port_name(text) is None:
             plain = plain_end_text(text)
-            owner, word = _node_and_port(plain) if name is None else ("", name)
-            if name is None and word.isidentifier():
+            if _node_and_port(plain)[1].isidentifier():
                 text = plain  # `a.In` of `getattr(a, "In")`
-            if not word:
-                return text, True
-        if said is not None and said != side:
-            return text, False
-        # A string names the workflow's port as `from_port` does.
-        as_port = of_id is None and not owner
-        return text, self._stands_on(owner, word, side, workflow, as_port=as_port)
-
-    def port_given(self, spec: Any, side: str, workflow: str | None = None) -> tuple[str, bool]:
-        """`end_given` for an end given as a port (`from_port`, `to_port`),
-        whose word is the name a diagram shows. A port with no direction, and
-        one of the workflow itself, may stand on either side here, with a
-        warning in the reply. So may a port that its class, or the nested
-        workflow it is of, uses against its direction, with none."""
-        text = self.port_as_written(self._port_expr_from_spec(spec), side, workflow, shown=True)
-        name = own_port_name(text)
-        owner, word = _node_and_port(text) if name is None else ("", name)
-        return text, self._stands_on(owner, word, side, workflow, as_port=True)
-
-    def _stands_on(
-        self, owner: str, word: str, side: str, workflow: str | None, *, as_port: bool = False
-    ) -> bool:
-        """Whether the port `word` of the node `owner` (an attribute), or of
-        the workflow (`owner` empty, a name), may stand on `side` of a
-        connection. It may where no declaration says its side, and where one
-        says both (`inout`). `as_port` is `port_given`'s."""
-        fn, _body = self._get_workflow_body(workflow)
-        nodes = self._drawn_nodes(workflow)
-        sides = _sides_drawn(nodes, owner, word)
-        if not sides or side in sides:
-            return True
-        # The port is drawn on the other side alone: by its declaration, or
-        # only by the connections written so far, which say nothing more.
-        if not owner:
-            names = self._workflow_port_names(fn)
-            if word not in (*names["inputs"], *names["outputs"]):
-                return True
-            if as_port:
-                # A run makes the port of the other side too.
-                is_one, used, where = (
-                    ("an output", "an input", "inputs")
-                    if side == "out"
-                    else ("an input", "an output", "outputs")
-                )
-                self.warnings.append(
-                    {
-                        "code": "port_of_the_other_side",
-                        "message": f"{word!r} is {is_one} of {fn.name.value}, and this connection "
-                        f"uses it as {used}. If you mean that, add it to {where}= too.",
-                        "file": self.file_path,
-                        "line": self._line_of(fn),
-                    }
-                )
-            return as_port
-        from wfpy._action_keys import static_may_use
-        from wfpy._project_index import declared_as, declared_ports
-
-        index = self._project()
-        ref = next(str(node.get("ref", "")) for node in nodes if node["id"] == owner)
-        ports = (declared_ports(index, self.file_path, ref) if ref else None) or []
-        found = next((port for port in ports if port["attr"] == word), {"declared": ""})
-        # `declared` is empty for a direction written by a name (`direction=OUT`).
-        declared = found.get("declared", "none")
-        if not declared or (declared == "inout" and found.get("stated")):
-            return True
-        of = declared_as(index, self.file_path, ref)
-        if not as_port or of is None:
-            return False
-        if of[0] == "workflow":
-            return self._may_join(of[1].file, of[1].name, word, side)
-        if declared in ("in", "out"):
-            return static_may_use(index, of[1], of[0], ports, word, side)
-        where = f"{found['owner']}.Ports.{word}"
-        self.warnings.append(
-            {
-                "code": "port_without_direction",
-                "message": port_without_direction_notice(where, None)
-                + f" This connection uses it as {'an output' if side == 'out' else 'an input'}: "
-                f'write direction="{side}", or declare one port for each side.',
-                "file": str(found["file"]),
-                "line": found["line"],
-            }
-        )
-        return True
-
-    @staticmethod
-    def _may_join(file: Path, workflow: str, word: str, side: str) -> bool:
-        """Whether `workflow` of `file` may take from its own port `word`
-        (`side` `in`) or give to it (`out`), whatever it declares: a run then
-        carries what a parent connects there. So it may where a line of it is
-        not read."""
-        try:
-            module, source, faults = load_drawable_module(str(file))
-            engine = RewriteEngine(str(file), module, source, faults)
-            graph = engine.export_workflow_graph(workflow=workflow, include_nested=False)
-        except (RewriteError, cst.ParserSyntaxError, OSError):
-            return True
-        end = "from" if side == "in" else "to"
-        return bool(graph.get("errors")) or any(
-            edge[end]["kind"] == "workflow" and edge[end]["port"] == word
-            for edge in graph["edges"]
-        )
+        return text, True
 
     def _drawn_graph(self, workflow: str | None) -> dict[str, Any]:
         """The graph this engine draws of `workflow`, without its children's."""
@@ -5128,7 +5046,12 @@ class RewriteEngine:
     ) -> list[str]:
         """The attributes that hold the port `given` of `node`, a node of
         `ref`; `written` are those the workflow's connections write."""
-        from wfpy._project_index import declared_as, declared_ports, reads_every_port
+        from wfpy._project_index import (
+            declared_as,
+            declared_ports,
+            ports_told,
+            reads_every_port,
+        )
 
         index = self._project()
         ports = (declared_ports(index, self.file_path, ref) if ref else None) or []
@@ -5149,7 +5072,14 @@ class RewriteEngine:
 
         if workflow or (ports and "control" in ports[0]):
             # A construct's port, or a workflow's, is written by its name.
-            return by_its_name() if any(p["name"] == given for p in ports) else [given]
+            if any(p["name"] == given for p in ports):
+                return by_its_name()
+            if ports_told(index, self.file_path, ref) is not None:
+                raise RewriteError(
+                    message=f"'{ref}' has no port '{given}'",
+                    diagnostic={"code": "port_not_found", "entityType": ref, "port": given},
+                )
+            return [given]
 
         def attributes(port: dict[str, Any]) -> list[str]:
             return [port["attr"], *port["aliases"]]
@@ -6420,36 +6350,6 @@ class RewriteEngine:
         _nodes, _edges, instance_to_type = self._collect_static_graph_items(body, workflow_fn=fn)
         return dict(instance_to_type)
 
-    def instance_scopes(self, *, workflow: str | None = None) -> dict[str, str]:
-        """Map each instance (node) name → its control-flow scope id in the workflow."""
-        fn, body = self._get_workflow_body(workflow)
-        nodes, _edges, _instances = self._collect_static_graph_items(body, workflow_fn=fn)
-        return {str(n["id"]): str(n.get("scope", "scope:root")) for n in nodes if n.get("id")}
-
-    def port_metadata(self, type_name: str, port_name: str) -> dict[str, str] | None:
-        """Resolve a component port's `{direction, type}` from its type's `class Ports`.
-        Returns None if the type/port cannot be found. A port with no `in` or `out`
-        direction has the side its name gives (`_parse_port_value`)."""
-        for stmt in self.module.body:
-            if not (isinstance(stmt, cst.ClassDef) and stmt.name.value == type_name):
-                continue
-            ports = next(
-                (c for c in stmt.body.body if isinstance(c, cst.ClassDef) and c.name.value == "Ports"),
-                None,
-            )
-            if ports is None:
-                return None
-            for line in ports.body.body:
-                if not isinstance(line, cst.SimpleStatementLine):
-                    continue
-                for s in line.body:
-                    if isinstance(s, cst.Assign) and any(
-                        isinstance(t.target, cst.Name) and t.target.value == port_name for t in s.targets
-                    ):
-                        return _parse_port_value(s.value, port_name, names=self._resource_names())
-            return None
-        return None
-
     def _source_positions(self) -> Any | None:
         """Resolve libcst PositionProvider metadata for self.module (node → CodeRange),
         so graph elements can carry source `location`. Best-effort; None on failure."""
@@ -6498,7 +6398,10 @@ class RewriteEngine:
         # ports an edge ends on, and the workflow's own inputs and outputs.
         elsewhere = [*self._add_static_ports(fn, nodes, edges), *refused]
         _say_sides(nodes, edges)
-        elsewhere.extend(_say_second_producers(nodes, edges, self._comes_to(fn)))
+        ends = self._static_ends(fn, nodes)
+        elsewhere.extend(
+            _say_refused_edges(nodes, _refused_edges(nodes, edges, self._comes_to(fn), ends))
+        )
         # A pair of ports connected twice is one edge, as at run time
         # (`graph.WorkflowGraph.add_connection`): no two edges of one
         # `edgeId`. The later `connect()` is said on the node above.
@@ -6738,7 +6641,6 @@ class RewriteEngine:
         whole."""
         from wfpy._agent_source import static_agent
         from wfpy._project_index import (
-            ProjectIndex,
             declared_as,
             declared_ports,
             reads_every_port,
@@ -6746,17 +6648,7 @@ class RewriteEngine:
 
         # One reading of the project for the module as it stands: a graph
         # with nested workflows of this file comes back here once for each.
-        cached = getattr(self, "_ports_index_cache", None)
-        if cached is not None and cached[0] is self.module:
-            index: ProjectIndex = cached[1]
-        else:
-            index = ProjectIndex.for_file(self.file_path)
-            # A class in a file with a syntax fault still has its ports.
-            index.repair_unparsed = True
-            # This file is read as the engine holds it, which a caller may
-            # have given and not loaded from disk.
-            index.use_text(self.file_path, self.module.code)
-            self._ports_index_cache = (self.module, index)
+        index = self._drawn_index()
         here = str(Path(self.file_path).resolve())
 
         def port(
@@ -6897,11 +6789,6 @@ class RewriteEngine:
                             },
                         }
                     )
-            # The runtime warns of two ports joined twice when the graph is
-            # built (`graph.warn_wiring_mistakes`); nothing is run here, so
-            # the graph says it on the node, in the runtime's words and at
-            # the later `connect()`.
-            notices.extend(_wiring_notices(name, edges, unknown=unknown))
             node["ports"] = ports
             if notices:
                 # A warning is no fault of the graph: the node is not
@@ -7634,7 +7521,9 @@ class RewriteEngine:
         joined_at = self.connection_written(fn, target_block, from_expr, to_expr)
         if joined_at is not None:
             raise RewriteError(
-                message=duplicate_connection_refusal(from_expr, to_expr, joined_at),
+                message=duplicate_refusal(
+                    from_expr, to_expr, lines=(joined_at,), file=self.file_path, written=False
+                ),
                 diagnostic={
                     "code": "duplicate_connection",
                     "details": {"source": from_expr, "target": to_expr, "line": joined_at},
@@ -7663,10 +7552,10 @@ class RewriteEngine:
         if not self._binds("connect", fn):
             # A file that says `wfpy.connect`, or connects nothing yet.
             self._set_module(self._ensure_import(self.module, "wfpy", ["connect"], plain=True))
-        self._refuse_second_producer(workflow, stmt, from_expr, to_expr, *before)
+        self._refuse_connection(workflow, stmt, from_expr, to_expr, *before)
         self._warn_in_doubt(workflow, stmt, ends, "Connected")
 
-    def _refuse_second_producer(
+    def _refuse_connection(
         self,
         workflow: str | None,
         stmt: cst.CSTNode,
@@ -7676,60 +7565,152 @@ class RewriteEngine:
         drawn: dict[str, Any],
     ) -> None:
         """Refuse the `connect()` this op wrote at `stmt`, and put `module`
-        back, where the port it goes into has a producer: the workflow would
-        not start (`graph.refuse_second_producer`). Read from the graph the
-        edit leaves, so that whatever name an end is written by it is the
-        port of the node it names there; `drawn` is the graph before it,
-        which has the line of the other `connect()` as the file has it."""
+        back, where the workflow would not start for it
+        (`graph.refused_connections`). Read from the graph the edit leaves, so
+        that whatever name an end is written by it is the port of the node it
+        names there; `drawn` is the graph before it, which has the line of
+        another `connect()` as the file has it."""
         fn, _body = self._get_workflow_body(workflow)
         left = self._drawn_graph(workflow)
-        edges = _known_edges(left["nodes"], left["edges"], self._comes_to(fn))
-        line = self._line_of(stmt)
-        written = next((edge for edge in edges if edge["location"]["line"] == line), None)
+        nodes, edges = left["nodes"], left["edges"]
+        ends, comes_to, at = self._static_ends(fn, nodes), self._comes_to(fn), self._line_of(stmt)
+        lines = {edge.get("edgeId"): _written_line(edge) for edge in drawn["edges"]}
+        written = next((edge for edge in edges if _written_line(edge) == at), None)
         if written is None:
             return
-        port, producer = _written_end(written["to"]), _written_end(written["from"])
-        other = next(
+        source, target = ends(written["from"], True), ends(written["to"], False)
+        self.ends_known = source.known and target.known
+        refused = next(
             (
-                edge
-                for edge in edges
-                if _written_end(edge["to"]) == port and _written_end(edge["from"]) != producer
+                one
+                for one in _refused_edges(
+                    nodes,
+                    # Last, wherever its line went: it is what is refused.
+                    [*(edge for edge in edges if edge is not written), written],
+                    lambda line: line == at or comes_to(line),
+                    ends,
+                    lambda edge: None if edge is written else lines.get(edge.get("edgeId")),
+                )
+                if one.edge is written
             ),
             None,
         )
-        if other is None:
+        if refused is None:
             return
-        nodes = {str(node["id"]): node for node in left["nodes"]}
-        first = _written_end(other["from"])
-        joined_at = next(
-            (
-                edge["location"]["line"]
-                for edge in drawn["edges"]
-                if edge.get("edgeId") == other.get("edgeId") and edge.get("location")
-            ),
-            None,
-        )
+        details: dict[str, Any] = {"source": from_expr, "target": to_expr}
+        if refused.other is not None:
+            details["producer"] = _written_end(refused.other["from"])
+            details["line"] = lines.get(refused.other.get("edgeId"))
+        elif refused.code in (WRONG_SOURCE, WRONG_TARGET):
+            details["endpoint"] = from_expr if refused.code == WRONG_SOURCE else to_expr
+        elif refused.code == CROSS_SCOPE:
+            scope_of = {str(node.get("id")): node.get("scope") for node in nodes}
+            details["sourceScope"] = scope_of[written["from"]["nodeId"]]
+            details["targetScope"] = scope_of[written["to"]["nodeId"]]
+        elif refused.code == TYPE_MISMATCH:
+            details["sourceType"] = source.type.text
+            details["targetType"] = target.type.text
+            if source.ext and target.ext:
+                details["sourceExt"], details["targetExt"] = source.ext, target.ext
         self._set_module(module)
         raise RewriteError(
-            message=second_producer_refusal(
-                port,
-                first,
-                producer,
-                _is_port_of(written["to"], nodes.get(str(written["to"].get("nodeId")), {})),
-                branches=_from_two_branches(nodes, other["from"], written["from"]),
-                lines=(joined_at,),
-                file=self.file_path,
-            ),
-            diagnostic={
-                "code": SECOND_PRODUCER,
-                "details": {
-                    "source": from_expr,
-                    "target": to_expr,
-                    "producer": first,
-                    "line": joined_at,
-                },
-            },
+            message=refused.message, diagnostic={"code": refused.code, "details": details}
         )
+
+    def _drawn_index(self) -> Any:
+        """The project's files as a drawing reads them, this one as the engine
+        holds it: one reading for the module as it stands."""
+        from wfpy._project_index import ProjectIndex
+
+        cached = getattr(self, "_ports_index_cache", None)
+        if cached is None or cached[0] is not self.module:
+            index = ProjectIndex.for_file(self.file_path)
+            # A class in a file with a syntax fault still has its ports.
+            index.repair_unparsed = True
+            # This file is read as the engine holds it, which a caller may
+            # have given and not loaded from disk.
+            index.use_text(self.file_path, self.module.code)
+            cached = self._ports_index_cache = (self.module, index)
+        return cached[1]
+
+    def _static_ends(
+        self, fn: cst.FunctionDef, nodes: list[dict[str, Any]]
+    ) -> Callable[[dict[str, Any], bool], End]:
+        """What the source declares of an end of an edge among `nodes`, asked
+        with the end and whether it is the source, as a run has it of the port
+        (`graph._end`). An end it does not wholly tell says nothing: a class or
+        a workflow not followed or not read to its end, a name bound to nodes
+        of two classes, a direction written by a name."""
+        from wfpy._project_index import ports_told
+
+        index = self._drawn_index()
+        by_id: dict[str, list[dict[str, Any]]] = {}
+        for node in nodes:
+            by_id.setdefault(str(node.get("id", "")), []).append(node)
+        bound = self._names_the_workflow_binds(fn, index.tree(Path(self.file_path).resolve()))
+        withheld = _named_unknown(nodes)
+        told: dict[str, tuple[str, list[PortOf]] | None] = {}
+        own = self._own_ports(fn, index, bound)
+
+        def ports_of(ref: str) -> tuple[str, list[PortOf]] | None:
+            if ref not in told:
+                here = not ref or ref.split("(")[0].split(".")[0].strip() in bound
+                told[ref] = None if here else ports_told(index, self.file_path, ref)
+            return told[ref]
+
+        def end(written: dict[str, Any], giving: bool) -> End:
+            port = str(written.get("port", ""))
+            if written.get("kind") == "workflow":
+                if own is None:
+                    return End(_written_end(written), THE_WORKFLOW)
+                return end_of_workflow(port, giving, *own)
+            of = str(written.get("nodeId", ""))
+            held = by_id.get(of, [])
+            of_class = {str(node.get("ref", "")) for node in held}
+            found = ports_of(of_class.pop()) if len(of_class) == 1 else None
+            if of in withheld:
+                return End(f"{of}.{port}", of)
+            scopes: tuple[str, ...] = ()
+            if len(held) == 1:
+                _node, blocks = self._blocks_of.get(id(held[0]), (None, None))
+                scopes = ("scope:root", *blocks) if blocks is not None else ()
+            if found is None:
+                return End(f"{of}.{port}", of, scopes=scopes)
+            kind, ports = found
+            if kind in ("if", "loop"):
+                return end_of_control(f"{of}.{port}", of, port, kind, scopes)
+            return end_of_node(of, port, giving, ports, scopes)
+
+        return end
+
+    def _own_ports(
+        self, fn: cst.FunctionDef, index: Any, bound: set[str]
+    ) -> tuple[dict[str, tuple[Form, str]], dict[str, tuple[Form, str]]] | None:
+        """The inputs and the outputs `fn`'s decorator declares, each its type
+        and its extension; None where it writes them in a way this does not follow
+        (`inputs=INPUTS`, `**shared`)."""
+        found = self._workflow_decorator(fn)
+        sides: list[dict[str, tuple[Form, str]]] = [{}, {}]
+        if found is None or not isinstance(found[1].decorator, cst.Call):
+            return sides[0], sides[1]
+        for arg in found[1].decorator.args:
+            if arg.keyword is None and arg.star:
+                return None
+            if arg.keyword is None or arg.keyword.value not in ("inputs", "outputs"):
+                continue
+            side = sides[arg.keyword.value == "outputs"]
+            if not isinstance(arg.value, cst.Dict):
+                return None
+            for element in arg.value.elements:
+                name = _string_value(element.key) if isinstance(element, cst.DictElement) else None
+                if name is None:
+                    return None
+                written = _expr_to_code(element.value)
+                side[name] = (
+                    type_written(index, self.file_path, written, bound),
+                    type_ext(written.strip(), self._resource_names()) or "",
+                )
+        return sides[0], sides[1]
 
     def connection_written(
         self,
@@ -7743,9 +7724,8 @@ class RewriteEngine:
         workflow joins the same two ports when each node it names is bound
         once in the workflow; a name bound more than once (in two branches,
         or again further down) may be another node in another place, so only
-        a `connect()` of `block`, where the new one goes, is taken then. The
-        runtime would keep the first and warn of the second
-        (`graph.duplicate_connection_notice`)."""
+        a `connect()` of `block`, where the new one goes, is taken then. A run
+        refuses the second (`graph.refused_connections`)."""
         from_expr, to_expr = plain_end_text(from_expr), plain_end_text(to_expr)
         bound: dict[str, int] = {}
 
@@ -7894,7 +7874,7 @@ class RewriteEngine:
                     raise RewriteError(
                         message="Edge not found", diagnostic={"code": "edge_not_found"}
                     )
-                return self.end_given(text, side, workflow)[0], (False,)
+                return self.end_given(text, side)[0], (False,)
             return text, (False, True)
         if port is not None:
             return self._port_expr_from_spec(port), (True,)
