@@ -125,6 +125,31 @@ download that follows it has no second `start`. `end` says `downloaded` false
 where the check was all there was to do, and its `restarted` has what the check
 found too. `needed` and `list --check` write the lines of a check on stderr.
 
+## Where a token goes
+
+wfpy sends a token or a key of the person's environment only where the person
+paired it with that server:
+
+- in their own connectors file, `~/.config/wfpy/connectors.toml`, kept outside
+  the project: the variable (`token_env`, or `api_key_env` for a server's
+  model) and what says where it goes, in the same table (`engine`, `host` or
+  `endpoint`), with the `env` their own `[hosts.*]` table gives the host;
+- or by a pair of wfpy's own, which a project's file may name: `HF_TOKEN` for
+  `https://huggingface.co`, a provider's variable for that provider's address.
+
+A project's file that names another variable, another server, or a proxy or a
+certificate file for its host, gets none. wfpy asks nothing of the server,
+downloads nothing, and says which lines the person adds to allow it. What is
+here already runs.
+
+**What this does not hold back is the project's own code.** The `python` of its
+`[hosts.*]` tables, whatever else their `env` sets, its engines and its
+workflows run with the person's whole environment, tokens included, and wfpy
+does not shut them in. A host's `python` runs at every command that starts a
+host: `wfpy run`, `wfpy models pull`, `needed`, `list --check`, `inspect` and
+`search`, and `wfpy engines check`. Use none of them in a project you do not
+trust.
+
 ## `wfpy models pull NAME --json-lines`
 
 Every line on stdout is one JSON object; nothing else is written there.
@@ -379,16 +404,12 @@ at 0 and at 1 alike. A Ctrl-C ends the command as it ends `list --check`.
 - `fix`: what to do as a list of lines, where wfpy downloads nothing whatever
   allows it; `pull` is null then and `mayDownload` not allowed,
   `--allow-model-download` included. In one case the table names a token
-  (`token_env`) that wfpy sends to no one, since only the person's own file may
-  say so: for a model or a LoRA of the hub, a project's file names a variable
-  that is not the hub's own (`HF_TOKEN`), or its host gives the hub another
-  address (docs/proposals/generation-agents.md, Trust and safety); for files an
-  engine lists, a project's file names the variable, or the engine, which says
-  which server gets it, is the project's own and not one the user has
-  (docs/proposals/engines.md, Trust and safety). The hub is asked nothing then,
-  `--sizes` included. In the other case, of files an engine lists, the host's
-  environment says to use no network (`HF_HUB_OFFLINE`). `list --check` has it
-  too.
+  (`token_env`) that wfpy does not send, since the person's own file does not
+  pair it with where it would go (see Where a token goes). No server is asked
+  anything then, `--sizes` included. In the other case, of files an engine
+  lists, the host's environment says to use no network (`HF_HUB_OFFLINE`).
+  `list --check` has it too, for the key of a server's model (`no-key`) as
+  well.
 - `referenceFrom`: the agents that give the model a reference image (a
   video agent with an image input).
 - `refusedAtLoad`: what the model's load would refuse before reading any
@@ -636,9 +657,10 @@ environment, and none without it; a token in `HF_TOKEN` or the hub's own
 login (`hf auth login`) is never sent by itself, for a pull, a run or
 `inspect`. The lines `inspect` proposes then name that variable as
 `token_env`, so that what `inspect` could read, a pull can fetch: the hub's own
-variable in `table`, any other in `tokenTable`. No token goes to another
-address that the project gives the hub (`HF_ENDPOINT`): that is an `Error:`
-line, with the lines for the person's own file.
+variable in `table`, any other in `tokenTable`. Where the project's host sends
+what is asked of the hub elsewhere, or by a proxy of its own, no token goes and
+nothing is asked: that is an `Error:` line, with the lines for the person's own
+file (see Where a token goes).
 `--variant` names a variant of the repository's weights: one it has not is
 an `Error:` line, and no table names it.
 

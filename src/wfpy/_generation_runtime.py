@@ -36,6 +36,7 @@ if TYPE_CHECKING:
     from wfpy import connectors
     from wfpy._engines import Ask, Engine
     from wfpy._model_host_client import HostSpec
+    from wfpy._secret_pairs import HeldBack
     from wfpy.connectors import LoraTable, ModelTable
 
 #: The transports that run a generation model: ``local``, on a model host of
@@ -1585,12 +1586,15 @@ def listed_files(table: ModelTable) -> dict[str, Any]:
     return files
 
 
-def _download_said(table: ModelTable | LoraTable, host: Any, download: bool) -> dict[str, Any]:
+def _download_said(
+    table: ModelTable | LoraTable, host: Any, download: bool, **of: Any
+) -> dict[str, Any]:
     """What every request that may download says of it: whether it may, the
     variable of the token and, for the files an engine lists, the one server
     the token is for. A token that may not go there is not named, and
-    nothing is downloaded without it (`token_fault`)."""
-    if token_fault(table, host):
+    nothing is downloaded without it (`token_held_back`, which takes
+    ``of``)."""
+    if token_held_back(table, host, **of):
         return {"download": False, "tokenEnv": None}
     engine = getattr(table, "runs_on", None)
     origin = engine.data["token_origin"] if engine is not None else None
@@ -1601,124 +1605,47 @@ def _download_said(table: ModelTable | LoraTable, host: Any, download: bool) -> 
     }
 
 
-def fetch_fault(table: ModelTable, env: Any) -> list[str]:
+def fetch_fault(table: ModelTable, host: Any) -> list[str]:
     """Why wfpy fetches none of the files the table's engine lists, whatever
     lets it download, and what to do, a line each: its token may not be sent
-    (`token_fault`), or the environment of its host (``env``, of the host's
-    table) says to use no network."""
+    (`token_held_back`), or the environment of its host says to use no
+    network."""
     from wfpy._model_host import no_network_said
 
-    offline = no_network_said({**os.environ, **dict(env)})
-    # The engine says the server of its files, not its host (`token_fault`).
-    return token_fault(table, None) or ([offline] if offline else [])
+    held = token_held_back(table, host)
+    offline = no_network_said({**os.environ, **dict(host.env)})
+    return held.lines(not_downloaded(table)) if held else [offline] if offline else []
 
 
-def token_fault(table: ModelTable | LoraTable, host: Any) -> list[str]:
-    """Why the token a table's ``token_env`` names is not sent, and what to
-    do, a line each; [] where it may go. Which of the user's variables is
-    sent, and who gets it, are theirs to say (``connectors.UsersFile``): a
-    project's file can name any variable of theirs, and any server. For the
-    files an engine lists, the server is the engine's (``token_origin``), and
-    theirs where they installed it or their own file names its folder. For the
-    hub's it is the hub, at the address ``host`` gives it (`hub_address`), and
-    a project may name one thing, the hub's own variable for the hub's own
-    address, as ``http-media`` sends a provider its own key
-    (``_http_media_runtime.key_fault``)."""
-    from wfpy import connectors
+def token_held_back(table: ModelTable | LoraTable, host: Any, **of: Any) -> HeldBack | None:
+    """Why the token a table's ``token_env`` names may not be sent by
+    ``host``, or None (`_secret_pairs.held_back`; ``of``, as
+    `_secret_pairs.token` takes it)."""
+    from wfpy import _secret_pairs
 
-    engine, users = getattr(table, "runs_on", None), table.users
-    if users is None or not table.token_env:
-        return []
-    named = users.gave(table.token_env_file)
-    if engine is not None:
-        server = engine.data["token_origin"]
-        known = engine.source not in ("project", "user") or users.names_engine(engine.folder)
-    else:
-        named = named or table.token_env in connectors.HUB_TOKENS
-        server = hub_address(host) or connectors.HUB
-        known = server == connectors.HUB or users.names_hub(host.name, server)
-    if named and known:
-        return []
-    said = f"wfpy sent your token ({table.token_env}) to no one, and downloaded nothing."
-    wanted: list[tuple[str, str, str]] = []
-    if not named and str(users.path) != table.token_env_file:
-        said += (
-            f" This project names that variable, in {_home_path(Path(str(table.token_env_file)))}, "
-            f"to be sent to {json.dumps(server)[1:-1]}, and only your own settings may say "
-            "which of your variables is sent."
-        )
-        kind = "loras" if isinstance(table, connectors.LoraTable) else "models"
-        wanted.append((kind, table.name, f'token_env = "{table.token_env}"'))
-    if engine is None and not known:
-        why, line = server_said(host, server)
-        said += why
-        wanted.append(line)
-    elif engine is not None and not known:
-        said += (
-            f" The engine '{engine.name}' says which server gets it, and "
-            + ("your settings name its folder by a link in this project, which the project can "
-               "turn to another folder."
-               if engine.source == "user"
-               else "that engine belongs to this project and not to you.")
-        )  # fmt: skip
-        path = json.dumps(engine.folder, ensure_ascii=False)
-        wanted.append(("engines", engine.name, f"path = {path}"))
-    return [said, *_own_lines(users, wanted)]
+    return _secret_pairs.held_back(_secret_pairs.token(table, host, **of))
 
 
-def hub_address(host: Any) -> str | None:
-    """The other address a host's table gives the hub (``HF_ENDPOINT``), or
-    None. One of the process's own environment is the person's already."""
-    from wfpy import connectors
+def not_downloaded(table: ModelTable | LoraTable) -> str:
+    """What a refusal to send a token says first."""
+    from wfpy._secret_pairs import shown
+    from wfpy.connectors import LoraTable
 
-    for name, value in host.env:
-        # In any case of letters: a child process on Windows reads them so.
-        if name.upper() == "HF_ENDPOINT" and value.rstrip("/") != connectors.HUB:
-            return str(value)
-    return None
+    what = "LoRA" if isinstance(table, LoraTable) else "model"
+    return f"The {what} '{shown(table.name)}' was not downloaded"
 
 
-def server_said(host: Any, address: str) -> tuple[str, tuple[str, str, str]]:
-    """Why no token goes to the address a project gives the hub, and the
-    setting of the person's own file that lets it (`_own_lines`)."""
-    # A project's text on its way to a terminal: escaped.
-    said, name = json.dumps(address), json.dumps(host.name)[1:-1]
-    return (
-        f" This project sends what it asks of Hugging Face to {said[1:-1]}, and only your own "
-        "settings may say which server gets your token. What they say counts for every project "
-        f"that uses the host '{name}'.",
-        ("hosts", host.name, f"HF_ENDPOINT = {said}"),
-    )
+def _never_fetched(request: dict[str, Any], host: Any) -> str:
+    """Why the model or the LoRA of a ``pull`` or a ``load`` is not here,
+    where the cache of ``host`` has nothing of it, or empty: what wfpy can
+    tell with no host, so that none is started for one whose token is held
+    back."""
+    from wfpy import _model_host
 
-
-def _own_lines(users: Any, wanted: list[tuple[str, str, str]]) -> list[str]:
-    """What to write in the person's own file, a line each: ``wanted`` is
-    each kind of table, its name and its line (a host's, one of its ``env``)."""
-    from wfpy import connectors
-
-    file, fix = _home_path(users.path), []
-    if users.inside:
-        fix.append(
-            f"Your own settings, {file}, are inside this project, which could have written them, "
-            "so they do not count. Keep them outside every project: the variable "
-            "XDG_CONFIG_HOME names the folder that holds wfpy/connectors.toml."
-        )
-    new: list[str] = []
-    for kind, name, line in wanted:
-        head = f"[{kind}.{name if _BARE_KEY.fullmatch(name) else json.dumps(name)}]"
-        there = connectors._read_kind(users.path, kind).get(name)
-        if kind == "hosts" and not (there and "env" in there):
-            line = f"env = {{ {line} }}"
-        elif kind == "hosts":
-            head = f"{head}, in its env,"
-        if there is not None:
-            fix += [f"If you trust this, set this line in the table {head} of {file}:", f"  {line}"]
-        else:
-            new += [f"  {head}", f"  {line}"]
-    if new:
-        count = {2: "two", 4: "four"}[len(new)]
-        fix += [f"If you trust this, add these {count} lines to {file}:", *new]
-    return fix
+    if Path(str(request.get("model"))).is_absolute():
+        return ""  # a folder, loaded where it is
+    cache = _model_host.hub_cache_of({**os.environ, **dict(host.env)})
+    return _model_host.never_fetched(cache, request)
 
 
 class LocalModels:
@@ -2157,6 +2084,7 @@ def invoke_generation(
 
         from wfpy._model_host_client import REGISTRY, generate
 
+        _refuse_what_is_held_back(instance, table, loras, resolved.host)
         generations = plan_options.get("_wf_generations")
         progress = stages = Progress(
             instance, name, plan_options.get("_wf_event_publish"), generations
@@ -2198,7 +2126,9 @@ def invoke_generation(
                     "model": _lora_id(lora),
                     "revision": lora.revision,
                     "weightName": lora.weight_name,
-                    **_download_said(lora, resolved.host, bool(lora.download or allowed)),
+                    **_download_said(
+                        lora, resolved.host, bool(lora.download or allowed), within=table
+                    ),
                 }
                 for lora, _ in loras
             ]
@@ -2407,6 +2337,9 @@ def invoke_generation(
         # whole or in part, in the run's folders: by now its host has ended it,
         # or is dead.
         _remove_outputs(outputs)
+        if isinstance(exc.__cause__, Told):
+            # Said whole where it was refused (`_refuse_what_is_held_back`).
+            return "", [], exc, debug_meta
         # An engine that looks for its files itself says what is not here, and
         # what to do; wfpy's own fake one, told to fail so, plays a model of
         # the hub.
@@ -2417,7 +2350,7 @@ def invoke_generation(
             source = plan_options.get("source_path")
             lora = getattr(exc, "lora", None)
             if lora:
-                error = _lora_not_cached(exc, instance, str(lora), resolved.host, source)
+                error = _lora_not_cached(exc, instance, str(lora), resolved.host, source, table)
             else:
                 error = _not_cached(exc, instance, table, revision, resolved.host, source)
             return "", [], error, debug_meta
@@ -3003,13 +2936,42 @@ def _home_path(path: Path) -> str:
         return str(path)
 
 
-def _no_token_sent(exc: Exception, instance: str, what: str, fault: list[str]) -> Exception:
-    """A model or a LoRA whose token this run may send to no one."""
-    from wfpy._model_host_client import ModelHostError
+def _refuse_what_is_held_back(
+    instance: str, table: ModelTable, loras: list[tuple[LoraTable, float]], host: Any
+) -> None:
+    """Refuse a firing whose model or LoRA is not here and whose token may
+    not be sent, before its host is started: what a run's check refuses
+    before the run. One whose cache has something of it is its host's to
+    look at, which is given no token."""
+    held = token_held_back(table, host)
+    if held is not None:
+        if table.runs_on is not None:
+            found = on_disk(table, host)
+            here = found is None or found["state"] != "not-cached"
+        else:
+            here = not _never_fetched({"model": _model_id(table)}, host)
+        if not here:
+            raise _no_token_sent(held, instance, table)
+    for lora, _ in loras:
+        held = token_held_back(lora, host, within=table)
+        if held is not None and _never_fetched({"model": _lora_id(lora)}, host):
+            raise _no_token_sent(held, instance, lora)
 
-    said = "\n  ".join([f"{instance}: the {what} is not on this machine: {exc}", *fault])
-    refused = ModelHostError("not-cached", said)
-    refused.__cause__ = exc
+
+def _no_token_sent(
+    held: HeldBack, instance: str, table: Any, exc: Exception | None = None
+) -> Exception:
+    """A model or a LoRA that a firing needs and whose token may not go."""
+    from wfpy._model_host_client import ModelHostError
+    from wfpy._secret_pairs import shown
+    from wfpy.connectors import LoraTable
+
+    what = "LoRA" if isinstance(table, LoraTable) else "model"
+    told = held.told(
+        f"Agent '{instance}' needs the {what} '{shown(table.name)}', which was not downloaded"
+    )
+    refused = ModelHostError("not-cached", str(told))
+    refused.__cause__ = exc or told
     return refused
 
 
@@ -3022,9 +2984,9 @@ def _not_cached(
 
     model_id = _model_id(table)
     listed = bool(listed_files(table))
-    fault = token_fault(table, host)
-    if fault:
-        return _no_token_sent(exc, instance, f"model '{table.name}'", fault)
+    held = token_held_back(table, host)
+    if held:
+        return _no_token_sent(held, instance, table, exc)
     at = f" at {str(revision)[:7]}" if revision else ""
     # The name resolves as the agent's model= does: the table, or the hub id.
     pull = f"wfpy models pull {table.name}"
@@ -3047,15 +3009,17 @@ def _not_cached(
     return error
 
 
-def _lora_not_cached(exc: Exception, instance: str, name: str, host: Any, source: Any) -> Exception:
+def _lora_not_cached(
+    exc: Exception, instance: str, name: str, host: Any, source: Any, within: ModelTable
+) -> Exception:
     """A LoRA this run may not download, with the three ways to allow it."""
     from wfpy import connectors
     from wfpy._model_host_client import ModelHostError
 
     table = connectors.load_loras(source).get(name)
-    fault = token_fault(table, host) if table is not None else []
-    if fault:
-        return _no_token_sent(exc, instance, f"LoRA '{name}'", fault)
+    held = token_held_back(table, host, within=within) if table is not None else None
+    if held:
+        return _no_token_sent(held, instance, table, exc)
     key = name if _BARE_KEY.fullmatch(name) else json.dumps(name)
     on_host = "" if host.name == "default" else f" --host {host.name}"
     workflow = _shown_path(str(source)) if source else "<workflow>.py"
@@ -3092,10 +3056,10 @@ def _store_of(table: ModelTable, env: Any) -> Any:
     return _listed_files.Listed(table.engine, _model_id(table), listed_files(table), cache)
 
 
-def on_disk(table: ModelTable, env: Any) -> dict[str, Any] | None:
+def on_disk(table: ModelTable, host: Any) -> dict[str, Any] | None:
     """Whether a model of an engine of a folder is on this machine, read from
-    the disk with no host (``env``, of its table) and none of the engine's
-    code: the fields of ``wfpy models list --check`` (``state``, ``ready``,
+    the disk, its ``host`` not started, and none of the engine's code
+    asked: the fields of ``wfpy models list --check`` (``state``, ``ready``,
     ``cached``, ``reason``), the files' count and bytes, ``unfinished`` where a
     download of it kept a part of a file, and ``fix`` (what to do, a line each)
     where nothing lets wfpy fetch it (`fetch_fault`). Files placed by hand that
@@ -3123,7 +3087,7 @@ def on_disk(table: ModelTable, env: Any) -> dict[str, Any] | None:
             return None
         return said("unchecked", "only a run that loads the model looks for its files", None)
     try:
-        store = _store_of(table, env)
+        store = _store_of(table, host.env)
         found = store.look()
     except _listed_files.Refused as exc:
         return said("unchecked", exc.message, None)
@@ -3142,13 +3106,13 @@ def on_disk(table: ModelTable, env: Any) -> dict[str, Any] | None:
         keys = ("filesTotal", "filesHave", "bytesTotal", "bytesHave", "sizesUnknown",
                 "partialsKept", "bytesKept")  # fmt: skip
         more["unfinished"] = {key: found[key] for key in keys}
-    fault = fetch_fault(table, env)
+    fault = fetch_fault(table, host)
     if fault:
         more["fix"] = fault
     return said("not-cached", listed_missing(found), False, **more)
 
 
-def _listed_pull(table: ModelTable, download: bool) -> dict[str, Any]:
+def _listed_pull(table: ModelTable, host: Any, download: bool) -> dict[str, Any]:
     """The ``pull`` of a model whose files its engine lists: those placed by
     hand are read for their hash, whatever ``download`` says."""
     assert table.runs_on is not None
@@ -3157,7 +3121,7 @@ def _listed_pull(table: ModelTable, download: bool) -> dict[str, Any]:
         "engine": table.runs_on.host_said(_model_id(table)),
         "name": table.name,
         "model": _model_id(table),
-        **_download_said(table, None, download),
+        **_download_said(table, host, download),
     }
 
 
@@ -3174,7 +3138,7 @@ def check_placed(
     started, _ = REGISTRY.host_for(host, generations)
     try:
         reply: dict[str, Any] = pull(
-            started, _listed_pull(table, False), on_event=lines.event, generations=generations
+            started, _listed_pull(table, host, False), on_event=lines.event, generations=generations
         )
     finally:
         lines.close()
@@ -3195,16 +3159,15 @@ def _discard_listed(table: ModelTable, env: Any) -> dict[str, Any]:
 
 
 def _not_pulled(
-    what: str, reply: dict[str, Any], fault: list[str], asked: bool
+    table: ModelTable | LoraTable, reply: dict[str, Any], held: HeldBack | None, asked: bool
 ) -> dict[str, Any]:
-    """Refuse a pull (``asked``) whose token may go to no one, of what is not
+    """Refuse a pull (``asked``) whose token may not be sent, of what is not
     here; a check (``wfpy models list --check``) says what to do in ``fix``."""
-    if not fault or reply.get("cached"):
+    if held is None or reply.get("cached"):
         return {}
     if asked:
-        reason = f": {reply['reason']}" if reply.get("reason") else "."
-        raise ValueError("\n  ".join([f"the {what} is not on this machine{reason}", *fault]))
-    return {"fix": fault}
+        raise held.told(not_downloaded(table))
+    return {"fix": held.lines(not_downloaded(table))}
 
 
 def _pull_request(
@@ -3264,7 +3227,7 @@ def pull_model(
             )
         if discard:
             return {**_discard_listed(table, resolved.host.env), "engine": table.engine}
-        found = on_disk(table, resolved.host.env)
+        found = on_disk(table, resolved.host)
         assert found is not None
         if found["ready"]:
             return {"cached": True, "engine": table.engine, "downloaded": False, "listed": True,
@@ -3273,9 +3236,12 @@ def pull_model(
         if found["state"] == "unchecked" and "placed" not in found:
             raise ValueError(str(found["reason"]))
         if found.get("fix"):
+            held = token_held_back(table, resolved.host)
+            if held:
+                raise held.told(not_downloaded(table))
             why = f"the model '{name}' is not on this machine: {found['reason']}"
             raise ValueError("\n  ".join([why, *found["fix"]]))
-        ours = _listed_pull(table, download)
+        ours = _listed_pull(table, resolved.host, download)
     model_id = _model_id(table)
     if Path(model_id).is_absolute() and (download or discard or not asks):
         raise ValueError(
@@ -3294,32 +3260,32 @@ def pull_model(
             said(event)
 
     generations = Generations()
-    REGISTRY.run_started()
-    try:
-        host, _ = REGISTRY.host_for(resolved.host, generations)
-        reply = pull(
-            host,
-            ours
-            or {
-                **_pull_request(table, resolved.host, revision, download and not discard),
-                **(asks or {}),
-                # ``--discard``: what an unfinished download kept removed
-                **({"discard": True} if discard else {}),
-            },
-            on_event=on_event,
-            generations=generations,
-        )
-    finally:
-        REGISTRY.run_finished()
-    fault = token_fault(table, resolved.host)
+    held = token_held_back(table, resolved.host)
+    request = ours or {
+        **_pull_request(table, resolved.host, revision, download and not discard),
+        **(asks or {}),
+        # ``--discard``: what an unfinished download kept removed
+        **({"discard": True} if discard else {}),
+    }
+    never = "" if held is None or ours or discard else _never_fetched(request, resolved.host)
+    if never:
+        reply = {"cached": False, "reason": never}
+    else:
+        REGISTRY.run_started()
+        try:
+            host, _ = REGISTRY.host_for(resolved.host, generations)
+            reply = pull(host, request, on_event=on_event, generations=generations)
+        finally:
+            REGISTRY.run_finished()
     if ours is not None and not reply.get("cached"):
         # Files placed by hand that are not the listed ones, where nothing
         # may be downloaded in their place.
-        why = f"the model '{name}' is not on this machine: {reply.get('reason')}"
-        raise ValueError("\n  ".join([why, *fault]))
+        if held:
+            raise held.told(not_downloaded(table))
+        raise ValueError(f"the model '{name}' is not on this machine: {reply.get('reason')}")
     return {
         **reply,
-        **_not_pulled(f"model '{name}'", reply, fault, download and not discard),
+        **_not_pulled(table, reply, held, download and not discard),
         "engine": table.engine,
         "host": resolved.host.name,
         **({"listed": True} if ours is not None else {}),
@@ -3385,6 +3351,7 @@ def pull_lora(
             "not pulled"
         )
     spec = _host_spec(lora_host(workspace, host))
+    held = token_held_back(table, spec, chosen=host is not None)
     on_event = progress or _DownloadLines("", table, spec.name, lora=True, say_line=say).event
     if watch is not None:
         said = on_event
@@ -3401,20 +3368,22 @@ def pull_lora(
         "model": lora_id,
         "revision": revision or table.revision,
         "weightName": table.weight_name,
-        **_download_said(table, spec, download and not discard),
+        **_download_said(table, spec, download and not discard, chosen=host is not None),
         # ``--discard``: what an unfinished download kept removed
         **({"discard": True} if discard else {}),
     }
     generations = Generations()
-    REGISTRY.run_started()
-    try:
-        started, _ = REGISTRY.host_for(spec, generations)
-        reply = pull(started, request, on_event=on_event, generations=generations)
-    finally:
-        REGISTRY.run_finished()
-    no = _not_pulled(
-        f"LoRA '{name}'", reply, token_fault(table, spec), download and not discard
-    )
+    never = "" if held is None or discard else _never_fetched(request, spec)
+    if never:
+        reply = {"cached": False, "reason": never}
+    else:
+        REGISTRY.run_started()
+        try:
+            started, _ = REGISTRY.host_for(spec, generations)
+            reply = pull(started, request, on_event=on_event, generations=generations)
+        finally:
+            REGISTRY.run_finished()
+    no = _not_pulled(table, reply, held, download and not discard)
     return {**reply, **no, "engine": "diffusers", "host": spec.name}
 
 

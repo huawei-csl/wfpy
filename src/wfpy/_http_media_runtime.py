@@ -55,10 +55,11 @@ from wfpy import _generation_runtime as gen
 from wfpy._agent_text import any_form
 from wfpy._generation_progress import Progress
 from wfpy._stdio_runtime import say
-from wfpy.connectors import SettingRefused
+from wfpy.connectors import SettingRefused, Told
 
 if TYPE_CHECKING:
     from wfpy._http_media_client import Reply, Session
+    from wfpy._secret_pairs import HeldBack
 
 HTTP_MEDIA = "http-media"
 DEFAULT_API = "openai"
@@ -510,7 +511,6 @@ def resolve_server(spec: Any, options: dict[str, Any], plan_options: dict[str, A
     ``SettingRefused``: wfpy's message to the person, which the firing's
     error keeps (`invoke`), said by ``wfpy run`` in one line."""
     from wfpy import connectors
-    from wfpy._agent_tools_runtime import _API_KEY_ENV
 
     name = str(spec.model or "").strip()
     table = connectors.load_models(plan_options.get("source_path")).get(name)
@@ -528,15 +528,15 @@ def resolve_server(spec: Any, options: dict[str, Any], plan_options: dict[str, A
         provider, model = name.split("/", 1)
     default = MEDIA_PROVIDER_DEFAULTS.get(provider or "", {})
     endpoint = str(spec.endpoint or "").strip() or (table.endpoint if table else None)
-    # Where the endpoint in force comes from, when it is not the table's
-    # (`key_fault`); a provider's default endpoint is wfpy's own.
+    # Who gives the endpoint in force, when it is not the table (`key_held_back`).
     endpoint_by: str | None = None
-    providers_own = not endpoint and bool(default.get("endpoint"))
     if str(spec.endpoint or "").strip():
         source = plan_options.get("source_path")
-        endpoint_by = "the agent's own endpoint=" + (
+        endpoint_by = "the agent's own endpoint= says" + (
             f" (in the workflow's code, run from {source})" if source else ""
         )
+    elif not endpoint:
+        endpoint_by = f"the agent's own provider={provider!r} says"
     endpoint = (endpoint or default.get("endpoint") or "").rstrip("/")
     if not endpoint:
         raise connectors.SettingRefused(
@@ -557,9 +557,14 @@ def resolve_server(spec: Any, options: dict[str, Any], plan_options: dict[str, A
         raise connectors.SettingRefused(f"api {api!r} is none of {', '.join(DIALECTS)}")
     key, key_env = "", None
     if table is not None and table.api_key_env:
-        fault = None if providers_own else key_fault(table, endpoint_by, endpoint)
-        if fault:
-            raise connectors.SettingRefused(fault)
+        held = key_held_back(table, endpoint, endpoint_by)
+        if held:
+            instance = plan_options.get("_wf_instance_path")
+            raise held.told(
+                f"Agent '{instance}' did not ask the model '{name}'"
+                if instance
+                else f"The model '{name}' was not asked"
+            )
         key_env = table.api_key_env
         key = os.environ.get(key_env, "")
         if not key:
@@ -570,12 +575,12 @@ def resolve_server(spec: Any, options: dict[str, Any], plan_options: dict[str, A
     elif provider and default and _origin_of(endpoint) == _origin_of(default["endpoint"]):
         # A provider's key goes to the provider's own server only: an
         # endpoint= elsewhere gets a key from a table's api_key_env.
-        for variable in _API_KEY_ENV.get(provider, [f"{provider.upper()}_API_KEY"]):
+        for variable in _key_variables(provider):
             if os.environ.get(variable):
                 key, key_env = os.environ[variable], variable
                 break
         else:
-            names = " or ".join(_API_KEY_ENV.get(provider, [f"{provider.upper()}_API_KEY"]))
+            names = " or ".join(_key_variables(provider))
             raise connectors.SettingRefused(
                 f"{default['endpoint']} needs a key, and {names} is not set"
             )
@@ -590,32 +595,27 @@ def resolve_server(spec: Any, options: dict[str, Any], plan_options: dict[str, A
     )
 
 
-def key_fault(table: Any, endpoint_by: str | None, endpoint: str | None = None) -> str | None:
-    """Why the key a ``[models.*]`` table's ``api_key_env`` names is not
-    sent to the endpoint in force, or None (docs/proposals/generation-
-    agents.md, Endpoint, key and model). A key the user's file names goes
-    only to an endpoint the user's file names: a project's file, or a
-    project's code, cannot point the user's key at another server by
-    setting the endpoint alone. A key the workspace's file names is the
-    project's own choice, and goes to the endpoint in force wherever it
-    comes from. ``endpoint_by`` says where the endpoint in force comes from
-    when it is not the table's (None: the table's)."""
-    user = table.user_file
-    if table.api_key_env_file is None or table.api_key_env_file != user:
-        return None
-    endpoint = endpoint or table.endpoint
-    if endpoint_by is None:
-        if table.endpoint_file == user:
-            return None
-        endpoint_by = f"set by the workspace's ({table.endpoint_file})"
-    return (
-        f"[models.{table.name}] names its key's variable {table.api_key_env} in the user's "
-        f"connectors file ({user}), and its endpoint {said_endpoint(str(endpoint))} is "
-        f"{endpoint_by}: a key the "
-        "user's file names goes only to an endpoint the user's file names, so no key is sent "
-        "and no request is made; write the endpoint in the user's table, or api_key_env in "
-        "the workspace's"
+def _key_variables(provider: str) -> list[str]:
+    """The variables that hold a provider's key."""
+    from wfpy._agent_tools_runtime import _API_KEY_ENV
+
+    return _API_KEY_ENV.get(provider, [f"{provider.upper()}_API_KEY"])
+
+
+def key_held_back(table: Any, endpoint: str, by: str | None = None) -> HeldBack | None:
+    """Why the key a ``[models.*]`` table's ``api_key_env`` names may not be
+    sent to ``endpoint``, or None: it goes where the person's own file pairs
+    the two, or where they are a provider's own (`_secret_pairs`; docs/
+    proposals/generation-agents.md, Endpoint, key and model). ``by`` says who
+    gives the endpoint when the table does not."""
+    from wfpy import _secret_pairs
+
+    providers = any(
+        table.api_key_env in _key_variables(provider)
+        and _origin_of(endpoint) == _origin_of(default["endpoint"])
+        for provider, default in MEDIA_PROVIDER_DEFAULTS.items()
     )
+    return _secret_pairs.held_back(_secret_pairs.key(table, endpoint, providers, by))
 
 
 def _origin_of(url: str) -> tuple[str, str, int]:
@@ -1247,6 +1247,10 @@ class _Said:
     def error(self, error: Exception | None) -> Exception | None:
         if error is None:
             return None
+        if isinstance(error, Told):
+            command, detail = (one and self.text(one) for one in (error.command, error.detail))
+            reason, fix = self.text(error.reason), self.text(error.fix)
+            return Told(reason, fix, command=command, detail=detail)
         said = type(error)(self.text(str(error)))
         if type(error.__cause__).__name__ == "Interrupted":
             from wfpy import _http_media_client as client
@@ -1470,7 +1474,8 @@ def _fire(
             # message to the person, about their files or the decorator.
             error_type = SettingRefused
         debug_meta.update(requests=counts["requests"], fetches=counts["fetches"])
-        error = error_type(f"{where}: {message}")
+        # A key held back is said in its own words, the agent first.
+        error = exc if isinstance(exc, Told) else error_type(f"{where}: {message}")
         if from_client and type(exc).__name__ == "Interrupted":
             # What tells the run's line a cancel by its stop from a failure.
             error.__cause__ = exc
@@ -1507,7 +1512,8 @@ def check_served(name: str, workspace: str) -> tuple[str, bool, str]:
     the server answers, takes the key, and lists the model; a server with
     no such list (404) is taken as answering. ``(state, ready, reason)``,
     the state a key of ``cli._CHECK_SAID``; the reason said by the check's
-    `_Said`."""
+    `_Said`. A key that may not be sent there is a refusal
+    (``connectors.Told``), and nothing is asked."""
     said = _Said()
     state, ready, reason = _check(said, name, workspace)
     return state, ready, said.text(reason)
@@ -1521,9 +1527,9 @@ def _check(said: _Said, name: str, workspace: str) -> tuple[str, bool, str]:
         return "unchecked", False, "the table names no endpoint: each agent's endpoint= does"
     key = ""
     if table.api_key_env:
-        fault = key_fault(table, None)
-        if fault:
-            return "no-key", False, fault
+        held = key_held_back(table, table.endpoint)
+        if held:
+            raise held.told(f"The model '{name}' was not asked")
         key = os.environ.get(table.api_key_env, "")
         if not key:
             return "no-key", False, f"{table.api_key_env} (api_key_env) is not set"

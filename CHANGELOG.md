@@ -41,18 +41,25 @@ and Claude Code a turn as well.
   downloaded.
   A token goes to the one server the engine names, and only where your own
   connectors file, kept outside the project, names its variable (`token_env`)
-  and the engine is one you installed or named there: a project can neither
-  choose which of your variables is sent nor who gets it.
-- **A project can no longer choose which of your variables is sent to the
-  Hugging Face hub, nor who gets it.** `token_env = "HF_TOKEN"` works in a
-  project's file as before, for `https://huggingface.co`. A project that named
-  another variable, or whose host sends what it asks of the hub to another
-  address (`HF_ENDPOINT`), downloads that model or LoRA only once your own
-  connectors file names the same: wfpy says which lines to add, and until then
-  sends no token and downloads nothing. What is on your machine already runs.
-  Where both files name a variable, yours is sent. `wfpy models inspect
-  --token-env` gives another variable than `HF_TOKEN` in lines for your own
-  file (`tokenTable`).
+  and the engine for that model, and the engine is one you installed or named
+  there.
+- **A token or a key of yours goes only where you paired it.** wfpy sends one
+  to a server only where your own connectors file, kept outside the project,
+  names the variable and the server for that model, or where the pair is
+  wfpy's own: `HF_TOKEN` for `https://huggingface.co`, `OPENAI_API_KEY` for
+  OpenAI's own address. This holds for a model or a LoRA of the Hugging Face
+  hub, the files an engine lists, `wfpy models inspect --token-env` and the
+  key of an `http-media` server. A project whose file names another variable
+  or another server, or whose host says where connections go or whom they
+  trust (`HF_ENDPOINT`, a proxy, a certificate file), gets none: wfpy asks
+  nothing of the server, and says which lines to add to your own file. What
+  is on your machine already runs. Where both files name a variable, yours is
+  sent. `wfpy models inspect --token-env` gives another variable than
+  `HF_TOKEN` in lines for your own file (`tokenTable`). An `HF_ENDPOINT` that
+  is empty or no web address is refused, with the line to write. This is what
+  wfpy itself sends. A project's own code (its workflow, its engines, the
+  `python` of its hosts and what else their `env` sets) runs with your whole
+  environment, and wfpy does not shut it in: use only a project you trust.
 - Tools for whoever writes an engine. `wfpy engines list [--json]` says the
   engines a project can use: what each makes and from what, where it is, and
   which one it is used in place of. `wfpy engines new NAME [--kind
@@ -794,14 +801,14 @@ and Claude Code a turn as well.
     redirect (none is followed), never to a URL of the reply on another
     origin, and never written to a log line, an error, the debug meta, the
     run's files or an exported graph, whatever a server echoes, the lines
-    that say a request is sent again included. A key that the user's
-    connectors file names goes only to an endpoint that the user's file
-    names: when the workspace's file, or the agent's `endpoint=`, sets the
-    endpoint of such a table, no key is sent and no request is made, and
-    the firing says so in a sentence that names both; `wfpy models list
-    --check` says it too for an endpoint the workspace's file sets
-    (`--check` reads the tables, not an agent's `endpoint=`). A workspace that wants a key at its own endpoint names
-    `api_key_env` itself. A reply URL's user name and password are left
+    that say a request is sent again included. The variable and the endpoint
+    are both the user's connectors file's to give, in the same table: where
+    the workspace's file names another variable, or it or the agent's
+    `endpoint=` gives another endpoint, no key is sent and no request is
+    made, and the firing says which lines the user adds; `wfpy models list
+    --check` says it too of the tables (`--check` does not read an agent's
+    `endpoint=`). `OPENAI_API_KEY` for OpenAI's own endpoint needs no such
+    line. A reply URL's user name and password are left
     out of every message and record, and httpx's and httpcore's own log
     records of the transport's requests, which give a URL whole, are
     dropped.

@@ -2855,7 +2855,7 @@ class TestGenerationModels:
         table = found["table"]["lines"].replace("HF_TOKEN", "MY_TOKEN")
         project.write_text(project.read_text() + table)
         assert _cli(monkeypatch, "models", "pull", "vega", "--workspace", workspace) == 1
-        assert "only your own settings may say" in capsys.readouterr().err
+        assert "Only your own settings may say" in capsys.readouterr().err
 
     def test_the_output_ports_extension_is_the_format_and_image_to_image_takes_a_reference(
         self,

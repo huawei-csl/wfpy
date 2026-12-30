@@ -1334,24 +1334,27 @@ def gated(project: Project, monkeypatch: pytest.MonkeyPatch) -> Project:
 
 
 def _names_the_token(project: Project, by: str) -> None:
-    """``token_env`` in the project's own file, or in the user's."""
+    """``token_env`` in the project's own file, or in the user's, for the
+    engine the project's model runs on."""
     if by == "user":
-        project.tables("[models.hum]", f'token_env = "{VARIABLE}"', file=project.user)
+        lines = (f'token_env = "{VARIABLE}"', 'engine = "tones"')
+        project.tables("[models.hum]", *lines, file=project.user)
     else:
         project.tables(f'token_env = "{VARIABLE}"')
 
 
 def _trusts_the_engine(project: Project) -> None:
-    """The two lines wfpy gives, in the user's file."""
+    """The engine's folder, in the user's file."""
     project.tables("[engines.tones]", f'path = "{project.engine}"', file=project.user)
 
 
 def _the_fault(project: Project, *reasons: str, add: list[str]) -> list[str]:
-    said = f"wfpy sent your token ({VARIABLE}) to no one, and downloaded nothing."
-    count = {2: "two", 4: "four"}[len(add)]
+    said = "The model 'hum' was not downloaded, to keep your token safe."
+    count = {2: "two", 6: "six"}[len(add)]
     file = gen._home_path(project.user)
+    last = f"Only your own settings may say where your token ({VARIABLE}) goes."
     return [
-        " ".join([said, *reasons]),
+        " ".join([said, *reasons, last]),
         f"If you trust this, add these {count} lines to {file}:",
         *(f"  {line}" for line in add),
     ]
@@ -1369,14 +1372,15 @@ def test_no_token_goes_where_a_projects_engine_says(
     person's. Said by every command and refused before a run, with nothing
     asked of anyone, whatever may download; the lines it gives make it work."""
     _names_the_token(gated, by)
-    reasons, add = [], []
+    reasons, add, origin = [], [], gated.server.url()
     if by == "project":
         reasons = [
-            f"This project names that variable, in {gated.folder}/.wfpy/connectors.toml, to be "
-            f"sent to {gated.server.url()}, and only your own settings may say which of your "
-            "variables is sent."
+            f"This project's settings ({gated.folder}/.wfpy/connectors.toml) ask for your "
+            f"variable {VARIABLE}, to send it to {origin}.",
+            "This project uses the engine 'tones' for the model 'hum', and that engine sends the "
+            f"token to {origin}.",
         ]
-        add = ["[models.hum]", f'token_env = "{VARIABLE}"']
+        add = ["[models.hum]", f'token_env = "{VARIABLE}"', 'engine = "tones"', 'model = "small"']
     else:
         gated.tables("download = true", file=gated.user)
     reasons.append(
@@ -1385,9 +1389,9 @@ def test_no_token_goes_where_a_projects_engine_says(
     )
     add += ["[engines.tones]", f'path = "{gated.engine}"']
     fault = _the_fault(gated, *reasons, add=add)
-    for argv in (("pull", "hum"), ("needed", "flow.py"), ("list", "--check")):
+    for argv in (("pull", "hum"), ("needed", "flow.py", "--sizes"), ("list", "--check")):
         status, said = _wfpy(capsys, "models", *argv)
-        assert status == 1 and all(line in said for line in fault), said
+        assert status == 1 and all(line[1:] in said for line in fault), said
         assert "Traceback" not in said
     row = json.loads(_wfpy(capsys, "models", "needed", "flow.py", "--json")[1])["needed"][0]
     assert (row["pull"], row["mayDownload"]["allowed"], row["fix"]) == (None, False, fault)
@@ -1399,8 +1403,11 @@ def test_no_token_goes_where_a_projects_engine_says(
     more = {"allow_model_download": True, "allow_missing_models": True}
     with pytest.raises(ModelHostError) as err:
         _run(gated.folder, tmp_path / "runs", **more)
-    assert all(f"\n  {line}" in str(err.value) for line in fault)
-    assert not gated.server.asked
+    said = str(err.value)
+    assert err.value.code == "not-cached" and all(f"\n  {line}" in said for line in fault[1:])
+    lead = "needs the model 'hum', which was not downloaded, to keep your token safe. "
+    assert said.startswith("Agent '") and lead + " ".join(reasons) in said, said
+    assert not gated.server.asked and not hosts
 
     gated.tables(*(line.strip() for line in fault[2:]), file=gated.user)
     assert _run(gated.folder, tmp_path / "runs", allow_model_download=True)["Sound"]
@@ -1425,14 +1432,15 @@ def test_a_projects_file_does_not_choose_which_variable_is_sent(
     over the project's, and is refused a name that is none."""
     monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "aws-secret")
     installed.tables('token_env = "AWS_SECRET_ACCESS_KEY"')
-    installed.tables("[models.hum]", "download = true", file=installed.user)
+    lines = ("[models.hum]", "download = true", 'engine = "tones"')
+    installed.tables(*lines, file=installed.user)
     status, said = _wfpy(capsys, "models", "pull", "hum")
     file = gen._home_path(installed.user)
     assert status == 1 and said.endswith(
-        "wfpy sent your token (AWS_SECRET_ACCESS_KEY) to no one, and downloaded nothing. This "
-        f"project names that variable, in {installed.folder}/.wfpy/connectors.toml, to be sent to "
-        f"{installed.server.url()}, and only your own settings may say which of your variables is "
-        "sent.\n"
+        "the model 'hum' was not downloaded, to keep your token safe. This project's settings "
+        f"({installed.folder}/.wfpy/connectors.toml) ask for your variable AWS_SECRET_ACCESS_KEY, "
+        f"to send it to {installed.server.url()}. Only your own settings may say where your token "
+        "(AWS_SECRET_ACCESS_KEY) goes.\n"
         f"  If you trust this, set this line in the table [models.hum] of {file}:\n"
         '    token_env = "AWS_SECRET_ACCESS_KEY"\n'
     ), said
@@ -1440,7 +1448,14 @@ def test_a_projects_file_does_not_choose_which_variable_is_sent(
     installed.tables("token_env = 7", file=installed.user)
     status, said = _wfpy(capsys, "models", "pull", "hum")
     assert status == 1 and "connectors.toml: [models.hum]: token_env" in said, said
+    # Their variable, and no word of theirs on the engine that gets it.
     installed.user.write_text(f'[models.hum]\ntoken_env = "{VARIABLE}"\n')
+    status, said = _wfpy(capsys, "models", "pull", "hum")
+    assert status == 1 and "This project uses the engine 'tones' for the model 'hum', and" in said
+    lines = f'[models.hum] of {file}:\n    engine = "tones"\n    model = "small"\n'
+    assert said.endswith(lines), said
+    assert not installed.server.asked
+    installed.tables('engine = "tones"', file=installed.user)
     assert gen.pull_model("hum", workspace=str(installed.folder), say=str)["downloaded"]
     assert installed.server.tokens() == [f"Bearer {SECRET}"] * 2
 
@@ -1457,7 +1472,7 @@ def test_a_users_file_inside_the_project_gives_no_token(
     _trusts_the_engine(gated)
     status, said = _wfpy(capsys, "models", "pull", "hum")
     assert status == 1 and said.endswith(
-        f"wfpy sent your token ({VARIABLE}) to no one, and downloaded nothing.\n"
+        f" Only your own settings may say where your token ({VARIABLE}) goes.\n"
         f"  Your own settings, {inside}, are inside this project, which could have written them, "
         "so they do not count. Keep them outside every project: the variable XDG_CONFIG_HOME "
         "names the folder that holds wfpy/connectors.toml.\n"
@@ -1510,6 +1525,69 @@ def test_a_token_goes_to_its_own_server_alone(
     _trusts_the_engine(gated)
     assert gen.pull_model("hum", workspace=str(gated.folder), say=str)["downloaded"]
     assert (gated.server.tokens(), other.tokens()) == ([f"Bearer {SECRET}"], [None])
+
+
+@pytest.mark.parametrize("name", ["HTTPS_PROXY", "http_proxy", "SSL_CERT_FILE", "HF_ENDPOINT"])
+def test_no_token_of_listed_files_goes_by_a_projects_route(
+    gated: Project,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    hosts: list[ModelHost],
+    name: str,
+) -> None:
+    """The person named the variable, the engine and its folder, and the
+    project's host sends what the engine asks by a proxy of its own: the
+    download would obey it. The proxy here would be the server itself, which
+    is asked nothing; the person's own line for the same host lets it go."""
+    _names_the_token(gated, "user")
+    _trusts_the_engine(gated)
+    value = "/no/ca.pem" if name == "SSL_CERT_FILE" else gated.server.url()
+    line = f'{name} = "{value}"'
+    gated.tables("[hosts.default]", f"env = {{ {line} }}")
+    for argv in (("pull", "hum"), ("needed", "flow.py", "--sizes"), ("list", "--check")):
+        status, said = _wfpy(capsys, "models", *argv)
+        assert status == 1 and "was not downloaded, to keep your token safe. This project" in said
+        lines = [one.strip() for one in said.splitlines()]
+        assert lines[lines.index("[hosts.default]") + 1] == f"env = {{ {line} }}", said
+    for more in ({}, {"allow_missing_models": True}):
+        with pytest.raises((ModelsMissing, ModelHostError), match="to keep your token safe"):
+            _run(gated.folder, tmp_path / "runs", allow_model_download=True, **more)
+    assert not gated.server.asked and not hosts
+    if name != "SSL_CERT_FILE":
+        gated.tables("[hosts.default]", f"env = {{ {line} }}", file=gated.user)
+        assert gen.pull_model("hum", workspace=str(gated.folder), say=str)["downloaded"]
+        assert gated.server.tokens() == [f"Bearer {SECRET}"] * 2
+
+
+def test_a_projects_engine_may_ask_the_hub_with_the_hubs_own_variable(
+    gated: Project, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The one pair of wfpy's own, in an engine's data file: any other
+    variable, any other server, or a hub the person moved, is not it."""
+    from wfpy._engines import Engine
+    from wfpy._generation_runtime import token_held_back
+
+    monkeypatch.setenv("HF_TOKEN", SECRET)
+    toml = gated.engine / "engine.toml"
+    text = toml.read_text()
+
+    def held(origin: str, variable: str) -> bool:
+        toml.write_text(text.replace(f'"{gated.server.url()}"', f'"{origin}"'))
+        file = gated.folder / ".wfpy" / "connectors.toml"
+        file.write_text(
+            '[engines.tones]\npath = "engines/tones"\n'
+            f'[models.hum]\nengine = "tones"\ntoken_env = "{variable}"\n'
+        )
+        table = connectors.load_models(str(gated.folder))["hum"]
+        assert isinstance(table.runs_on, Engine)
+        host = connectors.load_hosts(str(gated.folder)).get("default")
+        return token_held_back(table, host or connectors.HostTable("default")) is not None
+
+    assert not held(connectors.HUB, "HF_TOKEN")
+    assert held(connectors.HUB, VARIABLE)
+    assert held("https://huggingface.example", "HF_TOKEN")
+    monkeypatch.setenv("HF_ENDPOINT", "https://mirror.example")
+    assert held(connectors.HUB, "HF_TOKEN")
 
 
 def test_a_token_that_is_not_set_is_said(gated: Project, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1597,7 +1675,7 @@ def test_no_token_is_in_what_a_host_prints(
     does not say that it is a secret, too."""
     monkeypatch.setenv("MY_PASS_TO_THE_HUB", f"{SECRET}-2")
     monkeypatch.setenv("TONES", f"{SECRET}-3")
-    gated.tables("[models.hum]", 'token_env = "TONES"', file=gated.user)
+    gated.tables("[models.hum]", 'token_env = "TONES"', 'engine = "tones"', file=gated.user)
     _trusts_the_engine(gated)
     says = """
 def load(request, job):

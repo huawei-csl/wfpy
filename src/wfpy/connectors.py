@@ -50,11 +50,9 @@ are: a checked-out project's ``.wfpy/connectors.toml`` names an executable
 that wfpy runs, and overrides the user's tables key by key. What a project
 may not give is the user's word (:class:`UsersFile`): the ``download`` of a
 model or a LoRA, which would be a project allowing itself a download, and
-which of the user's variables is sent as a token, and to whom. A project's
-``token_env`` counts for the hub's own variable (``HUB_TOKENS``) at the hub's
-own address (``HUB``) alone; any other variable, and any other address (a
-host's ``HF_ENDPOINT``), is the user's file's to name
-(``_generation_runtime.token_fault``).
+where a secret of the user's environment goes (``token_env``,
+``api_key_env``): wfpy sends one only where the user paired it with its
+destination, whatever the project's file says (``_secret_pairs``).
 """
 
 from __future__ import annotations
@@ -65,6 +63,7 @@ import re
 import shlex
 import shutil
 import sys
+import urllib.parse
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -459,6 +458,23 @@ def describe_all(connectors: dict[str, Connector]) -> list[dict[str, Any]]:
 #: token from: all that a project's file may name for a token.
 HUB = "https://huggingface.co"
 HUB_TOKENS = ("HF_TOKEN", "HUGGING_FACE_HUB_TOKEN")
+#: The variables of a host's environment that say where its connections go,
+#: whom they trust and who can read them (huggingface_hub, httpx, urllib,
+#: requests and OpenSSL read them): the route of a secret, which is part of
+#: its destination (``_secret_pairs``). Compared in any case of letters.
+ROUTE = (
+    "HF_ENDPOINT",
+    "HUGGINGFACE_CO_STAGING",  # huggingface_hub's own switch to another address
+    "HTTPS_PROXY",
+    "HTTP_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "REQUESTS_CA_BUNDLE",
+    "CURL_CA_BUNDLE",
+    "SSLKEYLOGFILE",  # the keys of its connections, written to a file
+)
 
 #: A Hugging Face hub id, ``organisation/name``: a table named by one is
 #: that repository, and a model or LoRA without a table may be named by one.
@@ -735,14 +751,10 @@ class ModelTable:
     endpoint: str | None = None
     api: str | None = None
     api_key_env: str | None = None
-    # ``engine = "http"`` only: the file that set ``endpoint``, the one that
-    # set ``api_key_env``, and the user's file, for the rule on where a key
-    # goes (``_http_media_runtime.key_fault``).
+    # The files that set ``endpoint``, ``api_key_env`` and ``token_env``, and
+    # the user's, for the rule on where a secret goes (``_secret_pairs``).
     endpoint_file: str | None = dataclasses.field(default=None, compare=False)
     api_key_env_file: str | None = dataclasses.field(default=None, compare=False)
-    user_file: str | None = dataclasses.field(default=None, compare=False)
-    # The file that set ``token_env``, and the user's, for the rule on where
-    # a token goes (``_generation_runtime.token_fault``).
     token_env_file: str | None = dataclasses.field(default=None, compare=False)
     users: UsersFile | None = dataclasses.field(default=None, compare=False)
 
@@ -752,7 +764,11 @@ class UsersFile:
     """The user's connectors file, for what only the person whose machine
     this is may give: a download, a token. Inside the project (``project``,
     links resolved) it gives nothing, since a project's own file could be it.
-    (docs/proposals/engines.md, Trust and safety.)"""
+    (docs/proposals/engines.md, Trust and safety.)
+
+    ``table``, ``env``, ``environ``, ``hub`` and ``turned`` say what the
+    person's own settings give, their file and the environment wfpy runs in,
+    the project's file not read."""
 
     path: Path
     project: Path | None
@@ -765,12 +781,41 @@ class UsersFile:
         """Whether a key that ``file`` set is the user's word."""
         return file is not None and Path(file) == self.path and not self.inside
 
-    def names_hub(self, host: str, address: str) -> bool:
-        """Whether it gives the hub's files another address on ``host``, this
-        one: a project's address wins over the user's, and is not theirs."""
-        env = _read_kind(self.path, "hosts").get(host, {}).get("env")
-        own = str(env.get("HF_ENDPOINT", "")) if isinstance(env, dict) else ""
-        return not self.inside and own.rstrip("/") == address.rstrip("/")
+    def tables(self, kind: str) -> dict[str, dict[str, Any]]:
+        """Its ``[<kind>.*]`` tables, as the person wrote them."""
+        return {} if self.inside else _read_kind(self.path, kind)
+
+    def table(self, kind: str, name: str) -> dict[str, Any]:
+        return self.tables(kind).get(name, {})
+
+    def env(self, host: str) -> dict[str, str]:
+        """The ``env`` it gives ``host``."""
+        env = self.table("hosts", host).get("env")
+        return {str(k): str(v) for k, v in env.items()} if isinstance(env, dict) else {}
+
+    def environ(self, host: str) -> dict[str, str]:
+        """The environment the person's own settings give ``host``."""
+        return {**os.environ, **self.env(host)}
+
+    def hub(self, host: str) -> str:
+        """The hub's address on ``host``, by the person's own settings."""
+        return self.environ(host).get("HF_ENDPOINT", HUB).rstrip("/")
+
+    def turned(self, host: str, env: tuple[tuple[str, str], ...]) -> list[tuple[str, str]]:
+        """The variables of ``env``, that of ``host`` in force, that turn the
+        route of its connections (``ROUTE``) from what the person's own
+        settings give: each was set by the project, with its value. In any
+        case of letters: urllib and httpx read a proxy's name so, and a child
+        process on Windows every name. One set to nothing is turned too: it
+        takes the person's own away."""
+        own, found = self.environ(host), []
+        for name, value in env:
+            if name.upper() not in ROUTE or own.get(name) == value:
+                continue
+            if name.upper() == "HF_ENDPOINT" and value.rstrip("/") == self.hub(host):
+                continue
+            found.append((name, value))
+        return found
 
     def names_engine(self, folder: str) -> bool:
         """Whether it gives an engine the folder ``folder``, under any name:
@@ -977,6 +1022,7 @@ def load_hosts(
         read = _Table("hosts", name, table, files)
         read.check(_HOST_KEYS)
         env = table.get("env") or {}
+        _check_hub_address(name, env, (ws_path, user if user is not None else user_file()))
         python_file = files.get("python")
         found[name] = HostTable(
             name=name,
@@ -1003,6 +1049,32 @@ def load_hosts(
             ),
         )
     return found
+
+
+def _check_hub_address(host: str, env: dict[str, Any], paths: tuple[Path | None, ...]) -> None:
+    """Refuse a host's ``HF_ENDPOINT`` that is no address, in wfpy's words:
+    the hub's library would fail on it at its first question. ``paths``: the
+    files that may have set it, the one in force first."""
+    for name, value in env.items():
+        if str(name).upper() != "HF_ENDPOINT":
+            continue
+        try:
+            at = urllib.parse.urlsplit(str(value))
+            whole = at.scheme in ("http", "https") and bool(at.hostname)
+        except ValueError:
+            whole = False
+        if whole:
+            continue
+        given = ((path, _read_kind(path, "hosts").get(host, {}).get("env")) for path in paths)
+        file = next((p for p, e in given if isinstance(e, dict) and name in e), paths[-1])
+        from wfpy._secret_pairs import head, shown
+
+        raise Told(
+            f"The host '{shown(host)}' has no address for Hugging Face: {name} is "
+            + ("empty." if not str(value).strip("/ ") else "not a web address."),
+            f"Give it a whole address, or remove it, in the table {head('hosts', host)} of {file}:"
+            f'\n  {name} = "{HUB}"',
+        )
 
 
 def _host_python(read: _Table, workspace_path: Path | None) -> str | None:
@@ -1102,7 +1174,7 @@ def load_models(
     user's for every key but ``token_env``, where the user's wins: which of
     their variables is sent is theirs to say. A workspace's is kept, to be
     sent where it may be (the hub's own variable, to the hub) and refused in
-    words where not (``_generation_runtime.token_fault``).
+    words where not (``_secret_pairs``).
     """
     return _models(start, user, workspace)[0]
 
@@ -1187,7 +1259,7 @@ def _models(
             _server_keys(read)
             continue
         if engine == "http":
-            found[name] = _http_model(read, source, users.path)
+            found[name] = _http_model(read, source, users)
             continue
         runs_on, fault = _engine_of(engines, name, engine)
         model, values = table.get("model", ""), ""
@@ -1306,15 +1378,12 @@ def unused_hosts(
     ]
 
 
-def _http_model(read: _Table, source: str, user_path: Path) -> ModelTable:
+def _http_model(read: _Table, source: str, users: UsersFile) -> ModelTable:
     """A ``[models.<name>]`` table with ``engine = "http"``: a server's
-    model. A workspace's table may name the endpoint and the variable of the
-    key, as it names a host's interpreter: a project is trusted as its own
-    code is, which reads the environment anyway. The table's keys merge
-    from the two files key by key, as every table's do; where each of
-    ``endpoint`` and ``api_key_env`` was set is kept, since a key the user's
-    file names goes only to an endpoint the user's file names
-    (``_http_media_runtime.key_fault``)."""
+    model. The table's keys merge from the two files key by key, as every
+    table's do. A workspace's table may name the endpoint and the variable of
+    the key, and the key is sent only where the user's own file names both,
+    or where the two are a provider's own (``_secret_pairs``)."""
     from wfpy._http_media_runtime import DIALECTS
 
     read.check(_HTTP_MODEL_KEYS)
@@ -1335,7 +1404,7 @@ def _http_model(read: _Table, source: str, user_path: Path) -> ModelTable:
         origin=read.origin(),
         endpoint_file=_file_of(read, "endpoint"),
         api_key_env_file=_file_of(read, "api_key_env"),
-        user_file=str(user_path),
+        users=users,
     )
 
 

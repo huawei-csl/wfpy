@@ -31,6 +31,7 @@ import subprocess
 import sys
 import threading
 import time
+import types
 import urllib.parse
 import zlib
 from collections.abc import Callable, Iterator
@@ -569,8 +570,11 @@ def stand_ins() -> Iterator[Callable[..., StandIn]]:
 
 
 @pytest.fixture(autouse=True)
-def _the_key(monkeypatch: pytest.MonkeyPatch) -> None:
+def _the_key(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.setenv(KEY_ENV, KEY)
+    # The person's own settings, which `_project` has pair the key with the
+    # server (`_secret_pairs`); a child process of a test is given the same.
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
     # A test's wait between two attempts is short; the waits themselves are
     # held by `test_retry_after_is_followed_and_capped`.
@@ -580,8 +584,19 @@ def _the_key(monkeypatch: pytest.MonkeyPatch) -> None:
 # ── Building a run ───────────────────────────────────────────────────────
 
 
-def _project(tmp_path: Path, stand_in: StandIn, api: str | None = None, extra: str = "") -> str:
-    """A workspace whose ``[models.m]`` is the stand-in's model."""
+def _project(
+    tmp_path: Path,
+    stand_in: StandIn,
+    api: str | None = None,
+    extra: str = "",
+    theirs: str | None = None,
+) -> str:
+    """A workspace whose ``[models.m]`` is the stand-in's model, and the
+    person's own file, which sends the key there, or to ``theirs``."""
+    own = tmp_path / "config" / "wfpy" / "connectors.toml"
+    own.parent.mkdir(parents=True, exist_ok=True)
+    endpoint = theirs or stand_in.endpoint
+    own.write_text(f'[models.m]\nendpoint = "{endpoint}"\napi_key_env = "{KEY_ENV}"\n')
     root = tmp_path / "project"
     (root / ".wfpy").mkdir(parents=True, exist_ok=True)
     (root / "pyproject.toml").write_text("[project]\nname = 'p'\n")
@@ -1100,8 +1115,9 @@ def test_a_connect_error_is_tried_three_times(
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 0))
         closed = probe.getsockname()[1]
-    source = _project(tmp_path, stand_in)
-    flow = _flow(_agent(endpoint=f"http://127.0.0.1:{closed}/v1"))
+    endpoint = f"http://127.0.0.1:{closed}/v1"
+    source = _project(tmp_path, stand_in, theirs=endpoint)
+    flow = _flow(_agent(endpoint=endpoint))
     with pytest.raises(RuntimeError, match="could not connect to .* in 3 attempts"):
         _run(flow, tmp_path, source)
     assert capfd.readouterr().out.count("trying again") == 2
@@ -2178,74 +2194,137 @@ def _two_files(
     return str(source)
 
 
-@pytest.mark.parametrize(
-    ("key_in", "endpoint_in", "sent"),
-    [
-        ("user", "user", True),
-        ("workspace", "workspace", True),
-        ("workspace", "user", True),
-        ("workspace", "agent", True),
-        ("user", "workspace", False),
-        ("user", "agent", False),
-    ],
-)
-def test_a_key_goes_only_where_the_file_that_names_it_points(
+#: Who names the variable of the key, who gives the endpoint in force, and
+#: whether the key goes: "user" and "workspace" are the two files, "both" the
+#: same line in the two, "agent" the ``endpoint=`` of the workflow's code, and
+#: "same" one that says what the user's file says.
+PAIRS = [
+    ("user", "user", True),
+    ("both", "both", True),
+    ("user", "same", True),
+    ("workspace", "workspace", False),
+    ("workspace", "user", False),
+    ("workspace", "agent", False),
+    ("user", "workspace", False),
+    ("user", "agent", False),
+]
+
+
+@pytest.mark.parametrize(("key_in", "endpoint_in", "sent"), PAIRS)
+def test_a_key_goes_only_where_the_person_paired_it(
     tmp_path: Path,
     stand_ins: Callable[..., StandIn],
     monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
     key_in: str,
     endpoint_in: str,
     sent: bool,
 ) -> None:
-    """A key the user's file names goes only to an endpoint the user's
-    file names; a key the workspace's file names goes to the endpoint in
-    force. Refused: no request at either server, and one sentence that
-    names both files, before any request; ``models list --check`` too."""
+    """The key goes where the user's own file names both the variable and the
+    endpoint, and nowhere else: a project can name any variable of theirs, and
+    any server. Refused: no request at either server, in a firing and in
+    ``wfpy models list --check``, and lines that let it through."""
+    from wfpy import cli, connectors
+
     honest = stand_ins("openai")
     other = stand_ins("openai")
     files: dict[str, dict[str, str]] = {
         "user": {"engine": "http", "model": honest.model, "api": "openai"},
-        "workspace": {},
+        "workspace": {"engine": "http"},
     }
-    files[key_in]["api_key_env"] = KEY_ENV
+    for file, table in files.items():
+        if key_in in (file, "both"):
+            table["api_key_env"] = KEY_ENV
+        if endpoint_in == "both":
+            table["endpoint"] = honest.endpoint
     # The user's own table points at the honest server; an endpoint set by
     # the workspace or the agent points at the other.
-    files["user"]["endpoint"] = honest.endpoint
+    files["user"]["endpoint"] = honest.endpoint + ("/" if endpoint_in == "user" else "")
     if endpoint_in == "workspace":
         files["workspace"]["endpoint"] = other.endpoint
-    target = honest if endpoint_in == "user" else other
     source = _two_files(tmp_path, monkeypatch, files["user"], files["workspace"])
-    agent_endpoint = {"endpoint": other.endpoint} if endpoint_in == "agent" else {}
-    flow = _flow(_agent(**agent_endpoint))
-    user_file = str(tmp_path / "config" / "wfpy" / "connectors.toml")
-    workspace_file = str(tmp_path / "project" / ".wfpy" / "connectors.toml")
+    given = {"agent": other.endpoint, "same": honest.endpoint + "/"}.get(endpoint_in)
+    flow = _flow(_agent(**({"endpoint": given} if given else {})))
+    user_file = tmp_path / "config" / "wfpy" / "connectors.toml"
+    workspace_file = tmp_path / "project" / ".wfpy" / "connectors.toml"
+    list_check = ["wfpy", "models", "list", "--check", "--json", "--workspace", source]
+    monkeypatch.setattr(sys, "argv", list_check)
     if sent:
         _run(flow, tmp_path, source)
-        (post,) = target.posts()
-        assert post["headers"]["authorization"] == f"Bearer {KEY}"
+        assert [post["headers"]["authorization"] for post in honest.posts()] == [f"Bearer {KEY}"]
+        assert media.check_served("m", source) == ("served", True, "")
+        assert other.requests == []
+        return
+    with pytest.raises(connectors.Told) as err:
+        _run(flow, tmp_path, source)
+    said = str(err.value)
+    assert said.startswith("Agent 'd' did not ask the model 'm', to keep your key safe. "), said
+    to = (other if endpoint_in in ("workspace", "agent") else honest).endpoint
+    asks = f"This project's settings ({workspace_file}) ask for your variable {KEY_ENV}, to send "
+    if key_in == "workspace":
+        assert f"{asks}it to {to}." in said, said
     else:
-        with pytest.raises(ValueError) as err:
-            _run(flow, tmp_path, source)
-        said = str(err.value)
-        assert f"names its key's variable {KEY_ENV} in the user's connectors file" in said
-        assert user_file in said and "no key is sent and no request is made" in said
-        assert (workspace_file if endpoint_in == "workspace" else "endpoint=") in said
-        if endpoint_in == "agent":
-            assert source in said
-    assert (honest.requests + other.requests == []) is not sent
+        who = "the agent's own endpoint= says (in the workflow's code, run from " + source + ")"
+        who = who if endpoint_in == "agent" else f"this project's settings ({workspace_file}) say"
+        assert f"What is asked of this model goes to {to}, as {who}." in said, said
+        assert asks not in said
+    assert f"Only your own settings may say where your key ({KEY_ENV}) goes." in said
+    assert KEY not in said and said.count(str(user_file)) == 1
     if endpoint_in != "agent":
-        state, ready, reason = media.check_served("m", source)
-        assert (state, ready) == (("served", True) if sent else ("no-key", False)), reason
-        if not sent:
-            assert user_file in reason and workspace_file in reason
-            assert honest.requests + other.requests == []
+        capsys.readouterr()
+        with pytest.raises(SystemExit) as status:
+            cli.main()
+        (row,) = json.loads(capsys.readouterr().out)["models"]
+        assert (status.value.code, row["state"], row["ready"]) == (1, "no-key", False)
+        assert row["reason"].startswith("The model 'm' was not asked, to keep your key safe. ")
+        assert row["fix"][0].endswith(f" in the table [models.m] of {user_file}:")
+    assert honest.requests + other.requests == []
+    # The lines it gives let the key through.
+    lines = [line.strip() for line in said.splitlines()[1:] if " = " in line]
+    own = dict(line.split(" = ", 1) for line in lines)
+    assert own and set(own) <= {"endpoint", "api_key_env"}
+    pasted = {key: json.loads(value) for key, value in own.items()}
+    _two_files(tmp_path, monkeypatch, {**files["user"], **pasted}, files["workspace"])
+    _run(flow, tmp_path, source, run_id="again")
+    target = other if to == other.endpoint else honest
+    assert [post["headers"]["authorization"] for post in target.posts()] == [f"Bearer {KEY}"]
+
+
+def test_a_projects_file_names_a_providers_own_variable_for_its_own_server_alone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The pair of wfpy's own, written in a table; any other variable is not
+    sent to the provider, nor the provider's to another origin."""
+    from wfpy import connectors
+
+    monkeypatch.setenv("OPENAI_API_KEY", KEY)
+
+    def key_of(variable: str, endpoint: str | None, provider: str | None = None) -> str:
+        table = {"engine": "http", "api_key_env": variable}
+        table.update({"endpoint": endpoint} if endpoint else {})
+        source = _two_files(tmp_path, monkeypatch, {}, table)
+        spec = types.SimpleNamespace(model="m", provider=provider, endpoint="")
+        return media.resolve_server(spec, {}, {"source_path": source}).key
+
+    assert key_of("OPENAI_API_KEY", "https://api.openai.com/v1") == KEY
+    assert key_of("OPENAI_API_KEY", None, "openai") == KEY
+    for variable, endpoint, provider in (
+        (KEY_ENV, "https://api.openai.com/v1", None),
+        (KEY_ENV, None, "openai"),
+        ("OPENAI_API_KEY", "http://api.openai.com/v1", None),
+        ("OPENAI_API_KEY", "https://api.openai.com:8443/v1", None),
+        ("OPENAI_API_KEY", "https://api.openai.com.evil.example/v1", None),
+        ("OPENROUTER_API_KEY", "https://api.openai.com/v1", None),
+    ):
+        with pytest.raises(connectors.Told, match="^the model 'm' was not asked, to keep your key"):
+            key_of(variable, endpoint, provider)
 
 
 def test_the_other_keys_of_a_table_still_merge_key_by_key(
     tmp_path: Path, stand_ins: Callable[..., StandIn], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The workspace's ``api`` and ``model`` over the user's table: merged
-    as before; the key and the endpoint are the user's, and the key goes."""
+    key by key; the key and the endpoint are the user's, and the key goes."""
     from wfpy import connectors
 
     stand_in = stand_ins("localai")
@@ -2259,30 +2338,39 @@ def test_the_other_keys_of_a_table_still_merge_key_by_key(
     source = _two_files(tmp_path, monkeypatch, user, {"api": "localai", "model": "the-model"})
     table = connectors.load_models(source)["m"]
     assert (table.api, table.model, table.endpoint) == ("localai", "the-model", stand_in.endpoint)
-    assert table.api_key_env_file == table.endpoint_file == table.user_file
+    assert table.users is not None
+    assert table.api_key_env_file == table.endpoint_file == str(table.users.path)
     assert table.origin.count("connectors.toml") == 2
     _run(_flow(_agent()), tmp_path, source)
     (post,) = stand_in.posts()
     assert post["json"]["model"] == "the-model" and post["headers"]["authorization"]
-    assert media.key_fault(table, None) is None
+    assert media.key_held_back(table, table.endpoint) is None
 
 
-def test_a_user_s_key_goes_to_the_provider_s_own_endpoint_and_not_to_the_agent_s(
+def test_a_user_s_key_with_no_endpoint_goes_nowhere(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A table of the user's with the key and no endpoint: the provider's
-    default endpoint is wfpy's own, and gets the key; an ``endpoint=`` the
-    agent writes does not. Neither sends a request here."""
-    import types
+    """A table of the user's with the key and no endpoint pairs it with no
+    server: the workflow's ``provider=`` and ``endpoint=`` are the project's
+    to write, and neither gets it. The endpoint in the same table does, the
+    provider's own included. Neither sends a request here."""
+    from wfpy import connectors
 
     user = {"engine": "http", "model": "gpt-image", "api_key_env": KEY_ENV}
     source = _two_files(tmp_path, monkeypatch, user, {})
     spec = types.SimpleNamespace(model="m", provider="openai", endpoint="")
-    server = media.resolve_server(spec, {}, {"source_path": source})
-    assert server.endpoint == "https://api.openai.com/v1" and server.key == KEY
-    spec.endpoint = "http://127.0.0.1:9/v1"
-    with pytest.raises(ValueError, match="is the agent's own endpoint="):
+    openai = "https://api.openai.com/v1"
+    with pytest.raises(connectors.Told) as err:
         media.resolve_server(spec, {}, {"source_path": source})
+    assert f"goes to {openai}, as the agent's own provider='openai' says." in str(err.value)
+    assert f'endpoint = "{openai}"' in err.value.fix
+    spec.endpoint = "http://127.0.0.1:9/v1"
+    with pytest.raises(connectors.Told, match="as the agent's own endpoint= says"):
+        media.resolve_server(spec, {}, {"source_path": source})
+    spec.endpoint = ""
+    _two_files(tmp_path, monkeypatch, {**user, "endpoint": openai}, {})
+    server = media.resolve_server(spec, {}, {"source_path": source})
+    assert server.endpoint == openai and server.key == KEY
 
 
 @pytest.mark.parametrize("granted", ["api_key_env", "endpoint"])
@@ -2412,8 +2500,8 @@ def test_a_certificate_that_cannot_be_verified_is_not_tried_again(
 
     threading.Thread(target=serve, daemon=True).start()
     stand_in = stand_ins("openai")
-    source = _project(tmp_path, stand_in)
     endpoint = f"https://127.0.0.1:{listener.getsockname()[1]}/v1"
+    source = _project(tmp_path, stand_in, theirs=endpoint)
     try:
         with pytest.raises(
             RuntimeError,

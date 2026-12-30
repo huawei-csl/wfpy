@@ -387,6 +387,66 @@ def test_a_refused_setting_of_the_connectors_file_is_one_line(tmp_path: Path) ->
     )
 
 
+@pytest.mark.parametrize(
+    ("tables", "said"),
+    [
+        (
+            '[hosts.default]\nenv = { HF_ENDPOINT = "" }\n[models.ok]\nmodel = "org/m"\n',
+            [
+                "Error: the host 'default' has no address for Hugging Face: HF_ENDPOINT is empty.",
+                "  Give it a whole address, or remove it, in the table [hosts.default] of {file}:",
+                '    HF_ENDPOINT = "https://huggingface.co"',
+            ],
+        ),
+        (
+            '[models.ok]\nmodel = "org/m"\ntoken_env = "MINE"\n',
+            [
+                "    The model 'ok' was not downloaded, to keep your token safe. This project's "
+                "settings ({file}) ask for your variable MINE, to send it to "
+                "https://huggingface.co. Only your own settings may say where your token (MINE) "
+                "goes.",
+                "    If you trust this, add these two lines to {own}:",
+                "      [models.ok]",
+                '      token_env = "MINE"',
+                "  Then start the run again.",
+            ],
+        ),
+    ],
+    ids=["an address of the hub that is none", "a token the person did not pair"],
+)
+def test_where_a_secret_may_not_go_is_said_with_no_traceback(
+    tmp_path: Path, tables: str, said: list[str]
+) -> None:
+    """``wfpy run`` ends with no host started (its ``python`` here is none),
+    the value of the variable in no text; a token the person did not pair
+    refuses the run before its folder is made."""
+    project = tmp_path / "project"
+    (project / ".wfpy").mkdir(parents=True)
+    file, own = project / ".wfpy" / "connectors.toml", tmp_path / "config/wfpy/connectors.toml"
+    file.write_text(tables)
+    (project / "flow.py").write_text(_REFUSED_SETTING)
+    done = subprocess.run(
+        [sys.executable, "-c", "from wfpy.cli import main; main()", "run", "flow.py"]
+        + ["-i", "Subject=a fox", "--out-dir", "out", "--allow-model-download"],
+        capture_output=True,
+        text=True,
+        cwd=project,
+        env={
+            **os.environ,
+            "XDG_CONFIG_HOME": str(tmp_path / "config"),
+            "HF_HOME": str(tmp_path / "hf"),
+            "WFPY_MODEL_PYTHON": str(tmp_path / "none"),
+            "MINE": "a-made-up-secret",
+        },
+        timeout=120,
+    )
+    assert done.returncode == 1, done.stderr
+    assert "Traceback" not in done.stderr and "a-made-up-secret" not in done.stdout + done.stderr
+    lines = [line.format(file=file, own=own) for line in said]
+    assert done.stderr.splitlines()[-len(lines) :] == lines, done.stderr
+    assert (project / "out").exists() is lines[0].startswith("Error: the host ")
+
+
 _FAILS = """
 import os
 

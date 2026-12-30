@@ -167,19 +167,16 @@ def _token_table(name: str, token_env: str) -> dict[str, Any]:
     }
 
 
-def _held_to_the_hub(token_env: str, spec: Any, workspace: str) -> None:
-    """Refuse a token to the address a project gives the hub
-    (`_generation_runtime.token_fault`): the command line names the variable,
-    and not who gets it."""
-    from wfpy import _generation_runtime as gen
-    from wfpy import connectors
+def _held_to_the_hub(token_env: str, model: str, spec: Any, workspace: str) -> None:
+    """Refuse a question whose token may not go where the project sends it
+    (`_secret_pairs`): the command line names the variable, and not who gets
+    it."""
+    from wfpy import _secret_pairs, connectors
 
-    address = gen.hub_address(spec)
     users = connectors._users_file(workspace, None, None)
-    if address is not None and not users.names_hub(spec.name, address):
-        why, line = gen.server_said(spec, address)
-        said = f"wfpy sent your token ({token_env}) to no one, and asked nothing.{why}"
-        raise HubQuestionRefused("\n  ".join([said, *gen._own_lines(users, [line])]))
+    held = _secret_pairs.held_back(_secret_pairs.question(token_env, spec, users))
+    if held:
+        raise held.told(f"Hugging Face was asked nothing about '{model}'")
 
 
 def _lora_table(model: str, top: dict[str, Any], revision: Any, taken: set[str]) -> Any:
@@ -619,7 +616,7 @@ def inspect(
     if token_env is not None and not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", token_env):
         raise HubQuestionRefused(f"--token-env {token_env!r} is not the name of a variable")
     if token_env is not None:
-        _held_to_the_hub(token_env, _host(workspace, host), workspace)
+        _held_to_the_hub(token_env, model, _host(workspace, host), workspace)
     reply, events, spec = _ask(
         {"op": "inspect", "engine": "diffusers", "model": model, "revision": revision,
          "variant": variant, "preferVariant": None if variant else "fp16",
