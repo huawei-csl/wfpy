@@ -209,6 +209,7 @@ def test_a_dataclass_is_the_result_of_a_run(tmp_path: Path, token: Any) -> None:
 def test_the_module_of_a_type_does_not_decide(tmp_path: Path) -> None:
     reading_type = _class_of_module("resources")
     reading = reading_type()
+    reading.value = 8
     make_node = _source(reading, reading_type)
 
     @workflow(outputs={"Reading": reading_type})
@@ -216,7 +217,10 @@ def test_the_module_of_a_type_does_not_decide(tmp_path: Path) -> None:
         make = make_node()
         connect(make.Out, "Reading")
 
-    assert run(measure, out_dir=tmp_path, verbose=False) == {"Reading": [reading]}
+    # A copy, and this class has no `__eq__`: held to its class and its state.
+    given = run(measure, out_dir=tmp_path, verbose=False)["Reading"]
+    assert [type(value) for value in given] == [reading_type]
+    assert vars(given[0]) == vars(reading) == {"value": 8}
 
 
 def test_an_agent_reply_on_a_typed_dict_port_stays_a_dict(tmp_path: Path) -> None:

@@ -50,6 +50,18 @@ time.sleep(120)
 """
 
 
+@pytest.mark.parametrize("module", ["wfpy.cli", "wfpy.sidecar"])
+def test_wfpy_is_imported_where_python_cannot_say_how_it_was_built(module: str) -> None:
+    """The stand-in's Python has no file of macOS's build settings, so a module
+    that reads them as it is imported (``sysconfig``, by ``zoneinfo`` too) ends
+    every wfpy process of these tests with nothing said."""
+    env = {**os.environ, "WFPY_EMULATE_MACOS": "1"}
+    env["PYTHONPATH"] = os.pathsep.join([str(Path(client.__file__).parents[1]), str(FAKES)])
+    code = f"import macos_on_linux, sys, {module}; print(sys.platform)"
+    done = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True)
+    assert (done.stdout, done.returncode) == ("darwin\n", 0), done.stderr
+
+
 @pytest.fixture
 def libproc(monkeypatch: pytest.MonkeyPatch) -> fake.LibprocOnLinux:
     """The host's and the client's macOS ways, on a libproc answered from
@@ -161,6 +173,7 @@ def test_the_offsets_wfpy_reads_are_those_of_the_headers_structures() -> None:
     assert ctypes.sizeof(fake.proc_fdinfo) == host_program._PROC_FDINFO.size == 8
     assert ctypes.sizeof(fake.proc_bsdinfo) == host_program._PROC_BSDINFO_SIZE == 136
     assert fake.proc_bsdinfo.pbi_status.offset == host_program._PBI_STATUS_AT
+    assert fake.proc_bsdinfo.pbi_ppid.offset == host_program._PBI_PPID_AT
     with_path = fake.vnode_fdinfowithpath
     assert ctypes.sizeof(with_path) == host_program._VNODE_FDINFOWITHPATH_SIZE == 1200
     stat_at = with_path.pvip.offset + fake.vnode_info_path.vip_vi.offset
@@ -582,6 +595,65 @@ def test_a_download_removes_its_own_partial_files_through_libproc(
         assert found == [(str(partial), held.st_dev, held.st_ino)]
         host_program._remove(found)
     assert not partial.exists()
+
+
+@pytest.mark.parametrize("system", ["linux", "macos"])
+def test_an_unfinished_file_that_a_process_holds_is_not_what_a_download_left(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, system: str
+) -> None:
+    """Of the files an ended download said it opened, those that go are the
+    unfinished ones of its place that nobody has open."""
+    if system == "macos":
+        fake.on_this_python(monkeypatch, host_program, client, fake.LibprocOnLinux())
+    began = time.time()
+    files = [tmp_path / name for name in ("a.part", "b.part", "whole.bin")]
+    for file in files:
+        file.write_bytes(b"p")
+    (tmp_path / "link.part").symlink_to(files[2])
+    said = [str(file) for file in [*files, tmp_path / "link.part", tmp_path / "gone.part"]]
+    places = [host_program.PartialFiles(str(tmp_path), "*.part")]
+    with _holding(files[1]):
+        left = host_program._opened_partials(said, places)
+        assert [path for path, *_ in left] == [str(files[0])]
+        assert host_program._left_by_a_download(places, began) == [str(files[0])]
+
+
+#: What a host does last (``group``), or a download whose host is gone: a
+#: program it started, with an unfinished file, is ended.
+_LEADER = """
+import importlib.util, os, subprocess, sys
+host_file, fakes, folder, system, whose = sys.argv[1:]
+if system == "macos":
+    sys.path.insert(0, fakes)
+    import macos_on_linux
+    macos_on_linux.install()
+spec = importlib.util.spec_from_file_location("host", host_file)
+host = sys.modules["host"] = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(host)
+assert host._DARWIN == (system == "macos")
+group = whose == "group"
+with open(folder + "/a.part", "wb") as held:
+    program = subprocess.Popen(["sleep", "600"], stdout=held, start_new_session=not group)
+print(program.pid, flush=True)
+host._end_programs(lambda: [host.PartialFiles(folder, "*.part")], of_the_group=group)
+print(program.wait(30), flush=True)
+"""
+
+
+@pytest.mark.parametrize("whose", ["group", "own"])
+@pytest.mark.parametrize("system", ["linux", "macos"])
+def test_a_program_an_engine_started_ends_with_its_file(
+    tmp_path: Path, system: str, whose: str
+) -> None:
+    argv = [host_program.__file__, str(FAKES), str(tmp_path), system, whose]
+    done = subprocess.run(
+        [sys.executable, "-I", "-c", _LEADER, *argv],
+        start_new_session=True, capture_output=True, text=True, timeout=60,
+    )  # fmt: skip
+    assert done.returncode == 0, done.stderr
+    program, status = map(int, done.stdout.split())
+    assert status == -signal.SIGKILL and not Path(f"/proc/{program}").exists()
+    assert not (tmp_path / "a.part").exists()
 
 
 def test_without_libproc_nothing_is_read_and_the_group_is_killed(
