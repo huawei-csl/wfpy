@@ -118,7 +118,7 @@ import sys
 import threading
 import time
 import traceback
-from typing import IO, Any, Callable, NamedTuple
+from typing import IO, Any, Callable, Iterable, NamedTuple
 
 PROTOCOL = 1
 
@@ -1116,32 +1116,56 @@ def _parent_and_group(pid: int) -> tuple[int, int]:
         return 0, 0
 
 
-def _end_programs(places: Callable[[], list[PartialFiles]], *, of_the_group: bool) -> None:
-    """End the programs that an engine started and that go on as this process
-    ends, no process of wfpy's being left to end them: what is left of its
-    process group, which a host leads (``of_the_group``), or what this one
-    started and what that did. The unfinished files of a download that they
-    hold open go with them."""
+def _started_by(pid: int) -> list[int]:
+    """What process ``pid`` started and has not outlived, and what that did,
+    but this process."""
+    parents = {each: _parent_and_group(each)[0] for each in _pids()}
+    found: list[int] = []
+    looked = {pid}
+    while looked:
+        looked = {each for each, parent in parents.items() if parent in looked}
+        found += looked
+    return [each for each in found if each != os.getpid()]
+
+
+def _left_in_the_group() -> list[int]:
+    """What is left of the process group that this process, a host, leads:
+    nothing of one started by hand, in the group of another program."""
     own = os.getpid()
-    if os.name != "posix" or (of_the_group and os.getpgrp() != own):
-        return  # started by hand, in the group of another program
-    known = {pid: _parent_and_group(pid) for pid in _pids()}
-    if of_the_group:
-        left = [pid for pid, (_, group) in known.items() if group == own and pid != own]
-    else:
-        left, looked = [], {own}
-        while looked:
-            looked = {pid for pid, (parent, _) in known.items() if parent in looked}
-            left += looked
-    for pid in left:
-        _signalled(pid, signal.SIGSTOP)
-    deadline = time.monotonic() + PROGRAMS_STOPPED_WAIT_S
-    for pid in left:
-        _wait_stopped(pid, max(0.0, deadline - time.monotonic()))
-        for place in places():
-            _remove(_partials(pid, place))
-    for pid in left:
-        _signalled(pid, signal.SIGKILL)
+    if os.name != "posix" or os.getpgrp() != own:
+        return []
+    return [pid for pid in _pids() if pid != own and _parent_and_group(pid)[1] == own]
+
+
+def _end_the_group() -> None:
+    """The last of a host: no process of wfpy's is left to end what goes on."""
+    by = time.monotonic() + PROGRAMS_STOPPED_WAIT_S
+    _end_programs(_left_in_the_group, list(_PLACES), by)
+
+
+def _end_programs(
+    running: Callable[[], list[int]], places: Iterable[tuple[str, str] | str], by: float
+) -> None:
+    """End the programs that an engine started and that go on (``running``),
+    and with them the unfinished files of a download, in ``places``, that they
+    hold open. Each is stopped before any is killed, and they are looked for
+    again until none is new, since one may start another before it is stopped.
+    ``by``: when the waits for them to be stopped end."""
+    known: list[int] = []
+    try:
+        while new := [pid for pid in running() if pid not in known]:
+            known += new
+            for pid in new:
+                _signalled(pid, signal.SIGSTOP)
+            for pid in new:
+                _wait_stopped(pid, max(0.0, by - time.monotonic()))
+                for place in places:
+                    _remove(_partials(pid, place))
+            if time.monotonic() >= by:
+                break
+    finally:
+        for pid in known:
+            _signalled(pid, signal.SIGKILL)
 
 
 def _signalled(pid: int, what: int) -> None:
@@ -2455,7 +2479,11 @@ def _stop_download(
     files are read again after each removal, until a read finds none new.
     One more read costs a stop on macOS 12 ms (``OPEN_FILES_SETTLE_S``), on
     Linux less than one. A thread that is in the ``open()`` when the first
-    read finds no partial file at all is not waited for by anything."""
+    read finds no partial file at all is not waited for by anything.
+
+    The programs it started end with it (``_end_programs``), found while it is
+    stopped, when it can start no more: a fetch may start one again that has
+    ended, and once it is dead nothing says which were its own."""
     if proc.poll() is not None:
         return
     deadline = time.monotonic() + max(0.0, timeout)
@@ -2492,7 +2520,11 @@ def _stop_download(
     finally:
         # Whatever the read raised, the download is killed: a stopped one
         # left alive would hold its partial files and its memory.
-        proc.kill()
+        try:
+            if stopped:
+                _end_programs(lambda: _started_by(proc.pid), places, deadline)
+        finally:
+            proc.kill()
     try:
         proc.wait(timeout=max(0.1, deadline - time.monotonic()))
     except subprocess.TimeoutExpired:
@@ -2663,24 +2695,26 @@ def _end_from_outside(
     the environment, and what the download says from then on, as its host was
     (``say_to``): each unfinished file that Python opens in it (``opened``).
     ``caches``: where the partial files are, and ``scratch`` the folder an
-    engine works in; neither, and there is nothing to remove."""
+    engine works in; neither, and there is nothing to remove, but for the
+    programs that a fetch started."""
     places = list(caches)
-    if not places and not scratch:
-        return
     program = [sys.executable, "-I", os.path.abspath(__file__), END_DOWNLOAD_ARG]
-    try:
-        ends = subprocess.Popen(
-            [*program, str(os.getpid()), *(text for place in places for text in place), scratch],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.DEVNULL,
-            env={name: os.environ[name] for name in END_DOWNLOAD_ENV if name in os.environ},
-        )
-        assert ends.stdin is not None
-        say_to(ends.stdin.fileno())
-        ends.stdin.close()  # a fork of this process would hold it open
-        ends.wait(timeout=END_FROM_OUTSIDE_S)
-    except Exception:  # whatever kept it from that end, it ends all the same
-        pass
+    if places or scratch:
+        try:
+            ends = subprocess.Popen(
+                [*program, str(os.getpid()), *(text for each in places for text in each), scratch],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.DEVNULL,
+                env={name: os.environ[name] for name in END_DOWNLOAD_ENV if name in os.environ},
+            )
+            assert ends.stdin is not None
+            say_to(ends.stdin.fileno())
+            ends.stdin.close()  # a fork of this process would hold it open
+            ends.wait(timeout=END_FROM_OUTSIDE_S)
+        except Exception:  # whatever kept it from that end, it ends all the same
+            pass
+    by = time.monotonic() + PROGRAMS_STOPPED_WAIT_S
+    _end_programs(lambda: _started_by(os.getpid()), places, by)
     for place in places:
         _remove(_partials(os.getpid(), place))
     _remove(_opened_partials(opened, places))
@@ -2758,8 +2792,6 @@ def _download_main(host: int) -> None:
         send({"opened": list(opened)})
 
     def end() -> None:
-        # What a program that the engine started holds goes with it.
-        _end_programs(lambda: caches, of_the_group=False)
         _end_from_outside(caches, opened, str(request.get("scratch") or ""), say_to)
 
     _AT_END.append(end)
@@ -8194,7 +8226,7 @@ def main() -> None:
     host = Host(out)
     _AT_END.append(lambda: shutil.rmtree(host.scratch, ignore_errors=True))
     # Last: a wfpy that was killed ends no process of the host's group.
-    _AT_END.append(lambda: _end_programs(lambda: list(_PLACES), of_the_group=True))
+    _AT_END.append(_end_the_group)
     try:
         host.serve(sys.stdin.buffer)
     finally:
@@ -8206,7 +8238,7 @@ def main() -> None:
             out.flush()
         except (OSError, ValueError):
             pass  # a word for a wfpy that was gone is still in it
-        _end_programs(lambda: list(_PLACES), of_the_group=True)
+        _end_the_group()
     # Not a return: a generation still running on a thread must not keep the
     # process, whose wfpy has gone.
     os._exit(0)

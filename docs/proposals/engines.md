@@ -1382,10 +1382,12 @@ A `fetch` that knows the place only as it runs says it with `job.partials`,
 which returns once the host has it and has told wfpy (the event `partials`).
 Until then it opens no such file.
 
-What ends a download ends its process. A program that a `fetch` started goes on
-until the host ends, with its files. A host whose wfpy is gone ends what is left
-of its process group, and a download whose host is gone too ends what it started
-itself, each with the unfinished files that it has open. (A host whose `python`
+What stops a download, the host or the process that ends one whose host is gone,
+ends the programs that its `fetch` started, with the unfinished files that they
+have open. They are looked for while the download is stopped, when it can start no
+more: one that is ended before that, a `fetch` may start again. A program that
+outlives a `fetch` that ended by itself goes on until the host ends, which ends
+what is left of its process group, wfpy itself gone too. (A host whose `python`
 is a script that starts Python as its child, and not by `exec`, does not lead its
 group and ends none of it.)
 

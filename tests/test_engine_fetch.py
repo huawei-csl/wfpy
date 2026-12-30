@@ -914,11 +914,9 @@ _PROGRAM = """import subprocess, sys
 def test_a_program_that_a_fetch_started_ends_with_the_host(
     paint: Paint, killed: str, session: bool
 ) -> None:
-    """With the unfinished files that it holds, whoever is there to end it: the
-    host, which knows its group, or the download, which knows its own. A host
-    whose stdin a fork of wfpy still holds ends by its watch of wfpy."""
-    if session and killed != "wfpy-and-host":
-        pytest.skip("a program that left the group is no more the host's to end")
+    """With the unfinished files that it holds, whoever is there to end the
+    download, and in a group of its own too. A host whose stdin a fork of wfpy
+    still holds ends by its watch of wfpy."""
     paint.does(fetch=_PROGRAM % session + _HELD)
     program = 0
     try:
@@ -943,6 +941,66 @@ def test_a_program_that_a_fetch_started_ends_with_the_host(
     finally:
         if program and _alive(program):
             os.kill(program, signal.SIGKILL)
+
+
+#: It starts its program again each time that it ends, as one does for a server
+#: that went. Each holds an unfinished file open.
+_AGAIN = """import subprocess, threading
+    def again():
+        while True:
+            argv = ["sh", "-c", "exec 3> $$.part; sleep 600"]
+            subprocess.run(argv, cwd=HOME, start_new_session=%s)
+    threading.Thread(target=again, daemon=True).start()
+    while not [n for n in os.listdir(HOME) if n[0].isdigit()]: time.sleep(0.01)
+    """
+
+
+@_LINUX
+@pytest.mark.parametrize("session", [False, True], ids=["in-the-group", "in-its-own"])
+@pytest.mark.parametrize("killed", ["wfpy", "wfpy-and-host", "stopped"])
+def test_a_program_that_a_fetch_starts_again_ends_with_the_download(
+    paint: Paint, killed: str, session: bool
+) -> None:
+    """It is looked for once the download is stopped, and can start no more."""
+    paint.does(fetch=_AGAIN % session + _HELD)
+
+    def programs() -> list[int]:
+        found = []
+        for pid in filter(str.isdigit, os.listdir("/proc")):
+            with contextlib.suppress(OSError):
+                if os.readlink(f"/proc/{pid}/cwd") == str(paint.home) and _alive(int(pid)):
+                    found.append(int(pid))
+        return found
+
+    try:
+        with _holding(paint, "models", "pull", "oil") as (proc, host, _):
+            assert len(programs()) == 2  # the shell and what it started
+            if killed == "wfpy-and-host":
+                os.kill(host, signal.SIGSTOP)
+            proc.send_signal(signal.SIGINT if killed == "stopped" else signal.SIGKILL)
+            proc.wait(60)
+            if killed == "wfpy-and-host":
+                os.kill(host, signal.SIGKILL)
+        until(lambda: not programs())
+        until(lambda: _left(paint) == ["a.half", "another.part"])
+    finally:
+        for pid in programs():
+            os.kill(pid, signal.SIGKILL)
+
+
+@_LINUX
+def test_a_program_that_another_started_before_its_stop_ends_too() -> None:
+    """They are looked for again once each that was found is stopped."""
+    both = [subprocess.Popen(["sleep", "600"]) for _ in range(2)]
+    pids = [proc.pid for proc in both]
+    looks = iter([pids[:1]])
+    try:
+        host_program._end_programs(lambda: next(looks, pids), [], time.monotonic() + 30)
+        assert [proc.wait(30) for proc in both] == [-signal.SIGKILL] * 2
+    finally:
+        for proc in both:
+            proc.kill()
+            proc.wait()
 
 
 @_LINUX

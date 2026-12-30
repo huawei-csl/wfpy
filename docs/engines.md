@@ -580,10 +580,11 @@ download that failed. Where it cannot download, it raises `job.error`.
 
 It runs in a process of its own, which has no model and which wfpy ends when the
 person stops. `start` was not called there. Download in Python, not with a program
-that you start: wfpy ends this process alone and removes its files alone, and a
-program would go on until the model's host ends, wfpy itself killed too. Two
-workflows may download one model at once: give each its own unfinished file, or
-take a lock.
+that you start: wfpy ends such a program with this process where it stops the
+download, and removes the unfinished files that the program holds open then, but
+not those it had closed. One that goes on after `fetch` has returned or raised ends
+with the model's host. Two workflows may download one model at once: give each its
+own unfinished file, or take a lock.
 
 **Say what a stop leaves.** The `look` that says "not here" gives,
 beside `why`:
