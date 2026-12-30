@@ -1495,8 +1495,8 @@ What limits who runs what:
   refuses a file that was asked for without a token is said too, with how to
   name one. It is stricter than the rule of the `http-media` transport
   (`key_fault`), which lets a project's file name a key for the project's own
-  endpoint, and than that of the hub's models, whose `token_env` a project's
-  file may give (generation-agents.md, Trust and safety).
+  endpoint, and than that of the hub's models, for which a project's file may
+  name the hub's own variable (generation-agents.md, Trust and safety).
 - **A project's engine that stands in place of an installed one is said** in one
   line of the run (Finding an engine).
 

@@ -2285,8 +2285,6 @@ def test_a_token_is_sent_only_when_token_env_names_it(
 ) -> None:
     _publish(tmp_path, "org/gated", gated=True)
     table = '[models.m]\nmodel = "org/gated"\n'
-    if named:
-        table += 'token_env = "WFPY_TEST_HF_TOKEN"\n'
     # A token in HF_TOKEN, which the hub would find by itself, is not used.
     source = _project(
         tmp_path,
@@ -2298,6 +2296,9 @@ def test_a_token_is_sent_only_when_token_env_names_it(
         WFPY_STUB_TOKEN="hf_good",
     )
     if named:
+        # The person's own file names it (tests/test_hub_token.py: whose word).
+        with (tmp_path / "config" / "wfpy" / "connectors.toml").open("a") as own:
+            own.write('token_env = "WFPY_TEST_HF_TOKEN"\n')
         _run(_flow(_illustrator()), tmp_path, source)
         tokens = [e["token"] for e in _events(tmp_path, "download") if "local_files_only" not in e]
         assert tokens == ["hf_good"]
@@ -2319,9 +2320,11 @@ def test_a_token_env_that_is_not_set_is_said(tmp_path: Path, stub_python: str) -
     source = _project(
         tmp_path,
         stub_python,
-        '[models.m]\nmodel = "org/gated"\ntoken_env = "WFPY_TEST_UNSET"\n',
+        '[models.m]\nmodel = "org/gated"\n',
         download=True,
     )
+    with (tmp_path / "config" / "wfpy" / "connectors.toml").open("a") as own:
+        own.write('token_env = "WFPY_TEST_UNSET"\n')
     with pytest.raises(ModelHostError) as err:
         _run(_flow(_illustrator()), tmp_path, source)
     assert err.value.code == "download-failed"
@@ -5677,7 +5680,8 @@ def test_the_keys_of_the_diffusers_engine_are_read(tmp_path: Path) -> None:
         '[models.m]\nmodel = "org/m"\nhost = "gpu"\nvae_tiling = true\n'
         'token_env = "MY_HF_TOKEN"\n',
     )
-    # download counts in the user's file; token_env in either.
+    # download counts in the user's file; token_env is read from either, and
+    # whose word sends it is tests/test_hub_token.py's.
     user.write_text("[models.m]\ndownload = true\n")
     host = connectors.load_hosts(user=user, workspace=ws)["gpu"]
     assert (host.threads, host.memory_mb, host.headroom_mb) == (4, 20000, 0.0)
