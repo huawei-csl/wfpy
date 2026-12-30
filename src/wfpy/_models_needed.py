@@ -31,8 +31,10 @@ import shlex
 from pathlib import Path
 from typing import Any, Callable, ParamSpec, TypeVar
 
+from wfpy._engine_look import Look, looks, of_lora, of_model
 from wfpy._generation_progress import Looking
 from wfpy._model_host_client import REGISTRY
+from wfpy._stdio_runtime import say
 from wfpy.connectors import SettingRefused
 
 #: The states of ``wfpy models list --check`` that say a model is not here:
@@ -68,6 +70,9 @@ class Entry:
     #: For a model of an engine of a folder, or a LoRA of one: its state read
     #: from the disk, no host and none of the engine's code asked.
     on_disk: Callable[[], dict[str, Any]] | None = None
+    #: For a model its engine finds itself, or a LoRA of one: the engine's
+    #: own look, asked where wfpy's note of it does not answer.
+    look: Look | None = None
     #: What to do where its token may go to no one
     #: (`_generation_runtime.token_fault`): it is asked of no server then.
     fix: list[str] = dataclasses.field(default_factory=list)
@@ -140,22 +145,23 @@ class Needed:
             "workflow": self.workflow,
             "file": self.file,
             "startsRun": self.starts_run(),
-            "needed": [_shown_row(e.row) for e in self.entries],
+            "needed": [shown_row(e.row) for e in self.entries],
             "missing": [e.row["name"] for e in self.missing()],
             "refused": [e.row["name"] for e in self.refused()],
             "unread": self.unread,
         }
 
 
-def _shown_row(row: dict[str, Any]) -> dict[str, Any]:
+def shown_row(row: dict[str, Any], *, by_agent: bool = True) -> dict[str, Any]:
     """A row as ``--json`` says it: its refusals as objects (`refusals_of`)
     beside ``refusedAtLoad``, the host's facts they are made of left out.
     What its engine does not do is in both: a reader of the JSON takes
     ``refusals`` where ``refusedAtLoad`` says there are any."""
     shown = {k: v for k, v in row.items() if k not in ("refusedAtLoadParts", "misfits")}
     if row.get("refusedAtLoad") or row.get("misfits"):
-        shown["refusals"] = refusals_of(row)
-        by_kind = {no["kind"]: no["reason"] for no in reversed(row.get("misfits") or [])}
+        shown["refusals"] = refusals_of(row, by_agent=by_agent)
+        misfits = reversed(row.get("misfits") or [])
+        by_kind = {no["kind"]: no.get("message") or no["reason"] for no in misfits}
         shown["refusedAtLoad"] = {**by_kind, **(row.get("refusedAtLoad") or {})}
     return shown
 
@@ -259,7 +265,7 @@ def of_plan(plan: Any, source: str, *, allow_model_download: bool = False) -> Ne
             key = str(load["key"])
             if table.runs_on is not None:
                 _of_an_engine(
-                    models, loras, key, resolved, instance, load, found_loras, source, unfit,
+                    models, loras, key, resolved, ask, load, found_loras, source, unfit,
                     revision, variant, allow_model_download,
                 )  # fmt: skip
                 continue
@@ -338,7 +344,7 @@ def _of_an_engine(
     loras: dict[tuple[Any, ...], Entry],
     key: str,
     resolved: Any,
-    instance: str,
+    ask: Any,
     load: dict[str, Any],
     found_loras: list[tuple[Any, float]],
     source: str,
@@ -349,14 +355,15 @@ def _of_an_engine(
 ) -> None:
     """What an agent needs whose model runs on an engine of a folder. The
     files an engine lists are wfpy's to fetch, by the grants of every model;
-    what an engine looks for itself is not yet, nor is a LoRA of one, so no
-    permission lets a run download it. An engine that lists no files, and does
-    not look itself, needs nothing, and is said only where an agent asks it for
-    what it does not do (``unfit``)."""
+    what an engine finds itself (`_engine_look`) is not yet, nor is a LoRA of
+    one, so no permission lets a run download it. An engine that lists no
+    files, and does not look itself, needs nothing, and is said only where an
+    agent asks it for what it does not do (``unfit``)."""
     from wfpy import _generation_runtime as gen
 
-    table = resolved.model
-    if gen.on_disk(table, resolved.host.env) is None and not unfit:
+    table, instance = resolved.model, ask.agent
+    its_own = looks(table)
+    if not its_own and gen.on_disk(table, resolved.host.env) is None and not unfit:
         return
     nothing = _said("ready", f"the {table.engine} engine downloads nothing", True)
     if key not in models:
@@ -366,16 +373,25 @@ def _of_an_engine(
         if not gen.listed_files(table) or gen.fetch_fault(table, resolved.host.env):
             entry.row.update(_held_back())
         entry.request, entry.host, entry.table = None, resolved.host, table
-        entry.on_disk = lambda: gen.on_disk(table, resolved.host.env) or nothing
+        if its_own:
+            entry.look, entry.table = of_model(resolved, load), None
+        else:
+            entry.on_disk = lambda: gen.on_disk(table, resolved.host.env) or nothing
         models[key] = entry
-    models[key].row["agents"].append(instance)
+    entry = models[key]
+    entry.row["agents"].append(instance)
     if unfit:
-        models[key].row.setdefault("misfits", []).extend(unfit)
+        entry.row.setdefault("misfits", []).extend(unfit)
+    elif entry.look is not None:
+        # An engine is asked only what its data file takes.
+        entry.look.ask(ask)
     for lora, _weight in found_loras:
         lora_key = (resolved.host, lora.name, key)
         if lora_key not in loras:
             entry = _lora_entry(lora, resolved, key, source, False)
-            if entry.request is not None:
+            if entry.request is not None and its_own:
+                entry.request, entry.look = None, of_lora(resolved, load, lora)
+            elif entry.request is not None:
                 entry.request, unread = None, "only a run that loads the model looks for its files"
                 entry.on_disk = lambda: _said("unchecked", unread)
             entry.row.update(_held_back())
@@ -635,7 +651,8 @@ def look_here(
     needed: Needed, *, only_held_back: bool, on_entry: Callable[[Entry], None] | None = None
 ) -> list[Entry]:
     """What this process can say without a host: a folder or a file on
-    this machine's disk, the files an engine lists, and a model or a LoRA its
+    this machine's disk, the files an engine lists, a model or a LoRA its
+    engine's look found, by wfpy's note of it (`_engine_look`), and one its
     host's library found whole, by the note it left that holds to the disk
     (`driver.noted_ready`, in the cache the host's environment names).
     The entries left for their hosts: listed files placed by hand are, since
@@ -653,6 +670,13 @@ def look_here(
         if on_entry is not None:
             on_entry(entry)
         row = entry.row
+        if entry.look is not None:
+            noted_here = entry.look.without_a_host()
+            if noted_here is None:
+                left.append(entry)
+            else:
+                row.update(noted_here)
+            continue
         if entry.on_disk is not None:
             row.update(entry.on_disk())
             if row.pop("placed", 0):
@@ -749,6 +773,11 @@ def ask_hosts(
         if on_entry is not None:
             on_entry(entry if entry.table is None else None)
         row = entry.row
+        if entry.look is not None:
+            found = entry.look.asked(gens)
+            unfit = [*(row.get("misfits") or []), *found.pop("misfits")]
+            row.update(found, **({"misfits": unfit} if unfit else {}))
+            continue
         if entry.table is not None:
             name = str(row["name"])
             row.update(
@@ -860,7 +889,7 @@ def refusal(needed: Needed, source: str) -> str:
                 f"{_size(unfinished.get('bytesTotal'))} are here."
             )
         else:
-            lines.append(f"    Detail: {_size_said(entry)}.")
+            lines.append(f"    Detail: {_size_said(entry).removesuffix('.')}.")
         lines += [f"    {line}" for line in row.get("fix") or []]
         if row["pull"]:
             pulls.append(shlex.join(_short_pull(row["pull"], source, here)))
@@ -919,8 +948,11 @@ def refusals_of(row: dict[str, Any], *, by_agent: bool = True) -> list[dict[str,
     name = str(row.get("name"))
     agents = [str(a) for a in row.get("agents") or []]
     # What an engine does not do for an agent, by its data file
-    # (`_engines.misfits`): in these words already.
-    said: list[dict[str, Any]] = [{**no, "agents": agents} for no in row.get("misfits") or []]
+    # (`_engines.misfits`) or its own look: in these words already.
+    said: list[dict[str, Any]] = [
+        {**{k: v for k, v in no.items() if k != "message"}, "agents": agents}
+        for no in row.get("misfits") or []
+    ]
 
     def one(kind: str, agent: Any, reason: str, fix: str, **more: Any) -> None:
         said.append({
@@ -1255,6 +1287,10 @@ def check_before_run(
         # thread that goes on saying it.
         looking.closed = True
         looking.close()
+    for entry in left:
+        if entry.look is not None and entry.row["state"] == "unchecked":
+            name, reason = entry.row["name"], entry.row["reason"]
+            say(f"[wfpy] {name}: not checked before the run: {reason}")
     if needed.missing() or needed.refused():
         hold.give_back()
         raise ModelsMissing(refusal(needed, source or ""))

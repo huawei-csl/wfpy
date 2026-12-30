@@ -418,7 +418,7 @@ nothing from it:
 | Part | Comes with |
 | --- | --- |
 | `fetch`, with `job.partials`, `job.progress` and `job.scratch` | 6 |
-| `look` before a run (`needed`, `list --check`, `needed --sizes`). A run that loads the model asks it today | 6 |
+| `look` with `remote` (`needed --sizes`). `needed`, `list --check`, the check before a run and a load ask it with `remote` false | 6, with `fetch` |
 | `discard`, `search` and `inspect` of an engine | 6 |
 | the driver as an engine of a folder, and an installed package in its place | 5 to 8 |
 
@@ -725,7 +725,7 @@ for another agent.
 | `load` | `load_timeout_s` of the host's table, 900 s |
 | `generate` | the agent's `timeout_ms`, then `cancel_grace_s` |
 | `release` | 10 s. Past it, or where it raises, the model's process is ended |
-| `look` | the load's for a model; 10 s for a LoRA of a loaded model |
+| `look` | in a check, 180 s, or the host's `load_timeout_s` where that is less; at a load, the load's |
 | `fetch` | none, as long as bytes arrive: `download_stall_s` |
 | `search`, `inspect`, `discard` | 180 s |
 
@@ -1162,8 +1162,8 @@ kept once.
   held to the same rules by the same code when it is read.
 - **Whether they are here is said before a run**, from the disk: `wfpy run`
   refuses to start without them, and `models needed`, `list --check` and `pull`
-  say which are missing. An engine with a `look` of its own and no list is said
-  `not checked` there, never that nothing is missing.
+  say which are missing. An engine with a `look` of its own and no list is asked
+  it there (The commands).
 - **The code is `_listed_files.py`**, of the standard library alone: wfpy
   imports it, and the host's processes load it by its path.
 - **A file is held to its hash before it is used**, whoever put it there. A
@@ -1585,7 +1585,7 @@ it:
 | Left | Today | Goes with |
 | --- | --- | --- |
 | LoRAs of an engine that is a folder | `needed` gives no command to fetch one (`pull` is null) | 6, with `fetch` |
-| engines with a `look` or a `fetch` of their own | `needed` and `list --check` say `not checked`, and `models pull` says that this wfpy cannot fetch for them yet | 6, with the asks |
+| engines with a `fetch` of their own | `needed`, `list --check` and a run ask their `look`, and `models pull` says that this wfpy cannot fetch for them yet | 6, with `fetch` |
 | `models search` and `inspect` of an engine | they say only that this wfpy cannot do it yet, or read its model's name as a hub's | 6 |
 | an agent that both the engine and the model's class refuse | a run says the engine's refusal alone, and `needed --sizes` says both: the class is the look's to know | 6 |
 | a real download by a run | tested with a server on this machine. `wfpy models pull` fetched MMAudio's seven files for real, stopped once and gone on with, by the same path | 7, in its check of the real model |

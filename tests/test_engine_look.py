@@ -6,6 +6,7 @@ The engines are a few lines each, and none imports a library."""
 
 from __future__ import annotations
 
+import os
 import sys
 from pathlib import Path
 from typing import Any, Iterator
@@ -61,12 +62,15 @@ _TWO = [{"agent": "a", "inputs": ["text"], "options": {}}, {"agent": "b", "input
             "{'folder': '/m', 'files': ['/m/a', '/m/b']}",
             {"path": "/m", "files": 2, "restsOn": ["/m/a", "/m/b"]},
         ),
+        ("{'folder': 'm'}", {"path": os.path.abspath("m"), "restsOn": []}),
+        # More than a note holds: said to be here, and asked again each time.
+        ("{'files': ['/m'] * 5_001}", {"files": 5_001, "restsOn": []}),
         (
             "{'why': 'not in\\x1b[31m the cache', 'unfinished': {'bytes': 3, 'of': 9, 'x': 1}}",
             {
                 "cached": False,
                 "reason": "not in\\x1b[31m the cache",
-                "unfinished": {"bytes": 3, "of": 9},
+                "unfinished": {"bytesHave": 3, "bytesTotal": 9},
             },
         ),
         ("{'unknown': 'the hub is away'}", {"cached": False, "unknown": "the hub is away"}),
@@ -183,6 +187,28 @@ def test_a_load_goes_on_where_the_look_cannot_tell(tmp_path: Path, host: ModelHo
     folder = _that(tmp_path, "return {'unknown': 'the hub is away'}")
     host.request(_load(folder), timeout=30)
     assert _log(folder, "load")
+
+
+@pytest.mark.parametrize(
+    ("refusal", "line", "parts"),
+    [
+        (
+            {"reason": "Too long.", "fix": "Ask for 30 s."},
+            "Too long. Ask for 30 s.",
+            {"reason": "Too long.", "fix": "Ask for 30 s."},
+        ),
+        ({"reason": "Too long."}, "Too long.", {"reason": "Too long."}),
+        # A sentence of the engine's own is the whole of it.
+        ({"message": "No.", "reason": "Too long.", "fix": "Less."}, "No.", {}),
+    ],
+)
+def test_a_refusal_at_a_load_is_in_a_line_and_in_fields(
+    tmp_path: Path, host: ModelHost, refusal: dict[str, str], line: str, parts: dict[str, str]
+) -> None:
+    folder = _that(tmp_path, f"return {{'refusals': [{refusal!r}]}}")
+    with pytest.raises(ModelHostError) as err:
+        host.request(_load(folder), timeout=30)
+    assert (str(err.value), err.value.code, err.value.parts) == (line, "bad-options", parts)
 
 
 def test_a_check_of_files_the_engine_lists_runs_none_of_its_code(

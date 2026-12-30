@@ -2220,6 +2220,7 @@ def _loaded_or_past(
     ready: Callable[[_Pending], bool],
     left: float,
     stopping: list[bool],
+    late: str | None = None,
 ) -> tuple[_Pending, float]:
     """Request ``rid`` (a load or a pull) once ``ready`` holds of it or it is
     interrupted, and what is left of ``left``, its ``load_timeout_s``.
@@ -2250,7 +2251,7 @@ def _loaded_or_past(
         left -= time.monotonic() - began
         if not (ready(pending) or pending.interrupted or pending.downloading):
             stopping.append(True)
-            _past_load_timeout(host, rid)
+            _past_load_timeout(host, rid, late)
     return pending, left
 
 
@@ -2337,16 +2338,17 @@ def _stalled(host: ModelHost, rid: int) -> None:
     )
 
 
-def _past_load_timeout(host: ModelHost, rid: int) -> None:
-    """A load or a pull past ``load_timeout_s``, its downloads not counted:
-    it is cancelled, and the host kept if it answers within the grace. A
-    load in the library, which cannot be stopped, ends with the model's own
-    process, which the host kills, and nothing else."""
+def _past_load_timeout(host: ModelHost, rid: int, late: str | None = None) -> None:
+    """A load or a pull past ``load_timeout_s``, its downloads not counted, or
+    past the bound ``late`` says: it is cancelled, and the host kept if it
+    answers within the grace. A load in the library, which cannot be stopped,
+    ends with the model's own process, which the host kills, and nothing
+    else."""
     spec = host.spec
     limit = spec.limit("load_timeout_s")
     ended = _stop(host, rid, spec.cancel_grace_s, spec.limit("cancel_grace_s"))
     raise ModelHostTimeout(
-        f"loading took longer than {limit}; "
+        f"{late or f'loading took longer than {limit}'}; "
         + (
             "the model's process was stopped, and the host kept"
             if ended is not None
@@ -2398,6 +2400,7 @@ def pull(
     *,
     on_event: Callable[[dict[str, Any]], None] | None = None,
     generations: Generations | None = None,
+    late: tuple[float, str] | None = None,
 ) -> dict[str, Any]:
     """Whether a model is in its host's cache, after a download when
     ``request["download"]`` (``wfpy models pull`` and ``list --check``).
@@ -2405,7 +2408,8 @@ def pull(
     spends downloading not counted, and its download by
     ``download_stall_s`` without progress (`_loaded_or_past`); an
     interrupt, from another thread (``generations``) or in this one, stops a
-    download as a run's does."""
+    download as a run's does. ``late``: the most an engine's own look may
+    take, in place of ``load_timeout_s``, and what is said past it."""
     spec = host.spec
     rid = host.register(on_event)
     stopping: list[bool] = []
@@ -2420,7 +2424,8 @@ def pull(
             timeout=spec.load_timeout_s,
             limit=spec.limit("load_timeout_s"),
         )
-        pending, _ = _loaded_or_past(host, rid, lambda p: p.done, spec.load_timeout_s, stopping)
+        most, said = late or (spec.load_timeout_s, None)
+        pending, _ = _loaded_or_past(host, rid, lambda p: p.done, most, stopping, said)
         if pending.interrupted and not pending.done:
             stopping.append(True)
             raise ModelHostInterrupted(_stop_load(host, rid, "the pull"))

@@ -376,10 +376,26 @@ at 0 and at 1 alike. A Ctrl-C ends the command as it ends `list --check`.
   them; `path`, where it is here: its folder, or the folder of all such files
   where they came with another model and its own is not made yet. `pull` and `mayDownload` are as
   for every other model, and so is a run whose files are missing. Files placed
-  by hand and not read yet are in `reason` too, beside those missing. An engine that looks for its files itself (`answers` has `look`) gives its model
-  the state `unchecked`, which refuses nothing: its code runs only in a run
-  that loads the model. An engine that lists no files and has no `look` needs
+  by hand and not read yet are in `reason` too, beside those missing. An engine that lists no files and has no `look` needs
   none, and is left out. `list --check` says the same of the model's table.
+- A model whose engine finds its files itself (`answers` has `look`,
+  docs/engines.md) has the state its engine's look gives:
+  - `ready`, with `path` where the look says a folder;
+  - `not-cached`, with the look's words in `reason`; `pull` is null and `fix`
+    says how to get the files, since wfpy downloads nothing for such an engine.
+    `unfinished` has `bytesHave` and `bytesTotal` alone, where the look says
+    them. A run is refused;
+  - `unchecked`, which refuses nothing, where the look could not tell, raised,
+    answered in another shape than the contract's, or was not over within 180
+    seconds or the host's `load_timeout_s`, the shorter of the two. `reason`
+    says which. A run says it in one line and starts.
+
+  What the look refuses of an agent is in `refusals`, with a `kind` of the
+  engine's own (`engine` where it gives none), and in `refusedAtLoad`: a run is
+  refused by it. The look runs in the model's own process of its host, never in
+  wfpy nor in the host, and only where wfpy's note of its last answer
+  (`~/.cache/wfpy/ready/`) does not hold, or an agent asks something new. A LoRA
+  of such an engine is said the same way.
 - `fix`: what to do as a list of lines, where wfpy downloads nothing whatever
   allows it; `pull` is null then and `mayDownload` not allowed,
   `--allow-model-download` included. In one case the table names a token
@@ -392,7 +408,7 @@ at 0 and at 1 alike. A Ctrl-C ends the command as it ends `list --check`.
   (docs/proposals/engines.md, Trust and safety). The hub is asked nothing then,
   `--sizes` included. In the other case, of files an engine lists, the host's
   environment says to use no network (`HF_HUB_OFFLINE`). `list --check` has it
-  too.
+  too. So has a model whose engine finds its files itself, where it is not here.
 - `referenceFrom`: the agents that give the model a reference image (a
   video agent with an image input).
 - `refusedAtLoad`: what the model's load would refuse before reading any

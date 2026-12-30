@@ -87,7 +87,12 @@ def question(
         dict(model),
         {k: v for k, v in table.items() if k != "token_env"},
         [python, os.path.realpath(python)],
-        {name: environ.get(name) for name in sorted(cache_env)},
+        # A path that is not whole is another place in another folder.
+        {
+            name: environ[name] and os.path.abspath(environ[name])
+            for name in sorted(cache_env)
+            if name in environ
+        },
     ]
     files = _engine_files(engine_folder)
     return Question(_hash(subject), "" if files is None else _hash(files))
@@ -105,12 +110,19 @@ class Noted:
     files: int
     bytes: int
     asks: tuple[str, ...]
+    #: Those files.
+    paths: tuple[str, ...] = ()
 
     def new(self, asks: Sequence[Mapping[str, Any]], look_reads: Iterable[str]) -> list[Any]:
         """Those of ``asks`` the look has not answered: its engine is to be
         asked them, of the noted folder."""
         reads = list(look_reads)
         return [ask for ask in asks if _ask(ask, reads) not in self.asks]
+
+    def made(self, kind: str) -> bool:
+        """Whether the look has answered an ask of this ``kind``: a model may
+        need more files for a video than for a picture."""
+        return any(str(ask).startswith(f"[{json.dumps(kind)}, ") for ask in self.asks)
 
 
 def read(asked: Question, environ: Mapping[str, str]) -> Noted | None:
@@ -127,7 +139,8 @@ def read(asked: Question, environ: Mapping[str, str]) -> Noted | None:
     folder = note["folder"]
     if folder is not None and not os.path.isdir(folder):
         return None
-    return Noted(folder, note["file"], len(note["files"]), size, tuple(note["asks"]))
+    paths = tuple(entry[0] for entry in note["files"])
+    return Noted(folder, note["file"], len(paths), size, tuple(note["asks"]), paths)
 
 
 def write(
@@ -168,6 +181,14 @@ def write(
         answered = [*before["asks"], *answered]
     note["asks"] = list(dict.fromkeys(answered))[-MOST_ASKS:]
     return _written(_path(asked, environ), note)
+
+
+def drop(asked: Question, environ: Mapping[str, str]) -> None:
+    """Remove the note of ``asked``: a look said that the model is not here."""
+    try:
+        os.remove(_path(asked, environ))
+    except OSError:
+        pass
 
 
 # ── The file ──────────────────────────────────────────────────────────────

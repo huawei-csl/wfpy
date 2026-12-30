@@ -1040,6 +1040,7 @@ def cmd_models(args: argparse.Namespace) -> None:
         sys.exit(1)
     if args.check:
         from wfpy._generation_progress import Looking
+        from wfpy._models_needed import shown_row
 
         # Its hosts start, and their libraries are imported: a check of
         # seconds says on a terminal what it looks for, on stderr alone.
@@ -1051,13 +1052,9 @@ def cmd_models(args: argparse.Namespace) -> None:
                     looking.at("model", str(row["name"]))
                     row.update(_model_check(row, args.workspace, looking))
                     # The host's facts become the refusals' plain words.
-                    parts = row.pop("refusedAtLoadParts", None)
-                    if row.get("refusedAtLoad"):
-                        from wfpy._models_needed import refusals_of
-
-                        row["refusals"] = refusals_of(
-                            {**row, "refusedAtLoadParts": parts or {}}, by_agent=False
-                        )
+                    shown = shown_row(row, by_agent=False)
+                    row.clear()
+                    row.update(shown)
                 for row in tables["loras"]:
                     looking.at("lora", str(row["name"]))
                     row.update(_lora_check(row, args.workspace))
@@ -1253,7 +1250,7 @@ def _needed_said(needed: Any) -> None:
         row = entry.row
         revision = f" at {str(row['revision'])[:7]}" if row.get("revision") else ""
         agents = ", ".join(row["agents"])
-        local = entry.request is None
+        local = entry.request is None and entry.look is None
         said = (_FOUND_SAID if local and row["kind"] == "lora" else _CHECK_SAID).get(
             str(row.get("state")), str(row.get("state"))
         )
@@ -1685,6 +1682,26 @@ def _placed_checked(table: Any, workspace: str) -> dict[str, Any]:
         REGISTRY.run_finished()
 
 
+def _looked_for(name: str, workspace: str) -> dict[str, Any]:
+    """The state of a model that its engine finds itself: by wfpy's note, else
+    by the engine's own look, asked of its host (`_engine_look`)."""
+    from wfpy._engine_look import of_table
+    from wfpy._model_host_client import REGISTRY, Generations
+
+    try:
+        look = of_table(name, workspace)
+    except ValueError as exc:
+        return {"state": "unchecked", "ready": False, "cached": None, "reason": str(exc)}
+    found = look.without_a_host()
+    if found is not None:
+        return found
+    REGISTRY.run_started()
+    try:
+        return look.asked(Generations())
+    finally:
+        REGISTRY.run_finished()
+
+
 def _model_check(row: dict[str, Any], workspace: str, looking: Any) -> dict[str, Any]:
     """Whether a model of `wfpy models list --check` would load: its host
     looks into its cache and runs the check a load runs on what it finds
@@ -1705,9 +1722,12 @@ def _model_check(row: dict[str, Any], workspace: str, looking: Any) -> dict[str,
         state, ready, reason = check_served(row["name"], workspace)
         return {"state": state, "ready": ready, "cached": None, "reason": reason}
     from wfpy import connectors
+    from wfpy._engine_look import looks
     from wfpy._generation_runtime import nothing_to_pull, on_disk
 
     table = connectors.load_models(workspace).get(str(row["name"]))
+    if table is not None and looks(table):
+        return _looked_for(table.name, workspace)
     if table is not None and table.runs_on is not None:
         host = connectors.load_hosts(workspace).get(str(row["host"]))
         found = on_disk(table, host.env if host is not None else ())
@@ -1753,6 +1773,9 @@ def _unfinished_said(name: str, unfinished: dict[str, Any]) -> str:
     from wfpy._generation_runtime import _size
 
     sizes = f"{_size(unfinished.get('bytesHave'))} of {_size(unfinished.get('bytesTotal'))}"
+    if "filesTotal" not in unfinished:
+        # As an engine's own look says it, whose files wfpy does not download.
+        return f"its download did not finish: {sizes} are here"
     if unfinished.get("sizesUnknown"):
         sizes += f", {unfinished['sizesUnknown']} files of a size the hub did not give"
     if unfinished.get("bytesKept"):

@@ -3595,7 +3595,7 @@ class WorkerEngine(Engine):
                     on_ask=lambda ask: host.answer_ask(ask, job, owned, None),
                     cancel=job.cancel,
                     kill_after=host.kill_after_cancel(LOAD_CANCEL_KILL_S),
-                    what="pull",
+                    what="look" if self.folder else "pull",
                 )
             except HostError as exc:
                 if exc.untrusted:
@@ -4050,6 +4050,9 @@ def _sound_of_numbers(samples: Any, port: Any) -> _Sound:
     return sound
 
 
+#: The most files of a look that are said to wfpy, which notes no more
+#: (``_ready_notes.MOST_FILES``).
+MOST_LOOKED_FILES = 5_000
 #: What a refusal of a ``look`` says, beside its ``facts``, each a text.
 _REFUSAL = ("kind", "agent", "reason", "fix", "command", "check", "detail", "message", "code")
 
@@ -4320,11 +4323,13 @@ class FolderEngine(Engine):
             return
         found = self._looked(asked, job)
         for refusal in found["refusals"]:
-            code = refusal.get("code")
+            code, given = refusal.get("code"), [k for k in ("reason", "fix") if k in refusal]
+            pieces = [(key, refusal[key]) for key in given]
+            if len(pieces) == 2:
+                pieces.insert(1, ("", " "))
             raise HostError(
                 code if code in ERROR_CODES else "bad-options",
-                refusal.get("message")
-                or " ".join(refusal[key] for key in ("reason", "fix") if key in refusal),
+                refusal.get("message") or InParts(*pieces),
             )
         if found["why"]:
             raise HostError("not-cached", found["why"])
@@ -4366,7 +4371,7 @@ class FolderEngine(Engine):
         )
         found["files"] = [os.fspath(file) for file in files]
         for key in ("why", "unknown"):
-            found[key] = _shown(given[key], lines=True) if given.get(key) else ""
+            found[key] = _cut(_shown(given[key], lines=True)) if given.get(key) else ""
         unfinished = given.get("unfinished") or None
         must(
             unfinished is None
@@ -4388,7 +4393,7 @@ class FolderEngine(Engine):
             facts = refusal.get("facts") or {}
             must(isinstance(facts, dict), "The facts of a refusal must be a dict.")
             said: dict[str, Any] = {
-                key: _shown(refusal[key], lines=True) for key in _REFUSAL if refusal.get(key)
+                key: _cut(_shown(refusal[key], lines=True)) for key in _REFUSAL if refusal.get(key)
             }
             if not {"message", "reason", "fix"} & said.keys():
                 said["reason"] = (
@@ -4483,11 +4488,15 @@ class FolderEngine(Engine):
         if found["unknown"]:
             return {**reply, "cached": False, "unknown": found["unknown"]}
         if found["why"]:
-            more = {"unfinished": found["unfinished"]} if found["unfinished"] else {}
+            left = found["unfinished"]
+            more = {"bytesHave": left["bytes"], "bytesTotal": left["of"]} if left else {}
+            more = {"unfinished": more} if more else {}
             return {**reply, "cached": False, "reason": found["why"], **more}
+        path = found["file"] if what == "lora" else found["folder"] or asked["folder"]
+        rests_on = found["files"] if len(found["files"]) <= MOST_LOOKED_FILES else []
         return {
-            **reply, "path": found["file"] or found["folder"] or asked["folder"],
-            "files": len(found["files"]), "restsOn": found["files"],
+            **reply, "path": path and os.path.abspath(path),
+            "files": len(found["files"]), "restsOn": rests_on,
         }  # fmt: skip
 
     def loras_missing(self, request: dict[str, Any], host: Host) -> bool:

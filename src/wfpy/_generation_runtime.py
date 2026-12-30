@@ -3321,9 +3321,9 @@ def on_disk(table: ModelTable, env: Any) -> dict[str, Any] | None:
     download of it kept a part of a file, and ``fix`` (what to do, a line each)
     where nothing lets wfpy fetch it (`fetch_fault`). Files placed by hand that
     nobody read for their hash yet are ``unchecked``, with ``placed`` (bytes):
-    `check_placed` has them read. None where nothing is said
-    to be needed: an engine that lists no files of the model and does not look
-    itself."""
+    `check_placed` has them read. None where the disk says nothing: an engine
+    that lists no files of the model needs none, or finds them itself
+    (`_engine_look.looks`)."""
     from wfpy import _listed_files
     from wfpy._model_host import listed_missing
 
@@ -3340,9 +3340,7 @@ def on_disk(table: ModelTable, env: Any) -> dict[str, Any] | None:
                         path=model, filesTotal=None, bytesTotal=None)  # fmt: skip
         return said("not-cached", "a folder that does not exist", False)
     if not listed_files(table):
-        if "look" not in engine.data["answers"]:
-            return None
-        return said("unchecked", "only a run that loads the model looks for its files", None)
+        return None
     try:
         store = _store_of(table, env)
         found = store.look()
