@@ -93,6 +93,8 @@ import uuid
 from pathlib import Path
 from typing import IO, Any, Callable, Collection, Iterator
 
+from wfpy._agent_text import AgentText, secret_values
+
 logger = logging.getLogger("wfpy.model_host")
 
 #: The host program, run by its path (``<python> -I <HOST_FILE>``).
@@ -129,7 +131,15 @@ CANCEL_WRITE_S = 5.0
 #: hub's answers included; past it the question is cancelled, its process
 #: killed.
 HUB_ANSWER_S = 180.0
+#: PyTorch's variables that force ``torch.load`` to read weights only, and
+#: not to; with both set it refuses every load.
+WEIGHTS_ONLY_ENV = ("TORCH_FORCE_WEIGHTS_ONLY_LOAD", "TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD")
 _CHUNK = 65536
+#: How long the last lines of a host's log are waited for (``log_tail``).
+LOG_READ_S = 2.0
+#: The most of a host's log read once the host has ended: a pipe holds 64 KiB,
+#: and 1 MiB at the most a person may give one on Linux.
+_LEFT_IN_THE_PIPE = 1 << 20
 #: What stands for the middle of a line too long to keep.
 _CUT = b" [cut] "
 #: The start of a reply: the host writes the id first.
@@ -156,15 +166,43 @@ def _pid_namespace() -> str | None:
     return f"{info.st_dev}:{info.st_ino}"
 
 
+def engine_code_said(code: Any) -> str:
+    """What ``wfpy engines check`` and ``wfpy run --verbose`` say of a code of
+    an engine's that wfpy does not have (``engineCode`` in a host's reply);
+    "" where it gave none."""
+    return f"The engine gave the code '{code}', which wfpy does not have." if code else ""
+
+
 class ModelHostError(RuntimeError):
     """A host answered a request with an error (``_model_host.ERROR_CODES``).
     ``lora`` names the LoRA of ``options["loras"]`` an error is of (a LoRA
-    not in the cache, or one that does not fit the model), when it is."""
+    not in the cache, or one that does not fit the model), when it is.
+    ``where`` says the line of an engine's code that failed, when one did:
+    ``file`` (in the engine's folder), ``line`` and ``function``.
+    ``released``: the host unloaded the model for it, and the next firing
+    loads it again. ``engine_code``: the code an engine gave that wfpy does
+    not have, a mistake for whoever writes the engine, which the message
+    leaves out (`code_said`)."""
 
-    def __init__(self, code: str, message: str, *, lora: str | None = None) -> None:
+    def __init__(
+        self,
+        code: str,
+        message: str,
+        *,
+        lora: str | None = None,
+        where: dict[str, Any] | None = None,
+        released: bool = False,
+        engine_code: str | None = None,
+    ) -> None:
         super().__init__(message)
         self.code = code
         self.lora = lora
+        self.where = where
+        self.released = released
+        self.engine_code = engine_code
+
+    def code_said(self) -> str:
+        return engine_code_said(self.engine_code)
 
 
 class ModelHostDied(RuntimeError):
@@ -435,6 +473,13 @@ class _Pending:
         #: (`_PROGRESS`), and when it last changed, or the download began.
         self.progress: tuple[Any, ...] = ()
         self.moved_at = 0.0
+        #: What it waited for by that event, and the file: ``saving`` (the
+        #: disk) or ``waiting`` (another wfpy). Said by `_stalled`; neither
+        #: is progress, or a disk that hangs would be waited for for ever. Or
+        #: ``checking``, in a check of files placed by hand, which only reads,
+        #: and ``another-checks`` where another wfpy reads the file. Whether it
+        #: is such a check is last.
+        self.held_up: tuple[str, str, bool] | None = None
 
     def mark(
         self,
@@ -443,10 +488,12 @@ class _Pending:
         done: bool = False,
         interrupted: bool = False,
         progress: tuple[Any, ...] = (),
+        held_up: tuple[str, str, bool] | None = None,
         dry: bool = False,
     ) -> None:
         with self.lock:
             if event == "downloading" and not dry:
+                self.held_up = held_up
                 if not self.downloading or _moved(self.progress, progress):
                     self.moved_at = time.monotonic()
                 self.progress = progress
@@ -504,6 +551,14 @@ class ModelHost:
         #: ``_finish`` has run: the host has ended, its readers with it.
         self._ended_event = _Latch()
         self._stderr_tail: collections.deque[str] = collections.deque(maxlen=STDERR_TAIL)
+        #: The environment the host was given, the variables the requests
+        #: named for a token, and the door each text of the host goes through:
+        #: its log and its errors may quote a value of either.
+        self._env: dict[str, str] = {}
+        self._token_names: frozenset[str] = frozenset()
+        self._text = AgentText()
+        #: How many times the log's reader found nothing more to read.
+        self._log_idle = 0
         self._readers: list[threading.Thread] = []
         # Every event the host sent, counted by kind: tests wait on these, the
         # protocol's own order, rather than on a sleep being long enough.
@@ -521,10 +576,18 @@ class ModelHost:
         # A Hugging Face token found on the machine is never sent by default.
         env.setdefault("HF_HUB_DISABLE_IMPLICIT_TOKEN", "1")
         env.setdefault("HF_HUB_DISABLE_TELEMETRY", "1")
+        # PyTorch reads a pickled file as data and runs no code of it, in every
+        # model's process, whatever an engine's library asks. Whoever sets one
+        # of the two in the host's table has what they set.
+        if not any(key in dict(self.spec.env) for key in WEIGHTS_ONLY_ENV):
+            env[WEIGHTS_ONLY_ENV[0]] = "1"
+            env.pop(WEIGHTS_ONLY_ENV[1], None)
         # Not the table's to change: the host ends when this process is gone,
         # when it can tell that this process id is one of its own namespace.
         env[PARENT_ENV] = str(os.getpid())
         env[PID_NS_ENV] = _pid_namespace() or ""
+        self._env = env
+        self._hide_the_tokens_of({})
         kwargs: dict[str, Any] = {}
         if os.name == "posix":
             # Its own session: the Ctrl-C a terminal sends to wfpy does not
@@ -579,6 +642,20 @@ class ModelHost:
             self.kill()
             raise
         self.python_version = str(hello.get("python") or "")
+
+    def _hide_the_tokens_of(self, request: dict[str, Any]) -> None:
+        """Have what the host says from now on hold no value of the variables
+        that ``request`` names for a token (``tokenEnv``, a LoRA's too), nor of
+        those whose name says they are secrets."""
+        asks = [request, *(request.get("loras") or [])]
+        named = {str(a["tokenEnv"]) for a in asks if isinstance(a, dict) and a.get("tokenEnv")}
+        if request and named <= self._token_names:
+            return
+        self._token_names |= named
+        # PWD is no password: the folder wfpy runs in, which errors name.
+        env = {name: value for name, value in self._env.items() if name != "PWD"}
+        given = {name: env[name].strip() for name in self._token_names if name in env}
+        self._text = AgentText(secret_values(env, given))
 
     def _hello(self, generations: Generations | None) -> dict[str, Any]:
         limit = f"HELLO_TIMEOUT_S = {HELLO_TIMEOUT_S:g} s"
@@ -903,6 +980,7 @@ class ModelHost:
         """Write request ``rid`` within ``timeout``, which ``limit`` names in
         the message of a host that does not read it."""
         line = json.dumps({**message, "id": rid}, default=str) + "\n"
+        self._hide_the_tokens_of(message)
         loras = message.get("loras")
         if message.get("download") or (
             isinstance(loras, list)
@@ -968,11 +1046,17 @@ class ModelHost:
         reply = pending.reply or {}
         if not reply.get("ok"):
             error = reply.get("error") or {}
-            lora = error.get("lora")
+            lora, where = error.get("lora"), error.get("where")
+            engine_code = error.get("engineCode")
             raise ModelHostError(
                 str(error.get("code") or "failed"),
-                str(error.get("message") or ""),
+                self._text.masked(str(error.get("message") or "")),
                 lora=lora if isinstance(lora, str) else None,
+                where=where if isinstance(where, dict) else None,
+                released=error.get("released") is True,
+                engine_code=(
+                    self._text.masked(engine_code) if isinstance(engine_code, str) else None
+                ),
             )
         return reply
 
@@ -1072,7 +1156,7 @@ class ModelHost:
         buffer = bytearray()
         head: bytes | None = None  # the start of a line longer than limit
         try:
-            for chunk in self._chunks(stream):
+            for chunk in self._chunks(stream, to_its_end=not is_stdout):
                 buffer += chunk
                 while True:
                     end = buffer.find(b"\n")
@@ -1104,7 +1188,9 @@ class ModelHost:
             if is_stdout:
                 self._ended()
 
-    def _chunks(self, stream: IO[bytes]) -> Iterator[bytes]:
+    def _chunks(self, stream: IO[bytes], to_its_end: bool) -> Iterator[bytes]:
+        """What comes of ``stream``; ``to_its_end``, what it still holds once
+        wfpy has ended the host too, and no wait for more."""
         if os.name != "posix":  # pragma: no cover - Windows is not tested
             while True:
                 chunk = stream.read1(_CHUNK)  # type: ignore[attr-defined]
@@ -1124,8 +1210,19 @@ class ModelHost:
                 if not chunk:
                     return
                 yield chunk
-            elif self._exited():
+            else:
+                if to_its_end:
+                    self._log_idle += 1
+                if self._exited():
+                    return
+        for _ in range(_LEFT_IN_THE_PIPE // _CHUNK if to_its_end else 0):
+            try:
+                chunk = os.read(fd, _CHUNK)
+            except BlockingIOError:
                 return
+            if not chunk:
+                return
+            yield chunk
 
     def _on_stdout(self, raw: bytes, cut: bool) -> None:
         if cut:
@@ -1172,7 +1269,7 @@ class ModelHost:
             "failed",
             f"model host '{self.spec.name}' answered with a line of more than "
             f"{STDOUT_LINE_BYTES:,} bytes, the protocol's limit, which wfpy does not read; "
-            f"it starts: {start}",
+            f"it starts: {self._text.masked(start)}",
         )
         pending.mark(done=True)
 
@@ -1189,9 +1286,15 @@ class ModelHost:
             progress = (
                 tuple(message.get(key) for key in _PROGRESS) if event == "downloading" else ()
             )
+            read, only = message.get("checking"), bool(message.get("checkOnly"))
+            held_up = next(((k, str(message[k]), only) for k in ("saving", "waiting")
+                            if message.get(k)), None)  # fmt: skip
+            if isinstance(read, dict) and (held_up is not None or only):
+                held_up = ("another-checks" if held_up else "checking", str(read.get("name")), only)
             # A dry look (``models needed --sizes``) fetches nothing: no
             # download state, its request bounded as a check.
-            pending.mark(event=event, progress=progress, dry=bool(message.get("dryRun")))
+            pending.mark(event=event, progress=progress, held_up=held_up,
+                         dry=bool(message.get("dryRun")))  # fmt: skip
             if pending.on_event is not None:
                 try:
                     pending.on_event(message)
@@ -1203,8 +1306,23 @@ class ModelHost:
             self.event_counts[str(message.get("event"))] += 1
         self._event_wakers.wake()
 
+    def log_tail(self) -> list[str]:
+        """The last lines of the host's log (``STDERR_TAIL``): what it and its
+        models' processes printed, which ``wfpy run --verbose`` shows as it
+        comes, and the message of a host that died quotes. What was printed
+        before an answer is in it once the answer has come: the log is another
+        pipe, so its reader is given the time to have read it."""
+        idle, until = self._log_idle, time.monotonic() + LOG_READ_S
+        # Twice: the first may have begun before the answer came.
+        while self._log_idle < idle + 2 and time.monotonic() < until:
+            if not any(reader.is_alive() for reader in self._readers[1:]):
+                break
+            time.sleep(READ_POLL_S / 10)
+        with self._guard:
+            return list(self._stderr_tail)
+
     def _on_stderr(self, raw: bytes, cut: bool) -> None:
-        line = raw.decode("utf-8", "replace").rstrip()
+        line = self._text.masked(raw.decode("utf-8", "replace").rstrip())
         # Under the guard: the tail is read by another thread when the host
         # dies, and a deque changed while it is read raises.
         with self._guard:
@@ -1226,8 +1344,7 @@ class ModelHost:
                 f"was killed by signal {-status}" if status < 0 else f"exited with status {status}"
             )
         )
-        with self._guard:
-            tail = "\n".join(list(self._stderr_tail)).strip()
+        tail = "\n".join(self.log_tail()).strip()
         message = f"model host '{self.spec.name}' (pid {self.pid}) {how}"
         if tail:
             message += f"; the end of its stderr:\n{tail}"
@@ -2012,7 +2129,7 @@ def _generate_once(
                     "written, and nothing of it was kept"
                 )
             else:
-                how = "cancelled at the end of a step"
+                how = _how_cancelled(ended)
             raise ModelHostInterrupted(f"the run was interrupted; the generation was {how}")
         ended = _stop(host, rid, clock.to_the_end(), both, stop_until)
         if ended is None:
@@ -2024,7 +2141,7 @@ def _generate_once(
             raise ModelHostTimeout(
                 f"took longer than {limit}: it ended after the limit, and its files are removed"
             )
-        raise ModelHostTimeout(f"took longer than {limit} and was cancelled at the end of a step")
+        raise ModelHostTimeout(f"took longer than {limit} and was {_how_cancelled(ended)}")
     except BaseException as exc:
         if not isinstance(exc, Exception):
             # An interrupt raised in this thread's own wait: a firing in a
@@ -2038,6 +2155,14 @@ def _generate_once(
         raise
     finally:
         _drop(host, rid, generations)
+
+
+def _how_cancelled(ended: dict[str, Any]) -> str:
+    """How a cancelled generation ended, from its reply: by itself, or with
+    its model's process (``ended`` of the error)."""
+    if (ended.get("error") or {}).get("ended"):
+        return "cancelled; it did not stop by itself, so its model's process was ended"
+    return "cancelled at the end of a step"
 
 
 def _wait_loaded(host: ModelHost, rid: int, pending: _Pending, stopping: list[bool]) -> _Pending:
@@ -2164,10 +2289,29 @@ def _stalled(host: ModelHost, rid: int) -> None:
     it answers within the grace. What it fetched is kept, and the next pull
     goes on from it."""
     spec = host.spec
+    limit = spec.limit("download_stall_s")
+    with host._guard:
+        pending = host._pending.get(rid)
+    held_up = pending.held_up if pending is not None else None
+    why = f"the download received nothing for {limit}"
+    if held_up is not None:
+        what, name, _ = held_up
+        why = {
+            "saving": f"the disk did not finish writing {name!r} within {limit}",
+            "checking": f"the disk gave no more of {name!r}, which wfpy was checking, for {limit}",
+            "another-checks": f"another wfpy is checking {name!r}, and read no more of it for "
+            f"{limit}",
+        }.get(what, f"another wfpy is fetching {name!r}, and nothing of it arrived for {limit}")
     ended = _stop(host, rid, spec.cancel_grace_s, spec.limit("cancel_grace_s"))
+    stopped = "" if ended is not None else ", and the host with it"
+    if held_up is not None and held_up[2]:
+        look = "look at that disk" if held_up[0] == "checking" else "let the other finish"
+        raise ModelHostTimeout(
+            f"{why}; the check was stopped{stopped}. A file it read to its end is not read "
+            f"again: {look}, then run the same command again"
+        )
     raise ModelHostTimeout(
-        f"the download received nothing for {spec.limit('download_stall_s')}; it was stopped"
-        + ("" if ended is not None else ", and the host with it")
+        f"{why}; {'it' if held_up is None else 'the download'} was stopped{stopped}"
         + ". The files it completed stay in the cache, with what it had of the files in "
         "flight: pull the model again (wfpy models pull) and the download goes on from them"
     )

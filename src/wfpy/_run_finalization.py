@@ -241,6 +241,9 @@ def _persist_run_record(
             "contextStore": plan.context_store,
         },
     }
+    generated = plan.options.get("_wf_generated")
+    if generated:
+        run_record["generated"] = list(generated)
     if error is not None:
         run_record["error"] = error
     if resumed_from is not None:
@@ -350,6 +353,14 @@ def append_ledger_line(base_out_dir: Path, log_entry: dict[str, Any]) -> None:
             f.write(_runtime_json_dumps_line(log_entry) + "\n")
     except OSError:
         pass
+
+
+def engine_code_of(error: BaseException) -> dict[str, str]:
+    """``engineCode`` of a record's error: the code an engine gave that wfpy
+    does not have (`ModelHostError.engine_code`), for whoever writes the
+    engine. Not ``code``, which would read as one of wfpy's own."""
+    code = getattr(error, "engine_code", None)
+    return {"engineCode": code} if isinstance(code, str) else {}
 
 
 def _write_error_overlay(

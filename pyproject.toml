@@ -85,14 +85,23 @@ where = ["src"]
 
 # The shipped Agent Skills and class templates are data, not modules (the
 # templates are read, never imported), so they need naming here or a wheel
-# install has none.
+# install has none; so do the engines `wfpy engines new` starts a person with.
 [tool.setuptools.package-data]
-wfpy = ["skills/**/*.md", "templates/**/*.py"]
+wfpy = [
+    "skills/**/*.md",
+    "templates/**/*.py",
+    "engines/**/*.toml",
+    "engines/**/*.py",
+    "engine_templates/*.toml",
+    "engine_templates/*.py",
+]
 
 [tool.mypy]
 python_version = "3.10"
 strict = true
 warn_return_any = true
+# What `wfpy engines new` writes: a person's first engine, with no types in it.
+exclude = ["wfpy/engine_templates/"]
 
 # Optional `agent`-extra dependencies: absent on a plain `[dev]` install, and
 # `acp` (agent-client-protocol) ships no stubs even when present. Without these,

@@ -509,6 +509,7 @@ def cmd_run(args: argparse.Namespace) -> None:
     except KeyboardInterrupt as exc:
         _interrupted(args, exc, "wfpy: interrupted before the run started; nothing ran")
     except Exception as exc:
+        from wfpy._model_host_client import ModelHostError
         from wfpy._validation_runtime import told_to_the_person
 
         # wfpy's message to the person (a refusal of the command, a setting,
@@ -523,6 +524,9 @@ def cmd_run(args: argparse.Namespace) -> None:
         flush_stdout()
         if args.verbose:
             traceback.print_exception(type(exc), exc, exc.__traceback__, file=sys.stderr)
+            # A mistake for whoever writes the engine, not for the person.
+            its_code = exc.code_said() if isinstance(exc, ModelHostError) else ""
+            said += f" {its_code}" if its_code else ""
         print(f"Error: {said}", file=sys.stderr, flush=True)
         sys.exit(1)
     _print_outputs(outputs, process.viewer_files)
@@ -649,12 +653,12 @@ def _end_as_python_does() -> NoReturn:
 
 
 def _models_interrupted(*writes: Callable[[], object]) -> NoReturn:
-    """End a `wfpy models` command after a Ctrl-C as `wfpy run` ends after a
-    first stop (`_interrupted`): *writes*, its last, made on threads this one
-    waits for `_LAST_WRITES_S` at most, then the process ended by SIGINT, by
-    Python's own ending, which flushes both streams, only where all were
-    made and both could be flushed: a line given up before (`say_at_a_stop`)
-    can hold one. Its model hosts are closed first, here: `atexit`, which
+    """End a `wfpy models` or `wfpy engines` command after a Ctrl-C as `wfpy
+    run` ends after a first stop (`_interrupted`): *writes*, its last, made on
+    threads this one waits for `_LAST_WRITES_S` at most, then the process
+    ended by SIGINT, by Python's own ending, which flushes both streams, only
+    where all were made and both could be flushed: a line given up before
+    (`say_at_a_stop`) can hold one. Its model hosts are closed first, here: `atexit`, which
     closes them, is not reached otherwise, and a further Ctrl-C ends the
     process at once only when none is left, which a kill of wfpy could leave
     stopped (`_interrupted_once`)."""
@@ -676,7 +680,7 @@ _KILL_S = 5.0
 
 @contextlib.contextmanager
 def _interrupted_once() -> Iterator[None]:
-    """For a `wfpy models` command: the first Ctrl-C raises
+    """For a `wfpy models` or `wfpy engines` command: the first Ctrl-C raises
     `KeyboardInterrupt`, as Python's own handler does, and no other one does,
     in the middle of what stops the command (the cancel, the close of its
     model hosts, its last lines). The next one kills the hosts, on a thread,
@@ -1044,6 +1048,66 @@ def cmd_connectors(args: argparse.Namespace) -> None:
     print(f"user file: {user_file()}" + (f"  workspace file: {workspace_file(root)}" if root else ""))
 
 
+@_interrupted_once()
+def cmd_engines(args: argparse.Namespace) -> None:
+    """`wfpy engines list|new|check`: what runs the models of a project's
+    ``local`` agents, and the tools of whoever writes one (docs/engines.md).
+    A Ctrl-C ends it as it ends a `wfpy models` command."""
+    import json as _json
+
+    from wfpy import _engine_check, _engine_tools
+    from wfpy.connectors import SettingRefused
+
+    command = args.engines_command
+    sigterm: list[int] = []
+    try:
+        if command == "list":
+            found = _engine_tools.engines(args.workspace)
+            if args.json:
+                print(_json.dumps(_engine_tools.as_json(found), indent=1))
+            else:
+                print("\n".join(_engine_tools.list_said(found, args.workspace)))
+            return
+        if command == "new":
+            print("\n".join(_engine_tools.new(args.name, args.kind, args.dir)))
+            return
+        given = _engine_check.inputs_given(args.input)
+        aim = _engine_check.target(args.engine, args.workspace)
+        checks: list[_engine_check.Check] = []
+        if not args.json:
+            print(f"The engine '{aim.name}': {aim.folder}", flush=True)
+        with _engine_check.ended_by_sigterm() as sigterm, _lines_beside() as lines:
+            for one in _engine_check.check(
+                aim,
+                model=args.model,
+                host=args.host,
+                real=args.real,
+                given=given,
+                workspace=args.workspace,
+                tell=lambda line: _on_stderr(lines, f"{'':<12} {line}"),
+            ):
+                making = checks[-1].kind if checks else ""
+                checks.append(one)
+                if not args.json:
+                    said = "\n".join(_engine_check.check_lines(one, making))
+                    lines.make(functools.partial(print, said, flush=True))
+    except KeyboardInterrupt:
+        if sigterm:
+            print("The check was ended by a SIGTERM.", file=sys.stderr)
+            sys.exit(128 + sigterm[0])
+        line = f"interrupted: the {command} was stopped"
+        _models_interrupted(flush_stdout, lambda: print(line, file=sys.stderr, flush=True))
+    except (_engine_check.NotFound, _engine_tools.NotMade, SettingRefused) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        sys.exit(1)
+    if args.json:
+        print(_json.dumps(_engine_check.as_json(aim, checks, args.real), indent=1))
+    else:
+        print("\n".join(["", *_engine_check.end_lines(checks)]))
+    if any(one.outcome == _engine_check.FAILED for one in checks):
+        sys.exit(1)
+
+
 def cmd_models(args: argparse.Namespace) -> None:
     """`wfpy models list|pull|needed|search|inspect`: the generation models
     and their hosts. A Ctrl-C ends each as `_models_interrupted` does,
@@ -1120,9 +1184,15 @@ def _models_list(args: argparse.Namespace) -> None:
                 f"{row['name']:<16} {row['engine']:<10} {row['host']:<10} "
                 f"{'yes' if row['download'] else 'no':<9} {row['model']}{revision}"
             )
-        if "state" in row:
+        if row.get("engineMissing"):
+            # With or without --check: no run can use the model.
+            for line in str(row["reason"]).splitlines():
+                print(f"{'':<47} {line}".rstrip())
+        elif "state" in row:
             said = _CHECK_SAID[row["state"]]
             print(f"{'':<47} {said}" + (f": {row['reason']}" if row["reason"] else ""))
+        for line in row.get("fix") or []:
+            print(f"{'':<47} {line}")
         from wfpy._models_needed import refusal_lines
 
         for line in refusal_lines(row.get("refusals") or []):
@@ -1221,7 +1291,9 @@ def _models_needed(args: argparse.Namespace) -> None:
         # One count of runs for the rest: its hosts are started once, and
         # end with it (`_models_interrupted` closes them after a Ctrl-C).
         REGISTRY.run_started()
-        _models_needed.ask_hosts(needed, left, sizes=args.sizes)
+        with _lines_beside() as lines:
+            say_line = functools.partial(_on_stderr, lines)
+            _models_needed.ask_hosts(needed, left, sizes=args.sizes, say_line=say_line)
         REGISTRY.run_finished()
     if not args.sizes:
         _models_needed.hub_not_asked(needed)
@@ -1234,6 +1306,25 @@ def _models_needed(args: argparse.Namespace) -> None:
     _needed_said(needed)
     if status:
         sys.exit(status)
+
+
+def _on_stderr(writer: LineWriter, line: str) -> None:
+    """A line of how far a check is, left to *writer* (`_lines_beside`)."""
+    writer.put(functools.partial(say, line, file=sys.stderr, flush=True))
+
+
+@contextlib.contextmanager
+def _lines_beside() -> Iterator[LineWriter]:
+    """The writer of what a check says of how far it is, on stderr beside
+    what the command answers. It is said on the thread that reads the model's
+    host, which a reader that has stopped reading would hold, and the check's
+    stop with it. Every line is written before what comes after the check."""
+    writer = LineWriter()
+    try:
+        yield writer
+        writer.make(flush_stderr)
+    finally:
+        writer.close()
 
 
 def _needed_said(needed: Any) -> None:
@@ -1268,6 +1359,8 @@ def _needed_said(needed: Any) -> None:
                 print(f"    a run may download it ({may['by']}: {may['file']})")
             elif row["pull"]:
                 print(f"    fetch it: {shlex.join(row['pull'])}")
+            for line in row.get("fix") or []:
+                print(f"    {line}")
     for unread in needed.unread:
         refuses = " (a run is refused)" if unread.get("refusesRun") else ""
         print(f"agent {unread['agent']}: model {unread['model']} not read{refuses}: "
@@ -1295,6 +1388,9 @@ class _PullJson:
         self.stopping = False
         #: The ``end`` line is written, or being written: there is one.
         self.ended = False
+        #: What a check of files placed by hand found wrong, before a
+        #: download; None where there was no check.
+        self.checked: list[Any] | None = None
 
     def line(self, event: str, **fields: Any) -> None:
         """One line, on stdout kept (`keep_the_streams`), made by the pull's
@@ -1322,6 +1418,10 @@ class _PullJson:
         kind = event.get("event")
         fields = {k: v for k, v in event.items() if k not in ("id", "event", "lora")}
         if kind == "downloading" and event.get("cache") is not None:
+            if self.checked is not None:
+                return  # begun by its check
+            if event.get("checkOnly"):
+                self.checked = []
             self.line(
                 "start",
                 host=self.host,
@@ -1332,6 +1432,9 @@ class _PullJson:
         elif kind == "downloading":
             self.last = fields
             self.line("progress", **fields)
+        elif kind == "downloaded" and event.get("checkOnly"):
+            self.last = fields
+            self.checked = list(event.get("restarted") or [])
         elif kind == "downloaded":
             self.last = fields
             self.downloaded = fields
@@ -1348,7 +1451,8 @@ class _PullJson:
             fields["bytesPerSecond"] = self.downloaded.get("bytesPerSecond")
             # Every file fetched again from its start, the progress lines'
             # and any after the last of them.
-            fields["restarted"] = self.downloaded.get("restarted") or []
+            again = self.downloaded.get("restarted") or []
+            fields["restarted"] = [*(self.checked or []), *again]
         self.line("end", outcome="done", **fields)
 
     def stopped(self, kept: tuple[int, int] | None = None) -> None:
@@ -1441,6 +1545,8 @@ def _pull(args: argparse.Namespace, writer: LineWriter) -> None:
                 model=event.get("model"),
                 kind="lora" if event.get("lora") else None,
                 weightName=event.get("weightName"),
+                look=event.get("look"),
+                check=event.get("checkOnly"),
             )
 
     def say_failed(code: str, message: str) -> None:
@@ -1453,6 +1559,10 @@ def _pull(args: argparse.Namespace, writer: LineWriter) -> None:
     def say_stopped() -> None:
         if ended:
             line = "interrupted: the pull had ended, and nothing of it was stopped"
+        elif where.get("check"):
+            line = (
+                "interrupted: the check was stopped. A file it read to its end is not read again"
+            )
         else:
             line = _pull_stopped_said(_kept_on_disk(where))
         print(line, file=sys.stderr, flush=True)
@@ -1527,14 +1637,17 @@ def _pull_ended_said(
         _discarded_said(name, reply, lines)
     elif lines is not None:
         lines.done(reply)
-    elif reply.get("engine") == "fake":
-        print(f"{name}: the fake engine downloads nothing")
+    elif reply.get("nothingToPull"):
+        print(f"{name}: the {reply['engine']} engine downloads nothing")
     else:
+        from wfpy._generation_runtime import _size
+
         what = "pulled" if reply.get("downloaded") else "in the cache already"
-        print(
-            f"{name}: {what}: {reply.get('files')} files, "
-            f"{int(reply.get('bytes') or 0) / (1024 * 1024):,.0f} MB, in {reply.get('path')}"
-        )
+        files, size = int(reply.get("files") or 0), int(reply.get("bytes") or 0)
+        said = f"{files} files, {size / (1024 * 1024):,.0f} MB"
+        if reply.get("listed"):
+            said = f"{files} file{'s' if files != 1 else ''}, {_size(size)}"
+        print(f"{name}: {what}: {said}, in {reply.get('path')}")
     # Here, not by the interpreter's exit: a Ctrl-C ends this wait.
     flush_stdout()
 
@@ -1556,11 +1669,15 @@ def _pull_stopped_said(kept: tuple[int, int] | None) -> str:
 def _kept_on_disk(where: dict[str, Any]) -> tuple[int, int] | None:
     """The bytes wfpy's partial files of a stopped download hold, and their
     count, read from its note in the cache once the download has ended (a
-    stop waits for its end); None where no download began or no note says."""
+    stop waits for its end), or, of files an engine lists, from their store
+    (``look``); None where no download began or no note says."""
     from wfpy import _model_host
 
     if not where.get("cache") or not where.get("model"):
         return None
+    if where.get("look") is not None:
+        found = where["look"]()
+        return int(found["bytesKept"]), int(found["partialsKept"])
     cache = str(where["cache"])
     asked = {key: where.get(key) for key in ("model", "kind", "weightName")}
     notes = _model_host._pull_notes(cache, asked, any_revision=True)
@@ -1581,7 +1698,7 @@ def _discarded_said(name: str, reply: dict[str, Any], lines: _PullJson | None) -
         return
     unchecked = (
         " (whether a pull of it was in flight is not checked on Windows)"
-        if os.name == "nt"
+        if os.name == "nt" and not reply.get("listed")
         else ""
     )
     if not gone:
@@ -1589,7 +1706,8 @@ def _discarded_said(name: str, reply: dict[str, Any], lines: _PullJson | None) -
         return
     print(
         f"{name}: removed what the download that did not finish had kept: {_size(size)} of "
-        f"{partials} file{'s' if partials != 1 else ''} in flight, and its note{unchecked}"
+        f"{partials} file{'s' if partials != 1 else ''} in flight"
+        f"{'' if reply.get('listed') else ', and its note'}{unchecked}"
     )
 
 
@@ -1624,7 +1742,7 @@ _CHECK_SAID = {
     "not-cached": "not in the cache",
     "refused": "in the cache, and refused",
     "no-host": "not checked: its host cannot start",
-    "no-engine": "not checked: its host cannot run the diffusers engine",
+    "no-engine": "not checked: its engine cannot be used",
     "unchecked": "not checked",
     # A server's model (engine = "http"), asked for its list of models.
     "served": "served",
@@ -1638,6 +1756,33 @@ _CHECK_SAID = {
 _FOUND_SAID = {"ready": "found", "not-cached": "not found", "refused": "found, and refused"}
 
 
+def _placed_checked(table: Any, workspace: str) -> dict[str, Any]:
+    """The state of a model whose files were placed by hand, read for their
+    hash by its host; how far that is goes to stderr."""
+    import types
+
+    from wfpy._generation_runtime import resolve
+    from wfpy._model_host_client import REGISTRY, Generations
+    from wfpy._models_needed import placed_checked
+
+    try:
+        host = resolve(types.SimpleNamespace(model=table.name), {"source_path": workspace}).host
+    except ValueError as exc:
+        return {"state": "unchecked", "ready": False, "cached": None, "reason": str(exc)}
+    REGISTRY.run_started()
+    try:
+        with _lines_beside() as lines:
+            return placed_checked(
+                table,
+                host,
+                Generations(),
+                prefix=table.name,
+                say_line=functools.partial(_on_stderr, lines),
+            )
+    finally:
+        REGISTRY.run_finished()
+
+
 def _model_check(row: dict[str, Any], workspace: str) -> dict[str, Any]:
     """Whether a model of `wfpy models list --check` would load: its host
     looks into its cache and runs the check a load runs on what it finds
@@ -1649,13 +1794,23 @@ def _model_check(row: dict[str, Any], workspace: str) -> dict[str, Any]:
     def said(state: str, reason: str, cached: bool | None = None) -> dict[str, Any]:
         return {"state": state, "ready": state == "ready", "cached": cached, "reason": reason}
 
-    if row["engine"] == "fake":
-        return said("ready", "the fake engine downloads nothing", True)
+    if row.get("engineMissing"):
+        return said("no-engine", str(row["reason"]))
     if row["engine"] == "http":
         from wfpy._http_media_runtime import check_served
 
         state, ready, reason = check_served(row["name"], workspace)
         return {"state": state, "ready": ready, "cached": None, "reason": reason}
+    from wfpy import connectors
+    from wfpy._generation_runtime import nothing_to_pull, on_disk
+
+    table = connectors.load_models(workspace).get(str(row["name"]))
+    if table is not None and table.runs_on is not None:
+        host = connectors.load_hosts(workspace).get(str(row["host"]))
+        found = on_disk(table, host.env if host is not None else ())
+        if found is not None and found.pop("placed", 0):
+            found.update(_placed_checked(table, workspace))
+        return found or said("ready", str(nothing_to_pull(table)), True)
     from wfpy._model_host import folder_refusals
 
     # The states of a host's answer (`_models_needed.asked`), as `wfpy
@@ -1701,8 +1856,10 @@ def _unfinished_said(name: str, unfinished: dict[str, Any]) -> str:
             f", and {_size(unfinished['bytesKept'])} of {partials} file"
             f"{'s' if partials != 1 else ''} in flight, kept to go on from"
         )
+    # Files an engine lists have no note of when their download began.
+    began = f" begun at {unfinished['startedAt']}" if "startedAt" in unfinished else ""
     return (
-        f"the download begun at {unfinished.get('startedAt')} did not finish: "
+        f"the download{began} did not finish: "
         f"{unfinished.get('filesHave')} of {unfinished.get('filesTotal')} files, {sizes}; "
         f"`wfpy models pull {name}` fetches the rest"
         + (
@@ -2277,6 +2434,77 @@ def main() -> None:
     connectors_parser.add_argument("--workspace", default=".", help="A path inside the workspace (default: .)")
     connectors_parser.add_argument("--json", action="store_true", help="One JSON list instead of a table")
     connectors_parser.set_defaults(func=cmd_connectors)
+
+    # ── engines ──
+    engines_parser = subparsers.add_parser(
+        "engines",
+        help="List the engines that run a project's models, start a new one, or check one",
+    )
+    engines_sub = engines_parser.add_subparsers(dest="engines_command", required=True)
+    engines_list = engines_sub.add_parser(
+        "list",
+        help="The engines a project can use: what each makes, from what, and where it is",
+    )
+    engines_list.add_argument(
+        "--workspace", default=".", help="A path inside the workspace (default: .)"
+    )
+    engines_list.add_argument(
+        "--json", action="store_true", help="One JSON object instead of lines"
+    )
+    engines_new = engines_sub.add_parser(
+        "new",
+        help="Write a first engine that works, to change into yours, and say how to use it",
+    )
+    engines_new.add_argument("name", help="Its name, as a model's table will give it")
+    engines_new.add_argument(
+        "--kind",
+        choices=["image", "video", "audio"],
+        default="audio",
+        help="What it makes (default: audio)",
+    )
+    engines_new.add_argument(
+        "--dir", default="engines", help="The folder its own folder goes in (default: engines)"
+    )
+    engines_check = engines_sub.add_parser(
+        "check",
+        help="Test an engine: its two files, and with --real its model too",
+        description="Test an engine: every mistake of its engine.toml with its line, and "
+        "whether its code loads. With --real, the model is loaded and makes a few small "
+        "files. wfpy downloads nothing for it. The exit status is 1 where a check failed.",
+    )
+    engines_check.add_argument(
+        "engine",
+        metavar="NAME or FOLDER",
+        help="The engine: its name in this project, or its folder",
+    )
+    engines_check.add_argument(
+        "--real", action="store_true", help="Load the model, and make a few small files with it"
+    )
+    engines_check.add_argument(
+        "--model",
+        default=None,
+        help="With --real: which model, a [models.*] table or a model the engine lists",
+    )
+    engines_check.add_argument(
+        "--host",
+        default=None,
+        help="The [hosts.*] table to run it on (default: the model's own)",
+    )
+    engines_check.add_argument(
+        "--input",
+        action="append",
+        default=[],
+        metavar="ROLE=FILE",
+        help="With --real: a file of yours in place of the one the check makes, video=, sound=, "
+        "reference= or mask= (can be repeated)",
+    )
+    engines_check.add_argument(
+        "--workspace", default=".", help="A path inside the workspace (default: .)"
+    )
+    engines_check.add_argument(
+        "--json", action="store_true", help="One JSON object instead of lines"
+    )
+    engines_parser.set_defaults(func=cmd_engines)
 
     # ── models ──
     models_parser = subparsers.add_parser(

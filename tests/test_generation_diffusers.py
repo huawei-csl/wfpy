@@ -45,6 +45,7 @@ from typing import Any, Iterator
 
 import pytest
 
+import fake_engine
 import wfpy
 from wfpy import File, Port, action, agent, connect, guard, run, task, workflow
 from wfpy import _generation_runtime as gen
@@ -459,7 +460,7 @@ def _png_text(path: str | Path) -> dict[str, Any]:
 def _picture(tmp_path: Path, name: str, width: int, height: int) -> str:
     path = tmp_path / "pictures" / f"{name}.png"
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_bytes(host_program._png(width, height, bytes((10, 20, 30)), "{}"))
+    path.write_bytes(fake_engine.code._png(width, height, bytes((10, 20, 30)), "{}"))
     return str(path)
 
 
@@ -764,10 +765,10 @@ def test_a_reference_whose_white_is_unknown_is_refused(
         _run(flow, tmp_path, source, {"Reference": picture})
     assert err.value.code == "bad-input"
     assert f"the reference image {picture} {said}" in str(err.value)
-    assert str(err.value).endswith(
+    assert (
         "and wfpy cannot know which value is white: save it as an 8-bit or 16-bit greyscale "
-        "image, or as RGB"
-    )
+        "image, or as RGB. This was the engine "
+    ) in str(err.value)
     assert _events(tmp_path, "pipe.call") == []
 
 
@@ -1692,11 +1693,7 @@ def test_out_of_memory_is_said_with_what_is_loaded(
     assert f"host 'default' (cuda:0) ran out of memory {doing}: CUDA out of memory" in message
     assert "set an offload in [models.m]." in message
     if at == "generate":
-        assert message.endswith(
-            "wfpy does not call a pipeline again once it has raised: 'm' was released, and its "
-            "next firing loads it again; its process was ended, and all it held of the device "
-            "with it"
-        )
+        assert message.endswith(". The model was unloaded, and loads again at its next use.")
         # The 900 MB of weights went back with the model's process.
         (built,) = _events(tmp_path, "from_pretrained")
         assert _gone_within([built["pid"]], 15)
@@ -1785,20 +1782,16 @@ def test_a_pipeline_that_raised_is_released_and_loaded_again(
     message = str(err.value)
     if fails == "error":
         assert message.startswith(
-            "StableDiffusionXLPipeline raised RuntimeError: the stand-in's decode failed. "
+            "StableDiffusionXLPipeline raised RuntimeError: the stand-in's decode failed"
         )
     elif fails == "value":
         assert message.startswith(
             "StableDiffusionXLPipeline raised ValueError: the stand-in's decode refused its "
-            "latents. "
+            "latents"
         )
     else:
         assert "Loaded besides it: nothing." in message
-    assert message.endswith(
-        "wfpy does not call a pipeline again once it has raised: 'm' was released, and its "
-        "next firing loads it again; its process was ended, and all it held of the device "
-        "with it"
-    )
+    assert err.value.released and "loads" not in message
     # Held when the decode failed: the weights, the call's and the decode's.
     assert failed["allocated_mb"] == 900 + 640 + 640
     assert len(_events(tmp_path, "from_pretrained")) == 2
@@ -1969,12 +1962,16 @@ def test_a_firing_says_when_its_model_is_loaded_again(
         (
             "",
             {"WFPY_STUB_CAPABILITY": "6.1", "WFPY_STUB_ARCHES": "sm_70,sm_80"},
-            "has kernels for sm_70, sm_80, and none for the device, a Stub GPU of compute "
-            "capability 6.1 (sm_61). Name an interpreter with a PyTorch build for this GPU in "
-            "[hosts.default] python =",
+            "no kernels for the GPU of host 'default'. cuda:0 is a Stub GPU of compute "
+            "capability 6.1 (sm_61), and torch 2.14.1+stub has kernels for sm_70, sm_80. Name an "
+            "interpreter with a PyTorch build for this GPU in [hosts.default] python =",
         ),
         ('device = "cuda"', {"WFPY_STUB_CUDA": "0"}, "sees no CUDA device"),
-        ('device = "cuda:2"', {}, "asks for cuda:2, and this PyTorch sees 1 CUDA device(s)"),
+        (
+            'device = "cuda:2"',
+            {},
+            "this PyTorch sees 1 CUDA device(s), and host 'default' asks for cuda:2",
+        ),
         ('device = "mps"', {}, "has no MPS device"),
         ('device = "tpu"', {}, "device 'tpu' is none of cuda, cuda:N, mps, cpu and auto"),
     ],
@@ -2131,15 +2128,15 @@ def test_an_interpreter_without_diffusers_is_engine_missing(
         _run(_flow(_illustrator()), tmp_path, source)
     assert err.value.code == "engine-missing"
     message = str(err.value)
-    assert "i: model 'm' on host 'default'" in message
-    assert (
-        "the diffusers engine needs torch, diffusers, transformers, accelerate, safetensors, "
-        "Pillow, which are not installed for this interpreter"
-    ) in message
+    assert message.startswith("i: the diffusers engine needs ")
+    assert " This was the engine 'diffusers' with the model 'm', on the host 'default' (" in message
+    names = "torch, diffusers, transformers, accelerate, safetensors, Pillow"
+    assert names in message
     assert "[hosts.default] python =" in message
     if sys.version_info < (3, 11):
-        assert "wfpy[local] installs nothing on 3.10" in message
+        assert "this host runs on Python 3.10, without torch" in message
     else:
+        assert f"needs {names}, which are not installed for this interpreter" in message
         assert "then wfpy[local]" in message
 
 
@@ -2161,14 +2158,16 @@ def test_an_interpreter_without_diffusers_is_engine_missing(
             "the weights of unet (model.onnx) are not safetensors but ONNX, and wfpy reads "
             "safetensors and no other kind",
         ),
-        ({"cls": "MyOwnPipeline"}, "names the pipeline 'MyOwnPipeline', which diffusers"),
+        ({"cls": "MyOwnPipeline"}, "has no pipeline 'MyOwnPipeline', which the model's"),
         (
             {"extra": {"refiner": ["my_code", "Refiner"]}},
-            "names my_code.Refiner for refiner, which neither diffusers nor transformers",
+            "neither diffusers nor transformers has my_code.Refiner, which the model's "
+            "model_index.json names for refiner",
         ),
         (
             {"extra": {"refiner": ["diffusers", "NoSuchModel"]}},
-            "names diffusers.NoSuchModel for refiner",
+            "neither diffusers nor transformers has diffusers.NoSuchModel, which the model's "
+            "model_index.json names for refiner",
         ),
     ],
 )
@@ -2207,7 +2206,7 @@ def test_a_folder_that_lacks_weights_is_not_loaded(tmp_path: Path, stub_python: 
     source = _project(tmp_path, stub_python, tables)
     with pytest.raises(ModelHostError) as err:
         _run(_flow(_illustrator()), tmp_path, source)
-    assert err.value.code == "failed" and "lacks the weights of vae" in str(err.value)
+    assert err.value.code == "failed" and "weights are missing for vae" in str(err.value)
 
 
 def test_a_hub_model_without_safetensors_is_refused_before_a_byte(
@@ -3364,6 +3363,39 @@ def test_a_long_hash_check_of_a_continued_file_is_progress_whatever_the_hub(
         assert all("filesTotal" not in line for line in lines if line["event"] == "progress")
 
 
+def test_a_pull_that_goes_on_says_what_it_fetched_now(
+    tmp_path: Path,
+    stub_python: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Its last line is this download's: what an earlier one had kept of a
+    file in flight is not in it, and the time and the speed beside it are
+    this one's."""
+    _publish(tmp_path, "org/vega")
+    unet = tmp_path / "hub" / "org--vega" / "files" / "unet"
+    weights = unet / "diffusion_pytorch_model.fp16.safetensors"
+    with weights.open("ab") as fp:
+        fp.write(os.urandom(8 * MIB))
+    tables = '[models.vega]\nmodel = "org/vega"\nvariant = "fp16"\n'
+    _project(tmp_path, stub_python, tables)
+    monkeypatch.chdir(tmp_path / "project")
+    assert _cli(monkeypatch, "models", "pull", "vega") == 0
+    data = weights.read_bytes()
+    link = _snapshot(tmp_path, "org/vega") / "unet" / weights.name
+    blob = link.resolve()
+    link.unlink()
+    blob.unlink()
+    left = 2 * MIB
+    Path(str(blob) + host_program.PARTIAL_SUFFIX).write_bytes(data[:-left])
+    capsys.readouterr()
+    assert _cli(monkeypatch, "models", "pull", "vega") == 0
+    said = capsys.readouterr().out
+    end = r"^  2 MB in \d+ s, [\d,.]+ [KM]B/s on average; 8 MB in the cache in all$"
+    assert re.search(end, said, re.M), said
+    assert blob.read_bytes() == data
+
+
 def test_a_continued_file_held_to_its_hash_says_how_far_the_check_is(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -3403,6 +3435,14 @@ def test_a_continued_file_held_to_its_hash_says_how_far_the_check_is(
     fields = host_program._progress_fields(seen[-1], None)
     assert (fields["bytesChecked"], fields["checking"]) == (len(data), checking)
     assert host_program._progress_fields(after, None)["checking"] is None
+    # Another file of its size still to come: no time left is made of a speed
+    # that falls because this one is being read.
+    more = {"written": 120_000, "bytesTotal": 600_000}
+    left = [
+        host_program._progress_fields({**state, **more}, 1000.0)["secondsLeft"]
+        for state in (seen[-1], after)
+    ]
+    assert left == [None, 300]
     said = gen.download_progress_said(fields)
     size = gen._size(len(data))
     assert said.endswith(f"; checking a.safetensors against its hash: {size} of {size}"), said
@@ -5340,7 +5380,7 @@ def test_models_list_check_says_whether_each_model_would_load(
     assert _cli(monkeypatch, "models", "list", "--check") == 1
     said = capsys.readouterr().out
     assert "in the cache, and refused: org/pickled: the weights of unet " in said
-    assert "not checked: its host cannot run the diffusers engine: host 'bare'" in said
+    assert "not checked: its engine cannot be used: host 'bare'" in said
     assert "not checked: its host cannot start: model host 'lost' cannot start" in said
     # wfpy's words, as the fast path says them; never the hub's advice to
     # its caller ("pass 'local_files_only=False'").
@@ -5530,8 +5570,9 @@ def test_a_size_the_pipeline_cannot_make_is_bad_options_in_a_run(
         _run(_flow(_illustrator(options={"size": "100x60"})), tmp_path, source)
     assert err.value.code == "bad-options"
     assert str(err.value) == (
-        "i: model 'm' on host 'default': StableDiffusionXLPipeline makes images whose width "
-        "and height divide by 8, and size = 100x60 does not: give 96x56 or 104x64"
+        "i: StableDiffusionXLPipeline makes images whose width and height divide by 8, and "
+        "size = 100x60 does not: give 96x56 or 104x64. This was the engine 'diffusers' with the "
+        "model 'm', on the host 'default'."
     )
     assert not list((tmp_path / "out").rglob("*.png"))
 
@@ -5573,7 +5614,9 @@ def test_each_error_code_names_the_agent_the_model_and_the_host(
     with pytest.raises(ModelHostError) as err:
         _run(_flow(_illustrator()), tmp_path, source)
     assert err.value.code == code
-    assert str(err.value).startswith("i: model 'm' on host 'default': ")
+    message = str(err.value)
+    assert message.startswith(f"i: the fake engine was told to fail with {code}")
+    assert "This was the engine 'fake' with the model 'm', on the host 'default'." in message
 
 
 def test_not_cached_names_the_three_ways_to_allow_the_download(tmp_path: Path) -> None:
@@ -5980,7 +6023,7 @@ def test_a_lora_of_another_model_is_refused_and_the_model_kept(
     assert err.value.code == "lora-mismatch" and err.value.lora == "style"
     message = str(err.value)
     assert message.startswith(
-        f"LoRA 'style' ({lora}) does not fit model 'm' (StableDiffusionXLPipeline): "
+        "LoRA 'style' does not fit model 'm' (StableDiffusionXLPipeline): "
     )
     if how == "shapes":
         assert "diffusers refused it with RuntimeError: Error(s) in loading state_dict" in message
@@ -6067,7 +6110,7 @@ def test_a_folder_of_several_loras_needs_its_weight_name(tmp_path: Path, stub_py
             host.request(_lora_request(tmp_path, folder, loras), timeout=60)
         host.request(_lora_request(tmp_path, folder, loras, weightName="b.safetensors"), timeout=60)
     assert err.value.code == "bad-options"
-    assert "holds 2 .safetensors files at its top (a.safetensors, b.safetensors)" in str(err.value)
+    assert "has 2 .safetensors files at its top (a.safetensors, b.safetensors)" in str(err.value)
     (loaded,) = _events(tmp_path, "pipe.load_lora")
     assert loaded["weight_name"] == "b.safetensors"
 
@@ -6305,10 +6348,10 @@ def test_a_lora_the_model_takes_in_part_is_refused_and_taken_out(
         host.request(_lora_request(tmp_path, folder, whole), timeout=60)
     assert err.value.code == "lora-mismatch" and err.value.lora == "style"
     assert str(err.value) == (
-        f"LoRA 'style' ({part}) does not fit model 'm' (StableDiffusionXLPipeline) whole: 8 of "
+        "LoRA 'style' does not fit model 'm' (StableDiffusionXLPipeline) whole: 8 of "
         "the 16 layers it has weights for are in the model, and diffusers found no place for "
-        "the weights of 8, so it would act in part; it is a LoRA of another model. The model "
-        "is kept, without the LoRA"
+        "the weights of 8, so it would act in part; it is a LoRA of another model. The LoRA is "
+        f"{part}. The model is kept, without the LoRA"
     )
     loads = _events(tmp_path, "pipe.load_lora")
     assert [event["folder"] for event in loads] == [str(part.parent)] * 2 + [str(whole.parent)]
@@ -6332,9 +6375,10 @@ def test_a_lora_none_of_whose_layers_is_in_the_model_says_so_without_the_list(
         host.request(_generate(tmp_path, folder, 2), timeout=60)
     assert err.value.code == "lora-mismatch"
     assert str(err.value) == (
-        f"LoRA 'style' ({other}) does not fit model 'm' (StableDiffusionXLPipeline): none of "
+        "LoRA 'style' does not fit model 'm' (StableDiffusionXLPipeline): none of "
         "the 16 layers it has weights for is in the model (peft's NoMatchingPeftModuleError), "
-        "so it is a LoRA of another kind of model. The model is kept, without the LoRA"
+        f"so it is a LoRA of another kind of model. The LoRA is {other}. The model is kept, "
+        "without the LoRA"
     )
     assert _loras(tmp_path) == [{}]
 
@@ -6352,7 +6396,7 @@ def test_a_shape_refusal_keeps_the_line_that_names_the_sizes(
         "diffusers refused it with RuntimeError: Error(s) in loading state_dict for "
         "UNet2DConditionModel: size mismatch for lora_unet_down_blocks_1_attentions_0_proj_0"
         ".lora_down.weight: copying a param with shape torch.Size([128, 320]) from checkpoint, "
-        "the shape in current model is torch.Size([128, 640]). The model is kept"
+        "the shape in current model is torch.Size([128, 640]). The LoRA is "
     ) in str(err.value)
 
 
@@ -6918,7 +6962,7 @@ def test_the_vae_tiles_a_video_unless_the_agent_turns_it_off(
     assert "options['vae_tiling'], on unless the agent turns it off" in str(err.value)
     assert 'an offload in [models.m] (offload = "model", then "sequential")' in str(err.value)
     # Raised by the pipeline's own call: it is not called again.
-    assert "'m' was released, and its next firing loads it again" in str(err.value)
+    assert err.value.released
 
 
 def test_vae_tiling_on_a_vae_that_cannot_tile(tmp_path: Path, stub_python: str) -> None:
@@ -8087,11 +8131,7 @@ def test_a_video_pipeline_that_raised_is_released_and_loaded_again(
     assert err.value.code == "failed"
     kind = "ValueError" if fails.endswith("value") else "RuntimeError"
     assert str(err.value).startswith(f"CogVideoXPipeline raised {kind}: the stand-in's ")
-    assert str(err.value).endswith(
-        "wfpy does not call a pipeline again once it has raised: 'm' was released, and its "
-        "next firing loads it again; its process was ended, and all it held of the device "
-        "with it"
-    )
+    assert err.value.released
     assert len(_events(tmp_path, "from_pretrained")) == 2
     assert reply["outputs"][0]["frames"] == 9
 
@@ -8229,9 +8269,9 @@ def test_each_port_s_line_gives_its_own_time(
     exts = (".mp4", ".mp4")
     options = {"steps": 1, "frames": 9, "fps": 8, "size": "64x48"}
     _run(_video_flow(_director(exts=exts, options=options), exts), tmp_path, source)
-    said = r"generated Video1?: 64x48, 9 frames at 8 fps, seed \d+, (\d+) ms"
-    times = [int(ms) for ms in re.findall(said, capsys.readouterr().out)]
-    assert len(times) == 2 and all(1500 <= ms < 3000 for ms in times), times
+    said = r"generated Video1?: 64x48, 9 frames at 8 fps, seed \d+, ([\d.]+) s \("
+    times = [float(s) for s in re.findall(said, capsys.readouterr().out)]
+    assert len(times) == 2 and all(1.5 <= s < 3 for s in times), times
 
 
 def test_a_gif_says_the_rate_and_the_frames_its_file_holds(
@@ -8927,9 +8967,8 @@ def test_an_offload_on_mps_is_refused_before_anything_is_loaded(
             host.request(_load(folder, offload="model"), timeout=60)
     assert err.value.code == "bad-options"
     assert (
-        "offload = 'model' keeps the weights in the CPU's memory between uses of a GPU, and "
-        f"host 'stub-{tmp_path.name}' runs on mps: set offload = \"none\" in [models.m], or "
-        "name a CUDA host for it"
+        f"offload = 'model' needs a CUDA GPU, and host 'stub-{tmp_path.name}' runs on mps. "
+        'Set offload = "none" in [models.m], or name a CUDA host for it'
     ) in str(err.value)
     assert _events(tmp_path, "from_pretrained") == []
     assert _events(tmp_path, "pipe.to") == []
@@ -8979,7 +9018,7 @@ def test_a_download_whose_models_process_dies_ends_with_its_partial_files(
         assert host.wait_until(rid, lambda p: p.done, 10).done
         with pytest.raises(ModelHostError) as err:
             host.wait(rid, 1)
-        assert f"its process (pid {worker}) ended by signal 9 (SIGKILL) during its load" in str(
+        assert f"process (pid {worker}) ended by signal 9 (SIGKILL) during its load" in str(
             err.value
         )
         assert _gone_within(download, 10)
@@ -9255,10 +9294,12 @@ def test_the_room_is_read_once_every_process_gave_its_cache_back(
 #: (a release left it warm), which prints the three pids and waits.
 _A_LOADED_AND_AN_EMPTY_PROCESS = """
 import sys, time
+from wfpy._engines import fake
 from wfpy._model_host_client import REGISTRY, HostSpec
 
 def load(key):
-    return {"op": "load", "key": key, "engine": "fake", "name": key, "model": key, "settings": {}}
+    engine = fake().host_said("")
+    return {"op": "load", "key": key, "engine": engine, "name": key, "model": key, "table": {}}
 
 REGISTRY.run_started()
 host, _ = REGISTRY.host_for(HostSpec(name="two-processes", python=sys.argv[1]))
@@ -9382,9 +9423,11 @@ def test_a_pull_of_a_name_that_only_has_a_grant_asks_no_hub(
     assert _cli(monkeypatch, "models", "pull", "vega32") == 1
     err = capsys.readouterr().err
     user = str(tmp_path / "config" / "wfpy" / "connectors.toml")
-    assert err.startswith("Error: model 'vega32' is no [models.*] table that defines a model")
-    assert f"[models.vega32] of {user} grants download" in err
-    assert len(err.splitlines()) == 1
+    lines = err.splitlines()
+    assert lines[0] == "Error: there is no model called 'vega32'."
+    assert lines[1].startswith("  The models here are vega. To add this one, say which model it")
+    assert lines[2:4] == ["    [models.vega32]", '    model = "org/name"']
+    assert f"[models.vega32] of {user} grants download" in lines[-1] and len(lines) == 6
     assert _asked_for(tmp_path, "vega32") == []
     assert not _snapshot(tmp_path, "vega32").exists()
 
@@ -9409,7 +9452,7 @@ def test_a_run_reads_a_grant_only_for_the_model_the_project_defines(
             source_path=source,
             allow_model_download=True,
         )
-    assert "model 'vega32' is no [models.*] table that defines a model" in str(err.value)
+    assert str(err.value).startswith("there is no model called 'vega32'. Agent ")
     assert _asked_for(tmp_path, "vega32") == []
 
 
@@ -9420,7 +9463,7 @@ def test_the_estimate_reads_no_table_that_only_grants(tmp_path: Path, stub_pytho
     source = _mac_project(tmp_path, stub_python)
     with pytest.raises(ValueError) as err:
         _run(_flow(_illustrator("vega"), _illustrator("vega32")), tmp_path, source)
-    assert "model 'vega32' is no [models.*] table that defines a model" in str(err.value)
+    assert str(err.value).startswith("there is no model called 'vega32'. Agent ")
     assert _asked_for(tmp_path, "vega32") == []
 
 
@@ -9598,8 +9641,8 @@ def test_a_model_no_table_defines_refuses_the_run_before_anything_fires(
     """A run names its local agents' models before it starts: one that no
     table defines (here vega32, which only a grant names), inside a nested
     workflow, and on an agent no token would ever reach, refuses the run
-    before any firing, the project's vega not loaded, in one line that names
-    the agent, the name and the files read. ``wfpy run`` prints that line."""
+    before any firing, the project's vega not loaded, in words that name
+    the agent, the name and the files read. ``wfpy run`` prints them."""
     source = _mac_project(tmp_path, stub_python)
     Vega, Vega32 = _illustrator("vega"), _illustrator("vega32")
 
@@ -9625,14 +9668,13 @@ def test_a_model_no_table_defines_refuses_the_run_before_anything_fires(
     assert type(err.value).__name__ == "Refusal"
     user = tmp_path / "config" / "wfpy" / "connectors.toml"
     workspace = Path(source).parent / ".wfpy" / "connectors.toml"
-    (line,) = str(err.value).splitlines()
-    assert line.startswith(
-        f"agent 'c/never' (Illustrate): model 'vega32' is no [models.*] table that defines a model "
-        f"(the run's connectors files, {user} and {workspace}, define vega)"
-    )
-    assert f"[models.vega32] of {user} grants download" in line
+    lines = str(err.value).splitlines()
+    assert lines[0] == "there is no model called 'vega32'. Agent 'c/never' uses it."
+    assert lines[1].startswith("  The models here are vega. ")
+    assert lines[-1].startswith(f"  Detail: wfpy read {user} and {workspace}; ")
+    assert f"[models.vega32] of {user} grants download" in lines[-1]
     assert _log(tmp_path) == []
-    # wfpy run: the same line, after "Error: ", and no traceback.
+    # wfpy run: the same, after "Error: ", and no traceback.
     flow = Path(source).parent / "named.py"
     flow.write_text(
         "from wfpy import File, Port, agent, connect, workflow\n"
@@ -9649,8 +9691,8 @@ def test_a_model_no_table_defines_refuses_the_run_before_anything_fires(
     capsys.readouterr()
     assert _cli(monkeypatch, "run", str(flow)) == 1
     printed = capsys.readouterr().err
-    assert printed.startswith("Error: agent 'p' (P): model 'vega32' is no [models.*] table")
-    assert "Traceback" not in printed and len(printed.strip().splitlines()) == 1
+    assert printed.startswith("Error: there is no model called 'vega32'. Agent 'p' uses it.\n")
+    assert "Traceback" not in printed and len(printed.strip().splitlines()) == len(lines)
     assert _log(tmp_path) == []
 
 

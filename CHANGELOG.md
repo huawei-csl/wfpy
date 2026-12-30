@@ -13,6 +13,90 @@ are not Codex's alone: the stuck detector's "continue" message cost OpenCode
 and Claude Code a turn as well.
 
 ### Added
+- Engines outside wfpy: what runs a `local` agent's model can be a folder of
+  two files, `engine.toml` (what it makes, takes and needs, which wfpy reads)
+  and `engine.py` (`load` and `generate`, which only the model's own process
+  runs). A project names it in `.wfpy/connectors.toml`
+  (`[engines.tones] path = "engines/tones"`, then `engine = "tones"` in a
+  model's table), or an installed package gives it by an entry point of the
+  group `wfpy.engines`. A model whose engine is not there, or whose
+  `engine.toml` has a mistake, is refused before the run, with what to write;
+  the other models of the file are read. A package an engine needs and the
+  host lacks is named with the command that installs it. An engine that cannot
+  be used stops nothing but the models that name it, and `[engines.fake]` is
+  refused, since `fake` is wfpy's own. A project's engine that takes the place
+  of an installed one, or of `diffusers`, is said once a run. `engine =
+  "diffusers"`, and a table with no `engine`, are as before. The fake engine
+  is the first such folder, `wfpy/engines/fake`. The contract is
+  docs/proposals/engines.md.
+- **wfpy downloads the files an engine lists**, from the addresses in its
+  `engine.toml`, into `WFPY_MODEL_CACHE` (`~/.cache/wfpy/models`). `wfpy models
+  pull NAME`, `--json-lines`, `--discard`, `models needed`, `list --check` and
+  the permission to download in a run are as for a model of the Hugging Face
+  hub. A download that stops keeps what arrived, and the next one goes on from
+  it. Each file is held to its size and SHA-256 before it is used, one you put
+  there yourself too: wfpy reads that one whole, once, and says how far it is.
+  A server that sends a web page in place of a file, to ask for a login or a
+  licence, is said with the address to open. With `HF_HUB_OFFLINE=1` nothing is
+  downloaded.
+  A token goes to the one server the engine names, and only where your own
+  connectors file, kept outside the project, names its variable (`token_env`)
+  and the engine is one you installed or named there: a project can neither
+  choose which of your variables is sent nor who gets it.
+- Tools for whoever writes an engine. `wfpy engines list [--json]` says the
+  engines a project can use: what each makes and from what, where it is, and
+  which one it is used in place of. `wfpy engines new NAME [--kind
+  image|video|audio]` writes a first engine that works, of plain Python, and an
+  agent to try it, and prints the tables to paste. `wfpy engines check
+  NAME-or-FOLDER` says every mistake of `engine.toml` with its line and reads
+  `engine.py` by the model host's own rule, with nothing loaded; `--real` loads
+  the model and uses it as a run does, within the bounds that `engine.toml`
+  gives: each kind of file and what is said of it, seeds, steps, each option, a
+  stop, a refusal, the files and programs it leaves, memory beside what the card
+  says, a release. It makes the picture, the clip or the sound an engine needs.
+  It downloads nothing, and says the command where files of the model are
+  missing. Each check is one line, with what the engine printed below it, and
+  the exit status is 1 where one failed. The guide is docs/engines.md, and a
+  sixth shipped skill, `wfpy-engine-authoring`, leads a chat through it. `wfpy
+  engines list --json --workspace FOLDER` gives an editor every engine by name,
+  one that cannot be used with its `fault`; the guide writes its fields down.
+- **A failure of a model says its reason first**: "painter: The moon is full.
+  This was the engine 'mine' with the model 'mine', on the host 'default'. The
+  model was unloaded, and loads again at its next use." An editor's row and
+  notification show the first 65 characters or so, which held the model and the
+  host and not the reason. A code that an engine gives and wfpy does not have is
+  no longer in the line: the run's record keeps it (`error.engineCode`), and
+  `wfpy run --verbose` and `wfpy engines check` say it. In the host's protocol an
+  error has two more optional fields, `engineCode` and `released`. About twenty
+  sentences of the diffusers engine now begin with what is wrong.
+- A model that is released gives the computer's memory back too, on Linux: the C
+  library kept what was freed, 4 to 5 GB more at each load of a model of 5 GB.
+  The error of a model that raised says in fewer words that it was released.
+- **A generation agent may give its model a video or a sound.** A `File` input
+  of a `local` agent with a video's or a sound's extension, or a role `video` or
+  `sound` in `options["roles"]`, reaches the engine by its path. What the engine
+  does not do for an agent is said before the run, by `wfpy run` and `wfpy models
+  needed`, with what to do. Four refusals moved there from the making of the
+  class, since only an engine can make them: a sampler's name, a name of `extra`
+  the engine sets itself, a picture given to a sound agent, and a picture with no
+  text. An editor writes such an edit. The feature `agentTransports` has one
+  field more, `engines`: what each engine takes, or its `fault`. Its option
+  `roles` lists `video` and `sound`, for every kind, and says in `byExtension`
+  the role an extension has by itself. A prompt that names an input with the
+  extension of a video or a sound as text (`{in.Clip}`) is refused where the
+  class is made.
+- **A model name that is no model is refused in plain words**, "There is no
+  model called 'nosuch'.", with the models there are and the table to add, and
+  `wfpy models needed --json` gives it as a `refusal`, as it does the others.
+- **A run's record and events say what a generation made**: a picture's width
+  and height, a sound's length, rate and channels, in `generated` of
+  `run.wf-run.json` and of `agent.message.end`. A process that took a second or
+  more to start before its model's load is said in a line of its own.
+- A generation agent's lines say each time in seconds: how long a load, a LoRA's
+  load, a generation and its wait took.
+- `TORCH_FORCE_WEIGHTS_ONLY_LOAD=1` in every model's process: PyTorch reads a
+  pickled file as data and runs no code of it. A host's `env` table changes
+  it.
 - Audio as a third kind of generation agent: an agent whose output ports
   are all `.wav`, `.flac`, `.mp3` or `.ogg` makes sounds, takes
   `options["seconds"]` (more than 0, at most 600, refused where the class
@@ -2627,6 +2711,45 @@ and Claude Code a turn as well.
 - A merge of an MCP server that the file configures copied the comment
   above its last entry above each new entry, and moved the comment on the
   last entry's line to the new last one. Each comment stays where it is.
+- The sidecar's edits left files that fail and answered `ok`. What changes,
+  with no edge refused that was written before and ran:
+  - A connection to a name the workflow binds nowhere was written when an end
+    came as an object (`from_port`/`to_port`, the form an editor sends when a
+    person draws, moves or pastes an edge), and the file failed with a
+    `NameError`. It is refused in every form: `unknown node: <name>`, or, for a
+    node the drawing shows and no line names (one of `[Take() for ...]`), a
+    sentence that says so and gives the line to write. A node whose name the
+    code uses again is refused with a sentence that says that.
+  - A connection was written above the line that makes a node it names
+    (`x: Make = Make()`, `with open_one() as x`, `x = Make()` below a
+    `connect()`), and the workflow failed with an `UnboundLocalError`. It goes
+    below what makes both nodes. Where a block that may not run makes one (an
+    `if`, a loop, a `try`, a `match`), it goes below that block, and the
+    reply has a warning that says so (code `node_not_sure` in
+    `diagnostic.warnings`). Of a name the body gives more than one node, the
+    last is connected, which is the one the drawing calls by it, above a line
+    that gives the name something else (`x = 3`, `import os as x`). A connection
+    is refused where no run has both nodes in one place: one is made below the
+    body's `return`, or the two in two branches of one `if`. An expression that
+    names a tuple's item, an alias or a loop's target, which the check of two
+    expressions refused, is taken.
+  - `wrapInIf`, `wrapInLoop` and `moveNode` left the connections of a node
+    above the block it was put in: they go below it, however many there are. An
+    edit that would leave another line above a node it uses is refused, or has
+    a warning where that line is in a block that may not run. `createIf`,
+    `createLoop` and the `expressions` of `createNode` follow the rule of a
+    connection for the names they read.
+  - `createIf`, `createLoop`, `wrapInIf` and `wrapInLoop` wrote `wfpy.if_` and
+    `wfpy.loop` in files that do not import `wfpy`, and `connect` wrote
+    `connect` in files that do not import it: a `NameError`. They use the name
+    the file imports, or add the import.
+  - An edit that added a name to a `from wfpy import (` of many lines put it on
+    one line and dropped its comments, a `# noqa` with them. The name gets a
+    line of its own, and every other line stays as it is.
+  - `checkConnection` answered `connection_ok` for every form but an id, for a
+    request with no end at all, for a file `connect` may not write and for an
+    `expectedRevision` that is no longer the file's. It answers what `connect`
+    answers to the same request.
 
 ### Documentation
 - A task's folder for the files it makes: the run's, which

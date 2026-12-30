@@ -95,16 +95,20 @@ holds there; Windows has no fork.
 
 from __future__ import annotations
 
+import array
 import collections
 import hashlib
 import importlib.util
 import inspect
+import io
 import json
 import logging
 import math
+import operator
 import os
 import queue
 import re
+import shlex
 import shutil
 import signal
 import struct
@@ -114,7 +118,6 @@ import tempfile
 import threading
 import time
 import traceback
-import zlib
 from typing import IO, Any, Callable, NamedTuple
 
 PROTOCOL = 1
@@ -151,9 +154,6 @@ AUDIO_EXTS = (".wav", ".flac", ".mp3", ".ogg")
 #: wfpy; `tests/test_agent_transports_feature.py` holds the two equal).
 KIND_EXTS = {"image": IMAGE_EXTS, "video": VIDEO_EXTS, "audio": AUDIO_EXTS}
 
-#: How long a fake step or load told to block (a negative time) blocks: long
-#: past any test's limit, and still an end, so a host nobody stops ends too.
-_BLOCK_CAP_S = 600.0
 #: How often a request waiting for a model or a device looks at its cancel.
 _POLL_S = 0.2
 #: How long the host waits for a worker to say what it holds of the device
@@ -180,28 +180,12 @@ PID_NS_ENV = "WFPY_MODEL_HOST_PID_NS"
 MAX_LINE_BYTES = 1 << 18
 #: An error's message longer than this keeps its start and its end.
 MAX_ERROR_CHARS = 4000
+#: The most of a code of an engine's own that wfpy says again (``engineCode``).
+MOST_CODE_CHARS = 100
 #: The cancels of ids the host has not seen (yet) that it keeps: a cancel can
 #: be read before the request it names, but one of an id that never comes, or
 #: has ended, is kept no longer than this many cancels.
 _EARLY_CANCELS = 256
-#: The most pixels the fake engine writes to one file, frames counted: two
-#: thousand by two thousand, which a test never needs, and a mistyped size
-#: would otherwise ask of the memory.
-_FAKE_MAX_PIXELS = 2048 * 2048
-#: The most frames the fake engine writes to a file: every frame asked is
-#: written, so that a later node may rely on the count, and a count past
-#: this is refused before the steps (more than any model's card asks).
-_FAKE_MAX_FRAMES = 1024
-#: A GIF's side is two bytes.
-_GIF_MAX_SIDE = 65535
-#: The longest sound the fake engine writes, in seconds: ten minutes, 19.2 MB
-#: at its rate, past any test's need; a longer one is refused before the
-#: steps, as a frame count past `_FAKE_MAX_FRAMES` is.
-_FAKE_MAX_SECONDS = 600
-#: The fake engine's sound: mono, 16-bit, at this rate, and this long where
-#: ``options["seconds"]`` is not given.
-_FAKE_RATE = 16_000
-_FAKE_SECONDS = 2.0
 #: How often a download says how far it is (the event ``downloading``).
 DOWNLOAD_REPORT_S = 1.0
 #: How often a download process tells its host what it has written.
@@ -274,6 +258,10 @@ RESERVED_S = 30.0
 #: process that holds one model of the host, its engine's libraries and its
 #: device memory. The host holds no model itself.
 WORKER_ARG = "--worker"
+#: The exit status of a model's process whose engine closed its pipe. No
+#: ``sys.exit`` of an engine gives it (that is caught, and is the engine's
+#: failure), nor Python, a shell or ``sysexits.h`` by a rule of theirs.
+PIPE_CLOSED = 88
 #: How long the host waits for a worker to end once its stdin is closed (a
 #: release, the host's end), before it kills it.
 WORKER_END_S = 10.0
@@ -326,8 +314,11 @@ ESTIMATE_AT_ONCE = 2
 class HostError(Exception):
     """A failure with one of ``ERROR_CODES``, said to wfpy as it is. One that
     a model's pipeline raised is ``untrusted``: the host releases the model
-    before it answers (``Host._release_untrusted``). ``lora`` names the LoRA
-    an error is of, which the reply's error carries."""
+    before it answers (``Host._release_untrusted``), and says so in
+    ``released``. ``lora`` names the LoRA an error is of, ``where`` the line
+    of an engine's code that failed (`_place_in`), and ``engine_code`` the
+    code an engine gave that wfpy does not have. The reply's error carries
+    them (`in_reply`), and the message repeats none."""
 
     def __init__(
         self,
@@ -336,16 +327,28 @@ class HostError(Exception):
         *,
         untrusted: bool = False,
         lora: str | None = None,
-        ended: bool = False,
+        where: dict[str, Any] | None = None,
+        engine_code: str | None = None,
     ) -> None:
         super().__init__(message)
         self.code = code
         self.message = message
         self.untrusted = untrusted
         self.lora = lora
-        #: The model's process was ended for it (``ended`` in the reply's
-        #: error): wfpy says so, and that the host was kept.
-        self.ended = ended
+        self.where = where
+        self.engine_code = engine_code
+        self.released = False
+
+    def in_reply(self) -> dict[str, Any]:
+        """The error of a reply, but for ``untrusted``, which is between a
+        worker and its host."""
+        more = {"lora": self.lora, "where": self.where, "engineCode": self.engine_code}
+        return {
+            "code": self.code,
+            "message": _cut(self.message),
+            **{key: value for key, value in more.items() if value is not None},
+            **({"released": True} if self.released else {}),
+        }
 
 
 class Cancelled(Exception):
@@ -354,7 +357,8 @@ class Cancelled(Exception):
 
 class _WorkerKilled(Cancelled):
     """A request that was cancelled and did not end within its bound: its
-    model's process was killed (``_Worker.call``)."""
+    model's process was killed (``_Worker.call``): ``ended`` in the reply's
+    error, so that wfpy says so."""
 
 
 class Request:
@@ -583,431 +587,12 @@ class Engine:
         raise HostError("bad-request", f"the {self.name} engine asks no hub")
 
 
-# ── The fake engine ──────────────────────────────────────────────────────
-
-
-class FakeModel:
-    def __init__(self, model: str, settings: dict[str, Any]) -> None:
-        self.model = model
-        self.settings = settings
-        #: The figures the diffusers engine measures on CUDA, as its table
-        #: gives them (``weights_mb``, ``call_mb``): the second once a
-        #: generation has run.
-        self.device_weights_mb = int(settings.get("weights_mb") or 0)
-        self.call_mb: int | None = None
-
-
-class FakeEngine(Engine):
-    """Writes a PNG, an animated GIF, or a WAV sound, whose colours or
-    pitch come from the seed.
-
-    It loads nothing and needs nothing beyond the standard library, so wfpy's
-    tests run the whole process path (the protocol, a cancel, the death of a
-    host, the seeds) on every Python of CI. It writes ``.png``, ``.gif`` and
-    ``.wav`` files only: a sound is a sine of one pitch, mono, 16-bit at
-    16 kHz, ``options["seconds"]`` long (2 s where not given). Its table's
-    keys make it slow, fail or die on cue: ``load_ms`` and ``step_ms`` (a
-    negative time blocks), ``decode_ms`` (the time after the last step,
-    which a cancel does not end, as a pipeline's decode), ``release_ms``,
-    ``fail`` with ``fail_at``, ``crash_at_step``, ``ignore_cancel``,
-    ``stdout_noise``, ``look_ms`` (a load's look at its LoRAs' files);
-    ``gate`` (a folder) with ``gated``
-    (some of ``load``, ``generate``, ``release``, by commas) stops it at
-    those points until a test opens them (``_gate``). ``weights_mb`` and
-    ``call_mb`` are
-    what it takes of the host's memory, as the diffusers engine measures a
-    model on CUDA: a load with ``weights_mb`` is checked against the host's
-    ``memory_mb`` and makes room as a diffusers load does; with no
-    ``memory_mb`` its device has no figures, as a CPU has none.
-
-    It ignores ``loras``, as it ignores ``sampler`` and ``guidance``: it has
-    no weights to put an adapter into, and wfpy has resolved the LoRAs'
-    names before the request (``_generation_runtime.resolve_loras``), so a
-    name of no table fails a firing on it as on a real model.
-    """
-
-    name = "fake"
-
-    def heard(self, message: dict[str, Any]) -> bool:
-        if message.get("event") != "crash":
-            return False
-        # Its crash_at_step: the host ends, as told.
-        sys.stderr.flush()
-        os._exit(int(message.get("status") or 70))
-
-    def before_the_pool(self, request: dict[str, Any]) -> None:
-        # Its gate ``pool``, in the host (``Host.load``).
-        _gate(dict(request.get("settings") or {}), "pool", None)
-
-    def load(self, request: dict[str, Any], job: Job) -> Any:
-        settings = dict(request.get("settings") or {})
-        if settings.get("fail") and settings.get("fail_at") == "load":
-            raise HostError(str(settings["fail"]), _told_to_fail(settings))
-        if settings.get("weights_mb"):
-            job.host.make_room(job, int(settings["weights_mb"]))
-        _gate(settings, "load", None)
-        _block(int(settings.get("load_ms", 0)), None, ignore_cancel=True)
-        return FakeModel(str(request.get("model", "")), settings)
-
-    def loras_missing(self, request: dict[str, Any], host: Host) -> bool:
-        # ``look_ms``: a slow look at the LoRAs' files (a cold cache).
-        settings = dict(request.get("settings") or {})
-        _block(int(settings.get("look_ms", 0)), None, ignore_cancel=True)
-        return False
-
-    def estimate(self, request: dict[str, Any], host: Host) -> dict[str, Any]:
-        settings = dict(request.get("settings") or {})
-        if not settings.get("weights_mb"):
-            return {"weightsMb": None, "why": "its table gives no weights_mb"}
-        return {"weightsMb": int(settings["weights_mb"])}
-
-    def pull(self, request: dict[str, Any], job: Job) -> dict[str, Any]:
-        # Nothing to download: its model is written from the seed.
-        return {"cached": True, "path": None, "files": 0, "bytes": 0, "downloaded": False}
-
-    def generate(
-        self,
-        model: Any,
-        request: dict[str, Any],
-        cancel: Request,
-        on_step: Callable[[int, int], None],
-    ) -> dict[str, Any]:
-        settings: dict[str, Any] = model.settings
-        if settings.get("fail") and settings.get("fail_at", "generate") == "generate":
-            raise HostError(str(settings["fail"]), _told_to_fail(settings))
-        options: dict[str, Any] = request.get("options") or {}
-        # What it cannot write is refused before the steps, not after them.
-        for output in request.get("outputs") or []:
-            _check_fake_output(output, options)
-        if settings.get("stdout_noise"):
-            # A library that prints: descriptor 1 is stderr by now.
-            print("fake engine: a line a library printed to stdout", flush=True)
-        # The inputs are read first, as a pipeline reads them before its steps.
-        references = {}
-        for role, path in (request.get("inputs") or {}).items():
-            references[role] = _read_image_head(str(role), str(path))
-        steps = int(options.get("steps") or 4)
-        ignore_cancel = bool(settings.get("ignore_cancel"))
-        crash_at = settings.get("crash_at_step")
-        _gate(settings, "generate", cancel)
-        for step in range(1, steps + 1):
-            _block(int(settings.get("step_ms", 0)), cancel, ignore_cancel=ignore_cancel)
-            on_step(step, steps)
-            if crash_at == step:
-                sys.stderr.write(f"fake engine: crashing at step {step}, as told\n")
-                sys.stderr.flush()
-                _crash_the_host(70)
-            if settings.get("exit_at_step") == step:
-                # The model's process dies, and the host lives on.
-                sys.stderr.write(f"fake engine: its process exits at step {step}, as told\n")
-                sys.stderr.flush()
-                os._exit(71)
-        # The decode after the last step: a cancel does not end it.
-        _block(int(settings.get("decode_ms", 0)), None, ignore_cancel=True)
-        if settings.get("call_mb") is not None:
-            model.call_mb = max(model.call_mb or 0, int(settings["call_mb"]))
-        written = []
-        for output in request.get("outputs") or []:
-            written.append(_write_fake(model.model, request, output, steps, references))
-        return {"outputs": written, "steps": steps}
-
-    def release(self, model: Any) -> None:
-        _gate(model.settings, "release", None)
-        _block(int(model.settings.get("release_ms", 0)), None, ignore_cancel=True)
-
-
-def _gate(settings: dict[str, Any], point: str, cancel: Request | None) -> None:
-    """At ``point`` of a fake model whose ``gated`` names it: say so by the
-    file ``<gate>/<point>.reached`` and wait, up to the cap, for the file
-    ``<gate>/<point>.open``, which a test writes when it has seen what it
-    waits for. A cancel ends the wait of a generation."""
-    folder = str(settings.get("gate") or "")
-    if not folder or point not in str(settings.get("gated") or "").split(","):
-        return
-    with open(os.path.join(folder, f"{point}.reached"), "a", encoding="utf-8") as fp:
-        fp.write(f"{os.getpid()}\n")
-    deadline = time.monotonic() + _BLOCK_CAP_S
-    while not os.path.exists(os.path.join(folder, f"{point}.open")):
-        if time.monotonic() > deadline:
-            return
-        if cancel is not None and cancel.cancelled.wait(_POLL_S):
-            raise Cancelled()
-        if cancel is None:
-            time.sleep(_POLL_S)
-
-
-def _told_to_fail(settings: dict[str, Any]) -> str:
-    return f"the fake engine was told to fail with {settings['fail']}"
-
-
-def _check_fake_output(output: dict[str, Any], options: dict[str, Any]) -> None:
-    port = output.get("port")
-    ext = os.path.splitext(str(output.get("path") or ""))[1].lower()
-    if ext not in (".png", ".gif", ".wav"):
-        raise HostError(
-            "bad-options",
-            f"output port {port!r} asks for a {ext or 'file with no extension'} file, but the "
-            "fake engine writes only .png, .gif and .wav files. Give the port one of those "
-            "extensions.",
-        )
-    if ext == ".wav":
-        seconds = float(options.get("seconds") or _FAKE_SECONDS)
-        if not 0 < seconds <= _FAKE_MAX_SECONDS:
-            raise HostError(
-                "bad-options",
-                f"output port {port!r} asks for a sound of {seconds:g} seconds, but the fake "
-                f"engine writes a sound of more than 0 and at most {_FAKE_MAX_SECONDS} seconds. "
-                "Set options['seconds'] within that.",
-            )
-        return
-    frames = int(options.get("frames") or 8) if ext == ".gif" else 1
-    if frames > _FAKE_MAX_FRAMES:
-        raise HostError(
-            "bad-options",
-            f"the fake engine writes at most {_FAKE_MAX_FRAMES:,} frames to a file, each frame "
-            f"asked, and output port {port!r} asks for {frames:,}",
-        )
-
-
-def _written_size(
-    width: int, height: int, frames: int, side: int | None = None
-) -> tuple[int, int]:
-    """The size the fake engine writes each frame at: the size asked where
-    the file holds at most `_FAKE_MAX_PIXELS` (its frames counted
-    together), else that size scaled down on both sides, at least 1 by 1;
-    the frame count is always the one asked."""
-    scale = min(1.0, (_FAKE_MAX_PIXELS / (width * height * frames)) ** 0.5)
-    if side is not None:
-        # A GIF's side is two bytes.
-        scale = min(scale, side / max(width, height))
-    if scale >= 1.0:
-        return width, height
-    return max(1, int(width * scale)), max(1, int(height * scale))
-
-
-def _block(ms: int, cancel: Request | None, *, ignore_cancel: bool) -> None:
-    """Spend ``ms`` milliseconds, or block (a negative ``ms``) up to the cap.
-    A cancel ends the wait at once, unless the step ignores it as a GPU step
-    does: then the host ends the call at the step's end (``on_step``)."""
-    if ms == 0:
-        return
-    seconds = _BLOCK_CAP_S if ms < 0 else ms / 1000.0
-    if cancel is None or ignore_cancel:
-        deadline = time.monotonic() + seconds
-        while time.monotonic() < deadline:
-            time.sleep(min(_POLL_S, max(0.0, deadline - time.monotonic())))
-        return
-    if cancel.cancelled.wait(seconds):
-        raise Cancelled()
-
-
-def _read_image_head(role: str, path: str) -> dict[str, Any]:
-    """What the fake engine reads of an input image: that it is one, and the
-    file it opened, which a test compares with the token's."""
-    try:
-        with open(path, "rb") as fp:
-            head = fp.read(16)
-    except OSError as exc:
-        raise HostError("bad-input", f"cannot read the {role} image {path}: {exc}") from exc
-    kind = _image_kind(head)
-    if kind is None:
-        raise HostError("bad-input", f"the {role} image {path} is not a PNG, JPEG, WebP or GIF")
-    return {
-        "name": os.path.basename(path),
-        "path": path,
-        "kind": kind,
-        "sizeBytes": os.path.getsize(path),
-    }
-
-
-def _image_kind(head: bytes) -> str | None:
-    if head.startswith(b"\x89PNG\r\n\x1a\n"):
-        return "png"
-    if head.startswith(b"\xff\xd8\xff"):
-        return "jpeg"
-    if head[:4] == b"RIFF" and head[8:12] == b"WEBP":
-        return "webp"
-    if head.startswith(b"GIF8"):
-        return "gif"
-    return None
-
-
 def _size(options: dict[str, Any], default: tuple[int, int]) -> tuple[int, int]:
     text = options.get("size")
     if not text:
         return default
     width, _, height = str(text).partition("x")
     return int(width), int(height)
-
-
-def _colour(seed: int, index: int) -> bytes:
-    return hashlib.sha256(f"{seed}:{index}".encode()).digest()[:3]
-
-
-def _write_fake(
-    model: str,
-    request: dict[str, Any],
-    output: dict[str, Any],
-    steps: int,
-    references: dict[str, Any],
-) -> dict[str, Any]:
-    options: dict[str, Any] = request.get("options") or {}
-    # Its bounds hold whatever calls it, not only the check before the steps.
-    _check_fake_output(output, options)
-    path = str(output["path"])
-    ext = os.path.splitext(path)[1].lower()
-    seed = int(output["seed"])
-    facts = {
-        "model": model,
-        "prompt": request.get("prompt", ""),
-        "negativePrompt": request.get("negativePrompt"),
-        "seed": seed,
-        "steps": steps,
-        "port": output.get("port"),
-        "inputs": references,
-        **(request.get("parameters") or {}),
-    }
-    text = json.dumps(facts, sort_keys=True)
-    # The size and the frames asked are said as the real engine says them;
-    # past `_FAKE_MAX_PIXELS` each frame is written smaller (`_written_size`).
-    if ext == ".png":
-        width, height = _size(options, (64, 64))
-        frames = 1
-        written = _written_size(width, height, frames)
-        data = _png(*written, _colour(seed, 0), text)
-    elif ext == ".gif":
-        width, height = _size(options, (32, 32))
-        frames = int(options.get("frames") or 8)
-        fps = int(options.get("fps") or 8)
-        colours = [_colour(seed, index) for index in range(frames)]
-        written = _written_size(width, height, frames, _GIF_MAX_SIDE)
-        data = _gif(*written, colours, max(1, round(100 / fps)), text)
-    elif ext == ".wav":
-        seconds = float(options.get("seconds") or _FAKE_SECONDS)
-        samples = _write_wav(path, seconds, _pitch(seed), text)
-        return {
-            "port": output.get("port"),
-            "path": path,
-            "seconds": round(samples / _FAKE_RATE, 6),
-            "sampleRate": _FAKE_RATE,
-            "channels": 1,
-            "samples": samples,
-            "format": "wav",
-        }
-    else:  # pragma: no cover - refused before the steps (_check_fake_output)
-        raise HostError("bad-options", f"the fake engine writes .png, .gif and .wav, not {ext}")
-    with open(path, "wb") as fp:
-        fp.write(data)
-    return {
-        "port": output.get("port"),
-        "path": path,
-        "width": width,
-        "height": height,
-        "frames": frames,
-        **({"written": list(written)} if written != (width, height) else {}),
-    }
-
-
-def _pitch(seed: int) -> float:
-    """The fake sound's pitch, from the seed: 220 to 880 Hz."""
-    return 220.0 + int.from_bytes(_colour(seed, 0)[:2], "big") % 661
-
-
-def _write_wav(path: str, seconds: float, pitch: float, text: str) -> int:
-    """A mono 16-bit WAV at `_FAKE_RATE` of a sine at ``pitch``, at half
-    the full scale, ``seconds`` long (one sample at least), with the facts
-    in a ``LIST``/``ICMT`` chunk; written a second at a time. Its samples."""
-    import wave
-
-    samples = max(1, round(seconds * _FAKE_RATE))
-    step = 2 * math.pi * pitch / _FAKE_RATE
-    with wave.open(path, "wb") as out:
-        out.setnchannels(1)
-        out.setsampwidth(2)
-        out.setframerate(_FAKE_RATE)
-        for start in range(0, samples, _FAKE_RATE):
-            count = min(_FAKE_RATE, samples - start)
-            out.writeframes(
-                struct.pack(
-                    f"<{count}h",
-                    *(round(16383 * math.sin(step * (start + i))) for i in range(count)),
-                )
-            )
-    _append_wav_comment(path, text)
-    return samples
-
-
-def _png(width: int, height: int, rgb: bytes, text: str) -> bytes:
-    """A valid PNG of one colour with a ``parameters`` text chunk."""
-
-    def chunk(kind: bytes, data: bytes) -> bytes:
-        crc = zlib.crc32(kind + data) & 0xFFFFFFFF
-        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", crc)
-
-    row = b"\x00" + rgb * width
-    header = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
-    return (
-        b"\x89PNG\r\n\x1a\n"
-        + chunk(b"IHDR", header)
-        + chunk(b"tEXt", b"parameters\x00" + text.encode("latin-1", "replace"))
-        + chunk(b"IDAT", zlib.compress(row * height))
-        + chunk(b"IEND", b"")
-    )
-
-
-def _gif(width: int, height: int, colours: list[bytes], delay_cs: int, text: str) -> bytes:
-    """An animated GIF, one colour per frame, looping, with a comment."""
-    palette = colours[:256]
-    table = b"".join(palette) + b"\x00\x00\x00" * (256 - len(palette))
-    out = bytearray(b"GIF89a")
-    # A global table of 256 colours: flag 1, resolution 7, size 2 ** (7 + 1).
-    out += struct.pack("<HHBBB", width, height, 0xF7, 0, 0) + table
-    out += b"\x21\xff\x0bNETSCAPE2.0\x03\x01\x00\x00\x00"
-    out += b"\x21\xfe" + _sub_blocks(text.encode("ascii", "replace"))
-    for index in range(len(colours)):
-        out += b"\x21\xf9\x04\x00" + struct.pack("<H", delay_cs) + b"\x00\x00"
-        out += b"\x2c" + struct.pack("<HHHHB", 0, 0, width, height, 0)
-        pixels = bytes([index % 256]) * (width * height)
-        out += b"\x08" + _sub_blocks(_lzw_literals(pixels))
-    out += b"\x3b"
-    return bytes(out)
-
-
-def _sub_blocks(data: bytes) -> bytes:
-    blocks = bytearray()
-    for start in range(0, len(data), 255):
-        part = data[start : start + 255]
-        blocks += bytes([len(part)]) + part
-    return bytes(blocks) + b"\x00"
-
-
-def _lzw_literals(pixels: bytes) -> bytes:
-    """GIF's LZW with literal codes only: nine-bit codes, and a clear code
-    every 250 of them, before the decoder's table reaches 512 entries and its
-    codes ten bits. Larger than real LZW, and right by construction."""
-    clear, end = 256, 257
-    out = bytearray()
-    bits = 0
-    count = 0
-
-    def emit(code: int) -> None:
-        nonlocal bits, count
-        bits |= code << count
-        count += 9
-        while count >= 8:
-            out.append(bits & 0xFF)
-            bits >>= 8
-            count -= 8
-
-    emit(clear)
-    for index, pixel in enumerate(pixels):
-        if index and index % 250 == 0:
-            emit(clear)
-        emit(pixel)
-    emit(end)
-    if count:
-        out.append(bits & 0xFF)
-    return bytes(out)
 
 
 # ── The diffusers engine ─────────────────────────────────────────────────
@@ -1323,8 +908,9 @@ class DiffusersEngine(Engine):
                     traceback.print_exc()
                     raise HostError(
                         "engine-missing",
-                        f"host '{host.name}' ({sys.executable}): the packages of the diffusers "
-                        f"engine are installed and do not import: {type(exc).__name__}: {exc}",
+                        f"host '{host.name}' ({sys.executable}): the diffusers engine cannot "
+                        "start: the packages of the diffusers engine are installed and do not "
+                        f"import: {type(exc).__name__}: {exc}",
                     ) from None
                 if host.threads:
                     torch.set_num_threads(int(host.threads))
@@ -1375,7 +961,7 @@ class DiffusersEngine(Engine):
         label = _model_label(request)
         if os.path.isabs(model):
             if not os.path.isdir(model):
-                raise HostError("failed", f"the folder {model} does not exist on this host")
+                raise HostError("failed", f"this host has no folder {model}")
             return model
         folder, why = self._cached(request)
         if folder is None:
@@ -1390,8 +976,8 @@ class DiffusersEngine(Engine):
             if folder is None:
                 raise HostError(
                     "download-failed",
-                    f"{label} was downloaded, and the cache of host '{job.host.name}' still "
-                    f"lacks it: {why}",
+                    f"the cache of host '{job.host.name}' still lacks {label} after its "
+                    f"download: {why}",
                 )
         return folder
 
@@ -1412,21 +998,20 @@ class DiffusersEngine(Engine):
         top of the repository. Nothing is downloaded (``local_files_only``)."""
         model = str(lora.get("model") or "")
         weight = lora.get("weightName") or None
-        label = _lora_label(lora)
         if os.path.isabs(model):
             if os.path.isfile(model):
                 if not model.endswith(".safetensors"):
                     raise HostError(
                         "unsafe-model",
-                        f"{label}: {model} is not a .safetensors file, and wfpy reads no other "
-                        "kind of weights",
+                        f"LoRA '{_lora_name(lora)}' is not a .safetensors file, and wfpy reads no "
+                        f"other kind of weights: {model}",
                         lora=_lora_name(lora),
                     )
                 return model, ""
             if not os.path.isdir(model):
                 raise HostError(
                     "failed",
-                    f"{label}: the folder or file {model} does not exist on this host",
+                    f"this host has no file or folder for LoRA '{_lora_name(lora)}': {model}",
                     lora=_lora_name(lora),
                 )
             return _lora_in(model, weight, lora), ""
@@ -1477,8 +1062,8 @@ class DiffusersEngine(Engine):
             if path is None:
                 raise HostError(
                     "download-failed",
-                    f"LoRA '{name}' ({label}) was downloaded, and the cache of host "
-                    f"'{job.host.name}' still lacks it{_because(why)}",
+                    f"the cache of host '{job.host.name}' still lacks LoRA '{name}' ({label}) "
+                    f"after its download{_because(why)}",
                     lora=name,
                 )
 
@@ -1517,8 +1102,8 @@ class DiffusersEngine(Engine):
             if folder is None:
                 raise HostError(
                     "download-failed",
-                    f"{label} was downloaded, and the cache of host '{job.host.name}' still "
-                    f"lacks it: {why}",
+                    f"the cache of host '{job.host.name}' still lacks {label} after its "
+                    f"download: {why}",
                 )
             downloaded = True
         if folder is None:
@@ -1646,8 +1231,8 @@ class DiffusersEngine(Engine):
             if path is None:
                 raise HostError(
                     "download-failed",
-                    f"LoRA {_lora_label(request)} was downloaded, and the cache of host "
-                    f"'{job.host.name}' still lacks it{_because(why)}",
+                    f"the cache of host '{job.host.name}' still lacks LoRA "
+                    f"{_lora_label(request)} after its download{_because(why)}",
                     lora=_lora_name(request),
                 )
             downloaded = True
@@ -1685,9 +1270,9 @@ class DiffusersEngine(Engine):
         if offload != "none" and not device.startswith("cuda"):
             raise HostError(
                 "bad-options",
-                f"{label}: offload = {offload!r} keeps the weights in the CPU's memory between "
-                f"uses of a GPU, and host '{host.name}' runs on {device}: set offload = "
-                f'"none" in [models.{name}], or name a CUDA host for it',
+                f"{label}: offload = {offload!r} needs a CUDA GPU, and host '{host.name}' runs "
+                f'on {device}. Set offload = "none" in [models.{name}], or name a CUDA host '
+                "for it",
             )
         dtype_name = _dtype_name(str(request.get("dtype") or "auto"), device)
         folder = self._folder(request, job)
@@ -2359,8 +1944,9 @@ class DiffusersEngine(Engine):
                 why = f"diffusers refused it with {type(exc).__name__}: {_refusal(exc)}"
             failed = HostError(
                 "lora-mismatch",
-                f"LoRA '{name}' ({label}) does not fit model '{table}' "
-                f"({type(pipe).__name__}): {why}",
+                f"LoRA '{name}' does not fit model '{table}' ({type(pipe).__name__}): "
+                f"{why.rstrip('.')}. "
+                f"The LoRA is {label}",
                 lora=name,
             )
         if failed is None and _holds(pipe, adapter):
@@ -2372,22 +1958,22 @@ class DiffusersEngine(Engine):
             if placed < layers or said.unplaced or said.unfilled:
                 failed = HostError(
                     "lora-mismatch",
-                    f"LoRA '{name}' ({label}) does not fit model '{table}' "
-                    f"({type(pipe).__name__}) whole: {_placed(placed, layers, said)}, so it "
-                    "would act in part; it is a LoRA of another model",
+                    f"LoRA '{name}' does not fit model '{table}' ({type(pipe).__name__}) whole: "
+                    f"{_placed(placed, layers, said)}, so it would act in part; it is a LoRA of "
+                    f"another model. The LoRA is {label}",
                     lora=name,
                 )
         elif failed is None:
             failed = HostError(
                 "lora-mismatch",
-                f"LoRA '{name}' ({label}) does not fit model '{table}' "
+                f"LoRA '{name}' does not fit model '{table}' "
                 f"({type(pipe).__name__}): no layer of the model takes a weight of it"
                 + (
                     f" (diffusers found no key of its {' or '.join(said.parts)})"
                     if said.parts
                     else ""
                 )
-                + ", so it is a LoRA of another kind of model",
+                + f", so it is a LoRA of another kind of model. The LoRA is {label}",
                 lora=name,
             )
         if failed is not None:
@@ -2469,20 +2055,19 @@ def _missing_message(host: Host, missing: list[str]) -> str:
     version = ".".join(str(part) for part in sys.version_info[:2])
     names = ", ".join(missing)
     are = "is" if len(missing) == 1 else "are"
-    head = (
-        f"host '{host.name}' ({sys.executable}, Python {version}): the diffusers engine needs "
-        f"{names}, which {are} not installed for this interpreter."
-    )
+    head = f"host '{host.name}' ({sys.executable}, Python {version}): the diffusers engine needs"
     where = f"[hosts.{host.name}] python ="
     if sys.version_info < (3, 11):
+        # Nothing to install here helps: the Python is the reason.
         return (
-            f"{head} diffusers needs Python 3.11 or newer, so wfpy[local] installs nothing on "
-            f"{version}: name an interpreter of Python 3.11 or newer with diffusers and the "
-            f"PyTorch build for this GPU in {where}"
+            f"{head} Python 3.11 or newer, and this host runs on Python {version}, without "
+            f"{names}. Name, in {where}, an interpreter of Python 3.11 or newer with "
+            "diffusers and the PyTorch build for this GPU"
         )
     return (
-        f"{head} Name an interpreter with diffusers and the PyTorch build for this GPU in "
-        f"{where} (Python 3.11 or newer), or install them for this one: PyTorch from "
+        f"{head} {names}, which {are} not installed for this interpreter. Name an interpreter "
+        f"with diffusers and the PyTorch build for this GPU in {where} (Python 3.11 or newer), "
+        "or install them for this one: PyTorch from "
         "https://pytorch.org, then wfpy[local] (or diffusers transformers accelerate "
         "safetensors Pillow, where wfpy is not installed)"
     )
@@ -2503,8 +2088,8 @@ def _torch_device(torch: Any, host: Host) -> str:
         if not _mps(torch):
             raise HostError(
                 "device-unsupported",
-                f"host '{host.name}' asks for mps, and this PyTorch build "
-                f"({torch.__version__}) has no MPS device",
+                f"this PyTorch build has no MPS device, and host '{host.name}' asks for mps "
+                f"(torch {torch.__version__})",
             )
         return "mps"
     if wanted != "cuda" and not re.fullmatch(r"cuda:\d+", wanted):
@@ -2516,16 +2101,16 @@ def _torch_device(torch: Any, host: Host) -> str:
     if not torch.cuda.is_available():
         raise HostError(
             "device-unsupported",
-            f"host '{host.name}' asks for {wanted}, and this PyTorch build "
-            f"({torch.__version__}) sees no CUDA device (torch.cuda.is_available() is False)",
+            f"this PyTorch build sees no CUDA device, and host '{host.name}' asks for {wanted} "
+            f"(torch {torch.__version__}: torch.cuda.is_available() is False)",
         )
     index = torch.cuda.current_device() if wanted == "cuda" else int(wanted[5:])
     count = torch.cuda.device_count()
     if index >= count:
         raise HostError(
             "device-unsupported",
-            f"host '{host.name}' asks for cuda:{index}, and this PyTorch sees {count} CUDA "
-            "device(s) (CUDA_VISIBLE_DEVICES renumbers them)",
+            f"this PyTorch sees {count} CUDA device(s), and host '{host.name}' asks for "
+            f"cuda:{index} (CUDA_VISIBLE_DEVICES renumbers them)",
         )
     device = f"cuda:{index}"
     major, minor = (int(part) for part in torch.cuda.get_device_capability(index))
@@ -2533,11 +2118,11 @@ def _torch_device(torch: Any, host: Host) -> str:
     if not _has_kernels(arches, major, minor):
         raise HostError(
             "device-unsupported",
-            f"host '{host.name}' ({device}): this PyTorch build (torch {torch.__version__}) "
-            f"has kernels for {', '.join(arches) or 'no GPU'}, and none for the device, a "
+            f"this PyTorch build has no kernels for the GPU of host '{host.name}'. {device} is a "
             f"{torch.cuda.get_device_name(index)} of compute capability {major}.{minor} "
-            f"(sm_{major}{minor}). Name an interpreter with a PyTorch build for this GPU in "
-            f"[hosts.{host.name}] python =; for a Volta, Pascal or Maxwell GPU that is "
+            f"(sm_{major}{minor}), and torch {torch.__version__} has kernels for "
+            f"{', '.join(arches) or 'no GPU'}. Name an interpreter with a PyTorch build for this "
+            f"GPU in [hosts.{host.name}] python =; for a Volta, Pascal or Maxwell GPU that is "
             "torch 2.14.1 from the CUDA 12.6 index",
         )
     return device
@@ -2765,11 +2350,11 @@ def _top_safetensors(folder: str) -> list[str]:
 def _lora_in(folder: str, weight: Any, lora: dict[str, Any]) -> str:
     """The LoRA's file in ``folder``: ``weight``, or the only .safetensors
     file at its top; refused when there is none or several to choose among."""
-    name, label = _lora_name(lora), _lora_label(lora)
+    name = _lora_name(lora)
     if weight:
         path = os.path.join(folder, str(weight))
         if not os.path.isfile(path):
-            raise HostError("failed", f"{label}: {folder} has no file {weight}", lora=name)
+            raise HostError("failed", f"LoRA '{name}' has no file {weight} in {folder}", lora=name)
         return path
     safe = _top_safetensors(folder)
     if len(safe) == 1:
@@ -2777,22 +2362,22 @@ def _lora_in(folder: str, weight: Any, lora: dict[str, Any]) -> str:
     if safe:
         raise HostError(
             "bad-options",
-            f"{label}: {folder} holds {len(safe)} .safetensors files at its top "
-            f"({', '.join(safe)}): name the LoRA's with weight_name in its [loras.{name}] table",
+            f"LoRA '{name}' has {len(safe)} .safetensors files at its top ({', '.join(safe)}). "
+            f"Name one with weight_name in its [loras.{name}] table. They are in {folder}",
             lora=name,
         )
     others = [n for n in sorted(os.listdir(folder)) if n.endswith(_WEIGHT_EXTS)]
     if others:
         raise HostError(
             "unsafe-model",
-            f"{label}: {folder} holds weights in {', '.join(others)} and no .safetensors file, "
-            "and wfpy reads no other kind",
+            f"LoRA '{name}' has no .safetensors file, and wfpy reads no other kind of weights. "
+            f"{folder} holds {', '.join(others)}",
             lora=name,
         )
     raise HostError(
         "failed",
-        f"{label}: {folder} holds no .safetensors file at its top: name the LoRA's file with "
-        f"weight_name in its [loras.{name}] table",
+        f"LoRA '{name}' has no .safetensors file at its top. Name its file with weight_name in "
+        f"its [loras.{name}] table. The folder is {folder}",
         lora=name,
     )
 
@@ -3411,7 +2996,7 @@ def _model_index(folder: str, label: str, where: str | None = None) -> dict[str,
             "failed", f"{label}: no model_index.json can be read in {where}: {why}"
         ) from None
     if not isinstance(index, dict):
-        raise HostError("failed", f"{label}: the model_index.json in {where} is not an object")
+        raise HostError("failed", f"{label}: model_index.json is not an object, in {where}")
     return index
 
 
@@ -3515,7 +3100,8 @@ def _check_listing(
     missing = _missing_among(listing, index)
     if missing:
         raise HostError(
-            "failed", f"{label}: {where} lacks the weights of {', '.join(map(_plain, missing))}"
+            "failed",
+            f"{label}: weights are missing for {', '.join(map(_plain, missing))}, in {where}",
         )
     return list(components)
 
@@ -3555,8 +3141,8 @@ def _check_classes(index: dict[str, Any], label: str, diffusers: Any) -> dict[st
     if not isinstance(pipeline, str) or not isinstance(getattr(diffusers, pipeline, None), type):
         raise HostError(
             "unsafe-model",
-            f"{label}: its model_index.json names the pipeline {pipeline!r}, which diffusers "
-            f"{version} does not define; wfpy runs no code that comes with a model "
+            f"{label}: diffusers {version} has no pipeline {pipeline!r}, which the model's "
+            "model_index.json names. wfpy runs no code that comes with a model "
             "(trust_remote_code is never set)",
         )
     components = _components(index)
@@ -3569,10 +3155,9 @@ def _check_classes(index: dict[str, Any], label: str, diffusers: Any) -> dict[st
         ):
             raise HostError(
                 "unsafe-model",
-                f"{label}: its model_index.json names {_plain(f'{library}.{cls}')} for "
-                f"{_plain(component)}, which "
-                "neither diffusers nor transformers defines; wfpy runs no code that comes with "
-                "a model (trust_remote_code is never set)",
+                f"{label}: neither diffusers nor transformers has {_plain(f'{library}.{cls}')}, "
+                f"which the model's model_index.json names for {_plain(component)}. wfpy runs no "
+                "code that comes with a model (trust_remote_code is never set)",
             )
     return components
 
@@ -3926,6 +3511,7 @@ def _oom_message(
     model: Any = None,
     *,
     video: bool = False,
+    advice: str = "",
 ) -> str:
     """The message of an out-of-memory error; what is loaded besides
     ``model``, which the host releases. A video's names the two settings to
@@ -3936,6 +3522,8 @@ def _oom_message(
         f"host '{host.name}' ({device}) ran out of memory {doing} '{name}': {_first_line(exc)}. "
         f"Loaded{' besides it' if model is not None else ''}: {_loaded_listing(loaded)}. "
     )
+    if advice:
+        return head + advice
     if video:
         return head + (
             "Two settings make a video fit: the VAE's tiling (options['vae_tiling'], on unless "
@@ -4231,10 +3819,10 @@ def _check_inputs_given(called: Any, name: str, label: str) -> None:
     wfpy's call always gives; ``name`` is the class the model names."""
     needs = _arguments_never_given(called)
     if needs:
-        only = "sound agent can give only a prompt" if _makes_sound(called) else (
-            "agent can give only a prompt, a picture or a mask"
+        only = "a sound model only a prompt" if _makes_sound(called) else (
+            "a model only a prompt, a picture or a mask"
         )  # fmt: skip
-        said = f"This model needs {listed(needs)}. A wfpy {only}."
+        said = f"This model needs {listed(needs)}. wfpy's diffusers engine can give {only}."
         case, detail = "never-given", f"{name}'s call raises without {listed(needs)}"
     elif "prompt" not in _call_parameters(called):
         said = "This model takes no prompt, and a wfpy agent always gives one."
@@ -4318,7 +3906,8 @@ def _check_tokenizers(
         are = "is" if len(missing) == 1 else "are"
         raise HostError(
             "engine-missing",
-            f"{label}: its {component} is a SentencePiece file ({component}/{pieces[0]}) with no "
+            f"{label}: this host cannot read the model's tokenizer: its {component} is a "
+            f"SentencePiece file ({component}/{pieces[0]}) with no "
             f"tokenizer.json, which transformers reads only through {' and '.join(missing)}; "
             f"{'it' if len(missing) == 1 else 'they'} {are} not installed for the interpreter of "
             f"host '{host.name}' ({sys.executable}): install wfpy[local] in it (or "
@@ -5463,7 +5052,7 @@ def _reference_refusal(label: str, name: str, why: str, agent: bool = True) -> H
     (``agent`` false, ``inspect``'s form) a model that makes no video from
     a picture: the person's words first, the facts after."""
     said = (
-        "the agent gives this model a picture, but the model makes video from text only. Use "
+        "this model makes video from text only, but the agent gives it a picture. Use "
         "a model that makes video from a picture, or remove the agent's picture input."
         if agent
         else "this model makes video from text only: it cannot make video from a picture."
@@ -5889,9 +5478,9 @@ def _check_mp4_writer(host: Host) -> None:
         why = f"it needs {' and '.join(missing)}, which {are} not installed for this interpreter"
     raise HostError(
         "engine-missing",
-        f"host '{host.name}' ({sys.executable}): an .mp4 file is written through imageio's "
-        f"ffmpeg, and {why}: install wfpy[video] in it (or imageio imageio-ffmpeg, where wfpy "
-        "is not installed), or give the output port the extension .gif",
+        f"host '{host.name}' ({sys.executable}): this host cannot write the video: an .mp4 file "
+        f"is written through imageio's ffmpeg, and {why}: install wfpy[video] in it (or imageio "
+        "imageio-ffmpeg, where wfpy is not installed), or give the output port the extension .gif",
     )
 
 
@@ -6532,6 +6121,19 @@ def _lora_fact(lora: dict[str, Any]) -> dict[str, Any]:
     return fact
 
 
+def no_network_said(environ: collections.abc.Mapping[str, str]) -> str:
+    """What wfpy says of a fetch where ``environ``, a host's, says to use no
+    network (``HF_HUB_OFFLINE``, read as the hub's library reads it); "" where
+    it does not."""
+    offline = environ.get("HF_HUB_OFFLINE", "").strip()
+    if offline.lower() not in ("1", "on", "yes", "true"):
+        return ""
+    return (
+        f"wfpy downloaded nothing: HF_HUB_OFFLINE={offline} says to use no network. To download "
+        "it, remove that variable."
+    )
+
+
 def _run_download(
     request: dict[str, Any],
     job: Job,
@@ -6546,13 +6148,28 @@ def _run_download(
     ``written``. The Hugging Face hub writes each file under a
     temporary name and renames it once whole, so a download ended at any
     point leaves whole files and pieces, never a file that reads as whole:
-    the cache check (``_cached``) then finds the model incomplete."""
+    the cache check (``_cached``) then finds the model incomplete.
+
+    A model whose files its engine lists (``files`` in the request,
+    `_listed_request`) is fetched by wfpy's own store into its own folder,
+    in the same process, with the same events and the same ends, and the store
+    itself says its bytes so far. ``HF_HUB_OFFLINE`` forbids it too: who sets
+    it means no network. With ``check`` (bytes) nothing is fetched: the
+    files placed there by hand are read for their hash, as long a read as a
+    download is, and the events say ``checkOnly``."""
     host = job.host
     lora = request.get("kind") == "lora"
+    listed = bool(request.get("files"))
     label = _lora_label(request) if lora else _model_label(request)
-    offline = os.environ.get("HF_HUB_OFFLINE", "")
-    if offline.strip().lower() in ("1", "on", "yes", "true"):
+    if listed:
+        label = str(request.get("name") or label)
+    check = request.get("check")
+    no_network = "" if check else no_network_said(os.environ)
+    if no_network and listed:
+        raise HostError("download-failed", f"{label}: {no_network}")
+    if no_network:
         what = "LoRA" if lora else "model"
+        offline = os.environ["HF_HUB_OFFLINE"]
         raise HostError(
             "download-failed",
             f"HF_HUB_OFFLINE={offline} in the environment of host '{host.name}' forbids the "
@@ -6567,7 +6184,7 @@ def _run_download(
             f"token_env names {token_env}, which is not set in the environment of host "
             f"'{host.name}': set it, or remove token_env if {label} needs no token",
         )
-    before = _blob_bytes(written)
+    before = 0 if listed else _blob_bytes(written)
     # A LoRA's events name it: the run says which download it is.
     of = (
         {"lora": _lora_name(request), "weightName": request.get("weightName")}
@@ -6579,6 +6196,8 @@ def _run_download(
     # download's progress, and a reader of a download's lines passes it by.
     if request.get("dryRun"):
         of = {**of, "dryRun": True}
+    if check:
+        of = {**of, "checkOnly": True}
     job.send(
         "downloading",
         model=request.get("model"),
@@ -6588,6 +6207,7 @@ def _run_download(
         bytes=0,
         seconds=0,
         **of,
+        **({"bytesToCheck": check} if check else {}),
     )
     if job.cancel.cancelled.is_set():
         raise Cancelled()
@@ -6613,15 +6233,23 @@ def _run_download(
     said = _DownloadSaid(proc.stdout)
     rate = _Rate()
 
+    def added() -> int:
+        """What the download has added on disk."""
+        if listed:
+            return int((said.state or {}).get("written") or 0)
+        return max(0, _blob_bytes(written) - before)
+
     def report() -> None:
         now = time.monotonic()
         state = said.state
+        if state is None and listed:
+            return  # its process starts: it asks no one what it will fetch
         if state is not None:
             rate.add(now, int(state.get("written") or 0))
         checks = said.checks if state is None else None
         job.send(
             "downloading",
-            bytes=max(0, _blob_bytes(written) - before),
+            bytes=added(),
             seconds=round(now - started, 1),
             **_progress_fields(state, rate.per_second(), rate.seen()),
             # With no plan, the hash checks alone: progress all the same.
@@ -6641,8 +6269,15 @@ def _run_download(
         fields = (
             "model", "revision", "variant", "tokenEnv", "kind", "weightName", "dryRun", "name"
         )
+        asked = {k: request.get(k) for k in fields}
+        if listed:
+            asked.update(
+                files=request["files"], engine=request.get("engine"), check=check,
+                tokenOrigin=request.get("tokenOrigin"), cache=partials.folder,
+                partials=partials.pattern,
+            )  # fmt: skip
         try:
-            proc.stdin.write(json.dumps({k: request.get(k) for k in fields}).encode("utf-8"))
+            proc.stdin.write(json.dumps(asked).encode("utf-8"))
             proc.stdin.close()
         except OSError:
             pass  # it ended at once: its status says how
@@ -6699,7 +6334,7 @@ def _run_download(
     seconds = time.monotonic() - started
     job.send(
         "downloaded",
-        bytes=max(0, _blob_bytes(written) - before),
+        bytes=added(),
         seconds=round(seconds, 1),
         path=answer.get("path"),
         **_downloaded_fields(said.state, seconds),
@@ -6785,6 +6420,7 @@ def _progress_fields(
     total = int(state.get("bytesTotal") or 0)
     kept = int(state.get("bytesKept") or 0)
     done = int(state.get("bytesCached") or 0) + kept + int(state.get("written") or 0)
+    done += int(state.get("placed") or 0)  # read by a check, of files placed by hand
     known = not state.get("sizesUnknown")
     whole = done >= total and state.get("filesDone") == state.get("filesTotal")
     percent: float | None = None
@@ -6797,6 +6433,11 @@ def _progress_fields(
     left = None
     if percent is not None and per_second and (seen is None or seen >= RATE_MIN_BYTES):
         left = math.ceil(max(0, total - done) / per_second)
+    if state.get("checking"):
+        # A file is read for its hash, the hub's or an engine's: little or
+        # nothing arrives, so the speed falls and a time made from it would
+        # only grow.
+        left = None
     received = state.get("received")
     return {
         "filesTotal": state.get("filesTotal"),
@@ -6818,6 +6459,9 @@ def _progress_fields(
         # A continued file held to its hash: no byte arrives meanwhile.
         "bytesChecked": int(state.get("checked") or 0),
         "checking": state.get("checking"),
+        # wfpy's own fetch alone says these (``_listed_files``).
+        **{key: state[key] for key in ("saving", "waiting") if key in state},
+        **({"bytesToCheck": state["toCheck"]} if "toCheck" in state else {}),
     }
 
 
@@ -6833,12 +6477,14 @@ def _downloaded_fields(state: dict[str, Any] | None, seconds: float) -> dict[str
         "filesCached": state.get("filesCached"),
         "bytesTotal": int(state.get("bytesTotal") or 0),
         "bytesCached": int(state.get("bytesCached") or 0),
-        "bytesDone": int(state.get("bytesCached") or 0) + kept + written,
+        "bytesDone": int(state.get("bytesCached") or 0) + kept + written
+        + int(state.get("placed") or 0),
         "bytesKept": kept,
         "bytesPerSecond": round(written / seconds, 1) if seconds > 0 else None,
         # Every file fetched again from its start: one after the last
         # progress event is said here only.
         "restarted": list(state.get("restarted") or []),
+        **({"bytesChecked": int(state.get("checked") or 0)} if "toCheck" in state else {}),
     }
 
 
@@ -7039,13 +6685,14 @@ def _download_main(host: int) -> None:
     parent = host
     answer_fd = os.dup(1)
     os.dup2(2, 1)
+    _print_by_lines()
     # The cache the download writes in, once the hub is imported: until
     # then it has opened no partial file.
-    caches: list[str] = []
+    caches: list[PartialFiles] = []
 
     def remove_own() -> None:
-        for cache in caches:
-            _remove(_partials(os.getpid(), PartialFiles(cache, HUB_PARTIALS)))
+        for partials in caches:
+            _remove(_partials(os.getpid(), partials))
 
     _AT_END.append(remove_own)
     _end_if_gone(parent, None, "the model host")
@@ -7062,7 +6709,13 @@ def _download_main(host: int) -> None:
             out.flush()
 
     try:
-        request = json.loads(sys.stdin.read() or "{}")
+        with _own_stdin() as asked:
+            request = json.loads(asked.read().decode("utf-8") or "{}")
+        if request.get("files"):
+            caches.append(PartialFiles(str(request["cache"]), str(request["partials"])))
+            send(_fetch_listed(request, lambda state: send({"progress": state})))
+            sys.stderr.flush()
+            os._exit(0)
         if os.environ.get("WFPY_DOWNLOAD_XET") != "1":
             # A model's or a LoRA's files over plain HTTP, which a download goes on
             # from (`_continued`); the Xet downloader keeps nothing of a
@@ -7075,7 +6728,7 @@ def _download_main(host: int) -> None:
         setattr(hub, "snapshot_download", tally.planned(hub.snapshot_download))  # noqa: B010
         _install_continuation(tally)
         diffusers = importlib.import_module("diffusers")
-        caches.append(_hub_cache())
+        caches.append(PartialFiles(_hub_cache(), HUB_PARTIALS))
         tally.start(_hub_cache())
         token_env = request.get("tokenEnv")
         # No token unless the table names the variable that holds one.
@@ -7118,8 +6771,46 @@ def _download_main(host: int) -> None:
         send(answer)
     except (OSError, ValueError):
         pass  # the host is gone: no one reads the answer
-    sys.stderr.flush()
+    _flush_prints()
     os._exit(0)
+
+
+def _fetch_listed(
+    request: dict[str, Any], progress: Callable[[dict[str, Any]], None]
+) -> dict[str, Any]:
+    """In the download process, the fetch of the files an engine lists
+    (``_listed_files``), and its answer. The value of the token is read here
+    and is in nothing this process says: a server that was sent it can put it
+    in the address it sends wfpy on to, which an error names."""
+    import urllib.parse
+
+    variable = str(request.get("tokenEnv") or "")
+    token = os.environ.get(variable, "").strip() if variable else ""
+
+    def hidden(text: str) -> str:
+        for form in {token, urllib.parse.quote(token, safe="")} - {""}:
+            text = re.sub(re.escape(form), f"<{variable}>", text, flags=re.IGNORECASE)
+        return text
+
+    store = _listed_files()
+    try:
+        listed = store.Listed(
+            str(request.get("engine")), str(request.get("model")), request["files"],
+            str(request["cache"]),
+        )  # fmt: skip
+        if request.get("check"):
+            listed.check(progress=progress)
+            return {"ok": True, "path": None}
+        made = listed.fetch(
+            token=token or None, token_origin=request.get("tokenOrigin"), progress=progress
+        )
+    except store.Refused as exc:
+        return {"ok": False, "code": exc.code, "message": hidden(exc.message)}
+    except BaseException as exc:  # noqa: BLE001 - said to the host, whatever it is
+        sys.stderr.write(hidden(traceback.format_exc()))
+        said = hidden(f"{type(exc).__name__}: {exc}")
+        return {"ok": False, "code": "download-failed", "message": said}
+    return {"ok": True, "path": made["folder"]}
 
 
 def _dry_look(engine: Any, request: dict[str, Any], job: Job) -> None:
@@ -9187,6 +8878,7 @@ class _WorkerHost:
         self._write_lock = threading.Lock()
         self._guard = threading.Lock()
         self._answers: dict[Any, queue.Queue[dict[str, Any]]] = {}
+        self._asks = 0
         self._local = threading.local()
         self.name = ""
         self.device = "auto"
@@ -9212,6 +8904,8 @@ class _WorkerHost:
         self.besides: list[dict[str, Any]] = []
 
     def send(self, message: dict[str, Any]) -> None:
+        if "ok" in message:
+            _flush_prints()
         _write_line(self._out, self._write_lock, message)
 
     def request_id(self) -> Any:
@@ -9220,20 +8914,23 @@ class _WorkerHost:
 
     def ask(self, rid: Any, fields: dict[str, Any]) -> dict[str, Any]:
         """Ask the host, for request ``rid``, and wait for its answer: the
-        host bounds and cancels what it does for it."""
+        host bounds and cancels what it does for it. Each ask has a number,
+        which its answer carries: two threads of an engine may ask at once."""
         answers: queue.Queue[dict[str, Any]] = queue.Queue()
         with self._guard:
-            self._answers[rid] = answers
+            self._asks += 1
+            number = self._asks
+            self._answers[number] = answers
         try:
-            self.send({"id": rid, "event": "ask", **fields})
+            self.send({"id": rid, "event": "ask", "number": number, **fields})
             return answers.get()
         finally:
             with self._guard:
-                self._answers.pop(rid, None)
+                self._answers.pop(number, None)
 
-    def answer(self, target: Any, message: dict[str, Any]) -> None:
+    def answer(self, message: dict[str, Any]) -> None:
         with self._guard:
-            answers = self._answers.get(target)
+            answers = self._answers.get(message.get("number"))
         if answers is not None:
             answers.put(message)
 
@@ -9259,14 +8956,18 @@ class _WorkerHost:
         owner: Any = None,
         what: str = "",
         advice: str = "",
+        rid: Any = None,
     ) -> None:
         """Ask the host for room (``Host.make_room``): for a load's weights,
         or a LoRA's put into this worker's model (``owner``). On CUDA the
         process's context counts too: made after the room when another
         process of the host holds one (the host knows its size, and makes
         room for it), and before it, when asked, in a host that holds
-        nothing on the device, where nothing could be released for it."""
-        rid = job.cancel.id if job is not None else self.request_id()
+        nothing on the device, where nothing could be released for it.
+        ``rid`` is the request it is for, on a thread that is not the
+        request's own."""
+        if rid is None:
+            rid = job.cancel.id if job is not None else self.request_id()
         if torch is not None and device == "mps" and self.context_mb is None:
             # A Mac's process makes no context: from its first room on, it
             # says what PyTorch's MPS allocator holds in it, as a CUDA
@@ -9456,7 +9157,7 @@ def _without_its_frames(exc: Exception) -> HostError | Cancelled:
         exc.__context__ = exc.__cause__ = None
         return exc.with_traceback(None)
     traceback.print_exc()
-    return HostError("failed", f"{type(exc).__name__}: {exc}")
+    return HostError("failed", _error_words(exc))
 
 
 def _load_in_the_worker(whost: _WorkerHost, engine: Engine, job: Job) -> Any:
@@ -9556,10 +9257,25 @@ def _generate_in_the_worker(
 
 def _release_in_the_worker(engine: Engine, model: Any) -> None:
     """An engine's release of its model, and the memory it held given back
-    to the device."""
+    to the device and to the system."""
     engine.release(model)
-    if engine.torch() is not None:
-        _free_memory(engine.torch(), str(getattr(model, "device", "") or ""))
+    _free_memory(engine.torch(), str(getattr(model, "device", "") or ""))
+    _free_the_heap()
+
+
+def _free_the_heap() -> None:
+    """Have the C library give the system what nothing holds any more. glibc
+    keeps a freed block of up to 32 MB for the next one, apart for each thread,
+    and each load is on a thread of its own: MMAudio, which holds no tensor
+    after its release, kept 4 to 5 GB more of the computer's memory at each one,
+    17 GB after five, and 0.5 GB with this (2026-12-29). Another C library has
+    no such call, and nothing is done there."""
+    try:
+        import ctypes
+
+        ctypes.CDLL(None).malloc_trim(0)
+    except (AttributeError, ImportError, OSError, TypeError):
+        pass
 
 
 def _oom_of(engine: Engine) -> tuple[type[BaseException], ...]:
@@ -9651,12 +9367,7 @@ def _worker_run(
             raise HostError("bad-request", f"no worker request {op!r}")
         whost.send({"id": rid, "ok": True, **result})
     except HostError as exc:
-        error: dict[str, Any] = {"code": exc.code, "message": _cut(exc.message)}
-        if exc.lora is not None:
-            error["lora"] = exc.lora
-        if exc.untrusted:
-            error["untrusted"] = True
-        whost.send({"id": rid, "ok": False, "error": error})
+        whost.send({"id": rid, "ok": False, "error": _error_said(exc)})
     except Cancelled:
         whost.send(
             {"id": rid, "ok": False, "error": {"code": "cancelled", "message": "cancelled"}}
@@ -9667,11 +9378,43 @@ def _worker_run(
             {
                 "id": rid,
                 "ok": False,
-                "error": {"code": "failed", "message": _cut(f"{type(exc).__name__}: {exc}")},
+                "error": {"code": "failed", "message": _cut(_error_words(exc))},
             }
         )
     finally:
         requests.pop(rid, None)
+
+
+def _error_said(exc: HostError) -> dict[str, Any]:
+    """The error of a worker's reply, as `_Worker.call` reads it."""
+    return {**exc.in_reply(), **({"untrusted": True} if exc.untrusted else {})}
+
+
+_CONTROLS = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f\u2028\u2029\ud800-\udfff]")
+
+
+def _text_of(value: Any) -> str:
+    """``value`` as text, whatever its class does when it is asked."""
+    try:
+        return str(value)
+    except Exception:  # noqa: BLE001 - an engine's class, or a library's
+        return f"(a {type(value).__name__} whose text cannot be read)"
+
+
+def _error_words(exc: BaseException) -> str:
+    """The class and the words of an error that wfpy has no words for."""
+    said = _text_of(exc)
+    return f"{type(exc).__name__}: {said}" if said else type(exc).__name__
+
+
+def _shown(text: Any, lines: bool = False) -> str:
+    """An engine's text as a person's terminal is given it: one line, a
+    control character shown (``\\x1b``) and never run. With ``lines`` (an
+    error's message) its lines are kept, each but the first two spaces in, so
+    that none reads as a line of wfpy's."""
+    parts = [part.strip() for part in re.split(r"[\r\n]+", _text_of(text))]
+    said = ("\n  " if lines else " ").join(part for part in parts if part)
+    return _CONTROLS.sub(lambda m: m.group().encode("unicode_escape").decode(), said)
 
 
 def _cut(message: str) -> str:
@@ -9691,6 +9434,7 @@ def _worker_main(engine_name: str, host: int) -> None:
     _die_with_the_host()
     protocol_fd = os.dup(1)
     os.dup2(2, 1)
+    _print_by_lines()
     out = os.fdopen(protocol_fd, "w", encoding="utf-8", buffering=1)
     _end_if_gone(host, None, "the model host")
     threading.Thread(
@@ -9699,10 +9443,19 @@ def _worker_main(engine_name: str, host: int) -> None:
     whost = _WorkerHost(out)
     _WORKER_HOST = whost
     engine = LIBRARY_ENGINES.get(engine_name)
+    if engine is None and os.path.isabs(engine_name):
+        engine = _engine_in(engine_name)
     requests: dict[Any, Request] = {}
-    lines = sys.stdin.buffer
+    lines = _own_stdin()
+    _kept_from_its_forks(protocol_fd, lines.fileno())
     while True:
-        raw = lines.readline()
+        try:
+            raw = lines.readline()
+        except OSError:
+            # An engine's code closed the pipe (``os.closerange``) while no
+            # read of it waited: one that waits goes on, and the host ends
+            # this process.
+            os._exit(PIPE_CLOSED)
         if not raw or not raw.endswith(b"\n"):
             break
         try:
@@ -9716,7 +9469,7 @@ def _worker_main(engine_name: str, host: int) -> None:
             if target is not None:
                 target.cancelled.set()
         elif op == "answer":
-            whost.answer(message.get("target"), message)
+            whost.answer(message)
         elif op == "setup":
             whost.name = str(message.get("host") or "")
             whost.device = str(message.get("device") or "auto")
@@ -9727,14 +9480,18 @@ def _worker_main(engine_name: str, host: int) -> None:
             try:
                 if engine is None:
                     raise HostError("bad-request", f"no engine {engine_name!r}")
+                if isinstance(engine, FolderEngine):
+                    engine.about = dict(message.get("about") or {})
                 # Its libraries now, before its first request: the process's
                 # start is said apart from its load (``startMs``).
                 engine.start(whost)  # type: ignore[arg-type]
                 whost.send({"id": rid, "ok": True, "pid": os.getpid()})
             except HostError as exc:
-                whost.send(
-                    {"id": rid, "ok": False, "error": {"code": exc.code, "message": exc.message}}
-                )
+                whost.send({"id": rid, "ok": False, "error": _error_said(exc)})
+            except Exception as exc:  # noqa: BLE001 - the host is told, whatever it is
+                traceback.print_exc()
+                failed = HostError("failed", _error_words(exc))
+                whost.send({"id": rid, "ok": False, "error": _error_said(failed)})
         elif engine is not None:
             requests[rid] = Request(rid, str(op))
             threading.Thread(
@@ -9750,8 +9507,59 @@ def _worker_main(engine_name: str, host: int) -> None:
             _release_in_the_worker(engine, whost.model)
         except Exception:  # noqa: BLE001 - exiting anyway
             traceback.print_exc()
-    sys.stderr.flush()
+    _flush_prints()
     os._exit(0)
+
+
+def _print_by_lines() -> None:
+    """What this process prints, an engine's ``print`` included, goes to the
+    host's log a line at a time. Python would hold it back, since the log is
+    a pipe, and lose it: a process of the host's ends by ``os._exit``, or is
+    killed. A character that the machine's encoding has not is written all
+    the same, and fails no generation."""
+    for stream in (sys.stdout, sys.stderr):
+        if isinstance(stream, io.TextIOWrapper):
+            stream.reconfigure(encoding="utf-8", errors="backslashreplace", line_buffering=True)
+
+
+def _flush_prints() -> None:
+    """Write out what was printed with no line end: before a reply, and
+    before this process ends."""
+    for stream in (sys.stdout, sys.stderr, sys.__stdout__, sys.__stderr__):
+        try:
+            if stream is not None:
+                stream.flush()
+        except Exception:  # noqa: BLE001 - closed, or an engine's own object
+            pass  # a reply is never lost for it
+
+
+def _own_stdin() -> IO[bytes]:
+    """The pipe this process reads its requests from, on a descriptor no
+    program it starts inherits; descriptor 0 is the null device from now on.
+    A program an engine starts without a stdin of its own would otherwise
+    read the requests: ffmpeg does, and took half of a cancel."""
+    lines = os.fdopen(os.dup(0), "rb")
+    null = os.open(os.devnull, os.O_RDONLY)
+    os.dup2(null, 0)
+    os.close(null)
+    return lines
+
+
+def _kept_from_its_forks(*pipes: int) -> None:
+    """A process that an engine forks (``multiprocessing`` does, on Linux up
+    to Python 3.13) has the null device where this process has the ``pipes``
+    it speaks to the host by. The host reads the end of this process as the
+    end of its pipe, which a helper that outlives it would hold open."""
+    if not hasattr(os, "register_at_fork"):  # pragma: no cover - Windows
+        return
+
+    def let_go() -> None:
+        null = os.open(os.devnull, os.O_RDWR)
+        for pipe in pipes:
+            os.dup2(null, pipe, inheritable=False)
+        os.close(null)
+
+    os.register_at_fork(after_in_child=let_go)
 
 
 def _crash_the_host(status: int) -> None:
@@ -9842,6 +9650,12 @@ def _end_workers(wait_s: float) -> None:
     deadline = time.monotonic() + wait_s
     for worker in workers:
         if not worker.wait(max(0.0, deadline - time.monotonic())):
+            if wait_s > 0:
+                sys.stderr.write(
+                    f"model host: the process of '{worker.label}' (pid {worker.pid}) did not end "
+                    f"within {wait_s:g} s, its model's release included, and was killed\n"
+                )
+                sys.stderr.flush()
             worker.kill()
             worker.wait(WORKER_END_S)
 
@@ -9851,11 +9665,17 @@ class _Worker:
     and what it holds of the device."""
 
     def __init__(
-        self, host: Host, key: str, engine: str, label: str, cancel: Request | None = None
+        self,
+        host: Host,
+        key: str,
+        engine: WorkerEngine,
+        label: str,
+        cancel: Request | None = None,
     ) -> None:
         self.host = host
         self.key = key
-        self.engine = engine
+        #: The name of its engine, or the folder of the engine's code.
+        self.engine = engine.runs
         self.label = label
         #: The host ends it (a release, a cancel past its bound, the host's
         #: end), and why, for a generation that waited for its model.
@@ -9896,7 +9716,7 @@ class _Worker:
                     "-I",
                     os.path.abspath(__file__),
                     WORKER_ARG,
-                    engine,
+                    self.engine,
                     str(os.getpid()),
                 ],
                 stdin=subprocess.PIPE,
@@ -9915,7 +9735,7 @@ class _Worker:
             # by a bound of its own.
             self.call(
                 "setup",
-                host.worker_settings(),
+                {**host.worker_settings(), "about": engine.about},
                 what="start",
                 cancel=cancel,
                 kill_after=0.0,
@@ -9946,7 +9766,16 @@ class _Worker:
             # After the put: a call past its bound that finds no answer in
             # its queue has its mark cleared here, never before.
             self.unanswered = False
-        status = self.proc.wait()
+        try:
+            status = self.proc.wait(WORKER_END_S)
+        except subprocess.TimeoutExpired:
+            # Its engine closed the pipe (``os.closerange``), and no answer
+            # can come of it.
+            self.why = self.why or "after its code closed the pipe to the host"
+            self.kill()
+            status = self.proc.wait()
+        if status == PIPE_CLOSED:
+            self.why = self.why or "after its code closed the pipe to the host"
         self.ended = _how_ended(status)
         self._exited.set()
         with self._guard:
@@ -10030,9 +9859,10 @@ class _Worker:
                         if on_ask is not None
                         else {"ok": False, "code": "failed", "message": f"no ask in a {op}"}
                     )
-                    self._write({"op": "answer", "target": wid, **answer})
+                    number = message.get("number")
+                    self._write({"op": "answer", "target": wid, "number": number, **answer})
                     continue
-                if event is not None and LIBRARY_ENGINES[self.engine].heard(message):
+                if event is not None and _in_the_host(self.engine).heard(message):
                     continue
                 if event is not None:
                     if on_event is not None:
@@ -10050,6 +9880,8 @@ class _Worker:
                     str(error.get("message") or ""),
                     lora=lora if isinstance(lora, str) else None,
                     untrusted=bool(error.get("untrusted")),
+                    where=error.get("where"),
+                    engine_code=error.get("engineCode"),
                 )
         finally:
             with self._guard:
@@ -10059,23 +9891,24 @@ class _Worker:
         """A call that got no answer within its bound: the worker killed, as
         one that died (``end``), or left as it is, marked ``unanswered``."""
         within = f"within {timeout:g} s" + (f" ({bound})" if bound else "")
-        said = f"its process (pid {self.pid}) did not answer its {what} {within}"
+        did = f"process (pid {self.pid}) did not answer its {what} {within}"
+        said, whole = f"its {did}", f"the model's {did}"
         if not end:
             self.unanswered = True
-            return HostError("failed", f"model '{self.label}': {said}")
+            return HostError("failed", whole)
         self.why = self.why or f"after {said}"
         self.ending = True
         self.kill()
         self.wait(WORKER_END_S)
         sys.stderr.write(f"model host: model '{self.label}': {said}, and was killed\n")
         sys.stderr.flush()
-        return _PastBound("failed", f"model '{self.label}': {said}, and was killed", said=said)
+        return _PastBound("failed", f"{whole}, and was killed", said=said)
 
     def _gone(self, what: str) -> HostError:
         return HostError(
             "failed",
-            f"model '{self.label}': its process (pid {self.pid}) ended {self.ended or 'unseen'} "
-            f"during its {what}",
+            f"the model's process (pid {self.pid}) ended {self.ended or 'unseen'} "
+            f"during its {what}{', ' + self.why if self.why else ''}",
         )
 
     def hold_mb(self) -> int:
@@ -10156,10 +9989,18 @@ def _context_of(entry: Loaded) -> int:
 class WorkerEngine(Engine):
     """An engine whose models run each in a worker of their own: the host's
     side of the engine of that name (``LIBRARY_ENGINES``), which runs in
-    the workers."""
+    the workers; or, for an engine of a folder, of the one a request names,
+    made for that request (`_engine_of`)."""
 
-    def __init__(self, name: str) -> None:
+    def __init__(
+        self, name: str, folder: str = "", about: dict[str, Any] | None = None
+    ) -> None:
         self.name = name
+        #: The folder of its code, and what its request says of it; "" for
+        #: the engine of this file. ``runs`` is what a worker is told.
+        self.folder = folder
+        self.runs = folder or name
+        self.about = about or {}
 
     def load(self, request: dict[str, Any], job: Job) -> Any:
         host = job.host
@@ -10167,7 +10008,7 @@ class WorkerEngine(Engine):
         label = str(request.get("name") or request.get("model") or key)
         # Its warm worker if it has one: one that an estimate started, or
         # that a release of the model left empty.
-        worker = host.worker_for(key, self.name, label, job)
+        worker = host.worker_for(key, self, label, job)
         try:
             reply = worker.call(
                 "load",
@@ -10178,12 +10019,21 @@ class WorkerEngine(Engine):
                 kill_after=host.kill_after_cancel(LOAD_CANCEL_KILL_S),
                 what="load",
             )
+        except HostError as exc:
+            if exc.untrusted:
+                # An engine's code raised what is no refusal: its process is
+                # not used again.
+                host.end_worker(worker, "", kill=True)
+            raise
         finally:
             # A load that failed leaves its worker empty and warm; one the
             # host killed for a cancel left none (``_Worker.call``).
             host.unclaim(worker)
         job.pid = worker.pid
-        LIBRARY_ENGINES[self.name].before_the_pool(request)
+        _in_the_host(self.folder or self.name).before_the_pool(request)
+        # The time its engine took to import its library (``start``) is the
+        # process's, and not the load's own.
+        job.start_s += float(reply.pop("engineStartMs", 0)) / 1000
         return _WorkerModel(worker, label, reply)
 
     def describe(self, model: Any) -> dict[str, Any]:
@@ -10247,8 +10097,13 @@ class WorkerEngine(Engine):
         except _PastBound as exc:
             model.memory_now = f"{exc.said}, and was killed: what it held is free"
             return
-        except (HostError, Cancelled):
-            return  # its process ended: all it held is free
+        except (HostError, Cancelled) as exc:
+            # Its process ended, or its engine's ``release`` raised, and what
+            # it still holds is not known: it ends, and all it held is free.
+            if isinstance(exc, HostError):
+                model.release_failed = _error_said(exc)
+            worker.host.end_worker(worker, "", kill=True)
+            return
         model.memory_now = str(reply.get("memoryNow") or "")
         worker.note(reply.get("figures") or {})
 
@@ -10264,18 +10119,25 @@ class WorkerEngine(Engine):
         label = str(request.get("name") or request.get("model") or key)
         worker: _Worker | None = None
         try:
-            worker = host.worker_for(key, self.name, label, None)
+            worker = host.worker_for(key, self, label, None)
             reply = worker.call(
                 "estimate",
                 {"request": request},
                 what="estimate",
-                timeout=WORKER_ESTIMATE_S,
-                bound="WORKER_ESTIMATE_S",
+                # An engine of a folder imports its library in its ``start``,
+                # which is asked here; the one of this file at the setup.
+                timeout=WORKER_START_S if self.folder else WORKER_ESTIMATE_S,
+                bound="WORKER_START_S" if self.folder else "WORKER_ESTIMATE_S",
                 end_past=True,
             )
             host.estimate_device(worker)
         except HostError as exc:
-            return {"weightsMb": None, "why": exc.message}
+            if exc.untrusted and worker is not None:
+                # As after a load: its code raised, and its next load is in a
+                # process of its own.
+                host.end_worker(worker, "", kill=True)
+            code = {} if exc.engine_code is None else {"engineCode": exc.engine_code}
+            return {"weightsMb": None, "why": exc.message, **code}
         finally:
             if worker is not None:
                 host.unclaim(worker)
@@ -10285,6 +10147,9 @@ class WorkerEngine(Engine):
         host = job.host
         label = str(request.get("name") or request.get("model") or "")
         key = str(request.get("key") or "")
+        about = request.get("engine")
+        if isinstance(about, dict) and about.get("files"):
+            return self._pull_listed(request, about["files"], job)
         listed = bool(request.get("formsWhereNamed"))
         if (key or listed) and not request.get("download") and not request.get("discard"):
             # A run's check (``wfpy models needed``, ``run()``), or ``list
@@ -10293,13 +10158,13 @@ class WorkerEngine(Engine):
             # cache at all, answers it here: no worker, no library. A host
             # whose interpreter lacks the engine's packages says that first,
             # as the worker would (their specs found, nothing imported).
-            answer = LIBRARY_ENGINES[self.name].checked_here(request, host, label)
+            answer = _in_the_host(self.folder or self.name).checked_here(request, host, label)
             if answer is not None:
                 return answer
         if key and not request.get("download") and not request.get("discard"):
             # Else the library's look, in the model's own worker, which
             # stays, empty and warm, for its load.
-            owned = host.worker_for(key, self.name, label, None)
+            owned = host.worker_for(key, self, label, None)
             try:
                 reply = owned.call(
                     "pull",
@@ -10314,7 +10179,7 @@ class WorkerEngine(Engine):
                 host.unclaim(owned)
             return {k: v for k, v in reply.items() if k not in ("id", "ok")}
         # A worker of its own, which loads nothing and ends with the pull.
-        worker = _Worker(host, f"pull:{request.get('model')}", self.name, label)
+        worker = _Worker(host, f"pull:{request.get('model')}", self, label)
         try:
             reply = worker.call(
                 "pull",
@@ -10329,11 +10194,41 @@ class WorkerEngine(Engine):
             host.end_worker(worker, "")
         return {k: v for k, v in reply.items() if k not in ("id", "ok")}
 
+    def _pull_listed(
+        self, request: dict[str, Any], files: dict[str, Any], job: Job
+    ) -> dict[str, Any]:
+        """The files the engine lists of a model, checked where they were
+        placed by hand, and fetched where they are not here and the request
+        may. None of the engine's code is run and none of its packages is
+        needed, so no worker is started: the download process does it."""
+        store, model = _listed_files(), str(request.get("model") or "")
+        cache = store.cache_root(os.environ)
+        try:
+            listed = store.Listed(self.name, model, files, cache)
+            asked = _listed_request(self.name, request, files)
+            found = listed.look()
+            partials = _listed_partials()
+            if found["bytesUnchecked"]:
+                _run_download({**asked, "check": found["bytesUnchecked"]}, job, partials, "")
+                found = listed.look()
+            fetched = bool(request.get("download")) and not found["here"]
+            if fetched:
+                _run_download(asked, job, partials, "")
+                found = listed.look()
+        except store.Refused as exc:
+            raise HostError(exc.code, exc.message) from None
+        if not found["here"]:
+            return {"cached": False, "reason": listed_missing(found), "cache": cache}
+        return {
+            "cached": True, "path": found["folder"], "files": found["filesTotal"],
+            "bytes": found["bytesTotal"], "downloaded": fetched, "cache": cache,
+        }  # fmt: skip
+
     def hub(self, op: str, request: dict[str, Any], job: Job) -> dict[str, Any]:
         # A worker of its own, which loads nothing and ends with the question.
         host = job.host
         label = str(request.get("model") or op)
-        worker = _Worker(host, f"{op}:{label}", self.name, label)
+        worker = _Worker(host, f"{op}:{label}", self, label)
         try:
             reply = worker.call(
                 op,
@@ -10391,9 +10286,1068 @@ class _NeedContext(Exception):
     nothing on the device: the worker makes its context first."""
 
 
-#: The engines a worker runs, by name.
-LIBRARY_ENGINES: dict[str, Engine] = {"fake": FakeEngine(), "diffusers": DiffusersEngine()}
-#: The engines the host knows, by name: each runs its models in workers.
+# ── An engine of a folder (docs/proposals/engines.md) ─────────────────────
+#
+# ``engine.toml`` is wfpy's to read, and a request carries what it says
+# (``engine``). Here a model's process loads ``engine.py`` by its path, gives
+# each of its functions a plain request and a `_EngineJob`, and does around
+# them what every engine needs. The host runs none of its code.
+
+#: The package a model's process makes of an engine's folder, so that
+#: ``engine.py`` imports a file beside it with a dot.
+_ENGINE_PACKAGE = "wfpy_engine"
+#: wfpy's own engine, beside this file.
+_FAKE_FOLDER = os.path.join(os.path.dirname(os.path.realpath(__file__)), "engines", "fake")
+
+
+def engine_part(path: str) -> str:
+    """The hidden file an engine of a folder writes in place of ``path``,
+    with the ending of the real one. It is renamed once every output of the
+    generation is there; a firing that delivers none removes it
+    (``_generation_runtime``)."""
+    folder, name = os.path.split(path)
+    stem, ext = os.path.splitext(name)
+    return os.path.join(folder, f".{stem}.part{ext}")
+
+
+class _EngineModel:
+    """A model an engine of a folder loaded, with what the host counts of it."""
+
+    def __init__(
+        self, value: Any, label: str, host: Any, device: str, call_mb: int | None
+    ) -> None:
+        self.value, self.label, self.host, self.device = value, label, host, device
+        self.device_weights_mb = 0
+        self.call_mb = call_mb
+        #: ``weights_mb`` said 0: its weights are kept off the device, and a
+        #: generation's peak is no figure of the model.
+        self.offload = "none"
+        self.described: dict[str, Any] = {}
+
+
+#: The most characters of one note of an engine's, and the most bytes of all
+#: its notes and facts of one reply: a line of the protocol holds four times
+#: that, and a finished generation is not lost for what was said about it.
+NOTE_CHARS = 2000
+SAID_BYTES = MAX_LINE_BYTES // 4
+#: The facts of an output that a line of the run reads as numbers.
+_NUMBERS = frozenset((
+    "width", "height", "frames", "framesMade", "fps", "fileFps", "seconds", "sampleRate",
+    "channels", "samples", "ms",
+))  # fmt: skip
+
+
+class _NotRead(Exception):
+    """A fact of an engine's that wfpy cannot read."""
+
+
+def _number(value: Any) -> int | float:
+    """The number ``value`` is, of whatever library's class (numpy's, a tensor
+    of one element, a ``Decimal``): by Python's own ``__index__`` and
+    ``__float__``. Raises `_NotRead` where it is none, or not finite."""
+    whole: int | None = None
+    real: float | None = None
+    try:
+        whole = int(operator.index(value))
+    except Exception:  # noqa: BLE001 - a class of an engine's or a library's
+        pass
+    if hasattr(type(value), "__float__"):
+        try:
+            real = float(value)
+        except Exception:  # noqa: BLE001
+            pass
+    if whole is not None and (real is None or real == whole):
+        if whole.bit_length() > 64:
+            raise _NotRead
+        return whole
+    if real is None or not math.isfinite(real):
+        raise _NotRead
+    return real
+
+
+def _fact(value: Any, depth: int = 0) -> Any:
+    """A fact of an engine's as the run's record keeps it: a number, a text,
+    true, false or None, or a list or a dict of them."""
+    if value is None or isinstance(value, bool):
+        return value
+    if isinstance(value, (str, os.PathLike)):
+        return str(value).encode("utf-8", "backslashreplace").decode("utf-8")
+    if isinstance(value, (list, tuple, dict)):
+        if depth == 4:
+            raise _NotRead
+        if isinstance(value, dict):
+            return {str(key): _fact(each, depth + 1) for key, each in value.items()}
+        return [_fact(each, depth + 1) for each in value]
+    return _number(value)
+
+
+def _loras_said(value: Any) -> list[dict[str, Any]]:
+    """``adaptersLoaded``, which wfpy takes the time of: a list of dicts,
+    each with a ``name``, their ``loadMs`` and ``weightsMb`` numbers where
+    they are given."""
+    said = _fact(value)
+    if not isinstance(said, list) or not all(
+        isinstance(each, dict) and each.get("name") for each in said
+    ):
+        raise _NotRead
+    for each in said:
+        for key in ("loadMs", "weightsMb"):
+            if each.get(key) is not None:
+                each[key] = _number(each[key])
+    return said
+
+
+class _EngineJob:
+    """What an engine's functions are handed, in place of an import."""
+
+    Cancelled = Cancelled
+
+    def __init__(
+        self,
+        engine: FolderEngine,
+        host: Any,
+        cancel: Request,
+        asked: dict[str, Any],
+        on_step: Callable[[int, int], None] | None = None,
+        model: _EngineModel | None = None,
+    ) -> None:
+        self._engine, self._host, self._cancel = engine, host, cancel
+        self._asked, self._on_step, self._model = asked, on_step, model
+        #: The device, once `torch_device` chose it.
+        self.device: str = model.device if model is not None else ""
+        self.weights_mb: int | None = None
+        self.call_mb: int | None = None
+        self.steps = 0
+        self.notes: list[str] = []
+        self.notes_once: list[str] = []
+        self.facts: dict[str, Any] = {}
+        self.written: dict[str, dict[str, Any]] = {}
+        #: What was said and not read, and what there is still room for.
+        self._left_out: list[str] = []
+        self._room_left = SAID_BYTES
+
+    @property
+    def host(self) -> dict[str, Any]:
+        host = self._host
+        return {
+            "name": host.name,
+            "device": host.device,
+            "threads": host.threads,
+            "memory_mb": host.memory_mb,
+            "headroom_mb": host.headroom_mb,
+        }
+
+    def cancelled(self, wait: float = 0) -> bool:
+        return self._cancel.cancelled.wait(wait) if wait else self._cancel.cancelled.is_set()
+
+    def step(self, done: int, total: int = 0) -> None:
+        self.steps = int(total or done)
+        if self._on_step is not None:
+            self._on_step(int(done), int(total))
+        elif self.cancelled():
+            raise Cancelled()
+
+    def error(
+        self, code: str, message: str, *, untrusted: bool = False, lora: str | None = None
+    ) -> HostError:
+        return HostError(str(code), _text_of(message), untrusted=untrusted, lora=lora)
+
+    def option(self, name: str) -> Any:
+        options = self._asked.get("options") or {}
+        for given in (options, options.get("extra") or {}, self._engine.about.get("defaults")):
+            if given and name in given:
+                return given[name]
+        return None
+
+    def torch_device(self, torch: Any) -> str:
+        device = _torch_device(torch, self._host)
+        if self._host.threads:
+            torch.set_num_threads(int(self._host.threads))
+        self._engine._torch, self._engine._device = torch, device
+        self.device = device
+        return device
+
+    def holds(self, weights_mb: int | None = None, call_mb: int | None = None) -> None:
+        if weights_mb is not None:
+            self.weights_mb = int(weights_mb)
+            if self._model is not None:
+                # What was added is the model's own: the generation's peak is
+                # measured past it.
+                self._model.device_weights_mb = self.weights_mb
+                self._host.measure_from_now()
+        if call_mb is not None:
+            self.call_mb = int(call_mb)
+
+    def room(self, mb: int, what: str, advice: str = "") -> None:
+        # For the request, whatever thread of the engine's asks.
+        try:
+            self._host.make_room(
+                None, int(mb), torch=self._engine._torch, device=self.device,
+                owner=self._model, what=_shown(what), advice=_shown(advice),
+                rid=self._cancel.id,
+            )  # fmt: skip
+        except Cancelled:
+            # The host's answer can come before the cancel itself.
+            self._cancel.cancelled.set()
+            raise
+
+    def note(self, text: str, once: bool = False) -> None:
+        said = _shown(text)
+        if len(said) > NOTE_CHARS:
+            said = f"{said[:NOTE_CHARS]} [cut]"
+        if self._fits(said):
+            (self.notes_once if once else self.notes).append(said)
+        else:
+            self._leave_out("a note")
+
+    def record(self, **facts: Any) -> None:
+        self.facts.update(self._read(facts))
+
+    def _read(self, facts: dict[str, Any], of: str = "") -> dict[str, Any]:
+        """The ``facts`` wfpy can read, each held to what it is read as. What
+        an engine says of a finished generation never loses it: a fact that
+        is not read is left out, and said (`_left_out_said`)."""
+        read: dict[str, Any] = {}
+        for name, value in facts.items():
+            try:
+                if of and name in _NUMBERS:
+                    said = _number(value)
+                    # A size or a count of 64.0 is 64; 2.0 seconds stay so.
+                    whole = name not in ("seconds", "ms", "fps", "fileFps")
+                    fact: Any = int(said) if whole and said == int(said) else said
+                elif name == "adaptersLoaded":
+                    fact = _loras_said(value)
+                else:
+                    fact = _fact(value)
+            except Exception:  # noqa: BLE001 - its class may raise anything
+                self._leave_out(f"{name}{of}, of type {type(value).__name__}")
+                continue
+            if self._fits({name: fact}):
+                read[name] = fact
+            else:
+                self._leave_out(f"{name}{of}, which is too long")
+        return read
+
+    def _fits(self, said: Any) -> bool:
+        size = len(json.dumps(said))
+        if size > self._room_left:
+            return False
+        self._room_left -= size
+        return True
+
+    def _leave_out(self, what: str) -> None:
+        if what not in self._left_out:
+            self._left_out.append(what)
+
+    def _left_out_said(self) -> list[str]:
+        """The one line that says what was not read; none where all was."""
+        if not self._left_out:
+            return []
+        more = len(self._left_out) - 5
+        named = "; ".join(self._left_out[:5]) + (f"; and {more} more" if more > 0 else "")
+        return [
+            f"the engine '{self._engine.name}' said something wfpy cannot use, so it is not in the "
+            f"record: {_shown(named)[:NOTE_CHARS]}. A fact is a number or a text, or a list or "
+            "a dict of them"
+        ]
+
+    def steps_asked(self) -> int | None:
+        """The steps of one output, where the engine takes the option: what
+        `step` counts is all of them together."""
+        steps = self.option("steps")
+        return steps if isinstance(steps, int) and not isinstance(steps, bool) else None
+
+    def wrote(self, output: dict[str, Any], **facts: Any) -> None:
+        port = str(output.get("port") if isinstance(output, dict) else _text_of(output))
+        if port in {o["port"] for o in self._asked.get("outputs") or []}:
+            self.written[port] = self._read(facts, f" of output {port!r}")
+        else:
+            self._leave_out(f"what it wrote for {port!r}, which is no output of this agent")
+
+    def write_sound(self, output: dict[str, Any], samples: Any, rate: int) -> None:
+        port = output["port"]
+        if hasattr(samples, "numel"):
+            torch = sys.modules["torch"]
+            sound = _sound_samples(samples, output, f"the engine '{self._engine.name}'", torch)
+        else:
+            sound = _sound_of_numbers(samples, port)
+        if not sound.finite or sound.loudest <= SILENT:
+            what = "only silence" if sound.finite else "a sound whose samples are no numbers"
+            cure = "Try another prompt or seed."
+            if not sound.finite and "dtype" in (self._engine.about.get("takes") or []):
+                cure += f' If it happens every time, set dtype = "float32" in {self._table()}.'
+            raise HostError(
+                "blank-output",
+                f"it made {what} for output {port!r}, so nothing was saved. {cure} The model "
+                "stays loaded.",
+            )
+        made = _write_sound(
+            sound, int(rate), output, self._asked["_message"], self._asked["options"],
+            str(self._asked["name"]), self.steps_asked(), self._cancel.cancelled.is_set,
+        )  # fmt: skip
+        self.wrote(output, **{k: v for k, v in made.items() if k not in ("port", "path", "bytes")})
+
+    def _table(self) -> str:
+        return f"[models.{self._asked.get('name')}]"
+
+
+def _sound_of_numbers(samples: Any, port: Any) -> _Sound:
+    """A sound of an array or a list of numbers, as `_sound_samples` reads a
+    tensor: ``(channels, samples)``, or ``(samples,)`` for one channel."""
+    rows = samples.tolist() if hasattr(samples, "tolist") else list(samples)
+    if rows and isinstance(rows[0], (int, float)):
+        rows = [rows]
+    count, length = len(rows), len(rows[0]) if rows else 0
+    if not length or any(len(row) != length for row in rows):
+        raise HostError("failed", f"the engine made no sound for output {port!r}: it is empty")
+    if count * length * 2 > SOUND_MAX_BYTES:
+        raise HostError(
+            "bad-options",
+            f"the sound for output {port!r} is longer than the "
+            f"{SOUND_MAX_BYTES // (1024 * 1024)} MiB wfpy writes. Ask for fewer seconds in "
+            "options['seconds'].",
+        )
+    finite = all(math.isfinite(sample) for row in rows for sample in row)
+    loudest = max(abs(sample) for row in rows for sample in row) if finite else 0.0
+    sound = _Sound(count, length, finite, float(loudest))
+    if finite:
+        pcm = array.array(
+            "h", (round(max(-1.0, min(1.0, s)) * 32767) for frame in zip(*rows) for s in frame)
+        )
+        if sys.byteorder == "big":
+            pcm.byteswap()
+        sound.pcm = pcm.tobytes()
+    return sound
+
+
+class FolderEngine(Engine):
+    """The engine of a folder, in a model's process: `Engine`'s calls made
+    of the functions of its ``engine.py``."""
+
+    #: The codes that are the host's to give: an engine that gives one failed.
+    hosts_codes: tuple[str, ...] = ("bad-request", "cancelled", "released")
+
+    def __init__(self, folder: str) -> None:
+        self.folder = folder
+        self.name = os.path.basename(folder)
+        #: What wfpy says of it (``engine`` of a request).
+        self.about: dict[str, Any] = {}
+        self._module: Any = None
+        self._torch: Any = None
+        self._device = ""
+        self._ready = threading.Lock()
+        self._started = False
+        #: The time of its own ``start``, which is not the load's.
+        self.start_s = 0.0
+
+    def torch(self) -> Any:
+        return self._torch
+
+    # Its code ---------------------------------------------------------------
+
+    def start(self, host: Host) -> None:
+        """Its packages looked for and its code loaded: the process's start."""
+        self.name = str(self.about.get("name") or self.name)
+        needed = re.search(r"3\.(\d+)", str(self.about.get("python") or ""))
+        version = ".".join(str(part) for part in sys.version_info[:2])
+        if needed is not None and sys.version_info[:2] < (3, int(needed.group(1))):
+            raise HostError(
+                "engine-missing",
+                f"the engine '{self.name}' needs Python 3.{needed.group(1)} or newer, and the "
+                f"model host '{host.name}' runs Python {version} ({sys.executable}). Name "
+                f"another one in [hosts.{host.name}] python =",
+            )
+        missing = [p for p in self.about.get("packages") or [] if not _found(str(p["module"]))]
+        if missing:
+            names = ", ".join(str(p["module"]) for p in missing)
+            pips = " ".join(shlex.quote(str(p["pip"])) for p in missing if p.get("pip"))
+            said = [
+                f"the engine '{self.name}' needs {names}, which the model host '{host.name}' "
+                "does not have.",
+                *(f"  {p['module']}: {p['say']}" for p in missing if p.get("say")),
+                *([f"  To install {'it' if len(missing) == 1 else 'them'}: "
+                   f"{shlex.quote(sys.executable)} -m pip install {pips}"] if pips else []),
+            ]  # fmt: skip
+            raise HostError("engine-missing", "\n".join(said))
+        if self.about.get("files"):
+            # Its files are listed: a library that wants another says so at
+            # the load, and downloads nothing unseen.
+            os.environ.setdefault("HF_HUB_OFFLINE", "1")
+        self._module = self._load_code()
+
+    def _load_code(self) -> Any:
+        file = os.path.join(self.folder, "engine.py")
+        machinery = importlib.import_module("importlib.machinery")
+        loader = _read_from_source(machinery, self.folder)
+        package = machinery.ModuleSpec(_ENGINE_PACKAGE, None, is_package=True)
+        package.submodule_search_locations = [self.folder]
+        sys.modules[_ENGINE_PACKAGE] = importlib.util.module_from_spec(package)
+        name = f"{_ENGINE_PACKAGE}.engine"
+        spec = importlib.util.spec_from_file_location(name, file, loader=loader(name, file))
+        assert spec is not None and spec.loader is not None
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[name] = module
+        where, place = "", None
+        try:
+            spec.loader.exec_module(module)
+        except BaseException as exc:  # noqa: BLE001 - said, whatever its code raises
+            traceback.print_exc()
+            where, place = _where_it_failed(exc, self.folder), _place_in(self.folder, exc)
+        else:
+            for called in ("load", "generate", *(self.about.get("answers") or [])):
+                if not callable(getattr(module, str(called), None)):
+                    where = f"{file} has no function {called}"
+                    break
+            for called in ("start", "weights_mb", "release"):
+                value = getattr(module, called, None)
+                if not where and value is not None and not callable(value):
+                    where = f"{file} gives {called} a value, and it must be a function"
+        if where:
+            raise HostError(
+                "engine-missing",
+                f"the engine '{self.name}' has a mistake in its code. Nothing was downloaded or "
+                f"loaded.\n  {where}",
+                where=place,
+            )
+        return module
+
+    def _call(self, function: str, *given: Any) -> Any:
+        """Call one of its functions. Whatever it raises is said as the
+        host's: `Cancelled`; a refusal, which is any exception with a
+        ``code`` of the contract's and a ``message``; PyTorch out of memory;
+        and any other, `SystemExit` included, after which its process is not
+        used again."""
+        try:
+            return getattr(self._module, function)(*given)
+        except Cancelled as exc:
+            if given[-1].cancelled():
+                raise
+            failed = self._fault("the engine raised job.Cancelled, and nothing was stopped", exc)
+        except BaseException as exc:  # noqa: BLE001 - answered, never left without a reply
+            failed = self._said(function, exc)
+        # Once the handler has ended: the error held the call's frames, and
+        # the tensors in them.
+        raise failed
+
+    def _said(self, function: str, exc: BaseException) -> HostError:
+        given: dict[str, Any] = {}
+        for name in ("code", "message", "lora", "untrusted"):
+            try:
+                given[name] = getattr(exc, name, None)
+            except Exception:  # noqa: BLE001 - a property of its class
+                given[name] = None
+        code, message, lora = given["code"], given["message"], given["lora"]
+        if isinstance(code, str) and code in ERROR_CODES and isinstance(message, str):
+            untrusted = given["untrusted"] is True
+            message = _shown(message, lines=True) or self._no_words()
+            if code in self.hosts_codes:
+                code, untrusted = "failed", True
+            return HostError(
+                code, message, untrusted=untrusted, lora=lora if isinstance(lora, str) else None,
+                where=_place_in(self.folder, exc) if code == "failed" else None,
+            )  # fmt: skip
+        host = _WORKER_HOST
+        if self._torch is not None and isinstance(exc, _oom_types(self._torch)):
+            doing = {"load": "loading", "generate": "generating with"}.get(function, function)
+            label, model = getattr(host, "label", ""), getattr(host, "model", None)
+            in_host: Any = host
+            said = _oom_message(
+                in_host, self._device, doing, label, exc, model, advice=self._advice(label)
+            )
+            return HostError("out-of-memory", said, untrusted=True)
+        traceback.print_exc()
+        if isinstance(exc, SystemExit):
+            said = f"the engine's code called sys.exit({_text_of(exc.code)}), "
+            said += "which an engine may not do"
+        elif isinstance(exc, HostError):
+            # `job.error`, with a code of the engine's own: a mistake for
+            # whoever writes the engine, so its message does not say it.
+            failed = self._fault(_text_of(message), exc)
+            failed.engine_code = _shown(code)[:MOST_CODE_CHARS]
+            return failed
+        else:
+            said = _error_words(exc)
+        return self._fault(said, exc)
+
+    def _no_words(self) -> str:
+        return f"the engine '{self.name}' failed, and did not say why"
+
+    def _fault(self, said: str, exc: BaseException | None = None) -> HostError:
+        """A fault of the engine's code, after which its process is not used
+        again."""
+        where = _place_in(self.folder, exc) if exc is not None else None
+        said = _shown(said, lines=True)
+        said = f"the engine '{self.name}' failed: {said}" if said else self._no_words()
+        return HostError("failed", said, untrusted=True, where=where)
+
+    def _answered(self, function: str, answer: Any, takes: str) -> HostError:
+        """An answer of one of its functions that is not of the shape the
+        contract has for it."""
+        said = _shown(_text_of(answer))
+        said = said if len(said) <= 100 else f"{said[:100]} [cut]"
+        return self._fault(f"{function} returned {said}, of type {type(answer).__name__}. {takes}")
+
+    def _advice(self, name: str) -> str:
+        """What makes a model fit, of what this engine takes."""
+        takes = self.about.get("takes") or []
+        ways = ["give the host more memory"]
+        ways += ["ask for a smaller size"] if "size" in takes else []
+        ways += ["ask for fewer seconds"] if "seconds" in takes else []
+        ways += [f"set an offload in [models.{name}]"] if "offload" in takes else []
+        ways += [f"set a smaller dtype in [models.{name}]"] if "dtype" in takes else []
+        said = ways[0] if len(ways) == 1 else f"{', '.join(ways[:-1])}, or {ways[-1]}"
+        return f"{said[:1].upper()}{said[1:]}."
+
+    def _asked(self, message: dict[str, Any]) -> dict[str, Any]:
+        """What ``load``, ``weights_mb`` and ``look`` are given: the request
+        in the contract's words."""
+        return {
+            "name": str(message.get("name") or message.get("model") or ""),
+            "model": str(message.get("model") or ""),
+            "kind": str(message.get("kind") or ""),
+            "table": dict(message.get("table") or {}),
+            "folder": None,
+            "asks": list(message.get("asks") or []),
+            "loras": [_lora_asked(lora) for lora in message.get("loras") or []],
+            "token": message.get("tokenEnv"),
+        }
+
+    def _start_once(self, job: _EngineJob) -> None:
+        with self._ready:
+            if self._started:
+                return
+            if callable(getattr(self._module, "start", None)):
+                began = time.monotonic()
+                self._call("start", job)
+                self.start_s = time.monotonic() - began
+            self._started = True
+
+    def _weights(self, asked: dict[str, Any], job: _EngineJob) -> int | None:
+        if not callable(getattr(self._module, "weights_mb", None)):
+            return None
+        answer = self._call("weights_mb", asked, job)
+        try:
+            mb = None if answer is None else _number(answer)
+        except _NotRead:
+            mb = -1
+        if mb is not None and mb < 0:
+            raise self._answered(
+                "weights_mb", answer, "It must return a number of MB, 0 or more, or None."
+            )
+        packages = [str(p.get("module")) for p in self.about.get("packages") or []]
+        if mb and not job.device and "torch" in packages:
+            # The room is read on the device: chosen here for an engine that
+            # did not.
+            job.torch_device(importlib.import_module("torch"))
+        # 0 says the model is kept off the device: a figure under 1 MiB is not
+        # cut to it.
+        return None if mb is None else math.ceil(mb)
+
+    # Its model --------------------------------------------------------------
+
+    def _find_folder(
+        self,
+        asked: dict[str, Any],
+        job: _EngineJob,
+        may_fetch: bool = False,
+        download: Callable[[dict[str, Any]], None] | None = None,
+    ) -> None:
+        """The folder of a model that is one, or whose files the engine lists;
+        a refusal where one of them is not here. A load gives the host's
+        ``download``: its listed files that are not here are fetched first,
+        where it may, and those placed by hand are checked."""
+        files = self.about.get("files") or {}
+        if os.path.isabs(asked["model"]):
+            asked["folder"] = asked["model"]
+        elif files:
+            asked["folder"] = _listed_folder(
+                self.name, asked["model"], files, job.cancelled, may_fetch, download
+            )
+
+    def _find(
+        self,
+        asked: dict[str, Any],
+        job: _EngineJob,
+        may_fetch: bool,
+        download: Callable[[dict[str, Any]], None],
+    ) -> None:
+        """Whether the model is here, before anything is loaded: a folder it
+        is loaded from, its listed files, or its engine's own look."""
+        self._find_folder(asked, job, may_fetch, download)
+        if "look" not in (self.about.get("answers") or []):
+            return
+        answer = self._call("look", {**asked, "what": "model", "remote": False}, job)
+        found = {} if answer is None else answer
+        refusals = (found.get("refusals") or []) if isinstance(found, dict) else None
+        if not isinstance(refusals, (list, tuple)) or not all(
+            isinstance(refusal, dict) for refusal in refusals
+        ):
+            raise self._answered(
+                "look", answer, "It must return a dict, and its refusals must be a list of dicts."
+            )
+        for refusal in refusals:
+            code = refusal.get("code")
+            words = [refusal.get("message")] if refusal.get("message") else [
+                refusal[key] for key in ("reason", "fix") if refusal.get(key)
+            ]  # fmt: skip
+            said = " ".join(_shown(each, lines=True) for each in words)
+            raise HostError(
+                code if isinstance(code, str) and code in ERROR_CODES else "bad-options",
+                said or f"the engine '{self.name}' does not take this model, and does not say why",
+            )
+        if found.get("why"):
+            raise HostError("not-cached", _shown(found["why"], lines=True))
+        folder = found.get("folder") or asked["folder"]
+        if folder is not None and not isinstance(folder, (str, os.PathLike)):
+            raise self._answered("look", answer, "Its folder must be a path.")
+        asked["folder"] = None if folder is None else os.fspath(folder)
+
+    def load(self, request: dict[str, Any], job: Job) -> Any:
+        self.about = dict(request.get("engine") or self.about)
+        host = job.host
+        asked = self._asked(request)
+        door = _EngineJob(self, host, job.cancel, asked)
+
+        def download(more: dict[str, Any]) -> None:
+            files = self.about["files"]
+            wanted = {**_listed_request(self.name, request, files), **more}
+            host.download(wanted, job, *_listed_partials(), "")
+
+        self._find(asked, door, bool(request.get("download")), download)
+        self._start_once(door)
+        weights = self._weights(asked, door)
+        if weights:
+            host.make_room(job, weights, torch=self._torch, device=door.device)
+        if job.cancel.cancelled.is_set():
+            raise Cancelled()
+        value = self._call("load", asked, door)
+        model = _EngineModel(value, asked["name"], host, door.device, door.call_mb)
+        model.offload = "model" if weights == 0 else "none"
+        figure = weights if door.weights_mb is None else door.weights_mb
+        if figure is None and self._torch is not None:
+            figure = (_process_memory(self._torch, door.device) or (0, 0))[1] // _MIB
+        model.device_weights_mb = int(figure or 0)
+        notes = door.notes + door.notes_once + door._left_out_said()
+        model.described = {
+            **({"weightsMb": model.device_weights_mb} if model.device_weights_mb else {}),
+            **({"device": door.device} if door.device else {}),
+            **{k: _shown(door.facts[k]) for k in ("pipeline", "dtype") if door.facts.get(k)},
+            **({"notes": notes} if notes else {}),
+            **({"record": door.facts} if door.facts else {}),
+        }
+        return model
+
+    def describe(self, model: Any) -> dict[str, Any]:
+        described: dict[str, Any] = dict(model.described)
+        if self.start_s:
+            described["engineStartMs"] = int(self.start_s * 1000)
+            self.start_s = 0.0
+        return described
+
+    def estimate(self, request: dict[str, Any], host: Host) -> dict[str, Any]:
+        self.about = dict(request.get("engine") or self.about)
+        asked = self._asked(request)
+        door = _EngineJob(self, host, Request(_this_request(host), "estimate"), asked)
+        # Its files are here, or the run would have been refused. Where its
+        # engine alone knows the folder (its ``look``), it is None.
+        self._find_folder(asked, door)
+        self._start_once(door)
+        mb = self._weights(asked, door)
+        if mb is None:
+            return {"weightsMb": None, "why": f"the {self.name} engine gives no figure"}
+        return {"weightsMb": mb}
+
+    def pull(self, request: dict[str, Any], job: Job) -> dict[str, Any]:
+        # An engine with nothing to fetch: its model is here.
+        return {"cached": True, "path": None, "files": 0, "bytes": 0, "downloaded": False}
+
+    def loras_missing(self, request: dict[str, Any], host: Host) -> bool:
+        return False
+
+    # A generation -----------------------------------------------------------
+
+    def generate(
+        self,
+        model: Any,
+        request: dict[str, Any],
+        cancel: Request,
+        on_step: Callable[[int, int], None],
+    ) -> dict[str, Any]:
+        outputs: list[dict[str, Any]] = [
+            {
+                "port": str(o.get("port")),
+                "path": engine_part(str(o["path"])),
+                "ext": str(o.get("ext") or os.path.splitext(str(o["path"]))[1]).lower(),
+                "seed": int(o["seed"]),
+            }
+            for o in request.get("outputs") or []
+        ]
+        said = request.get("parameters") or {}
+        asked = {
+            "name": str(request.get("name") or model.label),
+            "model": str(request.get("model") or ""),
+            "kind": str(request.get("kind") or ""),
+            "agent": str(said.get("instance") or request.get("label") or ""),
+            "fire": int(said.get("fireCount") or 0),
+            "attempt": int(said.get("attempt") or 0),
+            "prompt": str(request.get("prompt") or ""),
+            "negative_prompt": request.get("negativePrompt"),
+            "options": dict(request.get("options") or {}),
+            "inputs": dict(request.get("inputs") or {}),
+            "loras": [_lora_asked(lora) for lora in request.get("loras") or []],
+            "outputs": outputs,
+        }
+        self._check_extensions(outputs)
+        if not self.about.get("writesSound"):
+            sounds = [o for o in outputs if o["ext"] in AUDIO_EXTS]
+            _check_sound_writer(model.host, sounds)
+        door = _EngineJob(self, model.host, cancel, {**asked, "_message": request}, on_step, model)
+        try:
+            for o in outputs:
+                # What a process killed in this place left.
+                _remove_whatever(o["path"])
+            self._call("generate", model.value, asked, door)
+            # A library may have swallowed a cancel: wfpy removes what a
+            # generation wrote after one, and says that it ended late.
+            for o in outputs:
+                if os.path.islink(o["path"]) or os.path.isdir(o["path"]):
+                    what = "a link" if os.path.islink(o["path"]) else "a folder"
+                    raise HostError(
+                        "failed",
+                        f"the engine '{self.name}' wrote {what} for output {o['port']!r}, and it "
+                        'must write a file at output["path"]',
+                    )
+                if not os.path.isfile(o["path"]) or not os.path.getsize(o["path"]):
+                    raise HostError(
+                        "failed",
+                        f"the engine '{self.name}' wrote no file for output {o['port']!r}",
+                    )
+            written = []
+            for o, to in zip(outputs, request["outputs"]):
+                os.replace(o["path"], str(to["path"]))
+                written.append({
+                    **door.written.get(o["port"], {}), "port": to.get("port"), "path": to["path"],
+                    "sizeBytes": os.path.getsize(str(to["path"])),
+                })  # fmt: skip
+        finally:
+            for o in outputs:
+                _remove_whatever(o["path"])
+        steps = door.steps_asked() or door.steps or None
+        reply: dict[str, Any] = {"outputs": written, "steps": steps}
+        once = door.notes_once + door._left_out_said()
+        for key, value in (("notes", door.notes), ("notesOnce", once)):
+            if value:
+                reply[key] = value
+        if door.facts:
+            reply["record"] = {k: v for k, v in door.facts.items() if k != "adaptersLoaded"}
+            if "adaptersLoaded" in door.facts:
+                reply["adaptersLoaded"] = door.facts["adaptersLoaded"]
+        if door.call_mb is not None:
+            model.call_mb = max(model.call_mb or 0, door.call_mb)
+        return reply
+
+    def _check_extensions(self, outputs: list[dict[str, Any]]) -> None:
+        """A file the engine does not write is refused before the first step,
+        never written as another kind under that name."""
+        writes = [str(ext) for ext in self.about.get("extensions") or []]
+        for output in outputs:
+            if output["ext"] not in writes:
+                ext = output["ext"] or "file with no extension"
+                said = " and ".join(filter(None, [", ".join(writes[:-1]), *writes[-1:]]))
+                raise HostError(
+                    "bad-options",
+                    f"output port {output['port']!r} asks for a {ext} file, but the {self.name} "
+                    f"engine writes only {said} files. Give the port "
+                    f"{'that extension' if len(writes) == 1 else 'one of those extensions'}.",
+                )
+
+    def release(self, model: Any) -> None:
+        value, model.value = model.value, None
+        if callable(getattr(self._module, "release", None)):
+            request = Request(_this_request(model.host), "release")
+            job = _EngineJob(self, model.host, request, {}, None, model)
+            self._call("release", value, job)
+
+
+def _this_request(host: Any) -> Any:
+    """The id of the request that this thread runs in a model's process."""
+    return host.request_id() if isinstance(host, _WorkerHost) else None
+
+
+def _remove_whatever(path: str) -> None:
+    """Remove what an engine left at an output's hidden path: a file, a link,
+    or a folder with all in it."""
+    try:
+        if os.path.isdir(path) and not os.path.islink(path):
+            shutil.rmtree(path)
+        elif os.path.lexists(path):
+            os.remove(path)
+    except OSError:
+        traceback.print_exc()
+
+
+def _lora_asked(lora: dict[str, Any]) -> dict[str, Any]:
+    names = {"name": "name", "model": "model", "revision": "revision", "weightName": "weight_name",
+             "file": "file", "weight": "weight"}  # fmt: skip
+    return {to: lora[key] for key, to in names.items() if key in lora}
+
+
+def _listed_files() -> Any:
+    """wfpy's store of the files an engine lists, ``_listed_files.py`` beside
+    this file, loaded by its path: a host's Python has no wfpy."""
+    name = "wfpy_listed_files"
+    if name not in sys.modules:
+        file = os.path.join(os.path.dirname(os.path.realpath(__file__)), "_listed_files.py")
+        spec = importlib.util.spec_from_file_location(name, file)
+        assert spec is not None and spec.loader is not None
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        sys.modules[name] = module
+    return sys.modules[name]
+
+
+def _listed_request(
+    engine: str, request: dict[str, Any], files: dict[str, Any]
+) -> dict[str, Any]:
+    """What a load or a pull asks of the download process for the files an
+    engine lists: the list, and the variable of the token with the one server
+    the engine's data file says it is for. wfpy sends no variable where the
+    rule on tokens does not let it go there (``_generation_runtime.token_fault``)."""
+    asked = {key: request.get(key) for key in ("name", "model", "tokenEnv", "tokenOrigin")}
+    return {**asked, "engine": engine, "files": files}
+
+
+def _listed_partials() -> PartialFiles:
+    """Where the unfinished files of a listed fetch are, and the only ones a
+    kill of it removes: those that no later fetch goes on from."""
+    store = _listed_files()
+    return PartialFiles(store.cache_root(os.environ), "*" + store.OWN_SUFFIX)
+
+
+def _listed_folder(
+    engine: str,
+    model: str,
+    files: dict[str, Any],
+    cancelled: Callable[[], bool],
+    may_fetch: bool,
+    download: Callable[[dict[str, Any]], None] | None,
+) -> str:
+    """The folder of a model whose files the engine lists, every one of them
+    in it and held to its hash. ``download`` asks the host's download process:
+    to read those placed by hand (``check``), whatever this load may fetch, and
+    to fetch those that are not here where it may. Without that, a refusal
+    says which they are. An estimate gives no ``download``: it reads no file
+    for its hash, and has no folder until the load has."""
+    store = _listed_files()
+    try:
+        listed = store.Listed(engine, model, files, store.cache_root(os.environ))
+        found = listed.look()
+        if found["bytesUnchecked"] and download and (may_fetch or not found["missing"]):
+            download({"check": found["bytesUnchecked"]})
+            found = listed.look()
+        if not found["here"] and may_fetch and download:
+            download({})
+            found = listed.look()
+        if found["here"]:
+            made: str = listed.make_folder(cancelled=cancelled)
+            return made
+    except store.Cancelled:
+        raise Cancelled() from None
+    except store.Refused as exc:
+        raise HostError(exc.code, exc.message) from None
+    if download is None and found["bytesUnchecked"] and not found["missing"]:
+        raise HostError("not-cached", "its files are checked as it loads")
+    raise HostError("not-cached", listed_missing(found))
+
+
+def listed_missing(found: dict[str, Any]) -> str:
+    """What is not here of the files an engine lists, by the store's look:
+    said by a load, and by wfpy before a run."""
+    wrong = {str(file["name"]): str(file["path"]) for file in found["wrong"]}
+    gone = [str(name) for name in found["missing"] if name not in wrong]
+    total, said = found["filesTotal"], []
+    for names, one, more in (
+        (gone, "is missing", "are missing"),
+        (list(wrong), "is not the right one", "are not the right ones"),
+    ):
+        if names:
+            shown = ", ".join(names[:3]) + (f" and {len(names) - 3} more" if names[3:] else "")
+            count = f"{len(names)} of its {total} files"
+            said.append(f"{count} {one if len(names) == 1 else more} ({shown})")
+    if not said:
+        # A look after a check, which had read every file of these.
+        return f"files changed as wfpy checked them ({', '.join(found['unchecked'][:3])})"
+    size = size_said(found["bytesTotal"] - found["bytesHave"] - found["bytesUnchecked"])
+    if found["unchecked"]:
+        size += f", and {size_said(found['bytesUnchecked'])} of files placed by hand are not "
+        size += "checked yet"
+    where = "".join(
+        f". The file {path} is not {name}: the engine lists other content for it"
+        for name, path in list(wrong.items())[:3]
+    )
+    return f"{', and '.join(said)}, {size}{where}"
+
+
+def size_said(count: int) -> str:
+    """A size as a person reads it, wherever wfpy says one: KB below a MB, MB
+    below a GB, GB with two decimals, each 1024 of the one before."""
+    if count >= 1024**3:
+        return f"{count / 1024**3:,.2f} GB"
+    if 0 < count < 1024**2:
+        return f"{max(1, round(count / 1024))} KB"
+    return f"{count / 1024**2:,.0f} MB"
+
+
+def _where_it_failed(exc: BaseException, folder: str) -> str:
+    """The file, the line and the words of what an engine's code raised as it
+    was loaded."""
+    if isinstance(exc, SyntaxError) and exc.filename:
+        return f"{exc.filename}, line {exc.lineno}: {exc.msg}"
+    frames = traceback.extract_tb(exc.__traceback__)
+    ours = [f for f in frames if os.path.realpath(f.filename).startswith(folder + os.sep)]
+    at = (ours or list(frames))[-1]
+    return f"{at.filename}, line {at.lineno}: {_shown(_error_words(exc), lines=True)}"
+
+
+def _read_from_source(machinery: Any, folder: str) -> Any:
+    """Every import of a file under an engine's ``folder`` read from its
+    source, however it is imported, with no bytecode read or written there:
+    Python knows bytecode is old by the time and the size of the source, and
+    would run the old code after an edit made within the same second. Returns
+    the loader. A library installed in the folder is imported as anywhere."""
+
+    class FromSource(machinery.SourceFileLoader):  # type: ignore[misc]
+        def get_code(self, fullname: str) -> Any:
+            path = self.get_filename(fullname)
+            return self.source_to_code(self.get_data(path), path)
+
+    finder = machinery.FileFinder.path_hook(
+        (machinery.ExtensionFileLoader, machinery.EXTENSION_SUFFIXES),
+        (FromSource, machinery.SOURCE_SUFFIXES),
+    )
+
+    def hook(path: str) -> Any:
+        if not _is_its_code(folder, os.path.realpath(path)):
+            raise ImportError("not the engine's", path=path)
+        return finder(path)
+
+    sys.path_hooks.insert(0, hook)
+    return FromSource
+
+
+def _is_its_code(folder: str, path: str) -> bool:
+    """Whether the real ``path`` is of an engine's own code: in its
+    ``folder``, and not in a library installed there."""
+    inside = path[len(folder) :]
+    under = path.startswith(folder) and inside[:1] in ("", os.sep)
+    return under and "site-packages" not in inside
+
+
+def _place_in(folder: str, exc: BaseException) -> dict[str, Any] | None:
+    """The line of an engine's own code where ``exc`` came from, for whoever
+    writes the engine (``where`` in a reply's error): ``file``, its path in
+    ``folder``, ``line``, and ``function``, none for a file Python cannot
+    read. The last line of the engine's before a library's, or None where no
+    line of it is in the error."""
+
+    def inside(file: Any) -> str:
+        path = os.path.realpath(str(file))
+        return path[len(folder) + 1 :] if _is_its_code(folder, path) else ""
+
+    if isinstance(exc, SyntaxError) and exc.filename and inside(exc.filename):
+        return {"file": inside(exc.filename), "line": exc.lineno}
+    place = None
+    for frame, line in traceback.walk_tb(exc.__traceback__):
+        file = inside(frame.f_code.co_filename)
+        if file:
+            place = {"file": file, "line": line, "function": frame.f_code.co_name}
+    return place
+
+
+class _FakeCues(FolderEngine):
+    """Test hooks of wfpy's own ``fake`` engine, outside the contract: what
+    its table asks that is about the host or about a look, and not about a
+    model. Only its folder gets them (`_engine_in`)."""
+
+    #: ``fail`` gives every code, so that a test sees what wfpy says of each.
+    hosts_codes = ()
+
+    def loras_missing(self, request: dict[str, Any], host: Host) -> bool:
+        """``look_ms``: a slow look at the LoRAs' files (a cold cache)."""
+        time.sleep(max(0, int((request.get("table") or {}).get("look_ms") or 0)) / 1000)
+        return False
+
+    def generate(
+        self,
+        model: Any,
+        request: dict[str, Any],
+        cancel: Request,
+        on_step: Callable[[int, int], None],
+    ) -> dict[str, Any]:
+        crash_at = model.value["table"].get("crash_at_step")
+
+        def step(done: int, total: int) -> None:
+            on_step(done, total)
+            if crash_at == done:
+                sys.stderr.write(f"fake engine: crashing at step {done}, as told\n")
+                sys.stderr.flush()
+                _crash_the_host(70)
+
+        return super().generate(model, request, cancel, step)
+
+    def heard(self, message: dict[str, Any]) -> bool:
+        if message.get("event") != "crash":
+            return False
+        # Its crash_at_step: the host ends, as told.
+        sys.stderr.flush()
+        os._exit(int(message.get("status") or 70))
+
+    def before_the_pool(self, request: dict[str, Any]) -> None:
+        """The word ``pool`` in ``gated`` waits there for a test."""
+        table = request.get("table") or {}
+        folder = str(table.get("gate") or "")
+        if not folder or "pool" not in str(table.get("gated") or "").split(","):
+            return
+        with open(os.path.join(folder, "pool.reached"), "a", encoding="utf-8") as fp:
+            fp.write(f"{os.getpid()}\n")
+        deadline = time.monotonic() + 600
+        while not os.path.exists(os.path.join(folder, "pool.open")):
+            if time.monotonic() > deadline:
+                return
+            time.sleep(_POLL_S)
+
+
+def _engine_in(folder: str) -> FolderEngine:
+    return _FakeCues(folder) if folder == _FAKE_FOLDER else FolderEngine(folder)
+
+
+def _in_the_host(engine: str) -> Engine:
+    """What answers in the host for an engine, by its name or its folder:
+    `Engine`'s calls that say "In the host". None of a folder's code is
+    loaded for it."""
+    return LIBRARY_ENGINES.get(engine) or _engine_in(engine)
+
+
+def _engine_of(said: Any) -> Engine:
+    """The host's side of the engine a request names: by its name, the one in
+    this file; by what wfpy says of a folder, one of its own. What is said of
+    an engine is of the request's model (its files), so two models of one
+    folder share nothing here."""
+    if isinstance(said, dict):
+        folder = str(said.get("folder") or "")
+        if not os.path.isabs(folder):
+            raise HostError("bad-request", f"the engine's folder {folder!r} is not absolute")
+        return WorkerEngine(str(said.get("name")), folder, said)
+    found = ENGINES.get(str(said or ""))
+    if found is None:
+        raise HostError("bad-request", f"no engine {said!r}")
+    return found
+
+
+#: The engines of this file that a worker runs, by name; every other is a
+#: folder's (`_engine_in`).
+LIBRARY_ENGINES: dict[str, Engine] = {"diffusers": DiffusersEngine()}
+#: The same in the host: each runs its models in workers.
 ENGINES: dict[str, Engine] = {name: WorkerEngine(name) for name in LIBRARY_ENGINES}
 
 
@@ -10476,7 +11430,7 @@ class Host:
             "maxConcurrent": self.max_concurrent,
         }
 
-    def worker_for(self, key: str, engine: str, label: str, job: Job | None) -> _Worker:
+    def worker_for(self, key: str, engine: WorkerEngine, label: str, job: Job | None) -> _Worker:
         """The worker of model ``key``, started if it has none: two agents
         that name one model share it, and its model."""
         with self._guard:
@@ -10822,13 +11776,16 @@ class Host:
     def reply(self, rid: Any, **fields: Any) -> None:
         self.send({"id": rid, "ok": True, **fields})
 
-    def fail(self, rid: Any, code: str, message: str, lora: str | None = None) -> None:
-        if len(message) > MAX_ERROR_CHARS:
-            half = MAX_ERROR_CHARS // 2
-            message = message[:half] + " [cut] " + message[-half:]
-        error: dict[str, Any] = {"code": code, "message": message}
-        if lora is not None:
-            error["lora"] = lora
+    def fail(
+        self,
+        rid: Any,
+        code: str,
+        message: str,
+        ended: bool = False,
+    ) -> None:
+        error: dict[str, Any] = {"code": code, "message": _cut(message)}
+        if ended:
+            error["ended"] = True
         self.send({"id": rid, "ok": False, "error": error})
 
     # Reading ------------------------------------------------------------
@@ -10899,9 +11856,10 @@ class Host:
                 result = self.release(message)
             self.reply(rid, **result)
         except HostError as exc:
-            self.fail(rid, exc.code, exc.message, exc.lora)
-        except Cancelled:
-            self.fail(rid, "cancelled", "the request was cancelled")
+            self.send({"id": rid, "ok": False, "error": exc.in_reply()})
+        except Cancelled as exc:
+            killed = isinstance(exc, _WorkerKilled)
+            self.fail(rid, "cancelled", "the request was cancelled", ended=killed)
         except Exception as exc:  # noqa: BLE001 - the host answers, it does not die
             traceback.print_exc()
             self.fail(rid, "failed", f"{type(exc).__name__}: {exc}")
@@ -10988,9 +11946,7 @@ class Host:
 
     def load(self, rid: Any, message: dict[str, Any]) -> dict[str, Any]:
         key = str(message.get("key") or "")
-        engine = ENGINES.get(str(message.get("engine") or ""))
-        if engine is None:
-            raise HostError("bad-request", f"no engine {message.get('engine')!r}")
+        engine = _engine_of(message.get("engine"))
         residency = str(message.get("residency") or "auto")
         if residency not in RESIDENCIES:
             raise HostError(
@@ -11830,9 +12786,7 @@ class Host:
         items: list[dict[str, Any]] = []
         lookups: list[tuple[dict[str, Any], dict[str, Any], Engine]] = []
         for model in models:
-            engine = ENGINES.get(str(model.get("engine") or ""))
-            if engine is None:
-                raise HostError("bad-request", f"no engine {model.get('engine')!r}")
+            engine = _engine_of(model.get("engine"))
             key = str(model.get("key") or "")
             offload = str(model.get("offload") or "none")
             with self._guard:
@@ -11861,6 +12815,8 @@ class Host:
             item["weightsMb"] = found.get("weightsMb")
             if found.get("why"):
                 item["why"] = str(found["why"])
+            if found.get("engineCode"):
+                item["engineCode"] = found["engineCode"]
             if item["offload"] != "none" and item["weightsMb"] is not None:
                 # Its weights stay in the CPU's memory between uses.
                 item["weightsMb"] = 0
@@ -11953,9 +12909,7 @@ class Host:
             box["figures"], box["device"] = self._device_figures(worker), worker.cuda
 
     def pull(self, rid: Any, message: dict[str, Any]) -> dict[str, Any]:
-        engine = ENGINES.get(str(message.get("engine") or ""))
-        if engine is None:
-            raise HostError("bad-request", f"no engine {message.get('engine')!r}")
+        engine = _engine_of(message.get("engine"))
         request = self._begin(rid, str(message.get("model") or ""), "pull")
         try:
             # It answers at once, as every request does, before the engine's
@@ -11972,9 +12926,7 @@ class Host:
         asked = message.get("engine") or next(
             (name for name, engine in LIBRARY_ENGINES.items() if engine.answers_the_hub), ""
         )
-        engine = ENGINES.get(str(asked))
-        if engine is None:
-            raise HostError("bad-request", f"no engine {message.get('engine')!r}")
+        engine = _engine_of(asked)
         request = self._begin(rid, str(message.get("model") or op), op)
         try:
             return engine.hub(op, message, Job(self, request))
@@ -11995,8 +12947,14 @@ class Host:
             finally:
                 with self._guard:
                     self._end_releasing(loaded)
-        # What the model's process, which stays, holds once it is released.
-        return {"released": True, **({"memoryNow": now} if now else {})}
+        # What the model's process, which stays, holds once it is released; or
+        # how its engine's release failed, for which the process was ended.
+        failed = getattr(loaded.model, "release_failed", None)
+        return {
+            "released": True,
+            **({"memoryNow": now} if now else {}),
+            **({"failed": failed} if failed else {}),
+        }
 
     def _forget(self, loaded: Loaded, why: str) -> None:
         """Take a model out of the pool, and keep why: a generation that
@@ -12144,13 +13102,14 @@ class Host:
                 except HostError as exc:
                     if not exc.untrusted:
                         raise
-                    failed = HostError(exc.code, exc.message)
+                    failed = HostError(
+                        exc.code, exc.message, where=exc.where, engine_code=exc.engine_code
+                    )
                 if failed is not None:
                     # Once the handler has ended: the engine's error held the
                     # frames of the call, and the pipeline in them.
-                    said = failed.message.rstrip()
-                    failed.message = said + ("" if said.endswith(".") else ".")
-                    failed.message += self._release_untrusted(loaded)
+                    self._release_untrusted(loaded)
+                    failed.released = True
                     raise failed
                 result["waitMs"] = wait_ms
                 # A LoRA's first load is its own time (``adaptersLoaded``), as
@@ -12204,12 +13163,12 @@ class Host:
         if among:
             self._device_figures(None, trim=True, among=among)
 
-    def _release_untrusted(self, loaded: Loaded) -> str:
-        """Release a model whose pipeline raised, under its lock, and say so.
-        wfpy does not call such a pipeline again: an error inside it can leave
-        it in a state the next call fails in (SDXL's VAE left in float32 by an
-        error in the decode it was upcast for), and its tensors on the
-        device. The next firing loads the model again."""
+    def _release_untrusted(self, loaded: Loaded) -> None:
+        """Release a model whose pipeline raised, under its lock (the reply's
+        error says ``released``). wfpy does not call such a pipeline again: an
+        error inside it can leave it in a state the next call fails in (SDXL's
+        VAE left in float32 by an error in the decode it was upcast for), and
+        its tensors on the device. The next firing loads the model again."""
         self._forget(loaded, "after an error of the generation before it")
         try:
             # Its process ends with it: what the error left in the library's
@@ -12223,11 +13182,6 @@ class Host:
         finally:
             with self._guard:
                 self._end_releasing(loaded)
-        return (
-            f" wfpy does not call a pipeline again once it has raised: '{loaded.name}' was "
-            "released, and its next firing loads it again; its process was ended, and all it "
-            "held of the device with it"
-        )
 
     def _acquire(self, lock: Any, request: Request) -> None:
         """Wait for a model or a device, and stop waiting when cancelled."""

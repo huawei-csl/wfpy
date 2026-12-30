@@ -31,15 +31,19 @@ Once it has answered, every `downloading` event (one a second) carries:
 | `bytesDone` | int | `bytesCached`, `bytesKept` and the bytes this download has written |
 | `percent` | float or null | `bytesDone` of `bytesTotal`, cut to one decimal (never rounded up): 100.0 only once every byte and every file is there, 99.9 at most before; null when `sizesUnknown` is not 0 |
 | `bytesPerSecond` | float or null | the bytes written over the last 10 s (`RATE_WINDOW_S`), not the mean since the start; null in the first two seconds |
-| `secondsLeft` | int or null | what is left at that speed; null when `percent` is, or the window saw less than 1 MB written (`RATE_MIN_BYTES`: a pipeline's first files are a few hundred bytes each) |
+| `secondsLeft` | int or null | what is left at that speed; null when `percent` is, while a file is read for its hash (`checking`: little or nothing arrives meanwhile, and a time made from the falling speed would only grow), or when the window saw less than 1 MB written (`RATE_MIN_BYTES`: a pipeline's first files are a few hundred bytes each) |
 | `largestLeft` | object or null | `{"name": ..., "bytes": ...}`: the largest file not yet whole (the hub fetches eight at once, so it is one of those in flight or the next) |
 | `bytesReceived` | int or null | what the hub has received from the network for the model's files. Over plain HTTP the hub counts each piece as it writes it, so it equals `bytesDone` less `bytesCached` and `bytesKept`; with Xet it can run ahead of that (a file is written once its pieces are there) or stay below it (pieces the cache already had). Null before a byte is received, and for a LoRA's single file over HTTP, whose bar the hub gives no such count |
 | `bytesKept` | int | the bytes of files in flight kept from a download that did not finish (wfpy's partial files), which this one goes on from rather than fetching again |
 | `partialsKept` | int | the files those bytes are of |
 | `bytesInFlight` | int | the bytes the files in flight hold now in wfpy's partial files, the kept ones included: what a stop at this moment would keep |
 | `restarted` | list | `{"name": ..., "why": ...}` for each file that could not go on and was fetched from its start (its part kept did not match the hub's size or hash, or the file changed on the server), in order |
-| `bytesChecked` | int | the bytes of files continued from a download that did not finish that wfpy has read to hold them to their hash, all files together: such a file is read whole once its last byte is there, before it becomes the cache's, and no byte arrives meanwhile (about 200 s for 20 GB on a disk of 100 MB/s) |
+| `bytesChecked` | int | the bytes of files continued from a download that did not finish that wfpy has read to hold them to their hash, all files together: such a file is read whole once its last byte is there, before it becomes the cache's, and no byte arrives meanwhile (about 200 s for 20 GB on a disk of 100 MB/s). On a download of files an engine lists (below), what another wfpy has read of a file this one waits for counts too |
 | `checking` | object or null | `{"name": ..., "bytes": ..., "bytesChecked": ...}`: the file being held to its hash now and how much of it is read; null when none is |
+| `saving` | string or null, or absent | only on a download of files an engine lists (below): the file whose bytes the disk is still writing, null when none is. No other figure moves meanwhile |
+| `waiting` | string or null, or absent | only on such a download: the file that another wfpy is downloading now, which this one waits for; null when it waits for none. `bytesDone` counts what the other one has written of it. Where the other one reads it for its hash, `checking` says so, and how much it has read |
+| `bytesToCheck` | int, or absent | only on such a download: the size of the files placed by hand (below) that are read for their hash first. `bytesChecked` of `bytesToCheck` is how far that is |
+| `checkOnly` | true, or absent | present only on the events of a check of files placed by hand, which downloads nothing (below) |
 | `dryRun` | true, or absent | present only on the events of a dry look (`wfpy models needed --sizes`), which fetches nothing; a reader of a download's progress passes them by |
 
 Every `downloading` event has `bytes` and `seconds`, as before these fields
@@ -71,6 +75,52 @@ last `downloading` event is in this list only) to its
 
 A model in more than one repository (a pipeline whose card names another)
 adds the second's files to the totals when its download starts.
+
+### The files an engine lists
+
+A model whose engine lists its files (`[models.<id>]` and `[files.<name>]` of
+its `engine.toml`) is fetched by wfpy itself, from the addresses of that list,
+and not from the Hugging Face hub. A pull, a run and their lines are the same
+to a reader, with these differences:
+
+- `cache`, of the first event and of `start`, is the folder wfpy keeps such
+  files in (`WFPY_MODEL_CACHE` of the host, or `~/.cache/wfpy/models`);
+  `model` is the engine's own name of the model, and `revision` is null.
+- Every event after the first has the fields of the table: the list gives each
+  size, so no server is asked first and `sizesUnknown` is 0.
+- `bytes` is what this download has written of the files as they are now. It
+  falls only when a file is fetched again from its start (`restarted`).
+- Every event has `saving` and `waiting`. Neither is progress for
+  `download_stall_s`: what the other wfpy writes or reads of the file is.
+- A server that sends the whole file, and not the rest of it, costs what was
+  kept only where its answer says the file's length. An answer that says none
+  may be a page that asks for a login: it is written beside, and takes the place
+  of what is kept only when it is the file. What else came is removed and said:
+  a web page with the address to open.
+- `HF_HUB_OFFLINE=1` in the host's environment says to use no network, for these
+  files too: none is fetched, one line says so with the variable's name, and
+  the files that are here are used.
+
+**Files placed by hand.** A person may put such a file there themselves:
+`files/<sha256>`, with no extension. wfpy uses no file that was not held to its
+hash, so the first command that would say the model is here reads it whole:
+`pull`, `needed`, `list --check`, a run before it starts, or a load. The host's
+download process reads it, with the events of a download and its bounds, each
+with `checkOnly`: true. `bytes` stays 0, and `bytesDone`, `filesDone` and
+`percent` grow with what was read. What the read found is kept beside the file
+(`files/<sha256>.checked`: its hash, size, times and inode), so it is read once.
+One that changed since is read again, its rights changed or its old time put
+back included; one that wfpy downloaded is not. The cache is the person's own:
+wfpy believes a note that is written there by hand, as it believes its own.
+
+A file that is not the listed one is in `restarted` with the reason, is never
+used and is left where it is: the model is `not-cached`, and `reason` names the
+file and its path. A pull downloads the right one in its place.
+
+With `--json-lines` a check has its `start` and its `progress` lines, and a
+download that follows it has no second `start`. `end` says `downloaded` false
+where the check was all there was to do, and its `restarted` has what the check
+found too. `needed` and `list --check` write the lines of a check on stderr.
 
 ## `wfpy models pull NAME --json-lines`
 
@@ -146,6 +196,19 @@ kept (below):
 the download received nothing for download_stall_s = 300 s of host 'default', wfpy's default; it was stopped. The files it completed stay in the cache, with what it had of the files in flight: pull the model again (wfpy models pull) and the download goes on from them
 ```
 
+A download of files an engine lists says instead what it waited for, where it
+was the disk (`saving`) or another wfpy (`waiting`):
+
+```text
+the disk did not finish writing 'net_g.pth' within download_stall_s = 300 s of host 'default', wfpy's default; the download was stopped. ...
+another wfpy is fetching 'net_g.pth', and nothing of it arrived for download_stall_s = 300 s of host 'default', wfpy's default; the download was stopped. ...
+another wfpy is checking 'net_g.pth', and read no more of it for download_stall_s = 300 s of host 'default', wfpy's default; the download was stopped. ...
+```
+
+A check of files placed by hand that reads nothing more is ended the same way:
+`the disk gave no more of 'net_g.pth', which wfpy was checking, for ...; the
+check was stopped. A file it read to its end is not read again: ...`.
+
 A load's `load_timeout_s` (900 s) counts the load alone: a run whose load
 downloads first has the download under its stall bound, then the load under
 `load_timeout_s`.
@@ -220,6 +283,17 @@ it kept. A note that
 does not read as one wfpy wrote (sizes that are not numbers, a path outside
 the model's folder) is no note. To go on, run `wfpy models pull NAME` again.
 
+A download of files an engine lists keeps its parts the same way
+(`files/<sha256>.wfpy-partial` in its cache), at every end, and writes no
+note: the list and the disk say all of it. Its `unfinished` is there where a
+part is kept and has no `startedAt`. Two models that list one file share it
+and its part. `--discard` starts no host, removes the parts of that model's
+files and no whole file, and fails with `in-flight` while another wfpy fetches
+one of them. On a disk without file locks (some network folders) a part is
+kept for no later download, and is removed at the end. A part that is a link
+to another file is removed and not written through, and the file is fetched
+from its start (`restarted`).
+
 ## What a workflow needs: `wfpy models needed`
 
 ```
@@ -234,7 +308,9 @@ generation agent at every depth (nested workflows, the bodies of `if_` and
 workflow's project, or of `--workspace`), and checks each as `wfpy models
 list --check` checks one: its host, started once for the whole check, looks
 into its cache, in the model's own process. The fake engine and the
-`http-media` transport fetch nothing and are left out. Nothing is fetched;
+`http-media` transport fetch nothing and are left out. A model of an engine of
+a folder (docs/proposals/engines.md) is looked for by wfpy itself, on the disk,
+with no host and none of the engine's code. Nothing is fetched;
 with `--sizes` the hub is asked what a model or a LoRA not in the cache would
 fetch (its dry run, in a download process that stops once the hub has
 answered): the network, and nothing else. The host's events of such a look
@@ -297,6 +373,23 @@ at 0 and at 1 alike. A Ctrl-C ends the command as it ends `list --check`.
     them), for an entry not in the cache; `bytesTotal` null where a file's
     size is unknown; both null without `--sizes`. An unfinished download
     says its own in `unfinished`.
+- A model whose engine lists its files (`[models.<id>]` of its `engine.toml`)
+  has the state its files give, `ready` or `not-cached`, with `reason` naming
+  those missing; `filesTotal` and `bytesTotal` always, since the list says
+  them; `path`, where it is here: its folder, or the folder of all such files
+  where they came with another model and its own is not made yet. `pull` and `mayDownload` are as
+  for every other model, and so is a run whose files are missing. Files placed
+  by hand and not read yet are in `reason` too, beside those missing. Two cases
+  have `fix`, what to do as a list of lines, with `pull` null and `mayDownload`
+  not allowed, `--allow-model-download` included. In one the model's table
+  names a token (`token_env`) that wfpy does not send, since a project's file
+  names it, or since the engine, which says which server gets it, is the
+  project's own and not one the user has (docs/proposals/engines.md, Trust and
+  safety). In the other the host's environment says to use no network
+  (`HF_HUB_OFFLINE`). An engine that looks for its files itself (`answers` has `look`) gives its model
+  the state `unchecked`, which refuses nothing: its code runs only in a run
+  that loads the model. An engine that lists no files and has no `look` needs
+  none, and is left out. `list --check` says the same of the model's table.
 - `referenceFrom`: the agents that give the model a reference image (a
   video agent with an image input).
 - `refusedAtLoad`: what the model's load would refuse before reading any
@@ -354,14 +447,24 @@ at 0 and at 1 alike. A Ctrl-C ends the command as it ends `list --check`.
 - `refusals`: each refusal of `refusedAtLoad` in the words a person reads,
   one object each, from which the text of the run's refusal and of `list
   --check` is made (so the two never differ):
-  - `kind`: `image-to-video`, `dtype`, `packages`, `inputs` (an input the
-    model needs and no agent gives, or a model that takes no prompt),
-    `task` (a model whose class does not do what the agent asks: it makes
-    videos and the outputs are pictures, or it needs a picture and is given
-    none), `size` (a video agent's `options["size"]` with a width or a
-    height its model does not make) or `length` (a
-    sound agent's `options["seconds"]` past the most its model makes), the
-    last two read from the model's configs;
+  - `kind`, one of these:
+    - `engine`, `inputs` or `options`: what the model's engine does not do for
+      the agent, read from its data file (docs/proposals/engines.md): a kind or
+      an extension it does not make, an input it does not take or needs, an
+      option it does not take or a value past its bounds (`detail` null;
+      `refusedAtLoad` holds the first `reason` of each of these kinds);
+    - `image-to-video`, `dtype`, `packages`;
+    - `inputs` again: an input the model needs and no agent gives, or a model
+      that takes no prompt;
+    - `task`: a model whose class does not do what the agent asks: it makes
+      videos and the outputs are pictures, or it needs a picture and is given
+      none;
+    - `size` (a video agent's `options["size"]` with a width or a height its
+      model does not make) or `length` (a sound agent's `options["seconds"]`
+      past the most its model makes), both read from the model's configs.
+
+    A later engine may have other kinds: a reader shows the texts of a kind it
+    does not know;
   - `agent`: the agent refused (an agent that gives the model a picture), or
     null where the refusal is the model's own (a dtype, its class's package)
     or no agent is named (`list --check`);
@@ -382,8 +485,8 @@ at 0 and at 1 alike. A Ctrl-C ends the command as it ends `list --check`.
   only for a class whose image-to-video form wfpy makes, so that every other
   model is answered from its note, no model's process started; a table
   being no agent, it leaves `ready` and the status alone).
-- `refused`: the names of the entries with `refusedAtLoad`: they refuse a
-  run as `missing` does, naming each agent.
+- `refused`: the names of the entries with a refusal: they refuse a run as
+  `missing` does, naming each agent.
 - `missing`: the names of the entries that are not here (`state`
   `not-cached`, an unfinished download included) and that a run may not
   download: what refuses a run.
@@ -391,8 +494,12 @@ at 0 and at 1 alike. A Ctrl-C ends the command as it ends `list --check`.
   the run (a host no `[hosts.*]` table declares, a LoRA name of no table,
   folder or hub id, a model no table defines): `agent`, `model`, `reason`,
   and `refusesRun`, true only for a model no table defines, which a run
-  refuses as it did before. Any other refuses nothing: its firing fails with
-  the same words.
+  refuses as it did before, and for one whose engine cannot be used. Each of
+  these two has a `refusal` too, an object as those of `refusals`, of `kind`
+  `model` or `engine`: its `reason` ("There is no model called 'nosuch'."),
+  its `fix` (the models there are, and the table to add), the `command` that
+  installs an engine where there is one, and its `detail`. Any other refuses
+  nothing: its firing fails with the same words.
 - `startsRun`: `missing` and `refused` empty and no `unread` entry that
   refuses a run.
 
@@ -436,8 +543,10 @@ without the check. The check asks for every model and LoRA the workflow's
 agents name, as an import is asked for, whether or not a firing of this run
 will need it: an agent no token reaches, a branch not taken, a resume whose
 firings left need none (a run again at a step, or continued, is checked as
-a run is). `--allow-missing-models` is the way past it. A size is said only
-for a download that did not finish (a run never asks the hub). A pull is written with `--workspace` where the current folder reads
+a run is). `--allow-missing-models` is the way past it; it is not offered
+where the run has one agent, whose model is missing. A size is said only
+for a download that did not finish (a run never asks the hub) and for the
+files an engine lists. A pull is written with `--workspace` where the current folder reads
 other tables than the workflow's. `--allow-missing-models`
 (`run(allow_missing_models=True)`) starts the run all the same, for an agent
 that may never fire; the firing that needs a missing model then fails

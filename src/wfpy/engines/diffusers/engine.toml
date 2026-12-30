@@ -1,0 +1,96 @@
+contract = 1
+version = "1"
+about = "Pictures, video and sound from the diffusers models of the Hugging Face hub."
+python = ">=3.11"
+answers = ["look", "fetch", "discard", "search", "inspect"]
+look_reads = ["size", "seconds"]
+tasks = ["text-to-image", "image-to-image", "inpainting", "text-to-video", "image-to-video", "text-to-audio"]
+cache_env = ["HF_HUB_CACHE", "HUGGINGFACE_HUB_CACHE", "HF_HOME", "XDG_CACHE_HOME", "HOME"]
+
+[makes.image]
+extensions = [".png", ".jpg", ".jpeg", ".webp"]
+inputs = ["text", "reference", "mask"]
+needs = ["text"]
+[makes.video]
+extensions = [".mp4", ".gif"]
+inputs = ["text", "reference"]
+needs = ["text"]
+[makes.audio]
+extensions = [".wav", ".flac", ".mp3", ".ogg"]
+inputs = ["text"]
+needs = ["text"]
+
+[options]
+size = {}
+steps = {}
+guidance = {}
+negative_prompt = {}
+frames = {}
+fps = {}
+strength = {}
+revision = {}
+variant = {}
+shift = {}
+loras = { kinds = ["image"] }
+vae_tiling = { default = true }
+seconds = {}
+[options.sampler]
+kinds = ["image"]
+values = ["euler", "euler-a", "heun", "dpm++-2m", "dpm++-2m-karras", "dpm++-2m-sde", "dpm++-2m-sde-karras", "unipc", "ddim", "lcm"]
+
+[extra]
+"*" = {}
+prompt = { refused = "the agent's prompt=" }
+negative_prompt = { refused = "options['negative_prompt']" }
+width = { refused = "options['size']" }
+height = { refused = "options['size']" }
+num_inference_steps = { refused = "options['steps']" }
+guidance_scale = { refused = "options['guidance']" }
+strength = { refused = "options['strength']" }
+image = { refused = "an image input with the role 'reference'" }
+mask_image = { refused = "an image input with the role 'mask'", kinds = ["image"] }
+num_images_per_prompt = { refused = "one output port for each image", kinds = ["image"] }
+generator = { refused = "options['seed']" }
+output_type = { refused = "the output port's extension" }
+return_dict = { refused = "" }
+callback_on_step_end = { refused = "" }
+callback_on_step_end_tensor_inputs = { refused = "" }
+callback = { refused = "" }
+callback_steps = { refused = "" }
+num_frames = { refused = "options['frames']", kinds = ["video"] }
+frames = { refused = "options['frames']", kinds = ["video"] }
+frame_rate = { refused = "options['fps']", kinds = ["video"] }
+num_videos_per_prompt = { refused = "one output port for each video", kinds = ["video"] }
+num_waveforms_per_prompt = { refused = "one output port for each sound", kinds = ["audio"] }
+audio_end_in_s = { refused = "options['seconds']", kinds = ["audio"] }
+audio_length_in_s = { refused = "options['seconds']", kinds = ["audio"] }
+audio_duration_s = { refused = "options['seconds']", kinds = ["audio"] }
+audio_duration = { refused = "options['seconds']", kinds = ["audio"] }
+duration = { refused = "options['seconds']", kinds = ["audio"] }
+
+[table]
+revision = {}
+variant = {}
+dtype = { values = ["auto", "float32", "float16", "bfloat16"], default = "auto", parts = true }
+offload = { values = ["none", "model", "sequential", "group"], default = "none" }
+vae_tiling = {}
+token_env = {}
+
+[[packages]]
+module = "torch"
+say = "PyTorch, the build for your card: https://pytorch.org"
+[[packages]]
+module = "diffusers"
+pip = "diffusers>=0.43"
+[[packages]]
+module = "transformers"
+pip = "transformers>=5.27"
+[[packages]]
+module = "accelerate"
+pip = "accelerate>=1.16"
+[[packages]]
+module = "safetensors"
+pip = "safetensors>=0.8"
+[[packages]]
+module = "PIL"
+pip = "Pillow>=13.0"

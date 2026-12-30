@@ -205,14 +205,21 @@ FEATURES: dict[str, Any] = {
     # `listTypeTemplates {kind}` lists the templates a class can be made from,
     # and createTaskType takes `template: <id>` (`wfpy.type_templates`).
     "typeTemplates": True,
-    # Not a flag: the transports an @agent takes and what each takes (its
+}
+
+
+def features() -> dict[str, Any]:
+    """`FEATURES`, and what is no flag: read as it is asked for, since it says
+    what each installed engine takes, and a package with a mistake must not
+    end the sidecar as it starts."""
+    # The transports an @agent takes and what each takes (its
     # fields used, ignored and refused, a generation agent's options and
     # kinds), so that an editor draws the form of the node's transport and
     # never offers what the decorator refuses. A reader that only asks for
     # flags (`features[name] === true`) reads it as no flag.
     # `_generation_runtime.agent_transports` says what each part is.
-    "agentTransports": agent_transports(),
-}
+    return {**FEATURES, "agentTransports": agent_transports()}
+
 
 SIDECAR_CONTRACTS = {
     "sidecarOperation": "wf.sidecar-op/v1",
@@ -229,7 +236,7 @@ def _capabilities_response() -> "SidecarResponse":
         diagnostic={
             "protocolVersion": PROTOCOL_VERSION,
             "supportedOps": SUPPORTED_OPS,
-            "features": FEATURES,
+            "features": features(),
             "contracts": SIDECAR_CONTRACTS,
         },
     )
@@ -269,18 +276,19 @@ def _endpoint_to_expr(value: Any) -> str | None:
 def _normalize_connect_args(args: dict[str, Any]) -> dict[str, Any]:
     """Accept canonical (`sourceId`/`targetId`) and shorthand (`source`/`target`)
     connection args in addition to the native `from_expr`/`to_expr`/`from_port`/
-    `to_port`, normalizing to what `RewriteEngine.connect` expects."""
+    `to_port`, normalizing to what `RewriteEngine.connect` expects. An end
+    given as an object is the structured form, under either name."""
     out = dict(args)
-    if out.get("from_expr") is None and out.get("from_port") is None:
-        raw = out.get("sourceId", out.get("source"))
+    for end, by_id, by_name in (("from", "sourceId", "source"), ("to", "targetId", "target")):
+        if out.get(f"{end}_expr") is not None or out.get(f"{end}_port") is not None:
+            continue
+        raw = out.get(by_id, out.get(by_name))
+        if isinstance(raw, dict):
+            out[f"{end}_port"] = raw
+            continue
         expr = _endpoint_to_expr(raw) if raw is not None else None
         if expr is not None:
-            out["from_expr"] = expr
-    if out.get("to_expr") is None and out.get("to_port") is None:
-        raw = out.get("targetId", out.get("target"))
-        expr = _endpoint_to_expr(raw) if raw is not None else None
-        if expr is not None:
-            out["to_expr"] = expr
+            out[f"{end}_expr"] = expr
     for key in ("sourceId", "targetId", "source", "target"):
         out.pop(key, None)
     return out
@@ -303,8 +311,8 @@ def _validate_connection(
     """Validate a connection over the resolved graph: existence → scope → direction →
     type. Returns `((code, message, details) | None, semanticValidation)` — the first
     element is the rejection (or None if valid); checks degrade to existence-only when a
-    port's `class Ports` metadata can't be resolved. Shared by the `checkConnection`
-    dry-run and the actual `connect` mutation so both enforce the same rules."""
+    port's `class Ports` metadata can't be resolved. Asked through `_refused_edge`, by
+    the `checkConnection` dry-run and by `connect` itself."""
 
     def _node_of(expr: str) -> str | None:
         return expr.split(".", 1)[0] if "." in expr else None
@@ -313,7 +321,9 @@ def _validate_connection(
     for expr in (src_expr, dst_expr):
         node = _node_of(expr)
         if node is not None and node not in instances:
-            return ("parse_error", f"unknown node: {node}", {"endpoint": expr}), "existence"
+            refusal = engine.end_refusal(expr, workflow)
+            if refusal is not None:
+                return refusal, "existence"
 
     # Scope: reject incompatible control-flow scopes (e.g. an if's `then` vs `else`);
     # same-or-nested is allowed.
@@ -351,29 +361,32 @@ def _validate_connection(
     return None, validation
 
 
-def _connection_written(
-    engine: RewriteEngine, workflow: str | None, args: dict[str, Any], src_expr: str, dst_expr: str
-) -> tuple[str, str, dict[str, Any]] | None:
-    """The refusal of a connection the workflow already writes, as `connect`
-    gives it (`RewriteEngine.connection_written`), for the dry run; None when
-    there is none or the workflow cannot be read."""
-    from wfpy.graph import duplicate_connection_refusal
-
-    try:
-        fn, body = engine._get_workflow_body(workflow)
-        block = engine._find_scope_block(
-            body, args.get("scope_control"), args.get("scope_branch")
-        )
-    except RewriteError:
-        return None
-    line = engine.connection_written(fn, block, src_expr, dst_expr)
-    if line is None:
-        return None
-    return (
-        "duplicate_connection",
-        duplicate_connection_refusal(src_expr, dst_expr, line),
-        {"source": src_expr, "target": dst_expr, "line": line},
+def _refused_edge(
+    engine: RewriteEngine, args: dict[str, Any]
+) -> tuple[tuple[str, str, dict[str, Any]] | None, str]:
+    """What is asked of a connection before the engine's `connect`, of
+    normalized `args`: `_validate_connection`'s answer where both ends are
+    expressions. An end given as a port (the form Dialogram sends) is asked
+    only what `connect` itself refuses."""
+    src_expr, dst_expr = args.get("from_expr"), args.get("to_expr")
+    if not src_expr or not dst_expr:
+        return None, "existence"
+    workflow = args.get("workflow")
+    return _validate_connection(
+        engine, str(workflow) if workflow else None, str(src_expr), str(dst_expr)
     )
+
+
+#: What `RewriteEngine.connect` takes, of what a `checkConnection` may carry.
+_CONNECT_ARGS = (
+    "workflow",
+    "from_expr",
+    "to_expr",
+    "from_port",
+    "to_port",
+    "scope_control",
+    "scope_branch",
+)
 
 
 def _edge_endpoint_expr(endpoint: Any) -> str | None:
@@ -506,13 +519,22 @@ def _does_not_parse(file_path: str, op: str, exc: cst.ParserSyntaxError) -> Side
 
 
 def _check_connection(engine: RewriteEngine, args: dict[str, Any]) -> SidecarResponse:
-    """Dry-run connection preflight (contract v2): validates existence → scope →
-    direction → type and returns a preflight token. `semanticValidation` reports the
-    depth reached."""
-    workflow = args.get("workflow") or args.get("network")
-    wf = str(workflow) if workflow else None
-    src_expr = _endpoint_to_expr(args.get("sourceId", args.get("source")))
-    dst_expr = _endpoint_to_expr(args.get("targetId", args.get("target")))
+    """Dry-run connection preflight (contract v2): what `connect` answers to the
+    same request, with nothing written, and a preflight token where it would
+    write. `semanticValidation` reports the depth reached (`_refused_edge`). It
+    is `connect` itself, on an engine that is not saved, so that the two cannot
+    answer apart: a refusal it raises is answered as `connect`'s is. An end
+    that is missing is refused, never answered as a connection that is fine."""
+    args = _normalize_connect_args(args)
+    args["workflow"] = args.get("workflow") or args.get("network")
+
+    def _end(side: str) -> str | None:
+        expr, port = args.get(f"{side}_expr"), args.get(f"{side}_port")
+        if expr is None and port is not None:
+            expr = engine._port_expr_from_spec(port)
+        return str(expr) if expr else None
+
+    src_expr, dst_expr = _end("from"), _end("to")
     file_path = engine.file_path
     rev = _normalize_revision(engine.revision)
 
@@ -522,15 +544,16 @@ def _check_connection(engine: RewriteEngine, args: dict[str, Any]) -> SidecarRes
             message="missing source or target endpoint", diagnostic={"code": "parse_error"},
         )
 
-    err, validation = _validate_connection(engine, wf, src_expr, dst_expr)
-    if err is None:
-        err = _connection_written(engine, wf, args, src_expr, dst_expr)
+    err, validation = _refused_edge(engine, args)
     if err:
         code, message, details = err
         return SidecarResponse(
             status="error", file=file_path, revision=rev, message=message,
             diagnostic={"code": code, "details": details},
         )
+    engine.dry_run = True
+    engine.connect(**{key: args[key] for key in _CONNECT_ARGS if args.get(key) is not None})
+    engine.check_writable()
 
     token = hashlib.sha1(f"preflight:{src_expr}->{dst_expr}".encode("utf-8")).hexdigest()[:16]
     return SidecarResponse(
@@ -544,6 +567,7 @@ def _check_connection(engine: RewriteEngine, args: dict[str, Any]) -> SidecarRes
             "targetExpr": dst_expr,
             "preflightToken": token,
             "semanticValidation": validation,
+            **({"warnings": engine.warnings} if engine.warnings else {}),
         },
     )
 
@@ -745,8 +769,31 @@ def _handle_request(payload: dict[str, Any]) -> SidecarResponse:
                     diagnostic={"code": "payload_too_large"},
                 )
 
+        # Optimistic concurrency (opt-in): if the client supplies expectedRevision,
+        # reject the mutation when the on-disk source changed since they last read it.
+        # Stripped from args so it never reaches the engine method. The dry run of a
+        # connection answers what the connection would.
+        expected = (
+            args.pop("expectedRevision", None)
+            if op in _MUTATION_OPS or op == "checkConnection"
+            else None
+        )
+        if expected is not None and _normalize_revision(revision) != _normalize_revision(str(expected)):
+            return SidecarResponse(
+                status="error",
+                file=file_path,
+                revision=_normalize_revision(revision),
+                message="source changed since expectedRevision",
+                diagnostic={
+                    "code": "concurrent_source_modification",
+                    "expectedRevision": _normalize_revision(str(expected)),
+                    "actualRevision": _normalize_revision(revision),
+                },
+            )
+
         if op == "checkConnection":
-            return _check_connection(engine, args)
+            with non_utf8_writes(non_utf8):
+                return _check_connection(engine, args)
 
         query = _QUERY_OPS.get(op)
         if query is not None:
@@ -768,44 +815,22 @@ def _handle_request(payload: dict[str, Any]) -> SidecarResponse:
                 diagnostic={"code": "unknown_operation"},
             )
 
-        # Optimistic concurrency (opt-in): if the client supplies expectedRevision,
-        # reject the mutation when the on-disk source changed since they last read it.
-        # Stripped from args so it never reaches the engine method.
-        expected = args.pop("expectedRevision", None)
-        if expected is not None and _normalize_revision(revision) != _normalize_revision(str(expected)):
-            return SidecarResponse(
-                status="error",
-                file=file_path,
-                revision=_normalize_revision(revision),
-                message="source changed since expectedRevision",
-                diagnostic={
-                    "code": "concurrent_source_modification",
-                    "expectedRevision": _normalize_revision(str(expected)),
-                    "actualRevision": _normalize_revision(revision),
-                },
-            )
-
         # Accept canonical / shorthand connection args (sourceId/targetId/source/target).
         if op == "connect":
             args = _normalize_connect_args(args)
             # Enforce the connection preflight on the actual mutation:
             # reject a cross-scope / wrong-direction / type-mismatched edge at write time,
-            # not just on the checkConnection dry-run. Only when both endpoints are exprs.
-            src_expr, dst_expr = args.get("from_expr"), args.get("to_expr")
-            if src_expr and dst_expr:
-                workflow = args.get("workflow")
-                err, _ = _validate_connection(
-                    engine, str(workflow) if workflow else None, str(src_expr), str(dst_expr)
+            # not just on the checkConnection dry-run (`_refused_edge` says of which form).
+            err, _ = _refused_edge(engine, args)
+            if err:
+                code, message, details = err
+                return SidecarResponse(
+                    status="error",
+                    file=file_path,
+                    revision=_normalize_revision(revision),
+                    message=message,
+                    diagnostic={"code": code, "details": details},
                 )
-                if err:
-                    code, message, details = err
-                    return SidecarResponse(
-                        status="error",
-                        file=file_path,
-                        revision=_normalize_revision(revision),
-                        message=message,
-                        diagnostic={"code": code, "details": details},
-                    )
 
         # OPT-IN. The host asks for this only when it can snapshot a second
         # file for undo; a host that cannot never sets it and never gets a

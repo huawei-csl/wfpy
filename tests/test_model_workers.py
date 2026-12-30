@@ -26,6 +26,7 @@ from typing import Any, Callable, Iterator
 
 import pytest
 
+import fake_engine
 from wfpy import _model_host_client as client
 from wfpy._model_host_client import REGISTRY, HostSpec, ModelHost, ModelHostError
 
@@ -86,10 +87,10 @@ def _load(key: str, **settings: Any) -> dict[str, Any]:
     return {
         "op": "load",
         "key": key,
-        "engine": "fake",
+        "engine": fake_engine.said(),
         "name": key,
         "model": key,
-        "settings": settings,
+        "table": settings,
     }
 
 
@@ -177,7 +178,7 @@ def test_a_model_whose_process_dies_fails_its_generation_alone(tmp_path: Path) -
         with pytest.raises(ModelHostError) as err:
             host.request(_generate(tmp_path, "a", "a1"), timeout=30)
         assert (
-            f"model 'a': its process (pid {a['pid']}) ended with status 71 during its generation"
+            f"the model's process (pid {a['pid']}) ended with status 71 during its generation"
         ) in str(err.value)
         assert host.running() and _alive(b["pid"])
         host.request(_generate(tmp_path, "b", "b1"), timeout=30)
@@ -272,7 +273,7 @@ def test_a_process_killed_from_outside_is_answered_and_its_waiters_reload(
                 second.append(
                     client.generate(
                         host,
-                        {**load, "settings": {}},
+                        {**load, "table": {}},
                         _generate(tmp_path, "a", "a2"),
                         timeout_s=60,
                         on_event=events.append,
@@ -287,7 +288,7 @@ def test_a_process_killed_from_outside_is_answered_and_its_waiters_reload(
         os.kill(a["pid"], signal.SIGKILL)
         with pytest.raises(ModelHostError) as err:
             host.wait(first, 30)
-        assert f"its process (pid {a['pid']}) ended by signal 9 (SIGKILL)" in str(err.value)
+        assert f"process (pid {a['pid']}) ended by signal 9 (SIGKILL)" in str(err.value)
         waiter.join(60)
         assert second and not isinstance(second[0], BaseException), second
         loaded, reply = second[0]
@@ -365,7 +366,7 @@ def test_a_load_whose_process_dies_while_it_waits_for_room_is_answered_at_once(
         with pytest.raises(ModelHostError) as err:
             host.wait(rid, 1)
         assert (
-            f"model 'b': its process (pid {b_pid}) ended by signal 9 (SIGKILL) during its load"
+            f"the model's process (pid {b_pid}) ended by signal 9 (SIGKILL) during its load"
         ) in str(err.value)
         (gate / "generate.open").write_text("")
         assert host.wait(generating, 30)["outputs"]
@@ -391,7 +392,7 @@ def test_a_process_that_dies_between_its_load_and_the_pool_leaves_no_model(
         (gate / "pool.open").write_text("")
         with pytest.raises(ModelHostError) as err:
             host.wait(rid, 30)
-        assert f"its process (pid {pid}) ended by signal 9 (SIGKILL) during its load" in str(
+        assert f"process (pid {pid}) ended by signal 9 (SIGKILL) during its load" in str(
             err.value
         )
         again = host.request(_load("a"), timeout=30)
@@ -580,7 +581,7 @@ def test_a_look_at_the_loras_past_its_bound_fails_its_load_and_leaves_the_model(
         with pytest.raises(ModelHostError) as err:
             host.request(look, timeout=bound + 30)
         assert (
-            f"model 'a': its process (pid {a['pid']}) did not answer its look at its LoRAs "
+            f"the model's process (pid {a['pid']}) did not answer its look at its LoRAs "
             f"within {bound:g} s (WORKER_LOOK_S)"
         ) in str(err.value)
         assert _alive(a["pid"])
@@ -630,10 +631,10 @@ def test_the_hosts_own_end_ends_its_processes_before_it_exits(tmp_path: Path) ->
                     "id": rid,
                     "op": "load",
                     "key": key,
-                    "engine": "fake",
+                    "engine": fake_engine.said(),
                     "name": key,
                     "model": key,
-                    "settings": settings[key],
+                    "table": settings[key],
                 }
             )
             pids.append(int(loaded["pid"]))

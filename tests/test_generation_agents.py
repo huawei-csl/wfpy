@@ -32,11 +32,13 @@ from typing import Any, Callable, Iterator
 
 import pytest
 
+import fake_engine
 import wfpy
 from wfpy import File, Port, action, agent, connect, guard, if_, loop, run, task, workflow
 from wfpy import _generation_runtime as gen
 from wfpy import _model_host as host_program
 from wfpy import _model_host_client as client
+from wfpy import connectors as connectors_files
 from wfpy._model_host_client import (
     REGISTRY,
     HostSpec,
@@ -300,15 +302,27 @@ def test_an_option_of_the_wrong_type_or_range_is_refused(options: dict[str, Any]
         _illustrator(options=options)
 
 
+def _unfit(made: Any, engine: Any = None) -> list[str]:
+    """What the engine of a model does not do for an agent of class ``made``,
+    said before a run: the diffusers driver's, by its data file."""
+    from wfpy import _engines
+
+    meta, engine = made._wfpy_meta, engine or _engines.driver()
+    ask = gen.ask_of("i", meta.agent_spec, meta.input_ports, meta.output_ports, engine)
+    return _engines.lines(_engines.misfits(engine, ask, "m"))
+
+
 def test_a_sampler_is_a_name_of_wfpys_table() -> None:
+    """The names are the engine's to know: another is refused before the run,
+    not where the class is made."""
     for name in gen.SAMPLERS:
-        _illustrator(options={"sampler": name})
-    with pytest.raises(TypeError) as err:
-        _illustrator(options={"sampler": "dpmpp_2m"})
-    assert str(err.value) == (
-        "Illustrate: transport='local': option 'sampler' must be one of "
-        f"{', '.join(gen.SAMPLERS)}, not 'dpmpp_2m'"
-    )
+        assert _unfit(_illustrator(options={"sampler": name})) == []
+    assert _unfit(_illustrator(options={"sampler": "dpmpp_2m"})) == [
+        "Agent 'i' uses the sampler 'dpmpp_2m', which does not exist.",
+        f"  Use one of {', '.join(gen.SAMPLERS)}.",
+    ]
+    with pytest.raises(TypeError, match="option 'sampler' must be a string, not 2"):
+        _illustrator(options={"sampler": 2})
     # The host's table has the same names, and only the local transport
     # takes the option.
     assert tuple(host_program.SAMPLERS) == gen.SAMPLERS
@@ -320,19 +334,18 @@ def test_extra_arguments_are_json_and_not_the_transports_own() -> None:
         options={"extra": {"guidance_rescale": 0.7, "clip_skip": None, "timesteps": [999, 500]}}
     )
     refused = {
-        "guidance_scale": ": use options['guidance']",
-        "width": ": use options['size']",
-        "generator": ": use options['seed']",
-        "callback_on_step_end": "",
-        "return_dict": "",
+        "guidance_scale": "Remove it, and use options['guidance'] instead.",
+        "width": "Remove it, and use options['size'] instead.",
+        "generator": "Remove it, and use options['seed'] instead.",
+        "callback_on_step_end": "Remove it.",
+        "return_dict": "Remove it.",
     }
     for key, use in refused.items():
-        with pytest.raises(TypeError) as err:
-            _illustrator(options={"extra": {key: 1}})
-        assert str(err.value) == (
-            f"Illustrate: transport='local': options['extra'][{key!r}] is an argument the "
-            f"transport sets itself{use}"
-        )
+        # The engine's to say, before the run.
+        assert _unfit(_illustrator(options={"extra": {key: 1}})) == [
+            f"Agent 'i' sets options['extra'][{key!r}], which wfpy sets itself.",
+            f"  {use}",
+        ]
     for value, bad in [(float("nan"), "nan"), ({1, 2}, "a set"), ((1, 2), "a tuple")]:
         with pytest.raises(TypeError, match=re.escape(f"holds {bad}, which is not a JSON value")):
             _illustrator(options={"extra": {"eta": value}})
@@ -876,9 +889,9 @@ def test_one_call_at_a_time_on_a_loaded_model(tmp_path: Path) -> None:
         load = {
             "op": "load",
             "key": "k",
-            "engine": "fake",
+            "engine": fake_engine.said(),
             "model": "fake",
-            "settings": {"step_ms": -1},
+            "table": {"step_ms": -1},
         }
         host.request(load, timeout=30)
 
@@ -1411,7 +1424,9 @@ def test_a_failure_the_engine_reports_names_the_agent_model_and_host(tmp_path: P
     with pytest.raises(Exception) as err:
         _run(flow, tmp_path, source)
     assert getattr(err.value, "code", None) == "out-of-memory"
-    assert "i: model 'broken' on host 'default'" in str(err.value)
+    message = str(err.value)
+    assert message.startswith("i: the fake engine was told to fail with out-of-memory")
+    assert "This was the engine 'fake' with the model 'broken', on the host 'default'." in message
 
 
 def test_a_model_table_naming_an_undeclared_host_is_an_error(tmp_path: Path) -> None:
@@ -1517,7 +1532,8 @@ def test_an_audio_agent_writes_a_wav_of_the_seconds_asked(
 
 def test_an_audio_agent_on_a_fake_model_is_bounded_and_writes_wav_only(tmp_path: Path) -> None:
     """``seconds`` past 600 is refused where the class is made (the
-    feature's ``max``); the fake engine writes a .wav only."""
+    feature's ``max``); the fake engine writes a .wav only, said before the
+    run."""
     with pytest.raises(TypeError) as long:
 
         @agent(prompt="{in.Subject}", transport="local", model="fake", options={"seconds": 601})
@@ -1536,13 +1552,12 @@ def test_an_audio_agent_on_a_fake_model_is_bounded_and_writes_wav_only(tmp_path:
             Subject = Port[str](direction="in")
             Image = Port[File](direction="out", ext=".flac")
 
-    for made, said in (
-        (Flac, "output port 'Image' asks for a .flac file, but the fake engine writes only "
-               ".png, .gif and .wav files."),
-    ):  # fmt: skip
-        with pytest.raises(ModelHostError) as err:
-            _run(_flow(made), tmp_path, _project(tmp_path), run_id=made.__name__)
-        assert err.value.code == "bad-options" and said in str(err.value), str(err.value)
+    with pytest.raises(connectors_files.Refusal) as err:
+        _run(_flow(Flac), tmp_path, _project(tmp_path))
+    assert str(err.value).splitlines()[1:] == [
+        "  Agent 'i' writes a .flac file, and its model 'fake' writes .wav only.",
+        "    Give its output Image the extension .wav, or choose another model for 'i'.",
+    ]
 
 
 def test_an_agent_with_no_input_fires_once_on_its_template(tmp_path: Path) -> None:
@@ -1760,10 +1775,25 @@ def test_no_template_and_no_text_input_is_refused_when_the_class_is_made(
         @agent(transport="local", model="fake", **fields)
         class Restyle:
             class Ports:
-                Ref = Port[File](direction="in", ext=".png")
                 Image = Port[File](direction="out", ext=".png")
 
     assert str(err.value) == f"Restyle: transport='local': {says}, {_OR_A_TEXT_INPUT}"
+
+
+def test_a_picture_with_no_text_is_for_the_engine_to_take() -> None:
+    @agent(transport="local", model="fake")
+    class Restyle:
+        class Ports:
+            Ref = Port[File](direction="in", ext=".png")
+            Image = Port[File](direction="out", ext=".png")
+
+    from wfpy import _engines
+
+    assert _unfit(Restyle, _engines.fake()) == []
+    assert _unfit(Restyle) == [
+        "Agent 'i' gives its model no text, and 'm' needs one to make pictures.",
+        "  Write a prompt for 'i', or give it a text input.",
+    ]
 
 
 def test_an_agent_with_no_input_and_no_template_is_refused_and_a_parameter_is_a_template() -> None:
@@ -2210,7 +2240,7 @@ def _binary_entry(path: Path, media: str = "image/png") -> dict[str, Any]:
 
 def test_an_image_input_reaches_the_model_by_its_path(tmp_path: Path) -> None:
     reference = tmp_path / "day.png"
-    reference.write_bytes(host_program._png(8, 8, bytes((10, 20, 30)), "{}"))
+    reference.write_bytes(fake_engine.code._png(8, 8, bytes((10, 20, 30)), "{}"))
     text, messages, error, meta = _invoke(
         _restyle(), tmp_path, {"Reference": _binary_entry(reference)}
     )
@@ -2240,7 +2270,7 @@ def test_an_image_input_that_is_not_an_image_is_a_bad_input(tmp_path: Path) -> N
 def test_a_binary_file_on_a_text_input_names_the_fix(tmp_path: Path) -> None:
     cls = _illustrator(prompt="{in.Subject}")
     picture = tmp_path / "subject.png"
-    picture.write_bytes(host_program._png(4, 4, bytes((1, 2, 3)), "{}"))
+    picture.write_bytes(fake_engine.code._png(4, 4, bytes((1, 2, 3)), "{}"))
     _, _, error, _ = _invoke(cls, tmp_path, {"Subject": _binary_entry(picture)})
     assert isinstance(error, ValueError)
     assert "'Subject' is a text input" in str(error)
@@ -2264,7 +2294,7 @@ _JPEG = base64.b64decode(
 )
 _WEBP = base64.b64decode("UklGRh4AAABXRUJQVlA4TBEAAAAvAAAAAAdQvCIXpf+BiOh/AAA=")
 _IMAGES = {
-    "png": (".png", lambda: host_program._png(2, 2, bytes((10, 20, 30)), "{}")),
+    "png": (".png", lambda: fake_engine.code._png(2, 2, bytes((10, 20, 30)), "{}")),
     "jpeg": (".jpg", lambda: _JPEG),
     "webp": (".webp", lambda: _WEBP),
 }
@@ -2379,7 +2409,7 @@ def test_a_text_file_on_an_image_input_is_a_bad_input_that_names_its_role(
     ("data", "says"),
     [
         (
-            host_program._png(2, 2, bytes((1, 2, 3)), "{}"),
+            fake_engine.code._png(2, 2, bytes((1, 2, 3)), "{}"),
             "its file is binary (image/png): give the port one of the extensions of an image "
             "input (.png, .jpg, .jpeg, .webp), or a role",
         ),
@@ -2412,21 +2442,33 @@ def test_a_binary_file_on_a_text_input_fails_the_firing(
 
 
 def test_a_gif_on_a_gif_port_is_told_what_makes_an_image_input(tmp_path: Path) -> None:
-    @agent(prompt="the same scene, animated", transport="local", model="fake")
+    """Where its engine takes no video, as the driver. The fake engine takes
+    one, and a .gif is a video to it."""
+    source = _project(
+        tmp_path,
+        '[engines.still]\npath = "engines/still"\n[models.still]\nengine = "still"\nmodel = "x"\n',
+    )
+    still = Path(source).with_name("engines") / "still"
+    shutil.copytree(Path(str(fake_engine.code.__file__)).parent, still)
+    data = (still / "engine.toml").read_text()
+    assert data.count(', "video", "sound"]') == 3
+    (still / "engine.toml").write_text(data.replace(', "video", "sound"]', "]"))
+
+    @agent(prompt="the same scene, animated", transport="local", model="still")
     class FromGif:
         class Ports:
             Clip = Port[File](direction="in", ext=".gif")
             Image = Port[File](direction="out", ext=".png")
 
     clip = tmp_path / "clip.gif"
-    clip.write_bytes(host_program._gif(2, 2, [bytes((1, 2, 3))], 10, "{}"))
+    clip.write_bytes(fake_engine.code._gif(2, 2, [bytes((1, 2, 3))], 10, "{}"))
     with pytest.raises(ValueError) as err:
         run(
             _staged_flow(FromGif, ("Clip",)),
             {"Clip": str(clip)},
             out_dir=str(tmp_path / "out"),
             run_id="r",
-            source_path=_project(tmp_path),
+            source_path=source,
         )
     assert (
         "its file is binary (image/gif): its port's extension, .gif, is not one of an image "
@@ -2443,7 +2485,7 @@ def test_an_image_input_with_no_file_says_why(tmp_path: Path, case: str) -> None
         case, pictures / "locked.png"
     )
     if case == "unreadable":
-        reference.write_bytes(host_program._png(2, 2, bytes((1, 2, 3)), "{}"))
+        reference.write_bytes(fake_engine.code._png(2, 2, bytes((1, 2, 3)), "{}"))
         reference.chmod(0)
         if os.access(reference, os.R_OK):
             pytest.skip("a file of mode 000 is readable here (root)")
@@ -2625,7 +2667,7 @@ def test_a_dtype_by_part_written_wrong_is_refused(tmp_path: Path, dtype: str, sa
         ("", "[hosts.gpu]\ndownload_stall_s = 1.5\n", "download_stall_s must be 2 s or more"),
         ("[hosts.gpu]\ndownload_stall_s = 0\n", "", "user.toml: [hosts.gpu]: download_stall_s"),
         ("[models.m]\nstep_ms = 5\n", "", "has no key 'step_ms'"),
-        ('[models.m]\nengine = "torch"\n', "", "engine must be one of diffusers, fake"),
+        ("[models.m]\nengine = 3\n", "", "user.toml: [models.m]: engine must be an engine's name"),
         ('[models.m]\nengine = "fake"\n', '[models.m]\nfail_at = "save"\n', "ws.toml: [models.m]"),
         ('[models.m]\ndtype = "fp8"\n', "", "dtype must be one of"),
         ("models = 3\n", "", "`models` must be a table of tables"),
@@ -2722,13 +2764,12 @@ def test_the_fake_engine_writes_png_gif_and_wav_only(tmp_path: Path) -> None:
             Subject = Port[str](direction="in")
             Image = Port[File](direction="out", ext=".jpg")
 
-    with pytest.raises(ModelHostError) as err:
+    with pytest.raises(connectors_files.Refusal) as err:
         _run(_flow(Photo), tmp_path, _project(tmp_path))
-    assert err.value.code == "bad-options"
-    assert (
-        "output port 'Image' asks for a .jpg file, but the fake engine writes only .png, .gif "
-        "and .wav files. Give the port one of those extensions."
-    ) in str(err.value)
+    assert str(err.value).splitlines()[1:] == [
+        "  Agent 'i' writes a .jpg file, and its model 'fake' writes .png only.",
+        "    Give its output Image the extension .png, or choose another model for 'i'.",
+    ]
 
 
 def test_the_fake_engine_takes_a_real_models_call_and_bounds_what_it_writes(
@@ -2843,7 +2884,7 @@ def test_a_host_interpreter_that_cannot_start_names_the_agent_and_the_table(
     with pytest.raises(ModelHostStartError) as err:
         _run(_flow(_illustrator()), tmp_path, source)
     message = str(err.value)
-    assert "i: model 'fake:test' on host 'default'" in message
+    assert "This was the engine 'fake' with the model 'fake:test', on the host 'default'" in message
     assert "cannot start '/nonexistent/bin/python'" in message
     assert ".wfpy/connectors.toml: [hosts.default] python" in message
 
@@ -3014,7 +3055,8 @@ def test_the_host_keeps_a_bounded_number_of_early_cancels() -> None:
 
 
 def _load_request(key: str, **settings: Any) -> dict[str, Any]:
-    return {"op": "load", "key": key, "engine": "fake", "model": key, "settings": settings}
+    engine = fake_engine.said()
+    return {"op": "load", "key": key, "engine": engine, "model": key, "table": settings}
 
 
 def _generate_request(tmp_path: Path, key: str, name: str, steps: int = 4) -> dict[str, Any]:
@@ -3157,7 +3199,7 @@ def test_a_load_has_a_limit_of_its_own_and_its_models_process_is_killed_past_it(
         match="loading took longer than load_timeout_s = 0.5 s",
     ) as err:
         _run(_flow(_illustrator(model="heavy", timeout_ms=60_000)), tmp_path, source)
-    assert str(err.value).endswith("; the model's process was stopped, and the host kept")
+    assert "; the model's process was stopped, and the host kept. This was the " in str(err.value)
     (host,) = _started_since(count)
     assert host._proc.returncode == 0
 
