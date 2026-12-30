@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import platform
 import signal
 import sys
 import time
@@ -298,7 +299,7 @@ def test_a_note_is_one_line_and_runs_nothing(tmp_path: Path, host: ModelHost) ->
     ("does", "code", "says", "kept"),
     [
         ("raise NoWords()", "failed", "failed: NoWords: (a NoWords whose text cannot be", False),
-        ("raise KeyboardInterrupt()", "failed", "failed: KeyboardInterrupt. wfpy does", False),
+        ("raise KeyboardInterrupt()", "failed", "failed: KeyboardInterrupt", False),
         ("raise job.error('bad-input', NoWords())", "bad-input", "(a NoWords whose text", True),
         (
             r"raise job.error('bad-input', 'No.\nError: \x1b[2J')",
@@ -309,13 +310,13 @@ def test_a_note_is_one_line_and_runs_nothing(tmp_path: Path, host: ModelHost) ->
         (
             "raise job.error('moon', 'The moon is full.')",
             "failed",
-            "failed: The moon is full. It gave the code 'moon', which wfpy does not have.",
+            "The moon is full.",
             False,
         ),
         (
             "raise job.Cancelled()",
             "failed",
-            "failed: it raised job.Cancelled, and nothing was stopped.",
+            "the engine raised job.Cancelled, and nothing was stopped",
             False,
         ),
     ],
@@ -327,8 +328,19 @@ def test_an_error_is_said_in_words_that_can_be_read(
     host.request(_load(folder), timeout=30)
     error = _refused(host, _generate(tmp_path, prompt="bad"))
     assert (error.code, says in str(error)) == (code, True), str(error)
+    # What wfpy did, and a code it does not have, are fields and no words.
+    assert (error.released, error.engine_code) == (not kept, "moon" if "moon" in does else None)
+    assert "moon'" not in str(error) and "loads" not in str(error)
     host.request(_load(folder), timeout=30)
     assert len({entry["pid"] for entry in _log(folder)}) == (1 if kept else 2)
+
+
+def test_a_code_of_an_engines_own_is_said_again_in_part(tmp_path: Path, host: ModelHost) -> None:
+    """It goes into the run's record, whatever an engine puts there."""
+    folder = _engine(tmp_path / "e", _when_bad(r"raise job.error('\x1b' + 'm' * 9000, 'No.')"))
+    host.request(_load(folder), timeout=30)
+    code = _refused(host, _generate(tmp_path, prompt="bad")).engine_code
+    assert code == r"\x1b" + "m" * (host_program.MOST_CODE_CHARS - 4)
 
 
 # ── What its functions answer ───────────────────────────────────────────
@@ -488,7 +500,7 @@ def test_an_engine_that_exits_with_that_status_closed_no_pipe(
     folder = _engine(tmp_path / "e", _when_bad("import sys", f"sys.exit({status})"))
     host.request(_load(folder), timeout=30)
     said = str(_refused(host, _generate(tmp_path, prompt="bad")))
-    assert f"its code called sys.exit({status})" in said and "closed the pipe" not in said
+    assert f"the engine's code called sys.exit({status})" in said and "closed the pipe" not in said
 
 
 def test_threads_of_an_engine_ask_for_room(tmp_path: Path, host: ModelHost) -> None:
@@ -555,3 +567,25 @@ def test_a_release_that_never_ends_is_said_in_the_log(tmp_path: Path) -> None:
     assert "did not end within 8 s, its model's release included" in "\n".join(started.log_tail())
     with pytest.raises(ModelHostDied):
         started.request({"op": "release", "key": "m"}, timeout=5)
+
+
+@pytest.mark.skipif(platform.libc_ver()[0] != "glibc", reason="a rule of glibc's heap")
+def test_a_release_gives_the_computers_memory_back(tmp_path: Path, host: ModelHost) -> None:
+    """250 MB in blocks that glibc keeps for the next ones, since a few of
+    them, which the engine's library holds, lie between."""
+    code = CODE + (
+        "\nSTAY = []\n\ndef load(request, job):\n"
+        "    blocks = [bytearray(b'x') * (1 << 16) for _ in range(4000)]\n"
+        "    STAY.extend(blocks[99::100])\n"
+        "    return blocks\n"
+    )
+    loaded = host.request(_load(_engine(tmp_path / "e", code)), timeout=30)
+
+    def held() -> int:
+        """The process's own memory, in MB."""
+        status = Path(f"/proc/{loaded['pid']}/status").read_text(encoding="ascii")
+        return int(status.partition("RssAnon:")[2].split()[0]) >> 10
+
+    full = held()
+    host.request({"op": "release", "key": "m"}, timeout=30)
+    assert full > 250 and held() < full - 200

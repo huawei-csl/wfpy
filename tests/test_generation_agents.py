@@ -1424,7 +1424,9 @@ def test_a_failure_the_engine_reports_names_the_agent_model_and_host(tmp_path: P
     with pytest.raises(Exception) as err:
         _run(flow, tmp_path, source)
     assert getattr(err.value, "code", None) == "out-of-memory"
-    assert "i: model 'broken' on host 'default'" in str(err.value)
+    message = str(err.value)
+    assert message.startswith("i: the fake engine was told to fail with out-of-memory")
+    assert "This was the engine 'fake' with the model 'broken', on the host 'default'." in message
 
 
 def test_a_model_table_naming_an_undeclared_host_is_an_error(tmp_path: Path) -> None:
@@ -1437,6 +1439,8 @@ def test_a_model_table_naming_an_undeclared_host_is_an_error(tmp_path: Path) -> 
 
 
 def test_a_video_agent_writes_an_animated_gif(tmp_path: Path) -> None:
+    """A GIF of the frames asked, its length in the run's record."""
+
     @agent(
         prompt="{in.Subject}",
         transport="local",
@@ -1460,6 +1464,34 @@ def test_a_video_agent_writes_an_animated_gif(tmp_path: Path) -> None:
 
     out = _run(flow, tmp_path, _project(tmp_path))
     assert _gif_frames(out["Video"][0]) == 5
+    record = json.loads((tmp_path / "out" / "r" / "run.wf-run.json").read_text())
+    ((video,),) = [made["outputs"] for made in record["generated"] if made["instance"] == "c"]
+    facts = {name: video[name] for name in ("width", "height", "frames", "fps", "seconds")}
+    assert facts == {"width": 16, "height": 16, "frames": 5, "fps": 10, "seconds": 0.5}
+
+
+@pytest.mark.parametrize(
+    ("said", "seconds"),
+    [
+        ({"width": 8, "height": 8, "frames": 81, "fps": 16}, 5.062),
+        # A GIF's merged frame keeps its time, at the file's own rate.
+        ({"frames": 1, "framesMade": 9, "fps": 8, "fileFps": 8.33}, 1.08),
+        ({"frames": 81, "fps": 16, "seconds": 5}, 5),
+        ({"width": 8, "height": 8}, None),
+        ({"frames": 81}, None),
+        ({"frames": 81, "fps": 0}, None),
+    ],
+)
+def test_a_video_s_length_is_said_where_it_is_known(
+    said: dict[str, Any], seconds: float | None
+) -> None:
+    """As its engine said it, else of its frames and their rate."""
+    assert gen._with_its_length(said).get("seconds") == seconds
+
+
+def test_a_video_whose_engine_said_no_frames_has_a_line_without_them() -> None:
+    assert gen._video_figures({"width": 8, "height": 8, "seconds": 2.5}, None, None) == ", 2.5 s"
+    assert gen._video_figures({"width": 8, "height": 8}, None, None) == ""
 
 
 def _wav_facts(path: str | Path) -> dict[str, Any]:
@@ -2882,7 +2914,7 @@ def test_a_host_interpreter_that_cannot_start_names_the_agent_and_the_table(
     with pytest.raises(ModelHostStartError) as err:
         _run(_flow(_illustrator()), tmp_path, source)
     message = str(err.value)
-    assert "i: model 'fake:test' on host 'default'" in message
+    assert "This was the engine 'fake' with the model 'fake:test', on the host 'default'" in message
     assert "cannot start '/nonexistent/bin/python'" in message
     assert ".wfpy/connectors.toml: [hosts.default] python" in message
 
@@ -3197,7 +3229,7 @@ def test_a_load_has_a_limit_of_its_own_and_its_models_process_is_killed_past_it(
         match="loading took longer than load_timeout_s = 0.5 s",
     ) as err:
         _run(_flow(_illustrator(model="heavy", timeout_ms=60_000)), tmp_path, source)
-    assert str(err.value).endswith("; the model's process was stopped, and the host kept")
+    assert "; the model's process was stopped, and the host kept. This was the " in str(err.value)
     (host,) = _started_since(count)
     assert host._proc.returncode == 0
 

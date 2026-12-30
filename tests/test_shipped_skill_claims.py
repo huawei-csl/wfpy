@@ -2822,11 +2822,40 @@ class TestGenerationModels:
 
         memory = _hub_models._memory(_reply("cuda:0", 12 * GIB, 20 * GIB), _spec())
         assert memory["verdict"] == "fits-with-offload"
-        lines = _hub_models._table("m", "org/m", "a" * 40, "fp16", True, "MY_TOKEN")
+        lines = _hub_models._table("m", "org/m", "a" * 40, "fp16", True, "HF_TOKEN")
         assert lines == (
             '[models.m]\nmodel = "org/m"\nrevision = "' + "a" * 40 + '"\nvariant = "fp16"\n'
-            'offload = "model"\ntoken_env = "MY_TOKEN"\n'
+            'offload = "model"\ntoken_env = "HF_TOKEN"\n'
         )
+
+    def test_a_token_table_is_given_for_a_variable_no_projects_file_may_name(
+        self, tmp_path, stub_python, monkeypatch, capsys
+    ):
+        """`tokenTable` is the person's to add: `inspect` gives it where
+        `--token-env` named a variable other than `HF_TOKEN`, which no
+        project's file may name; its `file` is their own settings."""
+        from test_generation_diffusers import _cli
+        from test_hub_models import _hub, _image, _workspace
+
+        _image(tmp_path, "org/vega", 9, gated=True)
+        tokens = {"WFPY_STUB_TOKEN": "t", "MY_TOKEN": "t", "HF_TOKEN": "t"}
+        workspace = _workspace(tmp_path, stub_python, **tokens)
+        for name in ("MY_TOKEN", "HF_TOKEN"):
+            _, found, _ = _hub(
+                monkeypatch, capsys, "inspect", "org/vega", "--token-env", name,
+                "--workspace", workspace, "--json",
+            )  # fmt: skip
+            assert ("tokenTable" in found) is (name == "MY_TOKEN")
+            if name == "MY_TOKEN":
+                assert "token_env" not in found["table"]["lines"]
+                asked = found["tokenTable"]
+                assert asked["file"] == str(tmp_path / "config" / "wfpy" / "connectors.toml")
+                assert asked["lines"] == '[models.vega]\ntoken_env = "MY_TOKEN"\n'
+        project = Path(workspace) / ".wfpy" / "connectors.toml"
+        table = found["table"]["lines"].replace("HF_TOKEN", "MY_TOKEN")
+        project.write_text(project.read_text() + table)
+        assert _cli(monkeypatch, "models", "pull", "vega", "--workspace", workspace) == 1
+        assert "only your own settings may say" in capsys.readouterr().err
 
     def test_the_output_ports_extension_is_the_format_and_image_to_image_takes_a_reference(
         self,
@@ -3312,3 +3341,208 @@ class TestGenerationModels:
         main()
         path = Path(capsys.readouterr().out.strip())
         assert path.name == "SKILL.md" and path.parent.name == "wfpy-generation-models"
+
+
+# ── wfpy-engine-authoring, on engines of a few lines ───────────────────────
+
+
+class TestEngineAuthoring:
+    """Each sentence of `wfpy-engine-authoring` that says what wfpy does, on
+    the small engine of `tests/test_engine_tools.py`."""
+
+    @pytest.fixture(autouse=True)
+    def project(self, tmp_path, monkeypatch):
+        """An empty project, none of this machine's settings, no host left."""
+        from wfpy._model_host_client import REGISTRY
+
+        monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+        monkeypatch.setenv("HOME", str(tmp_path / "home"))
+        monkeypatch.delenv("WFPY_MODEL_PYTHON", raising=False)
+        folder = tmp_path / "project"
+        (folder / ".wfpy").mkdir(parents=True)
+        monkeypatch.chdir(folder)
+        yield folder
+        assert not REGISTRY.hosts()
+
+    @staticmethod
+    def _run(project, options="{}", fails=False) -> dict[str, Any]:
+        """A workflow of one agent with two outputs, on the project's model
+        `m`, by `wfpy run`: what it said, and the files it left."""
+        (project / "flow.py").write_text(
+            "from wfpy import File, Port, agent, connect, workflow\n\n"
+            f"@agent(transport='local', model='m', options={options})\n"
+            "class Maker:\n    class Ports:\n"
+            "        Text = Port[str](direction='in')\n"
+            "        A = Port[File](direction='out', ext='.wav')\n"
+            "        B = Port[File](direction='out', ext='.wav')\n\n"
+            "@workflow(inputs={'Text': str}, outputs={'A': File, 'B': File})\n"
+            "def flow():\n    maker = Maker()\n    connect('Text', maker.Text)\n"
+            "    connect(maker.A, 'A')\n    connect(maker.B, 'B')\n",
+            encoding="utf-8",
+        )
+        done = subprocess.run(
+            [sys.executable, "-m", "wfpy.cli", "run", "flow.py", "-i", "Text=a b"],
+            capture_output=True,
+            text=True,
+            timeout=120,
+            env={**os.environ, "PYTHONPATH": os.pathsep.join(
+                [str(Path(wfpy.__file__).parents[1]), os.environ.get("PYTHONPATH", "")])},
+        )  # fmt: skip
+        said = done.stdout + done.stderr
+        assert (done.returncode != 0) is fails, said
+        return {"said": said, "files": sorted((project / "wf-out").rglob("*"))}
+
+    def test_new_writes_an_engine_that_works_and_no_settings_file(self, project, capsys):
+        """It writes `engines/NAME`, prints two tables, and never writes
+        `.wfpy/connectors.toml`."""
+        from test_engine_tools import _wfpy
+
+        status, said = _wfpy(capsys, "engines", "new", "first", "--kind", "audio")
+        assert status == 0 and "[engines.first]" in said and "[models.first]" in said
+        assert {p.name for p in (project / "engines" / "first").iterdir()} >= {
+            "engine.toml",
+            "engine.py",
+        }
+        assert not (project / ".wfpy" / "connectors.toml").exists()
+
+    def test_check_loads_no_model_says_each_mistake_with_its_line_and_exits_1(
+        self, project, capsys
+    ):
+        from test_engine_tools import CODE, DATA, _engine, _wfpy
+
+        loads = CODE.replace("return {}", "open('loaded', 'w'); return {}")
+        _engine(project, loads, DATA)
+        assert _wfpy(capsys, "engines", "check", "mine")[0] == 0
+        assert not list(project.rglob("loaded"))
+        broken = DATA.replace(".wav", ".aac").replace("max = 50", "max = 0")
+        _engine(project, loads, broken)
+        status, said = _wfpy(capsys, "engines", "check", "mine")
+        assert status == 1
+        assert "engine.toml, line 4: " in said and "engine.toml, line 7: " in said
+
+    def test_an_option_that_is_not_listed_is_refused_before_the_run(self, project):
+        from test_engine_tools import _engine
+
+        _engine(project)
+        ran = self._run(project, "{'guidance': 3.0}", fails=True)
+        assert "guidance" in ran["said"] and "Nothing was downloaded or loaded" in ran["said"]
+
+    def test_the_seed_is_the_outputs_own_and_not_the_agents(self, project):
+        """wfpy makes one for each output from the agent's number, the same
+        ones again for the same firing, and the run's line says them."""
+        from test_engine_tools import CODE, _engine
+
+        note = "        job.note(f\"got {output['seed']}\")\n        size ="
+        _engine(project, CODE.replace("        size =", note))
+        seen = []
+        for _ in range(2):
+            said = self._run(project, "{'seed': 42}")["said"]
+            got = re.findall(r"got (\d+)", said)
+            assert len(got) == 2 and got[0] != got[1] and "42" not in got
+            assert re.findall(r"seed (\d+)", said) == got
+            seen.append(got)
+        assert seen[0] == seen[1]
+
+    def test_a_file_written_elsewhere_is_left_and_one_not_written_fails(self, project):
+        from test_engine_tools import CODE, WRITES, _engine
+
+        _engine(project, CODE.replace(WRITES, "        open(output['path'] + '.x', 'w')\n"))
+        ran = self._run(project, fails=True)
+        assert "wrote no file for output 'A'" in ran["said"]
+        assert [p.suffix for p in ran["files"]].count(".x") == 2
+        assert not [p for p in ran["files"] if p.suffix == ".wav"]
+
+    def test_except_exception_catches_the_stop(self):
+        from wfpy._model_host import Cancelled, _EngineJob
+
+        assert issubclass(Cancelled, Exception) and _EngineJob.Cancelled is Cancelled
+
+    @pytest.mark.parametrize("holds", [False, True])
+    def test_a_model_is_counted_as_what_the_engine_says_or_as_nothing(
+        self, project, capsys, monkeypatch, holds
+    ):
+        from test_engine_tools import CODE, _checks, _engine
+        from wfpy import _engine_trial
+
+        monkeypatch.setattr(_engine_trial, "on_the_card", lambda pid: None)
+        said = "job.holds(weights_mb=700); return {}"
+        _engine(project, CODE.replace("return {}", said) if holds else CODE)
+        checks = _checks(capsys, "--real")["checks"]
+        memory = next(one["said"] for one in checks if one["name"] == "memory")
+        assert ("counts 700 MB" if holds else "the engine reported none") in memory
+
+    @pytest.mark.parametrize("at_top", [True, False])
+    @pytest.mark.parametrize("listed", [True, False])
+    def test_a_package_that_is_missing_is_said_with_its_line_where_it_is_listed(
+        self, project, listed, at_top
+    ):
+        from test_engine_tools import CODE, DATA, _engine
+
+        packages = '[[packages]]\nmodule = "no_such"\npip = "no-such"\n' if listed else ""
+        code = CODE.replace("return {}", "import no_such")
+        _engine(project, "import no_such\n" + CODE if at_top else code, DATA + packages)
+        said = self._run(project, fails=True)["said"]
+        assert ("-m pip install no-such" in said) is listed
+        assert ("No module named 'no_such'" in said) is not listed
+
+    def test_the_top_of_the_file_is_run_where_no_model_is_loaded(self, project, capsys):
+        """And `check` fails on a listed package imported there."""
+        from test_engine_tools import CODE, DATA, _checks, _engine, _said
+
+        code = f"import wave\nopen({str(project / 'read')!r}, 'w')\n" + CODE.replace(
+            "return {}", f"open({str(project / 'loaded')!r}, 'w')"
+        )
+        listed = '[[packages]]\nmodule = "wave"\nsay = "It is a part of Python."\n'
+        _engine(project, code, DATA + listed)
+        assert "engine.py imports wave as soon as it is read" in _said(_checks(capsys), "failed")
+        assert (project / "read").exists() and not (project / "loaded").exists()
+
+    @pytest.mark.parametrize(
+        ("raises", "kept"),
+        [("job.error('bad-input', 'The text is no good.')", True), ("KeyError('x')", False)],
+    )
+    def test_a_refusal_keeps_the_model_and_an_exception_does_not(
+        self, project, capsys, raises, kept
+    ):
+        from test_engine_tools import CODE, _checks, _engine
+
+        bad = f"    if not request['prompt']:\n        raise {raises}\n    outputs, steps"
+        _engine(project, CODE.replace("    outputs, steps", bad))
+        checks = _checks(capsys, "--real")["checks"]
+        refusal = next(one for one in checks if one["name"] == "refusal")
+        assert refusal["outcome"] == ("passed" if kept else "failed")
+        says = "The text is no good." if kept else "the model had to load again"
+        assert says in refusal["said"]
+
+    def test_a_file_beside_it_is_imported_with_a_dot_and_no_path_is_set(self, project, monkeypatch):
+        from test_engine_tools import CODE, _engine
+
+        (project / "elsewhere").mkdir()
+        (project / "elsewhere" / "far.py").write_text("")
+        monkeypatch.setenv("PYTHONPATH", str(project / "elsewhere"))
+        code = CODE.replace("return {}", "\n    ".join([
+            "from . import beside", "found = []", "for name in ('beside', 'far'):",
+            "    try:", "        __import__(name); found.append(name)",
+            "    except ImportError: pass", "job.note(f'{beside.WORD} {found}')", "return {}",
+        ]))  # fmt: skip
+        _engine(project, code)
+        (project / "engines" / "mine" / "beside.py").write_text("WORD = 'beside is here:'\n")
+        assert "beside is here: []" in self._run(project)["said"]
+
+    def test_the_check_with_a_model_makes_about_ten_files(self, project, capsys, monkeypatch):
+        """The number the person is told, without those of the stop."""
+        from test_engine_tools import _checks, _engine
+        from wfpy import _engine_trial
+
+        made: list[int] = []
+        whole = _engine_trial.Trial._make
+
+        def make(self, **how):
+            if not how.get("stop"):
+                made.append(len(how.get("seeds", (1,))))
+            return whole(self, **how)
+
+        monkeypatch.setattr(_engine_trial.Trial, "_make", make)
+        _engine(project)
+        assert _checks(capsys, "--real")["ok"]
+        assert 5 <= sum(made) <= 12, made

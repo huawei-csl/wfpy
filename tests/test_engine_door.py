@@ -786,7 +786,7 @@ _SILENCE = "job.write_sound(request['outputs'][0], [0.0] * 800, 8000)"
     [
         (_REFUSES, "bad-input", "the text is too long: 80 words at most", True),
         ("raise ValueError('no')", "failed", "engine 'tones' failed: ValueError: no", False),
-        ("sys.exit(3)", "failed", "its code called sys.exit(3)", False),
+        ("sys.exit(3)", "failed", "the engine's code called sys.exit(3)", False),
         ("raise KeyboardInterrupt()", "failed", "KeyboardInterrupt", False),
         # A code of the host's own is not an engine's to give.
         ("raise job.error('released', 'gone')", "failed", "gone", False),
@@ -849,7 +849,8 @@ def test_an_error_of_an_engines_code_says_its_line(
     named = {"function": function} if function else {}
     assert err.value.where == {"file": file, "line": line, **named}, str(err.value)
     # As a firing of a run raises it, too.
-    said = _generation_runtime._with_context(err.value, "say", "tones", "default")
+    table = connectors.ModelTable("tones", engine="tones")
+    said = _generation_runtime._with_context(err.value, "say", table, None, [], "default")
     assert isinstance(said, ModelHostError) and said.where == err.value.where
 
 

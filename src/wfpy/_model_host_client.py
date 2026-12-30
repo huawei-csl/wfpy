@@ -166,12 +166,23 @@ def _pid_namespace() -> str | None:
     return f"{info.st_dev}:{info.st_ino}"
 
 
+def engine_code_said(code: Any) -> str:
+    """What ``wfpy engines check`` and ``wfpy run --verbose`` say of a code of
+    an engine's that wfpy does not have (``engineCode`` in a host's reply);
+    "" where it gave none."""
+    return f"The engine gave the code '{code}', which wfpy does not have." if code else ""
+
+
 class ModelHostError(RuntimeError):
     """A host answered a request with an error (``_model_host.ERROR_CODES``).
     ``lora`` names the LoRA of ``options["loras"]`` an error is of (a LoRA
     not in the cache, or one that does not fit the model), when it is.
     ``where`` says the line of an engine's code that failed, when one did:
-    ``file`` (in the engine's folder), ``line`` and ``function``."""
+    ``file`` (in the engine's folder), ``line`` and ``function``.
+    ``released``: the host unloaded the model for it, and the next firing
+    loads it again. ``engine_code``: the code an engine gave that wfpy does
+    not have, a mistake for whoever writes the engine, which the message
+    leaves out (`code_said`)."""
 
     def __init__(
         self,
@@ -180,11 +191,18 @@ class ModelHostError(RuntimeError):
         *,
         lora: str | None = None,
         where: dict[str, Any] | None = None,
+        released: bool = False,
+        engine_code: str | None = None,
     ) -> None:
         super().__init__(message)
         self.code = code
         self.lora = lora
         self.where = where
+        self.released = released
+        self.engine_code = engine_code
+
+    def code_said(self) -> str:
+        return engine_code_said(self.engine_code)
 
 
 class ModelHostDied(RuntimeError):
@@ -1029,11 +1047,16 @@ class ModelHost:
         if not reply.get("ok"):
             error = reply.get("error") or {}
             lora, where = error.get("lora"), error.get("where")
+            engine_code = error.get("engineCode")
             raise ModelHostError(
                 str(error.get("code") or "failed"),
                 self._text.masked(str(error.get("message") or "")),
                 lora=lora if isinstance(lora, str) else None,
                 where=where if isinstance(where, dict) else None,
+                released=error.get("released") is True,
+                engine_code=(
+                    self._text.masked(engine_code) if isinstance(engine_code, str) else None
+                ),
             )
         return reply
 
@@ -1705,14 +1728,22 @@ class HostRegistry:
         self.on_start: list[Callable[[ModelHost], None]] = []
 
     def host_for(
-        self, spec: HostSpec, generations: Generations | None = None
+        self,
+        spec: HostSpec,
+        generations: Generations | None = None,
+        on_wait: Callable[[], None] | None = None,
     ) -> tuple[ModelHost, bool]:
         """The running host for ``spec``, and whether it was started now. A
         host being closed is not handed out: this waits for it to end, and
         starts another; one whose process has exited already is replaced at
         once. A run interrupted meanwhile (``generations``), while another
         run's start of the table or a close is waited for, stops waiting at
-        once, and starts no host."""
+        once, and starts no host. ``on_wait`` is called first where no host
+        is ready: one is started, or its start is waited for."""
+        with self._guard:
+            ready = self._hosts.get(spec)
+        if on_wait is not None and (ready is None or not ready.alive()):
+            on_wait()
         with self._guard:
             # One lock per table for the life of the process: a lock dropped
             # while a run waits on it would let a second start begin.
@@ -1951,9 +1982,10 @@ def generate(
     cancelled, and a host that does not end it within the grace is killed. An
     interrupt cancels the load: a download ends at once, and a load in the
     library ends on the host, where the next firing finds the model loaded;
-    ``on_load_event`` gets the load's events (``downloading``,
-    ``downloaded``). The wait for the model and the device, from
-    ``waiting``, is bounded by ``wait_timeout_s``.
+    ``on_load_event`` gets the load's events (``loading``, ``starting``,
+    ``building``, ``waiting``, ``downloading``, ``downloaded``). The wait
+    for the model and the device, from ``waiting``, is bounded by
+    ``wait_timeout_s``.
     Everything else counts against ``timeout_s``: at that limit a generation
     is cancelled, and a host that does not end it within ``cancel_grace_s``
     is killed, with every model it held. An interrupt of the run cancels it

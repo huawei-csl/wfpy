@@ -51,6 +51,7 @@ from wfpy import File, Port, action, agent, connect, guard, run, task, workflow
 from wfpy import _generation_runtime as gen
 from wfpy import _model_host as host_program
 from wfpy import _model_host_client as _client_module
+from wfpy._generation_progress import Progress
 from wfpy._model_host_client import (
     CLOSE_WAIT_S,
     REGISTRY,
@@ -62,6 +63,7 @@ from wfpy._model_host_client import (
     ModelHostTimeout,
     generate,
 )
+from wfpy._run_event_stream import RunEventStream
 from wfpy.connectors import SettingRefused
 
 STUBS = Path(__file__).resolve().parent / "model_host_stubs"
@@ -766,10 +768,10 @@ def test_a_reference_whose_white_is_unknown_is_refused(
         _run(flow, tmp_path, source, {"Reference": picture})
     assert err.value.code == "bad-input"
     assert f"the reference image {picture} {said}" in str(err.value)
-    assert str(err.value).endswith(
+    assert (
         "and wfpy cannot know which value is white: save it as an 8-bit or 16-bit greyscale "
-        "image, or as RGB"
-    )
+        "image, or as RGB. This was the engine "
+    ) in str(err.value)
     assert _events(tmp_path, "pipe.call") == []
 
 
@@ -1694,11 +1696,7 @@ def test_out_of_memory_is_said_with_what_is_loaded(
     assert f"host 'default' (cuda:0) ran out of memory {doing}: CUDA out of memory" in message
     assert "set an offload in [models.m]." in message
     if at == "generate":
-        assert message.endswith(
-            "wfpy does not call a pipeline again once it has raised: 'm' was released, and its "
-            "next firing loads it again; its process was ended, and all it held of the device "
-            "with it"
-        )
+        assert message.endswith(". The model was unloaded, and loads again at its next use.")
         # The 900 MB of weights went back with the model's process.
         (built,) = _events(tmp_path, "from_pretrained")
         assert _gone_within([built["pid"]], 15)
@@ -1787,20 +1785,16 @@ def test_a_pipeline_that_raised_is_released_and_loaded_again(
     message = str(err.value)
     if fails == "error":
         assert message.startswith(
-            "StableDiffusionXLPipeline raised RuntimeError: the stand-in's decode failed. "
+            "StableDiffusionXLPipeline raised RuntimeError: the stand-in's decode failed"
         )
     elif fails == "value":
         assert message.startswith(
             "StableDiffusionXLPipeline raised ValueError: the stand-in's decode refused its "
-            "latents. "
+            "latents"
         )
     else:
         assert "Loaded besides it: nothing." in message
-    assert message.endswith(
-        "wfpy does not call a pipeline again once it has raised: 'm' was released, and its "
-        "next firing loads it again; its process was ended, and all it held of the device "
-        "with it"
-    )
+    assert err.value.released and "loads" not in message
     # Held when the decode failed: the weights, the call's and the decode's.
     assert failed["allocated_mb"] == 900 + 640 + 640
     assert len(_events(tmp_path, "from_pretrained")) == 2
@@ -1820,6 +1814,9 @@ class _Firing:
         label: str,
         on_released: Any = None,
     ) -> None:
+        #: What the run's events would say of it (`_generation_progress`).
+        self.said: list[dict[str, Any]] = []
+        progress = Progress(label, "m", self.said.append)
         self.started, self.waiting = threading.Event(), threading.Event()
         self.released: list[tuple[str, int]] = []
         self.reply: dict[str, Any] | None = None
@@ -1829,6 +1826,7 @@ class _Firing:
         request["outputs"][0]["path"] = str(tmp_path / f"{label}.png")
 
         def on_event(event: dict[str, Any]) -> None:
+            progress.event(event)
             if event.get("event") == "started":
                 self.started.set()
             elif event.get("event") == "waiting":
@@ -1848,9 +1846,13 @@ class _Firing:
                     timeout_s=60,
                     on_event=on_event,
                     on_released=released,
+                    on_load_event=progress.load_event,
+                    on_loaded=progress.loaded,
                 )[1]
             except BaseException as exc:  # noqa: BLE001 - the test reads it
                 self.error = exc
+            finally:
+                progress.close()
 
         self.thread = threading.Thread(target=go, daemon=True)
         self.thread.start()
@@ -1896,6 +1898,11 @@ def test_a_generation_whose_model_is_released_under_it_loads_it_again(
     for firing in waiting:
         assert firing.error is None and firing.reply is not None
         assert firing.reply["outputs"] and firing.released == [(_RELEASED_UNDER_IT, 1)]
+        # Its second load is said as one that begins.
+        after = [e for e in firing.said if e["type"] != "agent.generation.step"]
+        after = after[[e["type"] for e in after].index("agent.generation.waiting") + 1 :]
+        assert [e["seconds"] for e in after if e["type"].endswith(".loading")] == [0.0]
+        assert after[0]["type"].endswith((".starting", ".loading"))
     assert len(_events(tmp_path, "from_pretrained")) == 2
     assert len(_events(tmp_path, "pipe.decoded")) == waiters
 
@@ -1971,12 +1978,16 @@ def test_a_firing_says_when_its_model_is_loaded_again(
         (
             "",
             {"WFPY_STUB_CAPABILITY": "6.1", "WFPY_STUB_ARCHES": "sm_70,sm_80"},
-            "has kernels for sm_70, sm_80, and none for the device, a Stub GPU of compute "
-            "capability 6.1 (sm_61). Name an interpreter with a PyTorch build for this GPU in "
-            "[hosts.default] python =",
+            "no kernels for the GPU of host 'default'. cuda:0 is a Stub GPU of compute "
+            "capability 6.1 (sm_61), and torch 2.14.1+stub has kernels for sm_70, sm_80. Name an "
+            "interpreter with a PyTorch build for this GPU in [hosts.default] python =",
         ),
         ('device = "cuda"', {"WFPY_STUB_CUDA": "0"}, "sees no CUDA device"),
-        ('device = "cuda:2"', {}, "asks for cuda:2, and this PyTorch sees 1 CUDA device(s)"),
+        (
+            'device = "cuda:2"',
+            {},
+            "this PyTorch sees 1 CUDA device(s), and host 'default' asks for cuda:2",
+        ),
         ('device = "mps"', {}, "has no MPS device"),
         ('device = "tpu"', {}, "device 'tpu' is none of cuda, cuda:N, mps, cpu and auto"),
     ],
@@ -2133,15 +2144,15 @@ def test_an_interpreter_without_diffusers_is_engine_missing(
         _run(_flow(_illustrator()), tmp_path, source)
     assert err.value.code == "engine-missing"
     message = str(err.value)
-    assert "i: model 'm' on host 'default'" in message
-    assert (
-        "the diffusers engine needs torch, diffusers, transformers, accelerate, safetensors, "
-        "Pillow, which are not installed for this interpreter"
-    ) in message
+    assert message.startswith("i: the diffusers engine needs ")
+    assert " This was the engine 'diffusers' with the model 'm', on the host 'default' (" in message
+    names = "torch, diffusers, transformers, accelerate, safetensors, Pillow"
+    assert names in message
     assert "[hosts.default] python =" in message
     if sys.version_info < (3, 11):
-        assert "wfpy[local] installs nothing on 3.10" in message
+        assert "this host runs on Python 3.10, without torch" in message
     else:
+        assert f"needs {names}, which are not installed for this interpreter" in message
         assert "then wfpy[local]" in message
 
 
@@ -2163,14 +2174,16 @@ def test_an_interpreter_without_diffusers_is_engine_missing(
             "the weights of unet (model.onnx) are not safetensors but ONNX, and wfpy reads "
             "safetensors and no other kind",
         ),
-        ({"cls": "MyOwnPipeline"}, "names the pipeline 'MyOwnPipeline', which diffusers"),
+        ({"cls": "MyOwnPipeline"}, "has no pipeline 'MyOwnPipeline', which the model's"),
         (
             {"extra": {"refiner": ["my_code", "Refiner"]}},
-            "names my_code.Refiner for refiner, which neither diffusers nor transformers",
+            "neither diffusers nor transformers has my_code.Refiner, which the model's "
+            "model_index.json names for refiner",
         ),
         (
             {"extra": {"refiner": ["diffusers", "NoSuchModel"]}},
-            "names diffusers.NoSuchModel for refiner",
+            "neither diffusers nor transformers has diffusers.NoSuchModel, which the model's "
+            "model_index.json names for refiner",
         ),
     ],
 )
@@ -2209,7 +2222,7 @@ def test_a_folder_that_lacks_weights_is_not_loaded(tmp_path: Path, stub_python: 
     source = _project(tmp_path, stub_python, tables)
     with pytest.raises(ModelHostError) as err:
         _run(_flow(_illustrator()), tmp_path, source)
-    assert err.value.code == "failed" and "lacks the weights of vae" in str(err.value)
+    assert err.value.code == "failed" and "weights are missing for vae" in str(err.value)
 
 
 def test_a_hub_model_without_safetensors_is_refused_before_a_byte(
@@ -2287,8 +2300,6 @@ def test_a_token_is_sent_only_when_token_env_names_it(
 ) -> None:
     _publish(tmp_path, "org/gated", gated=True)
     table = '[models.m]\nmodel = "org/gated"\n'
-    if named:
-        table += 'token_env = "WFPY_TEST_HF_TOKEN"\n'
     # A token in HF_TOKEN, which the hub would find by itself, is not used.
     source = _project(
         tmp_path,
@@ -2300,6 +2311,9 @@ def test_a_token_is_sent_only_when_token_env_names_it(
         WFPY_STUB_TOKEN="hf_good",
     )
     if named:
+        # The person's own file names it (tests/test_hub_token.py: whose word).
+        with (tmp_path / "config" / "wfpy" / "connectors.toml").open("a") as own:
+            own.write('token_env = "WFPY_TEST_HF_TOKEN"\n')
         _run(_flow(_illustrator()), tmp_path, source)
         tokens = [e["token"] for e in _events(tmp_path, "download") if "local_files_only" not in e]
         assert tokens == ["hf_good"]
@@ -2321,9 +2335,11 @@ def test_a_token_env_that_is_not_set_is_said(tmp_path: Path, stub_python: str) -
     source = _project(
         tmp_path,
         stub_python,
-        '[models.m]\nmodel = "org/gated"\ntoken_env = "WFPY_TEST_UNSET"\n',
+        '[models.m]\nmodel = "org/gated"\n',
         download=True,
     )
+    with (tmp_path / "config" / "wfpy" / "connectors.toml").open("a") as own:
+        own.write('token_env = "WFPY_TEST_UNSET"\n')
     with pytest.raises(ModelHostError) as err:
         _run(_flow(_illustrator()), tmp_path, source)
     assert err.value.code == "download-failed"
@@ -2634,8 +2650,8 @@ def test_a_size_the_hub_does_not_give_makes_no_total(
 def test_the_lines_of_a_download_on_a_terminal_and_elsewhere(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """On a terminal one line rewritten in place at each event, ended by
-    the next line anyone says; elsewhere a line every PROGRESS_LINE_S."""
+    """On a terminal one line rewritten in place at each event, whose place
+    the next line anyone says takes; elsewhere a line every PROGRESS_LINE_S."""
     from wfpy import _stdio_runtime
     from wfpy.connectors import ModelTable
 
@@ -2663,7 +2679,7 @@ def test_the_lines_of_a_download_on_a_terminal_and_elsewhere(
         ),
     ]
     terminal = Terminal()
-    monkeypatch.setattr(sys, "stdout", terminal)
+    monkeypatch.setattr(sys, "stdout", _stdio_runtime._Kept(terminal, 1))
     lines = gen._DownloadLines("", table, "default", say_line=_stdio_runtime.say)
     for event in events:
         lines.event(event)
@@ -2672,7 +2688,7 @@ def test_the_lines_of_a_download_on_a_terminal_and_elsewhere(
     written = terminal.getvalue()
     assert "\r  1 MB of 3 MB (33.3%), 1 of 3 files, 1.0 MB/s, 2 s left\x1b[K" in written
     assert written.endswith(
-        "\r  2 MB of 3 MB (66.7%), 2 of 3 files, 1.0 MB/s, 1 s left\x1b[K\nanother line\n"
+        "\r  2 MB of 3 MB (66.7%), 2 of 3 files, 1.0 MB/s, 1 s left\x1b[K\r\x1b[Kanother line\n"
     )
     # Elsewhere: lines, and no progress line within PROGRESS_LINE_S of the
     # first.
@@ -2953,13 +2969,14 @@ class _BinaryTerminal(io.TextIOWrapper):
         return self.buffer.getvalue().decode()  # type: ignore[attr-defined]
 
 
-@pytest.mark.parametrize("where", ["pipe", "TERM=dumb", "no TERM"])
+@pytest.mark.parametrize("where", ["pipe", "TERM=dumb", "no TERM", "a program's terminal"])
 def test_a_status_line_is_written_in_place_on_a_terminal_only(
     monkeypatch: pytest.MonkeyPatch, where: str
 ) -> None:
-    """Into a pipe (an IDE's log, ``| cat``) and on a terminal that cannot
-    rewrite a line (Emacs' shell, ``TERM=dumb``, no ``TERM``) no carriage
-    return and no erase: the caller says its lines as lines."""
+    """Into a pipe (an IDE's log, ``| cat``), on a terminal that cannot
+    rewrite a line (Emacs' shell, ``TERM=dumb``, no ``TERM``), and in a
+    program that calls ``run()``, whose own prints wfpy does not see, no
+    carriage return and no erase: the caller says its lines as lines."""
     from wfpy import _stdio_runtime
 
     monkeypatch.setenv("TERM", "xterm-256color")
@@ -2968,17 +2985,18 @@ def test_a_status_line_is_written_in_place_on_a_terminal_only(
         monkeypatch.setenv("TERM", "dumb")
     elif where == "no TERM":
         monkeypatch.delenv("TERM")
-    monkeypatch.setattr(sys, "stdout", stream)
-    assert _stdio_runtime.status_line("1 MB of 3 MB") is False
+    kept = stream if where == "a program's terminal" else _stdio_runtime._Kept(stream, 1)
+    monkeypatch.setattr(sys, "stdout", kept)
+    assert _stdio_runtime.status_line("1 MB of 3 MB", "a download") is False
     _stdio_runtime.say("a line")
     assert stream.getvalue() == "a line\n"
-    # A real terminal: in place.
+    # A real terminal, of a command of `wfpy`: in place, and taken away.
     monkeypatch.setenv("TERM", "xterm-256color")
     terminal = _Terminal()
-    monkeypatch.setattr(sys, "stdout", terminal)
-    assert _stdio_runtime.status_line("1 MB of 3 MB") is True
-    _stdio_runtime.end_status_line()
-    assert terminal.getvalue() == "\r1 MB of 3 MB\x1b[K\n"
+    monkeypatch.setattr(sys, "stdout", _stdio_runtime._Kept(terminal, 1))
+    assert _stdio_runtime.status_line("1 MB of 3 MB", "a download") is True
+    _stdio_runtime.erase_status_line()
+    assert terminal.getvalue() == "\r1 MB of 3 MB\x1b[K\r\x1b[K"
 
 
 def test_a_status_line_is_cut_to_the_terminals_width(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -2988,29 +3006,28 @@ def test_a_status_line_is_cut_to_the_terminals_width(monkeypatch: pytest.MonkeyP
 
     monkeypatch.setenv("TERM", "xterm-256color")
     terminal = _Terminal()
-    monkeypatch.setattr(sys, "stdout", terminal)
+    monkeypatch.setattr(sys, "stdout", _stdio_runtime._Kept(terminal, 1))
     monkeypatch.setattr(
         _stdio_runtime.shutil, "get_terminal_size", lambda fallback: os.terminal_size((20, 24))
     )
-    assert _stdio_runtime.status_line("x" * 50)
-    _stdio_runtime.end_status_line()
-    assert terminal.getvalue() == "\r" + "x" * 18 + "…\x1b[K\n"
+    assert _stdio_runtime.status_line("x" * 50, "a download")
+    assert terminal.getvalue() == "\r" + "x" * 18 + "…\x1b[K"
 
 
 @pytest.mark.parametrize("how", ["write", "writelines", "buffer"])
-def test_a_kept_stream_ends_an_open_status_line_first(
+def test_a_kept_stream_takes_the_status_line_away_first(
     monkeypatch: pytest.MonkeyPatch, how: str
 ) -> None:
     """Under ``wfpy run`` a task's print beside a download: whatever it
-    writes through (``write``, ``writelines``, the binary buffer) starts on
-    a line of its own, never over the status line."""
+    writes through (``write``, ``writelines``, the binary buffer) takes the
+    status line's place, never written into it, and leaves none of it."""
     from wfpy import _stdio_runtime
 
     monkeypatch.setenv("TERM", "xterm-256color")
     terminal = _BinaryTerminal()
     kept = _stdio_runtime._Kept(terminal, 1)
     monkeypatch.setattr(sys, "stdout", kept)
-    assert _stdio_runtime.status_line("1 MB of 3 MB")
+    assert _stdio_runtime.status_line("1 MB of 3 MB", "a download")
     if how == "write":
         kept.write("a task's line\n")
     elif how == "writelines":
@@ -3018,7 +3035,7 @@ def test_a_kept_stream_ends_an_open_status_line_first(
     else:
         kept.buffer.write(b"a task's line\n")
     kept.flush()
-    assert terminal.written() == "\r1 MB of 3 MB\x1b[K\na task's line\n"
+    assert terminal.written() == "\r1 MB of 3 MB\x1b[K\r\x1b[Ka task's line\n"
 
 
 def _screen(written: str) -> list[str]:
@@ -3056,7 +3073,8 @@ def test_a_status_line_written_inside_a_print_waits_for_its_line(
                 # Inside the print's write, after its look: the status
                 # written now, by another thread, if it can be.
                 status = threading.Thread(
-                    target=_stdio_runtime.status_line, args=("  1 MB of 52 MB",)
+                    target=_stdio_runtime.status_line,
+                    args=("  1 MB of 52 MB", "a download"),
                 )
                 statuses.append(status)
                 status.start()
@@ -3068,13 +3086,12 @@ def test_a_status_line_written_inside_a_print_waits_for_its_line(
         monkeypatch.setattr(sys, "stdout", _stdio_runtime._Kept(terminal, 1))
         print("FIRING-LINE-000 printed by a task")
     else:
-        monkeypatch.setattr(sys, "stdout", terminal)
+        monkeypatch.setattr(sys, "stdout", _stdio_runtime._Kept(terminal, 1))
         _stdio_runtime.say("FIRING-LINE-000 said by wfpy")
     statuses[0].join(10)
     assert not statuses[0].is_alive()
     # The next rewrite, once the line is ended, is in place again.
-    assert _stdio_runtime.status_line("  2 MB of 52 MB")
-    _stdio_runtime.end_status_line()
+    assert _stdio_runtime.status_line("  2 MB of 52 MB", "a download")
     monkeypatch.undo()
     screen = [line for line in _screen(terminal.getvalue()) if line]
     assert screen[0].startswith("FIRING-LINE-000 "), screen
@@ -5578,8 +5595,9 @@ def test_a_size_the_pipeline_cannot_make_is_bad_options_in_a_run(
         _run(_flow(_illustrator(options={"size": "100x60"})), tmp_path, source)
     assert err.value.code == "bad-options"
     assert str(err.value) == (
-        "i: model 'm' on host 'default': StableDiffusionXLPipeline makes images whose width "
-        "and height divide by 8, and size = 100x60 does not: give 96x56 or 104x64"
+        "i: StableDiffusionXLPipeline makes images whose width and height divide by 8, and "
+        "size = 100x60 does not: give 96x56 or 104x64. This was the engine 'diffusers' with the "
+        "model 'm', on the host 'default'."
     )
     assert not list((tmp_path / "out").rglob("*.png"))
 
@@ -5621,7 +5639,9 @@ def test_each_error_code_names_the_agent_the_model_and_the_host(
     with pytest.raises(ModelHostError) as err:
         _run(_flow(_illustrator()), tmp_path, source)
     assert err.value.code == code
-    assert str(err.value).startswith("i: model 'm' on host 'default': ")
+    message = str(err.value)
+    assert message.startswith(f"i: the fake engine was told to fail with {code}")
+    assert "This was the engine 'fake' with the model 'm', on the host 'default'." in message
 
 
 def test_not_cached_names_the_three_ways_to_allow_the_download(tmp_path: Path) -> None:
@@ -5676,7 +5696,8 @@ def test_the_keys_of_the_diffusers_engine_are_read(tmp_path: Path) -> None:
         '[models.m]\nmodel = "org/m"\nhost = "gpu"\nvae_tiling = true\n'
         'token_env = "MY_HF_TOKEN"\n',
     )
-    # download counts in the user's file; token_env in either.
+    # download counts in the user's file; token_env is read from either, and
+    # whose word sends it is tests/test_hub_token.py's.
     user.write_text("[models.m]\ndownload = true\n")
     host = connectors.load_hosts(user=user, workspace=ws)["gpu"]
     assert (host.threads, host.memory_mb, host.headroom_mb) == (4, 20000, 0.0)
@@ -6028,7 +6049,7 @@ def test_a_lora_of_another_model_is_refused_and_the_model_kept(
     assert err.value.code == "lora-mismatch" and err.value.lora == "style"
     message = str(err.value)
     assert message.startswith(
-        f"LoRA 'style' ({lora}) does not fit model 'm' (StableDiffusionXLPipeline): "
+        "LoRA 'style' does not fit model 'm' (StableDiffusionXLPipeline): "
     )
     if how == "shapes":
         assert "diffusers refused it with RuntimeError: Error(s) in loading state_dict" in message
@@ -6115,7 +6136,7 @@ def test_a_folder_of_several_loras_needs_its_weight_name(tmp_path: Path, stub_py
             host.request(_lora_request(tmp_path, folder, loras), timeout=60)
         host.request(_lora_request(tmp_path, folder, loras, weightName="b.safetensors"), timeout=60)
     assert err.value.code == "bad-options"
-    assert "holds 2 .safetensors files at its top (a.safetensors, b.safetensors)" in str(err.value)
+    assert "has 2 .safetensors files at its top (a.safetensors, b.safetensors)" in str(err.value)
     (loaded,) = _events(tmp_path, "pipe.load_lora")
     assert loaded["weight_name"] == "b.safetensors"
 
@@ -6353,10 +6374,10 @@ def test_a_lora_the_model_takes_in_part_is_refused_and_taken_out(
         host.request(_lora_request(tmp_path, folder, whole), timeout=60)
     assert err.value.code == "lora-mismatch" and err.value.lora == "style"
     assert str(err.value) == (
-        f"LoRA 'style' ({part}) does not fit model 'm' (StableDiffusionXLPipeline) whole: 8 of "
+        "LoRA 'style' does not fit model 'm' (StableDiffusionXLPipeline) whole: 8 of "
         "the 16 layers it has weights for are in the model, and diffusers found no place for "
-        "the weights of 8, so it would act in part; it is a LoRA of another model. The model "
-        "is kept, without the LoRA"
+        "the weights of 8, so it would act in part; it is a LoRA of another model. The LoRA is "
+        f"{part}. The model is kept, without the LoRA"
     )
     loads = _events(tmp_path, "pipe.load_lora")
     assert [event["folder"] for event in loads] == [str(part.parent)] * 2 + [str(whole.parent)]
@@ -6380,9 +6401,10 @@ def test_a_lora_none_of_whose_layers_is_in_the_model_says_so_without_the_list(
         host.request(_generate(tmp_path, folder, 2), timeout=60)
     assert err.value.code == "lora-mismatch"
     assert str(err.value) == (
-        f"LoRA 'style' ({other}) does not fit model 'm' (StableDiffusionXLPipeline): none of "
+        "LoRA 'style' does not fit model 'm' (StableDiffusionXLPipeline): none of "
         "the 16 layers it has weights for is in the model (peft's NoMatchingPeftModuleError), "
-        "so it is a LoRA of another kind of model. The model is kept, without the LoRA"
+        f"so it is a LoRA of another kind of model. The LoRA is {other}. The model is kept, "
+        "without the LoRA"
     )
     assert _loras(tmp_path) == [{}]
 
@@ -6400,7 +6422,7 @@ def test_a_shape_refusal_keeps_the_line_that_names_the_sizes(
         "diffusers refused it with RuntimeError: Error(s) in loading state_dict for "
         "UNet2DConditionModel: size mismatch for lora_unet_down_blocks_1_attentions_0_proj_0"
         ".lora_down.weight: copying a param with shape torch.Size([128, 320]) from checkpoint, "
-        "the shape in current model is torch.Size([128, 640]). The model is kept"
+        "the shape in current model is torch.Size([128, 640]). The LoRA is "
     ) in str(err.value)
 
 
@@ -6835,6 +6857,65 @@ def test_a_video_agent_makes_one_video_per_port_each_with_its_seed(
     ) in printed
 
 
+def test_a_firing_of_the_driver_says_where_it_is(
+    tmp_path: Path, stub_python: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The driver's stages in the run's stream (docs/generation-progress.md):
+    the load of the library, and the steps counted across the two videos,
+    each a call of its own."""
+    seen: list[dict[str, Any]] = []
+    monkeypatch.setattr(RunEventStream, "publish", lambda self, event: seen.append(dict(event)))
+    exts = (".mp4", ".gif")
+    options = {"steps": 2, "frames": 9, "fps": 8, "size": "64x48"}
+    source = _project(tmp_path, stub_python, _video_model(tmp_path))
+    _run(_video_flow(_director(exts=exts, options=options), exts), tmp_path, source)
+    of_f = [e for e in seen if e.get("instance") == "f"]
+    kinds = [str(e["type"]).removeprefix("agent.") for e in of_f]
+    assert kinds == [
+        "message.start",
+        # Its process was started by the run's check of its models, before it.
+        "generation.loading",
+        "generation.loaded",
+        "generation.started",
+        *["generation.step"] * 4,
+        "message.end",
+    ]
+    steps = [(e["step"], e["steps"]) for e in of_f if e["type"] == "agent.generation.step"]
+    assert steps == [(1, 4), (2, 4), (3, 4), (4, 4)]
+    mp4, gif = of_f[-1]["generated"]
+    names = ("port", "width", "height", "frames", "fps", "seconds")
+    assert [mp4[name] for name in names] == ["Video", 64, 48, 9, 8, 1.125]
+    # A GIF's frames last 12 hundredths of a second each, not 12.5.
+    assert [gif[name] for name in names] == ["Video1", 64, 48, 9, 8, 1.08]
+
+
+def test_the_load_goes_on_after_its_download(
+    tmp_path: Path, stub_python: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A model fetched in the middle of its load: ``loading`` comes again
+    after ``downloaded``, so that the last event is the stage."""
+    seen: list[dict[str, Any]] = []
+    monkeypatch.setattr(RunEventStream, "publish", lambda self, event: seen.append(dict(event)))
+    _publish(tmp_path, "org/vega")
+    table = '[models.vega]\nmodel = "org/vega"\nvariant = "fp16"\n'
+    source = _project(tmp_path, stub_python, table, download=True)
+    _run(_flow(_illustrator("vega")), tmp_path, source)
+    kinds: list[str] = []
+    for event in seen:
+        kind = str(event.get("type"))
+        if kind.startswith("agent.generation.") and kinds[-1:] != [kind.rpartition(".")[2]]:
+            kinds.append(kind.rpartition(".")[2])
+    assert kinds == [
+        "loading",
+        "downloading",
+        "downloaded",
+        "loading",
+        "loaded",
+        "started",
+        "step",
+    ]
+
+
 @pytest.mark.parametrize(("asked", "made"), [(5, 8), (10, 9), (13, 16)])
 def test_a_frame_count_the_model_does_not_make_is_said(
     tmp_path: Path, stub_python: str, capsys: pytest.CaptureFixture[str], asked: int, made: int
@@ -6966,7 +7047,7 @@ def test_the_vae_tiles_a_video_unless_the_agent_turns_it_off(
     assert "options['vae_tiling'], on unless the agent turns it off" in str(err.value)
     assert 'an offload in [models.m] (offload = "model", then "sequential")' in str(err.value)
     # Raised by the pipeline's own call: it is not called again.
-    assert "'m' was released, and its next firing loads it again" in str(err.value)
+    assert err.value.released
 
 
 def test_vae_tiling_on_a_vae_that_cannot_tile(tmp_path: Path, stub_python: str) -> None:
@@ -8135,11 +8216,7 @@ def test_a_video_pipeline_that_raised_is_released_and_loaded_again(
     assert err.value.code == "failed"
     kind = "ValueError" if fails.endswith("value") else "RuntimeError"
     assert str(err.value).startswith(f"CogVideoXPipeline raised {kind}: the stand-in's ")
-    assert str(err.value).endswith(
-        "wfpy does not call a pipeline again once it has raised: 'm' was released, and its "
-        "next firing loads it again; its process was ended, and all it held of the device "
-        "with it"
-    )
+    assert err.value.released
     assert len(_events(tmp_path, "from_pretrained")) == 2
     assert reply["outputs"][0]["frames"] == 9
 
@@ -8303,6 +8380,8 @@ def test_a_gif_says_the_rate_and_the_frames_its_file_holds(
     assert (replies[8]["fps"], replies[8]["fileFps"]) == (8, 8.33)
     assert replies[10]["fps"] == 10 and "fileFps" not in replies[10]
     assert (replies[8]["frames"], replies[8]["framesMade"]) == (1, 9)
+    # The length the file plays: every frame made, the merged ones in it.
+    assert replies[8]["seconds"] == 1.08
     # Nine frames of 125 ms merged: 1125 ms, held as 112 hundredths.
     assert [g["centiseconds"] for g in _events(tmp_path, "gif.save")] == [[112], [90]]
     assert err.value.code == "bad-options"
@@ -8975,9 +9054,8 @@ def test_an_offload_on_mps_is_refused_before_anything_is_loaded(
             host.request(_load(folder, offload="model"), timeout=60)
     assert err.value.code == "bad-options"
     assert (
-        "offload = 'model' keeps the weights in the CPU's memory between uses of a GPU, and "
-        f"host 'stub-{tmp_path.name}' runs on mps: set offload = \"none\" in [models.m], or "
-        "name a CUDA host for it"
+        f"offload = 'model' needs a CUDA GPU, and host 'stub-{tmp_path.name}' runs on mps. "
+        'Set offload = "none" in [models.m], or name a CUDA host for it'
     ) in str(err.value)
     assert _events(tmp_path, "from_pretrained") == []
     assert _events(tmp_path, "pipe.to") == []
@@ -9027,7 +9105,7 @@ def test_a_download_whose_models_process_dies_ends_with_its_partial_files(
         assert host.wait_until(rid, lambda p: p.done, 10).done
         with pytest.raises(ModelHostError) as err:
             host.wait(rid, 1)
-        assert f"its process (pid {worker}) ended by signal 9 (SIGKILL) during its load" in str(
+        assert f"process (pid {worker}) ended by signal 9 (SIGKILL) during its load" in str(
             err.value
         )
         assert _gone_within(download, 10)

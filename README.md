@@ -171,6 +171,13 @@ its card (the publisher's text), and the `[models.*]` lines to write in
 (`--json` for a program, docs/model-downloads.md). The shipped skill
 `wfpy-generation-models` leads a chat through both to a table and an agent.
 
+A model that diffusers does not run can have an engine: two files in a folder
+of the project, which run its own Python library. `wfpy engines new NAME`
+writes one that works, to change into yours, `wfpy engines check NAME` tests
+it (with `--real`, its model too), and `wfpy engines list` says which engines
+a project can use. The files that an engine lists are downloaded by `wfpy models
+pull`, as any other model's. The guide is [docs/engines.md](docs/engines.md).
+
 A video agent on the `local` transport makes one whole video for each of its
 output ports: an agent with an `.mp4` port and a `.gif` port runs the model
 twice, each time with all its steps. On a GV100 of 32 GB,
@@ -316,6 +323,7 @@ wfpy skills src/flow.py              # what a run of that workflow finds
 | `wfpy-graph-composition` | wiring and nesting: boundary ports, output ports broadcast but input ports do not fan in, a loop must stop itself |
 | `wfpy-agent-nodes` | an agent in the graph: transport, the connector's model names, loading a skill and matching its inputs and outputs onto ports |
 | `wfpy-generation-models` | a picture or video model: finding one wfpy runs here with `wfpy models search` and `inspect`, its pinned `[models.*]` table, and its agent with only the options its call takes |
+| `wfpy-engine-authoring` | a model wfpy does not run: its engine of two files, from `wfpy engines new` to `wfpy engines check --real`, and the mistakes that fail without a word |
 
 `install`, `path` and `list` are taken in place of the workflow file of
 `wfpy skills <workflow.py>` ([below](#agent-skills-skillmd-draft)), which
@@ -467,12 +475,17 @@ end. The `instance` field names the agent, by its path in a nested workflow
 | Event | Fields beside `instance` |
 |---|---|
 | `agent.message.start` | `fire`, the firing's number. A firing that asks the agent again (a repair, an empty output, a validator's refusal) says each new turn's start, with `turn` |
-| `agent.message.end` | `fire`; `outcome`: `ended`, `failed` or `stopped` (by the run's stop, Ctrl-C); `error`: the first line of the error, when it failed or was stopped; `stopReason`: the turn's own when the firing ended, `error` when it failed, `cancelled` when it was stopped; `session`, as above; `generated`, what a generation agent made, an object a file: its `port`, a picture's or a video's `width` and `height`, a sound's `seconds`, `sampleRate` and `channels`. The run's record lists the same, firing by firing, in its own `generated` |
+| `agent.message.end` | `fire`; `outcome`: `ended`, `failed` or `stopped` (by the run's stop, Ctrl-C); `error`: the first line of the error, when it failed or was stopped; `stopReason`: the turn's own when the firing ended, `error` when it failed, `cancelled` when it was stopped; `session`, as above; `generated`, what a generation agent made, an object a file: its `port`, a picture's `width` and `height`, a video's with its `seconds`, `frames` and `fps`, a sound's `seconds`, `sampleRate` and `channels`. The run's record lists the same, firing by firing, in its own `generated` |
 | `run.finished` | `status`: `done`, `failed` or `stopped` |
 
 The agent's text, its tool calls, a generation's progress and its questions
-come between a firing's start and its end. A firing that a second Ctrl-C
-leaves running is said `stopped` before `run.finished`.
+come between a firing's start and its end. A generation's progress (its model's
+process starting, a wait, the load, each step) is said by the
+`agent.generation.*` events of
+[docs/generation-progress.md](docs/generation-progress.md). A firing that a second Ctrl-C
+leaves running is said `stopped` before `run.finished`. A viewer that connects
+in the middle of a run is first told where each agent is, in events that carry
+`replay: true`.
 
 ### Configure connectors
 

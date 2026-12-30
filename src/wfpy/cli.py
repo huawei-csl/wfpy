@@ -29,7 +29,14 @@ from typing import Any, NoReturn
 
 from wfpy._agent_text import in_one_line
 from wfpy._source_bytes import lenient_text
-from wfpy._stdio_runtime import keep_the_streams, print_writable
+from wfpy._stdio_runtime import (
+    LINE_WAIT_S,
+    flush_stdout,
+    keep_the_streams,
+    last_writes,
+    print_writable,
+    within,
+)
 from wfpy._stop_runtime import RunStopped, the_process_is_the_run
 from wfpy._viewer_files import ViewerFiles, is_there
 from wfpy.workflow_identity import (
@@ -488,12 +495,12 @@ def cmd_run(args: argparse.Namespace) -> None:
         with the_process_is_the_run() as process:
             outputs = _run_from_cli(run, target, inputs, agent_tool_registry, args)
     except RunStopped as exc:
-        if exc.finished and exc.outputs is not None:
-            _print_outputs(exc.outputs, process.viewer_files)
-        _interrupted(args, exc, _stopped_line(exc, args))
+        _a_further_ctrl_c_ends_the_process()
+        _interrupted(args, exc, _stopped_line(exc, args), process.viewer_files)
     except KeyboardInterrupt as exc:
         _interrupted(args, exc, "wfpy: interrupted before the run started; nothing ran")
     except Exception as exc:
+        from wfpy._model_host_client import ModelHostError
         from wfpy._validation_runtime import told_to_the_person
 
         # wfpy's message to the person (a refusal of the command, a setting,
@@ -503,14 +510,14 @@ def cmd_run(args: argparse.Namespace) -> None:
         said = told_to_the_person(exc)
         if said is None:
             raise
-        # What the run printed on stdout (a block, unless it is a terminal)
-        # comes before the error, in a log of both.
-        try:
-            sys.stdout.flush()
-        except (OSError, ValueError):
-            pass
+        # What the run printed on stdout, a line not ended included, comes
+        # before the error, in a log of both.
+        flush_stdout()
         if args.verbose:
             traceback.print_exception(type(exc), exc, exc.__traceback__, file=sys.stderr)
+            # A mistake for whoever writes the engine, not for the person.
+            its_code = exc.code_said() if isinstance(exc, ModelHostError) else ""
+            said += f" {its_code}" if its_code else ""
         print(f"Error: {said}", file=sys.stderr, flush=True)
         sys.exit(1)
     _print_outputs(outputs, process.viewer_files)
@@ -544,30 +551,76 @@ def _output_said(value: Any) -> str:
     return in_one_line(text) if is_there(text) else text
 
 
-def _interrupted(args: argparse.Namespace, exc: BaseException, line: str) -> NoReturn:
+#: How long the last writes of a command have after a first stop, all
+#: together, and how long each holds back the next.
+_LAST_WRITES_S = 5.0
+_LAST_WRITE_S = 1.0
+#: The same after a stop at once, cut at the stop's end (`RunStopped.ends_by`).
+_LAST_WRITES_AT_ONCE_S = 1.0
+_LAST_WRITE_AT_ONCE_S = 0.4
+
+
+def _interrupted(
+    args: argparse.Namespace,
+    exc: BaseException,
+    line: str,
+    viewer_files: ViewerFiles | None = None,
+) -> NoReturn:
     """End `wfpy run` after a Ctrl-C as Python ends after an interrupt: by
     SIGINT, so that a shell or a `make` that runs it stops too (a shell
-    goes on after a child that exited by itself, 130 or not). Its traceback
-    with --verbose, then one line.
+    goes on after a child that exited by itself, 130 or not). What a run
+    that had finished gave (`_print_outputs`), its traceback with --verbose,
+    then one line.
 
-    After a first stop, through Python's own ending (the outputs flushed,
-    `atexit` run): the interrupt is raised again, out of `main()`, with no
-    traceback, and the interpreter ends by SIGINT once it has finalized.
-    A run stopped at once does not wait for its firings' threads: the
-    streams are flushed here and the signal sent at once. Where there is no
-    such ending (Windows), the exit status is 130."""
-    # The run's lines on stdout (a block, unless it is a terminal) before
-    # the stop's on stderr, in a log of both.
-    try:
-        sys.stdout.flush()
-    except (OSError, ValueError):
-        pass
-    if getattr(args, "verbose", False):
-        traceback.print_exception(type(exc), exc, exc.__traceback__, file=sys.stderr)
-    print(line, file=sys.stderr, flush=True)
-    if os.name == "posix" and isinstance(exc, RunStopped) and exc.at_once:
+    After a first stop, through Python's own ending (`atexit` run): the
+    interrupt is raised again, out of `main()`, with no traceback, and the
+    interpreter ends by SIGINT once it has finalized. A run stopped at once
+    does not wait for its firings' threads: the signal is sent at once.
+
+    Neither waits for good for a reader that has stopped reading, on which
+    another thread may be blocked with the stream's lock, a wait in which
+    Python handles no signal: this thread makes no write of its own
+    (`last_writes`), they are waited for `_LAST_WRITES_S` at most after a
+    first stop, and until the stop's end after a stop at once, and another
+    Ctrl-C ends the process meanwhile. Python's own ending flushes the
+    streams, so it is left out where a write was not made: the signal is
+    sent then. Where there is no such ending (Windows), the exit status is
+    130."""
+    _a_further_ctrl_c_ends_the_process()
+    at_once = isinstance(exc, RunStopped) and exc.at_once
+    outputs = exc.outputs if isinstance(exc, RunStopped) and exc.finished else None
+
+    def _print_them() -> None:
+        if outputs is not None:
+            _print_outputs(outputs, viewer_files)
+        # What stdout holds comes before the stop's line, in a log of both.
+        flush_stdout()
+
+    def _say_it() -> None:
+        if getattr(args, "verbose", False):
+            traceback.print_exception(type(exc), exc, exc.__traceback__, file=sys.stderr)
+        print(line, file=sys.stderr, flush=True)
+
+    now = time.monotonic()
+    if at_once and os.name == "posix":
+        by = now + _LAST_WRITES_AT_ONCE_S
+        if isinstance(exc, RunStopped) and exc.ends_by is not None:
+            by = min(by, exc.ends_by)
+        last_writes(
+            _print_them, _say_it, logging.shutdown, each_s=_LAST_WRITE_AT_ONCE_S, by=by
+        )
         _end_by_sigint()
-    _end_as_python_does(again_at_once=True)
+    if last_writes(_print_them, _say_it, each_s=_LAST_WRITE_S, by=now + _LAST_WRITES_S):
+        _end_as_python_does(again_at_once=True)
+    within(LINE_WAIT_S, logging.shutdown)
+    _end_by_sigint()
+
+
+def _a_further_ctrl_c_ends_the_process() -> None:
+    """From a run's stop on: at once, by the same signal, with no traceback
+    of the command's own end."""
+    if os.name == "posix":
+        signal.signal(signal.SIGINT, _end_at_once)
 
 
 def _end_as_python_does(*, again_at_once: bool) -> NoReturn:
@@ -583,9 +636,7 @@ def _end_as_python_does(*, again_at_once: bool) -> NoReturn:
     if os.name != "posix":  # pragma: no cover - Windows is not tested
         sys.exit(130)
     if again_at_once:
-        # Another Ctrl-C while the interpreter ends ends it at once, by the
-        # same signal, with no traceback of the exit's own code.
-        signal.signal(signal.SIGINT, _end_at_once)
+        _a_further_ctrl_c_ends_the_process()
     hook = sys.excepthook
 
     def _quiet(kind: type[BaseException], value: BaseException, tb: Any) -> None:
@@ -597,14 +648,10 @@ def _end_as_python_does(*, again_at_once: bool) -> NoReturn:
 
 
 def _end_by_sigint() -> NoReturn:
-    """End the process by SIGINT now: the streams flushed first, the
+    """End the process by SIGINT now, its streams flushed by the caller: the
     default action of the signal put back."""
-    for stream in (sys.stdout, sys.stderr):
-        try:
-            stream.flush()
-        except Exception:  # noqa: BLE001 - a closed stream; the end goes on
-            pass
-    logging.shutdown()
+    if os.name != "posix":  # pragma: no cover - Windows is not tested
+        os._exit(130)
     signal.signal(signal.SIGINT, signal.SIG_DFL)
     os.kill(os.getpid(), signal.SIGINT)
     # The signal ends the process as it arrives; should it not (blocked by
@@ -912,6 +959,63 @@ def cmd_connectors(args: argparse.Namespace) -> None:
     print(f"user file: {user_file()}" + (f"  workspace file: {workspace_file(root)}" if root else ""))
 
 
+def cmd_engines(args: argparse.Namespace) -> None:
+    """`wfpy engines list|new|check`: what runs the models of a project's
+    ``local`` agents, and the tools of whoever writes one (docs/engines.md)."""
+    import json as _json
+
+    from wfpy import _engine_check, _engine_tools
+    from wfpy.connectors import SettingRefused
+
+    command = args.engines_command
+    sigterm: list[int] = []
+    try:
+        if command == "list":
+            found = _engine_tools.engines(args.workspace)
+            if args.json:
+                print(_json.dumps(_engine_tools.as_json(found), indent=1))
+            else:
+                print("\n".join(_engine_tools.list_said(found, args.workspace)))
+            return
+        if command == "new":
+            print("\n".join(_engine_tools.new(args.name, args.kind, args.dir)))
+            return
+        given = _engine_check.inputs_given(args.input)
+        aim = _engine_check.target(args.engine, args.workspace)
+        checks: list[_engine_check.Check] = []
+        if not args.json:
+            print(f"The engine '{aim.name}': {aim.folder}", flush=True)
+        with _engine_check.ended_by_sigterm() as sigterm:
+            for one in _engine_check.check(
+                aim,
+                model=args.model,
+                host=args.host,
+                real=args.real,
+                given=given,
+                workspace=args.workspace,
+                tell=lambda line: print(f"{'':<12} {line}", file=sys.stderr, flush=True),
+            ):
+                making = checks[-1].kind if checks else ""
+                checks.append(one)
+                if not args.json:
+                    print("\n".join(_engine_check.check_lines(one, making)), flush=True)
+    except KeyboardInterrupt:
+        if sigterm:
+            print("The check was ended by a SIGTERM.", file=sys.stderr)
+            sys.exit(128 + sigterm[0])
+        print("interrupted: the check was stopped", file=sys.stderr)
+        _end_as_python_does(again_at_once=False)
+    except (_engine_check.NotFound, _engine_tools.NotMade, SettingRefused) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        sys.exit(1)
+    if args.json:
+        print(_json.dumps(_engine_check.as_json(aim, checks, args.real), indent=1))
+    else:
+        print("\n".join(["", *_engine_check.end_lines(checks)]))
+    if any(one.outcome == _engine_check.FAILED for one in checks):
+        sys.exit(1)
+
+
 def cmd_models(args: argparse.Namespace) -> None:
     """`wfpy models list|pull`: the generation models and their hosts."""
     import json as _json
@@ -935,19 +1039,33 @@ def cmd_models(args: argparse.Namespace) -> None:
         print(f"Error: {exc}", file=sys.stderr)
         sys.exit(1)
     if args.check:
-        try:
-            for row in tables["models"]:
-                row.update(_model_check(row, args.workspace))
-                # The host's facts become the refusals' plain words.
-                parts = row.pop("refusedAtLoadParts", None)
-                if row.get("refusedAtLoad"):
-                    from wfpy._models_needed import refusals_of
+        from wfpy._generation_progress import Looking
 
-                    row["refusals"] = refusals_of(
-                        {**row, "refusedAtLoadParts": parts or {}}, by_agent=False
-                    )
-            for row in tables["loras"]:
-                row.update(_lora_check(row, args.workspace))
+        # Its hosts start, and their libraries are imported: a check of
+        # seconds says on a terminal what it looks for, on stderr alone.
+        keep_the_streams()
+        looking = Looking(sys.stderr)
+        try:
+            try:
+                for row in tables["models"]:
+                    looking.at("model", str(row["name"]))
+                    row.update(_model_check(row, args.workspace, looking))
+                    # The host's facts become the refusals' plain words.
+                    parts = row.pop("refusedAtLoadParts", None)
+                    if row.get("refusedAtLoad"):
+                        from wfpy._models_needed import refusals_of
+
+                        row["refusals"] = refusals_of(
+                            {**row, "refusedAtLoadParts": parts or {}}, by_agent=False
+                        )
+                for row in tables["loras"]:
+                    looking.at("lora", str(row["name"]))
+                    row.update(_lora_check(row, args.workspace))
+            finally:
+                # Set here too: an interrupt as `close` is entered leaves no
+                # thread that goes on saying it.
+                looking.closed = True
+                looking.close()
         except KeyboardInterrupt:
             print("interrupted: the check was stopped", file=sys.stderr)
             _end_as_python_does(again_at_once=False)
@@ -1011,6 +1129,8 @@ def cmd_models(args: argparse.Namespace) -> None:
             local = Path(str(row["model"])).is_absolute()
             said = (_FOUND_SAID if local else _CHECK_SAID)[row["state"]]
             print(f"{'':<26} {said}" + (f": {row['reason']}" if row["reason"] else ""))
+        for line in row.get("fix") or []:
+            print(f"{'':<26} {line}")
         if isinstance(row.get("unfinished"), dict):
             print(f"{'':<26} {_unfinished_said(row['name'], row['unfinished'])}")
         print(f"{'':<26} {row['file']}")
@@ -1037,6 +1157,7 @@ def _models_needed(args: argparse.Namespace) -> None:
     import json as _json
 
     from wfpy import _models_needed
+    from wfpy._generation_progress import Looking
     from wfpy._model_host_client import REGISTRY
 
     def no_plan(message: str) -> NoReturn:
@@ -1078,13 +1199,25 @@ def _models_needed(args: argparse.Namespace) -> None:
             _models_needed._look_on_the_hub(needed, asked=False)
         # A folder on the disk, and a model whose note of the library's
         # verdict holds, are said without a host.
-        left = _models_needed.look_here(needed, only_held_back=False)
-        if left:
-            # One count of runs for the rest: its hosts are started once,
-            # and end with it (`atexit` closes them after a Ctrl-C).
-            REGISTRY.run_started()
-            _models_needed.ask_hosts(needed, left, sizes=args.sizes, say_line=_on_stderr)
-            REGISTRY.run_finished()
+        # What it looks for is said on a terminal, as a run's check says it,
+        # on stderr alone: stdout is the answer.
+        keep_the_streams()
+        looking = Looking(sys.stderr)
+        try:
+            left = _models_needed.look_here(needed, only_held_back=False, on_entry=looking.entry)
+            if left:
+                # One count of runs for the rest: its hosts are started once,
+                # and end with it (`atexit` closes them after a Ctrl-C).
+                REGISTRY.run_started()
+                _models_needed.ask_hosts(
+                    needed, left, sizes=args.sizes, say_line=_on_stderr, on_entry=looking.entry
+                )
+                REGISTRY.run_finished()
+        finally:
+            # Set here too: an interrupt as `close` is entered leaves no
+            # thread that goes on saying it.
+            looking.closed = True
+            looking.close()
         if not args.sizes:
             _models_needed.hub_not_asked(needed)
     except KeyboardInterrupt:
@@ -1279,16 +1412,15 @@ def _models_hub(args: argparse.Namespace) -> None:
         print(f"interrupted: the {args.models_command} was stopped", file=sys.stderr)
         _end_as_python_does(again_at_once=False)
     except Exception as exc:
-        told = (
-            str(exc)
-            if isinstance(exc, _hub_models.HubQuestionRefused)
-            else told_to_the_person(exc)
-        )
+        own = isinstance(exc, _hub_models.HubQuestionRefused)
+        told = str(exc) if own else told_to_the_person(exc)
         if told is None:
             raise
         # The hub's words in it (an error of the hub's, a file's name) through
-        # the one door of the hub's text to a terminal.
-        print(f"Error: {_hub_models.shown(told, 2000)}", file=sys.stderr)
+        # the one door of the hub's text to a terminal; wfpy's own, a line each.
+        lines = told.split("\n") if own else [told]
+        said_lines = "\n".join(_hub_models.shown(line, 2000) for line in lines)
+        print(f"Error: {said_lines}", file=sys.stderr)
         sys.exit(1)
     if args.json:
         print(_json.dumps(found, indent=1))
@@ -1301,12 +1433,13 @@ def _models_pull(args: argparse.Namespace) -> None:
     """``wfpy models pull``: the lines a person reads, or with
     ``--json-lines`` the lines of JSON a program reads."""
     from wfpy._generation_runtime import pull_lora, pull_model
-    from wfpy._stdio_runtime import end_status_line
+    from wfpy._stdio_runtime import erase_status_line
 
     lora = bool(args.lora) or _is_lora(args.name, args.workspace)
     lines = _PullJson(args.name, "lora" if lora else "model") if args.json_lines else None
-    if lines is not None:
-        keep_the_streams()  # a reader gone stops the pull (`_PullJson.line`)
+    # Its progress is on the terminal's line; a reader of `--json-lines` that
+    # goes stops the pull (`_PullJson.line`).
+    keep_the_streams()
     progress = lines.event if lines is not None else None
     # The cache and model a download names: what its stop kept is read there.
     where: dict[str, Any] = {}
@@ -1323,7 +1456,7 @@ def _models_pull(args: argparse.Namespace) -> None:
             )
 
     def failed(code: str, message: str, status: int) -> NoReturn:
-        end_status_line()
+        erase_status_line()
         if lines is not None:
             lines.failed(code, message)
         else:
@@ -1383,7 +1516,7 @@ def _models_pull(args: argparse.Namespace) -> None:
                 watch=watch,
             )
     except KeyboardInterrupt:
-        end_status_line()
+        erase_status_line()
         kept = _kept_on_disk(where)
         if lines is not None:
             lines.stopped(kept)
@@ -1544,11 +1677,12 @@ def _placed_checked(table: Any, workspace: str) -> dict[str, Any]:
         REGISTRY.run_finished()
 
 
-def _model_check(row: dict[str, Any], workspace: str) -> dict[str, Any]:
+def _model_check(row: dict[str, Any], workspace: str, looking: Any) -> dict[str, Any]:
     """Whether a model of `wfpy models list --check` would load: its host
     looks into its cache and runs the check a load runs on what it finds
     (safetensors only, no code of the model's own). ``state`` is a key of
-    ``_CHECK_SAID``; ``ready`` whether a run would load it."""
+    ``_CHECK_SAID``; ``ready`` whether a run would load it. ``looking`` says
+    which model it is at, but for a check that says its own lines."""
     from wfpy._generation_runtime import pull_model
     from wfpy._models_needed import asked
 
@@ -1570,6 +1704,7 @@ def _model_check(row: dict[str, Any], workspace: str) -> dict[str, Any]:
         host = connectors.load_hosts(workspace).get(str(row["host"]))
         found = on_disk(table, host.env if host is not None else ())
         if found is not None and found.pop("placed", 0):
+            looking.entry(None)
             found.update(_placed_checked(table, workspace))
         return found or said("ready", str(nothing_to_pull(table)), True)
     from wfpy._model_host import folder_refusals
@@ -2195,6 +2330,77 @@ def main() -> None:
     connectors_parser.add_argument("--workspace", default=".", help="A path inside the workspace (default: .)")
     connectors_parser.add_argument("--json", action="store_true", help="One JSON list instead of a table")
     connectors_parser.set_defaults(func=cmd_connectors)
+
+    # ── engines ──
+    engines_parser = subparsers.add_parser(
+        "engines",
+        help="List the engines that run a project's models, start a new one, or check one",
+    )
+    engines_sub = engines_parser.add_subparsers(dest="engines_command", required=True)
+    engines_list = engines_sub.add_parser(
+        "list",
+        help="The engines a project can use: what each makes, from what, and where it is",
+    )
+    engines_list.add_argument(
+        "--workspace", default=".", help="A path inside the workspace (default: .)"
+    )
+    engines_list.add_argument(
+        "--json", action="store_true", help="One JSON object instead of lines"
+    )
+    engines_new = engines_sub.add_parser(
+        "new",
+        help="Write a first engine that works, to change into yours, and say how to use it",
+    )
+    engines_new.add_argument("name", help="Its name, as a model's table will give it")
+    engines_new.add_argument(
+        "--kind",
+        choices=["image", "video", "audio"],
+        default="audio",
+        help="What it makes (default: audio)",
+    )
+    engines_new.add_argument(
+        "--dir", default="engines", help="The folder its own folder goes in (default: engines)"
+    )
+    engines_check = engines_sub.add_parser(
+        "check",
+        help="Test an engine: its two files, and with --real its model too",
+        description="Test an engine: every mistake of its engine.toml with its line, and "
+        "whether its code loads. With --real, the model is loaded and makes a few small "
+        "files. wfpy downloads nothing for it. The exit status is 1 where a check failed.",
+    )
+    engines_check.add_argument(
+        "engine",
+        metavar="NAME or FOLDER",
+        help="The engine: its name in this project, or its folder",
+    )
+    engines_check.add_argument(
+        "--real", action="store_true", help="Load the model, and make a few small files with it"
+    )
+    engines_check.add_argument(
+        "--model",
+        default=None,
+        help="With --real: which model, a [models.*] table or a model the engine lists",
+    )
+    engines_check.add_argument(
+        "--host",
+        default=None,
+        help="The [hosts.*] table to run it on (default: the model's own)",
+    )
+    engines_check.add_argument(
+        "--input",
+        action="append",
+        default=[],
+        metavar="ROLE=FILE",
+        help="With --real: a file of yours in place of the one the check makes, video=, sound=, "
+        "reference= or mask= (can be repeated)",
+    )
+    engines_check.add_argument(
+        "--workspace", default=".", help="A path inside the workspace (default: .)"
+    )
+    engines_check.add_argument(
+        "--json", action="store_true", help="One JSON object instead of lines"
+    )
+    engines_parser.set_defaults(func=cmd_engines)
 
     # ── models ──
     models_parser = subparsers.add_parser(

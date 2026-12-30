@@ -25,7 +25,7 @@ from pathlib import Path
 from typing import Any, cast
 
 from wfpy._drawable_source import drawable_source, fault_owner, owner_of
-from wfpy._graph_export import export_graph_json
+from wfpy._graph_export import export_graph_json, name_ports, names_on_both_sides, port_id
 from wfpy._project_index import ProjectIndex, _decorator_name, declared_as, declared_ports
 from wfpy._source_bytes import SourceError
 from wfpy._source_bytes import source_text as read_source_text
@@ -47,7 +47,7 @@ _RUNTIME_KIND = {
 _KIND_FLAGS = {"viewer": "viewer", "source": "external", "streamblocks": "external"}
 _SCOPE_KINDS = {"then": "if-then", "else": "if-else", "body": "loop-body"}
 # The codes of a node's diagnostics the static reading gives, copied into its meta.
-_NODE_CODES = ("name_withheld", "block_not_read", "type_not_read")
+_NODE_CODES = ("name_withheld", "block_not_read", "type_not_read", "port_name_shared")
 
 
 class _Shown:
@@ -79,10 +79,12 @@ class _Port:
 
 class _Meta:
     """A node that is no `TaskMeta`: the exporter writes it without ports,
-    and they are added from the source after."""
+    and they are added from the source after. ``both_sides`` are the names
+    it has on both sides, which the ids of its edges' ends need."""
 
-    def __init__(self, kind: str) -> None:
+    def __init__(self, kind: str, both_sides: frozenset[str]) -> None:
         self.kind = kind
+        self.both_sides = both_sides
 
 
 def static_graph_document(
@@ -191,6 +193,8 @@ def _class_workflow_payload(
             if port.get("line"):
                 entry["location"] = {"file": file_path, "line": port["line"]}
             node_id = f"{'wf:input' if kind == 'wf-input' else 'wf:output'}:{name}"
+            if any(drawn["id"] == node_id for drawn in nodes):
+                continue  # two ports of one name: a class the runtime refuses
             nodes.append(
                 {
                     "id": node_id,
@@ -555,11 +559,12 @@ def _document(
             port = ports[0] if ports else {}
             names = graph.input_names if kind == "wf-input" else graph.output_names
             names[label] = _Shown(str(port.get("type", "any")))
+            side = "in" if kind == "wf-input" else "out"
             if isinstance(port.get("ext"), str) and port["ext"]:
-                graph.port_exts[label] = port["ext"]
+                graph.port_exts[side, label] = port["ext"]
             place = _place(port.get("location"), file_path)
             if place:
-                graph.port_sources.setdefault(label, place)
+                graph.port_sources.setdefault((side, label), place)
             doc_ids[position] = name
             continue
         written_in = str(node.get("scope", "scope:root"))
@@ -608,11 +613,14 @@ def _document(
         binding = _Bound(
             line if isinstance(line, int) else 0,
             instance,
-            {_attr(port): str(port.get("name", _attr(port))) for port in ports},
+            _names_in_ids(name, ports),
         )
         bound.setdefault(name, []).append(binding)
         actor = ActorRecord(
-            instance_name=key, instance=instance, meta=_Meta(runtime_kind), scope_id=scope
+            instance_name=key,
+            instance=instance,
+            meta=_Meta(runtime_kind, names_on_both_sides(ports)),
+            scope_id=scope,
         )
         # `graph.actors` in the runtime's order: the order the body makes
         # the nodes, whatever they are named (`rename_actor_instance` keeps
@@ -682,9 +690,16 @@ def _document(
             continue
         drawn = written[str(doc_ids[position])]
         runtime_kind, defined_at, directions = declared[position]
+        owner = str(node.get("id"))
         drawn["ports"] = [
-            _port(drawn["id"], port, file_path, directions) for port in node.get("ports") or []
+            _port(owner, port, file_path, directions) for port in node.get("ports") or []
         ]
+        both = name_ports(drawn["id"], drawn["ports"])
+        names = _names_in_ids(owner, node.get("ports") or [])
+        for port, entry in zip(node.get("ports") or [], drawn["ports"]):
+            shown = names[_attr(owner, port)]
+            if shown != entry["name"]:
+                entry["id"] = port_id(drawn["id"], shown, "", both)
         meta: dict[str, Any] = {"taskKind": runtime_kind}
         if runtime_kind in _KIND_FLAGS:
             meta[_KIND_FLAGS[runtime_kind]] = True
@@ -721,9 +736,31 @@ def _document(
             meta["diagnostics"] = [*(meta.get("diagnostics") or []), *said]
         if isinstance(flags, dict) and flags.get("isErrored"):
             meta["isErrored"] = True
-            meta["errorMessage"] = f"SyntaxError: {flags.get('errorMessage', '')}"
+            fault = str(flags.get("errorMessage", ""))
+            refused = any(
+                d["code"] == "port_name_shared" and d.get("message") == fault for d in said
+            )
+            meta["errorMessage"] = fault if refused else f"SyntaxError: {fault}"
         drawn["meta"] = meta
     return document, doc_ids
+
+
+def _names_in_ids(owner: str, ports: list[dict[str, Any]]) -> dict[str, str]:
+    """What the id of each port of node `owner` of the payload names it by,
+    by its attribute: its name, as in the runtime's graph, and where two
+    ports of one side have one name, a class the runtime refuses, the name
+    and the attribute, so that each is drawn with its own edges."""
+    words = [_attr(owner, port) for port in ports]
+    named = [(str(p.get("direction")), str(p.get("name", word))) for p, word in zip(ports, words)]
+    taken = {name for _side, name in named}
+    ids: dict[str, str] = {}
+    for word, (side, name) in zip(words, named):
+        shown = name
+        if named.count((side, name)) > 1:
+            while shown in taken:  # `X.A`, unless a port has that name
+                shown += f".{word}"
+        ids[word] = shown
+    return ids
 
 
 class _Bound:
@@ -746,9 +783,12 @@ def _bound_at(bindings: list[_Bound], line: Any) -> _Bound:
     return bindings[-1]
 
 
-def _attr(port: dict[str, Any]) -> str:
-    """What a connection writes after the dot for a port of the payload."""
-    return str(port.get("id", "")).rsplit(":p:", 1)[-1] or str(port.get("name", ""))
+def _attr(owner: str, port: dict[str, Any]) -> str:
+    """What a connection writes after the dot for a port of node `owner` of
+    the payload (`rewrite.port_word`)."""
+    from wfpy.rewrite import port_word
+
+    return port_word(owner, port)
 
 
 def _add_errors_elsewhere(errors: list[dict[str, Any]], payload: dict[str, Any]) -> None:
@@ -773,12 +813,15 @@ def _add_errors_elsewhere(errors: list[dict[str, Any]], payload: dict[str, Any])
             )
             continue
         place = (_resolved(str(location.get("file", ""))), location.get("line"))
-        if place in seen:
+        message = str(error.get("message", ""))
+        refused = error.get("code") == "port_name_shared"
+        # What importing the file raised may be this refusal, at the class.
+        if place in seen or (refused and any(message in str(e["message"]) for e in errors)):
             continue
         seen.add(place)
         errors.append(
             {
-                "message": f"SyntaxError: {error.get('message', '')}",
+                "message": message if refused else f"SyntaxError: {message}",
                 "file": str(location.get("file", "")),
                 "line": location.get("line"),
                 "column": location.get("column"),
@@ -802,15 +845,15 @@ def _control_kind(ports: list[dict[str, Any]]) -> str:
 
 
 def _port(
-    node_id: str, port: dict[str, Any], file_path: str, directions: dict[str, str]
+    owner: str, port: dict[str, Any], file_path: str, directions: dict[str, str]
 ) -> dict[str, Any]:
     # The runtime names a port by the name it is declared with
     # (`Port[T](name="...")`), else by its attribute, and gives the direction
     # as it is written: `inout` for one that is not.
-    attr = _attr(port)
+    attr = _attr(owner, port)
     name = str(port.get("name", attr))
     entry: dict[str, Any] = {
-        "id": f"port:{node_id}:{name}",
+        "id": "",  # `name_ports` gives it
         "name": name,
         "direction": directions.get(attr) or port.get("direction", "in"),
         "type": port.get("type", "any"),

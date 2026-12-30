@@ -1129,8 +1129,10 @@ def _inherit_plan_config(parent: FifoPlan, child: FifoPlan) -> None:
             _inherit_plan_config(child, ra.sub_plan)
 
 
-def _declared_port_sources(wf_def: WorkflowDef) -> dict[str, dict[str, Any]]:
-    """Where each declared workflow port is written, for "go to source".
+def _declared_port_sources(wf_def: WorkflowDef) -> dict[tuple[str, str], dict[str, Any]]:
+    """Where each declared workflow port is written, for "go to source", by
+    its side (``in``, ``out``) and its name, which an input and an output may
+    share.
 
     A function workflow declares its ports as the keys of
     ``@workflow(inputs={...}, outputs={...})``, located by parsing the
@@ -1141,10 +1143,17 @@ def _declared_port_sources(wf_def: WorkflowDef) -> dict[str, dict[str, Any]]:
     import inspect
     import textwrap
 
-    sources: dict[str, dict[str, Any]] = {}
-    for attr, pd in (wf_def.ports or {}).items():
-        if pd.source_file and pd.source_line:
-            sources[pd.name or attr] = {"file": pd.source_file, "line": pd.source_line}
+    sources: dict[tuple[str, str], dict[str, Any]] = {}
+    written = [
+        (pd, pd.name or attr, {"file": pd.source_file, "line": pd.source_line})
+        for attr, pd in (wf_def.ports or {}).items()
+        if pd.source_file and pd.source_line
+    ]
+    for pd, name, place in written:
+        sources.setdefault((pd.direction, name), place)
+    for _pd, name, place in written:
+        for side in ("in", "out"):
+            sources.setdefault((side, name), place)
 
     target = wf_def.builder_fn or wf_def.cls
     if target is None:
@@ -1163,11 +1172,14 @@ def _declared_port_sources(wf_def: WorkflowDef) -> dict[str, dict[str, Any]]:
         for keyword in decorator.keywords:
             if keyword.arg not in ("inputs", "outputs") or not isinstance(keyword.value, ast.Dict):
                 continue
+            side = "in" if keyword.arg == "inputs" else "out"
             for key in keyword.value.keys:
                 if isinstance(key, ast.Constant) and isinstance(key.value, str):
-                    sources.setdefault(key.value, {"file": file, "line": start + key.lineno - 1})
-    for name in (*wf_def.input_names, *wf_def.output_names):
-        sources.setdefault(name, {"file": file, "line": start})
+                    place = {"file": file, "line": start + key.lineno - 1}
+                    sources.setdefault((side, key.value), place)
+    for side, names in (("in", wf_def.input_names), ("out", wf_def.output_names)):
+        for name in names:
+            sources.setdefault((side, name), {"file": file, "line": start})
     return sources
 
 
@@ -4377,6 +4389,7 @@ def run(
         error_message = str(exc).strip() or type(exc).__name__
         error_info: dict[str, Any] = {
             "message": error_message,
+            **_run_finalization.engine_code_of(exc),
         }
         # Where it failed: the failing firing's own instance path, under every
         # nested workflow it is in (an IDE goes there from the root). Without
@@ -4409,6 +4422,7 @@ def run(
             error_info["cause"] = {
                 "type": type(cause).__name__,
                 "message": str(cause).strip() or type(cause).__name__,
+                **_run_finalization.engine_code_of(cause),
             }
             cause_path = failed_instance_path(cause)
             if cause_path:

@@ -28,7 +28,8 @@ import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from wfpy._stdio_runtime import end_status_line, say, status_line
+from wfpy._generation_progress import PROGRESS_LINE_S, Progress
+from wfpy._stdio_runtime import remove_status_line, say, status_line
 from wfpy.connectors import HUB_ID, SettingRefused, Told
 
 if TYPE_CHECKING:
@@ -1552,7 +1553,7 @@ def load_request(
             "kind": medium,
             "table": _table_in_force(table, revision, variant),
             "asks": [ask.said() for ask in asks or []],
-            **_listed_download(table, download),
+            **_download_said(table, resolved.host, download),
             "residency": resolved.residency,
         }
     return {
@@ -1570,8 +1571,7 @@ def load_request(
         "kind": medium,
         "offload": table.offload,
         "vaeTiling": table.vae_tiling,
-        "download": download,
-        "tokenEnv": table.token_env,
+        **_download_said(table, resolved.host, download),
         "residency": resolved.residency,
     }
 
@@ -1585,14 +1585,15 @@ def listed_files(table: ModelTable) -> dict[str, Any]:
     return files
 
 
-def _listed_download(table: ModelTable, download: bool) -> dict[str, Any]:
-    """What a request for a model of an engine of a folder says of its
-    download: whether it may be made, the variable of the token and the one
-    server the token is for. A token that may not go there is not named, and
+def _download_said(table: ModelTable | LoraTable, host: Any, download: bool) -> dict[str, Any]:
+    """What every request that may download says of it: whether it may, the
+    variable of the token and, for the files an engine lists, the one server
+    the token is for. A token that may not go there is not named, and
     nothing is downloaded without it (`token_fault`)."""
-    if token_fault(table):
+    if token_fault(table, host):
         return {"download": False, "tokenEnv": None}
-    origin = table.runs_on.data["token_origin"] if table.runs_on is not None else None
+    engine = getattr(table, "runs_on", None)
+    origin = engine.data["token_origin"] if engine is not None else None
     return {
         "download": download,
         "tokenEnv": table.token_env,
@@ -1608,38 +1609,54 @@ def fetch_fault(table: ModelTable, env: Any) -> list[str]:
     from wfpy._model_host import no_network_said
 
     offline = no_network_said({**os.environ, **dict(env)})
-    fault = token_fault(table) or ([offline] if offline else [])
+    # The engine says the server of its files, not its host (`token_fault`).
+    fault = token_fault(table, None) or ([offline] if offline else [])
     if not fault and (store := _store_of(table, env)).looks_shut():
         fault = [store.shut_said()]
     return fault
 
 
-def token_fault(table: ModelTable) -> list[str]:
-    """Why the token a table's ``token_env`` names is not sent to the server
-    its engine names (``token_origin``), and what to do, a line each; [] where
-    it may go. Both are the user's to say (``connectors.UsersFile``): which of
-    their variables is sent, in their own file, and who gets it, by an engine
-    they installed or whose folder their own file names. A project's file can
-    name any variable of the person's, and a project's engine any server."""
+def token_fault(table: ModelTable | LoraTable, host: Any) -> list[str]:
+    """Why the token a table's ``token_env`` names is not sent, and what to
+    do, a line each; [] where it may go. Which of the user's variables is
+    sent, and who gets it, are theirs to say (``connectors.UsersFile``): a
+    project's file can name any variable of theirs, and any server. For the
+    files an engine lists, the server is the engine's (``token_origin``), and
+    theirs where they installed it or their own file names its folder. For the
+    hub's it is the hub, at the address ``host`` gives it (`hub_address`), and
+    a project may name one thing, the hub's own variable for the hub's own
+    address, as ``http-media`` sends a provider its own key
+    (``_http_media_runtime.key_fault``)."""
     from wfpy import connectors
 
-    engine, users = table.runs_on, table.users
-    if engine is None or users is None or not table.token_env:
+    engine, users = getattr(table, "runs_on", None), table.users
+    if users is None or not table.token_env:
         return []
     named = users.gave(table.token_env_file)
-    known = engine.source not in ("project", "user") or users.names_engine(engine.folder)
+    if engine is not None:
+        server = engine.data["token_origin"]
+        known = engine.source not in ("project", "user") or users.names_engine(engine.folder)
+    else:
+        named = named or table.token_env in connectors.HUB_TOKENS
+        server = hub_address(host) or connectors.HUB
+        known = server == connectors.HUB or users.names_hub(host.name, server)
     if named and known:
         return []
     said = f"wfpy sent your token ({table.token_env}) to no one, and downloaded nothing."
     wanted: list[tuple[str, str, str]] = []
-    if str(users.path) != table.token_env_file:
+    if not named and str(users.path) != table.token_env_file:
         said += (
             f" This project names that variable, in {_home_path(Path(str(table.token_env_file)))}, "
-            f"to be sent to {engine.data['token_origin']}, and only your own settings may say "
+            f"to be sent to {json.dumps(server)[1:-1]}, and only your own settings may say "
             "which of your variables is sent."
         )
-        wanted.append(("models", table.name, f'token_env = "{table.token_env}"'))
-    if not known:
+        kind = "loras" if isinstance(table, connectors.LoraTable) else "models"
+        wanted.append((kind, table.name, f'token_env = "{table.token_env}"'))
+    if engine is None and not known:
+        why, line = server_said(host, server)
+        said += why
+        wanted.append(line)
+    elif engine is not None and not known:
         said += (
             f" The engine '{engine.name}' says which server gets it, and "
             + ("your settings name its folder by a link in this project, which the project can "
@@ -1649,6 +1666,39 @@ def token_fault(table: ModelTable) -> list[str]:
         )  # fmt: skip
         path = json.dumps(engine.folder, ensure_ascii=False)
         wanted.append(("engines", engine.name, f"path = {path}"))
+    return [said, *_own_lines(users, wanted)]
+
+
+def hub_address(host: Any) -> str | None:
+    """The other address a host's table gives the hub (``HF_ENDPOINT``), or
+    None. One of the process's own environment is the person's already."""
+    from wfpy import connectors
+
+    for name, value in host.env:
+        # In any case of letters: a child process on Windows reads them so.
+        if name.upper() == "HF_ENDPOINT" and value.rstrip("/") != connectors.HUB:
+            return str(value)
+    return None
+
+
+def server_said(host: Any, address: str) -> tuple[str, tuple[str, str, str]]:
+    """Why no token goes to the address a project gives the hub, and the
+    setting of the person's own file that lets it (`_own_lines`)."""
+    # A project's text on its way to a terminal: escaped.
+    said, name = json.dumps(address), json.dumps(host.name)[1:-1]
+    return (
+        f" This project sends what it asks of Hugging Face to {said[1:-1]}, and only your own "
+        "settings may say which server gets your token. What they say counts for every project "
+        f"that uses the host '{name}'.",
+        ("hosts", host.name, f"HF_ENDPOINT = {said}"),
+    )
+
+
+def _own_lines(users: Any, wanted: list[tuple[str, str, str]]) -> list[str]:
+    """What to write in the person's own file, a line each: ``wanted`` is
+    each kind of table, its name and its line (a host's, one of its ``env``)."""
+    from wfpy import connectors
+
     file, fix = _home_path(users.path), []
     if users.inside:
         fix.append(
@@ -1659,14 +1709,19 @@ def token_fault(table: ModelTable) -> list[str]:
     new: list[str] = []
     for kind, name, line in wanted:
         head = f"[{kind}.{name if _BARE_KEY.fullmatch(name) else json.dumps(name)}]"
-        if name in connectors._read_kind(users.path, kind):
+        there = connectors._read_kind(users.path, kind).get(name)
+        if kind == "hosts" and not (there and "env" in there):
+            line = f"env = {{ {line} }}"
+        elif kind == "hosts":
+            head = f"{head}, in its env,"
+        if there is not None:
             fix += [f"If you trust this, set this line in the table {head} of {file}:", f"  {line}"]
         else:
             new += [f"  {head}", f"  {line}"]
     if new:
         count = {2: "two", 4: "four"}[len(new)]
         fix += [f"If you trust this, add these {count} lines to {file}:", *new]
-    return [said, *fix]
+    return fix
 
 
 class LocalModels:
@@ -1806,7 +1861,14 @@ class LocalModels:
         if texts:
             raise connectors.Refusal("\n".join(texts))
 
-    def say_once(self, host: Any, generations: Any, prefix: str, timeout_s: float) -> None:
+    def say_once(
+        self,
+        host: Any,
+        generations: Any,
+        prefix: str,
+        timeout_s: float,
+        progress: Progress | None = None,
+    ) -> None:
         """Ask ``host`` what the run's models of it take, and print it, the
         first time a firing of the run reaches the host; a firing that comes
         while it is asked waits for it, within the estimate's own bound."""
@@ -1826,6 +1888,8 @@ class LocalModels:
             say(f"{prefix} not in the estimate of the run's local models: {line}")
         if latch is None:
             return
+        if progress is not None and not latch.is_set():
+            progress.starting("look")
         if not first:
             # Its load comes after the estimate, as the run says it does.
             latch.wait(timeout_s + host.spec.cancel_grace_s)
@@ -1837,8 +1901,12 @@ class LocalModels:
             except ModelHostInterrupted:
                 raise
             except Exception as exc:  # noqa: BLE001 - one line of a log: the load says the rest
+                if progress is not None:
+                    progress.quiet()
                 say(f"{prefix} no estimate of the run's local models: {exc}")
                 return
+            if progress is not None:
+                progress.quiet()
             for line in estimate_lines(reply, host.spec, {k: r for k, (_l, r) in models.items()}):
                 say(f"{prefix} {line}")
         finally:
@@ -2033,6 +2101,8 @@ def invoke_generation(
     outputs: list[dict[str, Any]] = []
     table: ModelTable | None = None
     revision: Any = None
+    progress: Progress | None = None
+    loras: list[tuple[LoraTable, float]] = []
     try:
         payload = json.loads(payload_text)
         instance = str(plan_options.get("_wf_instance_path") or payload.get("instance") or "")
@@ -2091,7 +2161,13 @@ def invoke_generation(
         from wfpy._model_host_client import REGISTRY, generate
 
         generations = plan_options.get("_wf_generations")
-        host, started = REGISTRY.host_for(resolved.host, generations)
+        progress = stages = Progress(
+            instance, name, plan_options.get("_wf_event_publish"), generations
+        )
+        host, started = REGISTRY.host_for(
+            resolved.host, generations, on_wait=lambda: stages.starting("host")
+        )
+        progress.quiet()
         debug_meta["host"] = {
             "name": host.spec.name,
             "python": host.spec.python,
@@ -2112,7 +2188,8 @@ def invoke_generation(
         local = plan_options.get("_wf_local_models")
         if isinstance(local, LocalModels):
             # Once per host in the run, before its first load.
-            local.say_once(host, generations, "[wfpy][agent]", float(spec.timeout_ms) / 1000.0)
+            timeout_s = float(spec.timeout_ms) / 1000.0
+            local.say_once(host, generations, "[wfpy][agent]", timeout_s, progress)
         if loras:
             # The load makes sure each LoRA's file is in the host's cache, with
             # the permission to download it that a model has; the generation
@@ -2124,8 +2201,7 @@ def invoke_generation(
                     "model": _lora_id(lora),
                     "revision": lora.revision,
                     "weightName": lora.weight_name,
-                    "download": bool(lora.download or allowed),
-                    "tokenEnv": lora.token_env,
+                    **_download_said(lora, resolved.host, bool(lora.download or allowed)),
                 }
                 for lora, _ in loras
             ]
@@ -2154,7 +2230,6 @@ def invoke_generation(
                 }
                 for lora, weight in loras
             ]
-        publish = plan_options.get("_wf_event_publish")
 
         def on_event(event: dict[str, Any]) -> None:
             kind = event.get("event")
@@ -2168,9 +2243,7 @@ def invoke_generation(
                 else:
                     what = f"the device of host '{host.spec.name}'"
                 say(f"[wfpy][agent] {instance} waiting for {what} ({held})")
-            if callable(publish):
-                fields = {k: v for k, v in event.items() if k not in ("id", "event")}
-                publish({"type": f"agent.generation.{kind}", **fields})
+            stages.event(event)
 
         timeout_s = float(spec.timeout_ms) / 1000.0
         said = _DownloadLines(
@@ -2181,13 +2254,12 @@ def invoke_generation(
             said.event(event)
             if event.get("event") == "waiting" and event.get("for") == "room":
                 say(f"[wfpy][agent] {instance} {_room_line(event, host.spec.name)}")
-            # A load's wait for room is said in the stream too: a firing that
+            # Each stage of a load is said in the stream too: a firing that
             # waits for another model's generation is not one that hangs.
-            if callable(publish) and event.get("event") in ("downloading", "downloaded", "waiting"):
-                fields = {k: v for k, v in event.items() if k not in ("id", "event")}
-                publish({"type": f"agent.generation.{event['event']}", **fields})
+            stages.load_event(event)
 
         def on_loaded(loaded: dict[str, Any]) -> None:
+            stages.loaded(loaded)
             for out in loaded.get("leftOut") or []:
                 say(f"[wfpy][agent] {instance}: {_left_out(out, name)}")
             for ended in loaded.get("endedEmpty") or []:
@@ -2223,17 +2295,22 @@ def invoke_generation(
             again = "again" if times == 1 else f"again ({times} times)"
             say(f"[wfpy][agent] {instance}: {said}; loading it {again}")
 
-        loaded, reply = generate(
-            host,
-            load,
-            request,
-            timeout_s=timeout_s,
-            on_event=on_event,
-            on_loaded=on_loaded,
-            generations=generations,
-            on_load_event=on_load_event,
-            on_released=on_released,
-        )
+        try:
+            loaded, reply = generate(
+                host,
+                load,
+                request,
+                timeout_s=timeout_s,
+                on_event=on_event,
+                on_loaded=on_loaded,
+                generations=generations,
+                on_load_event=on_load_event,
+                on_released=on_released,
+            )
+        finally:
+            said.close()
+        # The lines of what it made take the place of the line of its steps.
+        progress.close()
         load_ms = int(loaded.get("loadMs") or 0)
         # A LoRA loaded by this firing, before what the firing made: its load
         # is its own time, not the call's.
@@ -2252,8 +2329,8 @@ def invoke_generation(
                 frames = _video_figures(item, asked, reply.get("framesRule"))
             # A video's each port is a call of its own, with its own time.
             took = item.get("ms", reply.get("inferenceMs", 0))
-            if table.runs_on is not None and not {"width", "seconds"} & set(item):
-                # An engine that said nothing of what it wrote.
+            if table.runs_on is not None and _SAID_FIRST[medium] not in item:
+                # An engine that did not say what it wrote.
                 made = _size(item.get("sizeBytes"))
             elif medium == "audio":
                 made = _sound_figures(item)
@@ -2268,7 +2345,9 @@ def invoke_generation(
             waitMs=reply.get("waitMs"),
             inferenceMs=reply.get("inferenceMs"),
             steps=reply.get("steps"),
-            outputs=list(written.values()),
+            outputs=[
+                _with_its_length(item) if medium == "video" else item for item in written.values()
+            ],
         )
         for field in (
             "pipeline", "weightsMb", "device", "dtype", "dtypeParts", "offload", "packages"
@@ -2341,17 +2420,21 @@ def invoke_generation(
             source = plan_options.get("source_path")
             lora = getattr(exc, "lora", None)
             if lora:
-                error = _lora_not_cached(exc, instance, str(lora), host_name, source)
+                error = _lora_not_cached(exc, instance, str(lora), resolved.host, source)
             else:
-                error = _not_cached(exc, instance, table, revision, host_name, source)
+                error = _not_cached(exc, instance, table, revision, resolved.host, source)
             return "", [], error, debug_meta
-        return "", [], _with_context(exc, instance, name, host_name), debug_meta
+        return "", [], _with_context(exc, instance, table, revision, loras, host_name), debug_meta
     except BaseException:
         # An interrupt raised in this thread (a firing of a control body runs
         # on the scheduler's): the generation was ended as above, and the
         # interrupt goes on to the run.
         _remove_outputs(outputs)
         raise
+    finally:
+        if progress is not None:
+            progress.closed = True  # an interrupt may keep this from `close`
+            progress.close()
 
 
 #: What the runner reads of an agent's reply by these names (a chat model's
@@ -2415,8 +2498,67 @@ def cancelled_by_an_interrupt(error: BaseException) -> bool:
     )
 
 
-def _with_context(exc: Exception, instance: str, model: str, host: str) -> Exception:
-    """The same error, saying which agent, model and host it is of."""
+def _reason_first(
+    text: str,
+    instance: str,
+    table: ModelTable,
+    revision: Any,
+    loras: list[tuple[LoraTable, float]],
+    host: str,
+    released: bool,
+) -> str:
+    """What a person reads of a host's error: the agent, the reason, which
+    engine, model and host it was, and what wfpy did about it. The reason is
+    first because a row and a notification of an IDE show the first 65
+    characters or so. The one place these are put in order: what a message
+    has before its reason (the engine's failure, the repository of the model
+    or of a LoRA, the host with its interpreter) is said behind it.
+
+    An IDE reads some of the reasons by their words (a package the host
+    lacks, a model that is not here, a gated one), so they go through whole."""
+    from wfpy._model_host import _lora_label, _model_label
+
+    model, on, reason = f"the model '{table.name}'", f"the host '{host}'", text.strip()
+    its_label = _model_label({"model": _model_id(table), "revision": revision})
+    failed = f"the engine '{table.engine}' failed: "
+    its_host = re.compile(rf"host '{re.escape(host)}'( \([^()]*\))?: ")
+    while True:
+        said = its_host.match(reason)
+        if said is not None:
+            on += said.group(1) or ""
+            reason = reason[said.end() :]
+        elif reason.startswith(f"{its_label}: "):
+            model += f" ({its_label})" if its_label != table.name else ""
+            reason = reason[len(its_label) + 2 :]
+        elif reason.startswith(failed):
+            reason = reason[len(failed) :]
+        else:
+            break
+    for lora, _ in loras:
+        its_label = _lora_label(
+            {"model": _lora_id(lora), "revision": lora.revision, "weightName": lora.weight_name}
+        )
+        if reason.startswith(f"{its_label}: "):
+            model += f" and the LoRA '{lora.name}' ({its_label})"
+            reason = reason[len(its_label) + 2 :]
+            break
+    which = f"This was the engine '{table.engine}' with {model}, on {on}."
+    if released:
+        which += " The model was unloaded, and loads again at its next use."
+    if "\n" in reason:  # its last line may be a command, or the end of a log
+        return f"{instance}: {reason}\n  {which}"
+    return f"{instance}: {reason}{'' if reason.endswith(('.', '!', '?')) else '.'} {which}"
+
+
+def _with_context(
+    exc: Exception,
+    instance: str,
+    table: ModelTable | None,
+    revision: Any,
+    loras: list[tuple[LoraTable, float]],
+    host: str,
+) -> Exception:
+    """The same error, in the words a person reads (`_reason_first`)."""
     from wfpy._model_host_client import (
         ModelHostDied,
         ModelHostError,
@@ -2425,28 +2567,24 @@ def _with_context(exc: Exception, instance: str, model: str, host: str) -> Excep
         ModelHostTimeout,
     )
 
-    where = f"{instance}: model '{model}'" + (f" on host '{host}'" if host else "")
+    hosts = (ModelHostTimeout, ModelHostDied, ModelHostStartError, ModelHostInterrupted)
+    if table is None or not isinstance(exc, (ModelHostError, *hosts)):
+        return exc
+    released = isinstance(exc, ModelHostError) and exc.released
+    said = _reason_first(str(exc), instance, table, revision, loras, host, released)
     if isinstance(exc, ModelHostError):
         error: Exception = ModelHostError(
-            exc.code, f"{where}: {exc}", lora=exc.lora, where=exc.where
-        )
-    elif isinstance(exc, (ModelHostTimeout, ModelHostDied, ModelHostStartError)):
-        error = type(exc)(f"{where}: {exc}")
-    elif isinstance(exc, ModelHostInterrupted):
-        error = ModelHostInterrupted(f"{where}: {exc}")
+            exc.code, said, lora=exc.lora, where=exc.where, released=released,
+            engine_code=exc.engine_code,
+        )  # fmt: skip
     else:
-        return exc
+        error = type(exc)(said)
     error.__cause__ = exc
     return error
 
 
 # ── Downloads: what a run says of them, and `wfpy models` ─────────────────
 
-#: How often a download that goes on says how far it is where its lines are
-#: not a terminal (a run's log, a pipe); on a terminal, one line rewritten in
-#: place at each of its events (``agent.generation.downloading``), one a
-#: second.
-PROGRESS_LINE_S = 10.0
 #: What a progress line's figure is where the hub could not say what it
 #: would fetch (a huggingface_hub without ``dry_run``): the bytes of the
 #: repository's files on disk (``_model_host._blob_bytes``). The hub's Xet
@@ -2563,7 +2701,8 @@ def download_end_said(event: dict[str, Any]) -> str:
 class _DownloadLines:
     """The lines a download writes: one before it starts, naming the model
     and the host, one with what it will fetch once the hub has said, how far
-    it is (on a terminal one line rewritten in place at each event, else a
+    it is (one line rewritten in place at each event where the terminal has
+    one, in turn with the run's others, `_stdio_runtime.status_line`; else a
     line every ``PROGRESS_LINE_S``), and one at its end. A run's lines
     (``prefix`` its agent's) name the model on each; ``wfpy models pull``'s
     (no prefix) are indented under the first. ``in_place`` False: never a line
@@ -2592,7 +2731,13 @@ class _DownloadLines:
         self.noted = False
         self.restarts = 0
         self.last = 0.0
-        self.in_place = False
+        self.closed = False
+
+    def close(self) -> None:
+        """No more of it, whether it ended or not: its words are taken from
+        the terminal's line, and its turn goes to the next."""
+        self.closed = True
+        remove_status_line(self)
 
     def _lead(self, verb: str, named: str) -> str:
         return f"{self.prefix}: {verb} {named}: " if self.prefix else "  "
@@ -2641,13 +2786,19 @@ class _DownloadLines:
             if event.get("filesTotal") is None and not self.noted:
                 self.noted = True
                 said += f"; {ON_DISK_NOTE}"
-            if status_line(f"{self._lead('downloading', named)}{said}"):
-                self.in_place = True
+            if self.closed:
+                pass  # an event that was on its way as its firing ended
+            elif status_line(
+                f"downloading {named}: {said}" if self.prefix else f"  {said}",
+                self,
+                lead=f"{self.prefix}: " if self.prefix else "",
+            ):
+                pass
             elif time.monotonic() - self.last >= PROGRESS_LINE_S:
                 self.last = time.monotonic()
                 self.say(f"{self._lead('downloading', named)}{said}")
         elif kind == "downloaded":
-            end_status_line()
+            remove_status_line(self)
             # A restart after the last progress event (a fast download has
             # none after it) is said before the end.
             self._say_restarts(event, self._lead("downloading", named))
@@ -2677,7 +2828,7 @@ class _DownloadLines:
             return
         self._say_restarts(event, lead)
         if event.get("event") == "downloaded":
-            end_status_line()
+            remove_status_line(self)
             self.say(
                 f"{lead}checked {_size(event.get('bytesChecked'))} "
                 f"in {_duration(event.get('seconds'))}"
@@ -2694,7 +2845,7 @@ class _DownloadLines:
         if event.get("waiting"):
             does = "checking" if event.get("checking") else "downloading"
             said += f"; another wfpy is {does} {event['waiting']}, and this one waits for it"
-        if self.may_rewrite and status_line(f"{lead}{said}"):
+        if self.closed or (self.may_rewrite and status_line(said, self, lead=lead)):
             return
         if time.monotonic() - self.last >= PROGRESS_LINE_S:
             self.last = time.monotonic()
@@ -2704,7 +2855,6 @@ class _DownloadLines:
         """Each file that could not go on and was fetched from its start,
         said once."""
         for restart in (event.get("restarted") or [])[self.restarts :]:
-            end_status_line()
             self.say(f"{lead}{restart.get('name')}: {restart.get('why')}")
         self.restarts = max(self.restarts, len(event.get("restarted") or []))
 
@@ -2719,12 +2869,30 @@ def _sound_figures(item: dict[str, Any]) -> str:
     return f"{round(seconds, 2) or seconds:g} s, {item.get('sampleRate')} Hz, {said}"
 
 
+#: The fact the line of an output begins with, by medium.
+_SAID_FIRST = {"image": "width", "video": "width", "audio": "seconds"}
+
+
+def _with_its_length(item: dict[str, Any]) -> dict[str, Any]:
+    """A video's facts with its length in ``seconds``, so that a reader of
+    the run's events tells it from a picture: as its engine said it, else of
+    the frames it made and their rate, where it said both."""
+    frames = item.get("framesMade", item.get("frames"))
+    rate = item.get("fileFps", item.get("fps"))
+    if "seconds" in item or not frames or not rate:
+        return item
+    return {**item, "seconds": round(frames / rate, 3)}
+
+
 def _video_figures(item: dict[str, Any], asked: Any, rule: Any) -> str:
     """The figures of a video on its run line, as its file holds them: the
     frames (a GIF's read back, which Pillow merges where two that follow are
     equal), the rate (a GIF's from its frame time in hundredths of a second,
     and wfpy's own default said as such), and a count asked that the
     pipeline changed, with the rule where one holds for every count."""
+    if item.get("frames") is None:
+        # An engine that said no count: its length, where it said that.
+        return f", {item['seconds']:g} s" if item.get("seconds") else ""
     said = f", {item.get('frames')} frames"
     made = item.get("framesMade", item.get("frames"))
     if made != item.get("frames"):
@@ -2848,8 +3016,18 @@ def _home_path(path: Path) -> str:
         return str(path)
 
 
+def _no_token_sent(exc: Exception, instance: str, what: str, fault: list[str]) -> Exception:
+    """A model or a LoRA whose token this run may send to no one."""
+    from wfpy._model_host_client import ModelHostError
+
+    said = "\n  ".join([f"{instance}: the {what} is not on this machine: {exc}", *fault])
+    refused = ModelHostError("not-cached", said)
+    refused.__cause__ = exc
+    return refused
+
+
 def _not_cached(
-    exc: Exception, instance: str, table: ModelTable, revision: Any, host: str, source: Any
+    exc: Exception, instance: str, table: ModelTable, revision: Any, host: Any, source: Any
 ) -> Exception:
     """A model this run may not download, with the three ways to allow it."""
     from wfpy import connectors
@@ -2857,13 +3035,9 @@ def _not_cached(
 
     model_id = _model_id(table)
     listed = bool(listed_files(table))
-    fault = token_fault(table) if listed else []
+    fault = token_fault(table, host)
     if fault:
-        said = "\n  ".join([f"{instance}: the model '{table.name}' is not on this machine: {exc}",
-                            *fault])  # fmt: skip
-        refused = ModelHostError("not-cached", said)
-        refused.__cause__ = exc
-        return refused
+        return _no_token_sent(exc, instance, f"model '{table.name}'", fault)
     at = f" at {str(revision)[:7]}" if revision else ""
     # The name resolves as the agent's model= does: the table, or the hub id.
     pull = f"wfpy models pull {table.name}"
@@ -2871,7 +3045,7 @@ def _not_cached(
         pull += f" --revision {revision}"
     table_name = table.name if _BARE_KEY.fullmatch(table.name) else json.dumps(table.name)
     workflow = _shown_path(str(source)) if source else "<workflow>.py"
-    where = "on this machine" if listed else f"in the Hugging Face cache of host '{host}'"
+    where = "on this machine" if listed else f"in the Hugging Face cache of host '{host.name}'"
     message = (
         f"{instance}: model '{table.name}' ({model_id}{at}) is not {where}, and this run may not "
         "download it.\n"
@@ -2886,14 +3060,17 @@ def _not_cached(
     return error
 
 
-def _lora_not_cached(exc: Exception, instance: str, name: str, host: str, source: Any) -> Exception:
+def _lora_not_cached(exc: Exception, instance: str, name: str, host: Any, source: Any) -> Exception:
     """A LoRA this run may not download, with the three ways to allow it."""
     from wfpy import connectors
     from wfpy._model_host_client import ModelHostError
 
     table = connectors.load_loras(source).get(name)
+    fault = token_fault(table, host) if table is not None else []
+    if fault:
+        return _no_token_sent(exc, instance, f"LoRA '{name}'", fault)
     key = name if _BARE_KEY.fullmatch(name) else json.dumps(name)
-    on_host = "" if host == "default" else f" --host {host}"
+    on_host = "" if host.name == "default" else f" --host {host.name}"
     workflow = _shown_path(str(source)) if source else "<workflow>.py"
     allow = (
         f"download = true in [loras.{key}] of {_home_path(connectors.user_file())}"
@@ -2996,7 +3173,7 @@ def _listed_pull(table: ModelTable, download: bool) -> dict[str, Any]:
         "engine": table.runs_on.host_said(_model_id(table)),
         "name": table.name,
         "model": _model_id(table),
-        **_listed_download(table, download),
+        **_download_said(table, None, download),
     }
 
 
@@ -3012,9 +3189,12 @@ def check_placed(
 
     lines = _DownloadLines(prefix, table, host.name, say_line=say_line, in_place=say_line is None)
     started, _ = REGISTRY.host_for(host, generations)
-    reply: dict[str, Any] = pull(
-        started, _listed_pull(table, False), on_event=lines.event, generations=generations
-    )
+    try:
+        reply: dict[str, Any] = pull(
+            started, _listed_pull(table, False), on_event=lines.event, generations=generations
+        )
+    finally:
+        lines.close()
     # What could be written nowhere, for `on_disk`.
     _listed_files.remember(reply.pop("unwritten", {}))
     return reply
@@ -3033,15 +3213,29 @@ def _discard_listed(table: ModelTable, env: Any) -> dict[str, Any]:
     return {"discarded": gone if gone["partialsKept"] else None, "listed": True}
 
 
-def _pull_request(table: ModelTable, revision: str | None, download: bool) -> dict[str, Any]:
+def _not_pulled(
+    what: str, reply: dict[str, Any], fault: list[str], asked: bool
+) -> dict[str, Any]:
+    """Refuse a pull (``asked``) whose token may go to no one, of what is not
+    here; a check (``wfpy models list --check``) says what to do in ``fix``."""
+    if not fault or reply.get("cached"):
+        return {}
+    if asked:
+        reason = f": {reply['reason']}" if reply.get("reason") else "."
+        raise ValueError("\n  ".join([f"the {what} is not on this machine{reason}", *fault]))
+    return {"fix": fault}
+
+
+def _pull_request(
+    table: ModelTable, host: Any, revision: str | None, download: bool
+) -> dict[str, Any]:
     return {
         "op": "pull",
         "engine": table.engine,
         "model": _model_id(table),
         "revision": revision or table.revision,
         "variant": table.variant,
-        "tokenEnv": table.token_env,
-        "download": download,
+        **_download_said(table, host, download),
     }
 
 
@@ -3126,7 +3320,7 @@ def pull_model(
             host,
             ours
             or {
-                **_pull_request(table, revision, download and not discard),
+                **_pull_request(table, resolved.host, revision, download and not discard),
                 **(asks or {}),
                 # ``--discard``: what an unfinished download kept removed
                 **({"discard": True} if discard else {}),
@@ -3137,13 +3331,15 @@ def pull_model(
         _listed_files.remember(reply.pop("unwritten", {}))
     finally:
         REGISTRY.run_finished()
+    fault = token_fault(table, resolved.host)
     if ours is not None and not reply.get("cached"):
         # Files placed by hand that are not the listed ones, where nothing
-        # may be downloaded in their place (`token_fault`).
+        # may be downloaded in their place.
         why = f"the model '{name}' is not on this machine: {reply.get('reason')}"
-        raise ValueError("\n  ".join([why, *token_fault(table)]))
+        raise ValueError("\n  ".join([why, *fault]))
     return {
         **reply,
+        **_not_pulled(f"model '{name}'", reply, fault, download and not discard),
         "engine": table.engine,
         "host": resolved.host.name,
         **({"listed": True} if ours is not None else {}),
@@ -3225,8 +3421,7 @@ def pull_lora(
         "model": lora_id,
         "revision": revision or table.revision,
         "weightName": table.weight_name,
-        "tokenEnv": table.token_env,
-        "download": download and not discard,
+        **_download_said(table, spec, download and not discard),
         # ``--discard``: what an unfinished download kept removed
         **({"discard": True} if discard else {}),
     }
@@ -3237,7 +3432,10 @@ def pull_lora(
         reply = pull(started, request, on_event=on_event, generations=generations)
     finally:
         REGISTRY.run_finished()
-    return {**reply, "engine": "diffusers", "host": spec.name}
+    no = _not_pulled(
+        f"LoRA '{name}'", reply, token_fault(table, spec), download and not discard
+    )
+    return {**reply, **no, "engine": "diffusers", "host": spec.name}
 
 
 def model_tables(workspace: str) -> dict[str, Any]:

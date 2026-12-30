@@ -4,6 +4,7 @@ import ast
 from dataclasses import dataclass
 from typing import Any
 
+from wfpy._graph_export import port_id
 from wfpy._static_plan import static_graph_document
 from wfpy._source_bytes import lenient_text
 from wfpy.graph import ActorRecord
@@ -421,16 +422,21 @@ def _port_names(node: dict[str, Any]) -> set[str]:
     }
 
 
-def _port_id(node: dict[str, Any], port_name: str) -> str:
-    """Build a port id matching ``export_graph_json`` (``port:<node_id>:<name>``)."""
-    return f"port:{node.get('id')}:{port_name}"
+def _port_id(node: dict[str, Any], port_name: str, direction: str) -> str:
+    """The id of the port ``port_name`` a connection's end is at: a real
+    port's own (on ``direction``, where the node has the name on both
+    sides), else the one ``export_graph_json`` would give it."""
+    port = _find_port(node, port_name, direction)
+    if port is not None and port.get("id"):
+        return str(port["id"])
+    return port_id(str(node.get("id")), port_name, direction, ())
 
 
-def _find_port(node: dict[str, Any], port_name: str) -> dict[str, Any] | None:
-    for p in node.get("ports", []):
-        if isinstance(p, dict) and str(p.get("name")) == port_name:
-            return p
-    return None
+def _find_port(node: dict[str, Any], port_name: str, direction: str) -> dict[str, Any] | None:
+    named = [
+        p for p in node.get("ports", []) if isinstance(p, dict) and str(p.get("name")) == port_name
+    ]
+    return next((p for p in named if p.get("direction") == direction), named[0] if named else None)
 
 
 def _add_phantom_port(
@@ -439,7 +445,7 @@ def _add_phantom_port(
     """Add (or return existing) a phantom port to ``node`` matching the export
     port shape. Carries its own errored metadata when other ports carry metadata.
     """
-    existing = _find_port(node, port_name)
+    existing = _find_port(node, port_name, direction)
     if existing is not None:
         return existing
     ports = node.setdefault("ports", [])
@@ -447,7 +453,7 @@ def _add_phantom_port(
         ports = []
         node["ports"] = ports
     phantom: dict[str, Any] = {
-        "id": _port_id(node, port_name),
+        "id": _port_id(node, port_name, direction),
         "name": port_name,
         "direction": direction,
         "type": "any",
@@ -475,8 +481,8 @@ def _draw_broken_edge(
     edge shape exactly, with errored ``meta``. Updates the owning scope's edge
     list if subgraphs are exported. No-op if such an edge already exists.
     """
-    from_port = _port_id(from_node, from_port_name)
-    to_port = _port_id(to_node, to_port_name)
+    from_port = _port_id(from_node, from_port_name, "out")
+    to_port = _port_id(to_node, to_port_name, "in")
     edge_id = f"edge:{from_port}->{to_port}"
 
     edges = container.get("edges")

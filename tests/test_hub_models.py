@@ -347,7 +347,7 @@ def _hub_models_card_bytes() -> int:
             "unsafe-model",
             "wfpy runs no code that comes with a model",
         ),
-        ({"cls": "NoSuchPipeline"}, "unsafe-model", "which diffusers 0.43.0+stub does not define"),
+        ({"cls": "NoSuchPipeline"}, "unsafe-model", "has no pipeline 'NoSuchPipeline', which"),
         ({"cls": "StubPipelineWithoutCallback"}, "unsupported-pipeline", "callback_on_step_end"),
     ],
     ids=["pickle", "gguf", "onnx", "custom-pipeline", "unknown-class", "not-cancellable"],
@@ -438,7 +438,9 @@ def test_inspect_of_a_gated_model_with_a_token_whose_account_has_access_answers_
     assert (found["gated"], found["access"], found["verdict"]) == (True, "granted", "runs")
     assert "accessSteps" not in found and found["pipelineFrom"] == "model_index.json"
     assert found["memory"]["from"] == "headers" and found["fetch"]["files"] > 0
-    assert found["table"]["lines"].endswith('token_env = "WFPY_TEST_HUB_TOKEN"\n')
+    # Not a variable that a project's file may name (tests/test_hub_token.py).
+    assert "token_env" not in found["table"]["lines"]
+    assert found["tokenTable"]["lines"].endswith('token_env = "WFPY_TEST_HUB_TOKEN"\n')
     asked = [e for e in _log(tmp_path) if e["event"] in ("hub.file", "hub.header")]
     assert asked and all(e["token"] == "hf_stand_in" for e in asked)
     _nothing_in_the_cache(tmp_path)
@@ -1101,7 +1103,7 @@ def test_the_loads_words_show_a_models_names_with_their_escapes() -> None:
         _model_host._check_classes(
             {"_class_name": "StableDiffusionXLPipeline", "r": ["my_code", "R"]}, "m", diffusers
         )
-    assert "names my_code.R for r," in err.value.message
+    assert "has my_code.R, which the model's model_index.json names for r." in err.value.message
 
 
 def test_every_line_of_the_hub_commands_is_said_through_the_door() -> None:
@@ -1127,7 +1129,8 @@ def test_every_line_of_the_hub_commands_is_said_through_the_door() -> None:
     ]  # fmt: skip
     assert callers and all(ast.unparse(n.args[0]) in ("row", "found") for n in callers)
     source = inspect_module.getsource(cli._models_hub)
-    assert 'print(f"Error: {_hub_models.shown(told, 2000)}"' in source
+    assert 'said_lines = "\\n".join(_hub_models.shown(line, 2000) for line in lines)' in source
+    assert 'print(f"Error: {said_lines}"' in source
     assert source.count("print(") == 4  # the stop, the error, the JSON, the lines
 
 
@@ -1176,7 +1179,7 @@ def test_a_repository_the_load_refuses_for_its_index_is_refused_without_a_models
     assert (found["verdict"], found["code"], found["table"]) == ("refused", "failed", None)
     words = {
         "not-json": "no model_index.json can be read in the repository: ",
-        "not-an-object": "the model_index.json in the repository is not an object",
+        "not-an-object": "model_index.json is not an object, in the repository",
         "deep": "no model_index.json can be read in the repository: it nests deeper",
     }.get(case, "no model_index.json can be read in the repository: it has none")
     assert found["reason"].startswith(f"org/odd: {words}")

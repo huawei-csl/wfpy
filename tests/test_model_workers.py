@@ -178,7 +178,7 @@ def test_a_model_whose_process_dies_fails_its_generation_alone(tmp_path: Path) -
         with pytest.raises(ModelHostError) as err:
             host.request(_generate(tmp_path, "a", "a1"), timeout=30)
         assert (
-            f"model 'a': its process (pid {a['pid']}) ended with status 71 during its generation"
+            f"the model's process (pid {a['pid']}) ended with status 71 during its generation"
         ) in str(err.value)
         assert host.running() and _alive(b["pid"])
         host.request(_generate(tmp_path, "b", "b1"), timeout=30)
@@ -216,16 +216,17 @@ def test_a_load_cancelled_in_the_library_ends_its_models_process_only(tmp_path: 
     """A load in the library offers no point at which to stop: its process
     is killed, and the host answers the load as cancelled. Another model's
     generation, in flight the whole time, finishes."""
+    gate = tmp_path / "gate"
+    gate.mkdir()
     with _host("load-cancelled", cancel_grace_s=4.0) as host:
         b = host.request(_load("b", step_ms=1000), timeout=30)
         generating = host.submit(_generate(tmp_path, "b", "b1"))
         assert host.wait_started(generating, 30)
         before = _workers(host)
-        rid = host.submit(_load("a", load_ms=60_000))
+        rid = host.submit(_load("a", gate=str(gate), gated="load"))
         assert _until(lambda: len(_workers(host)) == len(before) + 1)
         (loading,) = _workers(host) - before
-        # b's load said it too.
-        assert host.wait_for_event("loading", 2, timeout=30)
+        assert _until(lambda: (gate / "load.reached").exists())
         began = time.monotonic()
         host.cancel(rid)
         with pytest.raises(ModelHostError) as err:
@@ -288,7 +289,7 @@ def test_a_process_killed_from_outside_is_answered_and_its_waiters_reload(
         os.kill(a["pid"], signal.SIGKILL)
         with pytest.raises(ModelHostError) as err:
             host.wait(first, 30)
-        assert f"its process (pid {a['pid']}) ended by signal 9 (SIGKILL)" in str(err.value)
+        assert f"process (pid {a['pid']}) ended by signal 9 (SIGKILL)" in str(err.value)
         waiter.join(60)
         assert second and not isinstance(second[0], BaseException), second
         loaded, reply = second[0]
@@ -300,7 +301,11 @@ def test_an_interrupted_run_ends_a_load_in_the_library_with_its_process_only(
     tmp_path: Path,
 ) -> None:
     """A run's Ctrl-C while its model loads in the library: the run stops at
-    once, the host kills that model's process, answers, and is kept."""
+    once, the host kills that model's process, answers, and is kept. (One
+    that has not reached the library ends by itself, and its process stays,
+    empty and warm.)"""
+    gate = tmp_path / "gate"
+    gate.mkdir()
     with _host("interrupted-load", cancel_grace_s=4.0) as host:
         b = host.request(_load("b"), timeout=30)
         before = _workers(host)
@@ -311,7 +316,7 @@ def test_an_interrupted_run_ends_a_load_in_the_library_with_its_process_only(
             try:
                 client.generate(
                     host,
-                    _load("a", load_ms=60_000),
+                    _load("a", gate=str(gate), gated="load"),
                     _generate(tmp_path, "a", "a1"),
                     timeout_s=600,
                     generations=generations,
@@ -323,7 +328,7 @@ def test_an_interrupted_run_ends_a_load_in_the_library_with_its_process_only(
         firing.start()
         assert _until(lambda: len(_workers(host)) == len(before) + 1)
         (loading,) = _workers(host) - before
-        assert host.wait_for_event("loading", 2, timeout=30)
+        assert _until(lambda: (gate / "load.reached").exists())
         generations.interrupt()
         firing.join(30)
         assert outcome and isinstance(outcome[0], client.ModelHostInterrupted), outcome
@@ -366,7 +371,7 @@ def test_a_load_whose_process_dies_while_it_waits_for_room_is_answered_at_once(
         with pytest.raises(ModelHostError) as err:
             host.wait(rid, 1)
         assert (
-            f"model 'b': its process (pid {b_pid}) ended by signal 9 (SIGKILL) during its load"
+            f"the model's process (pid {b_pid}) ended by signal 9 (SIGKILL) during its load"
         ) in str(err.value)
         (gate / "generate.open").write_text("")
         assert host.wait(generating, 30)["outputs"]
@@ -392,7 +397,7 @@ def test_a_process_that_dies_between_its_load_and_the_pool_leaves_no_model(
         (gate / "pool.open").write_text("")
         with pytest.raises(ModelHostError) as err:
             host.wait(rid, 30)
-        assert f"its process (pid {pid}) ended by signal 9 (SIGKILL) during its load" in str(
+        assert f"process (pid {pid}) ended by signal 9 (SIGKILL) during its load" in str(
             err.value
         )
         again = host.request(_load("a"), timeout=30)
@@ -581,7 +586,7 @@ def test_a_look_at_the_loras_past_its_bound_fails_its_load_and_leaves_the_model(
         with pytest.raises(ModelHostError) as err:
             host.request(look, timeout=bound + 30)
         assert (
-            f"model 'a': its process (pid {a['pid']}) did not answer its look at its LoRAs "
+            f"the model's process (pid {a['pid']}) did not answer its look at its LoRAs "
             f"within {bound:g} s (WORKER_LOOK_S)"
         ) in str(err.value)
         assert _alive(a["pid"])
