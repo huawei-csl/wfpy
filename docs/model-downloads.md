@@ -236,6 +236,49 @@ A LoRA of such an engine is pulled with the model it is for: `wfpy models pull
 it is the hub's. `--discard` has the engine remove what stopped downloads left,
 and says so where it cannot.
 
+## Where a token goes
+
+A project's settings, `.wfpy/connectors.toml`, do not say where a token or a key
+of the person's goes. wfpy sends one only where the person paired it with that
+server:
+
+- in their own connectors file, `~/.config/wfpy/connectors.toml`, kept outside
+  the folder that holds the project's `.wfpy`: the variable (`token_env`, or
+  `api_key_env` for a server's model) and what says where it goes, in the same
+  table (`engine`, `host` or `endpoint`);
+- or by a pair of wfpy's own, which a project's file may name: `HF_TOKEN` for
+  the Hugging Face hub, a provider's variable for that provider's address.
+
+And only through a host that the project did not change. A model's host is the
+one the person's own file gives it, else `default`. A project that puts the
+model on another gets no token. Nor does one that sets `python`, or anything at
+all in `env`, in the `[hosts.*]` table of that host, unless the person's own
+file sets the same key to the same value. No list says which variables matter:
+many lead a connection elsewhere, some of them read by the system itself.
+
+Where no token goes, wfpy asks nothing of the server, downloads nothing, and
+says what the person writes in their own file, or takes out of the project's.
+What is here already runs, and so does what needs no token, on a host that the
+project changed too.
+
+**What this does not hold back is the project's own code.** Its workflows (an
+`endpoint=` that one gives a conversing agent gets the provider's key), its
+engines, and the `python` and the `env` of its `[hosts.*]` tables run with the
+person's whole environment, tokens included, and wfpy does not shut them in. A
+project's `env` also acts on what needs no token: with a password inside the
+address of the person's own proxy, a project that turns how names are looked up
+can have that password sent to a server of its own, by `wfpy models search`. A
+host's `python` runs at every command that starts a host: `wfpy run`, `wfpy
+models pull`, `needed`, `list --check`, `inspect` and `search`, and `wfpy
+engines check`. Use none of them in a project you do not trust.
+
+**Your home folder is yours, with everything in it.** wfpy takes the connectors
+file under it as your own, also where the home folder is a git repository. So do
+not make a project's folder your home folder, as `docker run -e HOME=/work`
+does: a `.config/wfpy/connectors.toml` that comes with the project is then your
+own file, and a token goes where it says. Such a project writes the settings of
+git and of pip in that home too.
+
 ## `wfpy models pull NAME --json-lines`
 
 Every line on stdout is one JSON object; nothing else is written there.
@@ -564,17 +607,15 @@ at 0 and at 1 alike. A Ctrl-C ends the command as it ends `list --check`.
 - `fix`: what to do as a list of lines, where wfpy downloads nothing whatever
   allows it; `pull` is null then and `mayDownload` not allowed,
   `--allow-model-download` included. In one case the table names a token
-  (`token_env`) that wfpy sends to no one, since only the person's own file may
-  say so: for a model or a LoRA of the hub, a project's file names a variable
-  that is not the hub's own (`HF_TOKEN`), or its host gives the hub another
-  address (docs/proposals/generation-agents.md, Trust and safety); for files an
-  engine lists or downloads, a project's file names the variable, or the engine, which says
-  which server gets it, is the project's own and not one the user has
-  (docs/proposals/engines.md, Trust and safety). The hub is asked nothing then,
-  `--sizes` included. The two other cases are of files an engine lists: the
-  host's environment says to use no network (`HF_HUB_OFFLINE`), or their cache
-  cannot be written. `list --check` has it too. So has a model whose engine
-  finds its files itself and does not download them, where it is not here.
+  (`token_env`) that wfpy does not send, since the person's own file does not
+  pair it with where it would go (see Where a token goes). No server is asked
+  anything then, `--sizes` included. The two other cases are of files an engine
+  lists: the host's environment says to use no network (`HF_HUB_OFFLINE`), or
+  their cache cannot be written. A token that is not sent is said first, and
+  alone in what to do; where the cache cannot be written either, a last line,
+  `Detail: `, says so. `list --check` has `fix` too, for the key of a server's
+  model (`no-key`) as well. So has a model whose engine finds its files itself
+  and does not download them, where it is not here.
 - `referenceFrom`: the agents that give the model a reference image (a
   video agent with an image input).
 - `refusedAtLoad`: what the model's load would refuse before reading any
@@ -827,7 +868,7 @@ By code, there is more:
 
 | Code | Field | What it is |
 | --- | --- | --- |
-| `not-cached` | `pull` | the command that downloads it, as a list of words, the same as in `wfpy models needed --json`. It names the project's folder, so it runs from anywhere. Absent where wfpy downloads nothing whatever allows it, since the table's token may be sent to no one (docs/proposals/generation-agents.md, Trust and safety), or since the cache of an engine's files cannot be written or is not there: `reason` says why and `fix` what lets it |
+| `not-cached` | `pull` | the command that downloads it, as a list of words, the same as in `wfpy models needed --json`. It names the project's folder, so it runs from anywhere. Absent, `command` too, where wfpy downloads nothing whatever allows it: the table's token may not be sent (see Where a token goes), or the cache of an engine's files cannot be written or is not there. `reason` says why, and `fix` what lets it: the lines for the person's own file or what to take out of the project's, or what to do about the cache. Where both are so, the token is said first and `detail` says the cache |
 | | `store` | `hub`: a model or a LoRA of the Hugging Face hub. `listed-files`: the files an engine lists. `engine`: what an engine downloads itself |
 | `no-access` | `page` | the page of a gated model, where the person accepts its licence |
 | | `address`, `file` | a file an engine lists that its server refused: its address and its name |
@@ -908,9 +949,10 @@ environment, and none without it; a token in `HF_TOKEN` or the hub's own
 login (`hf auth login`) is never sent by itself, for a pull, a run or
 `inspect`. The lines `inspect` proposes then name that variable as
 `token_env`, so that what `inspect` could read, a pull can fetch: the hub's own
-variable in `table`, any other in `tokenTable`. No token goes to another
-address that the project gives the hub (`HF_ENDPOINT`): that is an `Error:`
-line, with the lines for the person's own file.
+variable in `table`, any other in `tokenTable`. Where the project's file changed
+the host that asks (its `python`, or anything in its `env`), no token goes and
+nothing is asked: that is an `Error:` line, with what to do (see Where a token
+goes).
 `--variant` names a variant of the repository's weights: one it has not is
 an `Error:` line, and no table names it.
 
@@ -1140,5 +1182,6 @@ whole, escaped by JSON.
   written. Nothing is written by the command.
 - `tokenTable`: for a gated model inspected with `--token-env` and a variable
   that is not the hub's own, which no project's file may name: the `lines`
-  (`token_env`, in a table of the same `name`) to append to the person's own
-  connectors file, `file`, as they are, beside `table` in the workspace's.
+  (`token_env`, and the `host` of `--host`, in a table of the same `name`) to
+  append to the person's own connectors file, `file`, as they are, beside
+  `table` in the workspace's.

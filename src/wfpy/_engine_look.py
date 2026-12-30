@@ -25,6 +25,7 @@ if TYPE_CHECKING:
     from wfpy._engines import Ask, Engine
     from wfpy._generation_runtime import Resolved
     from wfpy._model_host_client import HostSpec, ModelHostError
+    from wfpy._secret_pairs import HeldBack
     from wfpy.connectors import LoraTable, ModelTable
 
 #: The most a check waits for a look, in seconds; the host's
@@ -59,6 +60,8 @@ class Look:
     asks: list[dict[str, Any]] = dataclasses.field(default_factory=list)
     #: The table of the model or of the LoRA.
     table: ModelTable | LoraTable | None = None
+    #: The model a LoRA is for: its engine, and its host, get the LoRA's token.
+    within: ModelTable | None = None
     #: What is not here may be asked of the engine's hub too, with no weight
     #: fetched: what a run that may download it would refuse is known first.
     remote: bool = False
@@ -82,14 +85,29 @@ class Look:
     @property
     def fix(self) -> list[str]:
         """What to do where nothing lets wfpy download it, a line each: its
-        engine does not, or its token may go to no one
-        (`_generation_runtime.token_fault`)."""
-        from wfpy._generation_runtime import token_fault
+        engine does not, or its token may not be sent (`held`)."""
+        from wfpy._generation_runtime import not_downloaded
 
         assert self.table is not None
         if not self.fetches:
             return self.how_to_get_it()
-        return token_fault(self.table, self.host, self.engine)
+        return self.held.lines(not_downloaded(self.table)) if self.held else []
+
+    @property
+    def held(self) -> HeldBack | None:
+        """Why the token its table names may not be given to the engine, whose
+        code says where it goes (`_secret_pairs`); None where it may, where
+        there is none, and for an engine that downloads nothing."""
+        from wfpy._generation_runtime import token_held_back
+
+        assert self.table is not None
+        if not self.fetches:
+            return None
+        return token_held_back(self.table, self.host, **self._of)
+
+    @property
+    def _of(self) -> dict[str, Any]:
+        return {"within": self.within} if self.within is not None else {}
 
     def pull(self, download: bool, discard: bool = False) -> dict[str, Any]:
         """The ``pull`` of ``wfpy models pull``, in a process of its own: its
@@ -99,7 +117,7 @@ class Look:
         assert self.table is not None
         return {
             **{key: value for key, value in self.request.items() if key != "key"},
-            **_download_said(self.table, self.host, download and not discard, self.engine),
+            **_download_said(self.table, self.host, download and not discard, **self._of),
             **({"discard": True} if discard else {}),
         }
 
@@ -317,14 +335,14 @@ def of_lora(resolved: Resolved, load: dict[str, Any], lora: LoraTable) -> Look:
     from wfpy._generation_runtime import _download_said, _lora_id
 
     look = of_model(resolved, load)
-    look.table = lora
+    look.table, look.within = lora, resolved.model
     look.request.update(
         kind="lora",
         name=lora.name,
         model=_lora_id(lora),
         revision=lora.revision,
         weightName=lora.weight_name,
-        **_download_said(lora, resolved.host, False, look.engine),
+        **_download_said(lora, resolved.host, False, within=resolved.model),
     )
     return look
 

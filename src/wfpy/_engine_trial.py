@@ -290,7 +290,7 @@ class Trial:
         from wfpy._models_needed import NOT_HERE, placed_checked
 
         name = self.table.name
-        found = on_disk(self.table, self.theirs.env)
+        found = on_disk(self.table, self.theirs)
         if found is not None and found.get("placed"):
             read = placed_checked(
                 self.table, self.spec, Generations(), prefix=name, say_line=self.tell
@@ -300,7 +300,7 @@ class Trial:
                 return failed("load", f"{said} {sentence(str(read['reason']))}")
             # Asked anew by the person's own settings: that this check uses no
             # network is no reason for them to change one.
-            found = on_disk(self.table, self.theirs.env)
+            found = on_disk(self.table, self.theirs)
         if found is None or found["state"] != NOT_HERE:
             return None
         lines = [

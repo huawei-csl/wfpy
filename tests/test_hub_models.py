@@ -32,6 +32,7 @@ from test_generation_diffusers import (
     _cli,
     _gone_within,
     _log,
+    _persons_host,
     _pipeline,
     _project,
     _publish,
@@ -106,8 +107,18 @@ def _hub(monkeypatch: pytest.MonkeyPatch, capsys: Any, *argv: str) -> tuple[int,
     return status, (json.loads(out) if "--json" in argv and out.strip() else out), said.err
 
 
-def _workspace(tmp_path: Path, python: str, models: str = "", **env: Any) -> str:
+def _workspace(
+    tmp_path: Path,
+    python: str,
+    models: str = "",
+    persons: pytest.MonkeyPatch | None = None,
+    **env: Any,
+) -> str:
+    """With ``persons``, the host is the person's own (`_persons_host`), as
+    one that is to carry a token has to be."""
     source = _project(tmp_path, python, models, **env)
+    if persons is not None:
+        _persons_host(source, persons)
     return str(Path(source).parent)
 
 
@@ -429,8 +440,9 @@ def test_inspect_of_a_gated_model_with_a_token_whose_account_has_access_answers_
 ) -> None:
     _image(tmp_path, "org/vega", 9, gated=True)
     workspace = _workspace(
-        tmp_path, stub_python, WFPY_STUB_TOKEN="hf_stand_in", WFPY_TEST_HUB_TOKEN="hf_stand_in"
-    )
+        tmp_path, stub_python, persons=monkeypatch,
+        WFPY_STUB_TOKEN="hf_stand_in", WFPY_TEST_HUB_TOKEN="hf_stand_in",
+    )  # fmt: skip
     status, found, err = _hub(
         monkeypatch, capsys, "inspect", "org/vega", "--token-env", "WFPY_TEST_HUB_TOKEN",
         "--workspace", workspace, "--json",
@@ -447,8 +459,9 @@ def test_inspect_of_a_gated_model_with_a_token_whose_account_has_access_answers_
     _nothing_in_the_cache(tmp_path)
     # A token the account cannot use: refused, and the steps say to check it.
     workspace = _workspace(
-        tmp_path, stub_python, WFPY_STUB_TOKEN="hf_stand_in", WFPY_TEST_HUB_TOKEN="hf_other"
-    )
+        tmp_path, stub_python, persons=monkeypatch,
+        WFPY_STUB_TOKEN="hf_stand_in", WFPY_TEST_HUB_TOKEN="hf_other",
+    )  # fmt: skip
     status, found, _ = _hub(
         monkeypatch, capsys, "inspect", "org/vega", "--token-env", "WFPY_TEST_HUB_TOKEN",
         "--workspace", workspace, "--json",
@@ -1244,7 +1257,7 @@ def test_no_token_goes_to_any_hub_call_unless_named_and_then_only_its_value(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     _image(tmp_path, "org/vega", 9)
-    workspace = _workspace(tmp_path, stub_python)
+    workspace = _workspace(tmp_path, stub_python, persons=monkeypatch)
     monkeypatch.setenv("HF_TOKEN", "hf_from_the_login")
     monkeypatch.setenv("MY_HUB_TOKEN", "hf_named")
     assert _hub(monkeypatch, capsys, "search", "vega", "--workspace", workspace)[0] == 0

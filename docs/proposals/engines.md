@@ -1473,7 +1473,7 @@ has its place:
 | `folder_refusals`, `refused_before_load`, `packages_refused`, `longest_sound` | `look`, with the standard library first |
 | the hub's configs for a model not here (`hubLook`) | `look` with `remote` |
 | `--sizes` (`dryRun`, a cache of its own) | the same, in the download process, its cache in `job.scratch()` |
-| `noted_ready`, `hub_cache_of` | wfpy's note, and `cache_env` |
+| `noted_ready`, `never_fetched`, `hub_cache_of` | wfpy's note, a look at the cache's folders, and `cache_env` |
 | `loras_missing`, `fetch_loras` | `look` (its `file`) and `fetch` with `what = "lora"`, called by wfpy |
 | a LoRA attached in a generation, its room, its figures | `job.room`, then `job.holds` |
 | `adaptersLoaded`, its line, its time | `job.note` and `job.record` |
@@ -1561,27 +1561,45 @@ What limits who runs what:
   that a note does not answer, which runs the engine's code on the host's
   Python.
 - `download = true` stays the user's to give.
-- **A token of listed files goes only where the user points, and the user says
-  which.** Two things have to hold, and wfpy sends nothing and downloads nothing
-  where one does not:
+- **A token goes to an engine's server, or to an engine that downloads its model
+  itself, only where the user paired it.** It is the one rule of every secret wfpy sends (`wfpy._secret_pairs`; generation-agents.md,
+  Trust and safety). Five things have to hold, and wfpy sends nothing and
+  downloads nothing where one does not:
   - the user's own file names the variable (`token_env`). A project's file can
     name any variable of the person's, and even an installed engine's server is
     trusted with one of them and not with all. Where both files name one, the
     user's is the one sent;
+  - the user's table of that model names the engine (`engine`), which is what
+    says where the token goes: a project's table could name another;
+  - the model runs on the host that the user's table gives it, else on
+    `default`: another of the user's own hosts can have another proxy;
+  - the project's file did not change that host: no other `python`, and no
+    variable of its `env` that the user's file does not set to the same value
+    (`UsersFile.changed`). The download is a process of that host and obeys its
+    whole environment;
   - the server (`token_origin`) is that of an engine the user has: one of an
     installed package, or one whose folder the user's file names. That folder is
     what the path points at when it is read, each link followed. A path through
     a link that is in the project names nothing, since the project can turn it.
 
-  The user's own file counts only outside the project, as for `download = true`
-  and by the same rule. wfpy says what was named and by which file, and that it
-  sent nothing. The last thing said is what to do: `If you trust this, add these
-  two lines to ~/.config/wfpy/connectors.toml:`, and the lines. A server that
+  The user's own file counts only outside the folder that holds the project's
+  `.wfpy`. wfpy says that nothing was downloaded, what was named and by which
+  file. The last thing said is what to do: `If you trust this, add these two
+  lines to ~/.config/wfpy/connectors.toml:`, and the lines, which are enough. A
+  server that
   refuses a file that was asked for without a token is said too, with how to
-  name one. It is stricter than the rule of the `http-media` transport
-  (`key_fault`), which lets a project's file name a key for the project's own
-  endpoint, and than that of the hub's models, for which a project's file may
-  name the hub's own variable (generation-agents.md, Trust and safety).
+  name one. An engine whose server is the hub itself may be given the hub's own
+  variable by a project's file, as a model of the hub is: that pair is wfpy's.
+  An engine with a `fetch` names no server, and sends the token where its code
+  says. So no such pair is wfpy's, `HF_TOKEN` included, and the user's file
+  names the variable, the engine and, for a project's, its folder. A LoRA goes
+  by the engine and the host of the model it is for. Where one of the five does
+  not hold, `fetch` is not called, and the look is given no token and does not
+  ask its hub (`remote`).
+
+  This is what wfpy sends. An engine's code, and the `python` and the `env` of
+  a host that a project changed, run with the person's environment, and version
+  1.5.0 does not shut them in.
 - **A project's engine that stands in place of an installed one is said** in one
   line of the run (Finding an engine).
 

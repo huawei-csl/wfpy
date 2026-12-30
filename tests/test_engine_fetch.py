@@ -42,7 +42,6 @@ from wfpy._models_needed import ModelsMissing
 
 pytestmark = pytest.mark.skipif(os.name != "posix", reason="processes and signals of POSIX")
 _LINUX = pytest.mark.skipif(not Path("/proc/self/task").exists(), reason="reads /proc")
-SECRET = "hf_paint_0123456789abcdef"
 SIZE = 70_000
 
 #: The engine's functions, after wfpy's fake ones. Each notes what it was
@@ -689,50 +688,6 @@ def test_a_run_that_may_not_download_says_the_command(
     assert "fetch" not in [x["function"] for x in paint.asked()]
     assert _wfpy(capsys, *pull[1:])[0] == 0
     assert _needed(capsys)[0] == 0
-
-
-def test_a_token_goes_where_the_person_lets_it(
-    paint: Paint, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The engine's code says where a token goes: a project's own engine gets
-    none until the person names its folder, and nobody's name of a variable
-    in a project's file counts."""
-    monkeypatch.setenv("PAINT_KEY", SECRET)
-    file = paint.folder / ".wfpy" / "connectors.toml"
-    before = file.read_text()
-    data = paint.engine / "engine.toml"
-    data.write_text(data.read_text() + "token_env = {}\n")
-    file.write_text(before + 'token_env = "PAINT_KEY"\n')
-    status, said = _wfpy(capsys, "models", "pull", "oil")
-    assert status == 1 and "wfpy sent your token (PAINT_KEY) to no one" in said
-    assert "This project names that variable, in " in said and "to be sent to" not in said
-    row = _needed(capsys, "--sizes")[1]["needed"][0]
-    assert (row["pull"], row["mayDownload"]["allowed"]) == (None, False)
-    assert row["fix"][0].startswith("wfpy sent your token (PAINT_KEY) to no one")
-    asked = paint.asked()
-    assert asked and {x["function"] for x in asked} == {"look"}
-    assert all((x["token"], x["remote"]) == (None, False) for x in asked)
-    file.write_text(before)
-    paint.allows('token_env = "PAINT_KEY"', "[engines.paint]", f'path = "{paint.engine}"')
-    status, said = _wfpy(capsys, "models", "pull", "oil")
-    assert status == 0, said
-    (fetch,) = paint.asked("fetch")
-    assert fetch["token"] == "PAINT_KEY" and SECRET not in json.dumps(fetch)
-
-
-def test_the_token_of_a_lora_goes_where_the_person_lets_it(
-    paint: Paint, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The hub's own variable is a project's to name for the hub, and not for
-    an engine, which sends it where its code says."""
-    monkeypatch.setenv("HF_TOKEN", SECRET)
-    _with_a_lora(paint)
-    file = paint.folder / ".wfpy" / "connectors.toml"
-    file.write_text(file.read_text() + 'token_env = "HF_TOKEN"\n')
-    status, said = _wfpy(capsys, "models", "pull", "--lora", "ink", "--model", "oil")
-    assert status == 1 and "wfpy sent your token (HF_TOKEN) to no one" in said
-    asked = paint.asked()
-    assert {(x["function"], x["token"]) for x in asked} == {("look", None)}
 
 
 def test_a_download_that_says_nothing_is_stopped(

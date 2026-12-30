@@ -1407,8 +1407,9 @@ def test_a_file_behind_a_login_is_downloaded_as_the_guide_says(
     capsys: pytest.CaptureFixture[str],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The guide's three lines, each where it says, and the lines that wfpy
-    asks for where the engine belongs to the project alone."""
+    """The guide's lines, each where it says, the person's `token_env` and
+    `engine` in their own file, and the lines that wfpy asks for where the
+    engine belongs to the project alone."""
     guide = " ".join(GUIDE.read_text(encoding="utf-8").split())
     lines = ['token_origin = "https://huggingface.co"', "token_env = {}", 'token_env = "HF_TOKEN"']
     assert all(f"`{line}`" in guide for line in lines)
@@ -1422,7 +1423,7 @@ def test_a_file_behind_a_login_is_downloaded_as_the_guide_says(
     data.write_text(text, encoding="utf-8")
     theirs = connectors.user_file()
     theirs.parent.mkdir(parents=True)
-    theirs.write_text(f"[models.m]\n{named}\n", encoding="utf-8")
+    theirs.write_text(f'[models.m]\n{named}\nengine = "mine"\n', encoding="utf-8")
     status, said = _wfpy(capsys, "models", "pull", "m")
     assert status == 1 and not server.asked, said
     asks = re.search(r"If you trust this, add these two lines to .+:\n((?:    .+\n){2})", said)
