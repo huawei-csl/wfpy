@@ -140,7 +140,8 @@ token carries is a whole file or none; a replayed one hands on the path the
 stopped run copied. The checkpoint and the trace name no queue for the
 child's output port, and the graph's fingerprint hashes each edge into it
 with the queues it puts on. The checkpoint and the journal's header record
-`graphScheme` (2) beside `wfpyVersion`; a checkpoint or journal of a wfpy
+`graphScheme` (3; 2 before a port given to `if_()` or `loop()` was a
+connection) beside `wfpyVersion`; a checkpoint or journal of a wfpy
 before this change, or of a build of the same version from before it (no
 `graphScheme`), for a workflow with a nested workflow, has another graph
 and is refused in `_checkpoint_runtime.graph_changed`'s words for a run of
@@ -157,7 +158,12 @@ sketch below in three places:
   done. A failure inside leaves it set; the checkpoint records it (for an if,
   with the token it passes on). A resumed run finishes that firing rather than
   starting it again: the child carries on its sub-plan without new input, the
-  if or loop runs its branch or body to quiescence, then completes.
+  if or loop runs its branch or body to quiescence, then completes. The
+  checkpoint records `controlScheme` (2): how an `if_` or a `loop` inside
+  another runs. A checkpoint without it, of a workflow that has one inside
+  another, does not say what is left of the inner one, so its run is continued
+  from the journal beside it. Where there is none and it stopped inside one, it
+  is refused in words (`_checkpoint_runtime._not_from_here`).
 - **A loop's position** is the iterable and the number of items taken. The
   iterator is rebuilt on restore and advanced that far. A loop over something
   that cannot be saved (a generator) makes the checkpoint not resumable.
@@ -358,7 +364,11 @@ there fires again (`error.firingsEndedPastTheStep`: each `instance`,
 from that checkpoint, restored first, and its own journal. A run that
 finished is not continued, and a run whose checkpoint is written but not
 resumable is not either (its journal could not replay the state that
-stopped the checkpoint).
+stopped the checkpoint). Nor is a run stopped by a number or `None` sent to a
+`loop`: the value waits on the loop's queue and would stop it again. Its
+checkpoint is not resumable and says why (`stopsAgain`), its record says
+`resumeBy: "none"`, and `resumableAtStep` is the last step before the value was
+sent.
 
 Like a checkpoint, a continuation keeps what ended: a node edited after the
 stop runs as edited only in the firings the stop cut, and the wiring cannot

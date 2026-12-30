@@ -366,7 +366,7 @@ STARTS_OF_THEIR_OWN = {
     "_child_group.py": "the helper itself",
     "acp_client.py": "an asyncio start, with `_child_group.GROUP` and `hold`",
     "sidecar_cli.py": "the sidecar's command, not a firing's child",
-    "_model_host.py": "the host's workers and downloads, in the host's group",
+    "_model_host.py": "the host's workers, its downloads and their end, in its group",
     "_model_host_client.py": "the model host, in a session of its own",
     "_stop_runtime.py": "`ps`, read by the second Ctrl-C",
 }

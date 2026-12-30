@@ -363,11 +363,26 @@ RUN_ONLY = {
 }
 
 
-def _written(folder: Path, *lines: str, imports: bool = True) -> tuple[Path, int]:
+#: The constructs of the body that a row feeds, and how each is made.
+FED = {
+    "i.cond": ("if_(True), loop([1])", "if_(), loop([1])"),
+    "each.iter": ("loop([1]), loop([2])", "loop(), loop([2])"),
+    "j.cond": ("j = if_(True)", "j = if_()"),
+    "inner.iter": ("inner = loop([1])", "inner = loop()"),
+}
+
+
+def _written(folder: Path, *lines: str, imports: bool = True, into: str = "") -> tuple[Path, int]:
     """``flow.py`` with ``lines`` at the end of the body, and the last one's
-    line."""
+    line. A construct that a line feeds, or an edit that connects ``into`` it,
+    has no value in its call: that would be its source already."""
     path = folder / "flow.py"
-    text = HEAD + "".join(f"    {line}\n" for line in lines)
+    text = HEAD
+    for end, (valued, empty) in FED.items():
+        if end == into or any(line.endswith(f", {end})") for line in lines):
+            assert text.count(valued) == 1
+            text = text.replace(valued, empty)
+    text += "".join(f"    {line}\n" for line in lines)
     end = "" if imports else "\n\nimport no_module_has_this_name\n"
     path.write_text(text + end, encoding="utf-8")
     return path, len(text.splitlines())
@@ -493,7 +508,7 @@ def _forms(source: str, target: str) -> list[dict[str, Any]]:
 def test_an_edit_refuses_it_in_every_form_of_an_end(tmp_path: Path, name: str) -> None:
     """In the run's words, without a line: the file does not have it yet."""
     row = REFUSED[name]
-    path, _line = _written(tmp_path)
+    path, _line = _written(tmp_path, into=row.target)
     before = path.read_text(encoding="utf-8")
     for ends in _forms(row.source, row.target):
         for op in ("checkConnection", "connect"):
@@ -506,7 +521,7 @@ def test_an_edit_refuses_it_in_every_form_of_an_end(tmp_path: Path, name: str) -
 @pytest.mark.parametrize("name", RIGHT)
 def test_what_goes_together_is_refused_by_nothing(tmp_path: Path, name: str) -> None:
     source, target = RIGHT[name]
-    path, _line = _written(tmp_path)
+    path, _line = _written(tmp_path, into=target)
     before = path.read_text(encoding="utf-8")
     for ends in _forms(source, target):
         path.write_text(before, encoding="utf-8")
@@ -1174,7 +1189,7 @@ def test_an_edit_says_the_two_ends_apart(
     tmp_path: Path, name: str, details: dict[str, str]
 ) -> None:
     row = REFUSED[name]
-    path, _line = _written(tmp_path)
+    path, _line = _written(tmp_path, into=row.target)
     answer = _ask(path, "connect", from_expr=row.source, to_expr=row.target)
     given = answer.diagnostic["details"]
     assert (given["source"], given["target"]) == (row.source, row.target)

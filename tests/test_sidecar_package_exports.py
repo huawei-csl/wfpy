@@ -12,6 +12,7 @@ for one, so the two repos can ship in either order.
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -25,7 +26,7 @@ def _run_sidecar(payload: dict) -> dict:
         capture_output=True,
         check=False,
         cwd=str(Path(__file__).resolve().parents[1]),
-        env={"PYTHONPATH": "src", "PATH": "/usr/bin:/bin"},
+        env={"PYTHONPATH": "src", "PATH": "/usr/bin:/bin", "HOME": os.environ["HOME"]},
     )
     out = (proc.stdout or "").strip().splitlines()
     return json.loads(out[-1]) if out else {"status": "error", "message": proc.stderr[:400]}
