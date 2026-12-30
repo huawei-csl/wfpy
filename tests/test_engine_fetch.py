@@ -715,7 +715,9 @@ def test_a_download_that_a_ctrl_c_stops_says_what_it_left(paint: Paint, by: str)
 
 
 @_LINUX
-@pytest.mark.parametrize("raised_in", ["another thread", "the thread that waits"])
+@pytest.mark.parametrize(
+    "raised_in", ["another thread", "the thread that waits", "that thread, of no run"]
+)
 def test_what_a_stopped_download_left_is_said_before_its_request_is_dropped(
     paint: Paint,
     capsys: pytest.CaptureFixture[str],
@@ -724,8 +726,8 @@ def test_what_a_stopped_download_left_is_said_before_its_request_is_dropped(
 ) -> None:
     """It may be heard while the request that was interrupted is still there:
     here always, since the request is dropped once it has been heard."""
-    drop, waited = client._drop, client._loaded_or_past
-    raises = raised_in == "the thread that waits"
+    drop, waited, pull = client._drop, client._loaded_or_past, client.pull
+    raises = raised_in != "another thread"
 
     def dropped(host: ModelHost, rid: int, generations: Any) -> None:
         assert not (paint.home / "holding").exists() or host.wait_for_event("left")
@@ -743,6 +745,11 @@ def test_what_a_stopped_download_left_is_said_before_its_request_is_dropped(
         for rid in list(host._pending):
             host.interrupt(rid)
 
+    def of_no_run(*args: Any, generations: Any, **kwargs: Any) -> Any:
+        return pull(*args, **kwargs)
+
+    if raised_in.endswith("of no run"):
+        monkeypatch.setattr(client, "pull", of_no_run)
     monkeypatch.setattr(client, "_drop", dropped)
     monkeypatch.setattr(client, "_loaded_or_past", interrupted)
     paint.does(fetch=_IN_C % True + _HELD)
