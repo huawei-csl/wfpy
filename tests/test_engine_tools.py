@@ -1146,7 +1146,7 @@ def look(request, job):
         (LOOK, 'cache_env = ["MY_CACHE"]\n', "passed",
          'and loads nothing. "The weights are not here."'),
         ("def look(request, job):\n    return {}\n", 'cache_env = ["MY_CACHE"]\n', "failed",
-         "with MY_CACHE at an empty folder, look said that nothing is missing, and the model was "
+         "with MY_CACHE at an empty folder, look did not say that the model is missing, and it was "
          "loaded. Name in cache_env every variable"),
         (LOOK, "", "not checked", 'cache_env = ["HF_HOME"]'),
     ],
@@ -1168,6 +1168,67 @@ def test_a_model_that_is_not_there_is_asked_for(
     assert missing["outcome"] == outcome and says in missing["said"], found
     # The model that is there is loaded all the same.
     assert any(one["name"] == "load" and one["outcome"] == "passed" for one in found["checks"])
+
+
+@pytest.mark.parametrize(
+    ("does", "outcome", "says"),
+    [
+        ("return {'folder': home, 'files': [home + '/w']}", "passed",
+         "by the files it names (1). wfpy does not ask it again before a run, until one of them"),
+        ("return {'folder': home}", "passed",
+         'It names no files, so wfpy asks it before every run. To spare that, return every file'),
+        ("return {'why': 'No weights.'}", "failed",
+         "The model 'm' is not on this computer: No weights."),
+        ("return {'folder': home, 'files': [home]}", "failed", ", which is no file. Name every"),
+        ("return {'refusals': [{'reason': 'It makes no picture.', 'fix': 'Ask less.'}]}", "failed",
+         "Its look refuses what this check asks: It makes no picture. Ask less."),
+        ("return {'unknown': 'the shelf is locked'}", "not checked",
+         "Its look cannot tell whether the model 'm' is here: the shelf is locked."),
+        ("return 7", "failed", "Its look: the engine 'mine' failed: wfpy cannot use what its look"),
+        ("return {'folder': home, 'files': [home + '/w'] * 5_001}", "passed",
+         "It names 5,001 files, and wfpy keeps 5,000 at most, so wfpy asks it before every run."),
+    ],
+)  # fmt: skip
+def test_its_look_is_tried(
+    project: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    does: str,
+    outcome: str,
+    says: str,
+) -> None:
+    (project / "w").write_text("w")
+    monkeypatch.setenv("MY_HOME", str(project))
+    look = f"\ndef look(request, job):\n    home = os.environ['MY_HOME']\n    {does}\n"
+    _engine(project, "import os\n" + CODE + look, f'answers = ["look"]\n{DATA}')
+    found = _checks(capsys, "--real")
+    [tried] = [one for one in found["checks"] if one["name"] == "look"]
+    assert tried["outcome"] == outcome and says in tried["said"], tried
+
+
+def test_an_engine_without_a_look_is_not_asked_one(
+    project: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _engine(project, CODE, DATA)
+    assert "look" not in {one["name"] for one in _checks(capsys, "--real")["checks"]}
+
+
+def test_the_guides_look_answers_as_the_guide_says(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    code = next(b for b in _blocks(GUIDE, "python") if b.startswith("def look("))
+    scope: dict[str, Any] = {}
+    exec(code, scope)
+    monkeypatch.setenv("THEIR_CACHE", str(tmp_path))
+    asks = [{"agent": "a", "options": {"seconds": 8}}, {"agent": "b", "options": {"seconds": 31}}]
+    request = {"model": "small", "asks": asks}
+    weights = tmp_path / "small" / "weights.safetensors"
+    assert scope["look"](request, None) == {"why": f"there is no {weights}"}
+    weights.parent.mkdir()
+    weights.write_bytes(b"w")
+    said = scope["look"](request, None)
+    assert (said["folder"], said["files"]) == (str(weights.parent), [str(weights)])
+    assert [no["agent"] for no in said["refusals"]] == ["b"]
 
 
 def _lists_a_file(project: Path, server: Server, cache: Path) -> Path:
