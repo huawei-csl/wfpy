@@ -2693,10 +2693,11 @@ def _end_from_outside(
     That process is in the host's group, as the download is, so that wfpy's
     end of that group ends it too. It is given ``END_DOWNLOAD_ENV`` alone of
     the environment, and what the download says from then on, as its host was
-    (``say_to``): each unfinished file that Python opens in it (``opened``).
-    ``caches``: where the partial files are, and ``scratch`` the folder an
-    engine works in; neither, and there is nothing to remove, but for the
-    programs that a fetch started."""
+    (``say_to``): each unfinished file that Python opens in it (``opened``),
+    written on a thread of its own, since a process that a disk holds reads
+    nothing, and the names may be more than a pipe holds. ``caches``: where the
+    partial files are, and ``scratch`` the folder an engine works in; neither,
+    and there is nothing to remove, but for the programs that a fetch started."""
     places = list(caches)
     program = [sys.executable, "-I", os.path.abspath(__file__), END_DOWNLOAD_ARG]
     if places or scratch:
@@ -2707,9 +2708,14 @@ def _end_from_outside(
                 stdout=subprocess.DEVNULL,
                 env={name: os.environ[name] for name in END_DOWNLOAD_ENV if name in os.environ},
             )
-            assert ends.stdin is not None
-            say_to(ends.stdin.fileno())
-            ends.stdin.close()  # a fork of this process would hold it open
+            pipe = ends.stdin
+            assert pipe is not None
+
+            def say() -> None:
+                say_to(pipe.fileno())
+                pipe.close()  # a fork of this process would hold it open
+
+            threading.Thread(target=say, name="opened", daemon=True).start()
             ends.wait(timeout=END_FROM_OUTSIDE_S)
         except Exception:  # whatever kept it from that end, it ends all the same
             pass

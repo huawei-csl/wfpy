@@ -2565,7 +2565,9 @@ place more, about 0.2 s to start), which stops the download, reads and removes
 its files and kills it by the host's own code (`_Download.end`), within the same
 3 s. That process reads what the download says in the host's place: first each
 unfinished file that an engine's own `fetch` has opened, before the stop, then
-each that it opens yet, so that one it had closed is removed too. It ends the programs that the `fetch` started, and
+each that it opens yet, so that one it had closed is removed too. The download
+says them on a thread of its own, so that a process that reads nothing does not
+hold it past the 10 s below. It ends the programs that the `fetch` started, and
 removes the folder the engine works in (`<scratch>`, empty where there is none).
 It loads no library, is in the host's process group, which wfpy ends whole when
 only the host died, and ends with the download: past 5 s (`END_LATE_S` more) it

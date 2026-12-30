@@ -5883,6 +5883,56 @@ def test_what_ends_a_download_from_outside_has_a_bound(tmp_path: Path) -> None:
         download.wait(timeout=30)
 
 
+#: A download whose host is gone. The process that it starts to end it is
+#: ``argv[2]``, which reads nothing, as one that a disk holds; what it has to
+#: say is more than a pipe holds.
+_NOBODY_READS = """
+import importlib.util, os, sys
+spec = importlib.util.spec_from_file_location("the_host_file", sys.argv[1])
+host = importlib.util.module_from_spec(spec)
+sys.modules["the_host_file"] = host
+spec.loader.exec_module(host)
+host.__file__, host.END_FROM_OUTSIDE_S = sys.argv[2], 0.3
+folder = sys.argv[3]
+opened = [f"{folder}/{n}{'long' * 50}.x" for n in range(600)]
+for name in opened:
+    open(name, "w").close()
+held = open(folder + "/held.x", "w")
+def say_to(pipe):
+    text = "".join(opened).encode()
+    try:
+        while text:
+            text = text[os.write(pipe, text):]
+    except BrokenPipeError:
+        pass  # its reader is ended
+host._end_from_outside([host.PartialFiles(folder, "*.x")], opened, "", say_to)
+print("ended", end="", flush=True)
+os._exit(0)
+"""
+
+
+def test_a_download_ends_itself_where_nobody_reads_what_it_opened(tmp_path: Path) -> None:
+    """Within the bound it has on the process that is to end it, which it then
+    ends, and with its files."""
+    reads_nothing, folder = tmp_path / "ends.py", tmp_path / "here"
+    reads_nothing.write_text("import time; time.sleep(600)")
+    folder.mkdir()
+    argv = [str(host_program.__file__), str(reads_nothing), str(folder)]
+    download = subprocess.Popen(
+        [sys.executable, "-I", "-c", _NOBODY_READS, *argv],
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True,
+    )  # fmt: skip
+    try:
+        said, _ = download.communicate(timeout=60)
+        assert (download.returncode, said) == (0, b"ended")
+        assert _until_none_in_the_group_of(download.pid) == {}
+        assert os.listdir(folder) == []
+    finally:
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(download.pid, signal.SIGKILL)
+        download.wait(timeout=30)
+
+
 def test_what_ends_a_download_from_outside_ends_its_own_starter_only() -> None:
     """A download that ended by itself meanwhile: its pid may be another
     process's by now, which is not stopped nor killed."""
