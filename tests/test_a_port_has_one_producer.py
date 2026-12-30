@@ -117,9 +117,19 @@ class Form:
     """One way to connect two producers into one port: the lines of the body
     after ``HEAD``, the last ``connect()`` marked ``#!`` and the first ``#1``;
     the port and its two producers as wfpy says them: a node by its name, a
-    port by its attribute, as the file writes it."""
+    port by its attribute, as the file writes it; and whether the two are made
+    in the two branches of one ``if_``."""
 
-    def __init__(self, body: str, port: str, first: str, second: str, into: str = "node") -> None:
+    def __init__(
+        self,
+        body: str,
+        port: str,
+        first: str,
+        second: str,
+        into: str = "node",
+        branches: bool = False,
+    ) -> None:
+        self.branches = branches
         self.text = HEAD + "".join(f"    {line}\n" if line else "\n" for line in body.splitlines())
         self.names = (port, first, second, into)
 
@@ -129,7 +139,7 @@ class Form:
 
     def said(self, file: str = "flow.py") -> str:
         lines = (self.line("#1"), self.line("#!"))
-        return second_producer_refusal(*self.names, lines=lines, file=file)
+        return second_producer_refusal(*self.names, branches=self.branches, lines=lines, file=file)
 
     def written(self, folder: Path, *, imports: bool = True) -> Path:
         path = folder / "flow.py"
@@ -182,6 +192,7 @@ SHOWN = {
         '    connect("B", e.In)\n'
         '    connect(e.Out, "Out")  #!',
         *('"Out"', "t.Out", "e.Out", "output"),
+        branches=True,
     ),
     "the branches of an if_ into a node": Form(
         "n = Up()\n"
@@ -193,6 +204,63 @@ SHOWN = {
         "    e = Up()\n"
         "    connect(e.Out, n.In)  #!",
         *("n.In", "t.Out", "e.Out"),
+        branches=True,
+    ),
+    "the branches of an if_, connected below it": Form(
+        "n = Up()\n"
+        "i = if_(True)\n"
+        "with i.then:\n"
+        "    t = Up()\n"
+        "with i.else_:\n"
+        "    j = if_(True)\n"
+        "    with j.then:\n"
+        "        e = Up()\n"
+        "connect(t.Out, n.In)  #1\n"
+        "connect(e.Out, n.In)  #!",
+        *("n.In", "t.Out", "e.Out"),
+        branches=True,
+    ),
+    "a loop in each branch, into a construct": Form(
+        "last = loop([])\n"
+        "i = if_(True)\n"
+        "with i.then:\n"
+        "    t = loop([1])\n"
+        "with i.else_:\n"
+        "    e = loop([2])\n"
+        "connect(t.item, last.iter)  #1\n"
+        "connect(e.item, last.iter)  #!",
+        *("last.iter", "t.item", "e.item", "control"),
+        branches=True,
+    ),
+    # Both of these may send, so a port for each is right.
+    "one branch of an if_ and what is outside it": Form(
+        "n = Up()\n"
+        "i = if_(True)\n"
+        "with i.then:\n"
+        "    t = Up()\n"
+        "connect(a.Out, n.In)  #1\n"
+        "connect(t.Out, n.In)  #!",
+        *("n.In", "a.Out", "t.Out"),
+    ),
+    "the branches of two if_s": Form(
+        "n = Up()\n"
+        "i, j = if_(True), if_(True)\n"
+        "with i.then:\n"
+        "    t = Up()\n"
+        "with j.else_:\n"
+        "    e = Up()\n"
+        "connect(t.Out, n.In)  #1\n"
+        "connect(e.Out, n.In)  #!",
+        *("n.In", "t.Out", "e.Out"),
+    ),
+    "two outer nodes, connected in the branches": Form(
+        "n = Up()\n"
+        "i = if_(True)\n"
+        "with i.then:\n"
+        "    connect(a.Out, n.In)  #1\n"
+        "with i.else_:\n"
+        "    connect(b.Out, n.In)  #!",
+        *_AB,
     ),
     "a loop's entry and its body": Form(
         "n = Up()\n"
@@ -342,6 +410,22 @@ def test_the_words_of_a_refusal() -> None:
             "Only one connection can go into a port. Put a node that merges them in front of i."
         )
     )
+    # One branch never sends, so a node with a port for each would wait for
+    # ever: that is not said.
+    for form, write in (
+        ("the branches of an if_ into a node", "Put a node that merges them in front of n"),
+        (
+            "the branches of an if_ into the workflow's output",
+            "Give the workflow an output for each, or put a node that merges them in front "
+            'of "Out"',
+        ),
+        ("a loop in each branch, into a construct", "Put a node that merges them in front of last"),
+    ):
+        assert (
+            SHOWN[form]
+            .said()
+            .endswith(f"go into a port. {write}, with an input port and an action for each branch.")
+        )
 
 
 @pytest.mark.parametrize("form", SHOWN)
@@ -410,6 +494,10 @@ def test_the_drawing_an_editor_asks_for_has_the_error_on_it(tmp_path: Path, form
     marked = [e for e in document["graph"]["edges"] if (e.get("meta") or {}).get("isErrored")]
     assert len(marked) == len(errors)
     assert all(e["toNode"] == node for e in marked)
+    # The graph lists them too, or an editor says it is partial and not why.
+    assert [e["message"] for e in document["errors"]] == [e["message"] for e in errors]
+    first = {"message": said, "file": str(path), "line": case.line("#!"), "column": 1}
+    assert document["errors"][0] == first
     # Both edges are drawn: nothing of the workflow is left out.
     assert len([e for e in document["graph"]["edges"] if e["toNode"] == node]) >= 2
 
@@ -436,10 +524,12 @@ def test_the_drawing_of_a_file_that_does_not_import_says_the_same(
 
 
 def test_a_file_with_another_fault_says_both(tmp_path: Path) -> None:
-    """The body is replayed past the line that raised."""
+    """The body is replayed past the line that raised, whose node has it."""
     path = tmp_path / "flow.py"
     path.write_text(SHOWN["a task"].text + "    connect(a.Out, n.Nope)\n", encoding="utf-8")
-    nodes = {n["label"]: n for n in _document(path)["graph"]["nodes"]}
+    document = _document(path)
+    assert [e["message"] for e in document["errors"]] == [SHOWN["a task"].said()]
+    nodes = {n["label"]: n for n in document["graph"]["nodes"]}
     assert [d["code"] for d in nodes["n"]["meta"]["diagnostics"]] == [
         "unknown_port",
         "second_producer",
@@ -733,6 +823,8 @@ connect(a.Out, "Out")
 with i.then:
     t = Up()
     connect(t.Out, "Other")
+with i.else_:
+    e = Up()
 """
 
 
@@ -769,6 +861,8 @@ def _ends(form: str, source: str, target: str) -> dict[str, Any]:
         ("each.iter", "each.iter", "control", "connect(a.Out, each.iter)"),
         ("Out", '"Out"', "output", 'connect(a.Out, "Out")'),
         ("Other", '"Other"', "output", 'connect(t.Out, "Other")'),
+        # The producer it has is an input of the workflow.
+        ("a.In", "a.In", "node", 'connect("A", a.In)'),
     ],
 )
 def test_the_editor_s_connect_and_its_check_refuse_it_alike(
@@ -779,7 +873,7 @@ def test_the_editor_s_connect_and_its_check_refuse_it_alike(
     path = Form(WIRED, *_AB).written(tmp_path)
     before = path.read_text(encoding="utf-8")
     line = [text.strip() for text in before.splitlines()].index(at) + 1
-    first = "t.Out" if target == "Other" else "a.Out"
+    first = {"Other": "t.Out", "a.In": '"A"'}.get(target, "a.Out")
     said = second_producer_refusal(named, first, "b.Out", into, lines=(line,), file="flow.py")
     for op in ("checkConnection", "connect"):
         answer = _sidecar(path, op, **_ends(form, "b.Out", target))
@@ -788,6 +882,13 @@ def test_the_editor_s_connect_and_its_check_refuse_it_alike(
         details = answer.diagnostic["details"]
         assert (details["producer"], details["line"]) == (first, line)
         assert path.read_text(encoding="utf-8") == before
+
+
+def test_the_editor_is_told_of_the_two_branches_too(tmp_path: Path) -> None:
+    path = Form(WIRED, *_AB).written(tmp_path)
+    answer = _sidecar(path, "connect", **_ends("port", "e.Out", "Other"))
+    assert answer.diagnostic["code"] == "second_producer"
+    assert answer.message.endswith(", with an input port and an action for each branch.")
 
 
 def test_the_editor_writes_a_first_producer_and_a_fan_out(tmp_path: Path) -> None:

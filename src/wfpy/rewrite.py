@@ -45,6 +45,7 @@ from wfpy._source_repair import SourceFault
 from wfpy.graph import (
     duplicate_connection_notice,
     duplicate_connection_refusal,
+    in_two_branches,
     second_producer_refusal,
 )
 from wfpy._action_keys import CODE as ACTION_KEY
@@ -2329,6 +2330,17 @@ def _known_edges(
     ]
 
 
+def _from_two_branches(
+    drawn: dict[str, dict[str, Any]], one: dict[str, Any], other: dict[str, Any]
+) -> bool:
+    """`graph.in_two_branches` of the nodes of two ends, among those `drawn`."""
+    first, second = (
+        str(drawn.get(str(end.get("nodeId")), {}).get("scope", "")).split("/")
+        for end in (one, other)
+    )
+    return in_two_branches(first, second)
+
+
 def _say_second_producers(
     nodes: list[dict[str, Any]],
     edges: list[dict[str, Any]],
@@ -2360,6 +2372,7 @@ def _say_second_producers(
             _written_end(earlier["from"]),
             _written_end(source),
             _is_port_of(target, node),
+            branches=_from_two_branches(drawn, earlier["from"], source),
             lines=(earlier["location"]["line"], location["line"]),
             file=location["file"],
         )
@@ -7703,6 +7716,7 @@ class RewriteEngine:
                 first,
                 producer,
                 _is_port_of(written["to"], nodes.get(str(written["to"].get("nodeId")), {})),
+                branches=_from_two_branches(nodes, other["from"], written["from"]),
                 lines=(joined_at,),
                 file=self.file_path,
             ),
