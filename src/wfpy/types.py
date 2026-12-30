@@ -485,8 +485,13 @@ class PortInstance(NoValue):
         return self.port_descriptor.name or self.port_descriptor.attr_name
 
     def __repr__(self) -> str:
-        actor_name = getattr(self.actor_instance, "_wfpy_instance_name", "?")
-        return f"PortInstance({actor_name}.{self.port_name})"
+        # Of two ports of a node this text tells which one it is, so where an
+        # input and an output have one name it says the side too.
+        actor_name, name = getattr(self.actor_instance, "_wfpy_instance_name", "?"), self.port_name
+        meta = getattr(self.actor_instance, "_wfpy_meta", None)
+        both = all(name in getattr(meta, f"{side}_ports", ()) for side in ("input", "output"))
+        side = f", {port_side(name, self.port_descriptor.direction)}" if both else ""
+        return f"PortInstance({actor_name}.{name}{side})"
 
     def _identity(self) -> tuple[Any, ...]:
         return self.actor_instance, self.port_descriptor

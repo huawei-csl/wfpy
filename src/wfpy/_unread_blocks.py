@@ -37,9 +37,10 @@ from __future__ import annotations
 import ast
 import builtins
 import sys
+from collections import Counter
 from collections.abc import Callable, Iterator
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import libcst as cst
 
@@ -553,22 +554,40 @@ class Reader:
 def _times_bound(function: ast.AST, name: str) -> int:
     """How often ``function`` binds ``name``, in any block of it and in any
     function in it: a value it is given, a parameter, an import, a `del`."""
-    times = 0
-    for part in ast.walk(function):
-        if isinstance(part, ast.Name):
-            times += part.id == name and not isinstance(part.ctx, ast.Load)
-        elif isinstance(part, ast.arg):
-            times += part.arg == name
-        elif isinstance(part, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-            times += part.name == name and part is not function
-        elif isinstance(part, ast.alias):
-            times += (part.asname or part.name.partition(".")[0]) == name
-        elif isinstance(part, (ast.Global, ast.Nonlocal)):
-            times += name in part.names
-        else:
-            # `except E as name`, `case Up() as name`, `case {**name}`.
-            times += name in (getattr(part, "name", None), getattr(part, "rest", None))
-    return times
+    return bound_names(function)[name]
+
+
+def bound_names(function: ast.AST) -> Counter[str]:
+    """Each name ``function`` binds and how often (`_times_bound`), read in one
+    walk of it, which its tree keeps: an edit reads its file anew."""
+    kept = function.__dict__
+    if "_wfpy_bound_names" not in kept:
+        times: Counter[str] = Counter()
+        for part in ast.walk(function):
+            if part is not function or not isinstance(part, _DEFINITIONS):
+                times.update(_names_bound_by(part))
+        kept["_wfpy_bound_names"] = times
+    return cast("Counter[str]", kept["_wfpy_bound_names"])
+
+
+_DEFINITIONS = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+
+
+def _names_bound_by(part: ast.AST) -> set[str]:
+    if isinstance(part, ast.Name):
+        return set() if isinstance(part.ctx, ast.Load) else {part.id}
+    if isinstance(part, ast.arg):
+        return {part.arg}
+    if isinstance(part, ast.alias):
+        return {part.asname or part.name.partition(".")[0]}
+    if isinstance(part, (ast.Global, ast.Nonlocal)):
+        return set(part.names)
+    # `except E as name`, `case Up() as name`, `case {**name}`, a definition.
+    return {
+        name
+        for name in (getattr(part, "name", None), getattr(part, "rest", None))
+        if isinstance(name, str)
+    }
 
 
 def _first_place(function: ast.AST, name: str) -> tuple[int, int]:

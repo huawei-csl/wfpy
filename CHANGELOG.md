@@ -1142,12 +1142,18 @@ and Claude Code a turn as well.
   `p.Out is a port, not the value it sends. See line 12 of flow.py.`, with what
   to write. `if_(p.Out == "PASS")` compared the port, so it was false for every
   value `p` sent, and `not p.Out`, `p.Out and q.Out` and `if p.Out:` were
-  constants too, without a word. To compare a port, to order it, to look into it
-  (`in`), to test it (`not`, `and`, `or`, `bool()`, `if`, `while`, `assert`) and
-  to compute with it are errors. The drawings show the same words (code
-  `port_not_a_value`), and no edit of the sidecar writes such an expression. A
-  helper that may be given no port asks `if port is not None:`, not `if port:`.
-  Outside a body, as in a test, a port compares as before.
+  constants too, without a word. A port in `==`, `!=`, `<`, `<=`, `>`, `>=` or
+  `in`, one that is tested (`not`, `and`, `or`, `bool()`, `if`, `while`,
+  `assert`) and one that is computed with are errors. The drawings show the same
+  words (code `port_not_a_value`), and no edit of the sidecar writes such an
+  expression. A helper that may be given no port asks `if port is not None:`,
+  not `if port:` or `if port != None:`, and one that asks whether two ports are
+  the same compares their texts, `str(a) == str(b)`, which now differ for an
+  input and an output of one name too. Outside a body, as in a test, a port
+  compares as before.
+- `p.Out is True` runs, since Python asks an object nothing for `is`, and is
+  false for every value: the drawings warn of it (code `port_never_the_same`),
+  and of `is` between two ports.
 - The sidecar's `updateNodeParameter` of an `if_`'s condition or a `loop`'s list
   refuses what `createIf` and `createLoop` refuse (`loop(5)`, a node for its
   port, an input port).

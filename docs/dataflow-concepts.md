@@ -302,12 +302,22 @@ Behaviours that are easy to trip over, all verified against the current version.
 - **A zero-input action needs `consumes={}` explicitly.** Omitting `consumes`
   means "infer from input ports"; such an action never fires on its own when the
   actor has any input port.
-- **A port is no value.** To compare a port in a workflow's body, to test it
-  as true or false or to compute with it is an error before the run:
-  `if_(p.Out == "PASS")`, `not p.Out`, `p.Out and q.Out`, `if p.Out:`,
-  `p.Out + 1`. See *Choice and iteration* above. `is None` and `is not None`
-  are left, for a helper that may be given no port. The text of a port
-  (`f"{p.Out}"`) is the port's name, not a value.
+- **A port is no value.** In a workflow's body these are an error before the
+  run: a port in `==`, `!=`, `<`, `<=`, `>`, `>=` or `in`, a port tested as true
+  or false (`not p.Out`, `p.Out and q.Out`, `if p.Out:`), and a port computed
+  with (`p.Out + 1`). See *Choice and iteration* above.
+
+  `is` cannot be an error, since Python asks the port nothing. Only `is None`
+  and `is not None` mean anything, for a helper that may be given no port.
+  `p.Out is True` runs, and is false for every value `p` sends: a drawing warns
+  of it. The text of a port (`f"{p.Out}"`) is the port's name, not a value.
+
+  To ask whether two ports are the same port, compare their texts:
+
+  ```python
+  if str(port) not in [str(one) for one in seen]:
+      seen.append(port)
+  ```
 - **Inputs do not fan in.** An input port reads from a single source; a second
   edge into the same port is silently ignored. To merge streams, give the actor
   one input port per source (a join) — see 03 and 06.

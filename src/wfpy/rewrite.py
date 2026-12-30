@@ -2401,15 +2401,53 @@ def _touches(edge: dict[str, Any], names: set[str]) -> bool:
     )
 
 
-def _binds_attribute(klass: ast.ClassDef, name: str) -> bool:
-    """Whether the body of ``klass`` gives its instances an attribute ``name``."""
+def _may_hide_its_ports(klass: ast.ClassDef, name: str) -> bool:
+    """Whether ``x.name`` of an instance of ``klass`` may be another thing than
+    its port: the body gives it an attribute ``name``, or answers for its
+    attributes, or hands the instance on as it is made."""
     for part in klass.body:
+        if isinstance(part, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            if part.name in ("__getattribute__", "__getattr__", "__new__"):
+                return True
+            if part.name in ("__init__", "__post_init__") and any(
+                isinstance(given, ast.Name) and given.id == itself.arg
+                for itself in [*part.args.posonlyargs, *part.args.args][:1]
+                for call in ast.walk(part)
+                if isinstance(call, ast.Call)
+                for given in (*call.args, *(keyword.value for keyword in call.keywords))
+            ):
+                return True
         targets = getattr(part, "targets", None) or [getattr(part, "target", None)]
         if name == getattr(part, "name", None) or any(
             isinstance(target, ast.Name) and target.id == name for target in targets
         ):
             return True
     return False
+
+
+def _may_write_attribute(tree: ast.AST | None, name: str) -> bool:
+    """Whether the file of ``tree`` may write an attribute ``name`` of an
+    object: `x.name = 5`, `setattr(x, "name", 5)`, or by a word that says none
+    (`x.__dict__`, `vars(x)`). Read once, and kept on its tree."""
+    if tree is None:
+        return True
+    kept = tree.__dict__
+    if "_wfpy_written_attributes" not in kept:
+        written: set[str | None] = set()
+        for part in ast.walk(tree):
+            if isinstance(part, ast.Attribute):
+                if not isinstance(part.ctx, ast.Load):
+                    written.add(part.attr)
+                elif part.attr in ("__dict__", "__setattr__", "__delattr__"):
+                    written.add(None)
+            elif isinstance(part, ast.Name) and part.id == "vars":
+                written.add(None)
+            elif isinstance(part, ast.Call) and isinstance(part.func, ast.Name):
+                if part.func.id in ("setattr", "delattr"):
+                    word = getattr(part.args[1], "value", None) if len(part.args) > 1 else None
+                    written.add(word if isinstance(word, str) else None)
+        kept["_wfpy_written_attributes"] = written
+    return not kept["_wfpy_written_attributes"].isdisjoint((name, None))
 
 
 def _written_end(end: dict[str, Any]) -> str:
@@ -4515,7 +4553,7 @@ class RewriteEngine:
             isinstance(part, ast.Attribute)
             and isinstance(part.value, ast.Name)
             and port(part.value.id, part.attr)
-            for part, _use, _line in asked(_ast_parse(_expr_to_code(given).strip(), "eval").body)
+            for part, *_how in asked(_ast_parse(_expr_to_code(given).strip(), "eval").body)
         )
 
     def _note_written_value(
@@ -4714,13 +4752,16 @@ class RewriteEngine:
         from wfpy._project_index import _control_ports, declared_as, declared_ports
         from wfpy._unread_blocks import _times_bound
 
-        index = self._unread_reader().index
+        reader = self._unread_reader()
+        index = reader.index
         made = {str(node.get("id", "")): str(node.get("ref", "")) for node in nodes}
 
         def port_of(name: str, attr: str) -> tuple[str, str] | None:
             ref = made.get(name)
             if not ref or _times_bound(function, ref.split("(")[0].split(".")[0].strip()):
                 return None
+            if _may_write_attribute(index.tree(reader.file), attr):
+                return None  # `x.P = 5`, of this node or of another
             kind = self._control_kind(ref)
             if kind is not None:
                 ports = _control_ports("if_" if kind == "if" else kind) or []
@@ -4728,8 +4769,11 @@ class RewriteEngine:
             found = declared_as(index, self.file_path, ref)
             if found is not None and found[0] != "workflow":
                 read = _static_actions(index, found[1])
-                # A field of the class by that name is what `x.P` reads.
-                if read is None or any(_binds_attribute(klass, attr) for _file, klass in read[0]):
+                if read is None or any(
+                    _may_hide_its_ports(klass, attr)
+                    or _may_write_attribute(index.tree(file), attr)
+                    for file, klass in read[0]
+                ):
                     return None
             for port in declared_ports(index, self.file_path, ref) or []:
                 if attr == port["attr"] or attr in cast(list[str], port.get("aliases") or []):
@@ -4742,10 +4786,11 @@ class RewriteEngine:
         self, fn: cst.FunctionDef, nodes: list[dict[str, Any]]
     ) -> list[tuple[dict[str, Any], dict[str, Any]]]:
         """Each port the body `fn` uses as a value, which a run refuses there
-        (`_port_value`): the error, and the node it is shown on, the `if_` or
-        the `loop` the statement makes, else the port's."""
-        from wfpy._port_value import CODE, refused_values
-        from wfpy._unread_blocks import _function_at, _times_bound
+        (`_port_value`), and each it asks `is True`, which is a warning, since
+        it runs: what is said, and the node it is shown on, the `if_` or the
+        `loop` the statement makes, else the port's."""
+        from wfpy._port_value import CODE, SAME_CODE, never_the_same, refused_values
+        from wfpy._unread_blocks import _function_at
 
         reader = self._unread_reader()
         line = self._line_of(fn)
@@ -4754,14 +4799,18 @@ class RewriteEngine:
         if not isinstance(function, (ast.FunctionDef, ast.AsyncFunctionDef)):
             return []
         drawn = {str(node.get("id", "")): node for node in nodes}
-        found = []
-        for message, at, owner, statement in refused_values(
+        port_of = self._port_of_node(nodes, function)
+        refused = refused_values(
             function,
             self.file_path,
-            self._port_of_node(nodes, function),
+            port_of,
             lambda at: reader.every_run_comes_to(line, [at]),
-            reader.index.binding(reader.file, "bool") is not None
-            or _times_bound(function, "bool") > 0,
+            self._bool_of_its_own(function),
+        )
+        found = []
+        for code, (message, at, owner, statement) in (
+            *((CODE, one) for one in refused),
+            *((SAME_CODE, one) for one in never_the_same(function, self.file_path, port_of)),
         ):
             shown = drawn[owner]
             for target in getattr(statement, "targets", None) or [getattr(statement, "target", 0)]:
@@ -4770,36 +4819,47 @@ class RewriteEngine:
                     shown = node
                     break
             entry = {
-                "severity": "error",
-                "code": CODE,
+                "severity": "error" if code == CODE else "warning",
+                "code": code,
                 "message": message,
                 "location": {"file": self.file_path, "line": at},
             }
             found.append((entry, shown))
         return found
 
+    def _bool_of_its_own(self, function: ast.AST) -> bool:
+        """Whether `bool` in the body `function` is not Python's."""
+        from wfpy._unread_blocks import _times_bound
+
+        reader = self._unread_reader()
+        bound = reader.index.binding(reader.file, "bool")
+        return bound is not None or _times_bound(function, "bool") > 0
+
     def _refuse_port_value(self, expr: cst.BaseExpression, fn: cst.FunctionDef) -> None:
         """Refuse an expression to be written into the body `fn` that uses a
         port as a value, in the run's words."""
-        from wfpy._port_value import CODE, refused_value
+        from wfpy._port_value import CODE, asked, refused_value
         from wfpy._unread_blocks import _function_at
 
         try:
             value = _ast_parse(_expr_to_code(expr).strip(), mode="eval").body
         except (SyntaxError, ValueError):
             return
-        if isinstance(value, (ast.Constant, ast.Name, ast.Attribute)):
+        if next(asked(value), None) is None:
             return
         reader, line = self._unread_reader(), self._line_of(fn)
         tree = reader.index.tree(reader.file)
         function = _function_at(tree, line) if tree is not None and line else None
         if function is None:
             return
-        try:
-            nodes = self._drawn_nodes(fn.name.value)
-        except RewriteError:
-            return
-        said = refused_value(value, function, self._port_of_node(nodes, function))
+
+        def port_of() -> Any:
+            try:
+                return self._port_of_node(self._drawn_nodes(fn.name.value), function)
+            except RewriteError:
+                return lambda _name, _attr: None
+
+        said = refused_value(value, function, port_of, self._bool_of_its_own(function))
         if said is not None:
             raise RewriteError(message=said, diagnostic={"code": CODE})
 
@@ -7636,7 +7696,8 @@ class RewriteEngine:
         values: dict[int, list[dict[str, Any]]] = {}
         for entry_of_value, shown_on in self._ports_used_as_values(fn, nodes):
             values.setdefault(id(shown_on), []).append(entry_of_value)
-            refusals.setdefault(entry_of_value["message"], copy.deepcopy(entry_of_value))
+            if entry_of_value["severity"] == "error":
+                refusals.setdefault(entry_of_value["message"], copy.deepcopy(entry_of_value))
         for node in nodes:
             name, ref = str(node.get("id", "")), str(node.get("ref", ""))
             if ref not in declared_by_ref:

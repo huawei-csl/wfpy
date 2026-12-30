@@ -59,6 +59,7 @@ _NODE_CODES = (
     "two_sources",
     "no_source",
     "port_not_a_value",
+    "port_never_the_same",
 )
 #: Those that are a run's refusal, in its own words.
 _REFUSALS = (

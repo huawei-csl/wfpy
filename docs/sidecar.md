@@ -322,8 +322,10 @@ The codes of a graph's warnings: `port_without_direction`, `second_producer`,
 `type_not_read`, `end_not_read`, `action_key`, and, for a class whose `action`
 wfpy infers, `inferred_action_without_output` (what it returns goes nowhere) and
 `inferred_action_reads_less` (it has fewer parameters than the class has inputs,
-so it never reads some of them), and `no_source` (an `if_` or a `loop` that
-nothing feeds). The codes of its errors: `syntax_error`, `port_name_shared`,
+so it never reads some of them), `no_source` (an `if_` or a `loop` that
+nothing feeds), and `port_never_the_same` (a port asked whether it is True, False
+or another value or port, by the word "is": it runs, and has one answer whatever
+is sent; on the construct the statement makes, else on the port's node). The codes of its errors: `syntax_error`, `port_name_shared`,
 `node_not_port`, `not_a_port`, `not_iterable`, `two_sources` (a warning where
 the value written may be `None`) and `port_not_a_value` (a port compared, tested
 or computed with in a workflow's body; on the construct the statement makes,
