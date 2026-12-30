@@ -548,7 +548,8 @@ and Claude Code a turn as well.
     does not stop within `cancel_grace_s`, one that does not exit within the
     10 s a close gives it, one that died), it stops the group first, reads
     the partial files its processes hold open, kills it, removes them, and
-    waits up to 2 s for the killed processes to be gone. The open files are read from
+    waits for the killed processes to be gone, 2.5 s at most in all. The
+    open files are read from
     `/proc` on Linux and from libproc on macOS; elsewhere none is read, and
     a download's partial file is left. Only a file in a Hugging Face cache
     that the host named for its download is removed, and only while its
@@ -1620,6 +1621,41 @@ and Claude Code a turn as well.
   while an agent's question is open. After one, once its firings have
   ended, the process waits 5 seconds at most for a reader to take the
   outputs and the last line, and another Ctrl-C ends it at once.
+- `wfpy models pull`, with `--json-lines` or without, could not be stopped
+  once its reader had stopped reading without going (a pager on its first
+  page, a terminal held by Ctrl-S, an editor that no longer reads): no
+  number of Ctrl-C ended it, and the download went on. The same reader
+  also ended a download that went well, taken for one that receives nothing
+  once `download_stall_s` had passed. Its lines are now written by a thread
+  that does nothing else, so the model host is read whatever the reader
+  does, and the progress lines that wait for a reader are one, the last.
+  One Ctrl-C stops the download, keeps what it had as after any stop, says
+  so on the stream that is read, and gives up within 5 seconds the line
+  that nobody reads. With `--json-lines`, where that line was all the stop
+  said, a line on stderr now says after 2 seconds that nothing reads the
+  lines, and that wfpy waits 3 more seconds for a reader. One that reads,
+  however slowly, is waited for and has its `end`. The other `wfpy models` commands and `wfpy
+  engines` end the same way, also when the Ctrl-C comes while they print
+  what they found, and how far a check of files placed by hand is holds
+  back no model host. A second Ctrl-C now ends at once a model host that
+  does not close, which took 10 seconds.
+- `wfpy models pull` into a pipe or a file: its lines came all together at
+  its end. Each now comes as it is said.
+- What `wfpy models pull` says when it does not end as planned:
+  - A failure is on stderr whether or not anybody reads stdout, with
+    `--json-lines` too where its `end` found no reader. A Ctrl-C after it
+    says that the pull had failed.
+  - A Ctrl-C before the download began says so. It said that the files the
+    download had completed stay in the cache. With `--json-lines` there is an
+    `end` then too, and a Ctrl-C while the command starts or ends no longer
+    shows a Python traceback, in any `wfpy models` or `wfpy engines` command.
+  - A reader that goes once the pull has ended is said to have missed its
+    last lines. wfpy said that the pull had stopped.
+- A download that wfpy has ended while the disk still writes its file is said
+  so, once, and wfpy no longer waits for it twice. Its process is gone as soon
+  as the disk answers. wfpy said that it still ran, or nothing at all.
+- On Python 3.10, how far a download is was cut to one character on a
+  terminal that says no width; it is now taken as 80 columns wide.
 - What wfpy does around a model's load and generation is now one code for
   every engine, and six things differ from before:
   - After a picture, the free memory held to `headroom_mb` is read once its
@@ -2952,6 +2988,13 @@ and Claude Code a turn as well.
     request with no end at all, for a file `connect` may not write and for an
     `expectedRevision` that is no longer the file's. It answers what `connect`
     answers to the same request.
+- A viewer with several producers on one port shows what each of them sends. A
+  picture or a file whose producer finished after the one connected first had
+  sent its last was never shown, and stayed in the run's `leftovers`; with a
+  first producer that sent nothing, the viewer showed none at all. A firing of
+  a viewer takes what waits, the producers in the order they are connected.
+  Nothing changes for the nodes that read the producer connected first. It was
+  so since the first release.
 
 ### Documentation
 - A task's folder for the files it makes: the run's, which

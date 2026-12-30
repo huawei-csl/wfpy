@@ -54,7 +54,6 @@ from wfpy import _model_host_client as _client_module
 from wfpy._failure_fields import fields_of
 from wfpy._generation_progress import Progress
 from wfpy._model_host_client import (
-    CLOSE_WAIT_S,
     REGISTRY,
     RELOADS_AT_MOST,
     HostSpec,
@@ -4493,8 +4492,8 @@ def test_ctrl_c_during_models_pull_stops_the_download(
     while a download stalled past download_stall_s is being stopped (the host stopped,
     so that its grace of 60 s would run out) kills the host at once, with
     its process group; a second one, after a first that cancelled the
-    download of a stopped host, comes in the close of the host, which kills
-    it once its wait ends. The partial file goes with the host each time."""
+    download of a stopped host, comes in the close of the host, and kills it
+    at once. The partial file goes with the host each time."""
     _publish(tmp_path, "org/vega")
     timeout = "\ndownload_stall_s = 3" if stopping == "past-load-timeout" else ""
     limits = "cancel_grace_s = 60" + timeout
@@ -4559,15 +4558,10 @@ def test_ctrl_c_during_models_pull_stops_the_download(
     assert proc.returncode == -signal.SIGINT, err[-3000:]
     assert "interrupted: the download was stopped" in err
     assert "Traceback" not in err, err[-3000:]
-    if stopping == "second-ctrl-c":
-        # The first Ctrl-C cancelled the download without a wait, and the
-        # pull's end closes the host, which a stopped host does not end: the
-        # second one comes in that close, and wfpy's exit closes it again,
-        # killing it after the close's 10 s.
-        assert took < CLOSE_WAIT_S + 5
-    else:
-        # Closing a host that does not exit would take 10 s, and the grace 60.
-        assert took < 5
+    # Closing a host that does not exit would take 10 s, and the grace 60.
+    # The second Ctrl-C comes in that close, which the first one began: it
+    # raises nothing there, and kills the host.
+    assert took < 5
     assert _gone_within([host_pid], 10)
     assert _gone_within(download, host_program.PARENT_POLL_S + 10)
     assert _no_whole_weights(tmp_path, "org/vega")
