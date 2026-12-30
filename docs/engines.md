@@ -499,12 +499,23 @@ says how far it is. It never uses one that is not the file you listed: it says
 which one it is, and `wfpy models pull` downloads the right one in its place.
 
 **Where a server asks for a login,** write its address above the first table,
-`token_origin = "https://huggingface.co"`, and `token_env = {}` in `[table]`. The
-person then writes the name of the variable that holds their token in their own
-connectors file, `~/.config/wfpy/connectors.toml`: `token_env = "HF_TOKEN"`, in
-the model's table. wfpy sends the token to that server and to no other. It does
-not send it for an engine that belongs to a project alone: it says so, and which
-lines the person adds to allow it.
+`token_origin = "https://huggingface.co"`, and `token_env = {}` in `[table]`.
+wfpy sends the token to that server and to no other. For the Hugging Face hub,
+your project's table may name the hub's own variable, `token_env = "HF_TOKEN"`.
+For any other server or variable, the person writes two lines in the model's
+table of their own connectors file, `~/.config/wfpy/connectors.toml`:
+`token_env`, the variable that holds their token, and `engine`, your engine's
+name. For an engine that belongs to a project alone they name its folder there
+too. wfpy sends no token through a host that a project's file changed: another
+`python`, or anything in its `env`. So leave both out of your project's
+`[hosts.*]` tables, and say in its README what the person writes in their own.
+Where wfpy sends no token, it says so, and what to do.
+
+This is about what wfpy sends. Your `engine.py` runs with the person's whole
+environment, their tokens included, and wfpy does not shut it in. So does the
+`python` a project names for a host, at every command that starts one, `wfpy
+engines check` too. Say it to whoever uses your engine: use only a project, and
+an engine, you trust.
 
 ## Giving it to others
 
