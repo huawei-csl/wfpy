@@ -127,6 +127,24 @@ FORMS: dict[str, tuple[str, str, list[str]]] = {
         TWO + "    wire(a, b)\n",
         [A_TO_B],
     ),
+    # A name bound again by the statement gives the helper what it held above.
+    "its name bound again to what it returns": (
+        WIRE + "    return y\n",
+        TWO + "    a = wire(a, b)\n    connect(a.Out, 'Out')\n",
+        # `a` and `b` hold the second node at the end, and `a` is bound first.
+        ["src.Out -> a.In", 'a.Out -> "Out"'],
+    ),
+    "both names bound again": (
+        WIRE + "    return y\n",
+        TWO + "    a, b = b, wire(a, b)\n    connect(b.Out, 'Out')\n",
+        # `a` and `b` hold the second node at the end, and `a` is bound first.
+        ["src.Out -> a.In", 'a.Out -> "Out"'],
+    ),
+    "a loop's own list": (
+        WIRE,
+        TWO + "    for a in [a]:\n        pass\n    wire(a, b)\n",
+        [A_TO_B],
+    ),
     "by keyword": (WIRE, FOUR + "    wire(y=b, x=a)\n    wire(c, y=d)\n", [A_TO_B, C_TO_D]),
     "keyword only": (
         "def wire(*, x, y):\n    connect(x.Out, y.In)\n",

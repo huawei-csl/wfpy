@@ -2002,6 +2002,13 @@ def _names_bound(node: cst.CSTNode) -> list[str]:
             else:
                 names.append(_expr_to_code(alias.name).split(".")[0])
 
+    return [*names, *_names_bound_inside(node)]
+
+
+def _names_bound_inside(node: cst.CSTNode) -> list[str]:
+    """The names each `:=` of a statement binds."""
+    names: list[str] = []
+
     class _Walrus(cst.CSTVisitor):
         def visit_NamedExpr(self, expr: cst.NamedExpr) -> None:
             if isinstance(expr.target, cst.Name):
@@ -2271,7 +2278,10 @@ class _Flow:
 
     def rebinds(self, simple: cst.CSTNode) -> None:
         """A statement's names bound again: to the node another name holds
-        (`q = p`, `a, b = p, q`, `q: Up = p`), or to none known here."""
+        (`q = p`, `a, b = p, q`, `q: Up = p`), or to none known here. Asked
+        once the calls of the statement are read, whose arguments are what
+        the names held above it (`a = wire(a, b)`); a `:=` binds its name as
+        it is read."""
         held: list[tuple[str, int, str]] = []
         if isinstance(simple, cst.Global):
             names = {item.name.value for item in simple.names}
@@ -2301,7 +2311,8 @@ class _Flow:
                 pairs(assigned.target, simple.value)
         elif isinstance(simple, cst.AnnAssign) and simple.value is not None:
             pairs(simple.target, simple.value)
-        for name in _names_bound(simple):
+        inside = _names_bound_inside(simple)
+        for name in _names_bound(simple)[: -len(inside) or None]:
             self.unbind(name)
         for name, key, said in held:
             self.bind(name, key)
@@ -4450,15 +4461,24 @@ class RewriteEngine:
         item after it (the body is not read: its names are the flow's that
         `_node_names` says the reading does not follow). A target over
         anything else stands for no node known here."""
+        last = self._last_of_a_list(stmt.iter, into)
         flow = into.flow
         assigned = cst.Assign(targets=[cst.AssignTarget(stmt.target)], value=cst.Name("_"))
         for name in _names_bound(assigned):
             flow.unbind(name)
-        items = stmt.iter
+        place = into.place(stmt)
+        if last is not None and isinstance(stmt.target, cst.Name) and place is not None:
+            flow.bind(stmt.target.value, last)
+            flow.followed_loops.add(place[0])
+
+    def _last_of_a_list(self, items: cst.BaseExpression, into: _Body) -> int | None:
+        """The node that is the last item of what a `for` goes through, where
+        that is a list or a tuple written there, with the nodes it makes put
+        in the drawing."""
         if not isinstance(items, (cst.List, cst.Tuple)) or not items.elements:
-            return
+            return None
         if not all(isinstance(element, cst.Element) for element in items.elements):
-            return
+            return None
         last: int | None = None
         for element in items.elements:
             value = element.value
@@ -4466,13 +4486,10 @@ class RewriteEngine:
                 made = _expr_to_code(value.func) != "connect"
                 last = self._read_call(value, into, kept=True).key if made else None
             elif isinstance(value, cst.Name):
-                last = flow.lookup(value.value)
+                last = into.flow.lookup(value.value)
             else:
                 last = None
-        place = into.place(stmt)
-        if last is not None and isinstance(stmt.target, cst.Name) and place is not None:
-            flow.bind(stmt.target.value, last)
-            flow.followed_loops.add(place[0])
+        return last
 
     def _note_unread_block(
         self, stmt: cst.CSTNode, flow: _Flow, place: tuple[int, int | None] | None
@@ -4994,6 +5011,19 @@ class RewriteEngine:
             if isinstance(simple, cst.Assign) and isinstance(simple.value, cst.Name)
             else None
         )
+        for name in _names_bound_inside(simple):
+            flow.unbind(name)
+        given = [
+            (
+                target,
+                call,
+                self._read_call(
+                    call, into, kept=isinstance(target, cst.Name), written_at=written_at
+                ),
+            )
+            for target, call, written_at in _assigned_calls(simple)
+            if isinstance(target, cst.Name) or self._helper_called(call, into) is not None
+        ]
         # A name bound again stands for what it is bound to now: a
         # node another name holds (`q = p`, `a, b = p, q`), or none.
         flow.rebinds(simple)
@@ -5001,12 +5031,7 @@ class RewriteEngine:
             for assigned in simple.targets:
                 if isinstance(assigned.target, cst.Name):
                     flow.functions[assigned.target.value] = function
-        for target, call, written_at in _assigned_calls(simple):
-            if not isinstance(target, cst.Name) and self._helper_called(call, into) is None:
-                continue
-            held = self._read_call(
-                call, into, kept=isinstance(target, cst.Name), written_at=written_at
-            )
+        for target, call, held in given:
             _give_to(target, held, flow)
             if isinstance(simple, cst.Assign) and simple.value is call:
                 for assigned in simple.targets[1:]:
