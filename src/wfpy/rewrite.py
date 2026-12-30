@@ -16,6 +16,7 @@ import tempfile
 import textwrap
 import warnings
 from pathlib import Path
+from collections.abc import Collection
 from typing import (
     IO,
     TYPE_CHECKING,
@@ -1737,6 +1738,19 @@ def _placeholders_renamed(
         raw = raw.replace(f"{{{kind}.{old}}}", f"{{{kind}.{new}}}")
     renamed = string.with_changes(value=raw)
     return renamed if _string_value(renamed) == wanted else None
+
+
+def _line_without(
+    line: cst.SimpleStatementLine, gone: Collection[int]
+) -> cst.SimpleStatementLine | cst.RemovalSentinel:
+    """`line` without its statements at the places `gone`: the others stay,
+    and the comments of the line with them; no line where none is left."""
+    kept = [small for place, small in enumerate(line.body) if place not in gone]
+    if not kept:
+        return cst.RemovalSentinel.REMOVE
+    # The `;` that stood before the end of the line has nothing to part.
+    kept[-1] = kept[-1].with_changes(semicolon=line.body[-1].semicolon)
+    return line.with_changes(body=kept)
 
 
 class _WorkflowBodyTransformer(cst.CSTTransformer):
@@ -6054,19 +6068,15 @@ class RewriteEngine:
             def leave_SimpleStatementLine(
                 self, original_node: cst.SimpleStatementLine, updated_node: cst.SimpleStatementLine
             ) -> cst.SimpleStatementLine | cst.RemovalSentinel:
-                kept = [
-                    small for small in updated_node.body
-                    if not (
-                        isinstance(small, cst.Expr)
-                        and _is_connect_call(small.value)
-                        and isinstance(small.value, cst.Call)
-                        and len(small.value.args) > end_index
-                        and _string_value(small.value.args[end_index].value) == portName
-                    )
+                gone = [
+                    place for place, small in enumerate(updated_node.body)
+                    if isinstance(small, cst.Expr)
+                    and _is_connect_call(small.value)
+                    and isinstance(small.value, cst.Call)
+                    and len(small.value.args) > end_index
+                    and _string_value(small.value.args[end_index].value) == portName
                 ]
-                if len(kept) == len(updated_node.body):
-                    return updated_node
-                return updated_node.with_changes(body=kept) if kept else cst.RemovalSentinel.REMOVE
+                return _line_without(updated_node, gone) if gone else updated_node
 
             def leave_IndentedBlock(
                 self, original_node: cst.IndentedBlock, updated_node: cst.IndentedBlock
@@ -7554,15 +7564,14 @@ class RewriteEngine:
                 if not self._in_target_fn:
                     return updated_node
 
-                kept = []
-                changed = False
-                for stmt in updated_node.body:
+                gone = []
+                for place, stmt in enumerate(updated_node.body):
                     if any(
                         isinstance(target.target, cst.Name) and target.target.value == self._node_name
                         for target in getattr(stmt, "targets", [])
                     ):
                         self.removed = True
-                        changed = True
+                        gone.append(place)
                         continue
 
                     if isinstance(stmt, cst.Expr) and isinstance(stmt.value, cst.Call):
@@ -7576,16 +7585,9 @@ class RewriteEngine:
                                 or self._is_incident_edge_expr(expr.args[1].value)
                             )
                         ):
-                            changed = True
-                            continue
+                            gone.append(place)
 
-                    kept.append(stmt)
-
-                if not changed:
-                    return updated_node
-                if not kept:
-                    return cst.RemovalSentinel.REMOVE
-                return updated_node.with_changes(body=kept)
+                return _line_without(updated_node, gone) if gone else updated_node
 
         transformer = _RemoveNode(fn, name)
         updated = fn.visit(transformer)
@@ -7638,6 +7640,7 @@ class RewriteEngine:
             ]
             for sides in ([("out", "in")], [("in", "in"), ("out", "out"), ("in", "out")])
         ]
+        # Each connection a reading finds: its statement, by the line it is on.
         found: dict[int, cst.SimpleStatementLine] = {}
 
         class _RemoveEdge(_WorkflowBodyTransformer):
@@ -7656,7 +7659,7 @@ class RewriteEngine:
             ) -> cst.SimpleStatementLine | cst.RemovalSentinel:
                 if not self._in_target_fn or self.removed:
                     return updated_node
-                for s in updated_node.body:
+                for place, s in enumerate(updated_node.body):
                     if not isinstance(s, cst.Expr):
                         continue
                     if not m.matches(s, m.Expr(value=m.Call(func=m.Name("connect")))):
@@ -7674,8 +7677,8 @@ class RewriteEngine:
                         _same_endpoint(right, text) for text in self._targets
                     ):
                         self.removed = True
-                        found[id(original_node)] = original_node
-                        return cst.RemovalSentinel.REMOVE
+                        found[id(original_node.body[place])] = original_node
+                        return _line_without(updated_node, (place,))
                 return updated_node
 
         without: cst.FunctionDef | None = None

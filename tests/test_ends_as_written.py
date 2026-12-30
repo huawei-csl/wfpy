@@ -1217,6 +1217,74 @@ def test_a_connection_is_deleted_by_its_ports(tmp_path: Path) -> None:
     assert 'connect("a.b", n.A)' not in Path(path).read_text(encoding="utf-8")
 
 
+#: A line with a connection on it, what of it `deleteEdge` leaves, and what the
+#: file then gives.
+ON_ONE_LINE = [
+    ('a = Up(); connect("Go", a.In)', "a = Up()", None),
+    ('a = Up(); connect("Go", a.In);', "a = Up();", None),
+    ('a = Up(); connect("Go", a.In)  # fed', "a = Up()  # fed", None),
+    ('a = Up() ; connect("Go", a.In) ; b = Up()', "a = Up() ; b = Up()", None),
+    ('connect("Go", a.In); connect(a.Out, "S")', 'connect(a.Out, "S")', None),
+    ('connect(a.Out, "S"); connect("Go", a.In)', 'connect(a.Out, "S")', None),
+    ('connect("Go", a.In); connect("Go", a.In)', 'connect("Go", a.In)', "HI"),
+    ('connect("Go", a.In); connect("Go", b.In)', 'connect("Go", b.In)', None),
+    ('connect("Go", a.In)', None, None),
+    ('connect("Go", a.In)  # fed', None, None),
+]
+
+
+@pytest.mark.parametrize("form", ["ids", "ports", "expressions"])
+@pytest.mark.parametrize(("line", "left", "gives"), ON_ONE_LINE)
+def test_a_deletion_leaves_what_else_is_on_its_line(
+    tmp_path: Path, line: str, left: str | None, gives: str | None, form: str
+) -> None:
+    made = "" if line.startswith("a = ") else "    a = Up()\n"
+    path = _file(
+        tmp_path,
+        '\n@workflow(inputs={"Go": str}, outputs={"R": str, "S": str, "T": str})\ndef flow():\n'
+        f"{made}    b, c = Up(), Up()\n    # what goes in\n    {line}\n    # what comes out\n"
+        '    connect(a.Out, "R")\n    connect("Go", c.In)\n    connect(c.Out, "T")\n',
+    )
+    before = Path(path).read_text(encoding="utf-8")
+    ends: dict[str, Any] = {
+        "ids": {"sourceId": "wf:Go", "targetId": "n:a:p:In"},
+        "ports": {"from_port": _own("Go"), "to_port": _actor("a", "In")},
+        "expressions": {"from_expr": '"Go"', "to_expr": "a.In"},
+    }[form]
+    answer = _ask(path, "deleteEdge", **ends)
+    assert answer.status == "ok", answer.message
+    # The comment above a line that goes is the line's own.
+    whole = f"    # what goes in\n    {line}\n"
+    expected = before.replace(whole, "" if left is None else whole.replace(line, left))
+    assert Path(path).read_text(encoding="utf-8") == expected
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        given = _run(path, Go="hi")
+    assert (given["R"], given["T"]) == ([gives] if gives else None, ["HI"])
+
+
+@pytest.mark.parametrize(
+    ("line", "left"),
+    [
+        ("b = Up(); a = Up()", "b = Up()"),
+        ('a = Up(); connect("Go", a.In); b = Up()', "b = Up()"),
+        ('b = Up(); a = Up(); connect("Go", a.In)  # both', "b = Up()  # both"),
+    ],
+)
+def test_a_deleted_node_leaves_what_else_is_on_its_line(
+    tmp_path: Path, line: str, left: str
+) -> None:
+    path = _file(
+        tmp_path,
+        '\n@workflow(inputs={"Go": str}, outputs={"R": str})\ndef flow():\n'
+        f'    {line}\n    connect("Go", b.In)\n    connect(b.Out, "R")\n',
+    )
+    before = Path(path).read_text(encoding="utf-8")
+    assert _ask(path, "deleteNode", name="a").status == "ok"
+    assert Path(path).read_text(encoding="utf-8") == before.replace(line, left)
+    assert _run(path, Go="hi") == {"R": ["HI"]}
+
+
 def test_a_deletion_that_names_no_connection_writes_nothing(tmp_path: Path) -> None:
     path = _file(tmp_path, CROSSED)
     before = Path(path).read_text(encoding="utf-8")
