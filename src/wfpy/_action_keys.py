@@ -177,8 +177,10 @@ class ActionsRead(NamedTuple):
     chain: list[tuple[Any, ast.ClassDef]]
     #: Those a run finds, by their names.
     actions: dict[str, Written]
-    #: The names that may be an action too: a method under a decorator that is
-    #: not wfpy's, a value that is not written out (``go = made()``).
+    #: The names that may be an action too, or are one of which the source does
+    #: not tell what it reads and sends: a method under a decorator that is not
+    #: wfpy's or under ``@action(**rates)``, a value that is not written out
+    #: (``go = made()``).
     unsure: set[str]
 
 
@@ -219,8 +221,12 @@ def _static_actions(index: Any, definition: Any) -> ActionsRead | None:
                         unsure.add(stmt.name)  # what it is is not known
                 elif "action" in by_word:
                     line = stmt.decorator_list[0].lineno  # as a function's first line is
-                    given = _keywords(by_word["action"])
-                    own[stmt.name] = Written(klass.name, str(file), line, given, stmt)
+                    mark = by_word["action"]
+                    if isinstance(mark, ast.Call) and any(k.arg is None for k in mark.keywords):
+                        actions.pop(stmt.name, None)
+                        unsure.add(stmt.name)  # `@action(**RATES)`: what it reads is not told
+                        continue
+                    own[stmt.name] = Written(klass.name, str(file), line, _keywords(mark), stmt)
                     unsure.discard(stmt.name)
             else:
                 for name in _names_bound(stmt):

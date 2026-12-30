@@ -39,6 +39,7 @@ from wfpy._action_keys import (
     Words,
     Written,
     _facade,
+    _names_bound,
     _runs_its_actions,
     _static_actions,
     _told_whole,
@@ -911,7 +912,12 @@ def static_faults(
         alone = None if unsure else len(actions) == 1
         for name, written in actions.items():
             faults += _static_action_faults(node.name, name, written, rows, alone)
-        faults += _static_schedule_faults(node.name, chain, of_class)
+        schedule = _static_schedule(index, chain)
+        if isinstance(schedule, _Schedule):
+            states = list(dict.fromkeys(state for state, _action, _to in schedule.transitions))
+            if schedule.initial not in states:
+                words = _schedule_start(node.name, schedule.initial, states)
+                faults.append(_fault(words, of_class))
         none = kind != "source" and not actions and not unsure
         if none and rows and _method_named_action(chain) is None:
             sides: dict[str, list[str]] = {"in": [], "out": []}
@@ -952,27 +958,75 @@ def _static_ports_no_reply_fills(
         name = str(port["name"])
         if port_side(name, str(port.get("declared") or "")) != "out":
             continue
-        form = _port_types.read(str(port["type"]), names=type_names(index, str(port["file"])))
+        written = str(port["type"])
+        if _has_a_text(written):
+            continue  # a run does not know what a name in a text stands for
+        form = _port_types.read(written, names=type_names(index, str(port["file"])))
         if not a_reply_can_be(form):
             said.append(_no_reply_is(f"{node.name}.{name}", form))
     return said
+
+
+def _has_a_text(written: str) -> bool:
+    """Whether a type written in a file is, or has in it, a type written as
+    text (``Port["Art"]``), not a text that is a value (``Literal["a"]``)."""
+
+    def has(node: ast.AST) -> bool:
+        if isinstance(node, ast.Constant):
+            return isinstance(node.value, str)
+        if isinstance(node, ast.Call) or (
+            isinstance(node, ast.Subscript) and ast.unparse(node.value).endswith("Literal")
+        ):
+            return False
+        return any(map(has, ast.iter_child_nodes(node)))
+
+    try:
+        return has(ast.parse(written.strip(), mode="eval"))
+    except SyntaxError:
+        return False
 
 
 def type_names(index: Any, file: str | Path) -> Callable[[str], Any]:
     """What a name of a type written in module ``file`` of the project stands
     for (`_port_types.read`'s ``names``): Python's own and wfpy's types under
     the names the module gives them, and for a class of the project that has
-    no base, which is nothing but itself, a stand-in of its name."""
+    no base, which is nothing but itself, a stand-in of its name. A name that
+    a module binds twice, and a class that a decorator may make something else
+    of, are not known."""
+    from wfpy._agent_source import module_bindings
     from wfpy._project_index import Definition, External
 
+    def times_bound(where: Path, name: str) -> int:
+        tree = index.tree(where)
+        return 0 if tree is None else len(module_bindings(tree, name))
+
+    def still_a_class(where: Path, decorator: ast.expr) -> bool:
+        target = decorator.func if isinstance(decorator, ast.Call) else decorator
+        first, _, rest = ast.unparse(target).partition(".")
+        made_by = index.binding(where, first)
+        return isinstance(made_by, External) and (
+            made_by.module == "dataclasses" and (made_by.name or rest) == "dataclass"
+        )
+
     def named(name: str) -> Any:
+        head = name.partition(".")[0]
+        if times_bound(Path(file), head) > 1:
+            raise LookupError(name)
         bound = index.binding(Path(file), name) if name.isidentifier() else None
         if isinstance(bound, External):
             return _port_types.known_type(bound.name)
         if not isinstance(bound, Definition):
+            if bound is None and name.isidentifier() and times_bound(Path(file), name):
+                raise LookupError(name)
             return _port_types.known_type(name)
         klass = index.definition_node(bound)
-        if not isinstance(klass, ast.ClassDef) or klass.keywords or klass.bases:
+        if (
+            not isinstance(klass, ast.ClassDef)
+            or klass.keywords
+            or klass.bases
+            or times_bound(bound.file, bound.name) != 1
+            or not all(still_a_class(bound.file, made_by) for made_by in klass.decorator_list)
+        ):
             raise LookupError(name)
         made = index.__dict__.setdefault("_wfpy_stand_ins", {})
         return made.setdefault(bound.key(), type(bound.name, (), {}))
@@ -1031,45 +1085,57 @@ def _ast_says_nothing(returns: ast.expr | None) -> bool:
     )
 
 
-def _static_schedule_faults(
-    owner: str, chain: list[tuple[Any, ast.ClassDef]], at: Place
-) -> list[Fault]:
-    """The fault of the ``Schedule`` of a class, its own or a base's, whose
-    ``initial`` and ``transitions`` are written out."""
+class _Schedule(NamedTuple):
+    """The ``Schedule`` of a class, its own or a base's, as the source writes
+    it: its start, and each transition's state, action and next state."""
+
+    initial: str
+    transitions: list[tuple[str, str, str]]
+
+
+def _static_schedule(index: Any, chain: list[tuple[Any, ast.ClassDef]]) -> _Schedule | None | bool:
+    """The schedule of a class; None where it has none, and False where the
+    source does not tell it: its body does more than give names values that are
+    written out, or the class or its module does something else with it."""
+    for file in dict.fromkeys(file for file, _klass in chain):
+        for part in ast.walk(index.tree(file)):
+            if isinstance(part, ast.Attribute) and part.attr == "Schedule":
+                return False
     for _file, klass in chain:
-        held = [
-            stmt
-            for stmt in klass.body
-            if isinstance(stmt, ast.ClassDef) and stmt.name == "Schedule"
-        ]
+        held = [stmt for stmt in klass.body if "Schedule" in _names_bound(stmt)]
         if not held:
             continue
-        if len(held) > 1 or held[0].bases or held[0].keywords or held[0].decorator_list:
-            return []
+        (one, *more) = held
+        if more or not isinstance(one, ast.ClassDef):
+            return False
+        if one.bases or one.keywords or one.decorator_list:
+            return False
         given: dict[str, Any] = {}
-        for stmt in held[0].body:
-            if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1:
-                target: ast.expr = stmt.targets[0]
-                value: ast.expr | None = stmt.value
-            elif isinstance(stmt, ast.AnnAssign):
-                target, value = stmt.target, stmt.value
-            else:
+        for stmt in one.body:
+            if isinstance(stmt, ast.Pass) or (
+                isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Constant)
+            ):
                 continue
-            if isinstance(target, ast.Name) and value is not None:
-                try:
-                    given[target.id] = ast.literal_eval(value)
-                except (ValueError, TypeError, SyntaxError):
-                    return []
+            names, value = _names_bound(stmt), getattr(stmt, "value", None)
+            if len(names) != 1 or value is None:
+                return False
+            try:
+                given[names[0]] = ast.literal_eval(value)
+            except (ValueError, TypeError, SyntaxError):
+                return False
         initial, transitions = given.get("initial"), given.get("transitions")
         if not isinstance(initial, str) or not isinstance(transitions, (list, tuple)):
-            return []  # refused in other words, where the class is made
-        if not all(isinstance(one, (list, tuple)) and len(one) == 3 for one in transitions):
-            return []
-        states = list(dict.fromkeys(str(one[0]).strip() for one in transitions))
-        if initial.strip() in states or not initial.strip():
-            return []
-        return [_fault(_schedule_start(owner, initial.strip(), states), at)]
-    return []
+            return False  # refused in other words, where the class is made
+        told: list[tuple[str, str, str]] = []
+        for one_of in transitions:
+            if not isinstance(one_of, (list, tuple)) or len(one_of) != 3:
+                return False
+            if not all(isinstance(word, str) and word.strip() for word in one_of):
+                return False
+            state, action, to = (word.strip() for word in one_of)
+            told.append((state, action, to))
+        return _Schedule(initial.strip(), told) if initial.strip() else False
+    return None
 
 
 def _method_named_action(chain: list[tuple[Any, ast.ClassDef]]) -> tuple[str, ast.stmt] | None:

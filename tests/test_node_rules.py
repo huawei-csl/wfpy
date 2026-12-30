@@ -484,6 +484,40 @@ def test_an_agent_s_port_of_a_typed_dict_is_right(tmp_path: Path) -> None:
         assert _said(graph, notes) == []
 
 
+@pytest.mark.parametrize(
+    "before, port",
+    [
+        ("class Art: ...", '"Art"'),
+        ("import typing\n\n\nclass Art: ...", 'typing.Union["Art", bytes]'),
+        ("def as_dict(cls):\n    return dict\n\n\n@as_dict\nclass Art: ...", "Art"),
+        ("class Art: ...\n\n\nArt = dict", "Art"),
+        ("class Art: ...\n\n\nArt, other = dict, 1", "Art"),
+        ("bytes, other = dict, 1", "bytes"),
+    ],
+    ids=["text", "a part of it text", "decorated", "rebound", "rebound by a tuple", "a known name"],
+)
+def test_a_drawing_leaves_an_agent_s_type_it_cannot_tell(
+    tmp_path: Path, before: str, port: str
+) -> None:
+    """What a run knows of the class, or does not know of a name in a text,
+    the source does not show: nothing is said of the port."""
+    ports = IN_OUT.replace("Out = Port[object]", f"Out = Port[{port}]")
+    path = _file(tmp_path, f"{before}\n\n\n" + _task("    pass\n", ports, '@agent(prompt="W.")'))
+    assert _build_workflow_graph(_load_module(str(path)).flow._wfpy_workflow).actors
+    for graph, notes in _drawings(path):
+        assert _said(graph, notes) == []
+
+
+def test_a_dataclass_is_no_reply_in_a_drawing_too(tmp_path: Path) -> None:
+    kind = "import dataclasses\n\n\n@dataclasses.dataclass\nclass Art:\n    title: str\n"
+    ports = IN_OUT.replace("Out = Port[object]", "Out = Port[Art]")
+    path = _file(tmp_path, f"{kind}\n\n" + _task("    pass\n", ports, '@agent(prompt="W.")'))
+    refusal = _refused(path)
+    assert refusal.said.startswith("N.Out takes Art, which no agent's reply can be.")
+    for graph, notes in _drawings(path):
+        assert [said for _s, said, _l in _said(graph, notes)] == [refusal.said]
+
+
 def test_a_drawing_leaves_a_generation_s_port_to_its_own_refusal(tmp_path: Path) -> None:
     """`Port[Article]` is refused where a generation agent's class is made, as
     any port that is no file; it is no reply that would fill it."""
@@ -528,6 +562,35 @@ NOT_READ = {
         f"{ONE}    def go(self, x): return x\n\n    class Schedule:\n"
         '        initial = START\n        transitions = [("ready", "go", "ready")]\n'
     ),
+    "an action given its counts by a name": _task(
+        "    @action(**RATES)\n    def go(self, x): return x\n"
+    ),
+    "a transition appended": _task(
+        f"{ONE}    def go(self, x): return x\n\n    class Schedule:\n"
+        '        initial = "ready"\n        transitions = [("done", "go", "done")]\n'
+        '        transitions.append(("ready", "go", "ready"))\n'
+    ),
+    "a transition added": _task(
+        f"{ONE}    def go(self, x): return x\n\n    class Schedule:\n"
+        '        initial = "ready"\n        transitions = [("done", "go", "done")]\n'
+        '        transitions += [("ready", "go", "ready")]\n'
+    ),
+    "a transition added in a for": _task(
+        f"{ONE}    def go(self, x): return x\n\n    class Schedule:\n"
+        '        initial = "ready"\n        transitions = [("done", "go", "done")]\n'
+        '        for state in ("ready",):\n            transitions.append((state, "go", state))\n'
+    ),
+    "a transition added from outside": (
+        "class Base:\n    class Schedule:\n"
+        '        initial = "ready"\n        transitions = [("done", "go", "done")]\n\n\n'
+        'Base.Schedule.transitions.append(("ready", "go", "ready"))\n\n\n'
+        f"@task\nclass N(Base):\n{IN_OUT}{ONE}    def go(self, x): return x\n"
+    ),
+    "a schedule taken away": _task(
+        f"{ONE}    def go(self, x): return x\n\n    class Schedule:\n"
+        '        initial = "ready"\n        transitions = [("done", "go", "done")]\n\n'
+        "    Schedule = None\n"
+    ),
     "an action a decorator adds": "def more(c):\n    c.go = action(consumes={'In': 1}, "
     "produces={'Out': 1})(lambda self, x: x)\n    return c\n\n\n"
     + _task("    pass\n", decorator="@task\n@more"),
@@ -536,7 +599,10 @@ NOT_READ = {
 
 @pytest.mark.parametrize("row", NOT_READ)
 def test_a_drawing_says_nothing_of_what_it_cannot_read(tmp_path: Path, row: str) -> None:
-    path = _file(tmp_path, f'SENDS = {{"Out": 1}}\nSTART = "ready"\n\n\n{NOT_READ[row]}')
+    names = (
+        'SENDS = {"Out": 1}\nSTART = "ready"\nRATES = {"consumes": {"In": 1}, "produces": SENDS}'
+    )
+    path = _file(tmp_path, f"{names}\n\n\n{NOT_READ[row]}")
     assert _ran(path)["Out"] == ["x"]
     for graph, notes in _drawings(path):
         assert _said(graph, notes) == []
