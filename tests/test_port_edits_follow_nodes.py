@@ -669,12 +669,15 @@ def test_a_word_in_two_parts_is_said_in_another_file(
     ids=["a workflow", "a factory", "a factory, by the module"],
 )
 def test_a_file_that_runs_a_workflow_with_the_node_is_not_named(tmp_path: Path, flow: str) -> None:
-    """The node is the inner workflow's: no line of the outer one has it."""
+    """The node is the inner workflow's: no line of the outer one has it. Nor
+    is a file that has the class in an annotation alone."""
     imports = "import tasks\nfrom tasks import Make, Take\nfrom wfpy import workflow\n\n\n"
     (tmp_path / "tasks.py").write_text(HEAD, encoding="utf-8")
     (tmp_path / "inner.py").write_text(f"{imports}{flow}", encoding="utf-8")
     outer = "from inner import made\n\n\ndef start(connect):\n    return made()\n"
     (tmp_path / "outer.py").write_text(outer, encoding="utf-8")
+    typed = "from tasks import Take\n\n\ndef note(node: Take) -> Take:\n    return node\n"
+    (tmp_path / "typed.py").write_text(typed, encoding="utf-8")
 
     assert {Path(use["file"]).name for use in _uses(tmp_path)} == {"inner.py"}
 
