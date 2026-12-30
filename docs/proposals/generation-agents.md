@@ -3358,8 +3358,9 @@ refused for what their decoders need. The rule needs the library, so what the
 standard library reads of the cache cannot say it: the library's look does, in
 the model's own worker, which its first load then uses, and wfpy's note keeps
 which asks were answered (docs/model-downloads.md, "The note of a model found
-whole"). `list --check`, which names no agent, does not ask it of a folder, so
-that a folder starts no process there.
+whole"). `list --check`, which names no agent, does not ask it of a folder. A
+folder with no note starts its host and the model's process there, as any model
+does, and imports no library.
 
 One table holds what the signature does not say, a default of None without
 which the call raises whatever else it is given (`NEVER_GIVEN`):

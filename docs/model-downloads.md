@@ -234,6 +234,8 @@ are what the engine says:
   nothing or fetched nothing.
 - The unfinished files that a download left, and that wfpy did not remove, are said
   by `left`, the paths of the first three, and `leftCount`, how many there are.
+  Of the hub's cache those are the files in the model's or the LoRA's own folder,
+  since other programs download into that cache too.
   Both are there only where it left some, in the event `downloaded` and in the
   `end` of a pull that is `done`. The message of a download that failed, or that
   was stopped for `download_stall_s`, ends with a line for them, which is the
@@ -554,12 +556,13 @@ at 0 and at 1 alike. A Ctrl-C ends the command as it ends `list --check`.
  "unread": []}
 ```
 
-- `needed`: one entry per model as a run loads it (a model's table, its
+- `needed`: one entry per model as a run loads it on a host (a model's table, its
   revision and variant as the agent's options make them: two agents of one
   model share an entry, an agent whose `revision` differs from its table's
   has one of its own) and per LoRA on a host. An entry is the row `wfpy
   models list --check --json` gives of the model or the LoRA, with the same
-  fields and states (`state`, `ready`, `cached`, `reason`, `unfinished`),
+  fields and states (`state`, `ready`, `cached`, which is null only where the
+  check could not be made, `reason`, `unfinished`),
   `revision` and `variant` being what the agents load, and:
   - `kind`: `model` or `lora`; a LoRA's entry has `weightName`, and `host`,
     the host of the model it is loaded into;
@@ -669,8 +672,9 @@ at 0 and at 1 alike. A Ctrl-C ends the command as it ends `list --check`.
   longest sound the model's configs say it makes (`longest_sound`), and
   `links` where the files an engine lists are here and no place takes the
   model's folder of links (A cache that cannot be written, above). The
-  packages are the host's interpreter's to say, so a model of such a class
-  is asked of its host even where its note holds. Read from the model's folder on this
+  packages are the host's interpreter's to say, and the note of a model of
+  such a class rests on their files too: it holds while they are there.
+  Read from the model's folder on this
   machine or in the cache (its note's folder with the standard library;
   where the answer needs the library, a CogVideoX class, in the model's own
   process), and, for a model not in the cache, from the hub's configs as
@@ -823,6 +827,9 @@ every file is as it was, the model is ready and no host is started for it. Where
 one changed, is gone, or the question is another one (another revision or
 variant, another engine, another Python of the host, another cache), the engine
 is asked again. A model found not to be here loses its notes, whoever finds it.
+What a look refused is not noted, so a model that has a refusal is asked again at
+each check. In `list --check` that is a Wan 2.1 model that makes video from text
+alone, since a Wan model is asked there of a picture too.
 A note says no more than the look did: neither reads a file's bytes.
 
 So a run whose models are all noted starts no host for its check (its host starts

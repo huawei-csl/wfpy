@@ -2394,7 +2394,7 @@ def _left_by_a_download(
     not past ``by``: the download's end waits."""
     found = {}
     until = min(by, time.monotonic() + LEFT_LOOK_S)
-    for place in places:
+    for place in _its_own(places):
         folder, ending = partial_files(place)
         for root, _, names in os.walk(folder) if ending and os.path.isabs(folder) else ():
             if time.monotonic() > until:
@@ -2422,6 +2422,27 @@ def _left_by_a_download(
         for path in left[:LEFT_SAID]
     ]
     return {"left": said, "leftCount": len(left)}
+
+
+def _its_own(places: list[PartialFiles]) -> list[PartialFiles]:
+    """Of the places of a download's unfinished files, those that hold no
+    other: a ``fetch`` that says a folder within the one its ``look`` gave (a
+    model's own in a whole cache) says where its files are, and those beside it
+    may be another program's. One that only names a file to keep is none."""
+    folders = {
+        place: os.path.realpath(folder)
+        for place in places
+        for folder, ending in [partial_files(place)]
+        if ending and os.path.isabs(folder)
+    }
+    return [
+        place
+        for place, folder in folders.items()
+        if not any(
+            inner != folder and os.path.commonpath([inner, folder]) == folder
+            for inner in folders.values()
+        )
+    ]
 
 
 def _is_in(path: str, place: PartialFiles) -> bool:

@@ -613,7 +613,9 @@ beside `why`:
   left out. `keep` may also be the name of one such file, where the others in the
   folder are another download's.
 - Where only `fetch` knows the folder, call `job.partials(folder, remove="*.part")`
-  in it, **before** you open such a file.
+  in it, **before** you open such a file. A folder within the one that `look` gave
+  says more: other programs may write beside it, and wfpy then says as left only
+  what is in yours.
 
 **Call `job.progress` often.** The person sees it, and it is how wfpy knows that
 the download lives: a download that says nothing new for the host's

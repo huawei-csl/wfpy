@@ -3563,9 +3563,13 @@ def look(request: dict[str, Any], job: Any) -> dict[str, Any]:
     if request["what"] == "lora":
         file, lacks = _lora_file(asked)
         if file is None:
+            repo = _repo_folder(cache, asked["model"])
+            if not lacks and not os.path.isdir(repo):
+                lacks = f"the cache has no folder of it ({repo})"
             return _not_here(cache, asked, lacks or NOT_IN_CACHE)
         return {"file": file, "files": [file, *_ref_file(cache, asked)]}
     engine, host, label = job._engine, job._host, _model_label(asked)
+    named = str(asked["name"])  # a refusal is of a table, which a person knows by its name
     folder = request["folder"]
     if folder is None:
         repo = _repo_folder(cache, asked["model"])
@@ -3593,10 +3597,10 @@ def look(request: dict[str, Any], job: Any) -> dict[str, Any]:
         # What the library said of the asks that were answered of this folder
         # holds: it is asked only of a task that is new.
         runs = [_task_of(request["kind"], ask["inputs"]) for ask in request.get("answered") or []]
-        refused = refused_before_load(None, asked, index, configs, label, host.name, runs or None)
+        refused = refused_before_load(None, asked, index, configs, named, host.name, runs or None)
     if refused is None:
         engine._modules(host)
-        refused = refused_before_load(engine._diffusers, asked, index, configs, label, host.name)
+        refused = refused_before_load(engine._diffusers, asked, index, configs, named, host.name)
     here = [folder] if not os.path.isabs(asked["model"]) else []
     return {
         "folder": folder,
@@ -6201,7 +6205,8 @@ def _hub_refusals(
         return read
 
     def judged(diffusers: Any) -> Refusals:
-        refused = refused_before_load(diffusers, request, index, configs, label, host.name)
+        named = str(request["name"])  # the table, as in `look`
+        refused = refused_before_load(diffusers, request, index, configs, named, host.name)
         return refused or Refusals()
 
     return judged
