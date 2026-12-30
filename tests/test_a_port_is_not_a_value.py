@@ -502,6 +502,14 @@ HIDES = {
     "an-init-that-hands-it-on": (
         "class Own:\n    def __init__(self):\n        others.fill_one(self)"
     ),
+    "a-method-that-sets-it": (
+        "class Own:\n    def __init__(self):\n        self.later()\n\n"
+        "    def later(self):\n        setattr(self, 'Out', 5)"
+    ),
+    "a-method-that-says-no-name": (
+        "class Own:\n    def __init__(self):\n        self.later()\n\n"
+        "    def later(self):\n        vars(self).update(Out=5)"
+    ),
     "an-init-s-method": (
         "class Own:\n    def __init__(self):\n        self.later()\n\n"
         "    def later(self):\n        self.Out = 5"
