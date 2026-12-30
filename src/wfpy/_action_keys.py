@@ -14,7 +14,7 @@ import ast
 import builtins
 from typing import Any, Iterable, NamedTuple
 
-from wfpy.types import port_side_by_name
+from wfpy.types import port_side, port_side_by_name
 
 CODE = "action_key"
 
@@ -116,7 +116,7 @@ def _names_none(action: str, keyword: str, key: Any, ports: list[PortRow]) -> Wo
     owner = action.split(".", 1)[0]
     words: dict[str, list[str]] = {}
     for attr, name, direction in ports:
-        if (direction if direction in ("in", "out") else port_side_by_name(name)) == side:
+        if port_side(name, direction) == side:
             others = words.setdefault(name, [])
             if attr != name:
                 others.append(attr)

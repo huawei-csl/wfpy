@@ -34,6 +34,7 @@ from typing import Any, Callable, Iterable, NamedTuple
 from wfpy import _port_types
 from wfpy._action_keys import CODE as KEY
 from wfpy._action_keys import (
+    ActionsRead,
     PortRow,
     Words,
     Written,
@@ -47,7 +48,7 @@ from wfpy._action_keys import (
     rows_declared,
     rows_of,
 )
-from wfpy.types import Resource, port_side_by_name
+from wfpy.types import Resource, port_side
 
 #: The code of a rule in a drawing's diagnostics; a key that names no port has
 #: a code of its own (`_action_keys.CODE`).
@@ -223,6 +224,53 @@ def _not_annotated(
     )
 
 
+def unread_inputs_notice(
+    owner: str, params: list[str], inputs: list[str], outputs: list[str]
+) -> str:
+    """The warning of class ``owner`` whose only action is the one wfpy infers
+    from a method named ``action`` with fewer parameters, ``params``, than the
+    class has input ports (``inputs``, in the order they are declared): the
+    action takes one input for each parameter, by position, so the others are
+    never read, and a parameter may have another input than the one of its
+    name. ``outputs`` are the ports the action sends on."""
+    left = [repr(name) for name in inputs[len(params) :]]
+    one = len(left) == 1
+    waits = [
+        f"its parameter {param!r} waits for {name!r}"
+        for param, name in zip(params, inputs)
+        if param != name
+    ]
+    why = _listed(waits) or f"it has no parameter for {'it' if one else 'them'}"
+    consumes = params if set(params) <= set(inputs) else inputs[: len(params)]
+    return (
+        f"{owner}.action never reads the input{'' if one else 's'} {_listed(left)}: {why}. "
+        "wfpy gives the parameters the inputs in the order the class declares them. "
+        "Write a parameter for each input, or say which it reads: "
+        f"@action(consumes={_rates(consumes)}, produces={_rates(outputs)})."
+    )
+
+
+def nothing_carried_notice(
+    producer: str, port: str, to: str, owner: str, outputs: list[str]
+) -> str:
+    """What wfpy says of a ``connect()`` out of the input port ``port`` of
+    class ``owner``, whose action it infers: the action gives its value to
+    the ports ``outputs`` (attributes) alone. ``producer`` and ``to`` are the
+    ends as they are written (``t.Report``, ``"S"``). The runtime's warning
+    and the sidecar's are this one text."""
+    node = producer.rpartition(".")[0]
+    others = [f"{node}.{attr}" for attr in outputs]
+    return (
+        f"{producer} gives {to} nothing: {port!r} is an input of {owner}. "
+        f"What {owner}.action returns goes to its output ports. "
+        + (
+            f"Connect {' or '.join(others)} instead."
+            if others
+            else f"{owner} has none: declare one."
+        )
+    )
+
+
 def _no_reply_is(where: str, form: _port_types.Form) -> Words:
     instead = "list" if form.kind == _port_types.CONTAINER else "dict"
     if form.cls is bytes:
@@ -333,6 +381,15 @@ def is_inferred(adef: Any, actions: list[Any]) -> bool:
     return written is None or (written.consumes is None and written.produces is None)
 
 
+def inferred_action(meta: Any) -> Any:
+    """The action wfpy infers for the class of ``meta`` from a method named
+    ``action``; None where the class has one of its own, or none."""
+    if meta.kind in ("source", "viewer", "agent", "tool") or len(meta.actions) != 1:
+        return None
+    (adef,) = meta.actions
+    return None if adef.name != "action" or hasattr(adef.fn, "_wfpy_action") else adef
+
+
 def _sends_on_any_output(adef: Any, actions: list[Any]) -> bool:
     """Whether what an action sends is each output port of its class, by its
     return type: a base with none may leave them to the classes made from it."""
@@ -385,6 +442,13 @@ def check_class(cls: type, kind: str) -> None:
         ):
             _warn_at(own, cls, _never_called(owner, "action", "source"))
         return
+    by_its_name = inferred_action(meta)
+    if by_its_name is not None:
+        inputs = list(meta.input_ports)
+        params = [name for name in inspect.signature(by_its_name.fn).parameters if name != "self"]
+        if len(params) < len(inputs):
+            sends = list(by_its_name.produces or {})
+            _warn_at(by_its_name.fn, cls, unread_inputs_notice(owner, params, inputs, sends))
     for adef in meta.actions:
         if (
             is_inferred(adef, meta.actions)
@@ -415,14 +479,9 @@ def _rate_faults(action: str, consumes: Any, produces: Any) -> list[Words]:
 def _output_ports(meta: Any) -> list[tuple[str, str]]:
     """The attribute and the name of each port an inferred action sends on,
     in their order (`core._collect_actions`)."""
-    rows = [
-        (attr, name, side) for attr, name, side in rows_of(meta.ports) if _is_output(name, side)
+    return [
+        (attr, name) for attr, name, side in rows_of(meta.ports) if port_side(name, side) == "out"
     ]
-    return [(attr, name) for attr, name, _side in rows]
-
-
-def _is_output(name: str, side: str) -> bool:
-    return (side if side in ("in", "out") else port_side_by_name(name)) == "out"
 
 
 def _returned_for_nothing(where: str, adef: Any, meta: Any) -> Words:
@@ -857,12 +916,13 @@ def static_faults(
         if none and rows and _method_named_action(chain) is None:
             sides: dict[str, list[str]] = {"in": [], "out": []}
             for _attr, name, side in _each_once(rows):
-                sides[side if side in sides else port_side_by_name(name)].append(name)
+                sides[port_side(name, side)].append(name)
             faults.append(_fault(_no_action(node.name, sides["in"], sides["out"]), of_class))
         if none:
             inferred = _static_inferred(chain, rows)
-            if inferred is not None and inferred.refused:
-                faults.append(Fault(inferred.said, inferred.at))
+            refused = None if inferred is None else _inferred_fault(inferred)
+            if refused is not None:
+                faults.append(refused)
     # Looked at last: only of a class there is something to say of.
     if faults and all(_told_whole(index.tree(held_in), klass) for held_in, klass in chain):
         return faults
@@ -890,7 +950,7 @@ def _static_ports_no_reply_fills(
     said: list[Words] = []
     for port in ports:
         name = str(port["name"])
-        if not _is_output(name, str(port.get("declared") or "")):
+        if port_side(name, str(port.get("declared") or "")) != "out":
             continue
         form = _port_types.read(str(port["type"]), names=type_names(index, str(port["file"])))
         if not a_reply_can_be(form):
@@ -955,7 +1015,7 @@ def _static_action_faults(
     if bare and alone is None:
         return faults  # what it sends is by its return type, if it is alone
     bare = bare and bool(alone)
-    outputs = [port for _attr, port, side in _each_once(rows) if _is_output(port, side)]
+    outputs = [port for _attr, port, side in _each_once(rows) if port_side(port, side) == "out"]
     returns = getattr(written.fn, "returns", None)
     sends = rates.get("produces") or (bare and not _ast_says_nothing(returns) and outputs)
     if not sends and returns_a_value(written.fn):
@@ -1031,28 +1091,33 @@ def _method_named_action(chain: list[tuple[Any, ast.ClassDef]]) -> tuple[str, as
 
 
 class _Inferred(NamedTuple):
-    said: str
+    """The method named ``action`` of a class with no ``@action``, from which
+    wfpy infers the class's one action."""
+
+    owner: str
     at: Place
-    #: Refused by a run (it returns a value); else warned of.
-    refused: bool
+    method: ast.FunctionDef
+    params: list[str]
+    inputs: list[str]
+    #: The attribute and the name of each.
+    outputs: list[tuple[str, str]]
+
+    @property
+    def consumes(self) -> list[str]:
+        """The inputs it takes, one for each parameter, by position."""
+        return self.inputs[: len(self.params)]
 
 
 def _static_inferred(
     chain: list[tuple[Any, ast.ClassDef]], rows: list[PortRow]
 ) -> _Inferred | None:
-    """What wfpy says of the method named ``action`` that a class with no
-    ``@action`` has: the class sends nothing by it, for want of a return type
-    or of an output port."""
     found = _method_named_action(chain)
     if found is None:
         return None
     file, method = found
     if not isinstance(method, ast.FunctionDef):
         return None
-    owner = chain[0][1].name
     rows = _each_once(rows)
-    outputs = [(attr, name) for attr, name, side in rows if _is_output(name, side)]
-    line = method.decorator_list[0].lineno if method.decorator_list else method.lineno
     arguments = method.args
     names = [a.arg for a in [*arguments.posonlyargs, *arguments.args]]
     if arguments.vararg is not None:
@@ -1060,50 +1125,95 @@ def _static_inferred(
     names.extend(a.arg for a in arguments.kwonlyargs)
     if arguments.kwarg is not None:
         names.append(arguments.kwarg.arg)
-    inputs = [
-        name for _attr, name, side in rows if side in ("in", "inout") and not _is_output(name, side)
-    ]
-    consumes = [port for port, _param in zip(inputs, [name for name in names if name != "self"])]
-    if not _ast_says_nothing(method.returns) and outputs:
-        return None  # it sends on each of them
-    if returns_a_value(method):
-        words = _no_port_for(
-            f"{owner}.action", owner, method.returns is None, consumes, [n for _a, n in outputs]
-        )
-        return _Inferred(_fault(words, (file, line)).said, (file, line), True)
-    if method.returns is not None or not outputs:
-        return None
     return _Inferred(
-        _not_annotated(f"{owner}.action", owner, consumes, outputs), (file, line), False
+        chain[0][1].name,
+        (file, method.decorator_list[0].lineno if method.decorator_list else method.lineno),
+        method,
+        [name for name in names if name != "self"],
+        [name for _attr, name, side in rows if port_side(name, side) == "in"],
+        [(attr, name) for attr, name, side in rows if port_side(name, side) == "out"],
     )
 
 
-def static_warning(
-    index: Any, definition: Any, kind: str, ports: list[dict[str, Any]]
-) -> Fault | None:
-    """The warning `check_class` gives class ``definition`` of the project for
-    an action that says no return type, and its place, read from the source;
-    None where there is none, and where the source does not say what the
-    runtime would read (a base or a port that is not followed)."""
-    read = _static_actions(index, definition)
-    if read is None or kind not in ("task", "streamblocks"):
+def _inferred_fault(read: _Inferred) -> Fault | None:
+    """What a run refuses of the action wfpy infers: it returns a value, and
+    sends nothing, for want of a return type or of an output port."""
+    if read.outputs and not _ast_says_nothing(read.method.returns):
+        return None  # it sends on each of them
+    if not returns_a_value(read.method):
         return None
-    chain, actions, unsure = read
-    if unsure or not _runs_its_actions(kind, _facade(chain[0][1])):
-        return None
+    words = _no_port_for(
+        f"{read.owner}.action",
+        read.owner,
+        read.method.returns is None,
+        read.consumes,
+        [name for _attr, name in read.outputs],
+    )
+    return _fault(words, read.at)
+
+
+def _tells_its_actions(read: ActionsRead, kind: str, ports: list[dict[str, Any]]) -> bool:
+    """Whether the source says which actions a node of ``kind`` fires by, and
+    holds to an order and a direction of its ``ports``."""
+    if read.unsure or kind not in ("task", "streamblocks"):
+        return False
     owners = {str(port.get("owner") or "") for port in ports}
-    if len(owners) > 1 or any(not port.get("declared") for port in ports):
-        return None  # an order or a direction this reading does not hold to.
-    rows = rows_declared(ports)
-    if not actions:
-        inferred = _static_inferred(chain, rows)
-        if inferred is None or inferred.refused:
-            return None
-        return Fault(inferred.said, inferred.at)
-    if len(actions) != 1:
+    return (
+        _runs_its_actions(kind, _facade(read.chain[0][1]))
+        and len(owners) <= 1
+        and all(port.get("declared") for port in ports)
+    )
+
+
+def _inferred_of(
+    index: Any, definition: Any, kind: str, ports: list[dict[str, Any]]
+) -> _Inferred | None:
+    """The method that wfpy infers the one action of a node of class
+    ``definition`` of the project from; None where it infers none, and where
+    the source does not say what a run would read."""
+    read = _static_actions(index, definition)
+    if read is None or read.actions or not _tells_its_actions(read, kind, ports):
         return None
-    ((name, written),) = actions.items()
-    outputs = [(attr, port) for attr, port, side in _each_once(rows) if _is_output(port, side)]
+    return _static_inferred(read.chain, rows_declared(ports))
+
+
+def static_inputs_given_out(
+    index: Any, definition: Any, kind: str, ports: list[dict[str, Any]]
+) -> dict[str, tuple[str, list[str]]]:
+    """The input ports, by their attributes, that a `connect()` out of
+    carries nothing from, since wfpy infers the action of class
+    ``definition``: each with its name and the attributes of the class's
+    outputs, for `nothing_carried_notice`."""
+    if _inferred_of(index, definition, kind, ports) is None:
+        return {}
+    outputs = {str(port["name"]): str(port["attr"]) for port in ports if port["direction"] == "out"}
+    return {
+        str(port["attr"]): (str(port["name"]), list(outputs.values()))
+        for port in ports
+        if port.get("declared") == "in" and port["name"] not in outputs
+    }
+
+
+#: The codes of the two warnings of an action wfpy infers.
+READS_LESS, NO_OUTPUT = "inferred_action_reads_less", "inferred_action_without_output"
+
+
+def static_warnings(
+    index: Any, definition: Any, kind: str, ports: list[dict[str, Any]]
+) -> list[Fault]:
+    """The warnings `check_class` gives class ``definition`` of the project of
+    an action wfpy infers, each with its code and its place, read from the
+    source; none where the source does not say what the runtime would read (a
+    base or a port that is not followed)."""
+    inferred = _inferred_of(index, definition, kind, ports)
+    if inferred is not None:
+        return _inferred_warnings(inferred)
+    read = _static_actions(index, definition)
+    if read is None or len(read.actions) != 1 or not _tells_its_actions(read, kind, ports):
+        return []
+    ((name, written),) = read.actions.items()
+    rows = _each_once(rows_declared(ports))
+    outputs = [(attr, port) for attr, port, side in rows if port_side(port, side) == "out"]
     if (
         {"consumes", "produces"} & set(written.keywords)
         or not isinstance(written.fn, ast.FunctionDef)
@@ -1111,7 +1221,22 @@ def static_warning(
         or returns_a_value(written.fn)
         or not outputs
     ):
-        return None
-    owner = chain[0][1].name
+        return []
+    owner = read.chain[0][1].name
     said = _not_annotated(f"{owner}.{name}", owner, None, outputs)
-    return Fault(said, (written.file, written.line))
+    return [Fault(said, (written.file, written.line), NO_OUTPUT)]
+
+
+def _inferred_warnings(read: _Inferred) -> list[Fault]:
+    if _inferred_fault(read) is not None:
+        return []  # refused before it is warned of
+    found: list[Fault] = []
+    if len(read.params) < len(read.inputs):
+        silent = _ast_says_nothing(read.method.returns)
+        sends = [] if silent else [name for _attr, name in read.outputs]
+        said = unread_inputs_notice(read.owner, read.params, read.inputs, sends)
+        found.append(Fault(said, read.at, READS_LESS))
+    if read.method.returns is None and read.outputs:
+        said = _not_annotated(f"{read.owner}.action", read.owner, read.consumes, read.outputs)
+        found.append(Fault(said, read.at, NO_OUTPUT))
+    return found

@@ -1,0 +1,328 @@
+"""An engine's own look, asked by a check: ``wfpy models needed``, ``wfpy
+models list --check`` and the check before a run (docs/proposals/engines.md,
+"The note" and "The commands").
+
+An engine that lists no files of its model may find it itself (`looks`). Its
+look is somebody else's code, and runs in the model's own process of its host,
+never in wfpy nor in the host. wfpy asks it only what its own note does not
+answer (`_ready_notes`): a run whose models are all noted starts no host for
+its check. A look that raises, that answers in another shape than the
+contract's, or that is not over within `LOOK_S`, leaves its one model
+unchecked, with the reason, and refuses nothing. A note goes where a look says
+that the model is not here, at a check or at a load (`found_missing`)."""
+
+from __future__ import annotations
+
+import dataclasses
+import os
+import time
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+from wfpy import _ready_notes
+
+if TYPE_CHECKING:
+    from wfpy._engines import Ask, Engine
+    from wfpy._generation_runtime import Resolved
+    from wfpy._model_host_client import HostSpec, ModelHostError
+    from wfpy.connectors import LoraTable, ModelTable
+
+#: The most a check waits for a look, in seconds; the host's
+#: ``load_timeout_s`` where that is less. A look at a load has the load's.
+LOOK_S = 180.0
+#: A file's time is written by a clock that may be this late, in seconds.
+CLOCK_S = 0.01
+
+
+def looks(table: ModelTable) -> bool:
+    """Whether the engine of a table finds its model itself: it has a ``look``,
+    and lists no files of this model, which are wfpy's to look for."""
+    from wfpy._generation_runtime import listed_files
+
+    engine = table.runs_on
+    return engine is not None and "look" in engine.data["answers"] and not listed_files(table)
+
+
+@dataclasses.dataclass
+class Look:
+    """What a check asks of an engine's look, of one model or one LoRA."""
+
+    engine: Engine
+    host: HostSpec
+    #: The ``pull`` that asks it, but for the agents. With a ``key``, in the
+    #: model's own process, warm for its first load.
+    request: dict[str, Any]
+    #: What the agents ask of the model (`_engines.Ask.said`). Added to as the
+    #: agents are read.
+    asks: list[dict[str, Any]] = dataclasses.field(default_factory=list)
+
+    def ask(self, ask: Ask) -> None:
+        self.asks.append(ask.said())
+
+    @property
+    def _what(self) -> str:
+        return "lora" if self.request["kind"] == "lora" else "model"
+
+    @property
+    def _is_folder(self) -> bool:
+        return Path(self.request["model"]).is_absolute()
+
+    def without_a_host(self) -> dict[str, Any] | None:
+        """The state of the model as its note says it, where the note holds and
+        answers every agent, or as its folder does that is not there; None
+        where the look is to be asked."""
+        from wfpy._models_needed import NOT_HERE
+
+        if self._is_folder and not Path(self.request["model"]).is_dir():
+            said = _state(NOT_HERE, "a folder that does not exist")
+            return {**said, "fix": self.how_to_get_it()}
+        noted = _ready_notes.read(self._question(), os.environ)
+        if noted is None or self._new(noted):
+            return None
+        return self._here(noted.file or noted.folder)
+
+    def asked(self, generations: Any) -> dict[str, Any]:
+        """The state of the model as its engine's look says it, asked of its
+        host: the fields of ``wfpy models list --check``, and ``misfits``, what
+        a load would refuse of the agents. What it says is noted. The caller
+        holds a count of runs."""
+        from wfpy import _models_needed
+        from wfpy._model_host_client import REGISTRY, ModelHostError, pull
+
+        question = self._question()
+        noted = _ready_notes.read(question, os.environ)
+        asks = self.asks if noted is None else self._new(noted)
+        request = {**self.request, "asks": asks}
+        if noted is not None and noted.folder:
+            # It is here: what a load would refuse of the agents is asked alone.
+            request["folder"] = noted.folder
+        reply: dict[str, Any] = {}
+        began = 0.0
+
+        def pulled() -> dict[str, Any]:
+            nonlocal began
+            host, _ = REGISTRY.host_for(self.host, generations)
+            began = time.time() - CLOCK_S
+            try:
+                reply.update(pull(host, request, generations=generations, late=self._late()))
+            except ModelHostError as exc:
+                if exc.code != "not-cached":
+                    raise
+                # Raised in place of returned: the same answer.
+                reply.update(cached=False, reason=str(exc))
+            return reply
+
+        said = _models_needed.asked(pulled)
+        refusals = reply.get("refusals") or []
+        if said["state"] == "ready":
+            said = self._here(reply.get("path"), reply["files"])
+            self._note(question, reply, asks, refusals, began)
+        elif said["state"] == _models_needed.NOT_HERE:
+            self.not_here()
+            said["fix"] = self.how_to_get_it()
+        elif not reply and f"'{self.engine.name}'" not in said["reason"]:
+            # Whose code it was, where its process ended.
+            said["reason"] += f". This was the engine '{self.engine.name}'"
+        return {**said, "misfits": [self._refused(no) for no in refusals]}
+
+    def not_here(self) -> None:
+        """The model was found not to be here, whatever it was to make: no note
+        of it says that it is."""
+        for kind in {"", *self.engine.data["makes"]}:
+            _ready_notes.drop(self._question(kind), os.environ)
+
+    # What is asked ------------------------------------------------------
+
+    def _question(self, kind: str | None = None) -> _ready_notes.Question:
+        """What is asked of this model, or of what it is to make as ``kind``: a
+        video may need more files than a picture. A LoRA is asked for alone."""
+        names = ("name", "model", "kind", "revision", "weightName")
+        model = {name: self.request.get(name) for name in names}
+        if kind is not None and self._what == "model":
+            model["kind"] = kind
+        return _ready_notes.question(
+            engine_folder=str(self.engine.folder),
+            what=self._what,
+            model=model,
+            table=self.request["table"],
+            python=self.host.python,
+            cache_env=self.engine.data["cache_env"],
+            environ={**os.environ, **dict(self.host.env)},
+        )
+
+    def _new(self, noted: _ready_notes.Noted) -> list[dict[str, Any]]:
+        """The asks the note does not answer. One of no agent asks what the
+        model's load refuses whoever uses it, which any answered ask says."""
+        if noted.asks and all(ask["agent"] is None for ask in self.asks):
+            return []
+        return noted.new(self.asks, self.engine.data["look_reads"])
+
+    def _late(self) -> tuple[float, str]:
+        """The most the look may take, and what is said past it."""
+        most, limit = LOOK_S, f"{LOOK_S:g} s"
+        if self.host.load_timeout_s < most:
+            most, limit = self.host.load_timeout_s, self.host.limit("load_timeout_s")
+        return most, (
+            f"the engine '{self.engine.name}' did not say whether the {self._named} is here, and "
+            f"wfpy stopped it after {limit}"
+        )
+
+    @property
+    def _named(self) -> str:
+        return f"{'LoRA' if self._what == 'lora' else 'model'} '{self.request['name']}'"
+
+    # What it said -------------------------------------------------------
+
+    def _here(self, path: Any, files: int = 0) -> dict[str, Any]:
+        said = _state("ready", "a folder, loaded where it is" if self._is_folder else "")
+        if files > _ready_notes.MOST_FILES:
+            said["reason"] = (
+                f"its engine named {files:,} files, and wfpy keeps {_ready_notes.MOST_FILES:,} at "
+                "most, so it asks the engine again before each run"
+            )
+        return {**said, "path": path} if path else said
+
+    def _note(
+        self,
+        question: _ready_notes.Question,
+        reply: dict[str, Any],
+        asks: list[dict[str, Any]],
+        refusals: list[dict[str, Any]],
+        began: float,
+    ) -> None:
+        """Note that the model is here by the files the look named, with the asks
+        nothing was refused of. One that named none is asked again each time."""
+        path = reply.get("path")
+        files = list(reply.get("restsOn") or [])
+        lora = self._what == "lora"
+        if lora and path and files:
+            files.append(path)
+        refused = {no.get("agent") for no in refusals}
+        _ready_notes.write(
+            question,
+            {"folder": None if lora else path, "file": path if lora else None, "files": files},
+            [ask for ask in asks if None not in refused and ask["agent"] not in refused],
+            self.engine.data["look_reads"],
+            os.environ,
+            began,
+        )
+
+    def _refused(self, no: dict[str, Any]) -> dict[str, Any]:
+        """A refusal of the look as `_engines.misfits` says one, with whom it
+        is about first, and ``message``, the sentence its load raises."""
+        agent = no.get("agent")
+        who = [ask["agent"] for ask in self.asks if ask["agent"] is not None]
+        who = who if agent is None else [agent]
+        reason = no.get("reason") or no.get("message") or ""
+        fix = no.get("fix") or (
+            f"Choose another {'LoRA' if self._what == 'lora' else 'model'}."
+            if agent is None
+            else f"Change what '{agent}' asks for, or choose another model for it."
+        )
+        if who:
+            named = ", ".join(f"'{each}'" for each in who)
+            head = f"Agent{'s' if len(who) > 1 else ''} {named} cannot use the {self._named}."
+        else:
+            head = f"The {self._named} cannot load as it is set up."
+        return {
+            "kind": no.get("kind") or "engine", "agent": agent, "model": self.request["name"],
+            "reason": f"{head} {reason}".rstrip(), "fix": fix, "command": no.get("command"),
+            "check": no.get("check"), "detail": no.get("detail"),
+            "message": no.get("message") or " ".join(t for t in (reason, no.get("fix")) if t),
+        }  # fmt: skip
+
+    def how_to_get_it(self) -> list[str]:
+        """What to do for a model that is not here: wfpy downloads nothing for
+        an engine that finds its files itself."""
+        from wfpy._engines import _shown
+
+        if self._is_folder:
+            return [
+                f"Put what is missing in {_shown(self.request['model'])}, or give "
+                f"[models.{self.request['name']}] another folder."
+            ]
+        said = f"wfpy cannot download it: the engine '{self.engine.name}' keeps its own files."
+        readme = Path(self.engine.folder) / "README.md"
+        if readme.is_file():
+            return [f"{said} How to get them is in {_shown(readme)}."]
+        return [f"{said} Its author can say how to get them."]
+
+
+def _state(state: str, reason: str) -> dict[str, Any]:
+    ready = state == "ready"
+    return {"state": state, "ready": ready, "cached": ready, "reason": reason}
+
+
+# ── What to look for ──────────────────────────────────────────────────────
+
+
+def of_model(resolved: Resolved, load: dict[str, Any]) -> Look:
+    """The look for a model, of the ``load`` request that would load it."""
+    from wfpy._generation_runtime import _download_said
+
+    engine = resolved.model.runs_on
+    assert engine is not None
+    keys = ("key", "engine", "name", "model", "kind", "table")
+    request = {
+        "op": "pull",
+        **{key: load[key] for key in keys},
+        **_download_said(resolved.model, resolved.host, False),
+    }
+    return Look(engine, resolved.host, request)
+
+
+def of_lora(resolved: Resolved, load: dict[str, Any], lora: LoraTable) -> Look:
+    """The look for a LoRA of that model's, in the model's own process."""
+    from wfpy._generation_runtime import _download_said, _lora_id
+
+    look = of_model(resolved, load)
+    look.request.update(
+        kind="lora",
+        name=lora.name,
+        model=_lora_id(lora),
+        revision=lora.revision,
+        weightName=lora.weight_name,
+        **_download_said(lora, resolved.host, False, within=resolved.model),
+    )
+    return look
+
+
+def of_table(name: str, workspace: str) -> Look:
+    """The look for the model of a table that no agent is named with (``wfpy
+    models list --check``): one ask, of no agent. Its process ends with it."""
+    import types
+
+    from wfpy._generation_runtime import load_request, resolve
+
+    resolved = resolve(types.SimpleNamespace(model=name), {"source_path": workspace})
+    assert resolved.model.runs_on is not None
+    makes = list(resolved.model.runs_on.data["makes"])
+    # What it is to make is the agent's to say: known where there is one thing.
+    kind = makes[0] if len(makes) == 1 else ""
+    look = of_model(resolved, load_request(resolved, kind, None, None, False))
+    del look.request["key"]
+    look.asks = [{"agent": None, "inputs": [], "options": {}}]
+    return look
+
+
+def found_missing(
+    exc: ModelHostError,
+    resolved: Resolved,
+    load: dict[str, Any],
+    loras: list[LoraTable],
+) -> list[str]:
+    """What to do about ``exc``, which its host answered to a load or to a
+    generation, where it says that the model or a LoRA is not here; nothing
+    otherwise. The note of what was not here goes, and of a model that its look
+    refused, so that the next check asks the engine again."""
+    if not looks(resolved.model) or not (exc.looked or exc.code == "not-cached"):
+        return []
+    of = [of_lora(resolved, load, lora) for lora in loras if exc.lora in (None, lora.name)]
+    if exc.lora is None or not of:
+        of.insert(0, of_model(resolved, load))
+    for look in of:
+        look.not_here()
+    return of[0].how_to_get_it() if exc.code == "not-cached" else []
+
+
+__all__ = ["LOOK_S", "Look", "found_missing", "looks", "of_lora", "of_model", "of_table"]

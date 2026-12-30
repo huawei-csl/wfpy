@@ -213,7 +213,7 @@ A direction written by a name (`direction=OUT`) is stated, and this reading
 does not follow the name: the port is drawn by its name, no warning is given
 for it, and no connection is refused for it.
 
-Two wiring mistakes the runtime warns of when the graph is built are said on
+Three wiring mistakes the runtime warns of when the graph is built are said on
 the node too, in the runtime's words and at the later `connect()`: a producer
 connected into an input port after another (code `second_producer`, on the
 node of the input, an `if_`'s `cond` and a `loop`'s `iter` included; not for a
@@ -222,6 +222,9 @@ viewer, which reads every producer), and a
 the node the connection goes into, or on its producer when it goes into an
 output of the workflow). The second of two such `connect()` calls is one edge
 with the first, here and at run time: the graph has one edge for the pair.
+A third is said in the same way: a `connect()` out of an input port of a class
+whose `action` wfpy infers (code `nothing_carried`, on that node), since the
+action gives its value to the output ports alone.
 Only what the source shows is said: nothing is said of a `connect()` inside
 a helper function, which the runtime warns of.
 
@@ -329,8 +332,11 @@ A class whose one method named `action` says no return type sends nothing: the n
 says it as a warning, code `inferred_action_without_output`.
 
 The codes of a graph's warnings: `port_without_direction`, `second_producer`,
-`duplicate_connection`, `name_withheld`, `block_not_read`, `type_not_read`,
-`end_not_read`, `inferred_action_without_output`. The codes of its errors:
+`duplicate_connection`, `nothing_carried`, `name_withheld`, `block_not_read`,
+`type_not_read`, `end_not_read`, and, for a class whose `action` wfpy infers,
+`inferred_action_without_output` (it says no return type, so its outputs are
+never written) and `inferred_action_reads_less` (it has fewer parameters than the
+class has inputs, so it never reads some of them). The codes of its errors:
 `syntax_error`, `port_name_shared`, `node_not_port`, `not_a_port`, `action_key`,
 `node_rule`.
 
@@ -737,6 +743,32 @@ it ("Added, but ..."), and refused where it is made elsewhere or gone. So do the
 { "op": "wfpy.updatePortType", "args": {"entity": "TaskA", "portDirection": "output", "portName": "Out", "newValue": "int"} }
 { "op": "wfpy.reorderEntityPorts", "args": {"entity": "TaskA", "order": ["Model", "Image", "Program", "Network"]} }
 ```
+
+`renamePort` changes the word of the port in the text of its class's decorator
+too: `{in.In}` and `{out.Out}` in a tool's `cmd` and `args`, as in the templates
+of a generation agent, `{input_In}` in the `args` of an agent's
+`output_validators`, and `In` in the `inputs` of a `@viewer` or a
+`@streamblocks`. Where the file computes a part of these (a name, a call, an
+f-string), its value is followed through the files of the project, a list that a
+loop, a `with` or a function fills among them. The rename is refused
+(`port_used_by_name`, with the `line` that names the port or is not read, and the
+`file` where it is another) where that part names the port, or where wfpy cannot
+tell.
+
+`deleteEntityPort` (`{"entityType": "TaskA", "portName": "Out"}`) takes the port
+out of its agent's `mock_outputs`, out of the `ports` of its `output_validators`
+and `lsp_servers`, and out of the `inputs` of a `@viewer` or a `@streamblocks`. A
+word it cannot take out does not refuse it. The edit is written, and
+`diagnostic.warnings` has one entry of code `deleted_port_named` for each place
+that still names the port: a tool's `cmd` or `args`, the `args` of an agent's
+`output_validators`, or a part of these settings that the file computes. An entry
+has the `entity` (the class), the `port`, the `line` in the edited file, the
+`file` where it is another, and a `message` for the person:
+
+    The command of 'Copy' still uses {in.Doc}, on line 12. Change it: a run gives
+    the tool that text in place of a file.
+
+A check left with no port reads every `File` output, and is said in the same way.
 
 `reorderEntityPorts` puts a definition's ports in the order a diagram draws
 them: the lines of a class's `class Ports`, each with its comments, or the

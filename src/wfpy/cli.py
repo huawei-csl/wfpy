@@ -1261,6 +1261,7 @@ def _models_list(args: argparse.Namespace) -> None:
         sys.exit(1)
     if args.check:
         from wfpy._generation_progress import Looking
+        from wfpy._models_needed import shown_row
 
         # Its hosts start, and their libraries are imported: a check of
         # seconds says on a terminal what it looks for, on stderr alone.
@@ -1271,13 +1272,9 @@ def _models_list(args: argparse.Namespace) -> None:
                 looking.at("model", str(row["name"]))
                 row.update(_model_check(row, args.workspace, looking))
                 # The host's facts become the refusals' plain words.
-                parts = row.pop("refusedAtLoadParts", None)
-                if row.get("refusedAtLoad"):
-                    from wfpy._models_needed import refusals_of
-
-                    row["refusals"] = refusals_of(
-                        {**row, "refusedAtLoadParts": parts or {}}, by_agent=False
-                    )
+                shown = shown_row(row, by_agent=False)
+                row.clear()
+                row.update(shown)
             for row in tables["loras"]:
                 looking.at("lora", str(row["name"]))
                 row.update(_lora_check(row, args.workspace))
@@ -1318,14 +1315,14 @@ def _models_list(args: argparse.Namespace) -> None:
             said = _CHECK_SAID[row["state"]]
             reason = str(row["reason"]).replace("\n", "\n" + " " * 48)
             print(f"{'':<47} {said}" + (f": {reason}" if reason else ""))
-        for line in row.get("fix") or []:
-            print(f"{'':<47} {line}")
         from wfpy._models_needed import refusal_lines
 
         for line in refusal_lines(row.get("refusals") or []):
             print(f"{'':<45} {line}")
         if isinstance(row.get("unfinished"), dict):
             print(f"{'':<47} {_unfinished_said(row)}")
+        for line in row.get("fix") or []:
+            print(f"{'':<47} {line}")
         print(f"{'':<47} {row['file']}")
     print(f"\n{'host':<16} {'device':<10} python / file")
     for row in tables["hosts"]:
@@ -1347,10 +1344,10 @@ def _models_list(args: argparse.Namespace) -> None:
             local = Path(str(row["model"])).is_absolute()
             said = (_FOUND_SAID if local else _CHECK_SAID)[row["state"]]
             print(f"{'':<26} {said}" + (f": {row['reason']}" if row["reason"] else ""))
-        for line in row.get("fix") or []:
-            print(f"{'':<26} {line}")
         if isinstance(row.get("unfinished"), dict):
             print(f"{'':<26} {_unfinished_said(row)}")
+        for line in row.get("fix") or []:
+            print(f"{'':<26} {line}")
         print(f"{'':<26} {row['file']}")
     # A table that defines nothing here: one line each, so that a grant left
     # behind is seen; it is not checked, and leaves the status alone.
@@ -1490,7 +1487,7 @@ def _needed_said(needed: Any) -> None:
         row = entry.row
         revision = f" at {str(row['revision'])[:7]}" if row.get("revision") else ""
         agents = ", ".join(row["agents"])
-        local = entry.request is None
+        local = entry.request is None and entry.look is None
         said = (_FOUND_SAID if local and row["kind"] == "lora" else _CHECK_SAID).get(
             str(row.get("state")), str(row.get("state"))
         )
@@ -1517,7 +1514,10 @@ def _needed_said(needed: Any) -> None:
         refuses = " (a run is refused)" if unread.get("refusesRun") else ""
         print(f"agent {unread['agent']}: model {unread['model']} not read{refuses}: "
               f"{unread['reason']}")  # fmt: skip
-    if needed.starts_run():
+    states = [_CHECK_SAID.get(str(entry.row.get("state")), "") for entry in needed.entries]
+    if needed.starts_run() and any(state.startswith("not checked") for state in states):
+        print("a run starts all the same: what was not checked may fail when it is used")
+    elif needed.starts_run():
         print("a run starts: nothing it needs is missing, or it may download what is")
     else:
         print("a run is refused before it starts: see above")
@@ -2124,6 +2124,26 @@ def _placed_checked(table: Any, workspace: str) -> dict[str, Any]:
             REGISTRY.run_finished()
 
 
+def _looked_for(name: str, workspace: str) -> dict[str, Any]:
+    """The state of a model that its engine finds itself: by wfpy's note, else
+    by the engine's own look, asked of its host (`_engine_look`)."""
+    from wfpy._engine_look import of_table
+    from wfpy._model_host_client import REGISTRY, Generations
+
+    try:
+        look = of_table(name, workspace)
+    except ValueError as exc:
+        return {"state": "unchecked", "ready": False, "cached": None, "reason": str(exc)}
+    found = look.without_a_host()
+    if found is not None:
+        return found
+    REGISTRY.run_started()
+    try:
+        return look.asked(Generations())
+    finally:
+        REGISTRY.run_finished()
+
+
 def _model_check(row: dict[str, Any], workspace: str, looking: Any) -> dict[str, Any]:
     """Whether a model of `wfpy models list --check` would load: its host
     looks into its cache and runs the check a load runs on what it finds
@@ -2148,9 +2168,12 @@ def _model_check(row: dict[str, Any], workspace: str, looking: Any) -> dict[str,
             # Its key may not be sent there, and the server was not asked.
             return {**said("no-key", held.reason), "fix": held.fix.splitlines()}
         return {"state": state, "ready": ready, "cached": None, "reason": reason}
+    from wfpy._engine_look import looks
     from wfpy._generation_runtime import nothing_to_pull, on_disk
 
     table = connectors.load_models(workspace).get(str(row["name"]))
+    if table is not None and looks(table):
+        return _looked_for(table.name, workspace)
     if table is not None and table.runs_on is not None:
         host = connectors.load_hosts(workspace).get(str(row["host"]))
         found = on_disk(table, host or connectors.HostTable(name=str(row["host"])))
@@ -2199,6 +2222,9 @@ def _unfinished_said(row: dict[str, Any]) -> str:
 
     name, unfinished = row["name"], row["unfinished"]
     sizes = f"{_size(unfinished.get('bytesHave'))} of {_size(unfinished.get('bytesTotal'))}"
+    if "filesTotal" not in unfinished:
+        # As an engine's own look says it, whose files wfpy does not download.
+        return f"its download did not finish: {sizes} are here"
     if unfinished.get("sizesUnknown"):
         sizes += f", {unfinished['sizesUnknown']} files of a size the hub did not give"
     if unfinished.get("bytesKept"):

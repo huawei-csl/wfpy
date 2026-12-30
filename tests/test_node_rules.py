@@ -1204,20 +1204,25 @@ def test_the_point_of_an_error_is_in_an_editor_s_one_line(words: str) -> None:
 
 # --- what stays a warning ----------------------------------------------------------
 
-NOT_ANNOTATED = _task("    def action(self, x):\n        self.seen = x\n")
+NOT_ANNOTATED = {
+    "a method named action": "    def action(self, x):\n        self.seen = x\n",
+    "a bare @action": "    @action\n    def go(self, x):\n        self.seen = x\n",
+}
 
 
-def test_an_action_that_says_no_return_type_is_warned_of(tmp_path: Path) -> None:
+@pytest.mark.parametrize("row", NOT_ANNOTATED)
+def test_an_action_that_says_no_return_type_is_warned_of(tmp_path: Path, row: str) -> None:
     """Whether it returns a value only a firing tells: until one does, no rule
     is broken, and its output port is never written."""
-    path = _file(tmp_path, NOT_ANNOTATED)
+    path = _file(tmp_path, _task(NOT_ANNOTATED[row]))
     with pytest.warns(UserWarning) as caught:
         module = _load_module(str(path))
     (warned,) = [w for w in caught if "says no return type" in str(w.message)]
-    assert (warned.filename, warned.lineno) == (str(path), _line_of(path, "def action("))
+    line = _line_of(path, NOT_ANNOTATED[row].splitlines()[0])
+    assert (warned.filename, warned.lineno) == (str(path), line)
     assert run(module.flow, {"In": "x"}, out_dir=tmp_path / "out") == {"Out": None}
     graph, notes = _drawings(path)[0]
-    assert _said(graph, notes) == [("warning", str(warned.message), warned.lineno)]
+    assert _said(graph, notes) == [("warning", str(warned.message), line)]
 
 
 def test_a_method_a_source_or_a_viewer_never_calls_is_warned_of(tmp_path: Path) -> None:
