@@ -228,7 +228,11 @@ producer when it goes into an output of the workflow). The second of two such
 `connect()` calls is one edge with the first, here and at run time: the graph
 has one edge for the pair.
 
-Of both, only what the source shows is said: nothing of a `connect()` inside a
+A `connect()` out of an input port of a class whose `action` wfpy infers is said
+in the same way (code `nothing_carried`, on that node), since the action gives
+its value to the output ports alone.
+
+Of the three, only what the source shows is said: nothing of a `connect()` inside a
 helper function or in a block this reading does not read, nor a second producer
 of a `connect()` below a `return` or a `raise`, which a run may not come to. The
 run says those.
@@ -323,8 +327,11 @@ bases or one from another package, or one that another line changes; and nothing
 of an action whose keys are written by a name.
 
 The codes of a graph's warnings: `port_without_direction`,
-`duplicate_connection`, `name_withheld`, `block_not_read`, `type_not_read`,
-`end_not_read`, `action_key`. The codes of its errors: `syntax_error`,
+`duplicate_connection`, `nothing_carried`, `name_withheld`, `block_not_read`,
+`type_not_read`, `end_not_read`, `action_key`, and, for a class whose `action`
+wfpy infers, `inferred_action_without_output` (what it returns goes nowhere) and
+`inferred_action_reads_less` (it has fewer parameters than the class has inputs,
+so it never reads some of them). The codes of its errors: `syntax_error`,
 `port_name_shared`, `second_producer`, `node_not_port`, `not_a_port`.
 
 A nested workflow's node says the `*args` and `**kwargs` its body ran with in
@@ -738,6 +745,32 @@ it ("Added, but ..."), and refused where it is made elsewhere or gone. So do the
 { "op": "wfpy.updatePortType", "args": {"entity": "TaskA", "portDirection": "output", "portName": "Out", "newValue": "int"} }
 { "op": "wfpy.reorderEntityPorts", "args": {"entity": "TaskA", "order": ["Model", "Image", "Program", "Network"]} }
 ```
+
+`renamePort` changes the word of the port in the text of its class's decorator
+too: `{in.In}` and `{out.Out}` in a tool's `cmd` and `args`, as in the templates
+of a generation agent, `{input_In}` in the `args` of an agent's
+`output_validators`, and `In` in the `inputs` of a `@viewer` or a
+`@streamblocks`. Where the file computes a part of these (a name, a call, an
+f-string), its value is followed through the files of the project, a list that a
+loop, a `with` or a function fills among them. The rename is refused
+(`port_used_by_name`, with the `line` that names the port or is not read, and the
+`file` where it is another) where that part names the port, or where wfpy cannot
+tell.
+
+`deleteEntityPort` (`{"entityType": "TaskA", "portName": "Out"}`) takes the port
+out of its agent's `mock_outputs`, out of the `ports` of its `output_validators`
+and `lsp_servers`, and out of the `inputs` of a `@viewer` or a `@streamblocks`. A
+word it cannot take out does not refuse it. The edit is written, and
+`diagnostic.warnings` has one entry of code `deleted_port_named` for each place
+that still names the port: a tool's `cmd` or `args`, the `args` of an agent's
+`output_validators`, or a part of these settings that the file computes. An entry
+has the `entity` (the class), the `port`, the `line` in the edited file, the
+`file` where it is another, and a `message` for the person:
+
+    The command of 'Copy' still uses {in.Doc}, on line 12. Change it: a run gives
+    the tool that text in place of a file.
+
+A check left with no port reads every `File` output, and is said in the same way.
 
 `reorderEntityPorts` puts a definition's ports in the order a diagram draws
 them: the lines of a class's `class Ports`, each with its comments, or the

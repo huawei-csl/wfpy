@@ -238,7 +238,7 @@ accepted and does nothing, and nobody is told: leave it out.
 | `start(job)` | once, before the first load: slow imports, so that they are not counted as the load's time. Optional |
 | `weights_mb(request, job)` | before the load: how much memory the model will take. Optional; see Memory |
 | `release(model, job)` | when the memory is needed for another model. Optional |
-| `look(request, job)` | before the load, to ask whether the model is on this computer, where you do not list its files. Optional; see The model's files |
+| `look(request, job)` | before a run, by `wfpy models needed` and `wfpy models list --check`, and before the load: is the model on this computer? Only where you do not list its files. Optional; see An engine that looks for its files |
 
 `load`, `weights_mb` and `look` are given:
 
@@ -455,12 +455,9 @@ There are three ways to say where a model is:
    of each, and gives `load` a folder with all of them, by the names you wrote.
    This is the best way for a model with a few known files.
 2. **Your engine answers for them,** where its library has a store of its own.
-   Write `answers = ["look"]`, and in `look` return `{}` where the model is here,
-   or `{"why": "..."}` with what is missing in words. `{"folder": "..."}` is what
-   `load` then finds in `request["folder"]`. Fetch nothing in it. Write
-   `cache_env = ["HF_HOME"]` too, with the variables that move the store.
-   `wfpy models pull` cannot download for such an engine yet: say in your README
-   how a person gets the files.
+   Write `answers = ["look"]` and a function `look`; see An engine that looks for
+   its files, below. `wfpy models pull` cannot download for such an engine yet:
+   say in your README how a person gets the files.
 3. **The person gives a folder:** `model = "/models/mine"` in the table. `load`
    finds it in `request["folder"]`. An engine that lists its files takes none.
 
@@ -469,6 +466,76 @@ With none of these, wfpy takes it that nothing can be missing.
 wfpy says nothing of a model's licence. **Your engine's own README does**: what
 the licence of the code and of the weights allows, and for whom, where a person
 reads it before they download anything.
+
+### An engine that looks for its files
+
+```toml
+answers = ["look"]
+look_reads = ["seconds"]
+cache_env = ["THEIR_CACHE"]
+```
+
+```python
+def look(request, job):
+    import os
+    from pathlib import Path
+
+    cache = os.environ.get("THEIR_CACHE") or Path.home() / ".cache" / "theirs"
+    weights = Path(cache) / request["model"] / "weights.safetensors"
+    if not weights.is_file():
+        return {"why": f"there is no {weights}"}
+    refusals = []
+    for ask in request["asks"]:
+        if ask["options"].get("seconds", 0) > 30:
+            refusals.append({
+                "agent": ask["agent"],
+                "reason": "This model makes 30 seconds of sound at most.",
+                "fix": "Ask for 30 seconds or less.",
+            })
+    return {"folder": str(weights.parent), "files": [str(weights)], "refusals": refusals}
+```
+
+It returns one of three answers:
+
+| Answer | What it means |
+|---|---|
+| `{"folder": ..., "files": [...]}` | the model is here. `load` finds the folder in `request["folder"]`. `files` are all the files that the answer rests on, each by its whole path. Both may be left out: `{}` says that it is here too |
+| `{"why": "..."}` | it is not here, and what is missing. A run then does not start. `"unfinished": {"bytes": 2000000, "of": 5000000}` beside it says how much of a download is here |
+| `{"unknown": "..."}` | you cannot tell, and why. A run starts all the same |
+
+Return one of the three, and no other key: `{"why": ""}` or a key written wrong
+is a mistake that wfpy says, not a yes. Leave `why` out where nothing is missing.
+
+`refusals`, beside any of them, is what the model cannot do for an agent. Each has
+a `reason`, a `fix` and the `agent`; without an `agent` it is about every one. The
+run is then refused before it starts, with your words.
+
+- **Return `files`.** wfpy keeps a note of them. While none of them changes, it
+  does not ask again, and a run whose models are all noted starts no process for
+  its check. Without `files` it asks before every run, and with more than 5,000
+  too: it then says how many you named.
+- **Name in `look_reads` the options that you read** from `asks`. When an agent
+  changes one, wfpy asks again. It asks again for a new input too.
+- **Name in `cache_env` the variables that move the store**, so that another
+  store is another question.
+- **Be quick, and fetch nothing.** Before a run a look has 180 seconds, or the
+  `load_timeout_s` of the host where that is less. Past it, or where `look` raises,
+  the run goes on, wfpy says that the model was not checked, and the model's
+  process is ended. `start` was not called yet: import no large library here.
+- `request["asks"]` has the agents of the run that use the model: all of them, or
+  those with something new where wfpy has a note of the others. For `wfpy
+  models list --check`, which has no agents, it has one whose `agent` is `None`,
+  with no inputs and no options, and `request["kind"]` is `""` where your engine
+  makes more than one kind.
+- Where `request["folder"]` is set, the model is known to be there: look at the
+  `asks` alone, and name the `files` again, or wfpy asks the same before every
+  run.
+- **Name each file that you read,** the small ones too. Where one that you did not
+  name is gone, wfpy does not know before the run, and the run fails at that agent.
+  It asks you again before the next one.
+- For a LoRA, `request["what"]` is `"lora"`, and `name`, `model`, `revision` and
+  `weight_name` are the LoRA's. Return its `file` in place of a folder. For a
+  model `what` is `"model"`.
 
 ### Files that you list
 
@@ -499,12 +566,23 @@ says how far it is. It never uses one that is not the file you listed: it says
 which one it is, and `wfpy models pull` downloads the right one in its place.
 
 **Where a server asks for a login,** write its address above the first table,
-`token_origin = "https://huggingface.co"`, and `token_env = {}` in `[table]`. The
-person then writes the name of the variable that holds their token in their own
-connectors file, `~/.config/wfpy/connectors.toml`: `token_env = "HF_TOKEN"`, in
-the model's table. wfpy sends the token to that server and to no other. It does
-not send it for an engine that belongs to a project alone: it says so, and which
-lines the person adds to allow it.
+`token_origin = "https://huggingface.co"`, and `token_env = {}` in `[table]`.
+wfpy sends the token to that server and to no other. For the Hugging Face hub,
+your project's table may name the hub's own variable, `token_env = "HF_TOKEN"`.
+For any other server or variable, the person writes two lines in the model's
+table of their own connectors file, `~/.config/wfpy/connectors.toml`:
+`token_env`, the variable that holds their token, and `engine`, your engine's
+name. For an engine that belongs to a project alone they name its folder there
+too. wfpy sends no token through a host that a project's file changed: another
+`python`, or anything in its `env`. So leave both out of your project's
+`[hosts.*]` tables, and say in its README what the person writes in their own.
+Where wfpy sends no token, it says so, and what to do.
+
+This is about what wfpy sends. Your `engine.py` runs with the person's whole
+environment, their tokens included, and wfpy does not shut it in. So does the
+`python` a project names for a host, at every command that starts one, `wfpy
+engines check` too. Say it to whoever uses your engine: use only a project, and
+an engine, you trust.
 
 ## Giving it to others
 
@@ -546,6 +624,8 @@ It then looks at what this page asks of an engine:
 - a stop ends the work, leaves nothing, and the model goes on working;
 - an empty text and a broken file do not end the process;
 - a model whose files are missing is refused in words;
+- `look`, where you have one, says that the model is here, and names files that
+  are there;
 - the memory that wfpy counts is what an NVIDIA card says, and a release gives it
   back. On Linux the computer's own memory is looked at too: what stays the same
   after each release is fine, and what grows each time is held by your code.
@@ -657,6 +737,5 @@ status is 1, and the standard error says why.
 The contract, [proposals/engines.md](proposals/engines.md), names four functions
 more: `fetch`, `discard`, `search` and `inspect`. This version of wfpy reads
 their names in `answers` and does not call them. Leave them out. The files that
-you list need none of them. It asks `look` as a run loads the model, and not
-before the run. `job.scratch`, `job.partials` and `job.progress` of the contract
-are not there yet.
+you list need none of them. `job.scratch`, `job.partials` and `job.progress` of
+the contract are not there yet.
