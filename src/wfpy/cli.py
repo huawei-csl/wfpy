@@ -1260,6 +1260,8 @@ def _models_list(args: argparse.Namespace) -> None:
             local = Path(str(row["model"])).is_absolute()
             said = (_FOUND_SAID if local else _CHECK_SAID)[row["state"]]
             print(f"{'':<26} {said}" + (f": {row['reason']}" if row["reason"] else ""))
+        for line in row.get("fix") or []:
+            print(f"{'':<26} {line}")
         if isinstance(row.get("unfinished"), dict):
             print(f"{'':<26} {_unfinished_said(row['name'], row['unfinished'])}")
         print(f"{'':<26} {row['file']}")
@@ -1541,16 +1543,15 @@ def _models_hub(args: argparse.Namespace) -> None:
             )
             said = _hub_models.inspect_said
     except Exception as exc:
-        told = (
-            str(exc)
-            if isinstance(exc, _hub_models.HubQuestionRefused)
-            else told_to_the_person(exc)
-        )
+        own = isinstance(exc, _hub_models.HubQuestionRefused)
+        told = str(exc) if own else told_to_the_person(exc)
         if told is None:
             raise
         # The hub's words in it (an error of the hub's, a file's name) through
-        # the one door of the hub's text to a terminal.
-        print(f"Error: {_hub_models.shown(told, 2000)}", file=sys.stderr)
+        # the one door of the hub's text to a terminal; wfpy's own, a line each.
+        lines = told.split("\n") if own else [told]
+        said_lines = "\n".join(_hub_models.shown(line, 2000) for line in lines)
+        print(f"Error: {said_lines}", file=sys.stderr)
         sys.exit(1)
     if args.json:
         print(_json.dumps(found, indent=1))

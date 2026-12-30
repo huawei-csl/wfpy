@@ -909,9 +909,12 @@ def test_a_pull_says_a_wrong_file_before_it_fetches_the_right_one(
     checks = [line for line in lines if line.get("checkOnly")]
     assert {line["bytesToCheck"] for line in checks} == {TOTAL}
     # What an editor's bar is drawn from: it grows by what was read and right.
-    assert (checks[-1]["bytesDone"], checks[-1]["filesDone"]) == (len(NET), 1)
-    assert checks[-1]["percent"] == pytest.approx(100 * len(NET) / TOTAL, abs=0.1)
-    assert checks[-1]["bytes"] == 0
+    # The host looks at its own times, so the last line may be from before the
+    # right file was read: `test_listed_files` holds the store's last state.
+    for line in checks:
+        assert (line["bytesDone"], line["filesDone"]) in ((0, 0), (len(NET), 1))
+        assert line["percent"] == pytest.approx(100 * line["bytesDone"] / TOTAL, abs=0.1)
+        assert line["bytes"] == 0
     last = lines[-1]
     assert (last["outcome"], last["downloaded"]) == ("done", True)
     why = "the file placed by hand is not the one the engine lists"
@@ -1129,6 +1132,8 @@ def test_a_run_that_may_download_fetches_before_it_loads(
     assert _run(project.folder, tmp_path / "runs", allow_model_download=by_run)["Sound"]
     said = capfd.readouterr()
     lines = [re.sub(r"^\[wfpy\]\[agent\] ", "", x) for x in _timeless(said.out + said.err)]
+    # Said where it takes a second or more, as on a busy machine.
+    lines = [line for line in lines if "started the process of" not in line]
     at = lines.index(f"hum: downloading model hum (small) into {project.cache}")
     assert lines[at + 1 : at + 3] == [
         "hum: downloading hum: 2 files, 3 MB; 3 MB to fetch",

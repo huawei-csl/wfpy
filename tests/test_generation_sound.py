@@ -418,10 +418,13 @@ def test_a_gated_sound_model_says_what_to_do_and_never_the_token(
     page = "https://huggingface.co/stabilityai/stable-audio-open-1.0"
     for token_env in ("", "WFPY_TEST_SAO_TOKEN"):
         source = _project(
-            tmp_path, stub_python,
-            table + (f'token_env = "{token_env}"\n' if token_env else ""),
+            tmp_path, stub_python, table,
             download=True, WFPY_TEST_SAO_TOKEN="hf_not_accepted", WFPY_STUB_TOKEN="hf_accepted",
         )  # fmt: skip
+        if token_env:
+            # Not the hub's own variable: the person's own file names it.
+            with (tmp_path / "config" / "wfpy" / "connectors.toml").open("a") as own:
+                own.write(f'token_env = "{token_env}"\n')
         with pytest.raises(ModelHostError) as err:
             _run(_sound_flow(_sound_agent(options={"seconds": 1})), tmp_path, source)
         said = str(err.value)

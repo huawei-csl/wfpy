@@ -438,7 +438,9 @@ def test_inspect_of_a_gated_model_with_a_token_whose_account_has_access_answers_
     assert (found["gated"], found["access"], found["verdict"]) == (True, "granted", "runs")
     assert "accessSteps" not in found and found["pipelineFrom"] == "model_index.json"
     assert found["memory"]["from"] == "headers" and found["fetch"]["files"] > 0
-    assert found["table"]["lines"].endswith('token_env = "WFPY_TEST_HUB_TOKEN"\n')
+    # Not a variable that a project's file may name (tests/test_hub_token.py).
+    assert "token_env" not in found["table"]["lines"]
+    assert found["tokenTable"]["lines"].endswith('token_env = "WFPY_TEST_HUB_TOKEN"\n')
     asked = [e for e in _log(tmp_path) if e["event"] in ("hub.file", "hub.header")]
     assert asked and all(e["token"] == "hf_stand_in" for e in asked)
     _nothing_in_the_cache(tmp_path)
@@ -1127,7 +1129,8 @@ def test_every_line_of_the_hub_commands_is_said_through_the_door() -> None:
     ]  # fmt: skip
     assert callers and all(ast.unparse(n.args[0]) in ("row", "found") for n in callers)
     source = inspect_module.getsource(cli._models_hub)
-    assert 'print(f"Error: {_hub_models.shown(told, 2000)}"' in source
+    assert 'said_lines = "\\n".join(_hub_models.shown(line, 2000) for line in lines)' in source
+    assert 'print(f"Error: {said_lines}"' in source
     assert source.count("print(") == 3  # the error, the JSON, the lines
 
 

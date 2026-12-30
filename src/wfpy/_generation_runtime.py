@@ -1553,7 +1553,7 @@ def load_request(
             "kind": medium,
             "table": _table_in_force(table, revision, variant),
             "asks": [ask.said() for ask in asks or []],
-            **_listed_download(table, download),
+            **_download_said(table, resolved.host, download),
             "residency": resolved.residency,
         }
     return {
@@ -1571,8 +1571,7 @@ def load_request(
         "kind": medium,
         "offload": table.offload,
         "vaeTiling": table.vae_tiling,
-        "download": download,
-        "tokenEnv": table.token_env,
+        **_download_said(table, resolved.host, download),
         "residency": resolved.residency,
     }
 
@@ -1586,14 +1585,15 @@ def listed_files(table: ModelTable) -> dict[str, Any]:
     return files
 
 
-def _listed_download(table: ModelTable, download: bool) -> dict[str, Any]:
-    """What a request for a model of an engine of a folder says of its
-    download: whether it may be made, the variable of the token and the one
-    server the token is for. A token that may not go there is not named, and
+def _download_said(table: ModelTable | LoraTable, host: Any, download: bool) -> dict[str, Any]:
+    """What every request that may download says of it: whether it may, the
+    variable of the token and, for the files an engine lists, the one server
+    the token is for. A token that may not go there is not named, and
     nothing is downloaded without it (`token_fault`)."""
-    if token_fault(table):
+    if token_fault(table, host):
         return {"download": False, "tokenEnv": None}
-    origin = table.runs_on.data["token_origin"] if table.runs_on is not None else None
+    engine = getattr(table, "runs_on", None)
+    origin = engine.data["token_origin"] if engine is not None else None
     return {
         "download": download,
         "tokenEnv": table.token_env,
@@ -1609,35 +1609,51 @@ def fetch_fault(table: ModelTable, env: Any) -> list[str]:
     from wfpy._model_host import no_network_said
 
     offline = no_network_said({**os.environ, **dict(env)})
-    return token_fault(table) or ([offline] if offline else [])
+    # The engine says the server of its files, not its host (`token_fault`).
+    return token_fault(table, None) or ([offline] if offline else [])
 
 
-def token_fault(table: ModelTable) -> list[str]:
-    """Why the token a table's ``token_env`` names is not sent to the server
-    its engine names (``token_origin``), and what to do, a line each; [] where
-    it may go. Both are the user's to say (``connectors.UsersFile``): which of
-    their variables is sent, in their own file, and who gets it, by an engine
-    they installed or whose folder their own file names. A project's file can
-    name any variable of the person's, and a project's engine any server."""
+def token_fault(table: ModelTable | LoraTable, host: Any) -> list[str]:
+    """Why the token a table's ``token_env`` names is not sent, and what to
+    do, a line each; [] where it may go. Which of the user's variables is
+    sent, and who gets it, are theirs to say (``connectors.UsersFile``): a
+    project's file can name any variable of theirs, and any server. For the
+    files an engine lists, the server is the engine's (``token_origin``), and
+    theirs where they installed it or their own file names its folder. For the
+    hub's it is the hub, at the address ``host`` gives it (`hub_address`), and
+    a project may name one thing, the hub's own variable for the hub's own
+    address, as ``http-media`` sends a provider its own key
+    (``_http_media_runtime.key_fault``)."""
     from wfpy import connectors
 
-    engine, users = table.runs_on, table.users
-    if engine is None or users is None or not table.token_env:
+    engine, users = getattr(table, "runs_on", None), table.users
+    if users is None or not table.token_env:
         return []
     named = users.gave(table.token_env_file)
-    known = engine.source not in ("project", "user") or users.names_engine(engine.folder)
+    if engine is not None:
+        server = engine.data["token_origin"]
+        known = engine.source not in ("project", "user") or users.names_engine(engine.folder)
+    else:
+        named = named or table.token_env in connectors.HUB_TOKENS
+        server = hub_address(host) or connectors.HUB
+        known = server == connectors.HUB or users.names_hub(host.name, server)
     if named and known:
         return []
     said = f"wfpy sent your token ({table.token_env}) to no one, and downloaded nothing."
     wanted: list[tuple[str, str, str]] = []
-    if str(users.path) != table.token_env_file:
+    if not named and str(users.path) != table.token_env_file:
         said += (
             f" This project names that variable, in {_home_path(Path(str(table.token_env_file)))}, "
-            f"to be sent to {engine.data['token_origin']}, and only your own settings may say "
+            f"to be sent to {json.dumps(server)[1:-1]}, and only your own settings may say "
             "which of your variables is sent."
         )
-        wanted.append(("models", table.name, f'token_env = "{table.token_env}"'))
-    if not known:
+        kind = "loras" if isinstance(table, connectors.LoraTable) else "models"
+        wanted.append((kind, table.name, f'token_env = "{table.token_env}"'))
+    if engine is None and not known:
+        why, line = server_said(host, server)
+        said += why
+        wanted.append(line)
+    elif engine is not None and not known:
         said += (
             f" The engine '{engine.name}' says which server gets it, and "
             + ("your settings name its folder by a link in this project, which the project can "
@@ -1647,6 +1663,39 @@ def token_fault(table: ModelTable) -> list[str]:
         )  # fmt: skip
         path = json.dumps(engine.folder, ensure_ascii=False)
         wanted.append(("engines", engine.name, f"path = {path}"))
+    return [said, *_own_lines(users, wanted)]
+
+
+def hub_address(host: Any) -> str | None:
+    """The other address a host's table gives the hub (``HF_ENDPOINT``), or
+    None. One of the process's own environment is the person's already."""
+    from wfpy import connectors
+
+    for name, value in host.env:
+        # In any case of letters: a child process on Windows reads them so.
+        if name.upper() == "HF_ENDPOINT" and value.rstrip("/") != connectors.HUB:
+            return str(value)
+    return None
+
+
+def server_said(host: Any, address: str) -> tuple[str, tuple[str, str, str]]:
+    """Why no token goes to the address a project gives the hub, and the
+    setting of the person's own file that lets it (`_own_lines`)."""
+    # A project's text on its way to a terminal: escaped.
+    said, name = json.dumps(address), json.dumps(host.name)[1:-1]
+    return (
+        f" This project sends what it asks of Hugging Face to {said[1:-1]}, and only your own "
+        "settings may say which server gets your token. What they say counts for every project "
+        f"that uses the host '{name}'.",
+        ("hosts", host.name, f"HF_ENDPOINT = {said}"),
+    )
+
+
+def _own_lines(users: Any, wanted: list[tuple[str, str, str]]) -> list[str]:
+    """What to write in the person's own file, a line each: ``wanted`` is
+    each kind of table, its name and its line (a host's, one of its ``env``)."""
+    from wfpy import connectors
+
     file, fix = _home_path(users.path), []
     if users.inside:
         fix.append(
@@ -1657,14 +1706,19 @@ def token_fault(table: ModelTable) -> list[str]:
     new: list[str] = []
     for kind, name, line in wanted:
         head = f"[{kind}.{name if _BARE_KEY.fullmatch(name) else json.dumps(name)}]"
-        if name in connectors._read_kind(users.path, kind):
+        there = connectors._read_kind(users.path, kind).get(name)
+        if kind == "hosts" and not (there and "env" in there):
+            line = f"env = {{ {line} }}"
+        elif kind == "hosts":
+            head = f"{head}, in its env,"
+        if there is not None:
             fix += [f"If you trust this, set this line in the table {head} of {file}:", f"  {line}"]
         else:
             new += [f"  {head}", f"  {line}"]
     if new:
         count = {2: "two", 4: "four"}[len(new)]
         fix += [f"If you trust this, add these {count} lines to {file}:", *new]
-    return [said, *fix]
+    return fix
 
 
 class LocalModels:
@@ -2123,8 +2177,7 @@ def invoke_generation(
                     "model": _lora_id(lora),
                     "revision": lora.revision,
                     "weightName": lora.weight_name,
-                    "download": bool(lora.download or allowed),
-                    "tokenEnv": lora.token_env,
+                    **_download_said(lora, resolved.host, bool(lora.download or allowed)),
                 }
                 for lora, _ in loras
             ]
@@ -2340,9 +2393,9 @@ def invoke_generation(
             source = plan_options.get("source_path")
             lora = getattr(exc, "lora", None)
             if lora:
-                error = _lora_not_cached(exc, instance, str(lora), host_name, source)
+                error = _lora_not_cached(exc, instance, str(lora), resolved.host, source)
             else:
-                error = _not_cached(exc, instance, table, revision, host_name, source)
+                error = _not_cached(exc, instance, table, revision, resolved.host, source)
             return "", [], error, debug_meta
         return "", [], _with_context(exc, instance, table, revision, loras, host_name), debug_meta
     except BaseException:
@@ -2897,8 +2950,18 @@ def _home_path(path: Path) -> str:
         return str(path)
 
 
+def _no_token_sent(exc: Exception, instance: str, what: str, fault: list[str]) -> Exception:
+    """A model or a LoRA whose token this run may send to no one."""
+    from wfpy._model_host_client import ModelHostError
+
+    said = "\n  ".join([f"{instance}: the {what} is not on this machine: {exc}", *fault])
+    refused = ModelHostError("not-cached", said)
+    refused.__cause__ = exc
+    return refused
+
+
 def _not_cached(
-    exc: Exception, instance: str, table: ModelTable, revision: Any, host: str, source: Any
+    exc: Exception, instance: str, table: ModelTable, revision: Any, host: Any, source: Any
 ) -> Exception:
     """A model this run may not download, with the three ways to allow it."""
     from wfpy import connectors
@@ -2906,13 +2969,9 @@ def _not_cached(
 
     model_id = _model_id(table)
     listed = bool(listed_files(table))
-    fault = token_fault(table) if listed else []
+    fault = token_fault(table, host)
     if fault:
-        said = "\n  ".join([f"{instance}: the model '{table.name}' is not on this machine: {exc}",
-                            *fault])  # fmt: skip
-        refused = ModelHostError("not-cached", said)
-        refused.__cause__ = exc
-        return refused
+        return _no_token_sent(exc, instance, f"model '{table.name}'", fault)
     at = f" at {str(revision)[:7]}" if revision else ""
     # The name resolves as the agent's model= does: the table, or the hub id.
     pull = f"wfpy models pull {table.name}"
@@ -2920,7 +2979,7 @@ def _not_cached(
         pull += f" --revision {revision}"
     table_name = table.name if _BARE_KEY.fullmatch(table.name) else json.dumps(table.name)
     workflow = _shown_path(str(source)) if source else "<workflow>.py"
-    where = "on this machine" if listed else f"in the Hugging Face cache of host '{host}'"
+    where = "on this machine" if listed else f"in the Hugging Face cache of host '{host.name}'"
     message = (
         f"{instance}: model '{table.name}' ({model_id}{at}) is not {where}, and this run may not "
         "download it.\n"
@@ -2935,14 +2994,17 @@ def _not_cached(
     return error
 
 
-def _lora_not_cached(exc: Exception, instance: str, name: str, host: str, source: Any) -> Exception:
+def _lora_not_cached(exc: Exception, instance: str, name: str, host: Any, source: Any) -> Exception:
     """A LoRA this run may not download, with the three ways to allow it."""
     from wfpy import connectors
     from wfpy._model_host_client import ModelHostError
 
     table = connectors.load_loras(source).get(name)
+    fault = token_fault(table, host) if table is not None else []
+    if fault:
+        return _no_token_sent(exc, instance, f"LoRA '{name}'", fault)
     key = name if _BARE_KEY.fullmatch(name) else json.dumps(name)
-    on_host = "" if host == "default" else f" --host {host}"
+    on_host = "" if host.name == "default" else f" --host {host.name}"
     workflow = _shown_path(str(source)) if source else "<workflow>.py"
     allow = (
         f"download = true in [loras.{key}] of {_home_path(connectors.user_file())}"
@@ -3042,7 +3104,7 @@ def _listed_pull(table: ModelTable, download: bool) -> dict[str, Any]:
         "engine": table.runs_on.host_said(_model_id(table)),
         "name": table.name,
         "model": _model_id(table),
-        **_listed_download(table, download),
+        **_download_said(table, None, download),
     }
 
 
@@ -3076,15 +3138,29 @@ def _discard_listed(table: ModelTable, env: Any) -> dict[str, Any]:
     return {"discarded": gone if gone["partialsKept"] else None, "listed": True}
 
 
-def _pull_request(table: ModelTable, revision: str | None, download: bool) -> dict[str, Any]:
+def _not_pulled(
+    what: str, reply: dict[str, Any], fault: list[str], asked: bool
+) -> dict[str, Any]:
+    """Refuse a pull (``asked``) whose token may go to no one, of what is not
+    here; a check (``wfpy models list --check``) says what to do in ``fix``."""
+    if not fault or reply.get("cached"):
+        return {}
+    if asked:
+        reason = f": {reply['reason']}" if reply.get("reason") else "."
+        raise ValueError("\n  ".join([f"the {what} is not on this machine{reason}", *fault]))
+    return {"fix": fault}
+
+
+def _pull_request(
+    table: ModelTable, host: Any, revision: str | None, download: bool
+) -> dict[str, Any]:
     return {
         "op": "pull",
         "engine": table.engine,
         "model": _model_id(table),
         "revision": revision or table.revision,
         "variant": table.variant,
-        "tokenEnv": table.token_env,
-        "download": download,
+        **_download_said(table, host, download),
     }
 
 
@@ -3187,7 +3263,7 @@ def pull_model(
             host,
             ours
             or {
-                **_pull_request(table, revision, download and not discard),
+                **_pull_request(table, resolved.host, revision, download and not discard),
                 **(asks or {}),
                 # ``--discard``: what an unfinished download kept removed
                 **({"discard": True} if discard else {}),
@@ -3197,13 +3273,15 @@ def pull_model(
         )
     finally:
         REGISTRY.run_finished()
+    fault = token_fault(table, resolved.host)
     if ours is not None and not reply.get("cached"):
         # Files placed by hand that are not the listed ones, where nothing
-        # may be downloaded in their place (`token_fault`).
+        # may be downloaded in their place.
         why = f"the model '{name}' is not on this machine: {reply.get('reason')}"
-        raise ValueError("\n  ".join([why, *token_fault(table)]))
+        raise ValueError("\n  ".join([why, *fault]))
     return {
         **reply,
+        **_not_pulled(f"model '{name}'", reply, fault, download and not discard),
         "engine": table.engine,
         "host": resolved.host.name,
         **({"listed": True} if ours is not None else {}),
@@ -3280,8 +3358,7 @@ def pull_lora(
         "model": lora_id,
         "revision": revision or table.revision,
         "weightName": table.weight_name,
-        "tokenEnv": table.token_env,
-        "download": download and not discard,
+        **_download_said(table, spec, download and not discard),
         # ``--discard``: what an unfinished download kept removed
         **({"discard": True} if discard else {}),
     }
@@ -3292,7 +3369,10 @@ def pull_lora(
         reply = pull(started, request, on_event=on_event, generations=generations)
     finally:
         REGISTRY.run_finished()
-    return {**reply, "engine": "diffusers", "host": spec.name}
+    no = _not_pulled(
+        f"LoRA '{name}'", reply, token_fault(table, spec), download and not discard
+    )
+    return {**reply, **no, "engine": "diffusers", "host": spec.name}
 
 
 def model_tables(workspace: str) -> dict[str, Any]:
