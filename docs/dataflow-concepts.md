@@ -165,6 +165,10 @@ type, and the firing fails. An action that comes to its end with no `return` has
 returned `None` in Python, and is held to the same. Of an action of several ports,
 one `None` goes to each, as any one value does.
 
+Returning `None` does not end a source: on a port that takes it, a `None` goes
+out at every firing, for ever. Give the source a guard that turns `False` after
+its last value, `@guard(lambda self: self.sent < self.n)`.
+
 An action that produces **nothing** — a sink, or a state-only step — simply has
 no `produces=` and returns nothing:
 

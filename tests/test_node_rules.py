@@ -89,6 +89,13 @@ BOTH = """    @action(consumes={"In": 1}, produces={"Out": 1, "Err": 1})
 """
 ONE = """    @action(consumes={"In": 1}, produces={"Out": 1})
 """
+FREE_ONE = ONE.replace('{"In": 1}', "{}")
+#: What a port that takes None is declared for, and what an action that reads no
+#: port does with one.
+TO_BE_READ = " only for a None that the next node is to read"
+AGAIN = ": it is then sent at every firing"
+#: A type longer than a message has room for.
+LONG = "Literal[" + ", ".join(f"'value number {n}'" for n in range(9)) + "]"
 
 
 FREE = """    @action(consumes={})
@@ -97,10 +104,15 @@ READY = """        self.ready = True
 """
 GO = f"{ONE}    def go(self, x): return x\n"
 ENDLESS = (
-    " would never stop firing: it reads no port and has no guard.{see} Give it a guard that stops "
-    "it, @guard(lambda self: not self.done), "
+    " would never stop firing: it reads no port and has no guard.{see} Returning None does not "
+    "stop it: give it a guard that turns False when there is no more to do, "
+    "@guard(lambda self: not self.done), "
 )
-BY_ITSELF = " If it ends by itself, say so with @guard(lambda self: True)."
+GOES_ON = " If it is to go on until Ctrl-C or an error, say so with @guard(lambda self: True)."
+
+
+def _typed(declared: str, name: str = "Out") -> str:
+    return IN_OUT.replace(f"{name} = Port[object](", f"{name} = Port[{declared}](")
 
 
 def _task(body: str, ports: str = IN_OUT, decorator: str = "@task") -> str:
@@ -326,19 +338,19 @@ SHOWN_BY_THE_SOURCE: dict[str, tuple[str, str, str]] = {
     "it reads no port and has no guard": (
         _task(f"    ready: bool = False\n\n{FREE}    def setup(self):\n{READY}\n{GO}"),
         "@action(consumes={})",
-        "N.setup" + ENDLESS + "or a port to read." + BY_ITSELF,
+        "N.setup" + ENDLESS + "or a port to read." + GOES_ON,
     ),
     "it sends at each firing": (
         _task(
             '    @action(consumes={}, produces={"Out": 1})\n    def tick(self) -> int: return 1\n'
         ),
         "@action(",
-        "N.tick" + ENDLESS + "or a port to read." + BY_ITSELF,
+        "N.tick" + ENDLESS + "or a port to read." + GOES_ON,
     ),
     "the action wfpy infers reads nothing": (
         _task("    def action(self) -> int:\n        return 1\n"),
         "def action",
-        "N.action" + ENDLESS + "or a port to read." + BY_ITSELF,
+        "N.action" + ENDLESS + "or a port to read." + GOES_ON,
     ),
     "no transition leaves it": (
         _task(
@@ -349,27 +361,54 @@ SHOWN_BY_THE_SOURCE: dict[str, tuple[str, str, str]] = {
             '            ("a", "spin", "b"), ("b", "spin", "a"),\n        ]\n'
         ),
         "# two",
-        "N.spin" + ENDLESS + "a port to read, or a transition to a state without it." + BY_ITSELF,
+        "N.spin" + ENDLESS + "a port to read, or a transition to a state without it." + GOES_ON,
     ),
     # an action that returns nothing, which is None, for a port that takes none
     "it returns nothing": (
         _task(f"    k: int = 0\n\n{ONE}    def go(self, x) -> None:\n        self.k += 1\n", TEXT),
         "@action(",
         'N.go returns None for its port "Out", which takes str.{see} Return a value of that type, '
-        "or leave the port out of produces. To send None itself, declare the port str | None.",
+        f"or leave the port out of produces. Declare the port str | None{TO_BE_READ}.",
     ),
     "its body is empty, and the second port takes no None": (
         _task(f"{BOTH}    def go(self, x):\n        pass\n", TEXT_TOO),
         "@action(",
         'N.go returns None for its port "Err", which takes str.{see} Return a value of that type, '
-        "or leave the port out of produces. To send None itself, declare the port str | None.",
+        f"or leave the port out of produces. Declare the port str | None{TO_BE_READ}.",
     ),
     "it says a type, and returns nothing": (
         _task('    def action(self, x) -> str:\n        """Not written yet."""\n', TEXT),
         "def action",
         'N.action returns None for its port "Out", which takes str.{see} Return a value of that '
-        "type, or say that it sends nothing (-> None). To send None itself, declare the port "
-        "str | None.",
+        f"type, or say that it sends nothing (-> None). Declare the port str | None{TO_BE_READ}.",
+    ),
+    "it returns nothing, and reads no port": (
+        _task(
+            f"    k: int = 0\n\n{FREE_ONE}    @guard(lambda self: self.k < 3)\n"
+            "    def go(self):\n        self.k += 1\n",
+            TEXT,
+        ),
+        "@action(",
+        'N.go returns None for its port "Out", which takes str.{see} Return a value of that type, '
+        f"or leave the port out of produces. Declare the port str | None{TO_BE_READ}{AGAIN}.",
+    ),
+    "it says a type, returns nothing, and reads no port": (
+        _task(
+            "    k: int = 0\n\n    @guard(lambda self: self.k < 3)\n"
+            "    def action(self) -> str:\n        self.k += 1\n",
+            TEXT,
+        ),
+        "@guard(",
+        'N.action returns None for its port "Out", which takes str.{see} Return a value of that '
+        "type, or say that it sends nothing (-> None). "
+        f"Declare the port str | None{TO_BE_READ}{AGAIN}.",
+    ),
+    "it returns nothing for a type too long to say": (
+        _task(f"    k: int = 0\n\n{ONE}    def go(self, x):\n        self.k += 1\n", _typed(LONG)),
+        "@action(",
+        f'N.go returns None for its port "Out", which takes {LONG[:57]}....{{see}} Return a value '
+        "of that type, or leave the port out of produces. "
+        f"Add | None to the port's type{TO_BE_READ}.",
     ),
     "it returns None for a file": (
         _task(
@@ -378,8 +417,8 @@ SHOWN_BY_THE_SOURCE: dict[str, tuple[str, str, str]] = {
         ),  # fmt: skip
         "@action(",
         'N.go returns None for its port "Out", which takes File(ext=".md").{see} Return a value '
-        "of that type, or leave the port out of produces. To send None itself, declare the port "
-        "File | None.",
+        "of that type, or leave the port out of produces. "
+        f"Declare the port File | None{TO_BE_READ}.",
     ),
     "a port of no direction, named as an input": (
         _task(
@@ -388,8 +427,8 @@ SHOWN_BY_THE_SOURCE: dict[str, tuple[str, str, str]] = {
         ),
         "@action(",
         'N.go returns None for its port "Data", which takes list[int].{see} Return a value of '
-        "that type, or leave the port out of produces. To send None itself, declare the port "
-        "list[int] | None.",
+        "that type, or leave the port out of produces. "
+        f"Declare the port list[int] | None{TO_BE_READ}.",
     ),
 }
 
@@ -584,10 +623,6 @@ def test_a_right_node_runs_and_nothing_is_said_of_it(tmp_path: Path, row: str) -
         assert _ran(path)["Out"] == (None if given is None else [given])
     for graph, notes in _drawings(path):
         assert _said(graph, notes) == []
-
-
-def _typed(declared: str, name: str = "Out") -> str:
-    return IN_OUT.replace(f"{name} = Port[object](", f"{name} = Port[{declared}](")
 
 
 NONE = f"{ONE}    def go(self, x): return None\n"
@@ -1031,11 +1066,15 @@ NO_VALUE = (
 )
 #: What to do of a None that a port does not take, by an action that reads a
 #: port, and by one that reads none.
-A_CASE = "{see} Where there is nothing to send, write one action for each case, with a @guard. "
-NO_MORE = "{see} If there is no more to send, stop it with a @guard"
-NONE_ITSELF = "To send None itself, declare the port "
+A_CASE = (
+    "{see} Where there is nothing to send, write one action for each case, with a @guard. "
+    "Declare the port "
+)
+NO_MORE = (
+    "{see} None does not stop it: give it a guard that turns False when there is no more to send, "
+    "@guard(lambda self: not self.done)"
+)
 FREE_BOTH = BOTH.replace('{"In": 1}', "{}")
-FREE_ONE = ONE.replace('{"In": 1}', "{}")
 READY_ONCE = "    @guard(lambda self: True)\n    def go(self):\n        found = None\n"
 
 AT_A_FIRING: dict[str, tuple[str, str]] = {
@@ -1047,19 +1086,19 @@ AT_A_FIRING: dict[str, tuple[str, str]] = {
     # None for a port whose type does not take it
     "None for the one port": (
         _task(f"{ONE}    def go(self, x):\n        found = None\n        return found\n", TEXT),
-        f'n.go returned None for its port "Out", which takes str.{A_CASE}{NONE_ITSELF}str | None.',
+        f'n.go returned None for its port "Out", which takes str.{A_CASE}str | None{TO_BE_READ}.',
     ),
     "one None for two ports": (
         _task(f"{BOTH}    def go(self, x):\n        if not x: return x, x\n", TEXT_TOO),
-        f'n.go returned None for its port "Err", which takes str.{A_CASE}{NONE_ITSELF}str | None.',
+        f'n.go returned None for its port "Err", which takes str.{A_CASE}str | None{TO_BE_READ}.',
     ),
     "a dict with None for a port": (
         _task(f'{BOTH}    def go(self, x):\n        return {{"Out": x, "Err": None}}\n', TEXT_TOO),
-        f'n.go returned None for its port "Err", which takes str.{A_CASE}{NONE_ITSELF}str | None.',
+        f'n.go returned None for its port "Err", which takes str.{A_CASE}str | None{TO_BE_READ}.',
     ),
     "a tuple with None for a port": (
         _task(f"{BOTH}    def go(self, x):\n        return x, None\n", TEXT_TOO),
-        f'n.go returned None for its port "Err", which takes str.{A_CASE}{NONE_ITSELF}str | None.',
+        f'n.go returned None for its port "Err", which takes str.{A_CASE}str | None{TO_BE_READ}.',
     ),
     "None for a file, by an action that reads no port": (
         _task(
@@ -1067,19 +1106,20 @@ AT_A_FIRING: dict[str, tuple[str, str]] = {
             IN_OUT.replace("Out = Port[object]", "Out = Port[File]"),
         ),  # fmt: skip
         'n.go returned None for its port "Out", which takes File.'
-        f"{NO_MORE}, or use @source to send one file. {NONE_ITSELF}File | None.",
+        f"{NO_MORE}, or use @source to send one file. "
+        f"Declare the port File | None{TO_BE_READ}{AGAIN}.",
     ),
     "None for two ports, by an action that reads none": (
         _task(f"{FREE_BOTH}{READY_ONCE}        return found\n", TEXT_TOO),
         'n.go returned None for its port "Err", which takes str.'
-        f"{NO_MORE}. {NONE_ITSELF}str | None.",
+        f"{NO_MORE}. Declare the port str | None{TO_BE_READ}{AGAIN}.",
     ),
     "None for a port of no direction, named as an input": (
         _task(
             f"{ONE.replace('Out', 'Data')}    def go(self, x):\n        return vars(self).get(x)\n",
             IN_OUT + "        Data = Port[int]()\n\n",
         ),
-        f'n.go returned None for its port "Data", which takes int.{A_CASE}{NONE_ITSELF}int | None.',
+        f'n.go returned None for its port "Data", which takes int.{A_CASE}int | None{TO_BE_READ}.',
     ),
     "a tuple too short": (
         _task(f"{BOTH}    def go(self, x):\n        return (x,)\n", TWO_OUT),
@@ -1224,7 +1264,7 @@ def test_a_name_in_an_inherited_ports_type_is_of_the_module_that_writes_it(
 ) -> None:
     monkeypatch.syspath_prepend(str(tmp_path))
     base = "from wfpy import Port\n\n\nclass Base:\n" + IN_OUT + OF_ITS_OWN
-    base = base.replace('Out = Port[object](', 'Out = Port["Text"](')
+    base = base.replace("Out = Port[object](", 'Out = Port["Text"](')
     (tmp_path / "kinds_of_text.py").write_text(base, encoding="utf-8")
     text = "kinds_of_text.Text() if x == 'x' else Text()"
     body = f"{ONE}    def go(self, x):\n        return {text}\n"

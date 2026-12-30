@@ -87,6 +87,8 @@ would wait for ever. When there may be nothing to send, do not fire:
 whose port declares it too. On any other port it fails the firing (`look.go returned None for
 its port "Found", which takes str. ...`). An action that comes to its end returned `None`: one
 whose code returns nothing at all, for a port that takes no `None`, is refused before the run.
+Returning `None` does not end a source: on a port that takes it, a `None` goes out at every
+firing, for ever. Give the source a guard that turns `False` after its last value.
 
 An action with no `produces=` sends nothing, so one that returns a value is refused.
 

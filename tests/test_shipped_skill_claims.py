@@ -236,6 +236,32 @@ class TestWhatAnActionReturns:
         with pytest.raises(NodeRuleBroken, match="^split.go returned None for its port .* str. "):
             self.two_outputs(tmp_path, lambda v: none)
 
+    @pytest.mark.parametrize("more, sent", [(2, ["a", "b"]), (5, ["a", "b", None, None, None])])
+    def test_a_source_ends_by_its_guard_and_not_by_none(self, tmp_path, more, sent):
+        """The run ends when the guard turns False, however often None went."""
+
+        @task
+        class Read:
+            fired: int = 0
+
+            class Ports:
+                Out = Port[str | None](direction="out")
+
+            @action(consumes={}, produces={"Out": 1})
+            @guard(lambda self: self.fired < more)
+            def go(self) -> str | None:
+                self.fired += 1
+                return dict(enumerate("ab", 1)).get(self.fired)
+
+        @workflow(outputs={"Out": str | None})
+        def wf() -> None:
+            read = Read()
+            connect(read.Out, "Out")
+
+        assert run(wf, {}, out_dir=tmp_path) == {"Out": sent}
+        said = "Returning `None` does not end a source: on a port that takes it, a `None` goes out"
+        assert said in " ".join(_authoring().split())
+
     def test_none_is_a_token_on_a_port_that_takes_it(self, tmp_path):
         @task
         class Look:

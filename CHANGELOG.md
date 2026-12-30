@@ -1168,7 +1168,10 @@ and Claude Code a turn as well.
     `Port[object]`, `Port[Any]`). It sent nothing. A port of any other type
     refuses `None`, and the error says what to declare if `None` is meant. An
     action that comes to its end returned `None` too, so one whose code returns
-    nothing at all, for a port that takes no `None`, is refused before the run. One
+    nothing at all, for a port that takes no `None`, is refused before the run. A
+    source that ended by returning `None` does not end by it now, and on a port
+    that takes `None` sends one at every firing: give it a guard that turns
+    `False` after its last value (`@guard(lambda self: self.sent < self.n)`). One
     `None` returned for several ports goes to each, as any one value does. On a
     workflow's output of files a `None` stays `None` in the run's outputs, where
     a file named `None` was looked for.

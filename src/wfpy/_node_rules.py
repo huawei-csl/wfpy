@@ -199,13 +199,14 @@ def _no_action(owner: str, inputs: list[str], outputs: list[str]) -> Words:
 def _never_stops(action: str, schedule: bool) -> Words:
     return (
         f"{action} would never stop firing: it reads no port and has no guard",
-        "Give it a guard that stops it, @guard(lambda self: not self.done), "
+        "Returning None does not stop it: give it a guard that turns False when there is no more "
+        "to do, @guard(lambda self: not self.done), "
         + (
             "a port to read, or a transition to a state without it."
             if schedule
             else "or a port to read."
         )
-        + " If it ends by itself, say so with @guard(lambda self: True).",
+        + " If it is to go on until Ctrl-C or an error, say so with @guard(lambda self: True).",
     )
 
 
@@ -214,20 +215,28 @@ def _none_for(action: str, verb: str, port: str, form: _port_types.Form) -> str:
     return f"{action} {verb} None for its port {quoted(port)}, which takes {_type(form)}"
 
 
-def _to_send_none(form: _port_types.Form) -> str:
-    """What to declare where ``None`` is meant as the value."""
+def _to_send_none(form: _port_types.Form, reads: bool) -> str:
+    """What to declare where ``None`` is meant as the value, a type too long for
+    a line left to the person who wrote it. An action that ``reads`` no port
+    sends it again and again, and so it is no way to end a source."""
     of = form.cls.__name__ if form.kind == _port_types.RESOURCE else form.text
-    return f"To send None itself, declare the port {shortened(of)} | None."
+    whole = shortened(of) == of
+    declare = f"Declare the port {of} | None" if whole else "Add | None to the port's type"
+    again = "" if reads else ": it is then sent at every firing"
+    return f"{declare} only for a None that the next node is to read{again}."
 
 
-def _returns_none(action: str, port: str, form: _port_types.Form, inferred: bool) -> Words:
-    """An action whose code returns no value, which is ``None`` in Python."""
+def _returns_none(
+    action: str, port: str, form: _port_types.Form, inferred: bool, reads: bool
+) -> Words:
+    """An action whose code returns no value, which is ``None`` in Python.
+    ``reads`` is whether it reads a port."""
     instead = (
         "say that it sends nothing (-> None)" if inferred else "leave the port out of produces"
     )
     return (
         _none_for(action, "returns", port, form),
-        f"Return a value of that type, or {instead}. {_to_send_none(form)}",
+        f"Return a value of that type, or {instead}. {_to_send_none(form, reads)}",
     )
 
 
@@ -240,8 +249,11 @@ def _returned_none(
         nothing = "Where there is nothing to send, write one action for each case, with a @guard."
     else:
         source = ", or use @source to send one file" if alone else ""
-        nothing = f"If there is no more to send, stop it with a @guard{source}."
-    return _none_for(where, "returned", port, form), f"{nothing} {_to_send_none(form)}"
+        nothing = (
+            "None does not stop it: give it a guard that turns False when there is no more to "
+            f"send, @guard(lambda self: not self.done){source}."
+        )
+    return _none_for(where, "returned", port, form), f"{nothing} {_to_send_none(form, reads)}"
 
 
 def _no_port_for(
@@ -654,7 +666,8 @@ def _sends_none(adef: Any, meta: Any) -> Fault | None:
         form = _form_now(declared) if declared is not None else None
         if form is not None and not _port_types.takes(form, None):
             action = f"{meta.name}.{adef.name}"
-            words = _returns_none(action, name, form, inferred)
+            reads = bool(meta.input_ports if adef.consumes is None else adef.consumes)
+            words = _returns_none(action, name, form, inferred, reads)
             return _fault(words, _place_of(adef.fn))
     return None
 
@@ -1314,7 +1327,9 @@ def _static_action_faults(
         faults.append(_fault(words, at))
     if isinstance(sends, (dict, list)) and sends and returns_no_value(written.fn):
         if (held := takes_no_none(sends)) is not None:
-            faults.append(_fault(_returns_none(where, *held, bare), at))
+            inputs = [port for _attr, port, side in rows if port_side(port, side) == "in"]
+            reads = bool(inputs if rates.get("consumes") is None else rates["consumes"])
+            faults.append(_fault(_returns_none(where, *held, bare, reads), at))
     return faults
 
 
@@ -1501,7 +1516,8 @@ def _inferred_fault(read: _Inferred, takes_no_none: TakesNoNone) -> Fault | None
         held = takes_no_none(name for _attr, name in read.outputs)
         if held is None or not returns_no_value(read.method):
             return None
-        return _fault(_returns_none(f"{read.owner}.action", *held, True), read.at)
+        words = _returns_none(f"{read.owner}.action", *held, True, bool(read.consumes))
+        return _fault(words, read.at)
     if not returns_a_value(read.method):
         return None
     words = _no_port_for(
