@@ -398,6 +398,11 @@ def test_wfpy_asks_the_host_where_the_driver_does_not_load_in_its_own_process(
     entry = _models_needed.Entry(row={}, request=None, host=None, asks={"tasks": {}})
     assert entry.asks_the_load
     assert not _models_needed._refused_here({}, "/nowhere", {"model": "org/vega"})
+    # What a host answered is said without it.
+    for task, wanted in {"inpainting": "pictures", "image-to-video": "videos"}.items():
+        facts = {"case": "makes", "task": task, "makes": "audio"}
+        said, _fix, _check = _models_needed._task_said(facts, "oil")
+        assert said == f"This model makes sounds, and the outputs of 'oil' are {wanted}."
     assert capfd.readouterr() == ("", "")
 
 

@@ -1059,14 +1059,13 @@ def _task_said(facts: dict[str, Any], agent: str | None) -> tuple[str, str, str 
     """Why a model's class does not do what an agent asks of it
     (`driver._check_class`), what to do, and the command that checks
     another model: what the model is for first, then the agent."""
-    from wfpy._model_host import _driver
+    from wfpy._hub_models import TASKS
 
-    hub_tasks: dict[str, tuple[str, str]] = _driver().HUB_TASKS
     case, task = facts.get("case"), str(facts.get("task") or "")
     who = f"'{agent}'" if agent is not None else "the agent"
-    check = f"wfpy models inspect <org/name> --task {task}" if task in hub_tasks else None
+    check = f"wfpy models inspect <org/name> --task {task}" if task in TASKS else None
     if case == "makes":
-        wanted, _ = _MAKES[hub_tasks[task][1]]
+        wanted, _ = _MAKES["image" if task == "inpainting" else task.rpartition("-")[2]]
         if facts.get("makes") is None:
             return (
                 f"wfpy cannot make {wanted} with this model.",

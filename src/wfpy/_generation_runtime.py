@@ -2393,9 +2393,12 @@ def invoke_generation(
             # Once a run for each agent: every firing would say the same.
             said_once = getattr(generations, "said_once", None)
             if said_once is None or ("soundDropped", instance) not in said_once:
-                from wfpy._model_host import _driver
+                from wfpy._models_needed import driver_here
 
-                words = _driver()._sound_dropped(str(dropped.get("pipeline")), f"{instance}'s")
+                # The file is made: words that are not here lose none of it.
+                words = "a video agent keeps only the picture, so its .mp4 has no sound."
+                if (driver := driver_here()) is not None:
+                    words = driver._sound_dropped(str(dropped.get("pipeline")), f"{instance}'s")
                 say(f"[wfpy][agent] {instance}: {words}")
                 if said_once is not None:
                     said_once.add(("soundDropped", instance))

@@ -10527,7 +10527,10 @@ def test_a_dry_looks_events_enter_no_download_state() -> None:
 
 
 def test_a_video_model_that_makes_sound_says_its_mp4_is_silent(
-    tmp_path: Path, stub_python: str, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path,
+    stub_python: str,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """LTX-2's call gives the sound it made beside the frames
     (``LTX2PipelineOutput.audio``): a video agent keeps the frames, and the
@@ -10551,6 +10554,14 @@ def test_a_video_model_that_makes_sound_says_its_mp4_is_silent(
         "`audio`, which wfpy does not write."
     )
     assert printed.count(line) == 1, printed
+
+    # A driver that does not load in wfpy's own process costs the words of the
+    # line, never the video its host made.
+    monkeypatch.delitem(sys.modules, f"{host_program.__name__}.driver")
+    monkeypatch.setattr(host_program, "DRIVER_FILE", "/nowhere/driver.py")
+    assert len(_run(film, tmp_path, source)["Video"]) == 2
+    line = "f: a video agent keeps only the picture, so its .mp4 has no sound.\n"
+    assert capsys.readouterr().out.count(line) == 1
 
 
 def test_wan_2_2_ti2v_takes_sides_of_32_and_says_so(tmp_path: Path, stub_python: str) -> None:
