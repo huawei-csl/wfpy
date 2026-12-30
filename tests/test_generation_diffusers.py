@@ -1925,10 +1925,12 @@ def test_a_generation_whose_model_is_released_under_it_loads_it_again(
     for firing in waiting:
         assert firing.error is None and firing.reply is not None
         assert firing.reply["outputs"] and firing.released == [(_RELEASED_UNDER_IT, 1)]
-        # Its second load is said as one that begins.
+        # Its second load is said as one that begins, however long it then
+        # takes: a load past the events' period says so again, later.
         after = [e for e in firing.said if e["type"] != "agent.generation.step"]
         after = after[[e["type"] for e in after].index("agent.generation.waiting") + 1 :]
-        assert [e["seconds"] for e in after if e["type"].endswith(".loading")] == [0.0]
+        loading = [e["seconds"] for e in after if e["type"].endswith(".loading")]
+        assert loading[:1] == [0.0] and loading == sorted(loading)
         assert after[0]["type"].endswith((".starting", ".loading"))
     assert len(_events(tmp_path, "from_pretrained")) == 2
     assert len(_events(tmp_path, "pipe.decoded")) == waiters
