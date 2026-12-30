@@ -12,6 +12,7 @@ Each form stands beside its twin written with `connect()`, and is held to it.
 from __future__ import annotations
 
 import json
+import warnings
 from pathlib import Path
 from typing import Any
 
@@ -410,19 +411,29 @@ def test_the_plan_of_a_body_that_fails_has_the_connection(tmp_path: Path) -> Non
     assert ends == [(("p", "Sent"), ("c", "cond")), (("p", "Nope"), ("c", "cond"))]
 
 
-def test_two_producers_of_a_condition_are_said_as_of_any_port(tmp_path: Path) -> None:
+@pytest.mark.parametrize("second", ["q", "p"], ids=["a-second-producer", "the-same-again"])
+def test_a_connection_beside_the_given_port_is_said_as_beside_its_connect(
+    tmp_path: Path, second: str
+) -> None:
     """The port given is a connection as any other: one more into `cond` is
-    a second producer, and the same one again is the same connection."""
-    body = "p, q = Send(values=[0]), Send(values=[1])\nc = if_(p.Out)\nconnect({}.Out, c.cond)"
-    second = _file(tmp_path, body.format("q"), "second")
-    twice = _file(tmp_path, body.format("p"), "twice")
-    with pytest.warns(UserWarning, match=r"c\.cond"):
-        graph = _build_workflow_graph(_wf(second)._wfpy_workflow)
-    assert len(graph.connections) == 2
-    with pytest.warns(UserWarning, match=r"already"):
-        graph = _build_workflow_graph(_wf(twice)._wfpy_workflow)
-    assert len(graph.connections) == 1
-    assert len(_sidecar(twice)["edges"]) == 1
+    a second producer, the same one again the same connection, and what is
+    said of either is what is said of two `connect()` calls."""
+    said = []
+    for number, wired in enumerate(["c = if_(p.Out)", "c = if_(); connect(p.Out, c.cond)"]):
+        folder = tmp_path / str(number)
+        folder.mkdir()
+        body = f"p, q = Send(values=[0]), Send(values=[1])\n{wired}\nconnect({second}.Out, c.cond)"
+        flow = _wf(_file(folder, body))._wfpy_workflow
+        with warnings.catch_warnings(record=True) as warned:
+            warnings.simplefilter("always")
+            try:
+                edges = len(_build_workflow_graph(flow).connections)
+            except Exception as refused:
+                said.append((type(refused).__name__, str(refused).replace(str(folder), "")))
+                continue
+        said.append((edges, [str(w.message).replace(str(folder), "") for w in warned]))
+    assert said[0] == said[1]
+    assert "c.cond" in str(said[0])
 
 
 # ── What is no port ──────────────────────────────────────────────────
