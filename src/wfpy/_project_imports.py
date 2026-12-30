@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import os
 import sys
+import threading
 from collections.abc import Iterable, Mapping
 from importlib.machinery import (
     BYTECODE_SUFFIXES,
@@ -88,26 +89,41 @@ def _finder_of(entry: str) -> Any:
     return _find_in(entry)
 
 
+#: The names each thread is asking the later finders for (`_GivenByPath`).
+_asking = threading.local()
+
+
 class _GivenByPath:
     """For a file that a finder after Python's own gives by its path, which
     asks no path hook: a project installed editable by setuptools, where the
     path does not lead to its packages, has such a finder, and it gives a
     package's ``__init__.py`` and a module of one file so. This one comes
-    right after Python's own, and asks those after it, in their order."""
+    right after Python's own, and asks those after it, in their order.
+
+    It finds nothing where one of those asks every finder, this one too, which
+    would go round for ever, and where a program has put others in the place of
+    the finders and asks them itself: Python goes on from there."""
 
     @classmethod
     def find_spec(cls, name: str, path: Any = None, target: Any = None) -> ModuleSpec | None:
-        for finder in sys.meta_path[sys.meta_path.index(cls) + 1 :]:
-            find = getattr(finder, "find_spec", None)
-            if find is None:
-                return None  # one of the old kind, which Python asks its own way
-            spec: ModuleSpec | None = find(name, path, target)
-            if spec is not None:
-                given = spec.loader
-                if type(given) is SourceFileLoader and _is_the_persons(os.path.dirname(given.path)):
-                    return from_source(spec)
-                return spec
-        return None
+        finders, asking = list(sys.meta_path), _asking.__dict__.setdefault("names", set())
+        if cls not in finders or name in asking:
+            return None
+        asking.add(name)
+        try:
+            for finder in finders[finders.index(cls) + 1 :]:
+                find = getattr(finder, "find_spec", None)
+                if find is None:
+                    return None  # one of the old kind, which Python asks its own way
+                spec: ModuleSpec | None = find(name, path, target)
+                if spec is not None:
+                    file = spec.loader.path if type(spec.loader) is SourceFileLoader else None
+                    if file is not None and _is_the_persons(os.path.dirname(file)):
+                        return from_source(spec)
+                    return spec
+            return None
+        finally:
+            asking.discard(name)
 
 
 def _is_the_persons(entry: str) -> bool:

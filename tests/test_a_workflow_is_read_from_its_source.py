@@ -11,6 +11,7 @@ Python's compiled copies on (``PYTHONDONTWRITEBYTECODE`` hides the fault).
 
 from __future__ import annotations
 
+import importlib
 import importlib.machinery
 import importlib.util
 import json
@@ -19,6 +20,7 @@ import py_compile
 import subprocess
 import sys
 import textwrap
+import threading
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
@@ -507,6 +509,77 @@ def test_the_finders_after_pythons_own_are_asked_as_python_asks_them(
 
     monkeypatch.setattr(sys, "meta_path", [*sys.meta_path[: -len(after)], object(), after[0]])
     assert imports._GivenByPath.find_spec("mine_one") is None, "Python goes on from there"
+
+
+class AsksEveryOther:
+    """A finder that asks all the others, as one that reports or caches does."""
+
+    def __init__(self, others: Callable[[], list[Any]]) -> None:
+        self.others = others
+
+    def find_spec(self, name: str, path: Any = None, target: Any = None) -> Any:
+        found = (one.find_spec(name, path, target) for one in self.others() if one is not self)
+        return next((spec for spec in found if spec is not None), None)
+
+
+@pytest.mark.parametrize("how", ["one after it asks all", "each is wrapped", "one for all"])
+def test_a_module_nobody_has_is_said_absent_whatever_finders_there_are(
+    how: str, tmp_path: Path, importing: Callable[..., None], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``except ImportError`` is how a program looks for an optional module."""
+    _write(tmp_path, {"mine/a_module_of_mine.py": ""})
+    importing([tmp_path / "mine"])
+    monkeypatch.syspath_prepend(str(tmp_path / "mine"))
+    kept = list(sys.meta_path)
+    finders = {
+        "one after it asks all": [*kept, AsksEveryOther(lambda: sys.meta_path)],
+        "each is wrapped": [AsksEveryOther(lambda one=one: [one]) for one in kept],
+        "one for all": [AsksEveryOther(lambda: kept)],
+    }[how]
+    monkeypatch.setattr(sys, "meta_path", finders)
+    with pytest.raises(ModuleNotFoundError, match="no_such_module_at_all"):
+        importlib.import_module("no_such_module_at_all")
+    assert _found("a_module_of_mine") is imports._FromSource
+
+
+def _found(name: str) -> Any:
+    spec = importlib.util.find_spec(name)
+    return spec and type(spec.loader)
+
+
+def test_a_finder_is_asked_again_by_another_thread_and_after_it_raised(
+    tmp_path: Path, importing: Callable[..., None], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Only a question of the same name within its own answer is left out. An
+    import holds a lock while finders are asked; a program that asks them itself
+    does not."""
+    _write(tmp_path, {"mine/a.py": ""})
+    importing([tmp_path / "mine"])
+    seen: list[Any] = []
+
+    class Gives:
+        def find_spec(self, name: str, path: Any = None, target: Any = None) -> Any:
+            if name != "mine_one":
+                return None
+            if not seen:
+                seen.append("raised")
+                raise RuntimeError("on purpose")
+            if seen == ["raised"]:
+                seen.append("asked by another thread")
+                other = threading.Thread(target=lambda: seen.append(asked()))
+                other.start()
+                other.join(30)
+            return importlib.util.spec_from_file_location(name, tmp_path / "mine/a.py")
+
+    def asked() -> Any:
+        spec = imports._GivenByPath.find_spec("mine_one")
+        return spec and type(spec.loader)
+
+    monkeypatch.setattr(sys, "meta_path", [*sys.meta_path, Gives()])
+    with pytest.raises(RuntimeError, match="on purpose"):
+        importlib.util.find_spec("mine_one")
+    assert _found("mine_one") is imports._FromSource
+    assert seen == ["raised", "asked by another thread", imports._FromSource]
 
 
 def test_a_folder_is_looked_up_in_the_same_time_whatever_the_number_of_projects(
