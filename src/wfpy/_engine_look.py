@@ -374,8 +374,9 @@ def found_missing(
 ) -> list[str]:
     """What to do about ``exc``, which its host answered to a load or to a
     generation, where it says that a model or a LoRA that wfpy cannot download
-    is not here; nothing otherwise. The note of what was not here goes, and of a model that its look
-    refused, so that the next check asks the engine again."""
+    is not here; nothing otherwise. The note of what was not here goes, and of
+    a model that its look refused, so that the next check asks the engine
+    again."""
     if not looks(resolved.model) or not (exc.looked or exc.code == "not-cached"):
         return []
     of = [of_lora(resolved, load, lora) for lora in loras if exc.lora in (None, lora.name)]
