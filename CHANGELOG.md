@@ -46,18 +46,30 @@ and Claude Code a turn as well.
   its links to them in a temporary folder.
   A token goes to the one server the engine names, and only where your own
   connectors file, kept outside the project, names its variable (`token_env`)
-  and the engine is one you installed or named there: a project can neither
-  choose which of your variables is sent nor who gets it.
-- **A project can no longer choose which of your variables is sent to the
-  Hugging Face hub, nor who gets it.** `token_env = "HF_TOKEN"` works in a
-  project's file as before, for `https://huggingface.co`. A project that named
-  another variable, or whose host sends what it asks of the hub to another
-  address (`HF_ENDPOINT`), downloads that model or LoRA only once your own
-  connectors file names the same: wfpy says which lines to add, and until then
-  sends no token and downloads nothing. What is on your machine already runs.
-  Where both files name a variable, yours is sent. `wfpy models inspect
-  --token-env` gives another variable than `HF_TOKEN` in lines for your own
-  file (`tokenTable`).
+  and the engine for that model, and the engine is one you installed or named
+  there.
+- **A token or a key of yours goes only where you paired it, and only through
+  a host that the project did not change.** wfpy sends one to a server only
+  where your own connectors file, kept outside the project, names the variable
+  and the server for that model, or where the pair is wfpy's own: `HF_TOKEN`
+  for the Hugging Face hub, `OPENAI_API_KEY` for OpenAI's own address. This
+  holds for a model or a LoRA of the hub, the files an engine lists, `wfpy
+  models inspect --token-env` and the key of an `http-media` server. A project
+  whose file names another variable or another server gets none. Nor does one
+  that puts the model on another host than your file does (`default` where
+  yours says nothing), or that sets a `python` or anything in the `env` of that
+  host, unless your own file sets the same: wfpy asks nothing of the server,
+  and says what to write in your own file or to take out of the project's; a
+  firing says it in the run's record too, in `reason` and `fix`. A host that a
+  project changed still runs what needs no token, and what is on your machine
+  already runs. Where both files name a variable, yours is sent.
+  `wfpy models inspect --token-env` gives another variable than `HF_TOKEN` in
+  lines for your own file (`tokenTable`). An `HF_ENDPOINT` of yours that is
+  empty or no web address is refused where a token would go to it, with what
+  to do. This is what wfpy itself sends, by what the settings files say. A
+  project's own code (its workflow with an `endpoint=` in it, its engines, the
+  `python` and the `env` of its hosts) runs with your whole environment, and
+  wfpy does not shut it in: use only a project you trust.
 - Tools for whoever writes an engine. `wfpy engines list [--json]` says the
   engines a project can use: what each makes and from what, where it is, and
   which one it is used in place of. `wfpy engines new NAME [--kind
@@ -827,14 +839,14 @@ and Claude Code a turn as well.
     redirect (none is followed), never to a URL of the reply on another
     origin, and never written to a log line, an error, the debug meta, the
     run's files or an exported graph, whatever a server echoes, the lines
-    that say a request is sent again included. A key that the user's
-    connectors file names goes only to an endpoint that the user's file
-    names: when the workspace's file, or the agent's `endpoint=`, sets the
-    endpoint of such a table, no key is sent and no request is made, and
-    the firing says so in a sentence that names both; `wfpy models list
-    --check` says it too for an endpoint the workspace's file sets
-    (`--check` reads the tables, not an agent's `endpoint=`). A workspace that wants a key at its own endpoint names
-    `api_key_env` itself. A reply URL's user name and password are left
+    that say a request is sent again included. The variable and the endpoint
+    are both the user's connectors file's to give, in the same table: where
+    the workspace's file names another variable, or it or the agent's
+    `endpoint=` gives another endpoint, no key is sent and no request is
+    made, and the firing says which lines the user adds; `wfpy models list
+    --check` says it too of the tables (`--check` does not read an agent's
+    `endpoint=`). `OPENAI_API_KEY` for OpenAI's own endpoint needs no such
+    line. A reply URL's user name and password are left
     out of every message and record, and httpx's and httpcore's own log
     records of the transport's requests, which give a URL whole, are
     dropped.
@@ -1488,6 +1500,27 @@ and Claude Code a turn as well.
   (code `inferred_action_reads_less`). Such a class still runs.
 
 ### Fixed
+- **The sidecar draws the connections a helper function writes.** For
+  `def wire(x, y): connect(x.Out, y.In)`, called `wire(a, b)` and
+  `wire(c, d)`, the graph had one edge between `x` and `y`, on no node. A
+  helper whose parameters have the names of the workflow's nodes gave wrong
+  edges, and a false "a second time" (`duplicate_connection`) for each
+  further call. Each call is read with what it gives now: by position, by
+  keyword, by default, through another helper, a method, or a function of
+  another file of the project.
+  - A call the sidecar cannot read (`wire(*pair)`, a helper that calls
+    itself, a decorated one) draws nothing, and the graph says so at the line
+    of the call.
+  - Two producers of one port, or a pair connected twice, through a helper
+    are said at the line of the body's call, in the run's words.
+  - `connect` refuses a pair that a helper joins already
+    (`duplicate_connection`), where it wrote a second connection.
+    `deleteEdge` of such an edge says which call writes it
+    (`connection_elsewhere`), where it said "Edge not found".
+  - An end on what an object holds (`n.x.In`) is no longer drawn as a port
+    named `x.In` of `n`, which gave a false second producer where `n.x` was
+    set to another node between two connections. It is left out and said
+    (`end_not_read`).
 - A workflow with an input and an output of one name (an image in, an image
   out), used as a node of another workflow, left the IDE's diagram blank. The
   exported graph gave the two ports one `id`, and an editor refuses such a

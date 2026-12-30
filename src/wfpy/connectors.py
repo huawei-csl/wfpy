@@ -50,11 +50,10 @@ are: a checked-out project's ``.wfpy/connectors.toml`` names an executable
 that wfpy runs, and overrides the user's tables key by key. What a project
 may not give is the user's word (:class:`UsersFile`): the ``download`` of a
 model or a LoRA, which would be a project allowing itself a download, and
-which of the user's variables is sent as a token, and to whom. A project's
-``token_env`` counts for the hub's own variable (``HUB_TOKENS``) at the hub's
-own address (``HUB``) alone; any other variable, and any other address (a
-host's ``HF_ENDPOINT``), is the user's file's to name
-(``_generation_runtime.token_fault``).
+where a secret of the user's environment goes (``token_env``,
+``api_key_env``): wfpy sends one only where the user paired it with its
+destination, and only through a host whose ``python`` and ``env`` the
+project's file did not change (``_secret_pairs``).
 """
 
 from __future__ import annotations
@@ -735,14 +734,10 @@ class ModelTable:
     endpoint: str | None = None
     api: str | None = None
     api_key_env: str | None = None
-    # ``engine = "http"`` only: the file that set ``endpoint``, the one that
-    # set ``api_key_env``, and the user's file, for the rule on where a key
-    # goes (``_http_media_runtime.key_fault``).
+    # The files that set ``endpoint``, ``api_key_env`` and ``token_env``, and
+    # the user's, for the rule on where a secret goes (``_secret_pairs``).
     endpoint_file: str | None = dataclasses.field(default=None, compare=False)
     api_key_env_file: str | None = dataclasses.field(default=None, compare=False)
-    user_file: str | None = dataclasses.field(default=None, compare=False)
-    # The file that set ``token_env``, and the user's, for the rule on where
-    # a token goes (``_generation_runtime.token_fault``).
     token_env_file: str | None = dataclasses.field(default=None, compare=False)
     users: UsersFile | None = dataclasses.field(default=None, compare=False)
 
@@ -750,27 +745,66 @@ class ModelTable:
 @dataclasses.dataclass(frozen=True)
 class UsersFile:
     """The user's connectors file, for what only the person whose machine
-    this is may give: a download, a token. Inside the project (``project``,
-    links resolved) it gives nothing, since a project's own file could be it.
-    (docs/proposals/engines.md, Trust and safety.)"""
+    this is may give: a download, and where a secret of theirs goes. A file
+    that a project's own file could be gives neither, links resolved
+    (docs/proposals/engines.md, Trust and safety): no download inside the
+    run's project root (``project``), and no word on a secret inside the
+    folder that holds the project's ``.wfpy`` (``holder``).
+
+    ``table``, ``env``, ``hub`` and ``changed`` say what the person's own
+    settings give, their file and the environment wfpy runs in, the
+    project's file not read."""
 
     path: Path
     project: Path | None
 
-    @property
-    def inside(self) -> bool:
-        return self.project is not None and _path_is_within(self.path, self.project)
-
     def gave(self, file: str | Path | None) -> bool:
-        """Whether a key that ``file`` set is the user's word."""
-        return file is not None and Path(file) == self.path and not self.inside
+        """Whether a ``download`` that ``file`` set is the user's word."""
+        inside = self.project is not None and _path_is_within(self.path, self.project)
+        return file is not None and Path(file) == self.path and not inside
 
-    def names_hub(self, host: str, address: str) -> bool:
-        """Whether it gives the hub's files another address on ``host``, this
-        one: a project's address wins over the user's, and is not theirs."""
-        env = _read_kind(self.path, "hosts").get(host, {}).get("env")
-        own = str(env.get("HF_ENDPOINT", "")) if isinstance(env, dict) else ""
-        return not self.inside and own.rstrip("/") == address.rstrip("/")
+    @property
+    def holder(self) -> Path | None:
+        """The folder that holds the project's ``.wfpy``: None where it has
+        none, so that a home folder that is a git repository, with no
+        ``.wfpy``, makes nothing of the person's the project's."""
+        return self.project if self.project and (self.project / ".wfpy").is_dir() else None
+
+    @property
+    def counts(self) -> bool:
+        """Whether what it says of a secret is the person's word."""
+        return self.holder is None or not _path_is_within(self.path, self.holder)
+
+    def tables(self, kind: str) -> dict[str, dict[str, Any]]:
+        """Its ``[<kind>.*]`` tables, as the person wrote them."""
+        return _read_kind(self.path, kind) if self.counts else {}
+
+    def table(self, kind: str, name: str) -> dict[str, Any]:
+        return self.tables(kind).get(name, {})
+
+    def env(self, host: str) -> dict[str, str]:
+        """The ``env`` it gives ``host``."""
+        env = self.table("hosts", host).get("env")
+        return {str(k): str(v) for k, v in env.items()} if isinstance(env, dict) else {}
+
+    def hub(self, host: str) -> str:
+        """The hub's address on ``host``, by the person's own settings."""
+        return {**os.environ, **self.env(host)}.get("HF_ENDPOINT", HUB).rstrip("/")
+
+    def changed(self, host: Any) -> list[str]:
+        """What the project's file changes of ``host`` (a table or a spec, as
+        in force): ``python``, where another program runs, and each variable
+        of its ``env`` that this file does not set to the same value. Any
+        variable: what reads one, and what it does to a connection, no list
+        can say (the C library alone has three that lead a name elsewhere)."""
+        from wfpy._model_host_client import host_python
+
+        python = os.path.expanduser(str(self.table("hosts", host.name).get("python") or ""))
+        other = set(host.env) ^ set(self.env(host.name).items())
+        return [
+            *(["python"] if host_python(host.python) != host_python(python) else []),
+            *sorted({name for name, _ in other}),
+        ]
 
     def names_engine(self, folder: str) -> bool:
         """Whether it gives an engine the folder ``folder``, under any name:
@@ -787,12 +821,12 @@ class UsersFile:
     def _is_the_projects_to_turn(self, path: Path) -> bool:
         """Whether a link that is in the project is followed on the way to
         ``path``, which exists: its links lead round no circle."""
-        if self.project is None:
+        if self.holder is None:
             return False
         for step in (path, *path.parents):
             if step.is_symlink():
                 at = Path(os.path.realpath(step.parent))
-                if _path_is_within(at, self.project) or self._is_the_projects_to_turn(
+                if _path_is_within(at, self.holder) or self._is_the_projects_to_turn(
                     at / os.readlink(step)
                 ):
                     return True
@@ -1102,7 +1136,7 @@ def load_models(
     user's for every key but ``token_env``, where the user's wins: which of
     their variables is sent is theirs to say. A workspace's is kept, to be
     sent where it may be (the hub's own variable, to the hub) and refused in
-    words where not (``_generation_runtime.token_fault``).
+    words where not (``_secret_pairs``).
     """
     return _models(start, user, workspace)[0]
 
@@ -1187,7 +1221,7 @@ def _models(
             _server_keys(read)
             continue
         if engine == "http":
-            found[name] = _http_model(read, source, users.path)
+            found[name] = _http_model(read, source, users)
             continue
         runs_on, fault = _engine_of(engines, name, engine)
         model, values = table.get("model", ""), ""
@@ -1306,15 +1340,12 @@ def unused_hosts(
     ]
 
 
-def _http_model(read: _Table, source: str, user_path: Path) -> ModelTable:
+def _http_model(read: _Table, source: str, users: UsersFile) -> ModelTable:
     """A ``[models.<name>]`` table with ``engine = "http"``: a server's
-    model. A workspace's table may name the endpoint and the variable of the
-    key, as it names a host's interpreter: a project is trusted as its own
-    code is, which reads the environment anyway. The table's keys merge
-    from the two files key by key, as every table's do; where each of
-    ``endpoint`` and ``api_key_env`` was set is kept, since a key the user's
-    file names goes only to an endpoint the user's file names
-    (``_http_media_runtime.key_fault``)."""
+    model. The table's keys merge from the two files key by key, as every
+    table's do. A workspace's table may name the endpoint and the variable of
+    the key, and the key is sent only where the user's own file names both,
+    or where the two are a provider's own (``_secret_pairs``)."""
     from wfpy._http_media_runtime import DIALECTS
 
     read.check(_HTTP_MODEL_KEYS)
@@ -1335,7 +1366,7 @@ def _http_model(read: _Table, source: str, user_path: Path) -> ModelTable:
         origin=read.origin(),
         endpoint_file=_file_of(read, "endpoint"),
         api_key_env_file=_file_of(read, "api_key_env"),
-        user_file=str(user_path),
+        users=users,
     )
 
 

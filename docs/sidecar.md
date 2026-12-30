@@ -130,7 +130,7 @@ file that does not import. It is one a reader can draw:
   code `node_not_port` or `not_a_port` at that line, on the node too, and is
   `partial`.
 - Only the statements of the builder's own body are read (with a `with`
-  scope's and those of a helper function of the same file it calls), never a
+  scope's and those of a helper function of the project it calls), never a
   Python `if`, `for`, `while` or `try` block: a node made or a `connect()`
   written inside one is not in the graph, though a run makes it. Write the
   branches and loops of the graph with `if_()` and `loop()`, which are drawn.
@@ -225,8 +225,8 @@ with the first, here and at run time: the graph has one edge for the pair.
 A third is said in the same way: a `connect()` out of an input port of a class
 whose `action` wfpy infers (code `nothing_carried`, on that node), since the
 action gives its value to the output ports alone.
-Only what the source shows is said: nothing is said of a `connect()` inside
-a helper function, which the runtime warns of.
+Only what the source shows is said. One in a helper function is said at the
+line of the body's call of the helper, as the runtime says it.
 
 The body is read in the order it runs, and a name stands, at each statement,
 for the node it holds there: `q = p` makes `q` stand for `p`'s node, and a
@@ -254,8 +254,8 @@ body is not read) is a node of the graph.
 The body is read without running it, so some of its blocks are not read: the
 body of a `for` (its list and its target are), a `while`, an `if`, a `try`, a
 `match`, a `with` written on one line, and a `def` or a `class` written in the
-body. A `with` of an `if_` or a `loop` is read, and so is a helper function of
-the same file a statement calls (its own blocks the same way). Where a block
+body. A `with` of an `if_` or a `loop` is read, and so is a helper function a
+statement calls (its own blocks the same way; "Helper functions" below). Where a block
 that is not read writes anything of the graph (a `connect()`, an `if_()`, a
 `loop()`, or a call that may make a node, as below), the graph says so: one warning in its `errors` (`"severity":
 "warning"`, code `block_not_read`, at the block's line: "The connections
@@ -267,6 +267,45 @@ block that writes nothing of the graph says nothing. The runtime's graph,
 which runs the body, has none of these. The document of a file that does not
 import (`wfpy plan --format graph --best-effort`) says the same, in its
 `errors` and in the nodes' `meta.diagnostics`.
+
+**Helper functions.** A function of the project that the body calls
+(`wire(a, b)`) is read once for each call. Its parameters stand for what that
+call gives them, bound as Python binds them: by position, by keyword, a
+default where the call gives none. So the graph has an edge between the nodes
+of the body for each `connect()` a call makes, whatever the helper calls them:
+
+```python
+def wire(x, y):
+    connect(x.Out, y.In)
+
+@workflow
+def flow():
+    a, b, c, d = Src(), Dst(), Src(), Dst()
+    wire(a, b)          # a.Out -> b.In
+    wire(y=d, x=c)      # c.Out -> d.In
+```
+
+A helper may make nodes and return them, call another helper, be given a port
+(`wire(a.Out, "Out")`), an `if_` or a `loop`, and be a method, or a function
+of another file of the project. `line(locals())` is read too, with
+`n = SimpleNamespace(**nodes)` and `n.a.Out` in the helper. An edge's
+`location` is the helper's own `connect()`.
+
+A call that is not known is not guessed. Its connections are left out, and
+the graph says so with the warning `block_not_read` at the line of the body's
+call ("The connections written in the `wire(...)` at line 20 are not read
+without running the file: this drawing may lack them."), and on the nodes it
+is given. So it is for a call with a spread (`wire(*pair)`), for one written
+in a list or in a condition, for a helper that calls itself, has a decorator
+or is defined twice in the branches of an `if` or a `try`, for one of another
+file that makes a node, for a node the helper takes from a list or gives a
+name in a block, and for what a helper writes below an `if` that may have
+returned.
+
+An end on what an object holds (`n.first.In`, `nodes[0].In`) is read only for
+such a `SimpleNamespace`, `dict(...)` or `locals()` that nothing changes.
+Otherwise the connection is left out with the warning `end_not_read`: which
+node it is, only a run says.
 
 A call of the body is a node of this reading only where it can make one,
 read without importing anything, from what its name is bound to
@@ -392,7 +431,9 @@ writes, with code `duplicate_connection`, the line of that `connect()` in
 `details.line`, and a message an editor can show (`a.Out is already connected
 to b.In at line 20. One connection joins two ports: wfpy would keep the first
 and ignore a second.`). Where a node's name is bound more than once, only the
-block the new `connect()` goes in is read for it.
+block the new `connect()` goes in is read for it. A connection that a helper
+function writes is refused the same way, with the line of the body's call
+(`a.Out is already connected to b.In by wire(...) at line 20. ...`).
 
 An op that is given a port writes the attribute that reaches it, whichever
 word it is given: `connect` with `{"type": "actor", "actor": "b", "port":
@@ -443,7 +484,11 @@ one `connect(...)`; what else stands on its line stays, with the line's
 comments. An expression is read as a diagram's name too, and is refused where it
 may be either of two connections (`ambiguous_port`). A connection the wrong way round
 can be deleted. Ends that name no connection are `edge_not_found`, and so is an
-id that says a side its port does not have.
+id that says a side its port does not have. A connection that a helper
+function writes is not deleted, since other calls of the helper use the same
+line: it is refused with code `connection_elsewhere`, the line of the body's
+call in `line`, and the message `wire(...) at line 20 writes this connection:
+change it in the file, there or in the function it calls`.
 
 An end given by an id is the port that has that id, whatever its name holds.
 An end of a port that is declared on the other side is refused in any form

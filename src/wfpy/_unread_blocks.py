@@ -4,7 +4,7 @@ each writes of the graph.
 The static readings (the sidecar's export, `RewriteEngine.export_workflow_graph`,
 and `_static_plan`, which draws a file that does not import from it) read a
 body's own statements in order, a `with` of an `if_` or a `loop` inside, and a
-helper of the same file a statement calls. They do not run the body, so they
+helper of the project a statement calls (`_helper_calls`). They do not run the body, so they
 do not read what only running it says: the body of a `for` (its header is
 read: the nodes its list makes and its target), a `while`, an `if`, a `try`,
 a `match`, a `with` written on one line, and a `def` or a `class` written in
@@ -13,6 +13,7 @@ the body. Where such a block writes anything of the graph (a `connect()`, an
 one warning on the graph at the block's line, and one on each node the block
 names (code `block_not_read`). A block that writes nothing of the graph says
 nothing. Nothing is guessed: no node and no edge is drawn for such a block.
+A helper's call that is not read is said the same way (`Reader.called`).
 
 Whether a call makes a node is read from what its name is bound to, without
 importing anything (`_project_index`), by `Reader.makes_node`, which the
@@ -167,6 +168,11 @@ class Reader:
         self.file = Path(file_path).resolve()
         self.index = index
         self._read: dict[tuple[str, str], frozenset[str]] = {}
+        # Whether what a function in a function writes counts as the outer's.
+        self.whole = True
+        self._own: Reader | None = None
+        # The calls the module keeps the result of by a name, as asked.
+        self._made: dict[str, ast.Call | None] = {}
 
     def block(self, stmt: cst.CSTNode) -> tuple[list[str], list[str]]:
         """What `stmt` writes of the graph (`connections`, `nodes`, `if_ or
@@ -193,6 +199,64 @@ class Reader:
             # block (`makes_node`): inside one, it is one the drawing may lack.
             writes.add("nodes")
         return [word for word in _ORDER if word in writes], found.names
+
+    def called(self, dotted: str, made_by: str | None = None) -> list[str]:
+        """What a call of `dotted` in the workflow's body is known to write of
+        the graph (the words of `block`); `made_by` is the call that makes
+        the object, where it is a method of one the body holds."""
+        head, _, method = dotted.partition(".")
+        if made_by is not None:
+            dotted = f"{made_by}.{method or '__call__'}"
+        reader = self._as_it_runs()
+        writes = set(reader._writes(self.file, dotted, frozenset(), here=True))
+        for name in self._given(head) if made_by is not None and not method else ():
+            # `join = partial(wire)`: a call of it calls `wire`.
+            writes |= reader._writes(self.file, name, frozenset())
+        return [word for word in _ORDER if word in writes]
+
+    def made_by(self, name: str) -> str | None:
+        """What the module calls to make the object it keeps as `name`
+        (`Kit` of `kit = Kit()`); None where it does no such thing, or binds
+        the name more than once."""
+        call = self._made_in_the_module(name)
+        return None if call is None else _ast_dotted(call.func)
+
+    def _given(self, name: str) -> list[str]:
+        call = self._made_in_the_module(name)
+        return [arg.id for arg in call.args if isinstance(arg, ast.Name)] if call else []
+
+    def _made_in_the_module(self, name: str) -> ast.Call | None:
+        if name not in self._made:
+            self._made[name] = self._kept_call(name)
+        return self._made[name]
+
+    def _kept_call(self, name: str) -> ast.Call | None:
+        tree = self.index.tree(self.file)
+        if tree is None or _times_bound(tree, name) != 1:
+            return None
+        for stmt in tree.body:
+            if isinstance(stmt, ast.Assign) and isinstance(stmt.value, ast.Call):
+                if any(isinstance(t, ast.Name) and t.id == name for t in stmt.targets):
+                    return stmt.value
+        return None
+
+    def called_here(self, lines: list[int]) -> list[str]:
+        """The same of a call of one of the functions of the file whose `def`
+        is on one of `lines`."""
+        tree = self.index.tree(self.file)
+        writes: set[str] = set()
+        for part in ast.walk(tree) if tree is not None and lines else ():
+            if isinstance(part, ast.FunctionDef) and part.lineno in lines:
+                writes |= self._as_it_runs()._definition_writes(self.file, part, frozenset())
+        return [word for word in _ORDER if word in writes]
+
+    def _as_it_runs(self) -> Reader:
+        """The reader of what a call itself writes: what a function written
+        in the one called writes is not (a factory's workflow)."""
+        if self._own is None:
+            self._own = Reader(str(self.file), self.index)
+            self._own.whole = False
+        return self._own
 
     def makes_node(self, callee: cst.BaseExpression) -> tuple[bool | None, str | None]:
         """Whether a call of `callee`, written in the workflow's body, makes
@@ -380,12 +444,15 @@ class Reader:
             return frozenset({_UNKNOWN})
         if isinstance(bound, Definition) and rest:
             # `Class.method(...)`: a method of a node's type may return a
-            # node (a factory); one of any other class, or of a value the
-            # module holds, makes none.
-            if not isinstance(self.index.definition_node(bound), ast.ClassDef):
+            # node (a factory); one of any other class writes what it itself
+            # writes, and one of a value the module holds makes none.
+            klass = self.index.definition_node(bound)
+            if not isinstance(klass, ast.ClassDef):
                 return frozenset()
             whole = self._bound_writes(bound, "", seen)
-            return frozenset({_UNKNOWN}) if whole & {"nodes", _UNKNOWN} else frozenset()
+            if whole & {"nodes", _UNKNOWN}:
+                return frozenset({_UNKNOWN})
+            return self._method_writes(bound, klass, rest, seen)
         if not isinstance(bound, Definition):
             return frozenset()
         key = bound.key()
@@ -401,6 +468,29 @@ class Reader:
             writes = self._definition_writes(bound.file, node, seen | {key})
         self._read[key] = writes
         return writes
+
+    def _method_writes(
+        self, of: Definition, klass: ast.ClassDef, name: str, seen: frozenset[tuple[str, str]]
+    ) -> frozenset[str]:
+        """What the method `name` of a class, or of a base of it, writes."""
+        key = (str(of.file), f"{of.name}.{name}")
+        if key in seen or len(seen) > 16:
+            return frozenset()
+        writes: set[str] = set()
+        for stmt in klass.body:
+            if isinstance(stmt, ast.FunctionDef) and stmt.name == name:
+                return self._definition_writes(of.file, stmt, seen | {key})
+            if isinstance(stmt, ast.Assign) and name in map(_ast_dotted, stmt.targets):
+                # `join = staticmethod(wire)`
+                for part in ast.walk(stmt.value):
+                    if isinstance(part, ast.Name):
+                        writes |= self._writes(of.file, part.id, seen | {key})
+                return frozenset(writes)
+        for base in klass.bases:
+            dotted = _ast_dotted(base)
+            if dotted is not None:
+                writes |= self._writes(of.file, f"{dotted}.{name}", seen | {key})
+        return frozenset(writes)
 
     def _node_decorator(self, file: Path, expr: ast.expr) -> bool:
         """Whether a decorator is one of wfpy's that makes a node type: by
@@ -446,7 +536,7 @@ class Reader:
         writes: set[str] = set()
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             # A helper or a factory: what it writes itself.
-            for inner in ast.walk(node):
+            for inner in ast.walk(node) if self.whole else _own_parts(node):
                 if isinstance(inner, ast.Call):
                     dotted = _ast_dotted(inner.func)
                     if dotted is not None:
