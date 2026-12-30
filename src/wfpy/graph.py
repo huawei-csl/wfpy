@@ -14,7 +14,7 @@ from wfpy import _connection_rules, _graph_context
 from wfpy._node_names import BodyNames, frame_position, numbered_on
 from wfpy.core import TaskMeta, WorkflowDef, declared_port_exts
 from wfpy._action_keys import check_node
-from wfpy._port_types import read
+from wfpy._port_types import Names, names_where, read
 from wfpy.types import PortInstance
 
 __all__ = [
@@ -215,13 +215,13 @@ def refused_connections(graph: WorkflowGraph) -> list[RefusedConnection]:
 
     first: dict[tuple[Any, ...], Connection] = {}
     found: list[RefusedConnection] = []
-    scopes = {id(record.instance): record.scope_id for record in graph.actors.values()}
+    ends = _Ends(graph)
     for conn in graph.connections:
         at = _said_at(conn)
-        source = _end(graph, conn.from_port, True, scopes)
+        source = ends.of(conn.from_port, True)
         said = _connection_rules.refusal(
             source,
-            _end(graph, conn.to_port, False, scopes),
+            ends.of(conn.to_port, False),
             line=at.get("line"),
             file=at.get("file"),
         )
@@ -244,9 +244,7 @@ def refused_connections(graph: WorkflowGraph) -> list[RefusedConnection]:
             names(earlier.from_port),
             names(conn.from_port),
             into,
-            branches=in_two_branches(
-                _end(graph, earlier.from_port, True, scopes).scopes, source.scopes
-            ),
+            branches=in_two_branches(ends.of(earlier.from_port, True).scopes, source.scopes),
             lines=(before.get("line") if same_file else None, at.get("line")),
             file=at.get("file"),
         )
@@ -264,54 +262,99 @@ def refused_connections(graph: WorkflowGraph) -> list[RefusedConnection]:
     return found
 
 
-def _end(
-    graph: WorkflowGraph, endpoint: Any, giving: bool, scopes: dict[int, str]
-) -> _connection_rules.End:
-    """An end of a connection of *graph* as `_connection_rules` reads one: the
-    source where ``giving``, else the target. ``scopes`` are the scopes of the
-    graph's nodes, by the node's id."""
-    if isinstance(endpoint, str):
-        inputs, outputs = (
+class _Ends:
+    """The ends of the connections of a graph as `_connection_rules` reads them,
+    each node's ports read once."""
+
+    def __init__(self, graph: WorkflowGraph) -> None:
+        self.graph = graph
+        self.scopes = {id(record.instance): record.scope_id for record in graph.actors.values()}
+        self._ports: dict[int, list[_connection_rules.PortOf]] = {}
+        self._own = [
             {
-                name: (read(declared), graph.port_exts.get((side, name), ""))
-                for name, declared in (names or {}).items()
+                name: (read(declared, names=names), graph.port_exts.get((side, name), ""))
+                for name, declared, names in _boundary(graph.definition, ports)
             }
-            for side, names in (("in", graph.input_names), ("out", graph.output_names))
+            for side, ports in (("in", graph.input_names), ("out", graph.output_names))
+        ]
+
+    def of(self, endpoint: Any, giving: bool) -> _connection_rules.End:
+        """One end: the source where ``giving``, else the target."""
+        graph = self.graph
+        if isinstance(endpoint, str):
+            return _connection_rules.end_of_workflow(endpoint, giving, *self._own)
+        if isinstance(endpoint, ControlPortInstance):
+            record = graph.control_nodes[endpoint.control_node_id]
+            name = endpoint.port_name
+            text = _endpoint_text(endpoint, graph.control_local_names)
+            return _connection_rules.end_of_control(
+                text,
+                text.removesuffix(f".{name}"),
+                name,
+                record.kind,
+                _blocks(graph, record.parent_scope_id),
+            )
+        instance, port = endpoint.actor_instance, endpoint.port_descriptor
+        meta = node_definition(instance)
+        if id(meta) not in self._ports:
+            self._ports[id(meta)] = _ports_of(meta)
+        return _connection_rules.end_of_node(
+            getattr(instance, "_wfpy_instance_name", "") or "?",
+            port.attr_name or port.name or "",
+            giving,
+            self._ports[id(meta)],
+            _blocks(graph, self.scopes.get(id(instance))),
         )
-        return _connection_rules.end_of_workflow(endpoint, giving, inputs, outputs)
-    text = _endpoint_text(endpoint, graph.control_local_names)
-    of = text.rpartition(".")[0]
-    if isinstance(endpoint, ControlPortInstance):
-        record = graph.control_nodes[endpoint.control_node_id]
-        return _connection_rules.end_of_control(
-            text, of, endpoint.port_name, record.kind, _blocks(graph, record.parent_scope_id)
-        )
-    instance, port = endpoint.actor_instance, endpoint.port_descriptor
-    meta = node_definition(instance)
+
+
+def _ports_of(meta: Any) -> list[_connection_rules.PortOf]:
+    """The ports of a node made of ``meta``, a nested workflow's or a class's;
+    none of anything else."""
     if isinstance(meta, WorkflowDef):
         # Its port is the one of its name, on either side.
         exts = declared_port_exts(meta)
-        ports = [
+        return [
             _connection_rules.PortOf(
-                name, side, read(declared), ext=exts.get((side, name), "")
+                name, side, read(declared, names=names), ext=exts.get((side, name), "")
             )
-            for side, names in (("in", meta.input_names), ("out", meta.output_names))
-            for name, declared in names.items()
+            for side, ports in (("in", meta.input_names), ("out", meta.output_names))
+            for name, declared, names in _boundary(meta, ports)
         ]
-    elif isinstance(meta, TaskMeta):
-        ports = [
-            _connection_rules.PortOf(
-                attr, pd.direction, read(pd.port_type), pd.name or attr, pd.either_side, pd.ext
-            )
-            for attr, pd in meta.ports.items()
-            if attr == (pd.attr_name or attr)  # not again by another attribute
-        ]
-    else:
-        ports = []
-    blocks = _blocks(graph, scopes.get(id(instance)))
-    return _connection_rules.end_of_node(
-        of, port.attr_name or port.name or "", giving, ports, blocks
-    )
+    if not isinstance(meta, TaskMeta):
+        return []
+    return [
+        _connection_rules.PortOf(
+            attr,
+            pd.direction,
+            read(pd.port_type, names=names_where(_writer_of(meta.cls, attr))),
+            pd.name or attr,
+            pd.either_side,
+            pd.ext,
+        )
+        for attr, pd in meta.ports.items()
+        if attr == (pd.attr_name or attr)  # not again by another attribute
+    ]
+
+
+def _boundary(
+    definition: WorkflowDef | None, ports: dict[str, Any]
+) -> Iterable[tuple[str, Any, Names]]:
+    """Each of ``ports``, the inputs or the outputs of the workflow
+    ``definition``, with its type and with what the names of a type written as
+    text stand for, where it is declared."""
+    made = definition.builder_fn or definition.cls if definition is not None else None
+    declared = definition.ports if definition is not None else {}
+    attrs = {pd.name or attr: attr for attr, pd in declared.items()}
+    for name, port_type in (ports or {}).items():
+        by = _writer_of(made, attrs[name]) if name in attrs else made
+        yield name, port_type, names_where(by)
+
+
+def _writer_of(cls: Any, attr: str) -> Any:
+    """The class whose body declares port ``attr`` of ``cls``: its ``Ports``, or
+    the one that inherits it from."""
+    classes = getattr(getattr(cls, "Ports", None), "__mro__", ())
+    return next((klass for klass in classes if attr in vars(klass)), cls)
 
 
 def _blocks(graph: WorkflowGraph, scope: str | None) -> tuple[str, ...]:
@@ -407,6 +450,9 @@ class WorkflowGraph:
     def __init__(self, name: str = "") -> None:
         self.name = name
         self.factory_name: str | None = None
+        # The workflow this is the graph of, where a run builds it: the types
+        # of its ports are read where it is written (`_boundary`).
+        self.definition: WorkflowDef | None = None
         # The workflow function a factory built, for the factory's signature.
         self.factory_builder: Any = None
         self.factory_parameters: list[dict[str, Any]] = []

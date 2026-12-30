@@ -145,6 +145,7 @@ class ProjectIndex:
         self._trees: dict[Path, ast.Module | None] = {}
         self._texts: dict[Path, str | None] = {}
         self.errors: dict[Path, str] = {}
+        self._names_bound: dict[Path, tuple[ast.Module, frozenset[str]]] = {}
         # For a reader that only draws: a file that does not parse is read
         # from a repaired copy of its text (`_source_repair`). An op that
         # edits leaves this off, so it never acts on what a repair left out.
@@ -330,6 +331,25 @@ class ProjectIndex:
                     if found is not None:
                         break
         return found
+
+    def names_bound(self, file: Path) -> frozenset[str]:
+        """Every name module ``file`` may bind at its top level, by a statement
+        of any form (a tuple, a ``for``, a ``with``) or by a function that
+        declares it ``global``, which `binding` does not follow."""
+        from wfpy._static_plan import _scope_bindings
+
+        file = file.resolve()
+        tree = self.tree(file)
+        if tree is None:
+            return frozenset()
+        cached = self._names_bound.get(file)
+        if cached is None or cached[0] is not tree:
+            names = set().union(*_scope_bindings(tree.body))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Global):
+                    names.update(node.names)
+            cached = self._names_bound[file] = (tree, frozenset(names))
+        return cached[1]
 
     def definition_node(self, definition: Definition) -> ast.stmt | None:
         tree = self.tree(definition.file)
@@ -766,6 +786,12 @@ def ports_told(
             return None
     elif not isinstance(node, ast.FunctionDef) or not names_its_ports(node):
         return None
+    hidden: set[str] | None = None
+    if isinstance(node, ast.FunctionDef) and not is_workflow_function(node):
+        # The types of a factory's workflow are read inside the factory.
+        from wfpy._static_plan import _parameters, _scope_bindings
+
+        hidden = _parameters(node.args) | _scope_bindings(node.body)[0]
     told: list[PortOf] = []
     for port in ports:
         declared = str(port.get("declared", port["direction"]))
@@ -773,7 +799,7 @@ def ports_told(
             PortOf(
                 attr=str(port["attr"]),
                 direction=declared,
-                type=type_written(index, str(port["file"]), str(port["type"])),
+                type=type_written(index, str(port["file"]), str(port["type"]), hidden),
                 name=str(port["name"]),
                 # A direction written by a name (`direction=OUT`) is not read.
                 either_side=not declared or (declared == "inout" and bool(port.get("stated"))),

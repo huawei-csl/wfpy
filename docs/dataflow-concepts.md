@@ -286,9 +286,11 @@ Behaviours that are easy to trip over, all verified against the current version.
 - **A connection joins two ports that go together, or the workflow does not
   start.** It goes from an output to an input, and a workflow's own port must be
   one its `inputs=` or `outputs=` declares, where it declares any. The two types
-  must go together (`str` into `int` does not, `int` into `float` does), and so
-  must two extensions where both ports say one. A node in one branch of an `if_`
-  is not connected to one in the other, nor one `loop`'s to another's. The same
+  must go together (`str` into `int` does not, `int` into `float` does). Where
+  both ports say an extension, the name of the file that comes must end in the one
+  the input says: `.report.json` goes into `.json`, and `.png` does not. A node in
+  one branch of an `if_` is not connected to one in the other, nor one `loop`'s to
+  another's. The same
   connection is written once. Say `Port[object]` for a port that takes any value.
 - **No backpressure.** Queues are unbounded, so a feedback loop must
   *self-terminate* (a guard eventually stops production). An endless generator

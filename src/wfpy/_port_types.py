@@ -187,9 +187,14 @@ def _argument(argument: Any, names: Names, depth: int) -> Form | None:
     """The type an argument of a generic is; None for ``...``."""
     if argument is Ellipsis:
         return None
-    if isinstance(argument, (list, tuple)):  # the parameters of a Callable
-        return Form(UNREAD, "[...]")
+    if isinstance(argument, (list, tuple)):
+        return _parameters([_read(one, names, depth) for one in argument])
     return _read(argument, names, depth)
+
+
+def _parameters(forms: list[Form]) -> Form:
+    """The parameters of a ``Callable``, which no rule asks."""
+    return Form(UNREAD, f"[{', '.join(form.text for form in forms)}]")
 
 
 def _class(cls: type, arguments: list[Form | None]) -> Form:
@@ -234,7 +239,9 @@ def _resource(cls: type, kind: Any, ext: Any, text: str) -> Form:
 
 
 def _type_variable(variable: Any, names: Names, depth: int) -> Form:
-    """A type variable: what its bound or its constraints say it is."""
+    """A type variable: what its bound or its constraints say it is, a name in
+    them being one of the module that makes the variable."""
+    names = names_where(variable)
     if variable.__constraints__:
         return _union([_read(one, names, depth) for one in variable.__constraints__])
     if variable.__bound__ is not None:
@@ -292,6 +299,47 @@ def known_type(name: str) -> Any:
     return _KNOWN_NAMES[name]
 
 
+def known_unbound(name: str) -> Any:
+    """What a name that a module does not bind stands for in a type written as
+    text there: a type of Python's own (``str``), or one of wfpy's words
+    (``File``). Raises `LookupError` for any other: a module that writes
+    ``"Text"`` and imports no ``Text`` may mean a class of its own."""
+    if hasattr(builtins, name) or name in _WORDS:
+        return known_type(name)
+    raise LookupError(name)
+
+
+#: The words wfpy reads as its types in a module that does not import them.
+_WORDS = frozenset({"File", "Resource", "Map", "file", "resource"})
+
+
+def names_where(made: Any) -> Names:
+    """What a name stands for in a type written as text in the module of
+    ``made``, a class or a function: what the module binds it to, else
+    `known_unbound`. Of one made inside a function no name is known, since
+    that function may bind it."""
+    module = sys.modules.get(getattr(made, "__module__", None) or "")
+    bound = getattr(made, "__globals__", None) or getattr(module, "__dict__", None)
+    if "<locals>" in getattr(made, "__qualname__", ""):
+        bound = None
+
+    def known(written: str) -> Any:
+        if bound is None:
+            raise LookupError(written)
+        head, *rest = written.split(".")
+        if head not in bound:
+            return known_unbound(written)
+        found = bound[head]
+        for part in rest:
+            try:
+                found = getattr(found, part)
+            except AttributeError as missing:
+                raise LookupError(written) from missing
+        return found
+
+    return known
+
+
 def _read_text(text: str, names: Names, depth: int) -> Form:
     """A type written as text (``"list[int] | None"``): its names are what
     ``names`` says, and one it does not know is `UNREAD`, by itself: the list
@@ -321,6 +369,8 @@ def _of_node(node: ast.expr, names: Names, depth: int) -> Form:
         return _union([_of_node(side, names, depth) for side in (node.left, node.right)])
     if isinstance(node, ast.Call):
         return _called(node, names) or unread
+    if isinstance(node, ast.List):
+        return _parameters([_of_node(one, names, depth) for one in node.elts])
     if not isinstance(node, ast.Subscript):
         return unread
     try:
@@ -408,7 +458,11 @@ def _same_value(one: Any, value: Any) -> bool:
 def is_bool(value: Any) -> bool:
     """Whether ``value`` is ``True`` or ``False``, Python's or NumPy's."""
     kind = type(value)
-    return kind is bool or (kind.__module__ == "numpy" and kind.__name__ in ("bool", "bool_"))
+    return kind is bool or _is_numpy_bool(kind)
+
+
+def _is_numpy_bool(cls: Any) -> bool:
+    return getattr(cls, "__module__", "") == "numpy" and cls.__name__ in ("bool", "bool_")
 
 
 def _is_a(value: Any, cls: Any) -> bool:
@@ -486,14 +540,36 @@ def _feeds(source: Form, target: Form) -> bool:
         return _is_kind_of(pathlib.Path, source.cls)
     if source.kind == RESOURCE:
         return _is_kind_of(str, target.cls) or _is_kind_of(pathlib.Path, target.cls)
-    one, other = (dict if form.cls is Map else form.cls for form in (source, target))
+    one, other = (_python_class(form.cls) for form in (source, target))
     if one in _NUMBERS and other in _NUMBERS:
         return _NUMBERS.index(one) <= _NUMBERS.index(other)
     if bool in (one, other) and (one in _NUMBERS or other in _NUMBERS):
         return False
-    if not (_is_kind_of(one, other) or _is_kind_of(other, one)):
+    if not (_is_kind_of(one, other) or _is_kind_of(other, one) or _numpy_both(one, other)):
         return False
     return _items_feed(source, target)
+
+
+def _python_class(cls: Any) -> Any:
+    """``cls``, or the class of Python's that a port takes it as: ``dict`` for a
+    ``Map``, ``bool`` for NumPy's (`is_bool`)."""
+    return dict if cls is Map else bool if _is_numpy_bool(cls) else cls
+
+
+def _numpy_both(one: Any, other: Any) -> bool:
+    """Whether one of two classes is a base of NumPy's scalars (``np.number``,
+    ``np.generic``) from which a scalar of the other's kind is made: an
+    ``np.int64`` is an ``np.number`` and an ``int``."""
+
+    def scalars(cls: Any) -> list[Any]:
+        found = list(cls.__subclasses__()) if getattr(cls, "__module__", "") == "numpy" else []
+        return [*found, *(made for below in found for made in scalars(below))]
+
+    return any(
+        _is_kind_of(_python_class(made), wanted)
+        for base, wanted in ((one, other), (other, one))
+        for made in scalars(base)
+    )
 
 
 #: Python's numbers, each of which goes with those after it.

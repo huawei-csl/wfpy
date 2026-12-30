@@ -1207,6 +1207,7 @@ def _build_workflow_graph(
     workflow's are its parent's call's (`nested_workflow_arguments`); a
     workflow run on its own takes its defaults."""
     graph = WorkflowGraph(name=wf_def.name)
+    graph.definition = wf_def
     graph.factory_name = wf_def.factory_name
     if wf_def.factory_name:
         graph.factory_builder = wf_def.builder_fn

@@ -186,9 +186,10 @@ the line of the `connect()` and what to write:
   nor `bool` into `int`. `int` into `float` does, and so do `File` and `Path` into each other
   and into `str`. A `str` into a `File` does not: declare the port that gives the path as a
   `File` too. Declare `Port[object]` for a port that takes any value.
-- **Two extensions are one.** `File(ext=".png")` into `File(ext=".json")` is refused. A port
-  that says no extension goes with every one, so a node that reads any file declares
-  `Port[File]`.
+- **The file ends as the input says.** `File(ext=".png")` into `File(ext=".json")` is
+  refused. `.report.json` into `.json` goes, since the name ends in `.json`, and `.json` into
+  `.report.json` does not. A port that says no extension goes with every one, so a node that
+  reads any file declares `Port[File]`.
 - **Not across the branches of an `if_`, nor from one `loop` into another.** Connect both to a
   node outside, which gets a port for each.
 

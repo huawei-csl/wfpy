@@ -1492,6 +1492,19 @@ _WRITTEN_VALUES = (
 )
 
 
+def _connect_ends(call: cst.Call) -> tuple[cst.Arg, cst.Arg] | None:
+    """The source and the target a `connect(...)` call is given, by their
+    places or by their names (`connect(target=b.In, source=a.Out)`); None where
+    it is not given the two."""
+    if len(call.args) != 2 or any(arg.star for arg in call.args):
+        return None
+    first, second = call.args
+    names = [arg.keyword.value if arg.keyword is not None else None for arg in call.args]
+    if names in ([None, None], [None, "target"], ["source", "target"]):
+        return first, second
+    return (second, first) if names == ["target", "source"] else None
+
+
 def _connect_calls(stmt: cst.CSTNode) -> list[cst.Call] | None:
     """The `connect(...)` calls of a line that holds nothing else, else None."""
     if not isinstance(stmt, cst.SimpleStatementLine):
@@ -4751,7 +4764,10 @@ class RewriteEngine:
                         continue
 
                     call = simple.value
-                    if self._resolve_expr_code(call.func, bindings) != "connect" or len(call.args) != 2:
+                    if self._resolve_expr_code(call.func, bindings) != "connect":
+                        continue
+                    given_ends = _connect_ends(call)
+                    if given_ends is None:
                         continue
                     # A node made in the `connect()` itself (`Src(value=2).Out`)
                     # has the name the runtime gives it (`graph.register_actor`).
@@ -4833,6 +4849,8 @@ class RewriteEngine:
                     if unread_ends:
                         self._note_unread_ends(unread_ends, written_ends, flow, simple)
                     left, right = written_ends
+                    if given_ends[0] is not call.args[0]:
+                        left, right = right, left  # `connect(target=..., source=...)`
                     if not left or not right:
                         continue
 
@@ -5176,10 +5194,12 @@ class RewriteEngine:
         ]
         if shown:
             looks.reverse()
-        # The other side last: a connection the wrong way round is refused
-        # for that, by the port it names.
-        sided = [[p for p in look if p["direction"] == side or not p["declared"]] for look in looks]
-        meant = next((look for look in (*sided, *looks) if look), [])
+        # The first word that is a port's says which is meant, whatever side it
+        # is on: a connection the wrong way round is refused for that, by the
+        # port it names. `side` tells an input and an output of one name apart.
+        named = next((look for look in looks if look), [])
+        sided = [p for p in named if p["direction"] == side or not p["declared"]]
+        meant = sided or named
         if len(meant) == 1:
             return attributes(meant[0])
         if meant:
@@ -7718,7 +7738,7 @@ class RewriteEngine:
     ) -> Callable[[dict[str, Any], bool], End]:
         """What the source declares of an end of an edge among `nodes`, asked
         with the end and whether it is the source, as a run has it of the port
-        (`graph._end`). An end it does not wholly tell says nothing: a class or
+        (`graph._Ends`). An end it does not wholly tell says nothing: a class or
         a workflow not followed or not read to its end, a name bound to nodes
         of two classes, a direction written by a name."""
         from wfpy._project_index import ports_told
@@ -7730,7 +7750,7 @@ class RewriteEngine:
         bound = self._names_the_workflow_binds(fn, index.tree(Path(self.file_path).resolve()))
         withheld = _named_unknown(nodes)
         told: dict[str, tuple[str, list[PortOf]] | None] = {}
-        own = self._own_ports(fn, index, bound)
+        own = self._own_ports(fn, index, bound if self._made_in_a_function(fn) else None)
 
         def ports_of(ref: str) -> tuple[str, list[PortOf]] | None:
             if ref not in told:
@@ -7763,12 +7783,27 @@ class RewriteEngine:
 
         return end
 
+    def _made_in_a_function(self, fn: cst.FunctionDef) -> bool:
+        """Whether `fn` is written inside another function (a factory's)."""
+
+        def has(body: Sequence[cst.BaseStatement]) -> bool:
+            return any(
+                stmt is fn
+                or isinstance(stmt, cst.BaseCompoundStatement)
+                and not isinstance(stmt, (cst.FunctionDef, cst.ClassDef))
+                and any(has(block) for block in _statement_blocks(stmt))
+                for stmt in body
+            )
+
+        return not has(self.module.body)
+
     def _own_ports(
-        self, fn: cst.FunctionDef, index: Any, bound: set[str]
+        self, fn: cst.FunctionDef, index: Any, bound: set[str] | None
     ) -> tuple[dict[str, tuple[Form, str]], dict[str, tuple[Form, str]]] | None:
         """The inputs and the outputs `fn`'s decorator declares, each its type
         and its extension; None where it writes them in a way this does not follow
-        (`inputs=INPUTS`, `**shared`)."""
+        (`inputs=INPUTS`, `**shared`). `bound` are the names bound by the function
+        `fn` is made in, None for one of the module's own."""
         found = self._workflow_decorator(fn)
         sides: list[dict[str, tuple[Form, str]]] = [{}, {}]
         if found is None or not isinstance(found[1].decorator, cst.Call):
@@ -7849,14 +7884,13 @@ class RewriteEngine:
                 return False
 
             def visit_Call(self, node: cst.Call) -> None:
-                args = [a for a in node.args if a.keyword is None]
+                ends = _connect_ends(node)
                 if (
                     isinstance(node.func, cst.Name)
                     and node.func.value == "connect"
-                    and len(args) == 2
-                    and len(node.args) == 2
-                    and any(_same_endpoint(args[0].value, text) for text in sources)
-                    and any(_same_endpoint(args[1].value, text) for text in targets)
+                    and ends is not None
+                    and any(_same_endpoint(ends[0].value, text) for text in sources)
+                    and any(_same_endpoint(ends[1].value, text) for text in targets)
                 ):
                     found.append(node)
 
@@ -8014,12 +8048,10 @@ class RewriteEngine:
                     expr = s.value
                     if not isinstance(expr, cst.Call):
                         continue
-                    if len(expr.args) != 2:
+                    ends = _connect_ends(expr)
+                    if ends is None:
                         continue
-                    left = expr.args[0].value
-                    right = expr.args[1].value
-                    if left is None or right is None:
-                        continue
+                    left, right = ends[0].value, ends[1].value
                     if any(_same_endpoint(left, text) for text in self._sources) and any(
                         _same_endpoint(right, text) for text in self._targets
                     ):

@@ -71,6 +71,11 @@ class Gives:
         Page = Port[File](direction="out")
         Png = Port[File(ext=".png")](direction="out")
         Loud = Port[Document](direction="out", ext=".PNG")
+        Json = Port[File](direction="out", ext=".json")
+        Bare = Port[File](direction="out", ext="json")
+        Report = Port[File](direction="out", ext=".report.JSON")
+        Ajson = Port[File](direction="out", ext=".ajson")
+        Untyped = Port[None](direction="out")
 
 
 @task
@@ -95,6 +100,8 @@ class Takes:
         Wholes = Port[list[int]](direction="in")
         Page = Port[File](direction="in")
         Json = Port[File](direction="in", ext=".json")
+        Report = Port[File](direction="in", ext=".report.json")
+        Untyped = Port[None](direction="in")
         Png = Port[Document(ext=".png")](direction="in")
         Where = Port[Path](direction="in")
         Text = Port[str](direction="in")
@@ -166,7 +173,8 @@ def _types(source: str, target: str, gives: str, takes: str, cure: str = ONE_TYP
 
 
 def _extensions(source: str, one: str, target: str, other: str) -> Row:
-    words = f"{source} ({one}) cannot go into {target} ({other}): the two extensions differ."
+    words = f"{source} ({one}) cannot go into {target} ({other}): "
+    words += f"{target} takes files whose name ends in {other}."
     return Row(source, target, TYPE, f"{words}SEE {ONE_EXTENSION}")
 
 
@@ -303,6 +311,15 @@ REFUSED = {
     "an extension of an output of a nested workflow": _extensions(
         "c.Pic", ".png", "t.Json", ".json"
     ),
+    "an extension into one that ends in it": _extensions(
+        "g.Json", ".json", "t.Report", ".report.json"
+    ),
+    "an extension without its dot into one that ends in it": _extensions(
+        "g.Bare", ".json", "t.Report", ".report.json"
+    ),
+    "an extension whose last letters are another's": _extensions(
+        "g.Ajson", ".ajson", "t.Json", ".json"
+    ),
 }
 
 #: Two ends that go together, though something of them differs or is not said.
@@ -324,10 +341,14 @@ RIGHT = {
     "an int into a float": ("g.Whole", "t.Real"),
     "an optional number into a number": ("g.Maybe", "t.Whole"),
     "any value into a number": ("g.Open", "t.Whole"),
+    "no type into a text": ("g.Untyped", "a.In"),
+    "a text into no type": ("a.Out", "t.Untyped"),
     "a file into a text": ("g.Png", "a.In"),
     "a file into a path": ("g.Page", "t.Where"),
     "one extension": ("g.Png", "t.Png"),
     "one extension in two cases": ("g.Loud", "t.Png"),
+    "an extension that ends in the other": ("g.Report", "t.Json"),
+    "one extension, the first written without its dot": ("g.Bare", "t.Json"),
     "an extension into none": ("g.Png", "t.Page"),
     "no extension into one": ("g.Page", "t.Json"),
     "an extension into an output of the workflow": ("g.Loud", '"Pic"'),
@@ -526,6 +547,7 @@ def test_what_the_source_does_not_tell_is_left_to_the_run(tmp_path: Path, name: 
         ("connect(a.Out, i.cond)", "connect(a.Out, i.cond)"),
         ("connect(a.Out, b.In)", 'connect(getattr(a, "Out"), b.In)'),
         ("connect(a.Out, b.In)", "x = a; connect(x.Out, b.In)"),
+        ("connect(a.Out, b.In)", "connect(target=b.In, source=a.Out)"),
     ],
 )
 def test_two_ports_connected_twice_are_an_error(tmp_path: Path, first: str, second: str) -> None:
@@ -534,7 +556,7 @@ def test_two_ports_connected_twice_are_an_error(tmp_path: Path, first: str, seco
     source, target = first.removeprefix("connect(").removesuffix(")").split(", ")
     assert said == (
         f"{source} is already connected to {target}. See lines {line - 1} and {line} of flow.py. "
-        "Only one connection can join two ports. Remove one of the two."
+        "Only one connection can join two ports. Remove the later one."
     )
     assert _refused(path).code == TWICE and _refused(path).line == line
     error = [("error", TWICE, said)]
@@ -551,6 +573,45 @@ def test_two_ports_connected_twice_are_an_error(tmp_path: Path, first: str, seco
         assert list(_said(document["graph"]["nodes"], "meta").values()) == [error]
         [edge] = [e for e in document["graph"]["edges"] if (e.get("meta") or {}).get("isErrored")]
         assert edge["meta"]["errorMessage"] == said
+
+
+@pytest.mark.parametrize(
+    "written", ["connect(target=b.In, source=a.Out)", "connect(a.Out, target=b.In)"]
+)
+def test_the_ends_of_a_connection_may_be_given_by_their_names(tmp_path: Path, written: str) -> None:
+    path, line = _written(tmp_path, written)
+    _built(path)
+    graph = _drawn(path)
+    assert [(e["from"]["nodeId"], e["to"]["nodeId"]) for e in graph["edges"]] == [("a", "b")]
+    assert _said(graph["nodes"], "metadata") == {} and not graph.get("partial")
+    ends = {"from_expr": "a.Out", "to_expr": "b.In"}
+    again = _ask(path, "connect", **ends)
+    assert again.diagnostic["code"] == TWICE and again.diagnostic["details"]["line"] == line
+    assert _ask(path, "deleteEdge", **ends).status == "ok"
+    assert written not in path.read_text(encoding="utf-8")
+    # The wrong way round, in the words of the same connection by its places.
+    wrong = "connect(target=a.Out, source=b.In)"
+    path, line = _written(tmp_path, wrong)
+    said = REFUSED["both ends the wrong way round"].words.replace(
+        "SEE", f" See line {line} of flow.py."
+    )
+    assert str(_refused(path)) == said
+    assert _said(_drawn(path)["nodes"], "metadata") == {"a": [("error", SOURCE, said)]}
+    best = build_partial_graph(str(path), "flow", ValueError("the body raised"))
+    assert said in [e["message"] for e in best["errors"]]
+
+
+def test_a_port_of_a_node_may_have_a_dot_in_its_name(tmp_path: Path) -> None:
+    path = tmp_path / "flow.py"
+    text = HEAD[: HEAD.index("@workflow(\n    inputs=")].replace('"X"', '"x.y"')
+    path.write_text(
+        f"{text}@workflow\ndef flow():\n    a, c = Up(), child()\n"
+        "    connect(getattr(c, 'x.y'), a.In)\n",
+        encoding="utf-8",
+    )
+    said = str(_refused(path))
+    assert said.startswith("c.x.y cannot give a value: it is an input of c. See line ")
+    assert [e["message"] for e in _drawn(path)["errors"]] == [said]
 
 
 def test_a_helper_s_connect_is_said_at_the_body_s_call(tmp_path: Path) -> None:
@@ -798,6 +859,145 @@ def test_a_type_that_an_enclosing_function_binds_is_left_to_the_run(tmp_path: Pa
     graph = _drawn(path)
     assert [edge["to"]["port"] for edge in graph["edges"]] == ["Whole"]
     assert not graph.get("partial")
+
+
+#: What a module has beside a port of type ``Gives`` connected to one of type
+#: ``Takes``, whose names are not the ones they look like: the workflow runs.
+NAMES = {
+    "a class of the module, once as text": ("class Text: ...", '"Text"', "Text"),
+    "a class of the name of wfpy's": ("class File: ...", "File", '"File"'),
+    "a class of the name of a type of Python's": ("class set: ...", '"set"', "set"),
+    "a name the module does not have": ("", '"Counter"', "int"),
+    "an alias as text": ("Text = int", '"Text"', "int"),
+    "a name of a tuple": ("str, q = int, 1", "str", "int"),
+    "a name of a for": ("for str in (int,):\n    pass", "str", "int"),
+    "a name of a with": (
+        "import contextlib\nwith contextlib.nullcontext(int) as str:\n    pass",
+        *("str", "int"),
+    ),
+    "a name bound in an expression": ("(str := int)", "str", "int"),
+    "a name a function makes the module's": (
+        "def made():\n    global str\n    str = int\n\n\nmade()",
+        *("str", "int"),
+    ),
+}
+
+_OF_A_NAME = """\
+from wfpy import Port, connect, task, workflow
+
+{pre}
+
+
+@task
+class S:
+    class Ports:
+        Out = Port[{gives}](direction="out")
+
+    def action(self) -> object:
+        return None
+
+
+@task
+class T:
+    class Ports:
+        In = Port[{takes}](direction="in")
+
+    def action(self, In):
+        pass
+
+
+@workflow(outputs={{"X": {gives}}})
+def child():
+    pass
+
+
+@workflow(inputs={{"A": {gives}}}, outputs={{}})
+def flow():
+    s, t, c = S(), T(), child()
+    connect({source}, t.In)
+"""
+
+
+@pytest.mark.parametrize("source", ["s.Out", '"A"', "c.X"])
+@pytest.mark.parametrize("name", NAMES)
+def test_a_type_is_what_its_own_module_has_by_that_name(
+    tmp_path: Path, name: str, source: str
+) -> None:
+    pre, gives, takes = NAMES[name]
+    path = tmp_path / "flow.py"
+    path.write_text(
+        _OF_A_NAME.format(pre=pre, gives=gives, takes=takes, source=source), encoding="utf-8"
+    )
+    _built(path)
+    assert _said(_drawn(path)["nodes"], "metadata").get("t") is None
+    assert not _drawn(path).get("partial")
+
+
+@pytest.mark.parametrize("source", ["s.Out", '"A"', "c.X"])
+@pytest.mark.parametrize(
+    ("pre", "gives", "drawn"),
+    [("", '"str"', True), ("", '"list[str] | File"', True), ("Text = str", '"Text"', False)],
+)
+def test_a_type_written_as_text_is_held_to_its_rule(
+    tmp_path: Path, pre: str, gives: str, drawn: bool, source: str
+) -> None:
+    path = tmp_path / "flow.py"
+    path.write_text(
+        _OF_A_NAME.format(pre=pre, gives=gives, takes="int", source=source), encoding="utf-8"
+    )
+    said = str(_refused(path))
+    assert f"{source} cannot go into t.In: it gives " in said
+    assert [e["message"] for e in _drawn(path).get("errors") or []] == ([said] if drawn else [])
+
+
+def test_the_type_of_an_inherited_port_is_read_where_it_is_written(tmp_path: Path) -> None:
+    """`Text` is a class of `kinds.py`, and a text in `flow.py`."""
+    (tmp_path / "kinds.py").write_text(
+        "from wfpy import Port\n\n\nclass Text: ...\n\n\nclass Base:\n    class Ports:\n"
+        '        Out = Port["Text"](direction="out")\n',
+        encoding="utf-8",
+    )
+    path = tmp_path / "flow.py"
+    path.write_text(
+        _OF_A_NAME.format(
+            pre="import kinds\n\nText = str", gives="str", takes="kinds.Text", source="s.Out"
+        ).replace(
+            'class S:\n    class Ports:\n        Out = Port[str](direction="out")\n',
+            "class S(kinds.Base):\n    class Ports(kinds.Base.Ports):\n        pass\n",
+        ),
+        encoding="utf-8",
+    )
+    _built(path)
+    path.write_text(
+        path.read_text(encoding="utf-8").replace("Port[kinds.Text]", "Port[int]"), encoding="utf-8"
+    )
+    assert "it gives Text, and t.In takes int" in str(_refused(path))
+
+
+def test_a_workflow_input_of_no_type_goes_everywhere(tmp_path: Path) -> None:
+    path = tmp_path / "flow.py"
+    path.write_text(
+        _OF_A_NAME.format(pre="", gives="None", takes="int", source='"A"'), encoding="utf-8"
+    )
+    _built(path)
+    assert not _drawn(path).get("partial")
+    assert _ask(path, "checkConnection", from_expr="s.Out", to_expr="t.In").status == "error"
+
+
+def test_a_type_written_as_text_in_a_factory_is_left_alone(tmp_path: Path) -> None:
+    """The function around it may bind `str`, which a run cannot ask."""
+    text = HEAD[: HEAD.index("@workflow(\n    inputs=")]
+    path = tmp_path / "flow.py"
+    path.write_text(
+        f"{text}def made():\n    @workflow(inputs={{'A': 'str'}})\n    def flow():\n"
+        "        t = Takes()\n        connect('A', t.Whole)\n\n    return flow\n\n\n"
+        "flow = made()\n",
+        encoding="utf-8",
+    )
+    _built(path)
+    assert not _drawn(path).get("partial")
+    path.write_text(path.read_text(encoding="utf-8").replace("'str'", "str"), encoding="utf-8")
+    assert [e["message"] for e in _drawn(path)["errors"]] == [str(_refused(path))]
 
 
 def test_a_workflow_written_as_a_class_is_held_to_its_ports(tmp_path: Path) -> None:

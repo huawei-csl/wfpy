@@ -14,17 +14,19 @@ and nothing is refused for what is not known.
 - Two nodes in two branches of an `if_`, or in two loops, are not connected:
   one of them is in a block that the other's is not inside of, either way.
 - A port of the one type may feed one of the other (`_port_types.feeds`).
-- Two ports that each declare an extension declare one extension. Which case it
-  is written in is not asked, and no two are taken as the same (`.yml`, `.yaml`).
+- Of two ports that each declare an extension, the source's is the target's or
+  ends in it after a dot (`extension_goes`): a `.tar.gz` file is a `.gz` file, and
+  a `.gz` file no `.tar.gz` file.
 """
 
 from __future__ import annotations
 
+import ast
 import dataclasses
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Iterable, Mapping
 
-from wfpy._port_types import RESOURCE, UNREAD, Form, feeds, known_type, read
+from wfpy._port_types import RESOURCE, UNREAD, Form, feeds, known_type, known_unbound, read
 from wfpy.types import port_side
 
 if TYPE_CHECKING:
@@ -95,6 +97,18 @@ def see(lines: Iterable[int | None], file: str | None) -> str:
     return f" See {where}{f' of {Path(file).name}' if file else ''}."
 
 
+def extension(declared: str) -> str:
+    """An extension with its dot, which ``ext="json"`` leaves out."""
+    return f".{declared[1:] if declared.startswith('.') else declared}"
+
+
+def extension_goes(source: str, target: str) -> bool:
+    """Whether a file of the extension ``source`` is one of ``target`` too: its
+    name ends in it. Capitals do not count, and no two extensions are taken as
+    the same (`.yml`, `.yaml`)."""
+    return extension(source).casefold().endswith(extension(target).casefold())
+
+
 def _listed(written: tuple[str, ...], word: str) -> str:
     """``a.Out``, ``a.Out or a.Log``, ``a.A, a.B or a.C``."""
     if len(written) < 2:
@@ -142,10 +156,11 @@ def refusal(
             f"{source.text} cannot go into {target.text}: it gives {source.type.text}, "
             f"and {target.text} takes {target.type.text}.{at} {change}"
         )
-    if source.ext and target.ext and source.ext.casefold() != target.ext.casefold():
+    if source.ext and target.ext and not extension_goes(source.ext, target.ext):
+        gives, takes = extension(source.ext), extension(target.ext)
         return TYPE_MISMATCH, (
-            f"{source.text} ({source.ext}) cannot go into {target.text} ({target.ext}): "
-            f"the two extensions differ.{at} "
+            f"{source.text} ({gives}) cannot go into {target.text} ({takes}): "
+            f"{target.text} takes files whose name ends in {takes}.{at} "
             "Declare the same extension on both ports, or leave one of them without."
         )
     return None
@@ -189,7 +204,7 @@ def duplicate_refusal(
     ``connect()`` calls, not where an edit would write the second."""
     return (
         f"{source} is already connected to {target}.{see(lines, file)} "
-        f"Only one connection can join two ports.{' Remove one of the two.' if written else ''}"
+        f"Only one connection can join two ports.{' Remove the later one.' if written else ''}"
     )
 
 
@@ -197,15 +212,21 @@ def duplicate_refusal(
 
 
 def type_written(
-    index: ProjectIndex, file: str | Path, text: str, hidden: Iterable[str] = ()
+    index: ProjectIndex, file: str | Path, text: str, hidden: Iterable[str] | None = None
 ) -> Form:
-    """The type that ``text`` is in module ``file``. A class of the project or
-    of a package, a value given to a name and a name of ``hidden`` (bound by a
-    function the text is in) are not read: a run knows those, and asks them
-    itself."""
+    """The type that ``text`` is in module ``file``, as a run has it of the
+    port. A class of the project or of a package, a value given to a name, a
+    name the module may bind in another way (a tuple, a ``for``, ``global``) and
+    a name of ``hidden`` (bound by a function the text is in) are not read: a
+    run knows those, and asks them itself. In such a function a type that is
+    itself text (``"str"``) is read by neither (`_port_types.names_where`)."""
     from wfpy._project_index import External
 
-    bound_inside = frozenset(hidden)
+    if text.strip() == "None":
+        return read(None)  # `Port[None]` declares no type
+    bound_inside = frozenset(hidden or ())
+    if hidden is not None and _is_text(text):
+        return Form(UNREAD, text)
 
     def known(written: str) -> Any:
         head, _, rest = written.partition(".")
@@ -213,12 +234,33 @@ def type_written(
             raise LookupError(written)
         bound = index.binding(Path(file), head)
         if bound is None:
-            return known_type(written)
+            if head in index.names_bound(Path(file)):
+                raise LookupError(written)
+            return known_unbound(written)
         if not isinstance(bound, External):
             raise LookupError(written)
         return known_type(".".join(part for part in (bound.module, bound.name, rest) if part))
 
     return read(text, names=known)
+
+
+def _is_text(written: str) -> bool:
+    """Whether a type written in a file has a part that is text itself."""
+
+    def has(node: ast.AST) -> bool:
+        if isinstance(node, ast.Constant):
+            return isinstance(node.value, str)
+        # `File(ext=".md")` and `Literal["a"]` have texts that are no types.
+        if isinstance(node, ast.Call) or (
+            isinstance(node, ast.Subscript) and ast.unparse(node.value).endswith("Literal")
+        ):
+            return False
+        return any(map(has, ast.iter_child_nodes(node)))
+
+    try:
+        return has(ast.parse(written.strip(), mode="eval"))
+    except SyntaxError:
+        return False
 
 
 # ── The ends of a connection ────────────────────────────────────────────

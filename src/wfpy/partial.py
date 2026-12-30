@@ -217,9 +217,19 @@ def _connect_endpoints(stmt: ast.stmt) -> tuple[_End, _End] | None:
     """The two ends, each ``(node, port)``, if ``stmt`` is a ``connect(a, b)``."""
     if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call):
         call = stmt.value
-        if _call_name(call.func) == "connect" and len(call.args) >= 2:
-            return _parse_endpoint(call.args[0]), _parse_endpoint(call.args[1])
+        if _call_name(call.func) == "connect" and (ends := _connect_ends(call)) is not None:
+            return _parse_endpoint(ends[0]), _parse_endpoint(ends[1])
     return None
+
+
+def _connect_ends(call: ast.Call) -> tuple[ast.expr, ast.expr] | None:
+    """The source and the target a ``connect()`` call is given, by their places
+    or by their names."""
+    given = dict(zip(("source", "target"), call.args))
+    given.update((keyword.arg, keyword.value) for keyword in call.keywords if keyword.arg)
+    if "source" not in given or "target" not in given:
+        return None
+    return given["source"], given["target"]
 
 
 def _exec_stmt(
@@ -320,9 +330,8 @@ def _collect_partial(
     if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call):
         call = stmt.value
         func_name = _call_name(call.func)
-        if func_name == "connect" and len(call.args) >= 2:
-            from_expr = _expr_text(call.args[0])
-            to_expr = _expr_text(call.args[1])
+        if func_name == "connect" and (ends := _connect_ends(call)) is not None:
+            from_expr, to_expr = map(_expr_text, ends)
             try:
                 from wfpy.graph import connect
                 connect(from_expr, to_expr)

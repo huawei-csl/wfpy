@@ -1251,9 +1251,10 @@ and Claude Code a turn as well.
     `File` and `Path` into each other and into a `str`. A `str` goes into no
     `File`: declare the port that gives the path as a `File` too. Where either
     type is not said, or is `Any` or `object`, nothing is refused.
-  - Two ports of one extension (`type_mismatch`), where both declare one: a
-    `.png` does not go into a `.json`. Capitals do not count, and `.yml` is not
-    `.yaml`.
+  - A file whose name ends as the input says (`type_mismatch`), where both ports
+    declare an extension: a `.png` does not go into a `.json`. A `.report.json`
+    does, and a `.json` does not go into a `.report.json`. Capitals and a missing
+    first dot (`ext="json"`) do not count, and `.yml` is not `.yaml`.
   - Once (`duplicate_connection`): the same `connect()` written twice was one
     connection with a warning, and is an error at the second.
 - The sidecar's drawing of a large workflow is much faster: it read the workflow

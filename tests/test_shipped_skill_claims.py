@@ -1136,7 +1136,9 @@ class TestWiring:
             ("a.OutWhere", "b.Text", None),
             ("a.OutText", "b.Page", "declare a.OutText as a File too"),
             ("a.OutText", "b.Anything", None),
-            ("a.OutPng", "b.Json", "the two extensions differ"),
+            ("a.OutPng", "b.Json", "b.Json takes files whose name ends in .json"),
+            ("a.OutReport", "b.Json", None),
+            ("a.OutJson", "b.Report", "b.Report takes files whose name ends in .report.json"),
             ("a.OutPng", "b.Page", None),
             ("yes.OutText", "no.Text", "different if_ branches or loops"),
             ("one.OutText", "two.Text", "different if_ branches or loops"),
@@ -1147,6 +1149,7 @@ class TestWiring:
             **{"Text": "str", "Texts": "list[str]", "Wholes": "list[int]", "Whole": "int"},
             **{"Real": "float", "Flag": "bool", "Page": "File", "Where": "Path"},
             **{"Anything": "object", "Png": 'File(ext=".png")', "Json": 'File(ext=".json")'},
+            "Report": 'File(ext=".report.json")',
         }
         ports = "".join(
             f"        {name} = Port[{kind}](direction='in')\n"

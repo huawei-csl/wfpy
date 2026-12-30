@@ -218,7 +218,7 @@ the graph says it as an error, in the run's words and at the `connect()`:
 | `invalid_target_direction` | goes into a port that only gives |
 | `port_not_declared` | names a port of the workflow by a string that is none of its `inputs=` (a source) or its `outputs=` (a target); a workflow that declares none of a side has those it connects |
 | `cross_scope_disallowed` | joins two nodes in different branches of an `if_` or in different loops |
-| `type_mismatch` | joins two types that do not go together, or two extensions that differ |
+| `type_mismatch` | joins two types that do not go together, or two extensions of which the source's does not end in the target's (a `.tar.gz` file goes into a `.gz` port, a `.gz` file into no `.tar.gz` port) |
 | `second_producer` | goes into a port that has a connection: an input of a node of any kind, a viewer included, an `if_`'s `cond`, a `loop`'s `iter`, an output of the workflow |
 | `duplicate_connection` | joins two ports that are connected already |
 
