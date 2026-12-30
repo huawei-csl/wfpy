@@ -408,7 +408,7 @@ def test_the_fake_engine_makes_a_sound_of_each_kind_of_file_of_a_role(
         with pytest.raises(ModelHostError) as err:
             made()
         assert err.value.code == "bad-input"
-        assert f"the {role} {given} is not {kinds}" in str(err.value)
+        assert f"the {role} is not {kinds}: {given}" in str(err.value)
 
 
 def test_a_time_is_said_in_seconds_whatever_its_length() -> None:
