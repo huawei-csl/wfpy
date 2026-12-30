@@ -73,10 +73,11 @@ An **action** declares its token rates explicitly:
 - The same two words name a port in a tool's `{in.<port>}` and `{out.<port>}`,
   in `mock_outputs`, in the `ports` of a validator or a language server, in a
   validator's `{input_<port>}`, and in the prompt and the `roles` of a
-  generation agent. The queues, the payload an
-  agent is given and the files of a run use the name.
+  generation agent. The queues, the payload an agent is given and the files of
+  a run use the name.
 
-State the direction of every port: `direction="in"` or `direction="out"`. A
+State the direction of every port: `direction="in"` or `direction="out"`. It
+is the port's side whatever the port is called (`Report` may be an input). A
 port declared without one (`Port[int]()`, which is `direction="inout"`) is
 still taken for an output when it is named `out`, `output`, `result`,
 `report`, or `summary` and for an input by any other name, but it is
@@ -85,7 +86,10 @@ to write to keep what the workflow does, and wfpy 2.0 will refuse it.
 
 **Always decorate actions with `@action`.** A bare method named `action` is
 inferred for convenience, but it only produces output when it carries a return
-annotation — a silent trap. `@action` is explicit and never surprising.
+annotation — a silent trap. It takes one input for each of its parameters, in
+the order the class declares its inputs, and wfpy warns of a class with more
+inputs than its `action` has parameters. `@action` is explicit and never
+surprising.
 
 ### Producing on several ports, or none
 
