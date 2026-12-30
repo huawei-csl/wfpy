@@ -810,6 +810,11 @@ class Reading:
             return dict.fromkeys(_targets(node.name.name), False)
         return {}
 
+    def gives(self, value: cst.BaseExpression) -> bool | None:
+        """Whether the expression `value` gives a node, None where that is not
+        known."""
+        return self._what(value).held
+
     def matched_by(self, stmt: cst.Match, case: cst.MatchCase) -> dict[str, bool | None]:
         """The names the pattern of `case` binds, as `given_by` says them."""
         what = self._what(stmt.subject)

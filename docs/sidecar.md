@@ -427,6 +427,31 @@ workflow whose name Python cannot write after a dot, as `a-b` or `in`
 (`invalid_expression`: give the port another name, or write the connection in
 the file with `getattr`).
 
+A node that the sidecar's graph does not draw, since a block makes it (an `if`,
+a loop, a `try`, a `match`), has its port written by the attribute too, where
+each line that makes the node makes one of a class the sidecar reads, and they
+agree on the attribute. Nothing is refused for what the source does not tell.
+Such a port is written with the word given, which is right where it has no
+`name=`, and the reply has a warning in `diagnostic.warnings`, code
+`port_not_read`, with the node as `name` and the line that makes it as `line`
+(none where no line is found). That is so where a line does not say the class
+(`x, y = pair()`, `with open_one() as x`); where the class is found and may have
+more ports than its source shows (one written twice, one of an installed
+package, one under a decorator that is not wfpy's, of a metaclass, or of a base
+with `__init_subclass__`); and where two classes write the port with different
+words:
+
+```text
+Connected, but wfpy cannot read how 'x' is made (line 31). The line says 'x.X'. If the class writes that port with another word, the line fails or connects another port: use that word.
+Connected, but wfpy cannot read every port of 'x', made by 'Make' (line 31). The line says 'x.X'. If the class writes that port with another word, the line fails or connects another port: use that word.
+Connected, but 'X' is 'x.A' for Make (line 31) and 'x.P' for Other (line 33), and the line says 'x.X'. Put one connection below each of those lines instead, with its own word.
+```
+
+`checkConnection` says the same, from "Can be connected", and a new `if_`, `loop`
+or wrap that reads such a port says it from "Added" or "Wrapped". An expression or
+an id of a connection gives the attribute, so it has this warning only for a class
+that is found and does not show the port.
+
 `deleteEdge` takes an end in every form `connect` does (`sourceId` and
 `targetId`, `from_port` and `to_port`, `from_expr` and `to_expr`). By the ids
 of its ends it deletes the connection those two ports have. It takes out that
