@@ -571,8 +571,10 @@ def wfpy_version() -> str:
 #: beside the version (`graphScheme` of the checkpoint and the journal's
 #: header), so that a run of a build of the same version that read it
 #: otherwise is told so. 2: a nested workflow's output port has no queue of
-#: its own (`runner._Outlet`). A run that records none was made before it.
-GRAPH_SCHEME = 2
+#: its own (`runner._Outlet`). 3: a port given to `if_()` or `loop()` is a
+#: connection (`graph.if_`), where it was a value. A run that records none was
+#: made before both.
+GRAPH_SCHEME = 3
 
 
 def graph_changed(where: Path, recorded: Any, scheme: Any = None) -> str:
@@ -606,7 +608,8 @@ def graph_changed(where: Path, recorded: Any, scheme: Any = None) -> str:
         "names a node made without a name (in a comprehension, in a connect()) from its "
         "definition, and a node, an if_ or a loop by the name the statement that makes it "
         "binds it to, which a later second name does not change, and gives a nested "
-        "workflow's output port no queue of its own. If the source "
+        "workflow's output port no queue of its own, and connects a port given to if_() "
+        "or loop(). If the source "
         "did not change, run the workflow again from its start: a resume, at a step too, "
         "takes the graph the run had. If it did, an "
         "action's code can change before a resume; its wiring cannot."

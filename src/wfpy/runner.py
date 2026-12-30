@@ -87,6 +87,7 @@ from wfpy.graph import (
     ControlPortInstance,
     ScopeRecord,
     WorkflowGraph,
+    not_iterable_message,
     warn_wiring_mistakes,
 )
 from wfpy.types import File, PortDescriptor, PortInstance, Resource, infer_resource_kind
@@ -2131,6 +2132,15 @@ def _execute_scope_until_quiescence(
     return fired_any
 
 
+def _truth(actor: RuntimeActor, plan: FifoPlan, condition: Any) -> bool:
+    """Whether *condition* is true, its own error said of the `if_`."""
+    try:
+        return bool(condition)
+    except Exception as exc:
+        _note_failed_firing(exc, plan, actor)
+        raise
+
+
 def _step_control_if(
     actor: RuntimeActor,
     plan: FifoPlan,
@@ -2152,16 +2162,19 @@ def _step_control_if(
     cond_value: Any | None = None
     cond_queues = actor.in_queues.get("cond", [])
     if cond_queues and cond_queues[0].size() >= 1:
-        cond_value = cond_queues[0].dequeue()
+        # Any token is a condition, None too, which is false. It is taken
+        # once it is read: a value with no truth of its own (an array) stops
+        # the run with the token on its queue.
+        cond_value = cond_queues[0].peek()[0]
+        cond_truthy = _truth(actor, plan, cond_value)
+        cond_queues[0].dequeue()
     else:
         used = getattr(actor, "_control_condition_used", False)
-        if actor.control.condition is not None and not used:
-            cond_value = actor.control.condition
-            actor._control_condition_used = True  # type: ignore[attr-defined]
-
-    if cond_value is None:
-        return False
-    cond_truthy = bool(cond_value)
+        if actor.control.condition is None or used:
+            return False
+        cond_value = actor.control.condition
+        cond_truthy = _truth(actor, plan, cond_value)
+        actor._control_condition_used = True  # type: ignore[attr-defined]
 
     record = actor.control
     if cond_truthy:
@@ -2232,21 +2245,31 @@ def _step_control_loop(
     # Initialize iterator once we have an iterable token (or static iterable)
     if not actor._control_initialized:
         iter_queues = actor.in_queues.get("iter", [])
+        sent = iter_queues[0] if iter_queues and iter_queues[0].size() >= 1 else None
         iterable_value: Any | None = None
-        if iter_queues and iter_queues[0].size() >= 1:
-            iterable_value = iter_queues[0].dequeue()
-        else:
-            used = getattr(actor, "_control_iter_used", False)
-            if record.iterable is not None and not used:
-                iterable_value = record.iterable
-                actor._control_iter_used = True  # type: ignore[attr-defined]
-
-        if iterable_value is None:
+        if sent is not None:
+            iterable_value = sent.peek()[0]
+        elif record.iterable is None or getattr(actor, "_control_iter_used", False):
             return False
+        else:
+            iterable_value = record.iterable
         try:
             actor._loop_iter = iter(iterable_value)  # type: ignore[attr-defined]
-        except TypeError:
-            return False
+        except TypeError as exc:
+            # Nothing to go through: the run stops, the token on its queue.
+            if sent is None:
+                said = not_iterable_message(f"{actor.name} is given", iterable_value)
+            else:
+                sender = ".".join(part for part in (sent.from_actor, sent.from_port) if part)
+                said = not_iterable_message(f"{actor.name}.iter was sent", iterable_value)
+                said += f" (from {sender})"
+            refused = TypeError(said)
+            _note_failed_firing(refused, plan, actor)
+            raise refused from exc
+        if sent is not None:
+            sent.dequeue()
+        else:
+            actor._control_iter_used = True  # type: ignore[attr-defined]
         # The iterator itself cannot be saved; what it iterates and how far it
         # got can, and rebuild it.
         actor._loop_source = iterable_value  # type: ignore[attr-defined]

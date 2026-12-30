@@ -1094,6 +1094,21 @@ and Claude Code a turn as well.
     its limits.
 
 ### Changed
+- A `loop` given or sent a value it cannot go through is an error. `loop(5)`
+  is refused when the graph is built (`loop() is given int, not a list or
+  another iterable: 5`), and a number or `None` sent to `iter` stops the run
+  (`l.iter was sent int, not a list or another iterable: 5 (from s.Out)`), the
+  value still on its queue. Each was taken for an empty list, without a word.
+  The `out` of an `if_` or a `loop` may send `None`, so one connected into
+  `iter` can now stop a run.
+- A node given to `if_()` or `loop()` in place of one of its ports is refused
+  when the graph is built (`if_() is given the node 'p', not one of its ports:
+  give an output port (p.Out)`). `if_(p)` was always true.
+- `None` sent to an `if_`'s `cond` is false: the `else_` block runs. It was
+  taken off its queue and neither block ran.
+- A run of a workflow with a port given to `if_()` or `loop()` that an earlier
+  build of wfpy stopped is not resumed: the graph has a connection more, and
+  the refusal says that another build made it.
 - A run stopped at once is continued from its journal: `wfpy run
   --resume-from <run>` with no `--at-step` (`run(resume_from=<run folder>)`)
   of a run with no checkpoint keeps every firing whose journal line is
@@ -1457,6 +1472,25 @@ and Claude Code a turn as well.
   libcst's error; `wfpy run` and `wfpy plan` run and draw it as before.
 
 ### Fixed
+- A condition given as a port was always true, and a loop given a port never
+  ran its body: `if_(p.Out)` took `then` whatever `p` sent, and
+  `loop(s.Out)` went through nothing, with no error. The port is now the
+  producer, as `docs/sidecar.md` says: `c = if_(p.Out)` is `c = if_()` with
+  `connect(p.Out, c.cond)`, and `l = loop(s.Out)` is `connect(s.Out, l.iter)`.
+  - Every drawing has the connection: `wfpy plan --format graph`, the
+    sidecar's, and that of a file that does not import.
+  - A port of a node of another workflow, or of none, is refused as
+    `connect()` refuses it.
+  - The sidecar's `deleteEdge` takes the port out of the call, and so does
+    `deleteNode` of its node, which left a name that no longer existed.
+    `connect` of the same two ports is refused as a second connection.
+  - `createIf`, `createLoop`, `wrapInIf` and `wrapInLoop` refuse an input
+    port, a node in place of its port, and a value no loop can go through.
+  - `if_` and `loop` imported by another name (`import if_ as branch`) are
+    drawn as such in the sidecar's graph.
+- A value whose truth or whose items cannot be read, sent to an `if_` or a
+  `loop`, stays on its queue when the run stops, and the run's record names
+  the construct.
 - A workflow with an input and an output of one name (an image in, an image
   out), used as a node of another workflow, left the IDE's diagram blank. The
   exported graph gave the two ports one `id`, and an editor refuses such a

@@ -140,7 +140,8 @@ token carries is a whole file or none; a replayed one hands on the path the
 stopped run copied. The checkpoint and the trace name no queue for the
 child's output port, and the graph's fingerprint hashes each edge into it
 with the queues it puts on. The checkpoint and the journal's header record
-`graphScheme` (2) beside `wfpyVersion`; a checkpoint or journal of a wfpy
+`graphScheme` (3; 2 before a port given to `if_()` or `loop()` was a
+connection) beside `wfpyVersion`; a checkpoint or journal of a wfpy
 before this change, or of a build of the same version from before it (no
 `graphScheme`), for a workflow with a nested workflow, has another graph
 and is refused in `_checkpoint_runtime.graph_changed`'s words for a run of

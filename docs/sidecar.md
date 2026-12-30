@@ -408,7 +408,8 @@ the file with `getattr`).
 `deleteEdge` takes an end in every form `connect` does (`sourceId` and
 `targetId`, `from_port` and `to_port`, `from_expr` and `to_expr`). By the ids
 of its ends it deletes the connection those two ports have. It takes out that
-one `connect(...)`; what else stands on its line stays, with the line's
+one `connect(...)`, or the port from an `if_(...)` or a `loop(...)`; what
+else stands on its line stays, with the line's
 comments. An expression is read as a diagram's name too, and is refused where it
 may be either of two connections (`ambiguous_port`). A connection the wrong way round
 can be deleted. Ends that name no connection are `edge_not_found`, and so is an
@@ -709,6 +710,24 @@ branch`), else through the module (`wfpy.if_`, `w.if_`), else the import is
 added in the same edit, to the file's `from wfpy import ...` line where it has
 one. A file, or a workflow, that uses both `if_` and `wfpy` for something else
 is refused (`name_exists`), with the import to add.
+
+A condition or a list given as a port is a connection: `c = if_(p.Out)` is
+`c = if_()` with `connect(p.Out, c.cond)`, and `l = loop(s.Out)` is `l =
+loop()` with `connect(s.Out, l.iter)`. The graph has the edge, at the line of
+the call, and a run takes the branch of each value `p` sends and goes through
+each list `s` sends. `deleteEdge` of it leaves `if_()` or `loop()`, and so does
+a `deleteNode` of the node the port is on. `connect` of the same two ports
+again is `duplicate_connection`. Anything else is the value itself, a string
+too: `if_("Go")` is always true, and an input of the workflow is connected
+(`connect("Go", c.cond)`).
+
+Refused, here and in the wraps below, with the file as it was: an input port
+(`invalid_source_direction`), a node in place of one of its ports
+(`node_not_port`), and a list that is a number, `True`, `False` or the like
+(`not_iterable`). A file that has one of the last two has the same code and
+the run's own words on the construct, and its graph is `partial`: a run stops
+there. A port held by another name (`o = p.Out`, then `if_(o)`) runs, but is
+not drawn: the graph has a warning of code `end_not_read`.
 
 The condition and the list follow the rule of a connection: written where what
 they name is made, with the warning `node_not_sure` where a block may not make

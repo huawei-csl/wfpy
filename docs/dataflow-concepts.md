@@ -228,6 +228,14 @@ sinks as actors inside.
 - **Sinks.** A task with no output ports, whose action has no `produces=`.
 - **Fan-out.** Connect one output to several consumers; each gets its own copy
   of every token. Fan-out is a property of *outputs*.
+- **Choice and iteration.** `c = if_(p.Out)` runs its `then` or its `else_`
+  block for each value `p` sends, and `l = loop(s.Out)` its body for each item
+  of each list `s` sends (`l.item`). A port given so is a connection: the same
+  as `c = if_()` with `connect(p.Out, c.cond)`, and `l = loop()` with
+  `connect(s.Out, l.iter)`. A workflow's own input is connected by its name,
+  `connect("Go", c.cond)`; `if_("Go")` is a text, which is always true. `None`
+  sent to a condition is false. A value sent to a `loop` that is no list or
+  other iterable stops the run with an error.
 - **Feedback.** An edge from a later actor back to an earlier one, seeded by a
   delay ("initial token") actor — this is how a running-sum ring, or an agent
   generate→check→revise loop, is built. See
