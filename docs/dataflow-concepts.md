@@ -118,12 +118,26 @@ def record(self, x: int) -> None:
 A **guard** is a firing condition beyond token availability — a predicate on the
 token values, the actor's state, or both. It receives the same arguments the
 action would, and *peeks* without consuming: if it's false, the token stays for
-another action. It looks at a copy of the token, so a guard that changes what it
-is given changes nothing the action, or another node, reads.
+another action. It reads a copy of the token, so a guard that changes what it
+reads changes nothing the action, or another node, reads.
 
-It is asked again each time any node fires, for as long as its token waits. A large
-picture or array is copied for it each time: where such a token may wait long, send
-what the guard asks about (its size) on a port of its own, and ask about that.
+It is asked again each time any node fires, for as long as its token waits. One that
+reads a large picture or array has it copied each time: where such a token may wait
+long, send what the guard asks about (its size) on a port of its own, and ask about
+that.
+
+A guard whose code never reads the token
+(`lambda self, image: len(self.pictures) < self.count`) is given the token itself, and
+costs no copy. wfpy looks through the guard's code to know, and copies the token
+wherever it is in doubt. Two ways to the token do not show in that code:
+
+- a function the guard calls that looks into the guard's own variables, through
+  `sys._getframe`;
+- `locals`, `eval` or the like under another name, where the guard reaches it through
+  an object, a module, a dict, a list or a `partial`, or where it is set during the run.
+
+Do not change the token by either: the action and the other nodes would read it
+changed.
 
 ```python
 from wfpy import action, guard

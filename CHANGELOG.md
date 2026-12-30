@@ -1162,6 +1162,15 @@ and Claude Code a turn as well.
   `self` there is not copied. A large list, array or picture costs the time and
   the memory of a copy as it is sent and of one for each task that reads it;
   text, `bytes`, numbers, dates and a `File` cost nothing.
+- A value that waits on a guard is copied for the guard only if the guard's code
+  reads it, or may. `lambda self, image: len(self._pictures) < self._count` never
+  looks at `image`: it is given the value itself, so a large picture that waits
+  its turn there costs no copy each time another node fires. Two ways to the
+  value do not show in a guard's code, and a change made by one is read by the
+  action and the other nodes: a function the guard calls that looks into the
+  guard's variables (`sys._getframe`), and `locals`, `eval` or the like under
+  another name, reached through an object, a module, a dict, a list or a
+  `partial`, or set during the run.
 - A `loop` given or sent a value it cannot go through is an error. `loop(5)`
   is refused when the graph is built (`loop() needs a list, and it was given
   5.`), and a number or `None` sent to `iter` stops the run (`s.Out sent 5 to
@@ -1611,7 +1620,7 @@ and Claude Code a turn as well.
   input.** The journal recorded what the action had made of the input, so the
   replay stopped there, with `its inputs differ from the original run's`, and
   every firing after it was done again.
-- A guard that changes the value it is given changes nothing. The action, the
+- A guard that changes the value it reads changes nothing. The action, the
   node's other guards and the other nodes read the value as it was sent; before,
   each time the guard was asked changed it further, and could make it true.
 - A condition given as a port was always true, and a loop given a port never

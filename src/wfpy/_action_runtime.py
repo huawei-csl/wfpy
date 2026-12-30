@@ -119,6 +119,18 @@ def _holds_dicts(port_type: Any) -> bool:
     return isinstance(origin, type) and issubclass(origin, (dict, collections.abc.Mapping))
 
 
+def _unread(actor: Any, adef: ActionDef) -> frozenset[int]:
+    """Which tokens the action's guard never reads (`_tokens.unread_by`), found
+    once a run for each code the guard has: a tool that loads an edited file
+    into a running program gives a function another."""
+    code = getattr(adef.guard_fn, "__code__", None)
+    found = actor.guard_unread.get(adef.name)
+    if found is None or found[0] is not code:
+        found = actor.guard_unread[adef.name] = (code, _tokens.unread_by(adef.guard_fn))
+    unread: frozenset[int] = found[1]
+    return unread
+
+
 def _try_fire_action(
     actor: Any,
     adef: ActionDef,
@@ -152,12 +164,14 @@ def _try_fire_action(
         flat_args.extend(peeked_values[port_name])
 
     # Check guard. It is asked once, on a copy of the tokens as they were sent
-    # (`_tokens.Asked`). A copy that cannot be made is no refusal, and an
-    # answer with no truth (`x > 0` of an array) is no answer: both stop the run.
+    # (`_tokens.Asked`), but for those it never reads. A copy that cannot be made
+    # is no refusal, and an answer with no truth (`x > 0` of an array) is no
+    # answer: both stop the run.
     if adef.guard_fn is not None:
-        asked = actor.guard_copies.pop(adef.name, None)
-        if asked is None or not asked.about(flat_args):
-            asked = _tokens.Asked(flat_args, f"be read by the guard of {actor.name}.{adef.name}")
+        asked, unread = actor.guard_copies.pop(adef.name, None), _unread(actor, adef)
+        if asked is None or not asked.about(flat_args, unread):
+            where = f"be read by the guard of {actor.name}.{adef.name}"
+            asked = _tokens.Asked(flat_args, where, unread)
         copies = asked.copies()
         try:
             guard_result = adef.guard_fn(actor.instance, *copies)

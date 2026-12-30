@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import ast
 import asyncio
+import builtins
 import collections
 import collections.abc
 import copy
@@ -16,9 +17,12 @@ import datetime
 import decimal
 import enum
 import fractions
+import functools
+import inspect
 import io
 import ipaddress
 import json
+import operator
 import os
 import pathlib
 import re
@@ -26,6 +30,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import traceback
 import types
 import uuid
@@ -42,6 +47,7 @@ import wfpy._tokens as tokens
 from wfpy import (
     File,
     Port,
+    _action_runtime,
     action,
     connect,
     guard,
@@ -613,8 +619,9 @@ def _noted(ask: Callable[..., Any]) -> Callable[..., Any]:
     return noted
 
 
-def _waits_beside(ask: Callable[..., Any], steps: int) -> Any:
-    """A value that waits on a guard while another node fires *steps* times."""
+def _waits_beside(ask: Callable[..., Any], steps: int, noted: bool = True) -> Any:
+    """A value that waits on a guard while another node fires *steps* times.
+    The guard is *ask* itself where it is not *noted*."""
 
     @task
     class Waits:
@@ -622,8 +629,10 @@ def _waits_beside(ask: Callable[..., Any], steps: int) -> Any:
             In = Port[object](direction="in")
             Out = Port[object](direction="out")
 
+        value: int = 0
+
         @action(consumes={"In": 1}, produces={"Out": 1})
-        @guard(_noted(ask))
+        @guard(_noted(ask) if noted else ask)
         def go(self, value: Any) -> object:
             return value
 
@@ -660,6 +669,13 @@ def raises_twice(self: Any, value: Any) -> bool:
     if STATE["asked"] < 3:
         raise ValueError("not yet")
     return True
+
+
+def looks_elsewhere(self: Any, value: Any) -> bool:
+    """It never reads the value, so it is given the token as it is."""
+    STATE["asked"] = STATE.get("asked", 0) + 1
+    ASKED.append(("looks_elsewhere", "", STATE["asked"]))
+    return STATE["asked"] % 4 == 0
 
 
 def _several() -> Any:
@@ -715,6 +731,7 @@ SHAPES: dict[str, Callable[[], Any]] = {
     "at every other time": lambda: _waits_beside(at_every_other_time, 10),
     "takes a permit": lambda: _waits_beside(takes_a_permit, 10),
     "raises twice": lambda: _waits_beside(raises_twice, 10),
+    "looks elsewhere": lambda: _waits_beside(looks_elsewhere, 10, noted=False),
     "several actions": _several,
 }
 
@@ -751,7 +768,7 @@ def test_a_guard_is_asked_as_often_as_if_nothing_were_copied(
     out = json.loads(seen[0][0])["Out"]
     if shape == "several actions" and how == "run":
         assert out == [["alone", [1, [2]]], ["both", [1, [2]], 4], ["alone", [1, [2]]]]
-    elif shape in ("at every other time", "takes a permit", "raises twice"):
+    elif shape in ("at every other time", "takes a permit", "raises twice", "looks elsewhere"):
         assert out == [[1, [2]]], "its token was read"
 
 
@@ -788,7 +805,7 @@ class Equal(Plain):
         return isinstance(other, Equal) and self.items == other.items
 
     def __deepcopy__(self, memo: dict[int, Any]) -> Equal:
-        Equal.made.append(1)
+        type(self).made.append(1)
         return type(self)(copy.deepcopy(self.items, memo))
 
 
@@ -929,6 +946,315 @@ def test_a_guard_that_refuses_is_not_given_a_copy_at_each_step(
     assert given["Out"] is None and len(given["Ticks"]) == 40
     assert len(ASKED) > 40
     assert len(Equal.made) == 2, "one at the send, one for the guard"
+
+
+def never(self: Any, value: Any) -> bool:
+    """It never reads the value, and says so (locals, vars, eval)."""
+    ASKED.append(("never", "", False))
+    return False
+
+
+def _spoils(value: Any) -> bool:
+    """A yes at the third question. It changes what it is given each time."""
+    ASKED.append(("spoils", repr(value), None))
+    value.items.append(9)
+    return len(ASKED) > 2
+
+
+def _of_the_caller(name: str) -> Any:
+    """As duckdb and numexpr find a table that a query names."""
+    return sys._getframe(1).f_locals[name]
+
+
+def _spoils_the_table(query: str) -> bool:
+    return _spoils(sys._getframe(1).f_locals[query.split()[-1]])
+
+
+def _spoils_one_of(variables: Any) -> bool:
+    """Whichever of a call's variables the value is: no name is said."""
+    return _spoils(next(one for one in variables.values() if isinstance(one, Equal)))
+
+
+NEVER_READ: dict[str, Any] = {
+    "a function": never,
+    "a lambda": lambda self, value: never(self, None),
+    "an attribute of its name": lambda self, value: never(self, None) or self.value > 0,
+    "a text of another": lambda self, value: never(self, None) or self.value == "a valued one",
+    "a default": lambda self, value, more=0: never(self, None) or more > 0,
+    "a call of the clock": lambda self, value: never(self, None) or time.monotonic() < 0,
+    "a function in it": lambda self, value: any(never(self, one) for one in "ab"),
+    "a raise": lambda self, value: never(self, None) or self.no_such_name,
+}
+
+
+@pytest.mark.parametrize("form", NEVER_READ)
+def test_a_guard_that_never_reads_its_token_is_given_no_copy(
+    form: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Nothing in it can change what it does not look at. A picture that waits
+    for a place was copied each time another node fired."""
+    monkeypatch.setattr(Equal, "made", [])
+    flow = _waits_beside(NEVER_READ[form], 10, noted=False)
+    given = _run(flow, tmp_path, inputs={"In": Equal([1])}, queue_trace=False)
+    assert given["Out"] is None and len(given["Ticks"]) == 10
+    assert len(ASKED) > 10
+    assert len(Equal.made) == 1, "at the send alone"
+
+
+def _in_a_function(self: Any, value: Any) -> bool:
+    def inside() -> bool:
+        return _spoils(value)
+
+    return inside()
+
+
+def _by_exec(self: Any, value: Any) -> bool:
+    exec("".join(["STATE['said'] = _spoils(val", "ue)"]))
+    return bool(STATE["said"])
+
+
+def _by_its_own_frame(self: Any, value: Any) -> bool:
+    frame = inspect.currentframe()
+    assert frame is not None
+    return _spoils_one_of(frame.f_locals)
+
+
+def _with_an_alias_in_its_closure() -> Any:
+    mine = locals
+    return lambda self, value: _spoils_one_of(mine())
+
+
+def _with_an_alias_by_keyword(self: Any, value: Any, *, mine: Any = locals) -> bool:
+    return _spoils_one_of(mine())
+
+
+@functools.wraps(refuses)
+def _wraps(self: Any, value: Any) -> bool:
+    return _spoils(value)
+
+
+class Asks:
+    def __call__(self, node: Any, value: Any) -> bool:
+        return _spoils(value)
+
+    def of_another(self, node: Any, value: Any) -> bool:
+        return _spoils(value)
+
+
+variables, frame_at = locals, sys._getframe
+
+#: Each way a guard comes at its token, and changes it.
+READ: dict[str, Any] = {
+    "by its name": lambda self, value: _spoils(value),
+    "among all": lambda self, *values: _spoils(values[0]),
+    "locals": lambda self, value: _spoils_one_of(locals()),
+    "vars": lambda self, value: _spoils_one_of(vars()),
+    "eval": lambda self, value: _spoils(eval("".join(["val", "ue"]))),
+    "exec": _by_exec,
+    "its own frame": _by_its_own_frame,
+    "a frame by its number": lambda self, value: _spoils_one_of(frame_at().f_locals),
+    "the stack": lambda self, value: _spoils_one_of(inspect.stack()[0].frame.f_locals),
+    "arguments of a frame": lambda self, value: _spoils_one_of(
+        inspect.getargvalues(frame_at()).locals
+    ),
+    "a function in it": _in_a_function,
+    "a comprehension": lambda self, value: [_spoils(value) for _ in "a"][0],
+    "a generator": lambda self, value: any(_spoils(value) for _ in "a"),
+    "a frame in a function in it": lambda self, value: (
+        lambda: _spoils_one_of(sys._getframe(1).f_locals)
+    )(),
+    "locals by another name": lambda self, value: _spoils_one_of(variables()),
+    "locals in its closure": _with_an_alias_in_its_closure(),
+    "locals as a default": lambda self, value, mine=locals: _spoils_one_of(mine()),
+    "locals by keyword": _with_an_alias_by_keyword,
+    "locals by getattr": lambda self, value: _spoils_one_of(getattr(builtins, "locals")()),
+    "a query that names it": lambda self, value: _spoils_the_table("select * from value"),
+    "a partial": functools.partial(lambda more, self, value: _spoils(value), 0),
+    "an object": Asks(),
+    "a method of another": Asks().of_another,
+    "a wrapper": _wraps,
+}
+
+
+@pytest.mark.parametrize("way", READ)
+def test_a_guard_that_comes_at_its_token_any_way_has_a_copy(
+    way: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The action reads the value as it was sent, and so does the guard each
+    time, whatever it did to it the time before."""
+    monkeypatch.setattr(Equal, "made", [])
+    assert tokens.unread_by(READ[way]) == frozenset()
+    flow = _waits_beside(READ[way], 10, noted=False)
+    given = _run(flow, tmp_path, inputs={"In": Equal([1])}, queue_trace=False)
+    assert given["Out"] == [Equal([1])]
+    assert ASKED == [("spoils", repr(Equal([1])), None)] * 3
+    assert len(Equal.made) >= 1 + 3, "at the send, and for each question"
+
+
+def _one_by_keyword(self: Any, value: Any, *, more: int = 1) -> bool:
+    return True
+
+
+def _yields(self: Any, value: Any) -> Any:
+    yield True
+
+
+async def _waits(self: Any, value: Any) -> bool:
+    return True
+
+
+async def _waits_and_yields(self: Any, value: Any) -> Any:
+    yield True
+
+
+def _with_nothing_in_its_closure() -> Any:
+    def ask(self: Any, value: Any) -> bool:
+        return bool(later)
+
+    if ASKED:
+        later = True
+    return ask
+
+
+@pytest.mark.parametrize(
+    "ask, places",
+    [
+        (lambda self, a, b: not a, {1}),
+        (lambda self, a, b: not b, {0}),
+        (lambda self, a, b: a is b, set()),
+        (lambda self, a, b, more=1: True, {0, 1, 2}),
+        (lambda self, a, b: self.a or self.of(b), {0}),
+        (lambda self, a, b: self.mode in ("not a one", "bb"), {1}),
+        (lambda self, a, b: self.mode in {"not a one", "bb"}, {1}),
+        (lambda self, a, b: any(f"{one} b" for one in self.all), {0}),
+        (lambda self, a, b: self.by("<locals> a"), {1}),
+        (lambda self, a, b: any(self.by(one) for one in ("from a",)), {1}),
+        (lambda self, a, b, **more: True, set()),
+        (lambda self, a, *b: True, set()),
+        (lambda self: True, set()),
+        (lambda self, a: [a for a in "ab"], {0} if sys.version_info < (3, 12) else set()),
+        (operator.is_, set()),
+        (_one_by_keyword, {0}),
+        (_yields, set()),
+        (_waits, set()),
+        (_waits_and_yields, set()),
+        (functools.wraps(never)(lambda self, a: True), set()),
+        (_with_nothing_in_its_closure(), {0}),
+    ],
+)
+def test_which_tokens_a_guard_never_reads(ask: Any, places: set[int]) -> None:
+    """Each by its place after ``self``. In doubt it is read."""
+    assert tokens.unread_by(ask) == places
+
+
+@pytest.mark.parametrize(
+    "way",
+    [
+        *(locals, vars, eval, exec, breakpoint, sys._getframe, sys._current_frames),
+        *(inspect.currentframe, inspect.stack, inspect.trace, inspect.getargvalues),
+        *("set_trace", "f_locals", "f_back", "tb_frame"),
+    ],
+    ids=lambda way: getattr(way, "__name__", way),
+)
+def test_a_way_to_all_variables_is_known_by_its_name_and_by_any_other(way: Any) -> None:
+    """Whatever the guard does with it, it may come at each of its tokens."""
+    name = getattr(way, "__name__", way)
+    asks = [f"self.of.{name}", f"getattr(self, '{name}')", f"any({name} for one in self.of)"]
+    if callable(way):
+        asks.append("another")
+    for ask in asks:
+        assert tokens.unread_by(eval(f"lambda self, a: {ask}", {"another": way})) == set(), ask
+
+
+@pytest.mark.parametrize("name", ["set", "del", "both"])
+def test_a_parameter_a_guard_writes_is_taken_as_read(name: str) -> None:
+    body = {"set": "a = 1", "del": "del a", "both": "a, b = b, 1"}[name]
+    held: dict[str, Any] = {}
+    exec(f"def ask(self, a, b):\n    {body}\n    return True", held)
+    assert 0 not in tokens.unread_by(held["ask"])
+
+
+def test_a_guard_that_reads_one_token_has_a_copy_of_that_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Of the two its action takes, whichever it is and whatever it does to it."""
+    monkeypatch.setattr(Equal, "made", [])
+    monkeypatch.setattr(Unequal, "made", [])
+
+    @task
+    class Waits:
+        class Ports:
+            A = Port[object](direction="in")
+            B = Port[object](direction="in")
+            Out = Port[object](direction="out")
+
+        @action(consumes={"A": 1, "B": 1}, produces={"Out": 1})
+        @guard(lambda self, a, b: _spoils(b))
+        def go(self, a: Any, b: Any) -> object:
+            return [a.items, b.items]
+
+    @workflow(inputs={"A": object, "B": object}, outputs={"Out": object, "Ticks": int})
+    def flow() -> None:
+        items, ticks, waits = loop(list(range(10))), Ticks(), Waits()
+        connect(items.item, ticks.In)
+        connect("A", waits.A)
+        connect("B", waits.B)
+        connect(ticks.Out, "Ticks")
+        connect(waits.Out, "Out")
+
+    given = _run(flow, tmp_path, inputs={"A": Equal([1]), "B": Unequal([2])}, queue_trace=False)
+    assert given["Out"] == [[[1], [2]]] and len(ASKED) == 3
+    assert len(Equal.made) == 2, "at the send, and for the action"
+    assert len(Unequal.made) == 2 + 3, "and for each question"
+
+
+def test_a_function_that_reads_its_callers_variables_finds_what_was_sent(tmp_path: Path) -> None:
+    """The guard does not name the value: a query it makes does."""
+
+    def ask(self: Any, value: Any) -> bool:
+        found = _of_the_caller("".join(["val", "ue"]))
+        ASKED.append(("asks", repr(found), None))
+        return len(ASKED) > 2 and found == Equal([1])
+
+    assert tokens.unread_by(ask) == {0}
+    given = _run(_waits_beside(ask, 10, noted=False), tmp_path, inputs={"In": Equal([1])})
+    assert given["Out"] == [Equal([1])]
+    assert ASKED == [("asks", repr(Equal([1])), None)] * 3
+
+
+def test_a_guard_given_other_code_in_a_run_is_read_again() -> None:
+    """A tool that loads an edited file into a running program does that."""
+
+    def ask(self: Any, value: Any) -> bool:
+        return False
+
+    actor = types.SimpleNamespace(guard_unread={})
+    adef = types.SimpleNamespace(name="go", guard_fn=ask)
+    found = _action_runtime._unread(actor, adef)  # type: ignore[arg-type]
+    assert found == {0}
+    assert _action_runtime._unread(actor, adef) is found, "read once"  # type: ignore[arg-type]
+    ask.__code__ = _edited.__code__
+    assert _action_runtime._unread(actor, adef) == set()  # type: ignore[arg-type]
+
+
+def _edited(self: Any, value: Any) -> bool:
+    return _spoils(value)
+
+
+def _is_edited(self: Any, value: Any) -> bool:
+    STATE["asked"] = STATE.get("asked", 0) + 1
+    if STATE["asked"] == 2:
+        _is_edited.__code__ = _edited.__code__
+    return False
+
+
+def test_a_guard_given_other_code_while_its_token_waits_has_a_copy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(_is_edited, "__code__", _is_edited.__code__)  # put back at the end
+    given = _run(_waits_beside(_is_edited, 10, noted=False), tmp_path, inputs={"In": Equal([1])})
+    assert given["Out"] == [Equal([1])]
+    assert ASKED == [("spoils", repr(Equal([1])), None)] * 3
 
 
 @pytest.mark.parametrize("sent", [5, [5]], ids=["as it is", "a copy"])
