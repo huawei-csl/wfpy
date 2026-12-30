@@ -1113,9 +1113,10 @@ and Claude Code a turn as well.
 ### Changed
 - **A node that breaks a rule of the model stops the run.** Each of these ran
   with a wrong result, and with one line, one warning or no word; each is now an
-  error that names the node, what is wrong and what to write. `wfpy run` prints
-  it as `Error: ...` with exit 1, and `run()` raises it, a `TypeError`. What the
-  class alone tells is refused before anything runs, and
+  error that says what is wrong, the line, and what to write. `wfpy run` prints
+  it as `Error: ...` with exit 1, and `run()` raises it, a `TypeError`. The run's
+  record and the firing's `agent.message.end` have the place whole in
+  `location` (`file`, `line`). What the class alone tells is refused before anything runs, and
   the sidecar's graph and `wfpy plan --best-effort` say the same words on the
   node as an error (codes `node_rule` and `action_key`). A firing that fails
   gives its tokens back, and a resume fires it again.
@@ -1132,7 +1133,7 @@ and Claude Code a turn as well.
   - A value is of the type its port declares: text on a `Port[int]`, or 42 on a
     `Port[File]`, fails the firing. An `int` may go on a `Port[float]`, and a
     `bool` is no number. The items of a list are not looked at, and a type wfpy
-    cannot read is not checked.
+    cannot read is not checked, nor a Python value given to `run(inputs=...)`.
   - An agent's reply is held to the types too. The model is told what did not
     fit and asked again, twice at most, as for a reply that does not parse, and
     then the firing fails; a wrong value in `mock_outputs` fails it at once. The
@@ -1148,7 +1149,7 @@ and Claude Code a turn as well.
   - A guard changes nothing: one that gives a field of its node another value
     fails the run. A change inside a list or a dict is not caught.
   - An action writes no parameter (`self.k = 3`): a parameter keeps the value the
-    node is made with.
+    node is made with. One written from the workflow's body is not caught.
   - `consumes` and `produces` name ports of the node's class, on their own side.
     A key that names none was a warning.
   - A count in `consumes` is a whole number from 1, and one in `produces` is 1.

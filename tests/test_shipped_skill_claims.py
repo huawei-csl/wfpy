@@ -147,7 +147,8 @@ class TestWhatAnActionReturns:
     def test_a_dict_without_the_port_fails_the_firing(self, tmp_path):
         with pytest.raises(NodeRuleBroken) as refused:
             self.one_output(tmp_path, lambda k: {"kernel": k, "name": "x"})
-        assert f"Error: {refused.value.said[:-1]} (/path/flow.py:12)." in _authoring()
+        said = re.sub(r"See line \d+ of \S+\.py\.", "See line 12 of flow.py.", str(refused.value))
+        assert f"Error: {said}" in _authoring()
 
     @pytest.mark.parametrize("inferred", [False, True], ids=["action", "inferred"])
     def test_a_dict_token_goes_through_the_port_map_only(self, tmp_path, inferred):
@@ -178,7 +179,7 @@ class TestWhatAnActionReturns:
             connect(m.Out, "Out")
 
         action_name = "action" if inferred else "go"
-        with pytest.raises(NodeRuleBroken, match=f"^m.{action_name} returned no value for its"):
+        with pytest.raises(NodeRuleBroken, match=f"^m.{action_name} returned a dict with no value"):
             run(wf, {"In": "bare"}, out_dir=tmp_path / "a")
         assert run(wf, {"In": "x"}, out_dir=tmp_path / "b")["Out"] == [{"name": "x"}]
 
@@ -224,7 +225,7 @@ class TestWhatAnActionReturns:
 
     def test_a_port_left_out_of_the_dict_fails_the_firing(self, tmp_path):
         assert self.two_outputs(tmp_path / "both", lambda v: {"A": v, "B": v.upper()}) == ["k+K"]
-        with pytest.raises(NodeRuleBroken, match="^split.go returned no value for its port 'B'"):
+        with pytest.raises(NodeRuleBroken, match='^split.go returned no value for its port "B"'):
             self.two_outputs(tmp_path / "one", lambda v: {"A": v})
 
     @pytest.mark.parametrize("nothing", [None, {"A": "x", "B": None}, ("x", None)])
@@ -239,7 +240,7 @@ class TestWhatAnActionReturns:
     def test_a_tuple_of_another_length_and_a_stray_key_fail_the_firing(self, tmp_path):
         with pytest.raises(NodeRuleBroken, match="^split.go returned 3 values for its 2 ports"):
             self.two_outputs(tmp_path / "long", lambda v: (v, v, v))
-        with pytest.raises(NodeRuleBroken, match="^split.go returned a value for 'C', which is no"):
+        with pytest.raises(NodeRuleBroken, match='^split.go returned a value for "C", which is no'):
             self.two_outputs(tmp_path / "keys", lambda v: {"A": v, "B": v, "C": v})
 
     def test_a_method_named_action_without_its_return_type_sends_nothing(self, tmp_path):
@@ -279,7 +280,7 @@ class TestWhatAnActionReturns:
                     return [In]
 
     def test_one_firing_is_one_token_so_a_count_of_produces_is_one(self):
-        with pytest.raises(NodeRuleBroken, match="^Emit.go produces 2 on 'Out', and a firing"):
+        with pytest.raises(NodeRuleBroken, match='^Emit.go produces 2 on "Out", and a firing'):
 
             @task
             class Emit:
@@ -317,9 +318,18 @@ class TestWhatAnActionReturns:
         assert run(wf, {"In": "keep"}, out_dir=tmp_path / "a") == {"Out": ["keep"]}
         with pytest.raises(NodeRuleBroken) as refused:
             run(wf, {"In": "write"}, out_dir=tmp_path / "b")
-        first = str(refused.value.said).split(" A parameter")[0]
+        first = str(refused.value).split(" See line")[0]
         assert first == "prepare.run changed self.run_mode, a parameter of the node."
         assert f"{first} ..." in _authoring()
+
+        @workflow(inputs={"In": str}, outputs={"Out": str})
+        def from_the_body() -> None:
+            prepare = Prepare(run_mode="sim", paths=[])
+            prepare.run_mode = "hw"  # not caught either
+            connect("In", prepare.In)
+            connect(prepare.Out, "Out")
+
+        assert run(from_the_body, {"In": "keep"}, out_dir=tmp_path / "c") == {"Out": ["keep"]}
 
 
 class TestPorts:
@@ -353,11 +363,19 @@ class TestPorts:
             assert self.value(tmp_path / f"file{at}", File, path) is not None
         with pytest.raises(NodeRuleBroken) as refused:
             self.value(tmp_path / "text", int, "4")
-        first = str(refused.value.said).split(" Return what")[0]
+        first = str(refused.value).split(" See line")[0]
         assert f"(`{first} ...`)" in _authoring()
         for declared, value in [(File, 42), (int, True), (float, True), (list[int], "x")]:
             with pytest.raises(NodeRuleBroken, match="^count.Out takes "):
                 self.value(tmp_path / "wrong", declared, value)
+
+    def test_a_python_value_given_to_run_goes_in_as_it_is(self, tmp_path):
+        @workflow(inputs={"In": int}, outputs={"Out": object})
+        def wf() -> None:
+            connect("In", "Out")
+
+        for at, (given, goes_in) in enumerate([([1], [1]), (2.5, 2.5), ("4", 4)]):
+            assert run(wf, {"In": given}, out_dir=tmp_path / str(at)) == {"Out": [goes_in]}
 
     def test_a_key_names_a_port_of_the_node(self):
         @task
@@ -376,7 +394,7 @@ class TestPorts:
 
         with pytest.raises(NodeRuleBroken) as refused:
             _build_workflow_graph(wf._wfpy_workflow)
-        said = str(refused.value.said).replace("Count.add", "count.add")
+        said = re.sub(r"See line \d+ of \S+\.py\.", "See line 9 of flow.py.", str(refused.value))
         assert f"(`{said}`)" in _authoring()
 
     def test_a_task_with_ports_and_no_action_is_refused_as_a_node(self):
@@ -780,7 +798,7 @@ class TestGuards:
     def test_a_guard_returns_true_or_false(self, tmp_path):
         with pytest.raises(NodeRuleBroken) as refused:
             self.guarded(tmp_path / "list", lambda self, value: [value])
-        first = str(refused.value.said).split(" Write the test")[0]
+        first = str(refused.value).split(" See line")[0]
         assert f"(`{first} ...`)" in _authoring()
         assert self.guarded(tmp_path / "bool", lambda self, value: len([value]) > 0) == ["went"]
 
@@ -791,7 +809,7 @@ class TestGuards:
 
         with pytest.raises(NodeRuleBroken) as refused:
             self.guarded(tmp_path / "field", counts)
-        first = str(refused.value.said).split(" It may be")[0]
+        first = str(refused.value).split(" See line")[0]
         assert f"(`{first} ...`)" in _authoring()
         # Not caught: the list is the same one.
         assert self.guarded(tmp_path / "in", lambda self, v: self._seen.append(v) is None) == [
@@ -971,7 +989,7 @@ class TestSchedulesAndPriorities:
         assert self.tokens(cls, [1, 2, 3]) == (["went:1"], "raedy")
 
     def test_an_initial_state_with_no_transition_is_refused(self):
-        with pytest.raises(NodeRuleBroken, match="^Scheduled.Schedule starts in 'nowhere', which"):
+        with pytest.raises(NodeRuleBroken, match='^Scheduled.Schedule starts in "nowhere", which'):
             self.scheduled([("ready", "go", "ready")], first="nowhere")
 
     @pytest.mark.parametrize(
@@ -2453,7 +2471,7 @@ class TestAReplyIsOfTheTypesOfThePorts:
     ):
         asked = self.answers(monkeypatch, "about 42", "42")
         assert self.through(int, tmp_path / "mended") == [42]
-        assert "'Out' takes int, and your reply gave it the text 'about 42'" in asked[1]
+        assert '"Out" takes int, and your reply gave it the text "about 42"' in asked[1]
 
         asked = self.answers(monkeypatch, "about 42")
         with pytest.raises(NodeRuleBroken, match="Out takes int, and the agent gave it the text"):
@@ -2462,7 +2480,7 @@ class TestAReplyIsOfTheTypesOfThePorts:
 
     def test_a_port_of_a_persons_own_class_is_refused_before_the_run(self, tmp_path, monkeypatch):
         asked = self.answers(monkeypatch, "guilty")
-        with pytest.raises(NodeRuleBroken, match="no agent's reply can be.*declare dict"):
+        with pytest.raises(NodeRuleBroken, match="no agent's reply can be.*Declare dict"):
             self.through(Verdict, tmp_path)
         assert not asked
 

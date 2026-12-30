@@ -22,6 +22,19 @@ CODE = "action_key"
 #: the class states it (`in`, `out`, or anything else for none).
 PortRow = tuple[str, str, str]
 
+#: What is wrong, with no full stop, and what to do: `_node_rules` puts the
+#: line of the source between the two.
+Words = tuple[str, str]
+
+
+def quoted(value: Any) -> str:
+    """A name or a text as a message has it, in double quotes, as a workflow
+    is mostly written; anything else as Python writes it."""
+    if not isinstance(value, str):
+        return repr(value)
+    inside = "".join('\\"' if char == '"' else repr(char)[1:-1] for char in value)
+    return f'"{inside}"'
+
 
 def port_of_key(key: Any, side: str, ports: Iterable[PortRow]) -> str | None:
     """The attribute of the port a key of an action's ``consumes`` (``side``
@@ -69,10 +82,10 @@ def keys_by_name(keys: dict[str, int], side: str, ports: list[PortRow]) -> dict[
 
 def key_faults(
     action: str, keyword: str, keys: Any, ports: list[PortRow], written_in: str
-) -> list[str]:
+) -> list[Words]:
     """What is wrong with ``keys``, the ``keyword`` (``consumes``,
     ``produces``) of ``action`` (``Up.go``) as `keys_by_name` gives them, for
-    a node whose class has ``ports``, a sentence for each. ``written_in`` is
+    a node whose class has ``ports``, the words for each. ``written_in`` is
     the class whose body has the action, a base of the node's or itself."""
     if not isinstance(keys, dict):
         return []
@@ -80,23 +93,23 @@ def key_faults(
     names = {attr: name for attr, name, _direction in ports}
     owner = action.split(".", 1)[0]
     of = f" The action is written in {written_in}." if written_in != owner else ""
-    found: list[str] = []
+    found: list[Words] = []
     for key in keys:
         attr = port_of_key(key, side, ports)
         if attr is None:
-            text = _names_none(action, keyword, key, ports)
+            wrong, do = _names_none(action, keyword, key, ports)
         elif names[attr] != key:
-            text = (
-                f"{action}: {keyword} names the port {names[attr]!r} twice, as "
-                f"{names[attr]!r} and as {key!r}. Write it once."
-            )
+            name = quoted(names[attr])
+            twice = f"twice, as {name} and as {quoted(key)}"
+            wrong = f"{action}: {keyword} names the port {name} {twice}"
+            do = "Write it once."
         else:
             continue
-        found.append(text + of)
+        found.append((wrong, do + of))
     return found
 
 
-def _names_none(action: str, keyword: str, key: Any, ports: list[PortRow]) -> str:
+def _names_none(action: str, keyword: str, key: Any, ports: list[PortRow]) -> Words:
     side, kind, other = (
         ("in", "input", "output") if keyword == "consumes" else ("out", "output", "input")
     )
@@ -108,7 +121,7 @@ def _names_none(action: str, keyword: str, key: Any, ports: list[PortRow]) -> st
             if attr != name:
                 others.append(attr)
     could = [
-        repr(name) + (f" (or {' or '.join(map(repr, others))})" if others else "")
+        quoted(name) + (f" (or {' or '.join(map(quoted, others))})" if others else "")
         for name, others in words.items()
     ]
     if not could:
@@ -119,7 +132,7 @@ def _names_none(action: str, keyword: str, key: Any, ports: list[PortRow]) -> st
         hint = f"Its {kind} ports are {', '.join(could[:-1])} and {could[-1]}"
     named = any(key in port[:2] for port in ports)
     what = f"an {other} port of {owner}" if named else f"no port of {owner}"
-    return f"{action} {keyword} {key!r}, which is {what}. {hint}."
+    return f"{action} {keyword} {quoted(key)}, which is {what}", f"{hint}."
 
 
 def rows_of(ports: dict[str, Any]) -> list[PortRow]:

@@ -787,7 +787,9 @@ That holds for every failure of a generation's firing: what a model's host or
 an image server answered, and what wfpy itself refuses or meets in it, such as
 an input file that does not exist, a host with no table, or a disk that is
 full. A firing of a task, a tool or a conversing agent has its line and none of
-these.
+these; one that broke a rule of its node (docs/dataflow-concepts.md) has
+`location` beside its line, the place in the source: `file`, the whole path, and
+`line`.
 
 Each field is there only where wfpy knows it, so a reader asks for a field
 before it reads it. Every failure has `reason` and `model`.

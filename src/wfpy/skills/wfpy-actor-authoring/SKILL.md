@@ -33,7 +33,8 @@ parameter.
 A parameter keeps the value the node is made with: an action that writes one
 (`self.run_mode = "hw"`) fails the run (`prepare.run changed self.run_mode, a parameter of
 the node. ...`). Keep what changes in state. Not caught: a change inside the value
-(`self.paths.append(...)` on a list given as a parameter).
+(`self.paths.append(...)` on a list given as a parameter), or one the workflow's body makes
+once the node is there (`p.run_mode = "hw"`): give the value where the node is made.
 
 ## Actions: a returned dict is a port map
 
@@ -49,9 +50,9 @@ def prepare(self, kernel: str) -> dict:
 ```
 
 ```
-Error: prepare.prepare returned no value for its port 'Job': a dict is read as a map from
-port to value, and its keys are 'kernel' and 'name'. To send the dict itself, return
-{'Job': value} (/path/flow.py:12).
+Error: prepare.prepare returned a dict with no value for its port "Job". See line 12 of
+flow.py. wfpy reads a returned dict as {port: value}, and its keys are "kernel" and "name".
+To send the dict itself, return {"Job": value}.
 ```
 
 Three correct shapes:
@@ -147,10 +148,11 @@ class Ports:
   `run_out_dir()`, not `os.environ["WF_RUN_OUT_DIR"]`: the process's variable, which `run()`
   still sets, names only the run started last when two runs are at once in one process.
 - **A value is of the type its port declares**, or the firing fails: text on a `Port[int]`
-  (`count.Out takes int, and was given the text '4'. ...`), a number on a `Port[File]`.
+  (`count.Out takes int, and was given the text "4". ...`), a number on a `Port[File]`.
   A `File` port takes a `File`, a `Path` or a path as text, and the file need not be there.
   An `int` is a `float` too; a `bool` is no number. A list is held to be a list, and its
-  items are not looked at. `Port[object]` and `Port[Any]` take anything.
+  items are not looked at. `Port[object]` and `Port[Any]` take anything. Not checked: a
+  Python value given to `run(inputs=...)`, which goes in as it is unless it is text.
 - An output port **broadcasts**: wiring it to three consumers gives each its own copy of
   the token. An input port does **not** fan in; see `wfpy-graph-composition`.
 - One firing emits exactly **one** token per output port, so a count in `produces` is 1:
@@ -158,9 +160,9 @@ class Ports:
   firing, or send them as one list. A count in `consumes` is 1 or more; an action that
   reads no port has `consumes={}`.
 - **A key of `consumes`, `produces` or a returned dict names a port of the node.** One that
-  names none is an error (`count.add consumes 'Inn', which is no port of Count. Its input
-  port is 'In'.`). A base class may name ports that only its subclasses declare: it is the
-  node that is held to its keys.
+  names none is an error (`Count.add consumes "Inn", which is no port of Count. See line 9
+  of flow.py. Its input port is "In".`). A base class may name ports that only its
+  subclasses declare: it is the node that is held to its keys.
 - A `@task` with ports needs an action. One with none is refused as its node joins the
   workflow, not at its class, since a base may leave its action to a subclass.
 

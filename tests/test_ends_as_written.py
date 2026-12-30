@@ -789,22 +789,22 @@ def _refused(path: str) -> NodeRuleBroken:
     [
         (
             '{"Nope": 1, "B": 1}',
-            "Shown.go consumes 'Nope', which is no port of Shown. "
-            "Its input ports are 'X' (or 'A') and 'B'.",
+            'Shown.go consumes "Nope", which is no port of Shown.{see} '
+            'Its input ports are "X" (or "A") and "B".',
         ),
         (
             '{"D": 1}',
-            "Shown.go consumes 'D', which is an output port of Shown. "
-            "Its input ports are 'X' (or 'A') and 'B'.",
+            'Shown.go consumes "D", which is an output port of Shown.{see} '
+            'Its input ports are "X" (or "A") and "B".',
         ),
         (
             '{"C": 1}',
-            "Shown.go consumes 'C', which is an output port of Shown. "
-            "Its input ports are 'X' (or 'A') and 'B'.",
+            'Shown.go consumes "C", which is an output port of Shown.{see} '
+            'Its input ports are "X" (or "A") and "B".',
         ),
         (
             '{"A": 1, "X": 1}',
-            "Shown.go: consumes names the port 'X' twice, as 'X' and as 'A'. "
+            'Shown.go: consumes names the port "X" twice, as "X" and as "A".{see} '
             "Write it once.",
         ),
     ],
@@ -817,6 +817,7 @@ def test_a_node_whose_action_reads_no_port_of_its_is_refused(
     the class alone, which is made, nothing is said."""
     path = _file(tmp_path, _keys(consumes=consumes))
     line = _line_of(path, "@action(consumes={", last=True)
+    words = words.replace("{see}", f" See line {line} of {Path(path).name}.")
     with warnings.catch_warnings():
         warnings.simplefilter("error")
         _load_module(path)
@@ -875,8 +876,10 @@ def test_an_action_of_a_base_may_name_the_ports_of_a_subclass(tmp_path: Path) ->
 
     # The base itself, as a node, reads a port it does not have.
     path = _file(tmp_path, BASE.replace("MADE", "Base"))
+    line = _line_of(path, 'produces={"Named": 1}')
+    see = f" See line {line} of {Path(path).name}."
     words = (
-        "Base.go consumes 'In', which is no port of Base. "
+        f'Base.go consumes "In", which is no port of Base.{see} '
         "Base has no input port: declare one in its class Ports."
     )
     assert words in [fault.said for fault in _refused(path).faults]
@@ -885,7 +888,7 @@ def test_an_action_of_a_base_may_name_the_ports_of_a_subclass(tmp_path: Path) ->
     # Its keys, held to the ports of a subclass that has others.
     path = _file(tmp_path, BASE.replace("MADE", "Kid").replace("        In = ", "        Text = "))
     words = (
-        "Kid.go consumes 'In', which is no port of Kid. Its input port is 'Text'. "
+        f'Kid.go consumes "In", which is no port of Kid.{see} Its input port is "Text". '
         "The action is written in Base."
     )
     refused = _refused(path)
@@ -978,17 +981,18 @@ def flow():
     [
         (
             RESETS,
-            "Count.reset consumes 'Reset', which is no port of Count. Its input port is 'In'. "
+            'Count.reset consumes "Reset", which is no port of Count.{see} Its input port is "In". '
             "The action is written in Resets.",
         ),
         (
             FEWER,
-            "OnlyA.two consumes 'B', which is no port of OnlyA. Its input port is 'A'. "
+            'OnlyA.two consumes "B", which is no port of OnlyA.{see} Its input port is "A". '
             "The action is written in Merge.",
         ),
         (
             FED_BACK,
-            "Loop.go consumes 'State', which is an output port of Loop. Its input port is 'In'.",
+            'Loop.go consumes "State", which is an output port of Loop.{see} '
+            'Its input port is "In".',
         ),
     ],
     ids=["a mixin", "fewer ports than its base", "fed through an output"],
@@ -998,7 +1002,10 @@ def test_a_node_with_an_action_for_a_port_it_does_not_have_is_refused(
 ) -> None:
     """Though its other actions could fire, and whatever is connected."""
     path = _file(tmp_path, body)
-    assert _refused(path).said == words
+    refused = _refused(path)
+    assert refused.at is not None and refused.at[0] == path
+    words = words.replace("{see}", f" See line {refused.at[1]} of {Path(path).name}.")
+    assert refused.said == words
     assert [m for m, _line in _said_of_keys(_sidecar(path), "metadata", "c")] == [words]
 
 
@@ -1014,7 +1021,7 @@ def flow():
 def test_a_node_of_a_nested_workflow_is_held_to_its_keys(tmp_path: Path) -> None:
     child = _keys(consumes='{"Nope": 1}').replace("def flow():", "def child():")
     path = _file(tmp_path, child + PARENT)
-    with pytest.raises(NodeRuleBroken, match="^Shown.go consumes 'Nope', which is no port of"):
+    with pytest.raises(NodeRuleBroken, match='^Shown.go consumes "Nope", which is no port of'):
         _run(path, Go="x")
 
 
@@ -1208,12 +1215,12 @@ def test_a_node_that_runs_no_action_is_not_held_to_its_keys(tmp_path: Path) -> N
     [
         (
             '{"Nope": 1, "D": 1}',
-            "Shown.go produces 'Nope', which is no port of Shown. "
-            "Its output ports are 'Y' (or 'C') and 'D'.",
+            'Shown.go produces "Nope", which is no port of Shown.{see} '
+            'Its output ports are "Y" (or "C") and "D".',
         ),
         (
             '{"C": 1, "Y": 1}',
-            "Shown.go: produces names the port 'Y' twice, as 'Y' and as 'C'. Write it once.",
+            'Shown.go: produces names the port "Y" twice, as "Y" and as "C".{see} Write it once.',
         ),
     ],
 )
@@ -1221,7 +1228,8 @@ def test_a_key_of_produces_that_names_no_output_is_refused(
     tmp_path: Path, produces: str, words: str
 ) -> None:
     path = _file(tmp_path, _keys(produces=produces))
-    said = [(words, _line_of(path, "@action(consumes={", last=True))]
+    line = _line_of(path, "@action(consumes={", last=True)
+    said = [(words.replace("{see}", f" See line {line} of {Path(path).name}."), line)]
     assert [(f.said, f.at[1]) for f in _refused(path).faults if f.at] == said
     assert _said_of_keys(_static(path), "meta") == said
     assert _said_of_keys(_sidecar(path), "metadata") == said

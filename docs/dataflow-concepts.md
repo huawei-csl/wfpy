@@ -82,7 +82,8 @@ fails: text on a `Port[int]`, a number on a `Port[File]`. An `int` may go where
 a `float` is asked, and a `bool` is no number. A `File` port takes a `File`, a
 `Path` or a path as text. A list is held to be a list; its items are not looked
 at. `Port[object]` and `Port[Any]` take anything, and a type wfpy cannot read is
-not checked.
+not checked. Nor is a Python value given to `run(inputs=...)`: it goes in as it
+is, unless it is text, which is read by the type the workflow declares.
 
 State the direction of every port: `direction="in"` or `direction="out"`. A
 port declared without one (`Port[int]()`, which is `direction="inout"`) is
@@ -185,8 +186,10 @@ A consequence worth remembering: giving a field a default makes it *state*, so a
 "parameter with a default" is not expressible — parameters are required.
 
 A parameter stays as it was given: an action that writes one (`self.step = 3`)
-fails the run. Keep what changes in a state field. A change inside a value
-(`self.steps.append(3)`, on a list given as a parameter) is not caught.
+fails the run. Keep what changes in a state field. What is not caught is a change
+inside a value (`self.steps.append(3)`, on a list given as a parameter), and a
+parameter written from the workflow's body (`acc.step = 3`): give the value where
+the node is made.
 
 ## Action selection
 

@@ -3483,7 +3483,8 @@ def _reply_refused(
     where = f"{node_name(actor, plan)}.{exc.port}"
     if transport == MOCK_TRANSPORT:
         names = [name_in(word, actor.meta.output_ports) for word in agent_spec.mock_outputs or {}]
-        return mock_refused(where, exc.port, exc.form, exc.value, exc.port in names)
+        given_there = exc.port in names
+        return mock_refused(where, exc.port, exc.form, exc.value, given_there, actor.meta.cls)
     value = exc.value
     if isinstance(value, str):
         # The model's text: no secret of the agent's environment is shown.
@@ -3491,7 +3492,8 @@ def _reply_refused(
         given = wf_env if isinstance(wf_env, dict) else {}
         secrets = secret_values({**_run_folder.environ(), **given}, given)
         value = AgentText(secrets).masked(value)
-    return reply_refused(where, exc.form, value, note, AGENT_MAX_OUTPUT_REPAIR_ATTEMPTS)
+    asked = AGENT_MAX_OUTPUT_REPAIR_ATTEMPTS
+    return reply_refused(where, exc.form, value, note, asked, actor.meta.cls)
 
 
 def _agent_files_dir(plan: FifoPlan, out_dir: Path) -> Path:

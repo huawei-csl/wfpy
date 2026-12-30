@@ -9,6 +9,7 @@ has a right class beside it that nothing is said of.
 
 from __future__ import annotations
 
+import ast
 import json
 import os
 import subprocess
@@ -22,9 +23,11 @@ import pytest
 
 import wfpy
 from wfpy import Port, action, agent, connect, guard, run, task, workflow
+from wfpy._action_keys import quoted
 from wfpy._agent_io_runtime import _build_agent_runtime_instruction
 from wfpy._mock_agent_runtime import build_mock_outputs
-from wfpy._node_rules import NodeRuleBroken, says_nothing, shown
+from wfpy._node_rules import NodeRuleBroken, says_nothing, see, shown
+from wfpy._run_event_stream import RunEventStream
 from wfpy._static_plan import static_graph_document
 from wfpy._validation_runtime import told_to_the_person
 from wfpy.cli import _load_module
@@ -126,6 +129,11 @@ def _said(graph: dict[str, Any], notes: str, node: str = "n") -> list[tuple[str,
     ]
 
 
+def _words(words: str, line: int, file: str = "flow.py") -> str:
+    """The words of a table: `{see}` is where the line of the source is said."""
+    return words.replace("{see}", f" See line {line} of {file}.")
+
+
 # --- what the source shows ----------------------------------------------------
 
 SHOWN_BY_THE_SOURCE: dict[str, tuple[str, str, str]] = {
@@ -135,8 +143,8 @@ SHOWN_BY_THE_SOURCE: dict[str, tuple[str, str, str]] = {
             '    @action(consumes={"In": 1})\n    def go(self, x: str) -> str:\n        return x\n'
         ),
         '@action(consumes={"In": 1})',
-        "N.go returns a value, and sends on no port. "
-        'Write what it sends, @action(consumes={"In": 1}, produces={"Out": 1}), or return nothing',
+        "N.go returns a value, and sends on no port.{see} "
+        'Write what it sends, @action(consumes={"In": 1}, produces={"Out": 1}), or return nothing.',
     ),
     "a value and produces of none": (
         _task(
@@ -144,8 +152,8 @@ SHOWN_BY_THE_SOURCE: dict[str, tuple[str, str, str]] = {
             "    def go(self, x):\n        return [x]\n"
         ),
         "@action(",
-        "N.go returns a value, and sends on no port. "
-        'Write what it sends, @action(consumes={"In": 1}, produces={"Out": 1}), or return nothing',
+        "N.go returns a value, and sends on no port.{see} "
+        'Write what it sends, @action(consumes={"In": 1}, produces={"Out": 1}), or return nothing.',
     ),
     "a value of one of two bare actions": (
         _task(
@@ -153,15 +161,15 @@ SHOWN_BY_THE_SOURCE: dict[str, tuple[str, str, str]] = {
             "    @action(consumes={'In': 1})\n    def rest(self, x): pass\n"
         ),
         "@action  # one",
-        "N.go returns a value, and sends on no port. "
-        'Write what it sends, @action(produces={"Out": 1}), or return nothing',
+        "N.go returns a value, and sends on no port.{see} "
+        'Write what it sends, @action(produces={"Out": 1}), or return nothing.',
     ),
     "a value of a method that says no type": (
         _task('    def action(self, x):\n        return f"{x}!"\n'),
         "def action(",
-        "N.action returns a value, and sends on no port. It says no return type, so wfpy takes "
-        "it to send nothing. Write the type it returns (-> int), or what it sends: "
-        '@action(consumes={"In": 1}, produces={"Out": 1})',
+        "N.action returns a value, and sends on no port.{see} It says no return type, so wfpy "
+        "takes it to send nothing. Write the type (-> int), or "
+        '@action(consumes={"In": 1}, produces={"Out": 1}).',
     ),
     "a value of a node with no output": (
         _task(
@@ -169,8 +177,8 @@ SHOWN_BY_THE_SOURCE: dict[str, tuple[str, str, str]] = {
             IN_OUT.replace('        Out = Port[object](direction="out")\n', ""),
         ),
         "def action(",
-        "N.action returns a value, and sends on no port. "
-        "N has no output port: declare one in its class Ports, or return nothing",
+        "N.action returns a value, and sends on no port.{see} "
+        "N has no output port. Declare one in its class Ports, or return nothing.",
     ),
     # a count (12, 21)
     "it reads none of a port": (
@@ -178,26 +186,26 @@ SHOWN_BY_THE_SOURCE: dict[str, tuple[str, str, str]] = {
             '    @action(consumes={"In": 0}, produces={"Out": 1})\n    def go(self): return "x"\n'
         ),
         "@action(",
-        "N.go consumes 0 of 'In', and a count is a whole number from 1. Write how many tokens "
-        "one firing reads. An action that reads no port has consumes={}",
+        'N.go consumes 0 of "In", and a count is a whole number from 1.{see} Write how many '
+        "tokens one firing reads. An action that reads no port has consumes={}.",
     ),
     "it reads half of one": (
         _task('    @action(consumes={"In": 1.5})\n    def go(self, x): pass\n'),
         "@action(",
-        "N.go consumes 1.5 of 'In', and a count is a whole number from 1. Write how many tokens "
-        "one firing reads. An action that reads no port has consumes={}",
+        'N.go consumes 1.5 of "In", and a count is a whole number from 1.{see} Write how many '
+        "tokens one firing reads. An action that reads no port has consumes={}.",
     ),
     "it reads True of one": (
         _task('    @action(consumes={"In": True})\n    def go(self, x): pass\n'),
         "@action(",
-        "N.go consumes True of 'In', and a count is a whole number from 1. Write how many tokens "
-        "one firing reads. An action that reads no port has consumes={}",
+        'N.go consumes True of "In", and a count is a whole number from 1.{see} Write how many '
+        "tokens one firing reads. An action that reads no port has consumes={}.",
     ),
     "it reads a list of ports": (
         _task('    @action(consumes=["In"], produces={"Out": 1})\n    def go(self, x): return x\n'),
         "@action(",
-        "N.go: consumes is a list, and takes a dict of ports and counts. "
-        'Write consumes={"Port": 1}',
+        "N.go: consumes is a list, and takes a dict of ports and counts.{see} "
+        'Write consumes={"Port": 1}.',
     ),
     "it sends two on a port": (
         _task(
@@ -205,16 +213,16 @@ SHOWN_BY_THE_SOURCE: dict[str, tuple[str, str, str]] = {
             "    def go(self, x): return [x, x]\n"
         ),
         "@action(",
-        "N.go produces 2 on 'Out', and a firing sends one value on a port. Write 1. To send "
-        "several values, send one at each firing, or send them as one list",
+        'N.go produces 2 on "Out", and a firing sends one value on a port.{see} Write 1. To send '
+        "several values, send one at each firing, or send them as one list.",
     ),
     "it sends none on a port": (
         _task(
             '    @action(consumes={"In": 1}, produces={"Out": 0})\n    def go(self, x): return x\n'
         ),
         "@action(",
-        "N.go produces 0 on 'Out', and a firing sends one value on a port. Write 1. To send "
-        "several values, send one at each firing, or send them as one list",
+        'N.go produces 0 on "Out", and a firing sends one value on a port.{see} Write 1. To send '
+        "several values, send one at each firing, or send them as one list.",
     ),
     # a schedule (11)
     "it starts in no state": (
@@ -223,22 +231,22 @@ SHOWN_BY_THE_SOURCE: dict[str, tuple[str, str, str]] = {
             '        initial = "redy"\n        transitions = [("ready", "go", "ready")]\n'
         ),
         "class N:",
-        "N.Schedule starts in 'redy', which no transition starts from, so N would never fire. "
-        "Its transitions start from 'ready': write it as initial",
+        'N.Schedule starts in "redy", which no transition starts from.{see} N would never fire. '
+        'Its transitions start from "ready": write it as initial.',
     ),
     # a viewer (16)
     "a viewer that sends": (
         _task("", decorator="@viewer"),
         "class N:",
-        'N is a @viewer, which has no output port, and declares Out. Declare it with direction="in"'
-        " to be sent what is shown, or make what sends a value a @task",
+        "N is a @viewer, and declares an output port, Out.{see} A viewer sends nothing. Write "
+        'direction="in", or make N a @task.',
     ),
     # no action (17)
     "no action": (
         _task("    def go(self, x):\n        return x\n"),
         "class N:",
-        "N has ports and no action, so it would never fire. Write "
-        '@action(consumes={"In": 1}, produces={"Out": 1}) on the method that does its work',
+        "N has ports and no action, so it would never fire.{see} Write "
+        '@action(consumes={"In": 1}, produces={"Out": 1}) on the method that does its work.',
     ),
     "no action, beside values": (
         _task(
@@ -246,14 +254,14 @@ SHOWN_BY_THE_SOURCE: dict[str, tuple[str, str, str]] = {
             "    @staticmethod\n    def go(x):\n        return x\n"
         ),
         "class N:",
-        "N has ports and no action, so it would never fire. Write "
-        '@action(consumes={"In": 1}, produces={"Out": 1}) on the method that does its work',
+        "N has ports and no action, so it would never fire.{see} Write "
+        '@action(consumes={"In": 1}, produces={"Out": 1}) on the method that does its work.',
     ),
     "a design with no action": (
         _task("    pass\n", decorator='@streamblocks(facade="design")'),
         "class N:",
-        "N has ports and no action, so it would never fire. Write "
-        '@action(consumes={"In": 1}, produces={"Out": 1}) on the method that does its work',
+        "N has ports and no action, so it would never fire.{see} Write "
+        '@action(consumes={"In": 1}, produces={"Out": 1}) on the method that does its work.',
     ),
     # a key (20)
     "it reads no port of its": (
@@ -261,14 +269,14 @@ SHOWN_BY_THE_SOURCE: dict[str, tuple[str, str, str]] = {
             '    @action(consumes={"Inn": 1}, produces={"Out": 1})\n    def go(self, x): return x\n'
         ),
         "@action(",
-        "N.go consumes 'Inn', which is no port of N. Its input port is 'In'",
+        'N.go consumes "Inn", which is no port of N.{see} Its input port is "In".',
     ),
     "it sends on no port of its": (
         _task(
             '    @action(consumes={"In": 1}, produces={"Outt": 1})\n    def go(self, x): return x\n'
         ),
         "@action(",
-        "N.go produces 'Outt', which is no port of N. Its output port is 'Out'",
+        'N.go produces "Outt", which is no port of N.{see} Its output port is "Out".',
     ),
     # an agent's port that no reply fills
     "an agent's port of a class": (
@@ -279,8 +287,8 @@ SHOWN_BY_THE_SOURCE: dict[str, tuple[str, str, str]] = {
             '@agent(prompt="Write.")',
         ),
         "class N:",
-        "N.Out takes Article, which no agent's reply can be. A reply is text or JSON: "
-        "declare dict, and build the Article in a task",
+        "N.Out takes Article, which no agent's reply can be.{see} A reply is text or "
+        "JSON. Declare dict, and build the Article in a task.",
     ),
 }
 
@@ -293,9 +301,8 @@ def test_what_the_source_shows_is_refused_and_drawn(tmp_path: Path, row: str) ->
     path = _file(tmp_path, body)
     at = _line_of(path, line)
     refusal = _refused(path)
-    assert refusal.said.rstrip(".") == words
+    assert str(refusal) == told_to_the_person(refusal) == refusal.said == _words(words, at)
     assert refusal.at == (str(path), at)
-    assert str(refusal) == told_to_the_person(refusal) == f"{words} ({path}:{at})."
     assert not (tmp_path / "out").exists(), "refused before the run's folder is made"
     for graph, notes in _drawings(path):
         assert _said(graph, notes) == [("error", refusal.said, at)]
@@ -490,26 +497,27 @@ def test_a_drawing_leaves_a_generation_s_port_to_its_own_refusal(tmp_path: Path)
         assert _said(graph, notes) == []
 
 
-def test_every_fault_of_a_class_is_said_and_the_first_place(tmp_path: Path) -> None:
+def test_every_fault_of_a_class_is_drawn_and_a_run_says_the_first(tmp_path: Path) -> None:
     body = _task(
         '    @action(consumes={"In": 0}, produces={"Out": 3})\n    def go(self): return 1\n'
     )
     path = _file(tmp_path, body)
     refusal = _refused(path)
     first, second = refusal.faults
-    assert first.said.startswith("N.go consumes 0 of 'In'")
-    assert second.said.startswith("N.go produces 3 on 'Out'")
-    assert refusal.said == f"{first.said} {second.said}"
+    assert first.said.startswith('N.go consumes 0 of "In"')
+    assert second.said.startswith('N.go produces 3 on "Out"')
+    assert str(refusal) == first.said
     for graph, notes in _drawings(path):
         assert [m for _s, m, _l in _said(graph, notes)] == [first.said, second.said]
 
 
 def test_a_class_of_two_nodes_is_one_error_of_the_graph(tmp_path: Path) -> None:
-    body, _line, words = SHOWN_BY_THE_SOURCE["it reads no port of its"]
+    body, line, words = SHOWN_BY_THE_SOURCE["it reads no port of its"]
     path = _file(tmp_path, body, FLOW + '    m = N()\n    connect("In", m.In)\n')
+    words = _words(words, _line_of(path, line))
     for graph, notes in _drawings(path):
-        assert [m for _s, m, _l in _said(graph, notes, "m")] == [f"{words}."]
-        assert len([e for e in graph["errors"] if e["message"] == f"{words}."]) == 1
+        assert [m for _s, m, _l in _said(graph, notes, "m")] == [words]
+        assert len([e for e in graph["errors"] if e["message"] == words]) == 1
 
 
 NOT_READ = {
@@ -543,9 +551,10 @@ def test_a_run_draws_a_refused_node_with_the_error_on_it(tmp_path: Path) -> None
     assert done.returncode == 0, done.stderr
     document = json.loads(done.stdout)
     graph = dict(document["graph"], errors=document["errors"])
-    assert _said(graph, "meta") == [("error", f"{words}.", _line_of(path, line))]
-    assert [(e["message"], e["line"]) for e in graph["errors"]] == [
-        (f"{words}.", _line_of(path, line))
+    at = _line_of(path, line)
+    assert _said(graph, "meta") == [("error", _words(words, at), at)]
+    assert [(e["message"], e["file"], e["line"]) for e in graph["errors"]] == [
+        (_words(words, at), str(path), at)
     ]
     assert len(graph["edges"]) == 2
 
@@ -557,68 +566,69 @@ def test_a_run_draws_each_fault_of_a_class_as_one_error(tmp_path: Path) -> None:
     path = _file(tmp_path, body)
     done = _wfpy("plan", str(path), "--format", "graph", "--best-effort", cwd=tmp_path)
     assert done.returncode == 0, done.stderr
+    see = f"See line {_line_of(path, '@action(')} of flow.py."
     assert [e["message"] for e in json.loads(done.stdout)["errors"]] == [
-        "N.go consumes 'Inn', which is no port of N. Its input port is 'In'.",
-        "N.go produces 'Outt', which is no port of N. Its output port is 'Out'.",
+        f'N.go consumes "Inn", which is no port of N. {see} Its input port is "In".',
+        f'N.go produces "Outt", which is no port of N. {see} Its output port is "Out".',
     ]
 
 
 # --- a firing -------------------------------------------------------------------
 
-NO_GUARD = (
-    " A firing sends a value on each port of its produces. Where there may be none, give the "
-    "action a guard that says when there is one, or write one action for each case"
+NO_VALUE = (
+    "{see} A firing sends on every port it produces. Where there may be no value, add a @guard, "
+    "or write one action for each case."
 )
 
 AT_A_FIRING: dict[str, tuple[str, str]] = {
     # no value for a port (7)
     "nothing for the one port": (
         _task(f"{ONE}    def go(self, x):\n        return None\n"),
-        "n.go returned nothing for its port 'Out'. A firing sends a value on each port it "
-        "produces. To send some values and then stop, give the action a guard that says when "
-        "there is one more, or make a node that sends one file a @source",
+        'n.go returned nothing for its port "Out".{see} A firing sends on every port it produces. '
+        "If there is no more to send, stop it with a @guard, or use @source to send one file.",
     ),
     "nothing for two ports": (
         _task(f"{BOTH}    def go(self, x):\n        pass\n", TWO_OUT),
-        "n.go returned nothing for its ports 'Out' and 'Err'." + NO_GUARD,
+        'n.go returned nothing for its ports "Out" and "Err".' + NO_VALUE,
     ),
     "a dict with a port left out": (
         _task(f'{BOTH}    def go(self, x):\n        return {{"Out": x}}\n', TWO_OUT),
-        "n.go returned no value for its port 'Err'." + NO_GUARD,
+        'n.go returned no value for its port "Err".' + NO_VALUE,
     ),
     "a dict with None for a port": (
         _task(f'{BOTH}    def go(self, x):\n        return {{"Out": x, "Err": None}}\n', TWO_OUT),
-        "n.go returned None for its port 'Err', and None is never sent." + NO_GUARD,
+        'n.go returned None for its port "Err", and None is never sent.' + NO_VALUE,
     ),
     "a tuple with None for a port": (
         _task(f"{BOTH}    def go(self, x):\n        return x, None\n", TWO_OUT),
-        "n.go returned None for its port 'Err', and None is never sent." + NO_GUARD,
+        'n.go returned None for its port "Err", and None is never sent.' + NO_VALUE,
     ),
     "a tuple too short": (
         _task(f"{BOTH}    def go(self, x):\n        return (x,)\n", TWO_OUT),
-        "n.go returned 1 value for its 2 ports 'Out' and 'Err'. "
-        "Return one for each, in that order, or a dict keyed by port",
+        'n.go returned 1 value for its 2 ports "Out" and "Err".{see} '
+        "Return one for each, in that order, or a dict keyed by port.",
     ),
     "a list too long": (
         _task(f"{BOTH}    def go(self, x):\n        return [x, x, x]\n", TWO_OUT),
-        "n.go returned 3 values for its 2 ports 'Out' and 'Err'. "
-        "Return one for each, in that order, or a dict keyed by port",
+        'n.go returned 3 values for its 2 ports "Out" and "Err".{see} '
+        "Return one for each, in that order, or a dict keyed by port.",
     ),
     # a value for no port (8, 20)
     "a value, by a name, and no produces": (
         _task('    @action(consumes={"In": 1})\n    def go(self, x):\n        return x\n'),
-        "n.go returns a value, and sends on no port. "
-        'Write what it sends, @action(consumes={"In": 1}, produces={"Out": 1}), or return nothing',
+        "n.go returns a value, and sends on no port.{see} "
+        'Write what it sends, @action(consumes={"In": 1}, produces={"Out": 1}), or return nothing.',
     ),
     "a key that is no port it sends on": (
         _task(f'{ONE}    def go(self, x):\n        return {{"Out": x, "Note": x}}\n'),
-        "n.go returned a value for 'Note', which is no port it sends on. A dict is read as a map "
-        "from port to value, and it sends on 'Out'. To send a dict, return {'Out': value}",
+        'n.go returned a value for "Note", which is no port it sends on.{see} wfpy reads a '
+        'returned dict as {port: value}, and this action sends on "Out". To send a dict, return '
+        '{"Out": value}.',
     ),
     "a dict for a port of dicts": (
         _task(f'{ONE}    def go(self, x):\n        return {{"title": x}}\n'),
-        "n.go returned no value for its port 'Out': a dict is read as a map from port to value, "
-        "and its keys are 'title'. To send the dict itself, return {'Out': value}",
+        'n.go returned a dict with no value for its port "Out".{see} wfpy reads a returned dict as '
+        '{port: value}, and its keys are "title". To send the dict itself, return {"Out": value}.',
     ),
     # a value of another type (19)
     "a text for a number": (
@@ -626,32 +636,32 @@ AT_A_FIRING: dict[str, tuple[str, str]] = {
             f"{ONE}    def go(self, x):\n        return x\n",
             IN_OUT.replace("Out = Port[object]", "Out = Port[int]"),
         ),  # fmt: skip
-        "n.Out takes int, and was given the text 'x'. Return what the port takes from n.go, or "
-        "declare the port of the type it sends",
+        'n.Out takes int, and was given the text "x".{see} Return a value of that type, or declare '
+        "the port of the type n.go sends.",
     ),
     "a number for a file": (
         _task(
             f"{ONE}    def go(self, x):\n        return 42\n",
             IN_OUT.replace("Out = Port[object]", "Out = Port[File]"),
         ),  # fmt: skip
-        "n.Out takes File, and was given 42. Return what the port takes from n.go, or "
-        "declare the port of the type it sends",
+        "n.Out takes File, and was given 42.{see} Return a value of that type, or declare the "
+        "port of the type n.go sends.",
     ),
     "a bool for a number": (
         _task(
             f"{ONE}    def go(self, x):\n        return True\n",
             IN_OUT.replace("Out = Port[object]", "Out = Port[float]"),
         ),  # fmt: skip
-        "n.Out takes float, and was given True. Return what the port takes from n.go, or "
-        "declare the port of the type it sends",
+        "n.Out takes float, and was given True.{see} Return a value of that type, or declare the "
+        "port of the type n.go sends.",
     ),
     # a parameter (15)
     "a parameter written": (
         "@task\nclass N:\n    k: int\n\n"
         + IN_OUT
         + f"{ONE}    def go(self, x):\n        self.k += 1\n        return x\n",
-        "n.go changed self.k, a parameter of the node. A parameter keeps the value the node is "
-        "made with. Keep what changes in a field with a default (count: int = 0)",
+        "n.go changed self.k, a parameter of the node.{see} A parameter keeps the value the node "
+        "is made with. Keep what changes in a field with a default: count: int = 0.",
     ),
 }
 
@@ -661,14 +671,44 @@ def test_a_firing_that_breaks_a_rule_fails_and_did_not_happen(tmp_path: Path, ro
     body, words = AT_A_FIRING[row]
     path = _file(tmp_path, body, FLOW.replace("N()", "N(k=3)") if "k: int" in body else FLOW)
     refusal = _refused(path)
-    assert refusal.said.rstrip(".") == words
-    assert refusal.at == (str(path), _line_of(path, "@action("))
+    at = _line_of(path, "@action(")
+    assert str(refusal) == refusal.said == _words(words, at)
+    assert refusal.at == (str(path), at)
     # Its token is given back, and the journal has no firing.
     (checkpoint,) = (tmp_path / "out").rglob("run.wf-checkpoint.json")
     queues = json.loads(checkpoint.read_text())["plan"]["queues"]
     assert [queue["id"] for queue in queues if queue["tokens"]] == ["WF.In-->n.In"], queues
     (journal,) = (tmp_path / "out").rglob("run.wf-journal.jsonl")
     assert len(journal.read_text().splitlines()) == 1, "its header alone"
+
+
+def test_the_record_and_the_event_keep_the_whole_place(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The line a person reads has the file's name alone."""
+    seen: list[dict[str, Any]] = []
+    publish = RunEventStream.publish
+
+    def kept(self: RunEventStream, event: dict[str, Any]) -> None:
+        seen.append(event)
+        publish(self, event)
+
+    monkeypatch.setattr(RunEventStream, "publish", kept)
+    body, _words_of_it = AT_A_FIRING["nothing for the one port"]
+    path = _file(tmp_path, body)
+    refusal = _refused(path)
+    where = {"file": str(path), "line": _line_of(path, "@action(")}
+    (record,) = (tmp_path / "out").rglob("run.wf-run.json")
+    error = json.loads(record.read_text())["error"]
+    assert (error["message"], error["location"]) == (str(refusal), where)
+    (failed,) = error["firingsFailedOrStopped"]
+    assert (failed["error"], failed["location"]) == (str(refusal), where)
+
+    with pytest.raises(NodeRuleBroken) as caught:
+        run(_of_an_agent("mock", int, {"Out": "x"}), {"In": "x"}, out_dir=tmp_path / "agent")
+    (end,) = [event for event in seen if event.get("type") == "agent.message.end"]
+    assert end["error"] == str(caught.value)
+    assert end["location"] == {"file": __file__, "line": RATER}
 
 
 GUARDED = """    seen: int = 0
@@ -694,39 +734,39 @@ GUARDS = {
     # what it returns (14)
     "a text": (
         "'no'",
-        "The guard of n.go returned the text 'no', not True or False. "
-        'Write the test out (len(items) > 0, name != "", found is not None)',
+        'The guard of n.go returned the text "no", not True or False.{see} '
+        'Write the test out: len(items) > 0, name != "", found is not None.',
     ),
     "None": (
         "None",
-        "The guard of n.go returned None, not True or False. "
-        'Write the test out (len(items) > 0, name != "", found is not None)',
+        "The guard of n.go returned None, not True or False.{see} "
+        'Write the test out: len(items) > 0, name != "", found is not None.',
     ),
     "a number": (
         "1",
-        "The guard of n.go returned 1, not True or False. "
-        'Write the test out (len(items) > 0, name != "", found is not None)',
+        "The guard of n.go returned 1, not True or False.{see} "
+        'Write the test out: len(items) > 0, name != "", found is not None.',
     ),
     "a list": (
         "[x]",
-        "The guard of n.go returned a list, not True or False. "
-        'Write the test out (len(items) > 0, name != "", found is not None)',
+        "The guard of n.go returned a list, not True or False.{see} "
+        'Write the test out: len(items) > 0, name != "", found is not None.',
     ),
     "a method not called": (
         "x.isupper",
-        "The guard of n.go returned the function isupper, not called, not True or False. "
-        'Write the test out (len(items) > 0, name != "", found is not None)',
+        "The guard of n.go returned the function isupper, not called, not True or False.{see} "
+        'Write the test out: len(items) > 0, name != "", found is not None.',
     ),
     # what it changes (13)
     "a field": (
         "self.look(x)",
-        "The guard of n.go changed self.seen, and a guard changes nothing. "
-        "It may be asked many times for one firing: make the change in the action",
+        "The guard of n.go changed self.seen, and a guard changes nothing.{see} "
+        "It may be asked many times for one firing. Make the change in the action.",
     ),
     "a field that was not there": (
         "setattr(self, 'note', x) is None",
-        "The guard of n.go changed self.note, and a guard changes nothing. "
-        "It may be asked many times for one firing: make the change in the action",
+        "The guard of n.go changed self.note, and a guard changes nothing.{see} "
+        "It may be asked many times for one firing. Make the change in the action.",
     ),
 }
 
@@ -736,8 +776,9 @@ def test_a_guard_answers_true_or_false_and_changes_nothing(tmp_path: Path, row: 
     answer, words = GUARDS[row]
     path = _file(tmp_path, "@task\nclass N:\n" + GUARDED.replace("ANSWER", answer))
     refusal = _refused(path)
-    assert refusal.said.rstrip(".") == words
-    assert refusal.at == (str(path), _line_of(path, "@guard("))
+    at = _line_of(path, "@guard(")
+    assert str(refusal) == _words(words, at)
+    assert refusal.at == (str(path), at)
 
 
 @pytest.mark.parametrize(
@@ -818,7 +859,8 @@ def test_a_node_of_a_nested_workflow_is_named_by_its_path(tmp_path: Path) -> Non
     child = FLOW.replace("def flow", "def child")
     outer = FLOW.replace("n = N()", "c = child()").replace("n.", "c.")
     path = _file(tmp_path, body, child + outer)
-    assert _refused(path).said.rstrip(".") == words.replace("n.go", "c/n.go")
+    words = _words(words, _line_of(path, "@action("))
+    assert str(_refused(path)) == words.replace("n.go", "c/n.go")
 
 
 # --- wfpy run and the edits -------------------------------------------------------
@@ -844,18 +886,18 @@ def test_wfpy_run_ends_with_one_line_and_no_traceback(tmp_path: Path, table: str
         "a firing": AT_A_FIRING["nothing for the one port"],
     }[table]
     path = _file(tmp_path, body)
-    at = f"{path}:{_line_of(path, '@action(')}"
+    words = _words(words, _line_of(path, "@action("))
     done = _wfpy("run", str(path), "-i", "In=x", "--out-dir", str(tmp_path / "o"), cwd=tmp_path)
     assert done.returncode == 1
-    assert f"Error: {words} ({at})." in done.stderr.splitlines()
+    assert f"Error: {words}" in done.stderr.splitlines()
     assert "Traceback" not in done.stderr
     out = str(tmp_path / "v")
     loud = _wfpy("run", str(path), "-i", "In=x", "-v", "--out-dir", out, cwd=tmp_path)
-    assert "Traceback" in loud.stderr and f"Error: {words} ({at})." in loud.stderr.splitlines()
+    assert "Traceback" in loud.stderr and f"Error: {words}" in loud.stderr.splitlines()
     if table != "a firing":
         planned = _wfpy("plan", str(path), cwd=tmp_path)
         assert (planned.returncode, planned.stdout) == (1, "")
-        assert planned.stderr.splitlines()[-1] == f"Error: {words} ({at})."
+        assert planned.stderr.splitlines()[-1] == f"Error: {words}"
 
 
 @pytest.mark.parametrize("facade", [None, "design"])
@@ -906,6 +948,10 @@ def _of_an_agent(transport: str, port_type: Any, mock_outputs: Any = None, **por
         connect(r.Out, "Out")
 
     return flow
+
+
+#: The line of `Rater`, which a message about its reply says.
+RATER = _of_an_agent.__code__.co_firstlineno + 4
 
 
 @pytest.fixture
@@ -986,15 +1032,15 @@ def test_a_model_is_told_what_its_reply_was_and_asked_again(tmp_path: Path, repl
     replies.texts = ["about 42", '{"outputs": {"Out": "42"}}', '{"outputs": {"Out": 42}}']
     assert run(_of_an_agent("http", int), {"In": "x"}, out_dir=tmp_path) == {"Out": [42]}
     first, second = replies.asked[1:]
-    assert "Output port 'Out' takes int, and your reply gave it the text 'about 42'." in first
-    assert "Output port 'Out' takes int, and your reply gave it the text '42'." in second
+    assert 'Output port "Out" takes int, and your reply gave it the text "about 42".' in first
+    assert 'Output port "Out" takes int, and your reply gave it the text "42".' in second
     assert '{"outputs": {"Out": 0}}' in first, "an example of the port's type"
 
 
 @pytest.mark.parametrize(
     ("port_type", "text", "shown_as"),
     [
-        (int, "about 42", "int, and the agent gave it the text 'about 42'"),
+        (int, "about 42", 'int, and the agent gave it the text "about 42"'),
         (int, '{"outputs": {"Out": true}}', "int, and the agent gave it True"),
         (str, '{"outputs": {"Out": 42}}', "str, and the agent gave it 42"),
         (list[str], '{"outputs": {"Out": {"a": 1}}}', "list[str], and the agent gave it a dict"),
@@ -1007,8 +1053,12 @@ def test_a_firing_fails_once_the_model_has_been_asked_twice_more(
     replies.texts = [text]
     with pytest.raises(NodeRuleBroken) as caught:
         run(_of_an_agent("http", port_type), {"In": "x"}, out_dir=tmp_path)
-    assert str(caught.value).startswith(
-        f"r.Out takes {shown_as}. wfpy told the model so and asked again twice."
+    of = f"{shown_as.split(',')[0]}"
+    assert caught.value.at == (__file__, RATER)
+    assert str(caught.value) == (
+        f"r.Out takes {shown_as}. See line {RATER} of test_node_rules.py. wfpy told the model so "
+        f"and asked again twice. Say in the prompt to answer with {of}, or declare the port of the "
+        "type the agent gives."
     )
     assert len(replies.asked) == 3
 
@@ -1043,8 +1093,9 @@ def test_a_mock_s_value_is_held_to_its_port_at_once(
     with pytest.raises(NodeRuleBroken) as caught:
         run(wrong, {"In": "x"}, out_dir=tmp_path)
     assert str(caught.value) == (
-        "r.Out takes int, and mock_outputs gives it the text 'many'. "
-        "Write a value the port takes: mock_outputs={'Out': ...}."
+        'r.Out takes int, and mock_outputs gives it the text "many". '
+        f"See line {RATER} of test_node_rules.py. "
+        'Write a value the port takes: mock_outputs={"Out": ...}.'
     )
     assert "re-prompting" not in capsys.readouterr().out, "a mock would say the same again"
 
@@ -1058,8 +1109,9 @@ def test_a_mock_may_give_a_value_of_a_class_of_the_workflow(tmp_path: Path) -> N
     with pytest.raises(NodeRuleBroken) as caught:
         run(_of_an_agent("mock", Article), {"In": "x"}, out_dir=tmp_path)
     assert str(caught.value) == (
-        "r.Out takes Article, and the mock has none to give. wfpy makes up a number, a text, a "
-        "list or a dict, and no Article: write one in mock_outputs={'Out': ...}."
+        f"r.Out takes Article, and the mock has none to give. See line {RATER} of "
+        "test_node_rules.py. wfpy makes up a number, a text, a list or a dict, and no Article. "
+        'Write one in mock_outputs={"Out": ...}.'
     )
 
 
@@ -1092,13 +1144,29 @@ def test_a_mock_makes_up_a_value_its_port_takes(tmp_path: Path, port_type: Any, 
 
 
 def test_a_value_is_shown_short() -> None:
-    assert shown("a" * 60) == f"the text {'a' * 37 + '...'!r}"
+    assert shown("a" * 60) == f'the text "{"a" * 37}..."'
     assert shown(None) == "None"
     assert shown([1] * 1000) == "a list"
     assert shown({}) == "a dict"
     assert shown(int) == "the class int"
     assert shown(Article("x")) == "an Article"
-    assert shown(wfpy.File("a.md")) == "the File 'a.md'"
+    assert shown(wfpy.File("a.md")) == 'the File "a.md"'
+
+
+def test_a_place_is_said_as_far_as_it_is_known() -> None:
+    assert see((3,), "/a/flow.py") == " See line 3 of flow.py."
+    assert see((3, 9), "/a/flow.py") == " See lines 3 and 9 of flow.py."
+    assert see((3, 3, None), "/a/flow.py") == " See line 3 of flow.py."
+    assert see((3,), None) == " See line 3."
+    assert see((None,), "/a/flow.py") == ""
+
+
+def test_a_name_is_quoted_as_a_workflow_is_mostly_written() -> None:
+    assert quoted("Out") == '"Out"'
+    for text in ("it's", 'a "b"', "both ' and \"", "two\nlines\x1b", "back\\slash"):
+        assert quoted(text)[0] == quoted(text)[-1] == '"'
+        assert ast.literal_eval(quoted(text)) == text and quoted(text).isprintable()
+    assert quoted(3) == "3"
 
 
 def test_no_return_type_is_none_or_says_none() -> None:
@@ -1117,13 +1185,17 @@ def test_no_return_type_is_none_or_says_none() -> None:
     + [words for _answer, words in GUARDS.values()],
 )
 def test_the_point_of_an_error_is_in_an_editor_s_one_line(words: str) -> None:
-    """The node, and what is wrong with it, before the first 65 characters end."""
+    """The node, and what is wrong with it, before the first 65 characters end;
+    the place after what is wrong; and what to do, in two sentences at most."""
+    wrong, do = words.split(".{see} ")
+    assert ". " not in wrong
+    assert do.endswith(".") and do.count(". ") <= 1
     head = words[:65]
     assert head.startswith(("N", "n.", "The guard of n.go "))
     assert any(
         point in head
         for point in (
-            "sends on no port", "a count is", "a firing sends", "starts in", "a @viewer, which",
+            "sends on no port", "a count is", "a firing sends", "starts in", "a @viewer, and",
             "no action", "which is no port of", "no agent's reply", "returned", "was given",
             "changed", "takes",
         )

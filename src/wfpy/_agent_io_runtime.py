@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from wfpy import _port_types
-from wfpy._action_keys import name_in
+from wfpy._action_keys import name_in, quoted
 from wfpy._agent_tools_runtime import _resolve_api_key
 from wfpy._agent_validation_runtime import _is_resource_type
 from wfpy._file_names import name_part, output_file
@@ -771,7 +771,8 @@ class ReplyNotOfPort(ValueError):
         self.form = form_of(desc)
         self.value = value
         super().__init__(
-            f"Output port {port!r} takes {self.form.text}, and your reply gave it {shown(value)}."
+            f"Output port {quoted(port)} takes {self.form.text}, "
+            f"and your reply gave it {shown(value)}."
         )
 
 
