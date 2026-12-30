@@ -170,10 +170,13 @@ class FailedGeneration:
 
     def masked(self, mask: Callable[[Any], Any]) -> FailedGeneration:
         """The same, each text of a server's or of a setting given to ``mask``."""
-        model = mask(dict(self.model)) if self.model is not None else None
-        return dataclasses.replace(
-            self, said=mask(str(self.said)), model=model, ran_on=mask(self.ran_on)
-        )
+        said, model = self.said, mask(dict(self.model)) if self.model is not None else None
+        if isinstance(said, str):
+            said = mask(said)
+        else:
+            pieces = ((of, mask(text)) for of, text in said.pieces)
+            said = type(said)(*pieces, **mask(said.facts))
+        return dataclasses.replace(self, said=said, model=model, ran_on=mask(self.ran_on))
 
     def fields(self) -> dict[str, Any]:
         """The same in fields, each left out where nothing is known of it."""

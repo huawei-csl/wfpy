@@ -937,6 +937,37 @@ def test_what_a_system_does_not_say_is_not_called_right(
     assert found["ok"] and said in _said(found, "passed")
 
 
+def test_what_an_engine_keeps_is_said_to_the_megabyte(
+    project: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The readings of a real run, of an engine that keeps 100 MB at each
+    load: the process grew by them and one page, and 101 was said, of two
+    readings that were each cut to whole MB."""
+    readings = iter([140284, 242684, 345088])
+    monkeypatch.setattr(_engine_trial, "off_the_card", lambda pid: next(readings))
+    _engine(project)
+    assert "It keeps 100 MB more of" in _said(_checks(capsys, "--real"), "failed")
+    assert not list(readings)
+
+
+def test_a_process_s_memory_is_what_linux_counts_and_not_what_it_estimates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """In kB, from the file whose figures are exact; from the other where a
+    system has not the first; and nothing where it has neither."""
+    process = tmp_path / "proc" / "7"
+    process.mkdir(parents=True)
+    monkeypatch.setattr(_engine_process, "Path", lambda path: tmp_path / path.lstrip("/"))
+    assert _engine_process.off_the_card(7) is None
+    (process / "status").write_text("VmRSS:\t  345600 kB\nRssAnon:\t  344576 kB\n")
+    assert _engine_process.off_the_card(7) == 344576
+    (process / "smaps_rollup").write_text(
+        "5581000-7ffd000 ---p 00000000 00:00 0    [rollup]\n"
+        "Rss:              352000 kB\nAnonymous:        345088 kB\nAnonHugePages:         0 kB\n"
+    )
+    assert _engine_process.off_the_card(7) == 345088
+
+
 def test_what_an_engine_prints_is_shown(project: Path, capsys: pytest.CaptureFixture[str]) -> None:
     """Below the check it came in, once, with no traceback: a fault has its
     line. A check downloads nothing and leaves no bytecode."""
@@ -1181,7 +1212,8 @@ def test_a_listed_model_is_downloaded_by_what_the_check_says(
     status, said = _wfpy(capsys, *check)
     name = "small" if asked == "no table" else "m"
     assert status == 1 and not server.asked, said
-    assert f"The model '{name}' is not on this computer: 1 of its 1 files is missing" in said
+    missing = f"the folder {cache} is not there: 1 of its 1 files is missing"
+    assert f"The model '{name}' is not on this computer: {missing}" in said
     assert "Missing model files: the engine says so, and loads nothing." in said
     assert "HF_HUB_OFFLINE" not in said, "a variable of the check's own"
     wanted = re.search(r"write this in (\S+):\n(.+?)\n +Then run this", said, re.S)
@@ -1252,8 +1284,9 @@ def test_a_file_behind_a_login_is_downloaded_as_the_guide_says(
     capsys: pytest.CaptureFixture[str],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The guide's three lines, each where it says, and the lines that wfpy
-    asks for where the engine belongs to the project alone."""
+    """The guide's lines, each where it says, the person's `token_env` and
+    `engine` in their own file, and the lines that wfpy asks for where the
+    engine belongs to the project alone."""
     guide = " ".join(GUIDE.read_text(encoding="utf-8").split())
     lines = ['token_origin = "https://huggingface.co"', "token_env = {}", 'token_env = "HF_TOKEN"']
     assert all(f"`{line}`" in guide for line in lines)
@@ -1267,7 +1300,7 @@ def test_a_file_behind_a_login_is_downloaded_as_the_guide_says(
     data.write_text(text, encoding="utf-8")
     theirs = connectors.user_file()
     theirs.parent.mkdir(parents=True)
-    theirs.write_text(f"[models.m]\n{named}\n", encoding="utf-8")
+    theirs.write_text(f'[models.m]\n{named}\nengine = "mine"\n', encoding="utf-8")
     status, said = _wfpy(capsys, "models", "pull", "m")
     assert status == 1 and not server.asked, said
     asks = re.search(r"If you trust this, add these two lines to .+:\n((?:    .+\n){2})", said)

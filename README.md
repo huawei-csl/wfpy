@@ -271,8 +271,9 @@ newer, so on Python 3.10 `pip install "wfpy[local]"` installs nothing more.
 There, make an environment of Python 3.11 or newer with PyTorch and
 `diffusers transformers accelerate safetensors Pillow sentencepiece protobuf ftfy`, and
 `imageio imageio-ffmpeg` for video (wfpy need not be
-installed in it), and name its interpreter in `[hosts.<name>] python` of
-`connectors.toml`: the model host runs on that interpreter, and wfpy on 3.10.
+installed in it), and name its interpreter in `[hosts.<name>] python` of your own
+`~/.config/wfpy/connectors.toml`: the model host runs on that interpreter, and
+wfpy on 3.10.
 
 A model's download (`wfpy models pull`, or a run allowed to download) is
 bounded by its progress, never by its length: it is stopped only when

@@ -2601,8 +2601,9 @@ class TestGenerationModels:
 
         _image(tmp_path, "org/vega", 9, gated=True)
         workspace = _workspace(
-            tmp_path, stub_python, HF_TOKEN="hf_stand_in", WFPY_STUB_TOKEN="hf_stand_in"
-        )
+            tmp_path, stub_python, persons=monkeypatch,
+            HF_TOKEN="hf_stand_in", WFPY_STUB_TOKEN="hf_stand_in",
+        )  # fmt: skip
         _, found, _ = _hub(
             monkeypatch, capsys, "inspect", "org/vega", "--workspace", workspace, "--json"
         )
@@ -2842,7 +2843,7 @@ class TestGenerationModels:
 
         _image(tmp_path, "org/vega", 9, gated=True)
         tokens = {"WFPY_STUB_TOKEN": "t", "MY_TOKEN": "t", "HF_TOKEN": "t"}
-        workspace = _workspace(tmp_path, stub_python, **tokens)
+        workspace = _workspace(tmp_path, stub_python, persons=monkeypatch, **tokens)
         for name in ("MY_TOKEN", "HF_TOKEN"):
             _, found, _ = _hub(
                 monkeypatch, capsys, "inspect", "org/vega", "--token-env", name,
@@ -2858,7 +2859,7 @@ class TestGenerationModels:
         table = found["table"]["lines"].replace("HF_TOKEN", "MY_TOKEN")
         project.write_text(project.read_text() + table)
         assert _cli(monkeypatch, "models", "pull", "vega", "--workspace", workspace) == 1
-        assert "only your own settings may say" in capsys.readouterr().err
+        assert "Only your own settings may say" in capsys.readouterr().err
 
     def test_the_output_ports_extension_is_the_format_and_image_to_image_takes_a_reference(
         self,

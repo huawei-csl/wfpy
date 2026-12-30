@@ -371,6 +371,21 @@ def _project(
     return str(source)
 
 
+def _persons_host(source: str, monkeypatch: pytest.MonkeyPatch) -> str:
+    """The interpreter and the ``env`` of ``_project``'s host out of the
+    project's file, into the environment wfpy runs in: a host that a
+    project's file changed carries no token (``wfpy._secret_pairs``)."""
+    from wfpy import connectors
+
+    file = Path(source).parent / ".wfpy" / "connectors.toml"
+    table, python, env, rest = file.read_text().split("\n", 3)
+    host = connectors.toml_read(f"{python}\n{env}")
+    for name, value in {"WFPY_MODEL_PYTHON": host["python"], **host["env"]}.items():
+        monkeypatch.setenv(name, value)
+    file.write_text(rest if rest.strip()[:1] in ("", "[") else f"{table}\n{rest}")
+    return source
+
+
 def _pulls_needed(flow: Any, source: str) -> list[Any]:
     """The ``pull`` of each row of ``wfpy models needed --json``."""
     from wfpy import _models_needed
@@ -1910,10 +1925,12 @@ def test_a_generation_whose_model_is_released_under_it_loads_it_again(
     for firing in waiting:
         assert firing.error is None and firing.reply is not None
         assert firing.reply["outputs"] and firing.released == [(_RELEASED_UNDER_IT, 1)]
-        # Its second load is said as one that begins.
+        # Its second load is said as one that begins, however long it then
+        # takes: a load past the events' period says so again, later.
         after = [e for e in firing.said if e["type"] != "agent.generation.step"]
         after = after[[e["type"] for e in after].index("agent.generation.waiting") + 1 :]
-        assert [e["seconds"] for e in after if e["type"].endswith(".loading")] == [0.0]
+        loading = [e["seconds"] for e in after if e["type"].endswith(".loading")]
+        assert loading[:1] == [0.0] and loading == sorted(loading)
         assert after[0]["type"].endswith((".starting", ".loading"))
     assert len(_events(tmp_path, "from_pretrained")) == 2
     assert len(_events(tmp_path, "pipe.decoded")) == waiters
@@ -2308,7 +2325,7 @@ def test_every_look_and_download_asks_for_safetensors_and_no_code(
 
 @pytest.mark.parametrize("named", [False, True])
 def test_a_token_is_sent_only_when_token_env_names_it(
-    tmp_path: Path, stub_python: str, named: bool
+    tmp_path: Path, stub_python: str, monkeypatch: pytest.MonkeyPatch, named: bool
 ) -> None:
     _publish(tmp_path, "org/gated", gated=True)
     table = '[models.m]\nmodel = "org/gated"\n'
@@ -2322,6 +2339,7 @@ def test_a_token_is_sent_only_when_token_env_names_it(
         WFPY_TEST_HF_TOKEN="hf_good",
         WFPY_STUB_TOKEN="hf_good",
     )
+    _persons_host(source, monkeypatch)
     if named:
         # The person's own file names it (tests/test_hub_token.py: whose word).
         with (tmp_path / "config" / "wfpy" / "connectors.toml").open("a") as own:
@@ -2342,7 +2360,9 @@ def test_a_token_is_sent_only_when_token_env_names_it(
     assert {e["token"] for e in _events(tmp_path, "download")} == {False}
 
 
-def test_a_token_env_that_is_not_set_is_said(tmp_path: Path, stub_python: str) -> None:
+def test_a_token_env_that_is_not_set_is_said(
+    tmp_path: Path, stub_python: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
     _publish(tmp_path, "org/gated", gated=True)
     source = _project(
         tmp_path,
@@ -2350,6 +2370,7 @@ def test_a_token_env_that_is_not_set_is_said(tmp_path: Path, stub_python: str) -
         '[models.m]\nmodel = "org/gated"\n',
         download=True,
     )
+    _persons_host(source, monkeypatch)
     with (tmp_path / "config" / "wfpy" / "connectors.toml").open("a") as own:
         own.write('token_env = "WFPY_TEST_UNSET"\n')
     with pytest.raises(ModelHostError) as err:
