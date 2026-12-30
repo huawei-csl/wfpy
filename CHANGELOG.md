@@ -1768,7 +1768,7 @@ and Claude Code a turn as well.
   `WanPipeline` guards it: a host without it loaded Wan 2.2 TI2V-5B whole
   (71.5 s, 21.7 GB) and failed at its first prompt with `NameError: name
   'ftfy' is not defined`, the model released as untrusted. The table
-  (`_model_host.CLASS_PACKAGES`) is held to the library's unguarded uses by
+  (`driver.CLASS_PACKAGES`) is held to the library's unguarded uses by
   the drift check; the load refuses it (`engine-missing`) before any
   weight, with the line that installs it, and so do the check before a
   run, `wfpy models needed`, `wfpy models list --check` (`refusedAtLoad`'s
