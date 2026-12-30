@@ -1486,7 +1486,8 @@ def _needed_said(needed: Any) -> None:
             print(f"    {_unfinished_said(row)}")
         if row.get("filesTotal") is not None:
             size = _size(row["bytesTotal"]) if row.get("bytesTotal") is not None else "size unknown"
-            print(f"    the whole: {row['filesTotal']} files, {size}")
+            files = f"{row['filesTotal']} file{'s' if row['filesTotal'] != 1 else ''}"
+            print(f"    the whole: {files}, {size}")
         may = row["mayDownload"]
         if not row.get("ready"):
             if may["allowed"]:
@@ -1519,6 +1520,8 @@ class _PullJson:
         #: ``model`` or ``lora``; None until it was looked up.
         self.kind = kind
         self.host: str | None = None
+        #: The engine that downloads it itself, in every line from ``start``.
+        self.engine: dict[str, str] = {}
         #: The figures of the last event, written or not (`_Pull._watch`).
         self.last: dict[str, Any] = {}
         self.downloaded: dict[str, Any] | None = None
@@ -1547,7 +1550,7 @@ class _PullJson:
             return
         self.ended = event == "end"
         said = {"v": self.VERSION, "event": event, "name": self.name, "kind": self.kind}
-        print(json.dumps({**said, **fields}), flush=True)
+        print(json.dumps({**said, **fields, **self.engine}), flush=True)
         if self.reader_gone or not getattr(sys.stdout, "lost", False):
             return
         self.reader_gone = True
@@ -1561,6 +1564,8 @@ class _PullJson:
         if event.get("dryRun"):
             return  # a dry look fetches nothing: no line
         kind = event.get("event")
+        if event.get("engine"):
+            self.engine = {"engine": str(event["engine"])}
         fields = {k: v for k, v in event.items() if k not in ("id", "event", "lora")}
         if kind == "downloading" and "cache" in event:
             if self.checked is not None:
@@ -1588,6 +1593,11 @@ class _PullJson:
             "files": reply.get("files"),
             "bytes": reply.get("bytes"),
         }
+        if reply.get("byItsEngine"):
+            self.engine = {"engine": str(reply["engine"])}
+            # What its engine says it fetched: wfpy counts no byte of it.
+            fetched = self.downloaded or {}
+            fields["bytes"] = fetched.get("bytes") if "bytesDone" in fetched else None
         if self.downloaded is not None:
             fields["seconds"] = self.downloaded.get("seconds")
             fields["bytesPerSecond"] = self.downloaded.get("bytesPerSecond")
@@ -1756,8 +1766,11 @@ class _Pull:
             # An engine that downloads itself says what a stop keeps.
             kept = (str(event["cache"]), str(event["keep"]))
             self.where.setdefault("keeps", set()).add(kept)
+        if event.get("event") == "downloaded" and not event.get("dryRun"):
+            self.where["ended"] = True
         if begins:
             self.where.update(
+                ended=False,
                 cache=event.get("cache"),
                 model=event.get("model"),
                 kind="lora" if event.get("lora") else None,
@@ -1894,6 +1907,11 @@ class _Pull:
             line = "interrupted: the pull was stopped before its download began"
         elif self.where.get("check"):
             line = "interrupted: the check was stopped. A file it read to its end is not read again"
+        elif self.where.get("ended"):
+            line = (
+                "interrupted: the check after the download was stopped. The download itself had "
+                "ended, and a later pull checks it again"
+            )
         else:
             kept = _kept_on_disk(self.where)
             line = _pull_stopped_said(kept, by_its_engine=bool(self.where.get("engine")))
@@ -1959,7 +1977,7 @@ def _pulled(
         how.update(host=args.host, model=args.model)
     if lines is not None:
         lines.host = (
-            lora_host(args.workspace, args.host).name
+            lora_host(args.workspace, args.host, args.model).name
             if lora
             else _model_host_name(args.name, args.workspace)
         )
@@ -2052,6 +2070,8 @@ def _discarded_said(name: str, reply: dict[str, Any], lines: _PullJson | None) -
     gone = reply.get("discarded") or {}
     partials, size = int(gone.get("partialsKept") or 0), int(gone.get("bytesKept") or 0)
     if lines is not None:
+        if reply.get("byItsEngine"):
+            lines.engine = {"engine": str(reply["engine"])}
         lines.line("end", outcome="discarded", partialsKept=partials, bytesKept=size)
         return
     unchecked = (
@@ -2950,8 +2970,8 @@ def main() -> None:
     models_pull.add_argument(
         "--model",
         default=None,
-        help="The model a LoRA is for (a LoRA only), where that model's engine downloads its "
-        "LoRAs itself",
+        help="The model a LoRA is for (a LoRA only): it goes in the cache of that model's host, "
+        "and is downloaded by that model's engine where it downloads its LoRAs itself",
     )
     models_pull.add_argument("--revision", default=None, help="The revision (default: the table's)")
     models_pull.add_argument(
