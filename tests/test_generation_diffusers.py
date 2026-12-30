@@ -8378,6 +8378,7 @@ def test_a_part_at_a_dtype_its_class_does_not_take_refuses_the_run_before_any_we
     assert not _snapshot(tmp_path, "org/vega").exists()
     assert not _events(tmp_path, "from_pretrained")
     monkeypatch.chdir(Path(source).parent)
+    capsys.readouterr()  # the run may have said that its check took long
     # 1: the hub's table is not in the cache; the folder's is, and its
     # dtype is said, a table being no agent.
     assert _cli(monkeypatch, "models", "list", "--check", "--json") == 1
