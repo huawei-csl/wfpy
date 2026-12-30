@@ -941,6 +941,15 @@ def _control_ports(name: str) -> list[dict[str, object]] | None:
     ]
 
 
+def control_kind(index: ProjectIndex, file: str | Path, ref: str) -> str | None:
+    """`if` or `loop` where ``ref`` names wfpy's `if_` or `loop` in ``file``,
+    by whatever name it is imported (``from wfpy import if_ as branch``)."""
+    bound, called = _ref_binding(index, file, ref)
+    if called or not isinstance(bound, External) or bound.module.split(".")[0] != "wfpy":
+        return None
+    return _CONTROL_PORTS[bound.name][0] if bound.name in _CONTROL_PORTS else None
+
+
 def _dotted_module(index: ProjectIndex, file: Path, dotted: str) -> Path | None:
     """The project file ``dotted`` names in ``file`` after ``import pkg.mod``
     or ``import pkg.mod as dotted``."""

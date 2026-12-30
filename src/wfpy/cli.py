@@ -32,6 +32,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterator, NoReturn, TypeAlias
 
 from wfpy._agent_text import in_one_line
+from wfpy._project_imports import from_source, import_from_source
 from wfpy._source_bytes import lenient_text
 from wfpy._stdio_runtime import (
     _POLL_S,
@@ -224,7 +225,11 @@ def _load_module(filepath: str) -> Any:
     for the check of dynamic workflow names only, and a file wfpy's reading
     of source cannot read is checked from its bytes read as UTF-8
     (`_source_bytes.lenient_text`) and imported all the same. When Python
-    refuses it too, `SourceNotImported` carries Python's error."""
+    refuses it too, `SourceNotImported` carries Python's error.
+
+    The file, and whatever is imported from the folders put on ``sys.path``
+    for it, is read from its source, never from a compiled copy
+    (`_project_imports`)."""
     path = Path(filepath).resolve()
     if not path.exists():
         print(f"Error: file not found: {filepath}", file=sys.stderr)
@@ -241,6 +246,7 @@ def _load_module(filepath: str) -> Any:
 
     search_paths = _module_search_paths(path)
     _evict_conflicting_search_path_packages(search_paths)
+    import_from_source(search_paths)
     importlib.invalidate_caches()
 
     for search_path in reversed(search_paths):
@@ -249,7 +255,7 @@ def _load_module(filepath: str) -> Any:
             sys.path.insert(0, search_path_str)
 
     module_name, package_name = _resolve_module_name_and_package(path)
-    spec = importlib.util.spec_from_file_location(module_name, str(path))
+    spec = from_source(importlib.util.spec_from_file_location(module_name, str(path)))
     if spec is None or spec.loader is None:
         print(f"Error: cannot load module from: {filepath}", file=sys.stderr)
         sys.exit(1)
@@ -954,7 +960,9 @@ def _stopped_line(exc: RunStopped, args: argparse.Namespace) -> str:
     # where its journal holds its inputs (the record's `resumableAtStep`).
     why = _not_continued_why(run_dir)
     if _journal_runtime.has_inputs(run_dir):
-        step = _journal_runtime.resumable_step(run_dir)
+        step = _step_said(run_dir)
+        if step is None:
+            step = _journal_runtime.resumable_step(run_dir)
         command.append(_option_word("--resume-from", run_dir.resolve()))
         command.append(_option_word("--at-step", step))
         return (
@@ -962,6 +970,20 @@ def _stopped_line(exc: RunStopped, args: argparse.Namespace) -> str:
             f"{step}, every firing after it run again: {shlex.join(command)}"
         )
     return f"{stopped}, and it cannot be continued ({why}): {run_dir}"
+
+
+def _step_said(run_dir: Path) -> int | None:
+    """The step a run's record says it is run again at (`resumableAtStep`),
+    which may be before the last one: a value sent to a `loop` that is no list
+    stops every step after it was sent. None where the record says none."""
+    import json as _json
+
+    try:
+        record = _json.loads((run_dir / "run.wf-run.json").read_text("utf-8"))
+        step = record["error"]["resumableAtStep"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    return step if isinstance(step, int) else None
 
 
 def _not_continued_why(run_dir: Path) -> str:
@@ -976,7 +998,8 @@ def _not_continued_why(run_dir: Path) -> str:
     reasons = checkpoint.get("notResumable") if isinstance(checkpoint, dict) else None
     if isinstance(reasons, list) and reasons:
         return "its checkpoint holds state that cannot be saved: " + "; ".join(map(str, reasons))
-    return "its checkpoint cannot be resumed"
+    stays = checkpoint.get("stopsAgain") if isinstance(checkpoint, dict) else None
+    return str(stays) if stays else "its checkpoint cannot be resumed"
 
 
 def _run_from_cli(
@@ -2352,11 +2375,11 @@ def cmd_plan(args: argparse.Namespace) -> None:
     """Execute the 'plan' sub-command — export plan JSON. A workflow refused
     for its wiring is one ``Error:`` line and exit 1, as ``wfpy run`` says
     it, where it is not drawn with the error on it (``--best-effort``)."""
-    from wfpy.graph import ConnectionRefused
+    from wfpy.graph import ConnectionRefused, TwoSources
 
     try:
         _plan(args)
-    except ConnectionRefused as exc:
+    except (ConnectionRefused, TwoSources) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         sys.exit(1)
 

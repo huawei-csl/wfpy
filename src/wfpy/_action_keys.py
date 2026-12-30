@@ -288,6 +288,15 @@ def _names_bound(stmt: ast.stmt) -> list[str]:
 _WRITERS = frozenset({"locals", "vars", "exec", "eval", "setattr", "delattr", "globals"})
 
 
+def told_whole(index: Any, definition: Any) -> bool:
+    """Whether the source tells every port of class ``definition`` of the
+    project, which a run may give more: one with a second definition, under a
+    decorator that is not wfpy's, of a metaclass, or of a base that changes
+    its subclasses, or that is not followed, may have others."""
+    read = _static_actions(index, definition)
+    return read is not None and all(_told_whole(index.tree(file), klass) for file, klass in read[0])
+
+
 def _told_whole(tree: ast.Module, klass: ast.ClassDef) -> bool:
     """Whether the source tells every port and action of class ``klass`` of
     module ``tree``: the one its name is bound to, under decorators of wfpy's

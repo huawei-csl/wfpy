@@ -86,7 +86,12 @@ from wfpy.graph import (
     ControlPortInstance,
     ScopeRecord,
     WorkflowGraph,
+    ControlRefused,
+    refuse_two_sources,
+    not_a_list_message,
+    sent_no_list_message,
     refuse_connections,
+    warn_unfed_constructs,
 )
 from wfpy.types import (
     File,
@@ -1281,7 +1286,12 @@ def _build_workflow_graph(
                         graph.connections[-1].source = dict(where)
                     elif len(graph.duplicate_connections) > again:
                         graph.duplicate_connections[-1][1].source = dict(where)
-    # Once the nodes have their names, which a refusal says.
+    # Once the nodes have their names, which each of these says: a construct
+    # that nothing feeds is warned of, one with two sources is refused, and so
+    # is a connection that a rule forbids.
+    definition = wf_def.builder_fn or wf_def.cls
+    warn_unfed_constructs(graph, getattr(definition, "__module__", None))
+    refuse_two_sources(graph)
     refuse_connections(graph)
     return graph
 
@@ -2088,17 +2098,20 @@ def _step_internal(actor: RuntimeActor, out_dir: Path, plan: FifoPlan, verbose: 
 # ── Control nodes ─────────────────────────────────────────────────────────
 
 
-def _control_scopes(plan: FifoPlan, scope_id: str) -> set[str]:
-    """Return a set containing scope_id and all descendant scopes."""
-    scopes = {scope_id}
-    added = True
-    while added:
-        added = False
-        for scope in plan.scopes.values():
-            if scope.parent_id in scopes and scope.id not in scopes:
-                scopes.add(scope.id)
-                added = True
-    return scopes
+def _start_scope(plan: FifoPlan, scope_id: str) -> list[str]:
+    """A branch or a body about to run: the scopes that run with it.
+
+    Itself alone. An `if_` or a `loop` in it is one of its actors, and opens
+    its own branch or body when it fires: a scope opened from above it runs
+    with nobody asked, both branches of an `if_` for every item. Each of them
+    starts afresh, as the body does: a value written in the source
+    (`if_(FLAG)`, `loop([1, 2])`) is read each time the body runs.
+    """
+    for actor in plan.actors:
+        if actor.scope_id == scope_id and actor.kind.startswith("control-"):
+            actor._control_condition_used = False  # type: ignore[attr-defined]
+            actor._control_iter_used = False  # type: ignore[attr-defined]
+    return [scope_id]
 
 
 def _execute_scope_until_quiescence(
@@ -2126,6 +2139,15 @@ def _execute_scope_until_quiescence(
     return fired_any
 
 
+def _truth(actor: RuntimeActor, plan: FifoPlan, condition: Any) -> bool:
+    """Whether *condition* is true, its own error said of the `if_`."""
+    try:
+        return bool(condition)
+    except Exception as exc:
+        _note_failed_firing(exc, plan, actor)
+        raise
+
+
 def _step_control_if(
     actor: RuntimeActor,
     plan: FifoPlan,
@@ -2147,16 +2169,19 @@ def _step_control_if(
     cond_value: Any | None = None
     cond_queues = actor.in_queues.get("cond", [])
     if cond_queues and cond_queues[0].size() >= 1:
-        cond_value = cond_queues[0].dequeue()
+        # Any token is a condition, None too, which is false. It is taken
+        # once it is read: a value with no truth of its own (an array) stops
+        # the run with the token on its queue.
+        cond_value = cond_queues[0].peek()[0]
+        cond_truthy = _truth(actor, plan, cond_value)
+        cond_queues[0].dequeue()
     else:
         used = getattr(actor, "_control_condition_used", False)
-        if actor.control.condition is not None and not used:
-            cond_value = actor.control.condition
-            actor._control_condition_used = True  # type: ignore[attr-defined]
-
-    if cond_value is None:
-        return False
-    cond_truthy = bool(cond_value)
+        if actor.control.condition is None or used:
+            return False
+        cond_value = actor.control.condition
+        cond_truthy = _truth(actor, plan, cond_value)
+        actor._control_condition_used = True  # type: ignore[attr-defined]
 
     record = actor.control
     if cond_truthy:
@@ -2169,7 +2194,7 @@ def _step_control_if(
 
     # Execute branch subgraph to quiescence (root remains active)
     actor.pending = {
-        "scopes": sorted(_control_scopes(plan, branch_scope)),
+        "scopes": _start_scope(plan, branch_scope),
         "emit": cond_value,
     }
     return _finish_control(actor, plan, out_dir, verbose, active_scopes)
@@ -2227,21 +2252,42 @@ def _step_control_loop(
     # Initialize iterator once we have an iterable token (or static iterable)
     if not actor._control_initialized:
         iter_queues = actor.in_queues.get("iter", [])
+        sent = iter_queues[0] if iter_queues and iter_queues[0].size() >= 1 else None
         iterable_value: Any | None = None
-        if iter_queues and iter_queues[0].size() >= 1:
-            iterable_value = iter_queues[0].dequeue()
-        else:
-            used = getattr(actor, "_control_iter_used", False)
-            if record.iterable is not None and not used:
-                iterable_value = record.iterable
-                actor._control_iter_used = True  # type: ignore[attr-defined]
-
-        if iterable_value is None:
+        if sent is not None:
+            iterable_value = sent.peek()[0]
+        elif record.iterable is None or getattr(actor, "_control_iter_used", False):
             return False
+        else:
+            iterable_value = record.iterable
         try:
             actor._loop_iter = iter(iterable_value)  # type: ignore[attr-defined]
-        except TypeError:
-            return False
+        except TypeError as exc:
+            # Nothing to go through: the run stops, the token on its queue.
+            if sent is None:
+                refused = ControlRefused(not_a_list_message(iterable_value, record.source))
+            else:
+                sender = f"{sent.from_actor}.{sent.from_port}" if sent.from_actor else (
+                    f'"{sent.from_port}"'
+                )
+                said = sent_no_list_message(iterable_value, sender, actor.name, record.fed_at)
+                # A class of the person's may be given an `__iter__`; no
+                # change of theirs makes a number a list.
+                never = type(iterable_value).__module__ == "builtins"
+                refused = ControlRefused(
+                    said,
+                    f"what {sender} sent to the loop {actor.name} is no list, and it is still "
+                    "on the loop's queue, so the run would stop there again"
+                    if never
+                    else None,
+                    (tuple(plan.overlay_path_prefix), sent.id, sent.size()) if never else None,
+                )
+            _note_failed_firing(refused, plan, actor)
+            raise refused from exc
+        if sent is not None:
+            sent.dequeue()
+        else:
+            actor._control_iter_used = True  # type: ignore[attr-defined]
         # The iterator itself cannot be saved; what it iterates and how far it
         # got can, and rebuild it.
         actor._loop_source = iterable_value  # type: ignore[attr-defined]
@@ -2275,7 +2321,7 @@ def _step_control_loop(
     # Execute loop body subgraph to quiescence (root remains active)
     body_scope = record.scopes.get("body")
     if body_scope:
-        actor.pending = {"scopes": sorted(_control_scopes(plan, body_scope))}
+        actor.pending = {"scopes": _start_scope(plan, body_scope)}
         return _finish_control(actor, plan, out_dir, verbose, active_scopes)
 
     actor.fire_count += 1
@@ -3851,6 +3897,18 @@ def _continued_from_journal(source: Path) -> bool:
     return not isinstance(record, dict) or "error" in record
 
 
+def _journal_in_its_place(plan: FifoPlan, path: Path, checkpoint: dict[str, Any]) -> bool:
+    """Whether the run of the checkpoint at *path* is continued from the
+    journal beside it: an earlier wfpy made it, which ran a construct inside
+    another otherwise (`_checkpoint_runtime.runs_constructs_otherwise`)."""
+    return (
+        checkpoint["resumable"] is True
+        and checkpoint["graph"] == _checkpoint_runtime.graph_fingerprint(plan)
+        and _checkpoint_runtime.runs_constructs_otherwise(plan, checkpoint)
+        and _journal_runtime.continues(path.parent)
+    )
+
+
 def _continue_from_journal(
     plan: FifoPlan, workflow_name: str, run_dir: Path
 ) -> tuple[Any, tuple[Path, dict[str, Any]] | None]:
@@ -4284,6 +4342,15 @@ def run(
         continued = at_step is None and _continued_from_journal(Path(resume_from))
         started_from: tuple[Path, dict[str, Any]] | None = None
         try:
+            if at_step is None and not continued:
+                checkpoint_path, checkpoint = _checkpoint_runtime.load_checkpoint(resume_from)
+                started_from = (checkpoint_path, checkpoint)
+                if _journal_in_its_place(plan, checkpoint_path, checkpoint):
+                    continued = True
+                    logger.info(
+                        "An earlier wfpy made this run, and ran an if_ or a loop inside another "
+                        "otherwise: its journal, not its checkpoint, says what is left to do"
+                    )
             if at_step is not None:
                 inputs = _replay_from_step(plan, wf_def.name or "", Path(resume_from), at_step)
             elif continued:
@@ -4294,11 +4361,8 @@ def run(
                     plan, wf_def.name or "", _run_folder_of(Path(resume_from))
                 )
             else:
-                checkpoint_path, checkpoint = _checkpoint_runtime.load_checkpoint(resume_from)
-                _checkpoint_runtime.restore_checkpoint(
-                    plan, wf_def.name or "", checkpoint_path, checkpoint
-                )
-                started_from = (checkpoint_path, checkpoint)
+                assert started_from is not None
+                _checkpoint_runtime.restore_checkpoint(plan, wf_def.name or "", *started_from)
         except (ValueError, OSError) as exc:
             _drop_unstarted_run(run_out_dir, plan.journal, wdir)
             raise _val_runtime.refused(exc)
@@ -4423,6 +4487,8 @@ def run(
         elif last_active_entries and not a_stop:
             error_info["entityInstanceName"] = last_active_entries[-1].entity_instance_name
         cause = exc.__cause__ if isinstance(exc, KeyboardInterrupt) else None
+        # A loop sent what is no list: it stops there again, whatever resumes it.
+        refused = next((e for e in (exc, cause) if isinstance(e, ControlRefused)), None)
         if getattr(cause, "_wfpy_outcome", _stop_runtime.FAILED) != _stop_runtime.FAILED:
             # A firing the stop cancelled or cut is no cause: the failure the
             # stop met, if any, is the first firing that failed.
@@ -4490,6 +4556,7 @@ def run(
                     source_path=plan.source_path,
                     run_id=rid,
                     error=error_info,
+                    stays=refused.stays if refused is not None else None,
                 )
             except Exception as exc:
                 # Said, not raised: the record says how the run is resumed
@@ -4511,6 +4578,11 @@ def run(
         # at a step is taken.
         control.resume_by = _journal_runtime.resume_by(run_out_dir, resumed_from_checkpoint)
         if _journal_runtime.said_at_a_step(run_out_dir, control.resume_by):
+            if checkpoint and refused is not None and refused.waits_on and control.resumable_at:
+                # A step after the value was sent stops at it again.
+                control.resumable_at = _journal_runtime.step_before_sent(
+                    run_out_dir, control.resumable_at, *refused.waits_on
+                )
             error_info["resumableAtStep"] = control.resumable_at
             # The firings that ended past that step, whole in the journal (in
             # a composite whose own firing has no step): the continuation

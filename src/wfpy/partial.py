@@ -10,7 +10,9 @@ from wfpy._source_bytes import lenient_text
 from wfpy.graph import ActorRecord
 from wfpy.graph import export_graph_json
 from wfpy._node_names import BodyNames
-from wfpy.graph import ConnectionRefused, WorkflowGraph, refused_connections
+from wfpy.graph import (
+    ConnectionRefused, TwoSources, WorkflowGraph, refused_connections, two_sources
+)
 
 
 @dataclass
@@ -53,7 +55,7 @@ def build_partial_graph(
     on the nodes it belongs to. Where that reading cannot be made either, a
     conservative AST-only stub keeps at least the node names.
     """
-    if isinstance(exc, ConnectionRefused):
+    if isinstance(exc, (ConnectionRefused, TwoSources)):
         # The body ran to its end: the graph it made, the error on it.
         return _finalize_graph(exc.graph, [], partial=True)
     top_error = PartialError(message=_format_exc(exc), file=file_path)
@@ -662,6 +664,25 @@ def _apply_node_flags(
                     break
 
 
+def _mark_two_sources(
+    data: dict[str, Any], graph: WorkflowGraph, errors: list[PartialError]
+) -> None:
+    """Say each `if_` and `loop` of ``graph`` with a value and a connection
+    (`graph.two_sources`) on its node, at the ``connect()``, and among the
+    graph's ``errors``, as the drawings of the source do."""
+    nodes = {node["id"]: node for node in data["graph"]["nodes"]}
+    edges = {id(conn): edge for conn, edge in zip(graph.connections, data["graph"]["edges"])}
+    for _record, conn, message in two_sources(graph):
+        meta = nodes[edges[id(conn)]["toNode"]].setdefault("meta", {})
+        meta.setdefault("diagnostics", []).append(
+            {"severity": "error", "code": "two_sources", "message": message}
+        )
+        meta["isErrored"] = True
+        meta.setdefault("errorMessage", message)
+        place = conn.called_at or conn.source or {}
+        errors.append(PartialError(message, str(place.get("file", "")), place.get("line"), 1))
+
+
 def _mark_refused_connections(
     data: dict[str, Any], graph: WorkflowGraph, errors: list[PartialError]
 ) -> None:
@@ -702,6 +723,7 @@ def _finalize_graph(
     data = export_graph_json(graph)
     if failed_connects:
         _apply_node_flags(data, failed_connects, errors, file_path)
+    _mark_two_sources(data, graph, errors)
     _mark_refused_connections(data, graph, errors)
     data["partial"] = partial
     data["errors"] = [
