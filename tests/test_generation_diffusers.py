@@ -41,7 +41,7 @@ import time
 import types
 import zlib
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
 
 import pytest
 
@@ -4791,7 +4791,9 @@ def test_a_download_of_many_threads_is_stopped_whole_before_its_files_are_read(
     stop is the process's (``test_model_host_on_macos.py``). wfpy's look for
     the group's members reads all of ``/proc``, some 40 ms in which the
     threads stop anyway: here the group is the download alone, said at
-    once, as on a machine of few processes."""
+    once, as on a machine of few processes. The disk has a minute to let the
+    threads go: a busy one took half a second and more, and what a stop does
+    past its deadline is the next tests'."""
     from wfpy import _model_host_client as client
 
     if by == "wfpy":
@@ -4805,14 +4807,14 @@ def test_a_download_of_many_threads_is_stopped_whole_before_its_files_are_read(
                 [sys.executable, "-I", "-c", _CHURN_THREADS, str(folder)], start_new_session=True
             )
             try:
-                deadline = time.monotonic() + 30
+                deadline = time.monotonic() + 120
                 while len(os.listdir(folder)) < 400 and time.monotonic() < deadline:
                     time.sleep(0.002)
                 assert len(os.listdir(folder)) >= 400
                 if by == "wfpy":
-                    client._end_group(proc.pid, "churn", [str(root)])
+                    client._end_group(proc.pid, "churn", [str(root)], by=time.monotonic() + 60)
                 else:
-                    host_program._stop_download(proc, 5.0, str(root))
+                    host_program._stop_download(proc, 60.0, str(root))
                 assert proc.wait(timeout=30) == -signal.SIGKILL
             finally:
                 if proc.poll() is None:
@@ -4820,6 +4822,169 @@ def test_a_download_of_many_threads_is_stopped_whole_before_its_files_are_read(
                     proc.wait(timeout=30)
             left += [f"{attempt}/{p.name}" for p in folder.glob("*.incomplete")]
     assert left == []
+
+
+#: A download with one file open, and a thread that the kernel holds in the
+#: ``open()`` of another until the test lets it go, as a busy disk does: no
+#: signal ends that wait, nor stops the thread in it (state ``D``). It is the
+#: wait of a ``vfork``, whose child shares the download's descriptors and
+#: opens the partial file, here a FIFO, which has its descriptor once the test
+#: opens the other end. The child is in a group of its own, which no stop of
+#: the download reaches. Says the child's pid.
+_HELD_IN_AN_OPEN = """
+import ctypes, os, sys, threading, time
+libc = ctypes.CDLL(None, use_errno=True)
+libc.prctl(15, b"wfpy-download", 0, 0, 0)
+opened = open(sys.argv[1], "wb")
+VM, FILES, VFORK, SAY_PID, SIGCHLD = 0x100, 0x400, 0x4000, 0x100000, 17
+stack = ctypes.create_string_buffer(1 << 16)
+top = (ctypes.addressof(stack) + (1 << 16)) & ~15
+child = ctypes.c_int(0)
+
+def opens():
+    libc.clone(
+        ctypes.cast(libc.creat, ctypes.c_void_p), ctypes.c_void_p(top),
+        VM | FILES | VFORK | SAY_PID | SIGCHLD, ctypes.c_char_p(os.fsencode(sys.argv[2])),
+        ctypes.byref(child),
+    )
+
+threading.Thread(target=opens, daemon=True).start()
+while child.value <= 0:
+    time.sleep(0.001)
+os.setpgid(child.value, child.value)
+print(child.value, flush=True)
+time.sleep(600)
+"""
+
+
+@contextlib.contextmanager
+def _held_in_an_open(
+    folder: Path,
+) -> Iterator[tuple[subprocess.Popen[bytes], Path, Path, Callable[[], None]]]:
+    """The process of ``_HELD_IN_AN_OPEN``, its thread held: the process, the
+    file it has open, the file it waits for, and what lets the thread go."""
+    opened, waited_for = folder / "a.incomplete", folder / "b.incomplete"
+    os.mkfifo(waited_for)
+    # The FIFO by a descriptor: its name may be gone when it is opened.
+    held = [os.open(waited_for, os.O_PATH)]
+
+    def let_go() -> None:
+        if len(held) == 1:
+            held.append(os.open(f"/proc/self/fd/{held[0]}", os.O_RDONLY | os.O_NONBLOCK))
+
+    proc = subprocess.Popen(
+        [sys.executable, "-I", "-c", _HELD_IN_AN_OPEN, str(opened), str(waited_for)],
+        stdout=subprocess.PIPE,
+        start_new_session=True,
+    )
+    assert proc.stdout is not None
+    child = 0
+    try:
+        child = int(proc.stdout.readline())
+        yield proc, opened, waited_for, let_go
+    finally:
+        let_go()
+        proc.kill()
+        proc.wait(timeout=30)
+        proc.stdout.close()
+        for descriptor in held:
+            os.close(descriptor)
+        assert not child or _gone_within([child], 30)
+
+
+def _stop_or_end(by: str, proc: subprocess.Popen[bytes], folder: Path, within: float) -> float:
+    """The host's stop of its download, or wfpy's end of the host's group,
+    each with ``within`` seconds in all: how long it took."""
+    started = time.monotonic()
+    if by == "wfpy":
+        _client_module._end_group(proc.pid, "vega", [str(folder)], by=started + within)
+    else:
+        host_program._stop_download(proc, within, str(folder))
+    return time.monotonic() - started
+
+
+@_READS_OPEN_FILES
+@pytest.mark.skipif(not _LINUX_PROC, reason="Linux's threads, as /proc gives them")
+@pytest.mark.parametrize("by", ["wfpy", "host"])
+def test_a_file_that_the_disk_opens_late_is_removed_too(tmp_path: Path, by: str) -> None:
+    """A thread that a busy disk holds in an ``open()`` writes its file into
+    the folder when the disk answers, stopped or killed. A stop that read the
+    download's files after half a second, and killed it, left that file. Here
+    the disk answers a second after the rest of the download has stopped: the
+    stop waits for it, and for no longer."""
+    with _held_in_an_open(tmp_path) as (proc, opened, waited_for, let_go):
+
+        def answer() -> None:
+            deadline = time.monotonic() + 30
+            while _client_module._state(proc.pid) != b"T" and time.monotonic() < deadline:
+                time.sleep(0.001)
+            time.sleep(1.0)
+            let_go()
+
+        disk = threading.Thread(target=answer)
+        disk.start()
+        took = _stop_or_end(by, proc, tmp_path, 60.0)
+        disk.join(timeout=60)
+        assert proc.wait(timeout=30) == -signal.SIGKILL
+    assert (opened.exists(), waited_for.exists()) == (False, False)
+    assert 1.0 <= took < 30, took
+
+
+@_READS_OPEN_FILES
+@pytest.mark.skipif(not _LINUX_PROC, reason="Linux's threads, as /proc gives them")
+@pytest.mark.parametrize("by", ["wfpy", "host"])
+def test_a_disk_that_does_not_answer_holds_a_stop_until_its_deadline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, by: str
+) -> None:
+    """The stop ends by its deadline all the same: the download is killed,
+    the files it had open are removed, and wfpy's trace names the thread that
+    had not stopped. The file that the disk still owes is the one that stays."""
+    trace = tmp_path / "trace.txt"
+    monkeypatch.setattr(_client_module, "_GROUP_END_TRACE", str(trace))
+    with _held_in_an_open(tmp_path) as (proc, opened, waited_for, _let_go):
+        assert opened.exists()
+        took = _stop_or_end(by, proc, tmp_path, 1.0)
+        assert not opened.exists() and waited_for.exists()
+        assert took < 10, took
+    assert proc.returncode == -signal.SIGKILL
+    if by == "wfpy":
+        said = trace.read_text()
+        assert re.search(rf"process {proc.pid}: threads not stopped in time: \d+ D in ", said), said
+
+
+@_READS_OPEN_FILES
+def test_the_end_of_a_hosts_group_has_one_deadline(
+    tmp_path: Path, stub_python: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A stop at once gives the hosts it kills the deadline of its own waits:
+    past it wfpy's process may end, and a group that is stopped then, and not
+    yet killed, would stay so. A kill ends the group twice, the second time
+    once the host is gone: by the same deadline, so that a disk that does not
+    answer is waited for once."""
+    from wfpy import _stop_runtime
+
+    ends: list[float] = []
+    end_group = _client_module._end_group
+
+    def noted(group: int, *how: Any, by: float, **more: Any) -> None:
+        ends.append(by)
+        end_group(group, *how, by=by, **more)
+
+    monkeypatch.setattr(_client_module, "_end_group", noted)
+    monkeypatch.setattr(_stop_runtime, "end_descendants", lambda *_, **__: [])
+    with _in_a_download(tmp_path, stub_python) as (host, _rid, _download):
+        monkeypatch.setattr(_client_module.REGISTRY, "hosts", lambda: [host])
+        deadline = time.monotonic() + 1.5
+        _stop_runtime.end_the_processes(deadline)
+        assert host.pid is not None and _gone_within([host.pid], 30)
+        host.kill()
+    assert len(ends) >= 2 and set(ends) == {deadline}
+    ends.clear()
+    with _in_a_download(tmp_path / "again", stub_python) as (host, _rid, _download):
+        before = time.monotonic()
+        host.kill()
+        by = before + _client_module.GROUP_END_S
+    assert len(ends) >= 2 and len(set(ends)) == 1 and by <= ends[0] < by + 10
 
 
 #: A process that holds open the files it is given, and says so.
@@ -5026,7 +5191,7 @@ def test_a_host_that_was_asked_no_download_is_killed_without_a_stop(
     monkeypatch.setattr(
         client,
         "_end_group",
-        lambda group, host, caches: (ended.append(group), end_group(group, host, caches)),
+        lambda group, *how, **by: (ended.append(group), end_group(group, *how, **by)),
     )
     folder = _pipeline(tmp_path / "models" / "m")
     with _stub_host(tmp_path, stub_python) as host:

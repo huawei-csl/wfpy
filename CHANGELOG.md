@@ -2492,8 +2492,14 @@ and Claude Code a turn as well.
   macOS says a process is stopped from the moment it is sent SIGSTOP,
   before a thread of it that was in the kernel has finished its system
   call: there the files are now read every 10 ms until two reads agree
-  (a Mac saw a file missed in 2 of about 1,220 stops). Both within the
-  stop's own half second; the macOS part has not yet run on a Mac.
+  (a Mac saw a file missed in 2 of about 1,220 stops); the macOS part has
+  not yet run on a Mac.
+  A disk that takes long to open a file (a busy spinning one, a network
+  drive) no longer leaves one either: the wait has the whole time of the
+  stop, 2 to 3 seconds, where it gave up after half a second. A stop takes
+  no longer for it, since a thread that the disk holds cannot end sooner
+  than it can stop. A disk that takes longer still than the stop can leave
+  one.
 - An agent on `transport="http"` with an OpenAI-shaped provider (`openai`,
   `openrouter`, `ollama`, or any other but `anthropic`) sends one system
   message, first: the agent's prompt and the runtime instruction joined

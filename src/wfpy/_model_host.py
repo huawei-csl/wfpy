@@ -224,9 +224,6 @@ DOWNLOAD_ARG = "--download"
 #: (``_end_downloads``): well within the ten seconds wfpy gives a closing host
 #: before it kills its process group.
 DOWNLOAD_END_S = 3.0
-#: How long the host waits for a download it stopped (SIGSTOP) to be stopped,
-#: before it reads the files the download has open.
-STOPPED_WAIT_S = 0.5
 #: On macOS, the time between two reads of a stopped process's open files
 #: (``_settled_open_files``): its state says stopped before the threads that
 #: were off a CPU in the kernel have finished their system calls, and an
@@ -6688,9 +6685,16 @@ def _stop_download(
     dead process has no descriptors to read. The files go before the kill,
     while the process is stopped: a host killed between its kill of the
     download and the removal would leave them, and no one could read them
-    from the dead process."""
+    from the dead process.
+
+    The stop has one deadline, ``timeout`` from now, and the wait for every
+    thread to be stopped has all of it. A thread that the disk holds in an
+    ``open()`` writes its file into the folder when the disk answers, stopped
+    or killed: read sooner, that file is not seen, and stays. Nor would the
+    stop be over sooner: a thread that cannot stop yet cannot end either."""
     if proc.poll() is not None:
         return
+    deadline = time.monotonic() + max(0.0, timeout)
     stop = getattr(signal, "SIGSTOP", None)
     # A download that has not asked to be continued by the host's end, which
     # it does before it opens a file, is killed without a stop: a host that
@@ -6703,7 +6707,6 @@ def _stop_download(
             except OSError:
                 pass
             else:
-                deadline = time.monotonic() + min(STOPPED_WAIT_S, max(0.0, timeout))
                 _wait_stopped(proc.pid, max(0.0, deadline - time.monotonic()))
                 if _DARWIN:
                     # Stopped, by its state: read until its files settle.
@@ -6714,10 +6717,10 @@ def _stop_download(
         # left alive would hold its partial files and its memory.
         proc.kill()
     try:
-        proc.wait(timeout=max(0.1, timeout))
+        proc.wait(timeout=max(0.1, deadline - time.monotonic()))
     except subprocess.TimeoutExpired:
-        # Killed and not yet gone (a write the kernel finishes first): it
-        # writes nothing more.
+        # Killed and not yet gone: the disk has not answered one of its
+        # calls. It writes nothing more, but for the file that call opens.
         pass
 
 
