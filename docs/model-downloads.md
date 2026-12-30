@@ -183,8 +183,8 @@ Each has `"v": 1`, `"event"`, `"name"` (the name pulled) and `"kind"`
     lines that went away (exit by SIGINT, 130 on Windows), with the last
     `filesDone`, `filesTotal`, `bytesDone`, `bytesTotal` seen, and
     `bytesKept`: what wfpy's partial files hold on disk once the download
-    has ended, which the next pull goes on from (null where no download
-    began);
+    has ended, which the next pull goes on from (all five null where no
+    download began);
   - `"discarded"`: `wfpy models pull NAME --discard` only, which
     downloads nothing: `partialsKept` and `bytesKept`, the partial files
     and their bytes it removed (0 and 0 where there was nothing);
@@ -197,13 +197,56 @@ Each has `"v": 1`, `"event"`, `"name"` (the name pulled) and `"kind"`
     or `address` and `file`, for a file an engine lists: the address that
     sent a web page in its place or refused it, and the file's name.
 
-A process that ends without an `end` line was killed: the download did not
-finish. A reader that goes away (closes its end of the pipe: an IDE's window
+A process that ends without an `end` line was killed, or was stopped while
+nobody read its lines or by more than two Ctrl-C, or was stopped while Python
+was still loading wfpy, before the command began (a fraction of a second): do
+not take its download for finished. Its last line can be cut in the middle.
+Every other pull has its `end`, one stopped while it read its arguments too.
+
+A reader that goes away (closes its end of the pipe: an IDE's window
 closed) stops the pull as a Ctrl-C does: the first line that finds no reader
-ends the download and removes its partial files, says
+ends the download, says
 `wfpy: the pull stopped: the reader of its lines is gone` on stderr, and the
-process ends by SIGINT; the lines after it, its `end` too, go nowhere. A
-reader that goes away after the `end` changes nothing.
+process ends by SIGINT; the lines after it, its `end` too, go nowhere. Where
+the pull had ended when its reader went, and only its last lines waited,
+nothing was stopped: stderr says
+`wfpy: the pull had ended. The reader of its last lines is gone`, and the exit
+status is 0. A reader that goes away after the `end` changes nothing.
+
+A failure is never lost. Where the `end` that says it has no reader, because
+the reader has gone or has taken nothing for 2 seconds, the same message is on
+stderr too, as one `Error:` line, and the exit status is 1.
+
+A reader that stops reading and keeps its end open (a pager on its first
+page, a program that is busy) holds back the lines alone. The download goes
+on; of the `progress` lines that wait, the last one is kept and the others
+are left out, since each says all that the one before it said; and the
+`end` of a pull that has ended, well or not, is waited for as long as the
+reader takes.
+
+A Ctrl-C ends the pull all the same: the download is stopped, and what it
+had is kept as after any stop. The lines that wait, but for those of how far
+it was, and then the `end` still go to the reader:
+
+- **A reader that takes anything of them, however slowly, has them all.** What
+  counts is what the pipe has given: one byte is enough, and wfpy waits until
+  the `end` has room in the pipe. Where that takes more than 5 seconds, one line
+  on stderr says that the reader is slow, that wfpy waits for it, and that
+  another Ctrl-C ends the wait.
+- **A reader that takes nothing is given up.** Once it has taken nothing for
+  2 seconds, one line on stderr says why the command has not ended yet. Once it
+  has taken nothing for 5 seconds, the process ends by SIGINT without the rest.
+
+```
+wfpy: nothing reads the lines of this pull. The pull is stopped. wfpy waits 3 more seconds for a reader, then ends without sending the rest. Press Ctrl-C again to end it now.
+```
+
+Its second sentence is `The pull had ended.` or `The pull had failed.` where
+the Ctrl-C came after that, while the `end` waited. The bytes a pipe has given
+are read on Linux. On a socket, and on macOS, a reader is seen to take a line
+at a time, not a byte. A second Ctrl-C ends at once a model host that is slow
+to close, and leaves the `end` one second more. A third one ends the process
+once the host is gone, with no wait for a line.
 
 ## How long a download may take
 

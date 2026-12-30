@@ -44,6 +44,7 @@ if TYPE_CHECKING:
     from wfpy._model_host import InParts
     from wfpy._model_host_client import HostSpec
     from wfpy._secret_pairs import HeldBack
+    from wfpy._stdio_runtime import LineWriter
     from wfpy.connectors import LoraTable, ModelTable
 
 #: The transports that run a generation model: ``local``, on a model host of
@@ -3445,6 +3446,39 @@ def _pull_request(
     }
 
 
+def _pull_events(
+    said: Any, writer: LineWriter | None, watch: Any, kept: dict[str, Any] | None = None
+) -> Any:
+    """What a pull does with each event of its download, on the thread that
+    reads the host: ``watch`` at once (``kept`` beside the event's own
+    fields), and ``said``, which writes its lines, by ``writer`` where the
+    command has one, so that a reader that has stopped reading does not hold
+    that thread."""
+
+    def on_event(event: dict[str, Any]) -> None:
+        if watch is not None:
+            watch({**event, **(kept or {})})
+        if writer is None:
+            said(event)
+            return
+        # How far the download is, not that it begins or has ended: a later
+        # one says all of it again.
+        progress = event.get("event") == "downloading" and event.get("cache") is None
+        writer.put(lambda: said(event), replaces=progress)
+
+    return on_event
+
+
+def _pull_lines_end(lines: _DownloadLines, writer: LineWriter | None) -> None:
+    """A pull's download has ended, or was stopped: its words are taken from
+    the terminal's line, by the thread that writes them, so that they do not
+    come back under the command's next line."""
+    if writer is None:
+        lines.close()
+    else:
+        writer.put(lines.close)
+
+
 def pull_model(
     name: str,
     *,
@@ -3456,12 +3490,14 @@ def pull_model(
     discard: bool = False,
     watch: Any = None,
     asks: dict[str, Any] | None = None,
+    writer: LineWriter | None = None,
 ) -> dict[str, Any]:
     """``wfpy models pull``: the model an agent's ``model=name`` would load,
     put in its host's cache (or, with ``download`` false, whether it is
     there). The host is started and ended here. A folder is not pulled: it
     is loaded where it is. ``progress``, where given, gets each event of the
-    download (``downloading``, ``downloaded``) in place of the lines."""
+    download (``downloading``, ``downloaded``) in place of the lines;
+    ``writer``, where given, writes them (`_pull_events`)."""
     import types
 
     from wfpy import connectors
@@ -3510,17 +3546,10 @@ def pull_model(
             f"model {name!r} is the folder {model_id}, which a run loads where it is: a folder is "
             "not pulled"
         )
-    on_event = progress or _DownloadLines("", table, resolved.host.name, say_line=say).event
-    if watch is not None:
-        said = on_event
-
-        # What a stop keeps of listed files is read from their store.
-        kept = {"look": _store_of(table, resolved.host.env).look} if ours is not None else {}
-
-        def on_event(event: dict[str, Any]) -> None:
-            watch({**event, **kept})
-            said(event)
-
+    lines = _DownloadLines("", table, resolved.host.name, say_line=say)
+    # What a stop keeps of listed files is read from their store.
+    kept = {"look": _store_of(table, resolved.host.env).look} if watch and ours else {}
+    on_event = _pull_events(progress or lines.event, writer, watch, kept)
     generations = Generations()
     held = token_held_back(table, resolved.host)
     request = ours or {
@@ -3538,6 +3567,7 @@ def pull_model(
             host, _ = REGISTRY.host_for(resolved.host, generations)
             reply = pull(host, request, on_event=on_event, generations=generations)
         finally:
+            _pull_lines_end(lines, writer)
             REGISTRY.run_finished()
     if ours is not None and not reply.get("cached"):
         # Files placed by hand that are not the listed ones, where nothing
@@ -3596,6 +3626,7 @@ def pull_lora(
     progress: Any = None,
     discard: bool = False,
     watch: Any = None,
+    writer: LineWriter | None = None,
 ) -> dict[str, Any]:
     """``wfpy models pull --lora``: the LoRA ``options["loras"]`` would name
     by ``name``, put in the cache of its host (``lora_host``), or with
@@ -3614,14 +3645,8 @@ def pull_lora(
         )
     spec = _host_spec(lora_host(workspace, host))
     held = token_held_back(table, spec, chosen=host is not None)
-    on_event = progress or _DownloadLines("", table, spec.name, lora=True, say_line=say).event
-    if watch is not None:
-        said = on_event
-
-        def on_event(event: dict[str, Any]) -> None:
-            watch(event)
-            said(event)
-
+    lines = _DownloadLines("", table, spec.name, lora=True, say_line=say)
+    on_event = _pull_events(progress or lines.event, writer, watch)
     request = {
         "op": "pull",
         "engine": "diffusers",
@@ -3644,6 +3669,7 @@ def pull_lora(
             started, _ = REGISTRY.host_for(spec, generations)
             reply = pull(started, request, on_event=on_event, generations=generations)
         finally:
+            _pull_lines_end(lines, writer)
             REGISTRY.run_finished()
     no = _not_pulled(table, reply, held, download and not discard)
     return {**reply, **no, "engine": "diffusers", "host": spec.name}

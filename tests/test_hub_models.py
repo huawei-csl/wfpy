@@ -1145,7 +1145,7 @@ def test_every_line_of_the_hub_commands_is_said_through_the_door() -> None:
     source = inspect_module.getsource(cli._models_hub)
     assert 'said_lines = "\\n".join(_hub_models.shown(line, 2000) for line in lines)' in source
     assert 'print(f"Error: {said_lines}"' in source
-    assert source.count("print(") == 4  # the stop, the error, the JSON, the lines
+    assert source.count("print(") == 3  # the error, the JSON, the lines
 
 
 def test_shown_cuts_at_its_bytes_and_shows_every_character_that_does_not_print() -> None:

@@ -133,7 +133,9 @@ class Project:
         (files / sha(NET)).write_bytes(net)
         (files / sha(VOICE)).write_bytes(voice)
 
-    def start(self, *argv: str, **env: str) -> subprocess.Popen[str]:
+    def start(
+        self, *argv: str, stderr: int = subprocess.PIPE, **env: str
+    ) -> subprocess.Popen[str]:
         """``wfpy <argv>`` in a process of its own, as a terminal starts it."""
         code = (
             "import signal; signal.signal(signal.SIGINT, signal.default_int_handler)\n"
@@ -143,7 +145,7 @@ class Project:
         return subprocess.Popen(
             [sys.executable, "-c", code, *argv],
             stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
+            stderr=stderr,
             text=True,
             cwd=self.folder,
             env={**os.environ, "PYTHONPATH": src, "PYTHONUNBUFFERED": "1", **env},
@@ -978,6 +980,47 @@ def test_the_checks_say_how_far_they_are_beside_their_answer(
         json.loads(said.out)
         assert _timeless(said.err) == _placed_said(project, "hum")
         assert '"ready": true' in said.out
+
+
+@_LINUX
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ("models", "needed", "flow.py"),
+        ("models", "list", "--check"),
+        ("engines", "check", "tones", "--real"),
+    ],
+    ids=["needed", "list", "engines"],
+)
+def test_a_check_that_nobody_reads_goes_on_and_a_ctrl_c_ends_it(
+    project: Project, argv: tuple[str, ...]
+) -> None:
+    """How far it is waits for a reader of stderr on a thread of its own, not
+    on the one that reads the host: the host's answer is heard, and the host
+    is closed, whatever the reader does."""
+    project.place()
+    end, full = os.pipe()
+    os.set_blocking(full, False)
+    with contextlib.suppress(BlockingIOError):
+        while True:
+            os.write(full, b"." * 4096)
+    os.set_blocking(full, True)
+    proc = project.start(*argv, "--json", stderr=full)
+    os.close(full)
+    try:
+        notes = [project.cache / "files" / f"{sha(data)}.checked" for data in (NET, VOICE)]
+        until(
+            lambda: proc.poll() is not None
+            or (all(note.exists() for note in notes) and not _processes(proc.pid))
+        )
+        assert proc.poll() is None  # its lines are not read yet
+        proc.send_signal(signal.SIGINT)
+        proc.wait(LONG)
+    finally:
+        proc.kill()
+        proc.wait(LONG)
+        os.close(end)
+    assert proc.returncode == -signal.SIGINT
 
 
 @_LINUX
