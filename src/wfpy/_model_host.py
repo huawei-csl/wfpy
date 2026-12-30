@@ -218,8 +218,9 @@ END_LATE_S = 2.0
 #: ``open()`` among them gives the process a file after the first read. A
 #: thread that was preempted runs again within a scheduling quantum, 10 ms
 #: on macOS; the reads go on until two in a row agree, within the stop's
-#: own bound. A system call asleep longer than this (a slow disk) is not
-#: waited for.
+#: own bound. A system call asleep longer than this (a slow disk) is waited
+#: for by the removal of what those reads found, after which the files are
+#: read again (``_stop_download``).
 OPEN_FILES_SETTLE_S = 0.01
 _MIB = 1024 * 1024
 #: What a host does with a loaded model between firings (``residency`` of a
@@ -2016,27 +2017,46 @@ def _stop_download(
     thread to be stopped has all of it. A thread that the disk holds in an
     ``open()`` writes its file into the folder when the disk answers, stopped
     or killed: read sooner, that file is not seen, and stays. Nor would the
-    stop be over sooner: a thread that cannot stop yet cannot end either."""
+    stop be over sooner: a thread that cannot stop yet cannot end either.
+
+    A process can be said stopped while a thread of it is still in an
+    ``open()``: on macOS always, on Linux past the deadline. That thread
+    waits for its folder, and so does the removal of a file there, so the
+    files are read again after each removal, until a read finds none new.
+    One more read costs a stop on macOS 12 ms (``OPEN_FILES_SETTLE_S``), on
+    Linux less than one. A thread that is in the ``open()`` when the first
+    read finds no partial file at all is not waited for by anything."""
     if proc.poll() is not None:
         return
     deadline = time.monotonic() + max(0.0, timeout)
     stop = getattr(signal, "SIGSTOP", None)
+    stopped = False
+    taken: set[tuple[str, int, int]] = set()
     # A download that has not asked to be continued by the host's end, which
     # it does before it opens a file, is killed without a stop: a host that
     # died in the stop would leave it stopped for good.
     try:
-        files = None
         if stop is not None and _continued_at_the_hosts_end(proc.pid):
             try:
                 os.kill(proc.pid, stop)
             except OSError:
                 pass
             else:
+                stopped = True
                 _wait_stopped(proc.pid, max(0.0, deadline - time.monotonic()))
-                if _DARWIN:
-                    # Stopped, by its state: read until its files settle.
-                    files = _settled_open_files(proc.pid, deadline)
-        _remove(_partials(proc.pid, where, files))
+        # Read again after each removal, until nothing is new; past the
+        # deadline once more, since a removal the disk held is where a new
+        # one comes from. One not stopped is read once: it opens files on.
+        last = not stopped
+        while True:
+            # On macOS, stopped by its state alone: read until they settle.
+            files = _settled_open_files(proc.pid, deadline) if stopped and _DARWIN else None
+            new = [part for part in _partials(proc.pid, where, files) if part not in taken]
+            _remove(new)
+            taken.update(new)
+            if last or not new:
+                break
+            last = time.monotonic() >= deadline
     finally:
         # Whatever the read raised, the download is killed: a stopped one
         # left alive would hold its partial files and its memory.

@@ -2620,14 +2620,16 @@ and Claude Code a turn as well.
   network drive) no longer leaves one either: the wait has the whole time of
   the stop, 2 to 3 seconds, where it gave up after half a second. A stop
   takes no longer for it, since a thread that the disk holds cannot end
-  sooner than it can stop. A disk that takes longer still than the stop can
-  leave one, and on macOS one that takes more than 10 ms. A download whose
-  model host was killed or crashed is stopped the same way. It removed the
-  files it had open and ended, while its other threads went on and opened
-  more: it now starts a small process that stops it, removes its files and
-  ends it, as the host does. Where the system can start no process, it ends
-  as before. Nor does such a download ask its server for the file once more
-  before it ends.
+  sooner than it can stop. On macOS the files are read again after each
+  removal, which waits for a slow disk as the opening of a file does. A disk
+  that takes longer still than the stop can leave one, and so can, on macOS,
+  one that takes more than 10 ms while the download has no other partial
+  file open. A download whose model host was killed or crashed is stopped
+  the same way. It removed the files it had open and ended, while its other
+  threads went on and opened more: it now starts a small process that stops
+  it, removes its files and ends it, as the host does. Where the system can
+  start no process, it ends as before. Nor does such a download ask its
+  server for the file once more before it ends.
 - An agent on `transport="http"` with an OpenAI-shaped provider (`openai`,
   `openrouter`, `ollama`, or any other but `anthropic`) sends one system
   message, first: the agent's prompt and the runtime instruction joined

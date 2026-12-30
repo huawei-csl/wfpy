@@ -79,6 +79,7 @@ import atexit
 import collections
 import dataclasses
 import errno
+import functools
 import json
 import logging
 import os
@@ -1472,12 +1473,23 @@ def _end_group(
     holds in an ``open()`` writes its file into the folder when the disk
     answers, stopped or killed, and read sooner that file is not seen, and
     stays. Nor would the end come sooner: a thread that cannot stop yet cannot
-    end either."""
+    end either. On macOS, which says a group stopped while a thread of it is
+    still in an ``open()``, the files are removed before the kill, and read
+    again after each removal (the host's ``_stop_download`` says why)."""
     deadline = time.monotonic() + GROUP_END_S if by is None else by
     stopped_by = deadline - GROUP_GONE_WAIT_S
     held = set() if held is None else held
     members: list[int] = []
-    partials: list[tuple[str, int, int]] = []
+    # Each partial file read, and what came of its removal. One held on two
+    # descriptors, or by two processes, is removed, and said, once.
+    partials: dict[tuple[str, int, int], str] = {}
+
+    def remove(files: list[tuple[str, int, int]]) -> None:
+        for path, device, inode in files:
+            result = partials[path, device, inode] = _unlink_partial(path, device, inode)
+            if _GROUP_END_TRACE:
+                _trace(f"host {host}: group {group}: unlink {path}: {result}")
+
     try:
         if _open_files_readable():
             roots = _real_folders(caches)
@@ -1497,19 +1509,24 @@ def _end_group(
                     for pid in members:
                         if running := _running_threads(pid):
                             _trace(f"process {pid}: threads not stopped in time: {running}")
-                settled = _settled_files(members, stopped_by, host, group)
-                for pid in members:
-                    partials += _open_partials(pid, roots, settled.get(pid))
+                while True:
+                    settled = _settled_files(members, stopped_by, host, group)
+                    read = [
+                        part for pid in members
+                        for part in _open_partials(pid, roots, settled.get(pid))
+                    ]  # fmt: skip
+                    new = [part for part in dict.fromkeys(read) if part not in partials]
+                    partials.update(dict.fromkeys(new, ""))
+                    if not (_DARWIN and new) or time.monotonic() >= stopped_by:
+                        break
+                    # On a thread: the disk can hold a removal, and the kill
+                    # does not wait for it past its time.
+                    within(stopped_by - time.monotonic(), functools.partial(remove, new))
     finally:
         # Whatever came of the read: a group left stopped would hold its
         # files, and its host, for good.
         _kill(group)
-    # A file held on two descriptors, or by two processes, is read once for
-    # each: it is removed, and said, once.
-    for path, device, inode in dict.fromkeys(partials):
-        result = _unlink_partial(path, device, inode)
-        if _GROUP_END_TRACE:
-            _trace(f"host {host}: group {group}: unlink {path}: {result}")
+    remove([part for part, result in partials.items() if not result])
     left = [pid for pid in members if pid != group and pid not in held]
     while left := [pid for pid in left if not _let_go(pid)]:
         if time.monotonic() >= deadline:

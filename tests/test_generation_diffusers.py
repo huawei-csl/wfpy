@@ -4768,7 +4768,10 @@ _THREADED_STOPS = 30
 
 def _file_system(path: Path) -> str:
     """The type of the file system that holds ``path``, as Linux's
-    ``/proc/self/mountinfo`` says."""
+    ``/proc/self/mountinfo`` says; nothing where there is none (macOS, whose
+    temporary folder is on the disk)."""
+    if not _LINUX_PROC:
+        return ""
     real = os.path.realpath(path)
     best, kind = "", ""
     for line in Path("/proc/self/mountinfo").read_text().splitlines():
@@ -4971,6 +4974,36 @@ def test_a_disk_that_does_not_answer_holds_a_stop_until_its_deadline(
     if by == "wfpy":
         said = trace.read_text()
         assert re.search(rf"process {proc.pid}: threads not stopped in time: \d+ D in ", said), said
+
+
+@_READS_OPEN_FILES
+@pytest.mark.skipif(not _LINUX_PROC, reason="Linux's threads, as /proc gives them")
+def test_a_removal_held_past_the_stops_deadline_is_followed_by_a_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A removal waits for the folder that a thread in an ``open()`` holds.
+    Where the disk answers both past the stop's deadline, the file is there
+    when the removal returns: the stop reads once more before its kill."""
+    remove, removed = host_program._remove, []
+
+    def held(partials: list[tuple[str, int, int]]) -> None:
+        remove(partials)
+        removed.append([Path(path).name for path, _device, _inode in partials])
+        let_go()
+        descriptors, until = Path(f"/proc/{proc.pid}/fd"), time.monotonic() + 30
+        while time.monotonic() < until and not any(
+            os.path.realpath(each) == str(waited_for) for each in descriptors.iterdir()
+        ):
+            time.sleep(0.001)
+            if len(removed) > 1:
+                break
+
+    monkeypatch.setattr(host_program, "_remove", held)
+    with _held_in_an_open(tmp_path) as (proc, opened, waited_for, let_go):
+        _stop_or_end("host", proc, tmp_path, 0.3)
+        assert proc.wait(timeout=30) == -signal.SIGKILL
+    assert removed == [["a.incomplete"], ["b.incomplete"]]
+    assert (opened.exists(), waited_for.exists()) == (False, False)
 
 
 @_READS_OPEN_FILES
@@ -5606,21 +5639,21 @@ def _end_a_download_by_its_hosts_death(
 
 
 @_READS_OPEN_FILES
-def test_a_download_whose_host_is_gone_is_ended_whole(tmp_path: Path, stub_python: str) -> None:
+@_SYSTEMS
+def test_a_download_whose_host_is_gone_is_ended_whole(tmp_path: Path, host_python: str) -> None:
     """A download that read its own open files and then ended left the file
     that another of its threads opened in between: 227 ends of 240, of eight
     threads that write small files on ext4. It has itself ended from outside
     instead, by what its host would have done: every thread stopped before
-    its files are read. Nothing of it is left, that process neither. Not on
-    macOS's ways answered from Linux, where a disk that holds an ``open()``
-    longer than ``OPEN_FILES_SETTLE_S`` is not waited for: a limit of every
-    stop there."""
+    its files are read. Nothing of it is left, that process neither. On
+    macOS's ways a thread can still be in its ``open()`` when they are read:
+    they are read again after each removal."""
     left = []
     with _on_a_disk(tmp_path) as root:
         for attempt in range(5):
             folder = root / f"end-{attempt}"
             folder.mkdir()
-            left += _end_a_download_by_its_hosts_death(stub_python, folder, 8)[1]
+            left += _end_a_download_by_its_hosts_death(host_python, folder, 8)[1]
     assert left == []
 
 

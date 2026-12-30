@@ -2609,11 +2609,24 @@ stays stdlib only), by the same rule: a file in a cache the host named, and
 only while its path names the device and inode libproc gave with it. What
 libproc says of a process does not say that a thread of it is still in the
 kernel, so the files are read until two reads 10 ms apart agree
-(`OPEN_FILES_SETTLE_S`), and a file that the disk takes longer to open is
-missed. On these ways answered from Linux, on a busy spinning disk, 3 of 240
-ends of a download whose host was gone left files so: the disk held its
-threads for about a second. A longer time between the reads is no cure: with
-0.4 s, 13 of 240 did, the disk being busier then.
+(`OPEN_FILES_SETTLE_S`). These two miss a file that the disk takes longer to
+open. The thread that opens it waits for its folder, and so does the removal
+of another file there: what was read is removed while the process is stopped,
+and its files are read again, until a read finds none new or the stop's one
+deadline is reached. wfpy, which kills a group by its deadline whatever the
+disk does, makes that removal on a thread of its own. The further read costs a
+stop about 12 ms.
+
+Measured on these ways answered from Linux, not on a Mac, the old code and the
+new by turns under the same load of a spinning disk: of 240 ends of a download
+whose host was gone, 14 left files with the first two reads alone, and one
+with the further ones, whose stop the disk held past its whole deadline. With
+every `open()` held for 0.8 s, 240 of 240 stops left files before, and 10 do
+now. The four that a trace shows, all stops by the host, had read no partial
+file at all: there was no removal to wait with. A longer time between the two
+reads is no cure: with 0.4 s, 13 of 240 ends left files. That a removal waits
+as the `open()` does is how Linux's file systems lock a folder; it is not
+known of APFS.
 
 | Linux | macOS | what holds |
 | --- | --- | --- |
@@ -4842,7 +4855,7 @@ the download parts, which need the network.
 | The last reading of the room before a load is let go, made with the caches given back when the reading before it was not, is held by no test: it matters only when the pool changes while the load reads the device rather than waits (the wake is then lost, and the next reading is made without a trim), and no gate holds a reading open | a gate on the stand-ins' reading of the device, or a count of the pool's changes in place of the wake |
 | A LoRA's room is decided outside the queue of the loads that wait for room: it is asked inside a generation, waits for nothing, and is refused when it does not fit at once | a LoRA's room served in the queue, the generation waiting for it under its own bound |
 | The NVML reading of a process's CUDA context (`nvmlDeviceGetComputeRunningProcesses_v3`, by ctypes) and the words of CUDA's out-of-memory error the engine reads are held by no drift check: the stand-ins answer neither, and a driver that changes them falls back to the assumed context, or to the error's own words | a check of the real driver's answers beside the drift check |
-| A partial file can be left by a download blocked in the kernel until the deadline of its stop (`DOWNLOAD_END_S`, `GROUP_END_S`: a slow or network file system), which opens a file after its files were read; by one whose host is gone and that can start no process to end it (`_end_from_outside`), and so ends by itself while another of its threads opens a file; on macOS, by a disk that holds an `open()` longer than 10 ms (`OPEN_FILES_SETTLE_S`), and by the window of the next row; and on a system that is neither Linux nor macOS, by every download killed, since no process's open files are read there | removing the partial files by their name from the hub's folder, which needs the hub's naming kept in step |
+| A partial file can be left by a download blocked in the kernel until the deadline of its stop (`DOWNLOAD_END_S`, `GROUP_END_S`: a slow or network file system), which opens a file after its files were read; by one whose host is gone and that can start no process to end it (`_end_from_outside`), and so ends by itself while another of its threads opens a file; on macOS, by a disk that holds an `open()` longer than 10 ms (`OPEN_FILES_SETTLE_S`) while the download has no other partial file open, whose removal would wait for it, and by the window of the next row; and on a system that is neither Linux nor macOS, by every download killed, since no process's open files are read there | removing the partial files by their name from the hub's folder, which needs the hub's naming kept in step |
 | On macOS, a host killed outright between its stop of a download and its kill leaves the download stopped. The window is the host's wait for the stop to take hold and its read of the download's files: about 1 ms for a download that sleeps (median 1.08 ms, largest 1.41 ms over 40 stops, measured in review on the emulation of macOS on Linux), and up to `DOWNLOAD_END_S` (3 s) more for a download in the kernel, which a stop takes hold of only as it leaves the kernel: at the end of a file, the emulation measured 0.21 s and 0.50 s, the most that wait had then (whether macOS's stop waits so is not probed). It is reached only when something outside wfpy kills the host: alone, or after wfpy, since a host whose wfpy is gone ends its downloads (in the emulation, at the end of a file, a kill of wfpy and then of the host 0.1 s later left the download stopped 5 times of 5; the two kills back to back, 0 times of 5). wfpy's own kills end the host's whole group, and its end of the group stops, reads and removes as the host does, while wfpy lives. What is left: the stopped download and its memory (the Xet downloader holds the file in memory), until the user logs out, and its partial file only if the stop came while a file was still being written; at the end of a file, where the window is widest, the partial file has already been renamed whole (three reproductions in review held none); a later pull is not blocked, since the hub gives each download a partial file of its own | the download in a process group of its own inside the host's session, which the kernel sends SIGHUP and SIGCONT when the host, the session's leader, dies, so that it runs its watch and ends; not done here, since it changes which group wfpy ends when it ends a host |
 | A download whose host is gone stays stopped if the process that ends it (`--end-download`) is itself killed outright between its stop of the download and its kill, on Linux too: nothing is left then to continue it. That window is the wait for the stop and the read of the files, and only something outside wfpy kills that process alone: wfpy ends the whole group | the same as for the row above |
 | Where the home folder is itself the checkout and the project has no `.wfpy`, the user's connectors file is a file of the project, and its `download = true` counts | nothing wfpy can see: such a project is trusted as the user |
