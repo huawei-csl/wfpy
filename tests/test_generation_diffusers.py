@@ -6889,6 +6889,26 @@ def test_a_lora_not_in_the_cache_is_not_downloaded_without_leave(
     assert _events(tmp_path, "pipe.call") == []
 
 
+def test_a_lora_whose_repository_is_here_without_its_file_is_said_once(
+    tmp_path: Path, stub_python: str
+) -> None:
+    """The cache has the repository, for another of its files: that this one
+    is not in the cache is all there is to say, and is said once."""
+    cache = tmp_path / "hf" / "hub"
+    repo = cache / "models--org--style"
+    (repo / "snapshots" / COMMIT).mkdir(parents=True)
+    (repo / "refs").mkdir()
+    (repo / "refs" / "main").write_text(COMMIT)
+    table = '[loras.style]\nmodel = "org/style"\nweight_name = "ink.safetensors"\n'
+    source = _project(tmp_path, stub_python, _folder_model(tmp_path) + table)
+    flow = _flow(_illustrator(options={"loras": {"style": 1}}))
+    with pytest.raises(ModelHostError) as err:
+        _run(flow, tmp_path, source, allow_missing_models=True)
+    message = str(err.value)
+    assert err.value.code == "not-cached" and message.count("not in the") == 1, message
+    assert f"is not in the Hugging Face cache of host 'default' ({cache})" in message
+
+
 def test_a_lora_is_downloaded_with_leave_then_read_from_the_cache(
     tmp_path: Path, stub_python: str, capsys: pytest.CaptureFixture[str]
 ) -> None:
