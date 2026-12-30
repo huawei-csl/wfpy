@@ -391,7 +391,8 @@ of its ends it deletes the connection those two ports have. It takes out that
 one `connect(...)`; what else stands on its line stays, with the line's
 comments. An expression is read as a diagram's name too, and is refused where it
 may be either of two connections (`ambiguous_port`). A connection the wrong way round
-can be deleted, and one that names no connection is `edge_not_found`.
+can be deleted. Ends that name no connection are `edge_not_found`, and so is an
+id that says a side its port does not have.
 
 An end given by an id is the port that has that id, whatever its name holds.
 An end of a port that is declared on the other side is refused in any form

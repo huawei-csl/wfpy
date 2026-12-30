@@ -1300,6 +1300,79 @@ def test_a_deletion_that_names_no_connection_writes_nothing(tmp_path: Path) -> N
     assert Path(path).read_text(encoding="utf-8") == before
 
 
+TWO_OF_A_NAME = """
+@workflow(inputs={"Go": str, "Both": str}, outputs={"R": str, "Both": str})
+def flow():
+    a = Up()
+    b = Up()
+    connect("Go", a.In)
+    connect(a.Out, "R")
+    connect("Both", b.In)
+    connect(b.Out, "Both")
+"""
+
+
+@pytest.mark.parametrize(
+    ("source", "target", "gone"),
+    [
+        ("wf:Go", "n:a:p:In", 'connect("Go", a.In)'),
+        ("wf:in:Go", "n:a:p:In", 'connect("Go", a.In)'),
+        ("wf:input:Go", "n:a:in:p:In", 'connect("Go", a.In)'),
+        # `Go` is no output, `a.In` no output, `R` no input.
+        ("wf:out:Go", "n:a:p:In", None),
+        ("wf:output:Go", "n:a:p:In", None),
+        ("wf:Go", "n:a:out:p:In", None),
+        ("n:a:in:p:Out", "wf:R", None),
+        ("n:a:p:Out", "wf:in:R", None),
+        # Each of two ports of one name has the connections of its side.
+        ("wf:in:Both", "n:b:p:In", 'connect("Both", b.In)'),
+        ("wf:out:Both", "n:b:p:In", None),
+        ("n:b:p:Out", "wf:out:Both", 'connect(b.Out, "Both")'),
+        ("n:b:p:Out", "wf:in:Both", None),
+    ],
+)
+def test_an_id_of_a_side_its_port_does_not_have_names_no_connection(
+    tmp_path: Path, source: str, target: str, gone: str | None
+) -> None:
+    path = _file(tmp_path, TWO_OF_A_NAME)
+    before = Path(path).read_text(encoding="utf-8")
+    answer = _ask(path, "deleteEdge", sourceId=source, targetId=target)
+    if gone is None:
+        assert (answer.status, answer.diagnostic["code"]) == ("error", "edge_not_found")
+        assert Path(path).read_text(encoding="utf-8") == before
+    else:
+        assert answer.status == "ok", answer.message
+        assert Path(path).read_text(encoding="utf-8") == before.replace(f"    {gone}\n", "")
+
+
+@pytest.mark.parametrize(
+    ("line", "turned"),
+    [
+        ('connect(a.Out, "R")', 'connect("R", a.Out)'),
+        ('connect("Go", a.In)', 'connect(a.In, "Go")'),
+        ('connect("Go", a.In)', 'connect("R", a.In)'),
+        ('connect(a.Out, "R")', "connect(b.In, a.Out)"),
+        ('connect(b.Out, "Both")', 'connect("Both", a.Out)'),
+    ],
+)
+def test_every_connection_of_a_graph_is_deleted_by_its_ids(
+    tmp_path: Path, line: str, turned: str
+) -> None:
+    """One the wrong way round too: the ids of its ends say the sides it is
+    drawn on."""
+    path = _file(tmp_path, TWO_OF_A_NAME.replace(line, turned))
+    before = Path(path).read_text(encoding="utf-8")
+    gone = set()
+    for edge in _sidecar(path)["edges"]:
+        ids = {"sourceId": edge["from"]["portId"], "targetId": edge["to"]["portId"]}
+        answer = _ask(path, "deleteEdge", **ids)
+        assert answer.status == "ok", (ids, answer.message)
+        left = Path(path).read_text(encoding="utf-8").splitlines()
+        gone |= {text.strip() for text in before.splitlines() if text not in left}
+        Path(path).write_text(before, encoding="utf-8")
+    assert len(gone) == 4 and turned in gone
+
+
 SIDES = """
 @workflow(inputs={"Go": str, "in:Text": str, "Both": str}, outputs={"R": str, "Both": str})
 def flow():

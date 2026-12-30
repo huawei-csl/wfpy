@@ -17,6 +17,7 @@ import textwrap
 import warnings
 from pathlib import Path
 from collections.abc import Collection
+from collections.abc import Collection
 from typing import (
     IO,
     TYPE_CHECKING,
@@ -1038,6 +1039,33 @@ def plain_end_text(given: str) -> str:
 #: workflow's own.
 _NODE_PORT_ID = re.compile(r"n:([^:]+):(?:(in|out):)?p:(.+)", re.S)
 _OWN_PORT_ID = re.compile(r"wf:(?:(in|out|input|output):)?(.+)", re.S)
+
+
+def _read_port_id(text: str) -> tuple[str, str | None, str] | None:
+    """The node, empty for the workflow's own, the side of a connection
+    (`out` for the source) and the port that the id `text` says; the side is
+    None where it says none. None for what is no id."""
+    if (of_node := _NODE_PORT_ID.fullmatch(text)) is not None:
+        return of_node[1], of_node[2], of_node[3]
+    if (own := _OWN_PORT_ID.fullmatch(text)) is not None:
+        # An input of the workflow is a source inside it. `wf:input:Text`
+        # is the id of the node that port is drawn on.
+        side = {"in": "out", "input": "out", "out": "in", "output": "in"}.get(own[1])
+        return "", side, own[2]
+    return None
+
+
+def _sides_drawn(nodes: list[dict[str, Any]], owner: str, word: str) -> set[str]:
+    """The sides of a connection the port `word` of the node `owner`, or of
+    the workflow (`owner` empty), is drawn on among `nodes`."""
+    sides: set[str] = set()
+    for node in nodes:
+        at = "" if node.get("kind") in ("wf-input", "wf-output") else str(node["id"])
+        if at == owner:
+            for port in node.get("ports") or []:
+                if port_word(at, port) == word:
+                    sides.add(str(port["direction"]))
+    return sides
 
 
 def own_port_name(expr: str) -> str | None:
@@ -4756,18 +4784,11 @@ class RewriteEngine:
         The side is the port's own, as it is drawn, and an id that says
         another one (of a diagram drawn before an edit) is no such port's."""
         text = given.strip()
-        of_node = _NODE_PORT_ID.fullmatch(text)
-        of_workflow = _OWN_PORT_ID.fullmatch(text)
+        of_id = _read_port_id(text)
         said: str | None = None
-        if of_node is not None:
-            owner, said, word = of_node.groups()
-            text = f"{owner}.{word}"
-        elif of_workflow is not None:
-            # An input of the workflow is a source inside it. `wf:input:Text`
-            # is the id of the node that port is drawn on.
-            owner, word = "", of_workflow[2]
-            said = {"in": "out", "input": "out", "out": "in", "output": "in"}.get(of_workflow[1])
-            text = python_literal(word)
+        if of_id is not None:
+            owner, said, word = of_id
+            text = f"{owner}.{word}" if owner else python_literal(word)
         else:
             name = own_port_name(text)
             plain = plain_end_text(text)
@@ -4798,18 +4819,8 @@ class RewriteEngine:
         connection. It may where no declaration says its side, and where one
         says both (`inout`). `as_port` is `port_given`'s."""
         fn, _body = self._get_workflow_body(workflow)
-        cached = getattr(self, "_drawn_cache", None)
-        if cached is None or cached[0] is not self.module or cached[1] != workflow:
-            graph = self.export_workflow_graph(workflow=workflow, include_nested=False)
-            cached = self._drawn_cache = (self.module, workflow, graph["nodes"])
-        nodes: list[dict[str, Any]] = cached[2]
-        sides: set[str] = set()
-        for node in nodes:
-            at = "" if node.get("kind") in ("wf-input", "wf-output") else str(node["id"])
-            if at == owner:
-                for port in node.get("ports") or []:
-                    if port_word(at, port) == word:
-                        sides.add(str(port["direction"]))
+        nodes = self._drawn_nodes(workflow)
+        sides = _sides_drawn(nodes, owner, word)
         if not sides or side in sides:
             return True
         # The port is drawn on the other side alone: by its declaration, or
@@ -4845,6 +4856,14 @@ class RewriteEngine:
             }
         )
         return True
+
+    def _drawn_nodes(self, workflow: str | None) -> list[dict[str, Any]]:
+        """The nodes of the graph this engine draws of `workflow`."""
+        cached = getattr(self, "_drawn_cache", None)
+        if cached is None or cached[0] is not self.module or cached[1] != workflow:
+            graph = self.export_workflow_graph(workflow=workflow, include_nested=False)
+            cached = self._drawn_cache = (self.module, workflow, graph["nodes"])
+        return cast("list[dict[str, Any]]", cached[2])
 
     def port_as_written(
         self, expr: str, side: str, workflow: str | None = None, *, shown: bool = False
@@ -7603,10 +7622,19 @@ class RewriteEngine:
         `port_as_written`). An editor names a port as it is drawn, another
         caller as the file writes it: an expression is read both ways, and
         what is written decides. An id of the graph says the attribute, and a
-        port (`from_port`) the name."""
+        port (`from_port`) the name. An id that says a side its port is not
+        drawn on is no port's, so no connection has it; nor has one the id of
+        the other of two ports of a name."""
         if expr:
             text = str(expr).strip()
-            if _NODE_PORT_ID.fullmatch(text) or _OWN_PORT_ID.fullmatch(text):
+            if (of_id := _read_port_id(text)) is not None:
+                owner, said, word = of_id
+                if said is not None:
+                    sides = _sides_drawn(self._drawn_nodes(workflow), owner, word)
+                    if said not in sides or (said != side and side in sides):
+                        raise RewriteError(
+                            message="Edge not found", diagnostic={"code": "edge_not_found"}
+                        )
                 return self.end_given(text, side, workflow)[0], (False,)
             return text, (False, True)
         if port is not None:

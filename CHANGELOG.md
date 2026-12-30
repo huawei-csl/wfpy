@@ -1513,7 +1513,8 @@ and Claude Code a turn as well.
 - `deleteEdge` takes the ends of a connection as `connect` does: by the ids of
   the graph (`sourceId`, `targetId`, or an id in `from_expr` and `to_expr`)
   and as ports (`from_port`, `to_port`), besides an expression. An id was
-  refused as `edge_not_found`, or with an internal error.
+  refused as `edge_not_found`, or with an internal error. An id that says a side
+  its port does not have (`wf:out:Go` of an input `Go`) names no connection.
 - `deleteEdge` takes out the one `connect(...)`. It removed the whole line: of
   `a = Up(); connect("Go", a.In)` the node went too, and the file failed with a
   `NameError`. `deleteNode` and `deletePort` of a workflow leave no `;` behind
