@@ -1106,6 +1106,28 @@ def test_a_reader_is_said_to_read_nothing_only_where_it_does(
         assert took >= (4.2 if reader == "stops" else 2.5), took
 
 
+def test_a_slow_reader_of_a_stopped_pull_has_its_end(tmp_path: Path, stub_python: str) -> None:
+    """The command itself: 500 bytes a second, so that no write of its lines
+    returns for longer than both bounds. It is waited for, and said to be
+    slow, once."""
+    command = _pull(
+        tmp_path, stub_python, "--json-lines", stalled=("stdout",), WFPY_STUB_DOWNLOAD_S=20
+    )
+    _in_flight(tmp_path, command)
+    command.host_and_download()
+    command.ctrl_c()
+    until = time.monotonic() + cli._LAST_WRITES_S + 3.0
+    while time.monotonic() < until:
+        command.out.parts.append(os.read(command.out.end, 50))
+        time.sleep(0.1)
+    command.out.read()
+    command.ended_by_sigint(cli._LAST_WRITES_S + _LOADED_S)
+    err = command.err.whole()
+    assert err.startswith(_SLOW) and err.count("\n") == 1, err
+    end = _events(command.out.whole())[-1]
+    assert end["event"] == "end" and end["outcome"] == "stopped", end
+
+
 def test_what_a_pull_says_of_its_reader_has_the_codes_figures() -> None:
     """The document's example is the line the code says, and the times beside
     it, there and in the changelog, are the bounds."""
