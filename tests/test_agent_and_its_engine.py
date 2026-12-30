@@ -416,11 +416,11 @@ def test_a_time_is_said_in_seconds_whatever_its_length() -> None:
     assert {ms: gen._seconds(ms) for ms in said} == said
 
 
-def _run(project: Path, runs: Path) -> dict[str, Any]:
+def _run(project: Path, runs: Path, flow: Any = foley_workflow) -> dict[str, Any]:
     (project / "walk.mp4").write_bytes(CLIP)
     (project / "flow.py").write_text(FLOW)
     return run(
-        foley_workflow,
+        flow,
         inputs={"Clip": str(project / "walk.mp4")},
         out_dir=str(runs),
         source_path=str(project / "flow.py"),
@@ -450,6 +450,51 @@ def test_a_sound_is_made_from_a_video_with_no_text(
     request = json.loads(log.read_text().splitlines()[0])
     assert list(request["inputs"]) == ["video"] and not request["prompt"]
     assert Path(request["inputs"]["video"]).read_bytes() == CLIP
+
+
+@pytest.mark.parametrize(
+    ("facts", "seconds", "line"),
+    [
+        ("width=64, height=48, frames=81, fps=16", 5.062, "64x48, 81 frames at 16 fps"),
+        ("width=64, height=48, seconds=2.5", 2.5, "64x48, 2.5 s"),
+        ("seconds=2.5", 2.5, "1 KB"),
+    ],
+    ids=["frames-and-fps", "size-and-seconds", "seconds"],
+)
+def test_a_video_of_a_project_s_engine_says_its_length(
+    project: Path,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    facts: str,
+    seconds: float,
+    line: str,
+) -> None:
+    """In the run's record and the firing's end, as the engine said it or of
+    the frames and the rate it said; the line says what it knows."""
+    folder = project / "engines" / "foley"
+    data = DATA.replace("makes.audio", "makes.video").replace('".wav"', '".mp4"')
+    (folder / "engine.toml").write_text(data)
+    (folder / "engine.py").write_text(
+        CODE.replace(
+            "job.write_sound(output, [0.25] * size, 8000)",
+            f"open(output['path'], 'wb').write(b'made'); job.wrote(output, {facts})",
+        )
+    )
+    maker = _agent({"Clip": ".mp4"}, ".mp4")
+
+    @workflow(inputs={"Clip": File(ext=".mp4")}, outputs={"Out": File(ext=".mp4")})
+    def flow() -> None:
+        bark = maker()
+        connect("Clip", bark.Clip)
+        connect(bark.Out, "Out")
+
+    connectors_file = project / ".wfpy" / "connectors.toml"
+    connectors_file.write_text(connectors_file.read_text().replace("models.steps", "models.m"))
+    _run(project, tmp_path / "runs", flow)
+    (record,) = (tmp_path / "runs").glob("*/run.wf-run.json")
+    (made,) = json.loads(record.read_text())["generated"]
+    assert made["outputs"][0]["seconds"] == seconds
+    assert f"bark generated Out: {line}, seed" in capsys.readouterr().out
 
 
 def test_a_run_whose_engine_takes_no_video_is_refused_before_it_starts(

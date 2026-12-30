@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -919,6 +920,203 @@ def test_ctrl_c_during_the_check_ends_as_a_stop_before_anything_started(
         assert err.strip().endswith("wfpy: interrupted before the run started; nothing ran"), err
         assert not (tmp_path / "out").exists()
     assert _gone_within(host, 20)
+
+
+class _HeldCheck:
+    """A command of wfpy's whose model host does not start until `go`, with
+    what comes out of its stdout and of its stderr, each a ``terminal`` or a
+    ``pipe`` (the two one, where both are said so by ``together``)."""
+
+    def __init__(
+        self, tmp_path: Path, stub_python: str, stdout: str, stderr: str, together: bool = False
+    ) -> None:
+        self.tmp_path = tmp_path
+        self.kinds = (stdout, stderr)
+        self.together = together
+        self.gate = tmp_path / "gate"
+        held = tmp_path / "held-python"
+        wait = f'while [ ! -e "{self.gate}" ]; do sleep 0.1; done'
+        held.write_text(f'#!/bin/sh\n{wait}\nexec {stub_python} "$@"\n')
+        held.chmod(0o755)
+        self.source = _flow_file(tmp_path, str(held), TABLES)
+
+    def go(self) -> None:
+        self.gate.touch()
+
+    def start(self, *argv: str) -> None:
+        cli = (
+            "import signal; signal.signal(signal.SIGINT, signal.default_int_handler); "
+            "from wfpy.cli import main; main()"
+        )
+        ends = [os.openpty() if kind == "terminal" else os.pipe() for kind in self.kinds]
+        sides = [side for _, side in ends]
+        self.ends = [end for end, _ in ends]
+        self.proc = subprocess.Popen(
+            [sys.executable, "-c", cli, *argv],
+            cwd=str(Path(self.source).parent),
+            stdin=subprocess.DEVNULL,
+            stdout=sides[0],
+            stderr=sides[0 if self.together else 1],
+            env={**_child_env(self.tmp_path), "TERM": "xterm-256color", "COLUMNS": "200"},
+            start_new_session=True,
+        )
+        for side in sides:
+            os.close(side)
+        self.parts: list[list[bytes]] = [[], []]
+        self.readers = [
+            threading.Thread(target=self._read, args=(n,), daemon=True) for n in range(2)
+        ]
+        for reader in self.readers:
+            reader.start()
+
+    def _read(self, n: int) -> None:
+        try:
+            while part := os.read(self.ends[n], 65536):
+                self.parts[n].append(part)
+        except OSError:  # a pseudo-terminal whose other side is closed
+            pass
+
+    def text(self, n: int = 0) -> str:
+        return b"".join(self.parts[n]).decode().replace("\r\n", "\n")
+
+    def until(self, ready: Any) -> None:
+        deadline = time.monotonic() + 60
+        while not ready():
+            assert time.monotonic() < deadline, (self.text(0), self.text(1))
+            time.sleep(0.02)
+
+    def ended(self) -> int:
+        """Its exit status, and all it wrote read."""
+        status = self.proc.wait(60)
+        for reader in self.readers:
+            reader.join(30)
+        return status
+
+    def close(self) -> None:
+        self.go()
+        if self.proc.poll() is None:
+            self.proc.kill()
+            self.proc.wait(timeout=30)
+        for reader in self.readers:
+            reader.join(30)
+        for end in self.ends:
+            os.close(end)
+
+
+#: The line of a check on a terminal, once it has a time.
+_LOOKING = re.compile(r"\r\[wfpy\] looking for the model (?:vega|absent), (\d+) s\x1b\[K")
+
+
+@pytest.mark.parametrize("stdout", ["terminal", "pipe"])
+def test_a_check_that_takes_long_says_which_model_it_looks_for(
+    tmp_path: Path, stub_python: str, stdout: str
+) -> None:
+    """Before the run has a folder, or events: a line, by the rule of a
+    generation's stage (docs/generation-progress.md). On a terminal it moves,
+    and a Ctrl-C ends the command as before, the line taken away; through a
+    pipe it is one line, and the check goes on to what it finds."""
+    held = _HeldCheck(tmp_path, stub_python, stdout, "pipe", together=True)
+    text = held.text
+    held.start("run", held.source, "--out-dir", str(tmp_path / "out"))
+    try:
+        if stdout == "terminal":
+            held.until(lambda: len(set(_LOOKING.findall(text()))) >= 2)
+            held.proc.send_signal(signal.SIGINT)
+        else:
+            held.until(lambda: "[wfpy] looking for the model vega\n" in text())
+            held.go()
+        status = held.ended()
+    finally:
+        held.close()
+    assert not (tmp_path / "out").exists()
+    if stdout == "terminal":
+        assert status == -signal.SIGINT
+        before, _, after = text().partition("\r\x1b[K")
+        assert _LOOKING.search(before) and "looking for" not in after, text()
+        assert after == "wfpy: interrupted before the run started; nothing ran\n"
+    else:
+        assert status == 1 and "\r" not in text() and "\x1b" not in text()
+        assert text().index("looking for the model vega") < text().index("Error: ")
+        assert text().count("[wfpy] looking for the model vega") == 1
+
+
+@pytest.mark.parametrize(
+    "command",
+    ["needed", "needed --json", "needed --sizes --json", "list --check", "list --check --json"],
+)
+def test_a_command_that_looks_says_so_beside_its_answer(
+    tmp_path: Path, stub_python: str, command: str
+) -> None:
+    """``wfpy models needed`` and ``wfpy models list --check``, whose stdout
+    is an answer: what they look for is said on a terminal's stderr by the
+    rule and the words of a run's check, and stdout is byte for byte what it
+    is with nobody at a terminal, where stderr has nothing."""
+    _publish(tmp_path, "org/vega")
+    argv = ["models", *command.split()]
+    answers = []
+    for stderr in ("terminal", "pipe"):
+        held = _HeldCheck(tmp_path, stub_python, "pipe", stderr)
+        argv += [held.source] if argv[1] == "needed" and held.source not in argv else []
+        held.start(*argv)
+        try:
+            if stderr == "terminal":
+                held.until(lambda: len(set(_LOOKING.findall(held.text(1)))) >= 2)
+                assert held.text(0) == ""
+                held.go()
+            answers.append((held.ended(), held.text(0)))
+        finally:
+            held.close()
+        said = held.text(1)
+        if stderr == "terminal":
+            assert said.endswith("\r\x1b[K") and "\n" not in said, said
+        else:
+            assert said == ""
+    assert answers[0] == answers[1]
+    assert answers[0][0] == 1 and "vega" in answers[0][1]
+
+
+@pytest.mark.parametrize("command", ["needed", "list --check"])
+def test_a_ctrl_c_takes_away_what_a_command_looks_for(
+    tmp_path: Path, stub_python: str, command: str
+) -> None:
+    held = _HeldCheck(tmp_path, stub_python, "pipe", "terminal")
+    held.start("models", *command.split(), *([held.source] if command == "needed" else []))
+    try:
+        held.until(lambda: _LOOKING.search(held.text(1)))
+        held.proc.send_signal(signal.SIGINT)
+        assert held.ended() == -signal.SIGINT
+    finally:
+        held.close()
+    assert held.text(0) == ""
+    last = held.text(1).rpartition("\x1b[K")
+    assert last[0].endswith("\r") and last[2] == "interrupted: the check was stopped\n", last
+
+
+def test_a_check_says_the_model_its_host_is_asked_for(
+    tmp_path: Path, stub_python: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The disk is read for every model first, in an instant; the wait is
+    for the hosts, one model after another, each said before it is asked."""
+    source = _flow_file(tmp_path, stub_python)
+    namespace: dict[str, Any] = {}
+    exec(compile(FLOW, source, "exec"), namespace)  # noqa: S102
+    needed = _models_needed.needed_for(namespace["flow"], source)
+    told: list[str] = []
+    asked: list[str] = []
+
+    def at(entry: Any) -> None:
+        told.append(entry.row["name"])
+
+    def ask(pull: Any) -> dict[str, Any]:
+        asked.append(told[-1])
+        return {"state": "ready", "ready": True}
+
+    monkeypatch.setattr(_models_needed, "asked", ask)
+    left = _models_needed.look_here(needed, only_held_back=False, on_entry=at)
+    names = [entry.row["name"] for entry in needed.entries]
+    assert told == names and [entry.row["name"] for entry in left] == names and len(names) == 3
+    _models_needed.ask_hosts(needed, left, on_entry=at)
+    assert asked == names and told == names * 2
 
 
 def test_the_flows_of_this_file_use_connect(tmp_path: Path) -> None:

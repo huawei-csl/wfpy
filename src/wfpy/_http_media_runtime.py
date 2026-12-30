@@ -53,6 +53,7 @@ from typing import TYPE_CHECKING, Any
 
 from wfpy import _generation_runtime as gen
 from wfpy._agent_text import any_form
+from wfpy._generation_progress import Progress
 from wfpy._stdio_runtime import say
 from wfpy.connectors import SettingRefused
 
@@ -1297,6 +1298,7 @@ def _fire(
     outputs: list[dict[str, Any]] = []
     counts = {"requests": 0, "fetches": 0}
     session: Session | None = None
+    progress: Progress | None = None
     generations = plan_options.get("_wf_generations")
     try:
         payload = json.loads(payload_text)
@@ -1375,6 +1377,10 @@ def _fire(
         written: list[dict[str, Any]] = []
         usages: list[Any] = []
         revised: dict[str, str] = {}
+        progress = Progress(
+            instance, server.model, plan_options.get("_wf_event_publish"), generations
+        )
+        progress.requested(server.api)
         for call in calls:
             limit = len(call.outputs) * (MAX_IMAGE_BYTES * 4 // 3 + 4096) + 1024 * 1024
             reply = _send(
@@ -1416,6 +1422,7 @@ def _fire(
                 if isinstance(item.get("revised_prompt"), str):
                     revised[output["port"]] = item["revised_prompt"]
         took_ms = int((time.monotonic() - started) * 1000)
+        progress.close()
         for item in written:
             seed = seeds[item["port"]]
             said_seed = (
@@ -1476,6 +1483,9 @@ def _fire(
             Path(output["path"]).unlink(missing_ok=True)
         raise
     finally:
+        if progress is not None:
+            progress.closed = True  # an interrupt may keep this from `close`
+            progress.close()
         if session is not None:
             if generations is not None:
                 generations.remove_cancel(id(session))

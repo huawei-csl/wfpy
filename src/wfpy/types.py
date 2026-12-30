@@ -552,9 +552,12 @@ def extract_ports(
         if isinstance(val, PortDescriptor):
             if val.name is None:
                 val.name = attr_name
-            val.attr_name = attr_name
-            if at is not None:
-                val.source_file, val.source_line = at
+            if not any(val is held for held in result.values()):
+                # A second attribute of one port (`Input = In`) leaves it the
+                # line that declares it.
+                val.attr_name = attr_name
+                if at is not None:
+                    val.source_file, val.source_line = at
             result[attr_name] = val
         elif isinstance(val, PortFactory):
             desc = val._as_descriptor(attr_name)
@@ -572,6 +575,33 @@ def extract_ports(
                 f"{cls.__name__}.Ports.{attr_name}: two extensions, ext={given!r} and the "
                 f"type's {typed!r}. A port has one: give it by ext= or by the type, not both."
             )
+    # Queues, actions and `connect()` find a port by its name, so two ports
+    # of one side with one name are one queue that neither has to itself. An
+    # input and an output may share one: an end of a connection says its side.
+    # Two attributes that hold one port (`Input = In`) are that port.
+    named: dict[tuple[str, str], str] = {}
+    for attr_name in sorted(result, key=lambda name: name in own):
+        desc = result[attr_name]
+        name = desc.name or attr_name
+        side = desc.direction
+        if side not in ("in", "out"):
+            if taken_for is not None:
+                continue  # the workflow's inputs= and outputs= say the sides
+            side = port_side_by_name(name)
+        first = named.setdefault((side, name), attr_name)
+        if result[first] is desc:
+            continue
+        holders = [written_in.get(attr, ports_cls) for attr in (first, attr_name)]
+        place = lines(holders[1]).get(attr_name)
+        raise TypeError(
+            shared_name_refusal(
+                _port_place(cls, holders[0], first),
+                _port_place(cls, holders[1], attr_name),
+                side,
+                name,
+                place[1] if place is not None else desc.source_line,
+            )
+        )
     for attr_name, desc in result.items():
         if desc.direction in ("in", "out") or desc._direction_warned:
             continue
@@ -599,6 +629,19 @@ def port_side_by_name(name: str) -> str:
     """``out`` or ``in``: the side wfpy takes a port named ``name`` for when
     its declaration states neither."""
     return "out" if name.lower() in _OUTPUT_PORT_NAMES else "in"
+
+
+def shared_name_refusal(first: str, second: str, side: str, name: str, line: int | None) -> str:
+    """What wfpy says of a class with two ports of one side and one name.
+    ``first`` and ``second`` name the declarations (``Two.Ports.A``) and
+    ``line`` is the second's. The runtime's refusal and the sidecar's are
+    this one text."""
+    kind = "outputs" if side == "out" else "inputs"
+    at = f" (line {line})" if line else ""
+    return (
+        f"{first} and {second} are two {kind} named {name!r}{at}. "
+        "Give each a name of its own: wfpy tells the ports of one side apart by their names."
+    )
 
 
 def port_without_direction_notice(
@@ -829,6 +872,19 @@ def _assigned_lines(holder: object) -> dict[str, tuple[str, int]]:
 _WFPY_DIR = os.path.dirname(os.path.abspath(__file__)) + os.sep
 
 
+def _port_place(cls: type, holder: object, attr_name: str) -> str:
+    """The declaration of a port as the messages name it, ``Up.Ports.A``:
+    ``holder`` is the ``Ports`` that writes it, of ``cls`` or of a base."""
+    qualname = str(getattr(holder, "__qualname__", ""))
+    if qualname.endswith(".Ports"):
+        # `Up.Ports` is `Up`, and `f.<locals>.Up.Ports` too.
+        return f"{qualname.split('.')[-2]}.Ports.{attr_name}"
+    if isinstance(holder, type):
+        # A class given as `Ports = Shared`: the port is `Shared.A`.
+        return f"{holder.__name__}.{attr_name}"
+    return f"{cls.__name__}.Ports.{attr_name}"
+
+
 def _warn_port_without_direction(
     cls: type,
     holder: object,
@@ -846,16 +902,7 @@ def _warn_port_without_direction(
     A ``FutureWarning`` and not a ``DeprecationWarning``: Python shows the
     second only for code run as ``__main__``, and a workflow file is loaded by
     ``wfpy run``, so its author would not see it."""
-    qualname = str(getattr(holder, "__qualname__", ""))
-    if qualname.endswith(".Ports"):
-        # `Up.Ports` is `Up`, and `f.<locals>.Up.Ports` too.
-        where = f"{qualname.split('.')[-2]}.Ports.{attr_name}"
-    elif isinstance(holder, type):
-        # A class given as `Ports = Shared`: the port is `Shared.A`.
-        where = f"{holder.__name__}.{attr_name}"
-    else:
-        where = f"{cls.__name__}.Ports.{attr_name}"
-    message = port_without_direction_notice(where, side, by)
+    message = port_without_direction_notice(_port_place(cls, holder, attr_name), side, by)
 
     if at is None and desc.source_file and desc.source_line:
         at = (desc.source_file, desc.source_line)

@@ -1750,27 +1750,27 @@ class WorkflowDef:
     factory_parameters: list[dict[str, Any]] = dataclasses.field(default_factory=list)
 
 
-def declared_port_exts(wf_def: WorkflowDef) -> dict[str, str]:
+def declared_port_exts(wf_def: WorkflowDef) -> dict[tuple[str, str], str]:
     """The extension of each boundary port of ``wf_def`` that declares one,
-    by port name, as the run takes it: a ``Ports`` entry's ``ext=`` (a class
-    workflow's), else the type of ``inputs=``/``outputs=`` when it is a
-    resource with one (``File(ext=".png")``), which is the extension a
-    function workflow's output keeps (`runner.build_plan`)."""
-    exts: dict[str, str] = {}
-    described: set[str] = set()
-    for attr, pd in (wf_def.ports or {}).items():
-        name = pd.name or attr
-        described.add(name)
-        if pd.ext:
-            exts[name] = pd.ext
-    for names in (wf_def.input_names, wf_def.output_names):
+    by the port's side (``in`` for an input, ``out`` for an output) and its
+    name, which an input and an output may share, as the run takes it: a
+    ``Ports`` entry's ``ext=`` (a class workflow's), else the type of
+    ``inputs=``/``outputs=`` when it is a resource with one
+    (``File(ext=".png")``), which is the extension a function workflow's
+    output keeps (`runner.build_plan`)."""
+    exts: dict[tuple[str, str], str] = {}
+    described = [(pd.name or attr, pd) for attr, pd in (wf_def.ports or {}).items()]
+    for name, pd in described:
+        exts.setdefault((pd.direction, name), pd.ext)
+    for name, pd in described:
+        # A side its `direction=` does not say: what `inputs=` or `outputs=` says.
+        for side in ("in", "out"):
+            exts.setdefault((side, name), pd.ext)
+    for side, names in (("in", wf_def.input_names), ("out", wf_def.output_names)):
         for name, port_type in (names or {}).items():
-            if name in described or name in exts:
-                continue
             ext = getattr(port_type, "ext", "") if isinstance(port_type, Resource) else ""
-            if ext:
-                exts[name] = ext
-    return exts
+            exts.setdefault((side, name), ext)
+    return {port: ext for port, ext in exts.items() if ext}
 
 
 def workflow(

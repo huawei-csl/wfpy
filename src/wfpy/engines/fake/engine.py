@@ -12,11 +12,12 @@ Its table's keys make it slow, fail or die on cue: ``load_ms`` and
 step, which a cancel does not end, as a pipeline's decode), ``release_ms``,
 ``fail`` with ``fail_at``, ``exit_at_step``, ``ignore_cancel``,
 ``stdout_noise``; ``gate`` (a folder) with ``gated`` (some of ``load``,
-``generate``, ``release``, by commas) stops it at those points until a test
-opens them (`_gate`). ``weights_mb`` and ``call_mb`` are what it takes of the
-host's memory, as wfpy measures a model on CUDA. Three cues more are the
-host's to play and not this file's: ``crash_at_step``, ``look_ms`` and the
-word ``pool`` in ``gated`` (``_model_host._FakeCues``).
+``generate``, ``step2`` for the end of the second step, ``release``, by
+commas) stops it at those points until a test opens them (`_gate`).
+``weights_mb`` and ``call_mb`` are what it takes of the host's memory, as wfpy
+measures a model on CUDA. Three cues more are the host's to play and not this
+file's: ``crash_at_step``, ``look_ms`` and the word ``pool`` in ``gated``
+(``_model_host._FakeCues``).
 
 It ignores ``loras``, as it ignores ``sampler`` and ``guidance``: it has no
 weights to put an adapter into, and wfpy has resolved the LoRAs' names before
@@ -95,6 +96,7 @@ def generate(model: dict[str, Any], request: dict[str, Any], job: Any) -> None:
     for step in range(1, steps + 1):
         _block(int(table.get("step_ms", 0)), cancel)
         job.step(step, steps)
+        _gate(table, f"step{step}", job)
         if table.get("exit_at_step") == step:
             # The model's process dies, and the host lives on.
             sys.stderr.write(f"fake engine: its process exits at step {step}, as told\n")
@@ -228,7 +230,7 @@ def _write(
     # past `_MAX_PIXELS` each frame is written smaller (`_written_size`).
     if output["ext"] == ".png":
         width, height = _size(options, (64, 64))
-        frames = 1
+        frames, rate = 1, {}
         written = _written_size(width, height, frames)
         data = _png(*written, _colour(seed, 0), text)
     else:
@@ -236,13 +238,21 @@ def _write(
         frames = int(options.get("frames") or 8)
         colours = [_colour(seed, index) for index in range(frames)]
         written = _written_size(width, height, frames, _GIF_MAX_SIDE)
-        data = _gif(*written, colours, max(1, round(100 / int(options.get("fps") or 8))), text)
+        fps = int(options.get("fps") or 8)
+        centis = max(1, round(100 / fps))
+        data = _gif(*written, colours, centis, text)
+        # The rate asked, the file's where its hundredths of a second make
+        # another, and the length, as the real engine says them.
+        rate = {"fps": fps, "seconds": round(frames * centis / 100, 3)}
+        if centis * fps != 100:
+            rate["fileFps"] = round(100 / centis, 2)
     with open(path, "wb") as fp:
         fp.write(data)
     return {
         "width": width,
         "height": height,
         "frames": frames,
+        **rate,
         **({"written": list(written)} if written != (width, height) else {}),
     }
 

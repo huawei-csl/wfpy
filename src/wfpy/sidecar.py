@@ -252,32 +252,12 @@ def _current_revision(file_path: str) -> str:
         return ""
 
 
-def _endpoint_to_expr(value: Any) -> str | None:
-    """Map a connection endpoint (canonical id, or a raw source expression) to the
-    Python expression written into `connect(...)`.
-
-    - `n:<node>:p:<port>`  → `<node>.<port>`
-    - `wf:<port>` / `wf:in:<port>` → `"<port>"` (string-boundary form)
-    - anything else is assumed to already be an expression (e.g. `task1.Out`).
-    """
-    s = str(value).strip()
-    if not s:
-        return None
-    if s.startswith("n:") and ":p:" in s:
-        # The delimiter is the LAST ":p:" (node/port are colon-free identifiers).
-        node_id, _, port = s.rpartition(":p:")
-        node = node_id[2:]
-        return f"{node}.{port}"
-    if s.startswith("wf:"):
-        return json.dumps(s.rpartition(":p:")[2] if ":p:" in s else s.split(":")[-1])
-    return s
-
-
 def _normalize_connect_args(args: dict[str, Any]) -> dict[str, Any]:
     """Accept canonical (`sourceId`/`targetId`) and shorthand (`source`/`target`)
     connection args in addition to the native `from_expr`/`to_expr`/`from_port`/
-    `to_port`, normalizing to what `RewriteEngine.connect` expects. An end
-    given as an object is the structured form, under either name."""
+    `to_port`, normalizing to what `RewriteEngine.connect` expects: an id of the
+    graph stays one here (`_read_ends`). An end given as an object is the
+    structured form, under either name."""
     out = dict(args)
     for end, by_id, by_name in (("from", "sourceId", "source"), ("to", "targetId", "target")):
         if out.get(f"{end}_expr") is not None or out.get(f"{end}_port") is not None:
@@ -285,13 +265,40 @@ def _normalize_connect_args(args: dict[str, Any]) -> dict[str, Any]:
         raw = out.get(by_id, out.get(by_name))
         if isinstance(raw, dict):
             out[f"{end}_port"] = raw
-            continue
-        expr = _endpoint_to_expr(raw) if raw is not None else None
-        if expr is not None:
-            out[f"{end}_expr"] = expr
+        elif raw is not None and str(raw).strip():
+            out[f"{end}_expr"] = str(raw).strip()
     for key in ("sourceId", "targetId", "source", "target"):
         out.pop(key, None)
     return out
+
+
+def _read_ends(
+    engine: RewriteEngine, args: dict[str, Any]
+) -> tuple[dict[str, Any], tuple[str, str, dict[str, Any]] | None]:
+    """The arguments of a connection as `RewriteEngine.connect` takes them, an
+    end given by an id or an expression as the source writes it, and the
+    refusal of an end whose port stands on the other side of a connection
+    (`end_given`): as text it would join the other port of its name, or carry
+    nothing. An end given as a port (`from_port`, `to_port`) is the engine's
+    to read."""
+    args = _normalize_connect_args(args)
+    workflow = str(args["workflow"]) if args.get("workflow") else None
+    given = {key: str(args[key]) for key in ("from_expr", "to_expr") if args.get(key)}
+    refused: tuple[str, str, dict[str, Any]] | None = None
+    for key, side, code, message in (
+        ("from_expr", "out", "invalid_source_direction", "source port is not an output"),
+        ("to_expr", "in", "invalid_target_direction", "target port is not an input"),
+    ):
+        if key in given:
+            args[key], on_its_side = engine.end_given(given[key], side, workflow)
+            if not on_its_side and refused is None:
+                refused = (code, message, {"endpoint": given[key]})
+    if refused is None:
+        for key, side in (("from_expr", "out"), ("to_expr", "in")):
+            if key in given:
+                # A port is written by its attribute, whatever it is named.
+                args[key] = engine.port_as_written(args[key], side, workflow)
+    return args, refused
 
 
 def _scope_is_ancestor(a: str, b: str) -> bool:
@@ -525,16 +532,19 @@ def _check_connection(engine: RewriteEngine, args: dict[str, Any]) -> SidecarRes
     is `connect` itself, on an engine that is not saved, so that the two cannot
     answer apart: a refusal it raises is answered as `connect`'s is. An end
     that is missing is refused, never answered as a connection that is fine."""
-    args = _normalize_connect_args(args)
-    args["workflow"] = args.get("workflow") or args.get("network")
+    args, wrong_side = _read_ends(
+        engine, {**args, "workflow": args.get("workflow") or args.get("network")}
+    )
+    workflow = str(args["workflow"]) if args.get("workflow") else None
 
-    def _end(side: str) -> str | None:
-        expr, port = args.get(f"{side}_expr"), args.get(f"{side}_port")
+    def _end(end: str, side: str) -> str | None:
+        expr, port = args.get(f"{end}_expr"), args.get(f"{end}_port")
         if expr is None and port is not None:
-            expr = engine._port_expr_from_spec(port)
+            written = engine._port_expr_from_spec(port)
+            expr = engine.port_as_written(written, side, workflow, shown=True)
         return str(expr) if expr else None
 
-    src_expr, dst_expr = _end("from"), _end("to")
+    src_expr, dst_expr = _end("from", "out"), _end("to", "in")
     file_path = engine.file_path
     rev = _normalize_revision(engine.revision)
 
@@ -545,6 +555,7 @@ def _check_connection(engine: RewriteEngine, args: dict[str, Any]) -> SidecarRes
         )
 
     err, validation = _refused_edge(engine, args)
+    err = err or wrong_side
     if err:
         code, message, details = err
         return SidecarResponse(
@@ -817,11 +828,12 @@ def _handle_request(payload: dict[str, Any]) -> SidecarResponse:
 
         # Accept canonical / shorthand connection args (sourceId/targetId/source/target).
         if op == "connect":
-            args = _normalize_connect_args(args)
+            args, wrong_side = _read_ends(engine, args)
             # Enforce the connection preflight on the actual mutation:
             # reject a cross-scope / wrong-direction / type-mismatched edge at write time,
             # not just on the checkConnection dry-run (`_refused_edge` says of which form).
             err, _ = _refused_edge(engine, args)
+            err = err or wrong_side
             if err:
                 code, message, details = err
                 return SidecarResponse(

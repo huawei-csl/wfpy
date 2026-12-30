@@ -28,7 +28,8 @@ import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from wfpy._stdio_runtime import end_status_line, say, status_line
+from wfpy._generation_progress import PROGRESS_LINE_S, Progress
+from wfpy._stdio_runtime import remove_status_line, say, status_line
 from wfpy.connectors import HUB_ID, SettingRefused, Told
 
 if TYPE_CHECKING:
@@ -1857,7 +1858,14 @@ class LocalModels:
         if texts:
             raise connectors.Refusal("\n".join(texts))
 
-    def say_once(self, host: Any, generations: Any, prefix: str, timeout_s: float) -> None:
+    def say_once(
+        self,
+        host: Any,
+        generations: Any,
+        prefix: str,
+        timeout_s: float,
+        progress: Progress | None = None,
+    ) -> None:
         """Ask ``host`` what the run's models of it take, and print it, the
         first time a firing of the run reaches the host; a firing that comes
         while it is asked waits for it, within the estimate's own bound."""
@@ -1877,6 +1885,8 @@ class LocalModels:
             say(f"{prefix} not in the estimate of the run's local models: {line}")
         if latch is None:
             return
+        if progress is not None and not latch.is_set():
+            progress.starting("look")
         if not first:
             # Its load comes after the estimate, as the run says it does.
             latch.wait(timeout_s + host.spec.cancel_grace_s)
@@ -1888,8 +1898,12 @@ class LocalModels:
             except ModelHostInterrupted:
                 raise
             except Exception as exc:  # noqa: BLE001 - one line of a log: the load says the rest
+                if progress is not None:
+                    progress.quiet()
                 say(f"{prefix} no estimate of the run's local models: {exc}")
                 return
+            if progress is not None:
+                progress.quiet()
             for line in estimate_lines(reply, host.spec, {k: r for k, (_l, r) in models.items()}):
                 say(f"{prefix} {line}")
         finally:
@@ -2084,6 +2098,7 @@ def invoke_generation(
     outputs: list[dict[str, Any]] = []
     table: ModelTable | None = None
     revision: Any = None
+    progress: Progress | None = None
     loras: list[tuple[LoraTable, float]] = []
     try:
         payload = json.loads(payload_text)
@@ -2143,7 +2158,13 @@ def invoke_generation(
         from wfpy._model_host_client import REGISTRY, generate
 
         generations = plan_options.get("_wf_generations")
-        host, started = REGISTRY.host_for(resolved.host, generations)
+        progress = stages = Progress(
+            instance, name, plan_options.get("_wf_event_publish"), generations
+        )
+        host, started = REGISTRY.host_for(
+            resolved.host, generations, on_wait=lambda: stages.starting("host")
+        )
+        progress.quiet()
         debug_meta["host"] = {
             "name": host.spec.name,
             "python": host.spec.python,
@@ -2164,7 +2185,8 @@ def invoke_generation(
         local = plan_options.get("_wf_local_models")
         if isinstance(local, LocalModels):
             # Once per host in the run, before its first load.
-            local.say_once(host, generations, "[wfpy][agent]", float(spec.timeout_ms) / 1000.0)
+            timeout_s = float(spec.timeout_ms) / 1000.0
+            local.say_once(host, generations, "[wfpy][agent]", timeout_s, progress)
         if loras:
             # The load makes sure each LoRA's file is in the host's cache, with
             # the permission to download it that a model has; the generation
@@ -2205,7 +2227,6 @@ def invoke_generation(
                 }
                 for lora, weight in loras
             ]
-        publish = plan_options.get("_wf_event_publish")
 
         def on_event(event: dict[str, Any]) -> None:
             kind = event.get("event")
@@ -2219,9 +2240,7 @@ def invoke_generation(
                 else:
                     what = f"the device of host '{host.spec.name}'"
                 say(f"[wfpy][agent] {instance} waiting for {what} ({held})")
-            if callable(publish):
-                fields = {k: v for k, v in event.items() if k not in ("id", "event")}
-                publish({"type": f"agent.generation.{kind}", **fields})
+            stages.event(event)
 
         timeout_s = float(spec.timeout_ms) / 1000.0
         said = _DownloadLines(
@@ -2232,13 +2251,12 @@ def invoke_generation(
             said.event(event)
             if event.get("event") == "waiting" and event.get("for") == "room":
                 say(f"[wfpy][agent] {instance} {_room_line(event, host.spec.name)}")
-            # A load's wait for room is said in the stream too: a firing that
+            # Each stage of a load is said in the stream too: a firing that
             # waits for another model's generation is not one that hangs.
-            if callable(publish) and event.get("event") in ("downloading", "downloaded", "waiting"):
-                fields = {k: v for k, v in event.items() if k not in ("id", "event")}
-                publish({"type": f"agent.generation.{event['event']}", **fields})
+            stages.load_event(event)
 
         def on_loaded(loaded: dict[str, Any]) -> None:
+            stages.loaded(loaded)
             for out in loaded.get("leftOut") or []:
                 say(f"[wfpy][agent] {instance}: {_left_out(out, name)}")
             for ended in loaded.get("endedEmpty") or []:
@@ -2274,17 +2292,22 @@ def invoke_generation(
             again = "again" if times == 1 else f"again ({times} times)"
             say(f"[wfpy][agent] {instance}: {said}; loading it {again}")
 
-        loaded, reply = generate(
-            host,
-            load,
-            request,
-            timeout_s=timeout_s,
-            on_event=on_event,
-            on_loaded=on_loaded,
-            generations=generations,
-            on_load_event=on_load_event,
-            on_released=on_released,
-        )
+        try:
+            loaded, reply = generate(
+                host,
+                load,
+                request,
+                timeout_s=timeout_s,
+                on_event=on_event,
+                on_loaded=on_loaded,
+                generations=generations,
+                on_load_event=on_load_event,
+                on_released=on_released,
+            )
+        finally:
+            said.close()
+        # The lines of what it made take the place of the line of its steps.
+        progress.close()
         load_ms = int(loaded.get("loadMs") or 0)
         # A LoRA loaded by this firing, before what the firing made: its load
         # is its own time, not the call's.
@@ -2303,8 +2326,8 @@ def invoke_generation(
                 frames = _video_figures(item, asked, reply.get("framesRule"))
             # A video's each port is a call of its own, with its own time.
             took = item.get("ms", reply.get("inferenceMs", 0))
-            if table.runs_on is not None and not {"width", "seconds"} & set(item):
-                # An engine that said nothing of what it wrote.
+            if table.runs_on is not None and _SAID_FIRST[medium] not in item:
+                # An engine that did not say what it wrote.
                 made = _size(item.get("sizeBytes"))
             elif medium == "audio":
                 made = _sound_figures(item)
@@ -2319,7 +2342,9 @@ def invoke_generation(
             waitMs=reply.get("waitMs"),
             inferenceMs=reply.get("inferenceMs"),
             steps=reply.get("steps"),
-            outputs=list(written.values()),
+            outputs=[
+                _with_its_length(item) if medium == "video" else item for item in written.values()
+            ],
         )
         for field in (
             "pipeline", "weightsMb", "device", "dtype", "dtypeParts", "offload", "packages"
@@ -2403,6 +2428,10 @@ def invoke_generation(
         # interrupt goes on to the run.
         _remove_outputs(outputs)
         raise
+    finally:
+        if progress is not None:
+            progress.closed = True  # an interrupt may keep this from `close`
+            progress.close()
 
 
 #: What the runner reads of an agent's reply by these names (a chat model's
@@ -2553,11 +2582,6 @@ def _with_context(
 
 # ── Downloads: what a run says of them, and `wfpy models` ─────────────────
 
-#: How often a download that goes on says how far it is where its lines are
-#: not a terminal (a run's log, a pipe); on a terminal, one line rewritten in
-#: place at each of its events (``agent.generation.downloading``), one a
-#: second.
-PROGRESS_LINE_S = 10.0
 #: What a progress line's figure is where the hub could not say what it
 #: would fetch (a huggingface_hub without ``dry_run``): the bytes of the
 #: repository's files on disk (``_model_host._blob_bytes``). The hub's Xet
@@ -2674,7 +2698,8 @@ def download_end_said(event: dict[str, Any]) -> str:
 class _DownloadLines:
     """The lines a download writes: one before it starts, naming the model
     and the host, one with what it will fetch once the hub has said, how far
-    it is (on a terminal one line rewritten in place at each event, else a
+    it is (one line rewritten in place at each event where the terminal has
+    one, in turn with the run's others, `_stdio_runtime.status_line`; else a
     line every ``PROGRESS_LINE_S``), and one at its end. A run's lines
     (``prefix`` its agent's) name the model on each; ``wfpy models pull``'s
     (no prefix) are indented under the first. ``in_place`` False: never a line
@@ -2703,7 +2728,13 @@ class _DownloadLines:
         self.noted = False
         self.restarts = 0
         self.last = 0.0
-        self.in_place = False
+        self.closed = False
+
+    def close(self) -> None:
+        """No more of it, whether it ended or not: its words are taken from
+        the terminal's line, and its turn goes to the next."""
+        self.closed = True
+        remove_status_line(self)
 
     def _lead(self, verb: str, named: str) -> str:
         return f"{self.prefix}: {verb} {named}: " if self.prefix else "  "
@@ -2752,13 +2783,19 @@ class _DownloadLines:
             if event.get("filesTotal") is None and not self.noted:
                 self.noted = True
                 said += f"; {ON_DISK_NOTE}"
-            if status_line(f"{self._lead('downloading', named)}{said}"):
-                self.in_place = True
+            if self.closed:
+                pass  # an event that was on its way as its firing ended
+            elif status_line(
+                f"downloading {named}: {said}" if self.prefix else f"  {said}",
+                self,
+                lead=f"{self.prefix}: " if self.prefix else "",
+            ):
+                pass
             elif time.monotonic() - self.last >= PROGRESS_LINE_S:
                 self.last = time.monotonic()
                 self.say(f"{self._lead('downloading', named)}{said}")
         elif kind == "downloaded":
-            end_status_line()
+            remove_status_line(self)
             # A restart after the last progress event (a fast download has
             # none after it) is said before the end.
             self._say_restarts(event, self._lead("downloading", named))
@@ -2778,7 +2815,7 @@ class _DownloadLines:
             return
         self._say_restarts(event, lead)
         if event.get("event") == "downloaded":
-            end_status_line()
+            remove_status_line(self)
             self.say(
                 f"{lead}checked {_size(event.get('bytesChecked'))} "
                 f"in {_duration(event.get('seconds'))}"
@@ -2795,7 +2832,7 @@ class _DownloadLines:
         if event.get("waiting"):
             does = "checking" if event.get("checking") else "downloading"
             said += f"; another wfpy is {does} {event['waiting']}, and this one waits for it"
-        if self.may_rewrite and status_line(f"{lead}{said}"):
+        if self.closed or (self.may_rewrite and status_line(said, self, lead=lead)):
             return
         if time.monotonic() - self.last >= PROGRESS_LINE_S:
             self.last = time.monotonic()
@@ -2805,7 +2842,6 @@ class _DownloadLines:
         """Each file that could not go on and was fetched from its start,
         said once."""
         for restart in (event.get("restarted") or [])[self.restarts :]:
-            end_status_line()
             self.say(f"{lead}{restart.get('name')}: {restart.get('why')}")
         self.restarts = max(self.restarts, len(event.get("restarted") or []))
 
@@ -2820,12 +2856,30 @@ def _sound_figures(item: dict[str, Any]) -> str:
     return f"{round(seconds, 2) or seconds:g} s, {item.get('sampleRate')} Hz, {said}"
 
 
+#: The fact the line of an output begins with, by medium.
+_SAID_FIRST = {"image": "width", "video": "width", "audio": "seconds"}
+
+
+def _with_its_length(item: dict[str, Any]) -> dict[str, Any]:
+    """A video's facts with its length in ``seconds``, so that a reader of
+    the run's events tells it from a picture: as its engine said it, else of
+    the frames it made and their rate, where it said both."""
+    frames = item.get("framesMade", item.get("frames"))
+    rate = item.get("fileFps", item.get("fps"))
+    if "seconds" in item or not frames or not rate:
+        return item
+    return {**item, "seconds": round(frames / rate, 3)}
+
+
 def _video_figures(item: dict[str, Any], asked: Any, rule: Any) -> str:
     """The figures of a video on its run line, as its file holds them: the
     frames (a GIF's read back, which Pillow merges where two that follow are
     equal), the rate (a GIF's from its frame time in hundredths of a second,
     and wfpy's own default said as such), and a count asked that the
     pipeline changed, with the rule where one holds for every count."""
+    if item.get("frames") is None:
+        # An engine that said no count: its length, where it said that.
+        return f", {item['seconds']:g} s" if item.get("seconds") else ""
     said = f", {item.get('frames')} frames"
     made = item.get("framesMade", item.get("frames"))
     if made != item.get("frames"):
@@ -3118,9 +3172,12 @@ def check_placed(
 
     lines = _DownloadLines(prefix, table, host.name, say_line=say_line, in_place=say_line is None)
     started, _ = REGISTRY.host_for(host, generations)
-    reply: dict[str, Any] = pull(
-        started, _listed_pull(table, False), on_event=lines.event, generations=generations
-    )
+    try:
+        reply: dict[str, Any] = pull(
+            started, _listed_pull(table, False), on_event=lines.event, generations=generations
+        )
+    finally:
+        lines.close()
     return reply
 
 

@@ -751,6 +751,7 @@ class DiffusersEngine(Engine):
 
     def load(self, request: dict[str, Any], job: Job) -> Any:
         host = job.host
+        job.send("building")
         torch, diffusers = self._modules(host)
         label = _model_label(request)
         name = str(request.get("name") or request.get("model") or "")
@@ -4104,6 +4105,7 @@ def _write_video(
     }
     if os.path.splitext(path)[1].lower() == ".mp4":
         utils.export_to_video(frames, path, fps=fps)
+        item["seconds"] = round(len(frames) / fps, 3)
         return item
     utils.export_to_gif(frames, path, fps=fps)
     with pil.open(path) as held:
@@ -4111,6 +4113,8 @@ def _write_video(
     centis = int((1000 // fps) / 10)
     if centis * 10 * fps != 1000:
         item["fileFps"] = round(100 / centis, 2)
+    # A merged frame's time is the one's before it: the length is all of them.
+    item["seconds"] = round(len(frames) * centis / 100, 3)
     return item
 
 

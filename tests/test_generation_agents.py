@@ -1441,6 +1441,8 @@ def test_a_model_table_naming_an_undeclared_host_is_an_error(tmp_path: Path) -> 
 
 
 def test_a_video_agent_writes_an_animated_gif(tmp_path: Path) -> None:
+    """A GIF of the frames asked, its length in the run's record."""
+
     @agent(
         prompt="{in.Subject}",
         transport="local",
@@ -1464,6 +1466,34 @@ def test_a_video_agent_writes_an_animated_gif(tmp_path: Path) -> None:
 
     out = _run(flow, tmp_path, _project(tmp_path))
     assert _gif_frames(out["Video"][0]) == 5
+    record = json.loads((tmp_path / "out" / "r" / "run.wf-run.json").read_text())
+    ((video,),) = [made["outputs"] for made in record["generated"] if made["instance"] == "c"]
+    facts = {name: video[name] for name in ("width", "height", "frames", "fps", "seconds")}
+    assert facts == {"width": 16, "height": 16, "frames": 5, "fps": 10, "seconds": 0.5}
+
+
+@pytest.mark.parametrize(
+    ("said", "seconds"),
+    [
+        ({"width": 8, "height": 8, "frames": 81, "fps": 16}, 5.062),
+        # A GIF's merged frame keeps its time, at the file's own rate.
+        ({"frames": 1, "framesMade": 9, "fps": 8, "fileFps": 8.33}, 1.08),
+        ({"frames": 81, "fps": 16, "seconds": 5}, 5),
+        ({"width": 8, "height": 8}, None),
+        ({"frames": 81}, None),
+        ({"frames": 81, "fps": 0}, None),
+    ],
+)
+def test_a_video_s_length_is_said_where_it_is_known(
+    said: dict[str, Any], seconds: float | None
+) -> None:
+    """As its engine said it, else of its frames and their rate."""
+    assert gen._with_its_length(said).get("seconds") == seconds
+
+
+def test_a_video_whose_engine_said_no_frames_has_a_line_without_them() -> None:
+    assert gen._video_figures({"width": 8, "height": 8, "seconds": 2.5}, None, None) == ", 2.5 s"
+    assert gen._video_figures({"width": 8, "height": 8}, None, None) == ""
 
 
 def _wav_facts(path: str | Path) -> dict[str, Any]:

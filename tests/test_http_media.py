@@ -48,6 +48,7 @@ from wfpy import _generation_runtime as gen  # noqa: E402
 from wfpy import _http_media_client as client  # noqa: E402
 from wfpy import _http_media_runtime as media  # noqa: E402
 from wfpy._model_host_client import Generations  # noqa: E402
+from wfpy._run_event_stream import RunEventStream  # noqa: E402
 
 #: A key no file, line or message of a run may hold, nor six characters
 #: of it in a row (`_key_parts`): none of its parts is a word or a part of
@@ -1031,6 +1032,65 @@ def test_a_read_timeout_is_not_sent_again(
         _run(_flow(_agent(timeout_ms=500)), tmp_path, source)
     assert time.monotonic() - started < 4.5
     assert len(stand_in.posts()) == 1
+
+
+def test_the_wait_for_a_server_is_said(
+    tmp_path: Path,
+    stand_ins: Callable[..., StandIn],
+    capfd: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A server says nothing until it answers: the run says that it waits,
+    in the stream (docs/generation-progress.md) and in a line."""
+    seen: list[dict[str, Any]] = []
+    monkeypatch.setattr(RunEventStream, "publish", lambda self, event: seen.append(dict(event)))
+    stand_in = stand_ins("openai")
+    said: list[str] = []
+
+    def answer(record: dict[str, Any]) -> Answer:
+        deadline = time.monotonic() + 30
+        while "d: waiting for the server\n" not in "".join(said) and time.monotonic() < deadline:
+            said.append(capfd.readouterr().out)
+            time.sleep(0.05)
+        return _DIALECT_ANSWERS["openai"](stand_in, record)
+
+    stand_in.script = [answer]
+    source = _project(tmp_path, stand_in)
+    _run(_flow(_agent()), tmp_path, source)
+    assert "[wfpy][agent] d: waiting for the server\n" in "".join(said), said
+    of_d = [e for e in seen if e.get("instance") == "d"]
+    assert [e["type"] for e in of_d] == [
+        "agent.message.start",
+        "agent.generation.requested",
+        "agent.message.end",
+    ]
+    assert of_d[1]["api"] == "openai" and of_d[1]["at"] <= time.time()
+
+
+@pytest.mark.parametrize("ends", ["made", "failed"])
+def test_the_line_of_a_wait_for_a_server_ends_with_its_firing(
+    tmp_path: Path, stand_ins: Callable[..., StandIn], monkeypatch: pytest.MonkeyPatch, ends: str
+) -> None:
+    """Its thread says no more, however the firing ended."""
+    made: list[Any] = []
+
+    class Kept(media.Progress):
+        def __init__(self, *args: Any) -> None:
+            super().__init__(*args)
+            made.append(self)
+
+    monkeypatch.setattr(media, "Progress", Kept)
+    stand_in = stand_ins("openai")
+    if ends == "failed":
+        stand_in.script = [_error(400, "invalid_size")]
+    source = _project(tmp_path, stand_in)
+    with contextlib.suppress(RuntimeError):
+        _run(_flow(_agent()), tmp_path, source)
+    (progress,) = made
+    deadline = time.monotonic() + 30
+    while progress._running and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert progress.closed and not progress._running
 
 
 def test_a_connect_error_is_tried_three_times(
@@ -2427,8 +2487,6 @@ def test_a_firing_s_end_in_the_run_s_events_says_its_outcome_and_holds_no_key(
     with its outcome and the first line of its error: the error the
     transport has said through its `_Said`, so a server that quotes the key
     in its refusal has it left out there too."""
-    from wfpy._run_event_stream import RunEventStream
-
     seen: list[dict[str, Any]] = []
     publish = RunEventStream.publish
 
