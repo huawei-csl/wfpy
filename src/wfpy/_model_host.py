@@ -662,7 +662,9 @@ class Engine:
 
     def hub(self, op: str, request: dict[str, Any], job: Job) -> dict[str, Any]:
         """A question about models that no table names (``search``,
-        ``inspect``): no weight fetched, nothing written to its cache."""
+        ``inspect``): no weight fetched, nothing written to its cache. The
+        answer is the engine's own dict, with any key, so a line of the
+        protocol has it under one key, ``answer``, beside its own words."""
         raise HostError("bad-request", f"the engine '{self.name}' has no {op}")
 
 
@@ -3577,7 +3579,7 @@ def _worker_run(
         elif op == "pull":
             result = engine.pull(asked, Job(whost, request))
         elif op in ("search", "inspect"):
-            result = engine.hub(op, asked, Job(whost, request))
+            result = {"answer": engine.hub(op, asked, Job(whost, request))}
         elif op == "lorasMissing":
             result = {"missing": engine.loras_missing(asked, whost)}  # type: ignore[arg-type]
         elif op == "fetchLoras":
@@ -4489,7 +4491,7 @@ class WorkerEngine(Engine):
             )
         finally:
             host.end_worker(worker, "")
-        return {k: v for k, v in reply.items() if k not in ("id", "ok")}
+        return dict(reply["answer"])
 
     def loras_missing(self, request: dict[str, Any], host: Host) -> bool:
         worker = host.model_worker(str(request.get("key") or ""))
@@ -6803,7 +6805,7 @@ class Host:
             elif op == "estimate":
                 result = self.estimate(message)
             elif op in ("search", "inspect"):
-                result = self.hub(op, rid, message)
+                result = {"answer": self.hub(op, rid, message)}
             else:
                 result = self.release(message)
             self.reply(rid, **result)

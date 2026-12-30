@@ -53,7 +53,9 @@ def _that(
 
 def _ask(host: ModelHost, folder: Path, op: str, **more: Any) -> dict[str, Any]:
     reply = host.request({**_load(folder), "op": op, **more}, timeout=60)
-    return {key: value for key, value in reply.items() if key not in ("id", "ok")}
+    assert set(reply) == {"id", "ok", "answer"}, reply
+    found: dict[str, Any] = reply["answer"]
+    return found
 
 
 def test_a_search_is_given_its_words_and_answers_in_its_own(
@@ -110,6 +112,24 @@ def test_an_answer_that_is_no_dict_of_json_is_said(
 ) -> None:
     with pytest.raises(ModelHostError, match=f"wfpy cannot use what its {op} returned"):
         _ask(host, _that(tmp_path, answer), op)
+
+
+#: What a line of the protocol says in words of its own, to wfpy or to the host.
+_WORDS = ("id", "ok", "event", "error", "ask", "answer", "op", "request", "target", "number",
+          "figures", "engine", "partials", "left", "looked", "cache")  # fmt: skip
+
+
+@pytest.mark.parametrize("op", ["search", "inspect"])
+@pytest.mark.parametrize("value", ["'abc'", "False", "None", "{'code': 'cancelled'}", "'looked'"])
+def test_an_answer_may_have_any_key(tmp_path: Path, host: ModelHost, op: str, value: str) -> None:
+    """A row of a store, passed on as it is, has an ``id``: the answer took the
+    place of the protocol's, and the command waited for 180 s."""
+    said = f"dict.fromkeys({_WORDS!r}, {value})"
+    found = _ask(host, _that(tmp_path, f"{{**{said}, 'models': []}}"), op)
+    assert found.pop("models") == [] and (op == "search" or found.pop("toFetch"))
+    assert found == eval(said)  # noqa: S307 - the line above
+    # And the host answers the next question.
+    assert host.request({"op": "release", "key": "none"}, timeout=60)["released"] is False
 
 
 @pytest.mark.parametrize("op", ["search", "inspect"])

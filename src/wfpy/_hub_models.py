@@ -97,7 +97,7 @@ def _ask(
         reply = ask_hub(started, request, generations=generations)
     finally:
         REGISTRY.run_finished()
-    return {k: v for k, v in reply.items() if k not in ("id", "ok")}, spec
+    return dict(reply["answer"]), spec
 
 
 def _held_to_a_count(limit: int) -> None:
