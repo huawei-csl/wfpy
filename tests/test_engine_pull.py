@@ -38,6 +38,7 @@ from test_listed_files import (
     _plain_environment,
     at_home,
     not_root,
+    note_of,
     redirect,
     sha,
     shut,
@@ -621,7 +622,7 @@ def test_the_end_of_a_hosts_group_by_wfpy_keeps_what_arrived(
 
 #: Read by the Python of a host at its start (a ``.pth`` file): a disk that
 #: does not finish a write while a file named in the environment is there,
-#: and one that has no locks.
+#: one that takes no note of a file, and one that has no locks.
 _DISK = """
 import builtins, errno, fcntl, os, time
 
@@ -634,7 +635,10 @@ if held_read := os.environ.get("WFPY_TEST_HELD_READ"):
         return fp
     class Held:
         "Gives a part of the file, then nothing while the held file is there."
-        def __init__(self, fp): self.fp, self.given = fp, False
+        def __init__(self, fp):
+            self.fp, self.given = fp, False
+            with real_open(held_read + ".reads", "a") as log:
+                log.write("x")
         def __enter__(self): return self
         def __exit__(self, *_): self.fp.close()
         def read(self, count):
@@ -650,6 +654,13 @@ if held := os.environ.get("WFPY_TEST_HELD_DISK"):
             time.sleep(0.02)
         real(fd)
     os.fsync = fsync
+if no_notes := os.environ.get("WFPY_TEST_NO_NOTES"):
+    real_replace = os.replace
+    def replace(old, new):
+        if str(new).startswith(no_notes) and str(new).endswith(".checked"):
+            raise OSError(errno.ENOSPC, "No space left on device")
+        real_replace(old, new)
+    os.replace = replace
 if os.environ.get("WFPY_TEST_NO_LOCKS"):
     def flock(fd, how):
         raise OSError(errno.ENOTSUP, "no locks")
@@ -994,7 +1005,7 @@ def test_a_ctrl_c_of_a_check_ends_it_and_keeps_what_was_read(
     more = ("--json-lines",) if lines == "json" else ()
     proc = project.start("models", "pull", "hum", *more)
     try:
-        note = project.cache / "files" / f"{sha(NET)}.checked"
+        note = note_of(project.cache / "files" / sha(NET))
         until(lambda: proc.poll() is not None or note.exists())
         assert proc.stdout is not None
         if lines == "json":
@@ -1136,6 +1147,269 @@ def test_a_cache_is_checked_every_run_where_no_folder_takes_a_note(
             assert [line for line in said if "check" in line] == _checked(project, lead, again=True)
 
 
+@pytest.fixture
+def temporary(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """The folder for temporary ones of a host."""
+    (tmp_path / "temporary").mkdir()
+    monkeypatch.setenv("TMPDIR", str(tmp_path / "temporary"))
+    return tmp_path / "temporary"
+
+
+def _links(temporary: Path) -> list[Path]:
+    return sorted(temporary.glob("wfpy-links-*"))
+
+
+TWO_MODELS = _FLOW.replace(
+    """
+
+@workflow(""",
+    """
+
+@agent(transport="local", model="zoom", options={"seconds": 1})
+class Zoom(Hum):
+    pass
+
+
+@workflow(""",
+).replace(
+    """    connect(hum.Sound, "Sound")
+""",
+    """    connect(hum.Sound, "Sound")
+    zoom = Zoom()
+    connect("Text", zoom.Text)
+""",
+)
+
+
+@not_root
+@pytest.mark.parametrize("by", ["the-check-before-a-run", "the-load"])
+def test_a_run_has_its_links_in_a_temporary_folder_where_no_other_takes_them(
+    project: Project, no_home: None, temporary: Path, by: str
+) -> None:
+    """A container with a read-only root: neither the cache nor the home can be
+    written. The run says once where its links are, though two models of it are
+    loaded there, and leaves nothing."""
+    assert "class Zoom" in TWO_MODELS and "zoom.Text" in TWO_MODELS
+    (project.folder / "flow.py").write_text(TWO_MODELS)
+    project.tables('model = "small"', "[models.zoom]", 'engine = "tones"', 'model = "tall"')
+    data = _data(project.server) + '[models.tall]\nfiles = ["net.bin"]\n'
+    _engine(project.engine, CODE + ENVIRON, data)
+    project.place()
+    argv = ["run", "flow.py", "-i", "Text=x", "--out-dir", str(project.folder / "out")]
+    with shut(project.cache):
+        needed = project.start("models", "needed", "flow.py")
+        out, err = needed.communicate(timeout=LONG)
+        assert (needed.returncode, "a run starts" in out) == (0, True), out + err
+        assert not _links(temporary)
+        if by == "the-load":
+            argv.append("--allow-missing-models")
+        proc = project.start(*argv)
+        out, err = proc.communicate(timeout=LONG)
+    assert proc.returncode == 0, out + err
+    loads = _log(project.engine, "load")
+    folders = {Path(load["request"]["folder"]) for load in loads}
+    (links,) = {folder.parents[1] for folder in folders}
+    assert len(loads) == 2 and links.parent == temporary
+    said = [line for line in out.splitlines() if str(links) in line]
+    assert len(said) == 1 and re.fullmatch(
+        r"\[wfpy\]\[agent\] (hum|zoom): wfpy can write neither in the folder of the model's files "
+        r"nor in your own cache folder, so it made its links to them in "
+        rf"{re.escape(str(links))}\. It removes them when it ends",
+        said[0],
+    ), out
+    assert not list(temporary.iterdir()) and not list((project.cache / "files").glob("*.checked"))
+
+
+@_LINUX
+@not_root
+@pytest.mark.parametrize(
+    "killed", ["the-host-by-a-second-ctrl-c", "the-host-by-another", "wfpy-by-another"]
+)
+def test_a_killed_host_leaves_no_links(
+    project: Project, no_home: None, temporary: Path, killed: str
+) -> None:
+    """One that wfpy kills, or that something else does, is cleaned up by
+    wfpy; one whose wfpy is gone sees that and removes them itself."""
+    asleep = 'def generate(model, request, job):\n    log("generate")\n    time.sleep(600)\n'
+    _engine(project.engine, CODE + ENVIRON + "import time\n" + asleep, _data(project.server))
+    project.place()
+    with shut(project.cache):
+        proc = project.start(
+            "run", "flow.py", "-i", "Text=x", "--out-dir", str(project.folder / "out")
+        )
+        try:
+            until(lambda: proc.poll() is not None or _log(project.engine, "generate"))
+            assert proc.poll() is None
+            (links,) = _links(temporary)
+            assert [path.name for path in links.rglob("net.bin")] == ["net.bin"]
+            host = _processes(proc.pid)[""]
+            worker = _processes(host)[host_program.WORKER_ARG]
+            if killed == "the-host-by-a-second-ctrl-c":
+                proc.send_signal(signal.SIGINT)
+                assert proc.stderr is not None
+                for line in proc.stderr:
+                    if "stopping" in line:
+                        break
+                proc.send_signal(signal.SIGINT)
+            else:
+                os.kill(host if killed == "the-host-by-another" else proc.pid, signal.SIGKILL)
+            proc.communicate(timeout=LONG)
+        finally:
+            proc.kill()
+            proc.wait(LONG)
+        until(lambda: not _alive(worker) and not _alive(host))
+        until(lambda: not _links(temporary))
+    assert (project.cache / "files" / sha(NET)).read_bytes() == NET
+
+
+@not_root
+def test_a_model_whose_links_have_no_place_starts_no_run(
+    project: Project,
+    tmp_path: Path,
+    capfd: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    hosts: list[ModelHost],
+    no_home: None,
+    temporary: Path,
+) -> None:
+    """Said by every command, and by a run before it starts, before the files
+    are read for their hash: that would change nothing of it."""
+    monkeypatch.setattr(lf, "temporary_folders", lambda _, name: [str(temporary / name)])
+    project.place()
+    reason = (
+        "wfpy loads a model from a folder of links to its files, and it has no place to make that "
+        "folder."
+    )
+    fix = "Name a folder where you can write in TMPDIR, then try again."
+    with shut(project.cache), shut(temporary):
+        status, said = _wfpy(capfd, "models", "needed", "flow.py", "--json")
+        found = json.loads(said)
+        (row,) = found["needed"]
+        assert (status, found["startsRun"], found["refused"]) == (1, False, ["hum"])
+        assert (row["state"], row["ready"], row["cached"]) == ("refused", False, True)
+        (no,) = row["refusals"]
+        assert (no["kind"], no["reason"], no["fix"]) == (
+            "links", f"Agent 'hum' cannot use the model 'hum'. {reason}", fix
+        )  # fmt: skip
+        detail = no["detail"]
+        assert detail.startswith(f"{project.cache}{os.sep}") and detail.count("; ") == 2
+        assert detail.endswith(f"; {temporary}: Permission denied")
+        status, said = _wfpy(capfd, "models", "needed", "flow.py")
+        assert status == 1 and "a run starts" not in said
+        assert said.splitlines()[0].endswith("for hum: in the cache, and refused")
+        status, said = _wfpy(capfd, "models", "list", "--check")
+        assert status == 1 and f"The model 'hum' cannot load. {reason}" in said and fix in said
+        status, said = _wfpy(capfd, "models", "pull", "hum")
+        assert (status, said) == (
+            1, "Error: the model 'hum' is in the cache, but no run can load it. "
+            f"{reason} {fix}\n  Detail: {detail}\n"
+        )  # fmt: skip
+        with pytest.raises(ModelsMissing) as refused:
+            _run(project.folder, tmp_path / "runs")
+        assert str(refused.value).splitlines() == [
+            "this run cannot start. Nothing was downloaded or loaded.",
+            f"  Agent 'hum' cannot use the model 'hum'. {reason}",
+            f"    {fix}",
+            f"    Detail: {detail}",
+        ]
+        assert not hosts and not (tmp_path / "runs").exists()
+        # A run told to go on without the check fails in the same words.
+        with pytest.raises(Exception, match=re.escape(f"{reason} {fix} Detail: ")):
+            _run(project.folder, tmp_path / "runs", allow_missing_models=True)
+
+
+@_LINUX
+@not_root
+def test_of_two_runs_at_once_one_reads_the_files_of_a_cache_that_cannot_be_written(
+    project: Project, python: str, tmp_path: Path
+) -> None:
+    held = tmp_path / "held"
+    held.touch()
+    project.tables(
+        "[hosts.default]", f'python = "{python}"',
+        f'env = {{ WFPY_TEST_HELD_READ = "{held}", WFPY_TEST_HELD_FILE = "{sha(VOICE)}" }}',
+    )  # fmt: skip
+    project.place()
+    procs: list[subprocess.Popen[str]] = []
+    with shut(project.cache):
+        try:
+            procs.append(project.start("models", "pull", "hum", "--json-lines"))
+            until(lambda: Path(f"{held}.reads").exists() or procs[0].poll() is not None)
+            procs.append(project.start("models", "pull", "hum", "--json-lines"))
+            assert procs[1].stdout is not None
+            lines = map(json.loads, procs[1].stdout)
+            assert any(line.get("waiting") == "voice/v.bin" for line in lines)
+            held.unlink()
+            for proc in procs:
+                out, err = proc.communicate(timeout=LONG)
+                assert proc.returncode == 0, out + err
+        finally:
+            for proc in procs:
+                proc.kill()
+                proc.wait(LONG)
+    assert Path(f"{held}.reads").read_text() == "x"
+    (own,) = at_home(tmp_path / "home")
+    assert sorted(path.suffix for path in (own / "files").iterdir()) == [".checked", ".checked"]
+
+
+@not_root
+@pytest.mark.parametrize("why", ["not-there", "closed", "a-part-is-kept"])
+def test_no_command_that_would_fail_is_suggested(
+    project: Project, tmp_path: Path, capfd: pytest.CaptureFixture[str], why: str
+) -> None:
+    """Of a cache that is not there, that the person may not enter, or that
+    keeps a part of a download and cannot be written: the reason first, then
+    who can help."""
+    disk = tmp_path / "disk"
+    disk.mkdir()
+    project.tables("[hosts.default]", f'env = {{ {lf.CACHE_ENV} = "{disk / "models"}" }}')
+    files = disk / "models" / "files"
+    if why != "not-there":
+        files.mkdir(parents=True)
+        (files / sha(VOICE)).write_bytes(VOICE)
+    if why == "a-part-is-kept":
+        (files / f"{sha(NET)}.wfpy-partial").write_bytes(NET[:PART])
+        assert "models pull hum --discard" in _wfpy(capfd, "models", "needed", "flow.py")[1]
+    around = contextlib.nullcontext()
+    if why == "closed":
+        (disk / "models").chmod(0)
+    else:
+        around = shut(disk)
+    try:
+        with around:
+            status, said = _wfpy(capfd, "models", "needed", "flow.py")
+            listed = _wfpy(capfd, "models", "list", "--check")[1]
+    finally:
+        (disk / "models").exists() and (disk / "models").chmod(0o755)
+    both = "2 of its 2 files are missing (net.bin, voice/v.bin), 3 MB"
+    reason, fix = {
+        "not-there": (
+            f"the folder {disk / 'models'} is not there: {both}",
+            f"The folder {disk / 'models'} is not there and wfpy cannot make it, so it downloaded "
+            "nothing. If it is on another disk, connect that disk. Or name a folder where you can "
+            "write in WFPY_MODEL_CACHE.",
+        ),
+        "closed": (
+            f"you may not open the folder {disk / 'models'}, so wfpy cannot see the model's files",
+            f"You may not open {disk / 'models'}, so wfpy downloaded nothing. Ask whoever owns it "
+            "to let you read it, or name another folder in WFPY_MODEL_CACHE.",
+        ),
+        "a-part-is-kept": (
+            "1 of its 2 files is missing (net.bin), 3 MB, and 195 KB of files placed by hand are "
+            "not checked yet",
+            f"wfpy cannot write in {files}, where it keeps such files, so it downloaded nothing. "
+            "Ask whoever owns that folder to put the missing files there, or name another folder "
+            "in WFPY_MODEL_CACHE.",
+        ),
+    }[why]
+    lines = said.splitlines()
+    assert status == 1 and f"for hum: not in the cache: {reason}" in lines[0], said
+    assert f"    {fix}" in lines and lines[-1] == "a run is refused before it starts: see above"
+    assert f"not in the cache: {reason}" in listed and fix in listed
+    assert "models pull" not in said + listed and "--discard" not in said + listed
+    assert ("the download did not finish" in said) == (why == "a-part-is-kept")
+
+
 @not_root
 def test_a_wrong_file_is_known_to_wfpy_where_no_folder_takes_a_note(
     project: Project, capfd: pytest.CaptureFixture[str], no_home: None
@@ -1178,9 +1452,9 @@ def test_nothing_is_downloaded_into_a_cache_that_cannot_be_written(
     project.tables("[models.hum]", "download = true", file=project.user)
     files = project.cache / "files"
     fix = (
-        f"wfpy cannot write in {files}, where it keeps such files, so it downloaded nothing. Name "
-        "another folder in WFPY_MODEL_CACHE, or ask whoever owns that one to put the missing files "
-        "there."
+        f"wfpy cannot write in {files}, where it keeps such files, so it downloaded nothing. Ask "
+        "whoever owns that folder to put the missing files there, or name another folder in "
+        "WFPY_MODEL_CACHE."
     )
     with shut(project.cache):
         status, said = _wfpy(capfd, "models", "needed", "flow.py", "--json")
@@ -1248,16 +1522,18 @@ def test_a_check_not_kept_beside_the_files_says_so_to_an_editor(
 @pytest.mark.parametrize("home", ["takes-it", "takes-none"])
 def test_a_pull_whose_notes_cannot_be_written_is_whole_all_the_same(
     project: Project,
-    tmp_path: Path,
+    python: str,
     capsys: pytest.CaptureFixture[str],
     monkeypatch: pytest.MonkeyPatch,
     home: str,
 ) -> None:
     """The disk takes the files, and not what was found of them."""
+    project.tables(
+        "[hosts.default]", f'python = "{python}"',
+        f'env = {{ WFPY_TEST_NO_NOTES = "{project.cache / "files"}" }}',
+    )  # fmt: skip
     if home == "takes-none":
         monkeypatch.setenv("XDG_CACHE_HOME", str(project.folder / "flow.py"))  # no folder
-    for body in (NET, VOICE):
-        (project.cache / "files" / f"{sha(body)}.checked" / "in-the-way").mkdir(parents=True)
     status, said = _wfpy(capsys, "models", "pull", "hum")
     assert status == 0 and "hum: pulled: 2 files, 3 MB, in " in said, said
     assert len(project.server.asked) == 2
@@ -1304,7 +1580,10 @@ def test_a_file_of_two_models_is_read_once_in_a_cache_that_cannot_be_written(
 def test_a_run_that_may_not_download_is_refused_and_says_the_command(
     project: Project, tmp_path: Path, capsys: pytest.CaptureFixture[str], hosts: list[ModelHost]
 ) -> None:
-    missing = "2 of its 2 files are missing (net.bin, voice/v.bin), 3 MB"
+    missing = (
+        f"the folder {project.cache} is not there: "
+        "2 of its 2 files are missing (net.bin, voice/v.bin), 3 MB"
+    )
     with pytest.raises(ModelsMissing) as refused:
         _run(project.folder, tmp_path / "runs")
     assert str(refused.value).splitlines() == [
@@ -1555,7 +1834,8 @@ def test_a_firing_that_may_not_download_says_the_ways(project: Project, tmp_path
         "  Or let this run download it:   wfpy run flow.py --allow-model-download",
         "  Or allow it on this machine:   download = true in [models.hum] of "
         f"{gen._home_path(project.user)}",
-        "  Detail: 2 of its 2 files are missing (net.bin, voice/v.bin), 3 MB.",
+        f"  Detail: the folder {project.cache} is not there: "
+        "2 of its 2 files are missing (net.bin, voice/v.bin), 3 MB.",
     ]
     assert not project.server.asked
 

@@ -207,6 +207,7 @@ def _plain_environment(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     # Where the notes and the links go when a cache takes none.
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     monkeypatch.delenv("XDG_CACHE_HOME", raising=False)
+    monkeypatch.delenv(lf.LINKS_ENV, raising=False)
     monkeypatch.setattr(lf, "_UNWRITTEN", {})
     for name in list(os.environ):
         if name.lower().endswith("_proxy") or name in (lf.CACHE_ENV, "SSL_CERT_FILE"):
@@ -231,6 +232,12 @@ def place(cache: Path, body: bytes, other: bytes | None = None) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(body if other is None else other)
     return path
+
+
+def note_of(whole: Path, folder: Path | None = None) -> Path:
+    """Where the note of the file at ``whole``, as it is now, is: beside it, or
+    in ``folder``."""
+    return (folder or whole.parent) / f"{whole.name}.{lf._identity(lf._seen(str(whole)))}.checked"
 
 
 def keep(cache: Path, body: bytes, part: bytes) -> Path:
@@ -719,6 +726,15 @@ def _tree(cache: Path) -> list[tuple[str, int, int]]:
     return [(str(path), path.lstat().st_mtime_ns, path.lstat().st_ino) for path in paths]
 
 
+def temporary_in(root: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """``root`` made the one folder for temporary ones, and the temporary
+    folder a host of this process's environment may make there."""
+    root.mkdir()
+    monkeypatch.setattr(lf, "temporary_folders", lambda _, name: [str(root / name)])
+    monkeypatch.setenv(lf.LINKS_ENV, str(root / "wfpy-links-of-the-host"))
+    return root / "wfpy-links-of-the-host"
+
+
 @not_root
 def test_a_cache_that_cannot_be_written_is_read_as_it_is(tmp_path: Path, server: Server) -> None:
     """Its files are held to their hash all the same, and what is found is kept
@@ -742,13 +758,12 @@ def test_a_cache_that_cannot_be_written_is_read_as_it_is(tmp_path: Path, server:
     (own,) = at_home(tmp_path / "home")
     assert re.fullmatch(r"models-[0-9a-f]{8}", own.name)
     notes = [path for path in own.rglob("*") if path.is_file()]
-    assert sorted(notes) == sorted(own / "files" / f"{sha(body)}.checked" for body in (ONE, TWO))
+    wholes = [whole, whole.with_name(sha(TWO))]
+    assert sorted(notes) == sorted(note_of(each, own / "files") for each in wholes)
     # The same note as one beside the file.
-    (own / "files" / f"{sha(ONE)}.checked").replace(tmp_path / "ours")
+    note_of(whole, own / "files").replace(tmp_path / "ours")
     model.check()
-    assert json.loads(Path(f"{whole}.checked").read_text()) == json.loads(
-        (tmp_path / "ours").read_text()
-    )
+    assert json.loads(note_of(whole).read_text()) == json.loads((tmp_path / "ours").read_text())
 
 
 @not_root
@@ -809,9 +824,73 @@ def test_two_caches_that_cannot_be_written_have_a_folder_each(
         looks = [listed(cache, files).look() for cache in caches]
         assert [look["here"] for look in looks] == [True, False]
         assert [file["name"] for file in looks[1]["wrong"]] == ["one"]
+        for note in (owns[1] / "files").iterdir():
+            note.unlink()
         for note in (owns[0] / "files").iterdir():
             shutil.copy2(note, owns[1] / "files")
         assert listed(caches[1], files).look()["unchecked"] == ["one", "two"]
+
+
+@not_root
+def test_two_machines_with_one_home_read_their_own_files_once(
+    tmp_path: Path, server: Server, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Each has files of its own at the same path. Their notes are side by
+    side in the home, and a change of machine reads nothing."""
+    files = {"one": server.put("/1", ONE), "two": server.put("/2", TWO)}
+    machines = [tmp_path / name for name in ("a", "b", "c")]
+    for machine in machines:
+        for body in (ONE, TWO):
+            place(machine, body)
+    models, read = tmp_path / "models", reads(monkeypatch)
+    for machine in (*machines, *reversed(machines), *machines):
+        machine.rename(models)
+        with shut(models):
+            assert listed(models, files).check()["filesDone"] == 2
+            assert listed(models, files).look()["here"]
+        models.rename(machine)
+    assert sorted(read) == sorted([sha(ONE), sha(TWO)] * 3)
+    (own,) = at_home(tmp_path / "home")
+    assert len(list((own / "files").iterdir())) == 6
+
+
+def test_the_last_eight_notes_of_a_file_are_kept(
+    tmp_path: Path, server: Server, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Beside the file too, each time it is another."""
+    model, whole = listed(tmp_path, {"one": server.put("/1", ONE)}), place(tmp_path, ONE)
+    others = tmp_path / "files" / f"{sha(TWO)}.0.checked"
+    others.write_text("another file's")
+    notes: list[Path] = []
+    for n in range(10):
+        os.utime(whole, ns=(n, n))
+        model.check()
+        notes.append(note_of(whole))
+        os.utime(notes[-1], (n + 1, n + 1))  # the order they were written in
+    left = sorted((tmp_path / "files").glob("*.checked"))
+    assert left == sorted([others, *notes[2:]])
+    read = reads(monkeypatch)
+    assert model.check()["filesDone"] == 1 and not read
+
+
+def test_a_note_holds_where_the_disk_has_another_number(
+    tmp_path: Path, server: Server, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A network disk, or one mounted again, has another device number on each
+    machine and at each mount: what its owner's pull found is for everybody."""
+    model = listed(tmp_path, {"one": server.put("/1", ONE)})
+    place(tmp_path, ONE)
+    model.check()
+    real = os.stat
+
+    def mounted_again(path: Any, *args: Any, **kwargs: Any) -> os.stat_result:
+        at = real(path, *args, **kwargs)
+        extra = {name: getattr(at, name) for name in ("st_atime_ns", "st_mtime_ns", "st_ctime_ns")}
+        return os.stat_result((*at[:2], at.st_dev + 1, *at[3:]), extra)
+
+    monkeypatch.setattr(os, "stat", mounted_again)
+    assert os.stat(tmp_path).st_dev != real(tmp_path).st_dev
+    assert model.look()["here"]
 
 
 @not_root
@@ -858,7 +937,8 @@ def test_a_check_says_where_it_keeps_what_it_finds(tmp_path: Path, server: Serve
         assert said == {"notesIn": str(own / "files")}
         assert not list((own / "files").iterdir())  # tried, and nothing left
         model.check()
-        assert [path.name for path in (own / "files").iterdir()] == [f"{sha(ONE)}.checked"]
+        note = note_of(cache / "files" / sha(ONE), own / "files")
+        assert list((own / "files").iterdir()) == [note]
 
 
 @pytest.mark.parametrize(
@@ -882,17 +962,87 @@ def test_the_persons_own_folder_is_read_of_the_environment(
     assert os.path.isabs(lf.own_root({}))
 
 
+def _missing(model: lf.Listed) -> str:
+    return _model_host.listed_missing(model.look())
+
+
+@not_root
+def test_a_cache_that_is_not_there_is_said_as_that(
+    tmp_path: Path, server: Server, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """First of all, where somebody named it; the person's own cache, which a
+    first download makes, only where it cannot be made."""
+    files = {"one": server.put("/1", ONE)}
+    missing = "1 of its 1 files is missing (one), 1 MB"
+    model = listed(tmp_path / "disk" / "models", files)
+    assert _missing(model) == missing
+    (tmp_path / "disk").mkdir()
+    with shut(tmp_path / "disk"):
+        assert _missing(model) == f"the folder {model.cache} is not there: {missing}"
+        assert model.shut_said() == (
+            f"The folder {model.cache} is not there and wfpy cannot make it, so it downloaded "
+            "nothing. If it is on another disk, connect that disk. Or name a folder where you can "
+            "write in WFPY_MODEL_CACHE."
+        )
+    monkeypatch.setenv(lf.CACHE_ENV, model.cache)
+    assert _missing(model) == f"the folder {model.cache} is not there: {missing}"
+    Path(model.cache).mkdir()
+    assert _missing(model) == missing
+
+
+@not_root
+@pytest.mark.parametrize("closed", ["the-disk", "the-files", "a-file"])
+def test_what_the_person_may_not_open_is_said_as_that(
+    tmp_path: Path, server: Server, closed: str
+) -> None:
+    """And never as files that are missing, which nobody can see there."""
+    disk = tmp_path / "disk"
+    model = listed(disk / "models", {"one": server.put("/1", ONE), "two": server.put("/2", TWO)})
+    place(disk / "models", ONE)
+    place(disk / "models", TWO)
+    model.check()
+    at = {
+        "the-disk": disk,
+        "the-files": disk / "models" / "files",
+        "a-file": disk / "models" / "files" / sha(TWO),
+    }[closed]
+    rights = at.stat().st_mode
+    at.chmod(0)
+    try:
+        look, said = model.look(), _missing(model)
+        assert not look["here"] and look["closed"] == str(at)
+        if closed == "a-file":
+            assert said == (
+                f"you may not read the file {at}, so wfpy counts it as missing: 1 of its 2 files "
+                "is missing (two), 156 KB"
+            )
+        else:
+            assert said == f"you may not open the folder {at}, so wfpy cannot see the model's files"
+        assert model.shut_said() == (
+            f"You may not open {at}, so wfpy downloaded nothing. Ask whoever owns it to let you "
+            "read it, or name another folder in WFPY_MODEL_CACHE."
+        )
+    finally:
+        at.chmod(rights)
+
+
 @pytest.mark.parametrize("home", ["takes-it", "takes-none"])
 def test_a_note_that_cannot_be_written_stops_nothing(
-    tmp_path: Path, server: Server, home: str
+    tmp_path: Path, server: Server, monkeypatch: pytest.MonkeyPatch, home: str
 ) -> None:
     """The cache takes the files, and not what was found of one."""
     files = {"one": server.put("/1", ONE), "two": server.put("/2", TWO)}
     if home == "takes-none":
         (tmp_path / "home").write_text("a file")
     place(tmp_path, TWO)
-    for body in (ONE, TWO):
-        (tmp_path / "files" / f"{sha(body)}.checked" / "in-the-way").mkdir(parents=True)
+    real = os.replace
+
+    def takes_no_note(old: str, new: str) -> None:
+        if new.startswith(str(tmp_path / "files")) and new.endswith(".checked"):
+            raise OSError(errno.ENOSPC, "No space left on device")
+        real(old, new)
+
+    monkeypatch.setattr(os, "replace", takes_no_note)
     folder = Path(listed(tmp_path, files).fetch()["folder"])
     assert (folder / "one").read_bytes() == ONE and (folder / "two").read_bytes() == TWO
     assert server.ranges_asked() == [None]
@@ -923,9 +1073,16 @@ def test_a_fetch_into_a_cache_that_cannot_be_written_asks_for_nothing(
             model.fetch()
     assert (refused.value.code, refused.value.message) == (
         "download-failed",
-        f"wfpy cannot write in {tmp_path / 'team' / 'cache' / 'files'}, where it keeps such files, "
-        "so it downloaded nothing. Name another folder in WFPY_MODEL_CACHE, or ask whoever owns "
-        "that one to put the missing files there. Detail: Permission denied.",
+        (
+            f"The folder {model.cache} is not there and wfpy cannot make it, so it downloaded "
+            "nothing. If it is on another disk, connect that disk. Or name a folder where you can "
+            "write in WFPY_MODEL_CACHE."
+            if cache == "not-there"
+            else f"wfpy cannot write in {model.cache}/files, where it keeps such files, so it "
+            "downloaded nothing. Ask whoever owns that folder to put the missing files there, or "
+            "name another folder in WFPY_MODEL_CACHE."
+        )
+        + " Detail: Permission denied.",
     )
     assert not server.asked
     assert not model.looks_shut() and model.fetch()["filesDone"] == 2
@@ -965,18 +1122,85 @@ def test_a_cache_that_cannot_be_written_has_its_links_elsewhere(
 
 
 @not_root
-def test_a_model_whose_links_can_be_made_nowhere_is_refused(tmp_path: Path, server: Server) -> None:
+def test_a_model_whose_links_can_be_made_nowhere_is_refused(
+    tmp_path: Path, server: Server, monkeypatch: pytest.MonkeyPatch
+) -> None:
     model, home = listed(tmp_path / "team", {"one": server.put("/1", ONE)}), tmp_path / "home"
     place(tmp_path / "team", ONE)
     home.mkdir()
-    with shut(tmp_path / "team"), shut(home):
+    temporary_in(tmp_path / "theirs", monkeypatch)
+    with shut(tmp_path / "team"), shut(home), shut(tmp_path / "theirs"):
         model.check()
         with pytest.raises(lf.Refused) as refused:
             model.make_folder()
-    said = refused.value.message
-    assert f"neither at {model.folder} (Permission denied) nor at {home}{os.sep}" in said
-    assert f"Ask whoever owns {tmp_path / 'team'} to download the model there with wfpy" in said
-    assert "set XDG_CACHE_HOME to a folder where you can write" in said
+        nowhere = model.no_place()
+    # The place, and why, of the cache, of the home and of a temporary folder.
+    own = f"{home}/.cache/wfpy/stores/team-"
+    (at,) = [each for each in nowhere.split("; ") if each.startswith(own)]
+    assert at.endswith("/e/m-423254f9: Permission denied")
+    temporary = tmp_path / "theirs"
+    assert nowhere == f"{model.folder}: Permission denied; {at}; {temporary}: Permission denied"
+    assert (refused.value.code, refused.value.message) == (
+        "failed",
+        "wfpy loads a model from a folder of links to its files, and it has no place to make that "
+        "folder. Name a folder where you can write in TMPDIR, then try again. Detail: "
+        f"{nowhere}.",
+    )
+
+
+@not_root
+def test_links_that_no_folder_of_the_person_takes_are_in_the_hosts_temporary_one(
+    tmp_path: Path, server: Server, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """For this person alone, and found again by the host's next process."""
+    files = {"one": server.put("/1", ONE), "in/two": server.put("/2", TWO)}
+    model, home = listed(tmp_path / "team", files), tmp_path / "home"
+    for body in (ONE, TWO):
+        place(tmp_path / "team", body)
+    home.mkdir()
+    temporary = temporary_in(tmp_path / "theirs", monkeypatch)
+    # The first place of the list is not there, as a TMPDIR that was removed.
+    gone = str(tmp_path / "gone" / temporary.name)
+    monkeypatch.setenv(lf.LINKS_ENV, os.pathsep.join([gone, str(temporary)]))
+    with shut(tmp_path / "team"), shut(home):
+        model.check()
+        assert model.no_place() == "" and os.listdir(tmp_path / "theirs") == []
+        folder = Path(model.make_folder())
+        assert folder.is_relative_to(temporary) and temporary.stat().st_mode & 0o777 == 0o700
+        for name, body in (("one", ONE), ("in/two", TWO)):
+            assert (folder / name).is_symlink() and (folder / name).read_bytes() == body
+        made = folder.stat().st_ino
+        assert listed(tmp_path / "team", files).make_folder() == str(folder)
+        assert folder.stat().st_ino == made
+        # One that another process of the host made, and somebody's link to a
+        # folder that would take them: it is not followed.
+        shutil.rmtree(temporary)
+        temporary.mkdir(0o700)
+        assert model.make_folder() == str(folder)
+        shutil.rmtree(temporary)
+        (tmp_path / "somebodys").mkdir()
+        temporary.symlink_to(tmp_path / "somebodys")
+        with pytest.raises(lf.Refused, match="no place to make that folder"):
+            model.make_folder()
+        assert os.listdir(tmp_path / "somebodys") == []
+
+
+def test_a_place_is_tried_only_for_a_model_that_has_no_folder(
+    tmp_path: Path, server: Server, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    model = listed(tmp_path / "cache", {"one": server.put("/1", ONE)})
+    model.fetch()
+    monkeypatch.setattr(lf.Listed, "_takes_none", refuse)
+    assert model.no_place() == ""
+
+
+def test_the_temporary_folders_are_those_of_the_hosts_environment(tmp_path: Path) -> None:
+    mine = str(tmp_path)
+    environ = {"TMPDIR": mine, "TEMP": "relative", "TMP": str(tmp_path / "gone")}
+    found = lf.temporary_folders(environ, "x")
+    assert found[0] == os.path.join(mine, "x")
+    assert set(found[1:]) <= {"/tmp/x", "/var/tmp/x", "/usr/tmp/x"}
+    assert lf.temporary_folders({"TMPDIR": f"{mine}{os.pathsep}b"}, "x") == found[1:]
 
 
 @not_root
@@ -998,7 +1222,7 @@ def test_a_cache_with_no_links_of_this_disk_gets_no_copy_elsewhere(
             model.make_folder()
         assert whole.stat().st_nlink == 1
     (own,) = at_home(tmp_path / "home")
-    assert [path.name for path in own.rglob("*") if path.is_file()] == [f"{sha(ONE)}.checked"]
+    assert [path for path in own.rglob("*") if path.is_file()] == [note_of(whole, own / "files")]
 
 
 @pytest.mark.parametrize(
@@ -1022,7 +1246,7 @@ def test_a_note_that_does_not_read_is_none(tmp_path: Path, server: Server, noted
     """Whatever it holds, a note of ours with one key changed included."""
     model, whole = listed(tmp_path, {"one": server.put("/1", ONE)}), place(tmp_path, ONE)
     model.check()
-    note = Path(f"{whole}.checked")
+    note = note_of(whole)
     ours = json.loads(note.read_text())
     note.write_text(json.dumps(ours))
     assert model.look()["here"]
@@ -1040,7 +1264,7 @@ def test_what_a_killed_process_left_of_a_file_goes_with_the_next_look_at_it(
     model, whole = listed(tmp_path, {"one": server.put("/1", ONE)}), place(tmp_path, ONE)
     note, old, young, others = (
         Path(f"{whole}{end}")
-        for end in (".checked.0a1b.tmp", ".0a.incomplete", ".0b.incomplete", "0.checked.0a.tmp")
+        for end in (".7.checked.01.tmp", ".0a.incomplete", ".0b.incomplete", "0.7.checked.01.tmp")
     )
     for path in (note, old, young, others):
         path.write_text("x")
@@ -1074,6 +1298,69 @@ def test_a_file_put_into_a_models_folder_is_not_taken_for_the_listed_one(
     inside.unlink()
     inside.write_bytes(b"x" * len(ONE))
     assert Path(model.make_folder(), "one").read_bytes() == ONE
+
+
+@not_root
+@pytest.mark.parametrize("cache", ["takes-links", "takes-none"])
+@pytest.mark.parametrize("way", ["symlink", "hard link"])
+def test_a_folder_leads_to_the_file_the_caches_name_leads_to_now(
+    tmp_path: Path, server: Server, monkeypatch: pytest.MonkeyPatch, cache: str, way: str
+) -> None:
+    """The cache's file is a link, or a name, turned from a bad file to a good
+    copy of the same size and time: the folder made before led to the bad one."""
+    team, files = tmp_path / "team", {"one": server.put("/1", ONE)}
+    if way == "hard link":
+        if cache == "takes-none":
+            pytest.skip("only a symbolic link is made outside the cache")
+        monkeypatch.setattr(os, "symlink", refuse)
+    model, whole = listed(team, files), place(team, ONE)
+    bad, good = team / "bad", team / "good"
+    whole.rename(good)
+    bad.write_bytes(ONE)
+
+    def turn(to: Path) -> None:
+        os.utime(to, ns=(1, 1))
+        with contextlib.suppress(FileNotFoundError):
+            whole.unlink()
+        if way == "symlink":
+            subprocess.run(["ln", "-s", str(to), str(whole)], check=True)
+        else:
+            os.link(to, whole)
+
+    around = shut(team) if cache == "takes-none" else contextlib.nullcontext()
+    turn(bad)
+    with around:
+        model.check()
+        inside = Path(model.make_folder(), "one")
+        assert inside.samefile(bad)
+    # Bad only now, of the size and the time it had.
+    bad.write_bytes(ONE[::-1])
+    os.utime(bad, ns=(1, 1))
+    turn(good)
+    around = shut(team) if cache == "takes-none" else contextlib.nullcontext()
+    with around:
+        model.check()
+        inside = Path(model.make_folder(), "one")
+        assert inside.samefile(good) and inside.read_bytes() == ONE
+
+
+def test_a_copy_is_not_made_again(
+    tmp_path: Path, server: Server, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """On a disk with no links a copy stands for its file: gigabytes, which the
+    next load does not copy again. Its folder says which it has."""
+    monkeypatch.setattr(os, "symlink", refuse)
+    monkeypatch.setattr(os, "link", refuse)
+    model = listed(tmp_path, {"one": server.put("/1", ONE), "in/two": server.put("/2", TWO)})
+    folder = Path(model.fetch()["folder"])
+    made = [(folder / name).stat().st_ino for name in ("one", "in/two")]
+    assert model.make_folder() == str(folder)
+    assert [(folder / name).stat().st_ino for name in ("one", "in/two")] == made
+    # A copy of a file that was another then is none of this one.
+    whole = tmp_path / "files" / sha(ONE)
+    os.utime(whole, ns=(1, 1))
+    model.check()
+    assert (folder / "one").stat().st_ino != made[0]
 
 
 def test_what_two_models_share_is_fetched_once(tmp_path: Path, server: Server) -> None:
@@ -2177,6 +2464,103 @@ def test_a_wait_for_one_that_checks_and_stands_still_ends(tmp_path: Path) -> Non
     with pytest.raises(lf.Refused, match="^Another wfpy is fetching 'one' now, and this one did"):
         model.check(wait_s=0.0)
     held.release()
+
+
+@not_root
+def test_of_two_runs_one_reads_a_file_of_a_cache_that_cannot_be_written(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The other waits for the note, which is in the person's own folder, as
+    the lock is; a file of another machine at that path is not waited for."""
+    monkeypatch.setattr(lf, "_SAY_S", 0.0)
+    monkeypatch.setattr(lf, "_POLL_S", 0.0)
+    cache = tmp_path / "team"
+    files = {"one": {**GOOD, "bytes": len(ONE), "sha256": sha(ONE)}}
+    model, whole = listed(cache, files), place(cache, ONE)
+    read, waited = reads(monkeypatch), []
+    with shut(cache):
+        held = model._own_lock(model._once[0])
+        assert Path(held.path).parent == at_home(tmp_path / "home")[0] / "files"
+        assert held.take()
+        held.beat(300_000)
+
+        def progress(state: dict[str, Any]) -> None:
+            if state["waiting"] and held._fd is not None:
+                waited.append(state["checked"])
+                if waited[-1] == 300_000:
+                    seen = lf._seen(str(whole))
+                    assert seen is not None
+                    model._note(model._once[0], seen, sha(ONE))
+                    held.release()
+
+        assert listed(cache, files).check(progress=progress)["filesDone"] == 1
+    assert waited[-1] == 300_000 and not read
+    os.utime(whole, ns=(1, 1))  # as another machine's is another file
+    with shut(cache):
+        assert model._own_lock(model._once[0]).path != held.path
+
+
+@not_root
+def test_a_run_that_stands_still_in_its_check_holds_up_no_other(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """One stopped by a Ctrl-Z, say: after the wait the other reads the file
+    itself, which needs nobody's leave."""
+    cache, read = tmp_path / "team", reads(monkeypatch)
+    model = listed(cache, {"one": {**GOOD, "bytes": len(ONE), "sha256": sha(ONE)}})
+    place(cache, ONE)
+    with shut(cache):
+        held = model._own_lock(model._once[0])
+        assert held.take()
+        held.beat(300_000)
+        assert model.check(wait_s=0.2)["checked"] == len(ONE)
+        assert read == [sha(ONE)] and model.look()["here"]
+        held.release()
+
+
+@not_root
+@pytest.mark.skipif(sys.platform == "win32", reason="no SIGKILL")
+def test_a_run_killed_in_its_check_holds_up_no_other(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Its lock is the system's, which lets go of it as the process ends; the
+    file of it that is left is nobody's."""
+    cache, read = tmp_path / "team", reads(monkeypatch)
+    model = listed(cache, {"one": {**GOOD, "bytes": len(ONE), "sha256": sha(ONE)}})
+    place(cache, ONE)
+    code = (
+        "import sys, importlib.util as u\n"
+        "spec = u.spec_from_file_location('lf', sys.argv[1]); lf = u.module_from_spec(spec)\n"
+        "spec.loader.exec_module(lf)\n"
+        "assert lf._Lock(sys.argv[2]).take()\n"
+        "print('taken', flush=True); sys.stdin.read()\n"
+    )
+    with shut(cache):
+        lock = model._own_lock(model._once[0]).path
+        with subprocess.Popen(
+            [sys.executable, "-I", "-c", code, lf.__file__, lock],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        ) as other:  # fmt: skip
+            assert other.stdout is not None and other.stdout.readline() == b"taken\n"
+            assert lf._Lock(lock).take() is False
+            other.kill()
+        assert os.path.exists(lock)
+        assert model.check(wait_s=0)["checked"] == len(ONE)
+    assert read == [sha(ONE)] and not os.path.exists(lock)
+
+
+def test_a_try_of_the_cache_is_not_undone_by_another_process(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Which removes the file of the try as one that a killed process left."""
+    model, real = listed(tmp_path, {"one": {**GOOD}}), os.unlink
+
+    def swept_first(path: str) -> None:
+        real(path)
+        real(path)
+
+    monkeypatch.setattr(os, "unlink", swept_first)
+    assert model.cannot_write() == ""
 
 
 @pytest.mark.parametrize("found", ["placed", "kept part"])

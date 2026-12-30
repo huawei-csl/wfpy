@@ -877,7 +877,7 @@ def refusals_of(row: dict[str, Any], *, by_agent: bool = True) -> list[dict[str,
     """Each refusal of a model's load (``refusedAtLoad``) as a person reads
     it, one object each (``refusals`` in ``models needed --json`` and
     ``list --check --json``): ``kind`` (``image-to-video``, ``dtype``,
-    ``packages``, ``inputs``, ``task``, ``size``, ``length``), ``agent``
+    ``packages``, ``inputs``, ``task``, ``size``, ``length``, ``links``), ``agent``
     (the agent refused, or None where the refusal is the model's, any agent of it, or
     no agent is named, as in ``list --check``), ``agents`` (the model's
     agents in the workflow), ``model`` (the table's name), ``reason`` (plain
@@ -987,6 +987,10 @@ def refusals_of(row: dict[str, Any], *, by_agent: bool = True) -> list[dict[str,
             one(kind, None, reason, fix)
         elif kind == "inputs":
             one(kind, None, f"{who(None, '')} {facts.get('reason')}", "Choose another model.")
+        elif kind == "links":
+            from wfpy._listed_files import NO_PLACE, NO_PLACE_FIX
+
+            one(kind, None, f"{who(None, '')} {NO_PLACE}", NO_PLACE_FIX)
         elif kind == "task":
             of_agents = dict(facts.get("agents") or {}) if by_agent else {}
             for agent, asked_of in sorted(of_agents.items()) or [(None, facts)]:

@@ -1132,7 +1132,7 @@ They are kept in the host's `WFPY_MODEL_CACHE`, or `~/.cache/wfpy/models`:
 
 ```
 files/<sha256>                         the bytes, once for every model that lists them
-files/<sha256>.checked                 what reading that file for its hash found
+files/<sha256>.<8 hex>.checked         what reading that file for its hash found
 files/<sha256>.wfpy-partial            a download that did not finish: kept, and gone on with
 files/<sha256>.lock                    held by the process that fetches it
 files/<sha256>.<hex>.incomplete        the same download on a disk without locks: removed
@@ -1168,18 +1168,25 @@ kept once.
   download does so as it ends. A file placed by hand is read whole the first
   time a command or a run would use it, in the download process, with the lines
   of a download. What was found is kept beside the file with its size, times and
-  inode, so it is read once, and again when it changed. A file that is not the
+  inode, so it is read once, and again when it changed. A note has a short hash
+  of those in its name, and the last eight of a file are kept: two files in turn
+  at one path are read once each. A file that is not the
   listed one is said and not used. A wfpy that waits while another reads a file
   shows how much that one has read, and waits as long as it reads.
+- **A model's folder leads to the files the cache has now**: each link to the
+  same disk and inode as the cache's name for the file, or the folder is made
+  again. On a disk with no links the folder says which of its files are copies.
 - **A cache that cannot be written is read as it is**: a team's, on a disk
   mounted read-only. What the read of a file found is kept in the person's own
   cache folder, `~/.cache/wfpy/stores/<name>-<hex>/` (`XDG_CACHE_HOME` is
   honoured), one for each cache, and held to the file as a note beside it is: one
   line says where, and the next run reads nothing. A model whose folder of links
-  is not in the cache has it there too: links only, never a copy. Where that
-  folder cannot be written either, the run's processes keep what they found and
-  tell one another, and every run reads the files again. Nothing is fetched into
-  such a cache.
+  is not in the cache has it there too: links only, never a copy. The lock of a
+  check is there as well, so that of the runs that start together one reads.
+  Where that folder cannot be written either, the run's processes keep what they
+  found and tell one another, every run reads the files again, and the links are
+  in a temporary folder of the model's host. Where there is no place for that
+  one, no run starts. Nothing is fetched into such a cache.
 - **No other note is written** that such a model is here (The note is for a
   `look`). The look reads those small files and the disk's facts, and no
   weight.

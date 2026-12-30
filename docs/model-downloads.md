@@ -113,10 +113,19 @@ hash, so the first command that would say the model is here reads it whole:
 download process reads it, with the events of a download and its bounds, each
 with `checkOnly`: true. `bytes` stays 0, and `bytesDone`, `filesDone` and
 `percent` grow with what was read. What the read found is kept beside the file
-(`files/<sha256>.checked`: its hash, size, times and inode), so it is read once.
-One that changed since is read again, its rights changed or its old time put
-back included; one that wfpy downloaded is not. The cache is the person's own:
-wfpy believes a note that is written there by hand, as it believes its own.
+(`files/<sha256>.<8 hex>.checked`: its hash, size, times and inode, the 8 hex
+made of the last three), so it is read once. One that changed since is read
+again, its rights changed or its old time put back included; one that wfpy
+downloaded is not. The notes of one file are side by side, the last eight of
+them: where a file is one of a few in turn, as when the path leads to another
+disk, each is read once. The number of the disk is not in a note, since it
+changes from one machine to another and at each mount. The cache is the
+person's own: wfpy believes a note that is written there by hand, as it
+believes its own.
+
+Of several wfpy that start together one reads a file, and the others wait for
+its note (`waiting`). The lock is the system's: it ends with the process that
+holds it, killed or not.
 
 A file that is not the listed one is in `restarted` with the reason, is never
 used and is left where it is: the model is `not-cached`, and `reason` names the
@@ -130,29 +139,54 @@ found too. `needed` and `list --check` write the lines of a check on stderr.
 **A cache that cannot be written**, as a team's on a disk mounted read-only, is
 read as it is, and nothing is changed there. A file with no `.checked` note, or
 with one of another file (a copied cache has a new inode and new times), is
-read for its hash and used. The note is then written in the cache folder of the
-person who runs wfpy, in one folder for each such cache:
+read for its hash and used. The note, and the lock of the check, are then in
+the cache folder of the person who runs wfpy, in one folder for each such cache:
 `~/.cache/wfpy/stores/<its name>-<8 hex of its path>/files/`, or under
 `XDG_CACHE_HOME` where the environment of the model's host names one. It is the
 same note, held to the file by the same rule: the next run reads nothing, and a
-file that changed is read again. The check's first line says where, and its
-events have `notesIn`:
+file that changed is read again. Two machines with one home and a cache of
+their own at the same path each keep their notes there. A wfpy that waits for
+another's check and sees it stand still for 60 s reads the file itself. The
+check's first line says where, and its events have `notesIn`:
 
 ```text
 hum: checking 10.7 GB of files placed by hand, in /team/models/files. wfpy cannot write in that folder, so it keeps its notes in /home/me/.cache/wfpy/stores/models-1f0a2b3c/files
 ```
 
 A model's folder of links is made beside those notes where the cache has none.
-A note is under 200 bytes, a link is a link, and no file is copied there. Where
-that folder cannot be written either, no run fails for it: the events have
-`notKept`, and the line ends "wfpy can write neither in that folder nor in your
-own cache folder, so every run checks them again".
+A note is under 200 bytes, a link is a link, and no file is copied there.
+
+Where that folder cannot be written either, the events have `notKept`, and the
+line ends "wfpy can write neither in that folder nor in your own cache folder,
+so every run checks them again". Runs that start together then each read the
+files. The links are made in a temporary folder of the model's host,
+`wfpy-links-<16 hex>` in `TMPDIR`, `TEMP`, `TMP`, `/tmp` or `/var/tmp`, the first
+that takes it, for this person alone. The run says so once:
+
+```text
+[wfpy][agent] hum: wfpy can write neither in the folder of the model's files nor in your own cache folder, so it made its links to them in /tmp/wfpy-links-52c1f0a2b3c4d5e6. It removes them when it ends
+```
+
+The host removes that folder as it ends, also when its wfpy was killed; wfpy
+removes it where the host was killed. Where both are killed outright at once,
+it stays: links, no file of a model.
+
+Where no such folder can be made, no run can load the model, and none starts:
+`needed` (`refusals`, of `kind` `links`), `list --check`, a pull and a run
+before it starts say so, with the places tried and why in `detail`. That is
+said before the files are read for their hash.
 
 Where whoever owns the cache runs `wfpy models pull` once in it, the notes are
 written there, for everybody. Nothing is downloaded into such a cache: a
 model that misses a file is refused before a byte is asked for, by a pull, by a
 run before it starts, whatever lets it download, and by `needed` and `list
---check`, with what to do in `fix`.
+--check`, with what to do in `fix`. They then name no `wfpy models pull` and no
+`--discard`, which would fail there. `reason` begins with what stands in the way:
+a cache that is not there, or a folder or a file that the person may not open.
+
+A model's folder is used only while each link in it leads to the file that the
+cache's name leads to now (the same disk and inode). Where a cache's file is a
+link that somebody turned to another file, the folder is made again.
 
 ## `wfpy models pull NAME --json-lines`
 
@@ -449,7 +483,9 @@ at 0 and at 1 alike. A Ctrl-C ends the command as it ends `list --check`.
   where a video agent's `options["size"]` has a width or a height its model
   does not make (`wan_size_factor`);
   and `length` where a sound agent's `options["seconds"]` is past the
-  longest sound the model's configs say it makes (`longest_sound`). The
+  longest sound the model's configs say it makes (`longest_sound`), and
+  `links` where the files an engine lists are here and no place takes the
+  model's folder of links (A cache that cannot be written, above). The
   packages are the host's interpreter's to say, so a model of such a class
   is asked of its host even where its note holds. Read from the model's folder on this
   machine or in the cache (its note's folder with the standard library;
@@ -489,7 +525,10 @@ at 0 and at 1 alike. A Ctrl-C ends the command as it ends `list --check`.
       none;
     - `size` (a video agent's `options["size"]` with a width or a height its
       model does not make) or `length` (a sound agent's `options["seconds"]`
-      past the most its model makes), both read from the model's configs.
+      past the most its model makes), both read from the model's configs;
+    - `links`: the files an engine lists are here, and there is no place for the
+      model's folder of links to them. `list --check` then says the entry is
+      not ready, with status 1.
 
     A later engine may have other kinds: a reader shows the texts of a kind it
     does not know;

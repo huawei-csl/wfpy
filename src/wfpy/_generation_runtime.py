@@ -2264,6 +2264,10 @@ def invoke_generation(
                 say(f"[wfpy][agent] {instance}: {_left_out(out, name)}")
             for ended in loaded.get("endedEmpty") or []:
                 say(f"[wfpy][agent] {instance}: {_ended_empty(ended, name)}")
+            links = str(loaded.get("linksIn") or "")
+            # Once a run: each of its models loaded there would say it.
+            if links and (generations is None or generations.is_first("linksIn", links)):
+                say(f"[wfpy][agent] {instance}: {_links_said(links)}")
             for made in loaded.get("madeRoom") or []:
                 say(f"[wfpy][agent] {instance}: {_made_room(made, name)}")
             start_ms = int(loaded.get("startMs") or 0)
@@ -3114,9 +3118,11 @@ def on_disk(table: ModelTable, env: Any) -> dict[str, Any] | None:
     download of it kept a part of a file, and ``fix`` (what to do, a line each)
     where nothing lets wfpy fetch it (`fetch_fault`). Files placed by hand that
     nobody read for their hash yet are ``unchecked``, with ``placed`` (bytes):
-    `check_placed` has them read. None where nothing is said
-    to be needed: an engine that lists no files of the model and does not look
-    itself."""
+    `check_placed` has them read. Files that are here, of a model that no run
+    can load for want of a place for its folder of links
+    (``Listed.no_place``), are ``refused``, with ``refusedAtLoad``. None where
+    nothing is said to be needed: an engine that lists no files of the model
+    and does not look itself."""
     from wfpy import _listed_files
     from wfpy._model_host import listed_missing
 
@@ -3142,6 +3148,11 @@ def on_disk(table: ModelTable, env: Any) -> dict[str, Any] | None:
     except _listed_files.Refused as exc:
         return said("unchecked", exc.message, None)
     more: dict[str, Any] = {k: found[k] for k in ("filesTotal", "bytesTotal")}
+    # Before a check, which can take minutes and would change nothing of it.
+    nowhere = "" if found["missing"] else store.no_place()
+    if nowhere:
+        return said("refused", "", True, path=store.where(), refusedAtLoad={"links": nowhere},
+                    **more)  # fmt: skip
     if found["here"]:
         # Its folder is made at its pull or its load. Every file can be here
         # before it, fetched for another model that lists them too.
@@ -3211,6 +3222,15 @@ def _discard_listed(table: ModelTable, env: Any) -> dict[str, Any]:
     except _listed_files.Refused as exc:
         raise ModelHostError(exc.code, exc.message) from None
     return {"discarded": gone if gone["partialsKept"] else None, "listed": True}
+
+
+def _links_said(folder: str) -> str:
+    """Where the links to a model's files are when neither their cache nor
+    the person's own folder takes them."""
+    return (
+        "wfpy can write neither in the folder of the model's files nor in your own cache folder, "
+        f"so it made its links to them in {folder}. It removes them when it ends"
+    )
 
 
 def _not_pulled(
@@ -3291,6 +3311,12 @@ def pull_model(
                     "bytes": found["bytesTotal"]}  # fmt: skip
         if found["state"] == "unchecked" and "placed" not in found:
             raise ValueError(str(found["reason"]))
+        if found["state"] == "refused":
+            raise ValueError(
+                f"the model '{name}' is in the cache, but no run can load it. "
+                f"{_listed_files.NO_PLACE} {_listed_files.NO_PLACE_FIX}\n"
+                f"  Detail: {found['refusedAtLoad']['links']}"
+            )
         if found.get("fix"):
             why = f"the model '{name}' is not on this machine: {found['reason']}"
             raise ValueError("\n  ".join([why, *found["fix"]]))

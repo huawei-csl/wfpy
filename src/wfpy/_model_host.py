@@ -174,6 +174,11 @@ PARENT_ENV = "WFPY_MODEL_HOST_PARENT"
 _AT_END: list[Callable[[], None]] = []
 #: The variable in which wfpy gives the host its pid namespace (``_pid_namespace``).
 PID_NS_ENV = "WFPY_MODEL_HOST_PID_NS"
+#: The folders its processes may make for the links to a model's files where no
+#: other place takes them, separated as ``PATH`` is; the first that can be made
+#: (``_listed_files.LINKS_ENV``). The host removes it as it ends, and wfpy, that
+#: of a host it killed.
+LINKS_ENV = "WFPY_MODEL_HOST_LINKS"
 #: The longest line the host writes, a quarter of what wfpy reads
 #: (``_model_host_client.STDOUT_LINE_BYTES``): no reply of the host's own is
 #: lost to that limit.
@@ -10956,7 +10961,9 @@ class FolderEngine(Engine):
             figure = (_process_memory(self._torch, door.device) or (0, 0))[1] // _MIB
         model.device_weights_mb = int(figure or 0)
         notes = door.notes + door.notes_once + door._left_out_said()
+        links = _links_in(asked["folder"])
         model.described = {
+            **({"linksIn": links} if links else {}),
             **({"weightsMb": model.device_weights_mb} if model.device_weights_mb else {}),
             **({"device": door.device} if door.device else {}),
             **{k: _shown(door.facts[k]) for k in ("pipeline", "dtype") if door.facts.get(k)},
@@ -11151,6 +11158,24 @@ def _check_asked(listed: Any, found: dict[str, Any]) -> dict[str, Any]:
     return {"check": found["bytesUnchecked"], **listed.notes_said()}
 
 
+def _links_folders() -> list[str]:
+    """The temporary folders this host's processes may make (`LINKS_ENV`)."""
+    return [folder for folder in os.environ.get(LINKS_ENV, "").split(os.pathsep) if folder]
+
+
+def _links_in(folder: Any) -> str:
+    """The temporary folder that the model's ``folder`` is in, or ""."""
+    inside = f"{folder or ''}"
+    return next((each for each in _links_folders() if inside.startswith(each + os.sep)), "")
+
+
+def _remove_links() -> None:
+    """Remove the temporary folder of the host's links, once no process of the
+    host is left that uses it: links alone, never what they lead to."""
+    for folder in _links_folders():
+        shutil.rmtree(folder, ignore_errors=True)
+
+
 def _notes_unwritten() -> dict[str, Any]:
     """What this process knows of listed files and could write nowhere (a cache
     mounted read-only, and a home that is too), as the field ``unwritten`` of a
@@ -11212,6 +11237,9 @@ def _listed_folder(
 def listed_missing(found: dict[str, Any]) -> str:
     """What is not here of the files an engine lists, by the store's look:
     said by a load, and by wfpy before a run."""
+    closed = str(found["closed"])
+    if closed and os.path.isdir(closed):
+        return f"you may not open the folder {closed}, so wfpy cannot see the model's files"
     wrong = {str(file["name"]): str(file["path"]) for file in found["wrong"]}
     gone = [str(name) for name in found["missing"] if name not in wrong]
     total, said = found["filesTotal"], []
@@ -11234,7 +11262,12 @@ def listed_missing(found: dict[str, Any]) -> str:
         f". The file {path} is not {name}: the engine lists other content for it"
         for name, path in list(wrong.items())[:3]
     )
-    return f"{', and '.join(said)}, {size}{where}"
+    lead = ""
+    if closed:
+        lead = f"you may not read the file {closed}, so wfpy counts it as missing: "
+    elif found["absent"]:
+        lead = f"the folder {found['absent']} is not there: "
+    return f"{lead}{', and '.join(said)}, {size}{where}"
 
 
 def size_said(count: int) -> str:
@@ -13359,6 +13392,7 @@ def main() -> None:
     # stdin ends does.
     _AT_END.append(_end_downloads)
     _AT_END.append(lambda: _end_workers(0))
+    _AT_END.append(_remove_links)
     _end_if_gone(parent, wfpy)
     threading.Thread(target=_watch_parent, args=(parent, wfpy), name="parent", daemon=True).start()
     host = Host(out)
@@ -13367,6 +13401,7 @@ def main() -> None:
     finally:
         _end_downloads()
         host.release_all()
+        _remove_links()
         out.flush()
     # Not a return: a generation still running on a thread must not keep the
     # process, whose wfpy has gone.

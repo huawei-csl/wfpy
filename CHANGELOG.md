@@ -41,7 +41,9 @@ and Claude Code a turn as well.
   downloaded. A cache that cannot be written, as a team's on a disk mounted
   read-only, is used as it is, and nothing is downloaded into it: what a check of
   its files found is kept in your own cache folder (`~/.cache/wfpy/stores`), so
-  that they are read once.
+  that they are read once. Where that folder cannot be written either, as in a
+  container with a read-only root, every run checks the files again and keeps
+  its links to them in a temporary folder.
   A token goes to the one server the engine names, and only where your own
   connectors file, kept outside the project, names its variable (`token_env`)
   and the engine is one you installed or named there: a project can neither
