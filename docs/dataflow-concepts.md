@@ -86,7 +86,10 @@ to write to keep what the workflow does, and wfpy 2.0 will refuse it.
 
 **Always decorate actions with `@action`.** A bare method named `action` is
 inferred for convenience, but it only produces output when it carries a return
-annotation — a silent trap. `@action` is explicit and never surprising.
+annotation — a silent trap. It takes one input for each of its parameters, in
+the order the class declares its inputs, and wfpy warns of a class with more
+inputs than its `action` has parameters. `@action` is explicit and never
+surprising.
 
 ### Producing on several ports, or none
 

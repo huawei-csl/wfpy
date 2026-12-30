@@ -12,6 +12,7 @@ from wfpy import _graph_context
 from wfpy._node_names import BodyNames, frame_position, numbered_on
 from wfpy.core import TaskMeta, WorkflowDef
 from wfpy._action_keys import check_node
+from wfpy._dropped_values import inferred_action, nothing_carried_notice
 from wfpy.types import PortInstance
 
 __all__ = [
@@ -156,9 +157,11 @@ def _endpoint_text(endpoint: Any, control_names: dict[str, str] | None = None) -
 def warn_wiring_mistakes(graph: WorkflowGraph, module: str | None = None) -> None:
     """Warn of each producer connected into an input port after another, and
     of each ``connect()`` of two ports already joined, at the line of the
-    later ``connect()``. Neither changes the run: a node reads the first
-    producer, and the other's tokens stay in their queue (the queue trace's
-    ``leftovers``); a pair joined twice is one edge (`add_connection`).
+    later ``connect()``, and of each ``connect()`` that carries nothing, since
+    it comes from an input port of a node whose action wfpy infers. None
+    changes the run: a node reads the first producer, and the other's tokens
+    stay in their queue (the queue trace's ``leftovers``); a pair joined twice
+    is one edge (`add_connection`).
     Called once the builder has returned, when the nodes have the names the
     workflow's locals give them.
 
@@ -199,12 +202,26 @@ def warn_wiring_mistakes(graph: WorkflowGraph, module: str | None = None) -> Non
         warn(message, again.called_at or again.source)
 
     kinds: dict[int, str] = {}
+    inferred: dict[int, tuple[TaskMeta, Any]] = {}
     for record in graph.actors.values():
         meta = record.meta
         kinds[id(record.instance)] = meta.kind if isinstance(meta, TaskMeta) else "workflow"
+        action = inferred_action(meta) if isinstance(meta, TaskMeta) else None
+        if isinstance(meta, TaskMeta) and action is not None:
+            inferred[id(record.instance)] = (meta, action)
     first: dict[tuple[Any, ...], Any] = {}
     for conn in graph.connections:
-        target = conn.to_port
+        target, source = conn.to_port, conn.from_port
+        if isinstance(source, PortInstance) and id(source.actor_instance) in inferred:
+            meta, action = inferred[id(source.actor_instance)]
+            port = source.port_descriptor
+            name = port.name or port.attr_name
+            if port.direction == "in" and name not in action.produces:
+                outputs = [pd.attr_name for pd in meta.output_ports.values()]
+                message = nothing_carried_notice(
+                    names(source), name, names(target), meta.name, outputs
+                )
+                warn(message, conn.called_at or conn.source)
         # A node's input port, or a control construct's (an `if_`'s `cond`,
         # a `loop`'s `iter`), which reads its first producer too.
         if isinstance(target, PortInstance):

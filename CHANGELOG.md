@@ -1455,6 +1455,32 @@ and Claude Code a turn as well.
   3.11, a generator without parentheses in an f-string's field
   (`f"{x for x in y}"`). The IDE draws no node of such a file and gives
   libcst's error; `wfpy run` and `wfpy plan` run and draw it as before.
+- A connection written out of an input port of a class whose `action` wfpy
+  infers carries nothing, where the input is called `Out`, `Output`, `Result`,
+  `Report` or `Summary`. The action gives its value to the output ports alone,
+  and such a port is now an input, as it declares (see "The direction a port
+  declares is its side", under Fixed). For this class,
+
+  ```python
+  @task
+  class Read:
+      class Ports:
+          In = Port[str](direction="in")
+          Report = Port[str](direction="in")
+          Out = Port[str](direction="out")
+
+      def action(self, In) -> str:
+          return In + "!"
+  ```
+
+  `connect(r.Report, "Said")` gave `Said` the value `a!`, and gives it nothing
+  now: write `connect(r.Out, "Said")`. The action takes its parameters from the
+  inputs in the order they are declared, so with `Report` written above `In` its
+  `In` is given the value of `Report`. wfpy warns of both, and the sidecar's
+  graph has the same words on the node: at the `connect()` (code
+  `nothing_carried`), and at the `action` that has fewer parameters than its class
+  has inputs, with the input that each parameter takes and those it never reads
+  (code `inferred_action_reads_less`). Such a class still runs.
 
 ### Fixed
 - A workflow with an input and an output of one name (an image in, an image

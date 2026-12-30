@@ -13,8 +13,9 @@ at the firing otherwise (one ``[wfpy][task]`` line the first time an action
 of a node gives cause in a run).
 
 The texts are made here, once: the runtime's warning, the sidecar's notice
-on a node (`inferred_action_notice`, read from the source by
-`static_inferred_action`) and the run's lines."""
+on a node (`inferred_action_notice`, `unread_inputs_notice` and
+`nothing_carried_notice`, read from the source by `static_inferred_action`) and
+the run's lines."""
 
 from __future__ import annotations
 
@@ -65,6 +66,53 @@ def _inferred_remedy(consumes: dict[str, int], outputs: list[tuple[str, str]]) -
     )
 
 
+def unread_inputs_notice(
+    owner: str, params: list[str], inputs: list[str], outputs: list[str]
+) -> str:
+    """What wfpy says of class ``owner`` whose only action is the one it
+    infers from a method named ``action`` with fewer parameters, ``params``,
+    than the class has input ports (``inputs``, in the order they are
+    declared): the action takes one input for each parameter, by position, so
+    the others are never read, and a parameter may have another input than
+    the one of its name."""
+    left = [repr(name) for name in inputs[len(params) :]]
+    one = len(left) == 1
+    waits = [
+        f"its parameter {param!r} waits for {name!r}"
+        for param, name in zip(params, inputs)
+        if param != name
+    ]
+    why = _listed(waits) or f"it has no parameter for {'it' if one else 'them'}"
+    consumes = dict.fromkeys(params if set(params) <= set(inputs) else inputs[: len(params)], 1)
+    asked = f"@action(consumes={_rates(consumes)}, produces={_rates(dict.fromkeys(outputs, 1))})"
+    return (
+        f"{owner}.action never reads the input{'' if one else 's'} {_listed(left)}: {why}. "
+        "wfpy gives the parameters the inputs in the order the class declares them. "
+        f"Write a parameter for each input, or say which it reads: {asked}."
+    )
+
+
+def nothing_carried_notice(
+    producer: str, port: str, to: str, owner: str, outputs: list[str]
+) -> str:
+    """What wfpy says of a ``connect()`` out of the input port ``port`` of
+    class ``owner``, whose action it infers: the action gives its value to
+    the ports ``outputs`` (attributes) alone. ``producer`` and ``to`` are the
+    ends as they are written (``t.Report``, ``"S"``). The runtime's warning
+    and the sidecar's are this one text."""
+    node = producer.rpartition(".")[0]
+    others = [f"{node}.{attr}" for attr in outputs]
+    return (
+        f"{producer} gives {to} nothing: {port!r} is an input of {owner}. "
+        f"What {owner}.action returns goes to its output ports. "
+        + (
+            f"Connect {' or '.join(others)} instead."
+            if others
+            else f"{owner} has none: declare one."
+        )
+    )
+
+
 def _produces_count_notice(owner: str, action: str, port: str, count: int) -> str:
     return (
         f'{owner}.{action}: produces={{"{port}": {count}}} asks for {count} '
@@ -111,6 +159,15 @@ def warn_at_the_action(fn: Any, owner: type, message: str) -> None:
     )
 
 
+def inferred_action(meta: Any) -> Any:
+    """The action wfpy infers for the class of ``meta`` from a method named
+    ``action``; None where the class has one of its own, or none."""
+    if meta.kind in ("source", "viewer", "agent", "tool") or len(meta.actions) != 1:
+        return None
+    (adef,) = meta.actions
+    return None if adef.name != "action" or hasattr(adef.fn, "_wfpy_action") else adef
+
+
 def say_of_the_class(cls: type, kind: str) -> None:
     """Warn of what class ``cls``, made into a node of ``kind`` (``task``,
     ``streamblocks``, ``source``, ``viewer``), drops or never calls. Nothing
@@ -138,12 +195,15 @@ def say_of_the_class(cls: type, kind: str) -> None:
                 warn_at_the_action(
                     adef.fn, cls, _produces_count_notice(owner, adef.name, port, count)
                 )
-    if kind == "source" or len(meta.actions) != 1:
+    adef = inferred_action(meta) if kind != "source" else None
+    if adef is None:
         return
-    (adef,) = meta.actions
-    if adef.name != "action" or hasattr(adef.fn, "_wfpy_action") or adef.produces:
-        return
-    if inspect.signature(adef.fn).return_annotation is not inspect.Parameter.empty:
+    signature, inputs = inspect.signature(adef.fn), list(meta.input_ports)
+    params = [name for name in signature.parameters if name != "self"]
+    if len(params) < len(inputs):
+        notice = unread_inputs_notice(owner, params, inputs, list(adef.produces))
+        warn_at_the_action(adef.fn, cls, notice)
+    if signature.return_annotation is not inspect.Parameter.empty:
         return  # `-> None`: the method says it returns nothing.
     outputs = list(meta.output_ports.values())
     if not outputs:
@@ -195,12 +255,79 @@ def static_inferred_action(
     definition: Any,
     kind: str,
     ports: list[dict[str, object]],
-) -> tuple[str, int] | None:
-    """The notice `say_of_the_class` gives class ``definition`` of the
-    project and the line it gives it at, read from the source alone, with
-    ``ports`` as `_project_index.declared_ports` reads them; ``None`` where
-    the class drops nothing, and where the source does not say what the
-    runtime would read (a base or a port that is not followed)."""
+) -> list[tuple[str, str, int]]:
+    """The notices `say_of_the_class` gives class ``definition`` of the
+    project of the action wfpy infers, each with its code and the line it
+    gives it at, read from the source alone, with ``ports`` as
+    `_project_index.declared_ports` reads them; none where the source does
+    not say what the runtime would read (a base or a port that is not
+    followed)."""
+    method = _static_method(index, definition, kind)
+    if method is None or not _told_ports(ports):
+        return []
+    inputs = [port for port in ports if port["direction"] == "in"]
+    outputs = [port for port in ports if port["direction"] == "out"]
+    arguments = method.args
+    names = [a.arg for a in [*arguments.posonlyargs, *arguments.args]]
+    if arguments.vararg is not None:
+        names.append(arguments.vararg.arg)
+    names.extend(a.arg for a in arguments.kwonlyargs)
+    if arguments.kwarg is not None:
+        names.append(arguments.kwarg.arg)
+    params = [name for name in names if name != "self"]
+    owner = definition.name
+    line = method.decorator_list[0].lineno if method.decorator_list else method.lineno
+    found: list[tuple[str, str, int]] = []
+    if len(params) < len(inputs):
+        gives = method.returns is not None and not _is_none(method.returns)
+        notice = unread_inputs_notice(
+            owner,
+            params,
+            [str(port["name"]) for port in inputs],
+            [str(port["name"]) for port in outputs] if gives else [],
+        )
+        found.append(("inferred_action_reads_less", notice, line))
+    if outputs and method.returns is None:
+        notice = inferred_action_notice(
+            owner,
+            {str(port["name"]): 1 for port, _param in zip(inputs, params)},
+            [(str(port["attr"]), str(port["name"])) for port in outputs],
+        )
+        found.append(("inferred_action_without_output", notice, line))
+    return found
+
+
+def _told_ports(ports: list[dict[str, object]]) -> bool:
+    """Whether the source holds to an order and a direction for ``ports``."""
+    owners = {str(port.get("owner") or "") for port in ports}
+    return len(owners) <= 1 and all(port.get("declared") for port in ports)
+
+
+def _is_none(annotation: ast.expr) -> bool:
+    return isinstance(annotation, ast.Constant) and annotation.value is None
+
+
+def static_inputs_given_out(
+    index: Any, definition: Any, kind: str, ports: list[dict[str, object]]
+) -> dict[str, tuple[str, list[str]]]:
+    """The input ports, by their attributes, that a `connect()` out of
+    carries nothing from, since wfpy infers the action of class
+    ``definition``: each with its name and the attributes of the class's
+    outputs, for `nothing_carried_notice`."""
+    if not _told_ports(ports) or _static_method(index, definition, kind) is None:
+        return {}
+    outputs = {str(port["name"]): str(port["attr"]) for port in ports if port["direction"] == "out"}
+    return {
+        str(port["attr"]): (str(port["name"]), list(outputs.values()))
+        for port in ports
+        if port.get("declared") == "in" and port["name"] not in outputs
+    }
+
+
+def _static_method(index: Any, definition: Any, kind: str) -> ast.FunctionDef | None:
+    """The method ``action`` that wfpy infers the action of class
+    ``definition`` from; ``None`` where it infers none, and where the source
+    does not tell."""
     node = index.definition_node(definition)
     if not isinstance(node, ast.ClassDef):
         return None
@@ -217,7 +344,6 @@ def static_inferred_action(
     chain = _chain(index, definition, node)
     if chain is None:
         return None
-    method: ast.FunctionDef | None = None
     for klass in chain:
         for stmt in klass.body:
             if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)) and any(
@@ -236,35 +362,8 @@ def static_inferred_action(
         ]
         if bound:
             last = bound[-1]
-            if not isinstance(last, ast.FunctionDef) or last.returns is not None:
-                return None
-            method = last
-            break
-    if method is None:
-        return None
-    owners = {str(port.get("owner") or "") for port in ports}
-    if len(owners) > 1 or any(not port.get("declared") for port in ports):
-        return None  # an order or a direction this reading does not hold to.
-    outputs = [port for port in ports if port["direction"] == "out"]
-    if not outputs:
-        return None
-    inputs = [port for port in ports if port["direction"] == "in"]
-    arguments = method.args
-    names = [a.arg for a in [*arguments.posonlyargs, *arguments.args]]
-    if arguments.vararg is not None:
-        names.append(arguments.vararg.arg)
-    names.extend(a.arg for a in arguments.kwonlyargs)
-    if arguments.kwarg is not None:
-        names.append(arguments.kwarg.arg)
-    params = [name for name in names if name != "self"]
-    consumes = {str(port["name"]): 1 for port, _param in zip(inputs, params)}
-    line = method.decorator_list[0].lineno if method.decorator_list else method.lineno
-    notice = inferred_action_notice(
-        node.name,
-        consumes,
-        [(str(port["attr"]), str(port["name"])) for port in outputs],
-    )
-    return notice, line
+            return last if isinstance(last, ast.FunctionDef) else None
+    return None
 
 
 # --- the firing -----------------------------------------------------------
