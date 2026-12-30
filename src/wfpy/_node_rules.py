@@ -61,6 +61,7 @@ from wfpy._action_keys import (
     rows_of,
     shortened,
 )
+from wfpy._connection_rules import _is_text, see
 from wfpy.types import Resource, port_side
 
 #: The code of a rule in a drawing's diagnostics; a key that names no port has
@@ -91,15 +92,6 @@ class NodeRuleBroken(TypeError):
         self.at = at
         self.faults = faults or (Fault(said, at),)
         super().__init__(said)
-
-
-def see(lines: Iterable[int | None], file: str | None) -> str:
-    """`` See line 3 of flow.py.``, as far as the lines are known."""
-    known = list(dict.fromkeys(line for line in lines if isinstance(line, int)))
-    if not known:
-        return ""
-    where = f"line {known[0]}" if len(known) == 1 else f"lines {known[0]} and {known[1]}"
-    return f" See {where}{f' of {Path(file).name}' if file else ''}."
 
 
 def _fault(words: Words, at: Place | None, code: str = CODE) -> Fault:
@@ -312,27 +304,6 @@ def unread_inputs_notice(
         "wfpy gives the parameters the inputs in the order the class declares them. "
         "Write a parameter for each input, or say which it reads: "
         f"@action(consumes={_rates(consumes)}, produces={_rates(outputs)})."
-    )
-
-
-def nothing_carried_notice(
-    producer: str, port: str, to: str, owner: str, outputs: list[str]
-) -> str:
-    """What wfpy says of a ``connect()`` out of the input port ``port`` of
-    class ``owner``, whose action it infers: the action gives its value to
-    the ports ``outputs`` (attributes) alone. ``producer`` and ``to`` are the
-    ends as they are written (``t.Report``, ``"S"``). The runtime's warning
-    and the sidecar's are this one text."""
-    node = producer.rpartition(".")[0]
-    others = [f"{node}.{attr}" for attr in outputs]
-    return (
-        f"{producer} gives {to} nothing: {port!r} is an input of {owner}. "
-        f"What {owner}.action returns goes to its output ports. "
-        + (
-            f"Connect {' or '.join(others)} instead."
-            if others
-            else f"{owner} has none: declare one."
-        )
     )
 
 
@@ -680,9 +651,10 @@ def _sends_none(adef: Any, meta: Any) -> Fault | None:
     inferred = is_inferred(adef, meta.actions)
     for name in adef.produces:
         declared = _port(meta, name)
-        if declared is not None and not _port_types.takes(form_of(declared), None):
+        form = _form_now(declared) if declared is not None else None
+        if form is not None and not _port_types.takes(form, None):
             action = f"{meta.name}.{adef.name}"
-            words = _returns_none(action, name, form_of(declared), inferred)
+            words = _returns_none(action, name, form, inferred)
             return _fault(words, _place_of(adef.fn))
     return None
 
@@ -1063,8 +1035,16 @@ def form_of(port: Any) -> _port_types.Form:
     """What the type of ``port``, a `PortDescriptor`, stands for, read once."""
     kept = port.__dict__.get("_wfpy_form")
     if kept is None:
-        kept = port.__dict__["_wfpy_form"] = _port_types.read(port.port_type, ext=port.ext)
+        kept = port.__dict__["_wfpy_form"] = _form_now(port)
     return kept  # type: ignore[no-any-return]
+
+
+def _form_now(port: Any) -> _port_types.Form:
+    """What the type of ``port`` stands for now: while its class is being made,
+    a name in a type written as text may be one its module binds further down.
+    Such a name is read as a connection reads it (`_port_types.names_where`)."""
+    names = _port_types.names_where(port.declared_in)
+    return _port_types.read(port.port_type, ext=port.ext, names=names)
 
 
 def not_taken(node: str, port: str, form: _port_types.Form, value: Any) -> str:
@@ -1197,31 +1177,12 @@ def _static_ports_no_reply_fills(
         if port_side(name, str(port.get("declared") or "")) != "out":
             continue
         written = str(port["type"])
-        if _has_a_text(written):
-            continue  # a run does not know what a name in a text stands for
+        if _is_text(written):
+            continue  # what a name in a text stands for is a run's to say
         form = _port_types.read(written, names=type_names(index, str(port["file"])))
         if not a_reply_can_be(form):
             said.append(_no_reply_is(f"{node.name}.{name}", form))
     return said
-
-
-def _has_a_text(written: str) -> bool:
-    """Whether a type written in a file is, or has in it, a type written as
-    text (``Port["Art"]``), not a text that is a value (``Literal["a"]``)."""
-
-    def has(node: ast.AST) -> bool:
-        if isinstance(node, ast.Constant):
-            return isinstance(node.value, str)
-        if isinstance(node, ast.Call) or (
-            isinstance(node, ast.Subscript) and ast.unparse(node.value).endswith("Literal")
-        ):
-            return False
-        return any(map(has, ast.iter_child_nodes(node)))
-
-    try:
-        return has(ast.parse(written.strip(), mode="eval"))
-    except SyntaxError:
-        return False
 
 
 #: The modules whose names `_port_types.known_type` knows.
@@ -1302,8 +1263,8 @@ def _static_takes_no_none(index: Any, ports: list[dict[str, Any]]) -> TakesNoNon
     def first(names: Iterable[str]) -> tuple[str, _port_types.Form] | None:
         for name in names:
             port = by_attribute.get(str(port_of_key(name, "out", rows)))
-            if port is None or _has_a_text(written := str(port["type"])):
-                continue  # a run does not know what a name in a text stands for
+            if port is None or _is_text(written := str(port["type"])):
+                continue  # what a name in a text stands for is a run's to say
             form = _port_types.read(written, names=type_names(index, str(port["file"])))
             if not _port_types.takes(form, None):
                 return name, form
@@ -1576,23 +1537,6 @@ def _inferred_of(
     if read is None or read.actions or not _tells_its_actions(read, kind, ports):
         return None
     return _static_inferred(read.chain, rows_declared(ports))
-
-
-def static_inputs_given_out(
-    index: Any, definition: Any, kind: str, ports: list[dict[str, Any]]
-) -> dict[str, tuple[str, list[str]]]:
-    """The input ports, by their attributes, that a `connect()` out of
-    carries nothing from, since wfpy infers the action of class
-    ``definition``: each with its name and the attributes of the class's
-    outputs, for `nothing_carried_notice`."""
-    if _inferred_of(index, definition, kind, ports) is None:
-        return {}
-    outputs = {str(port["name"]): str(port["attr"]) for port in ports if port["direction"] == "out"}
-    return {
-        str(port["attr"]): (str(port["name"]), list(outputs.values()))
-        for port in ports
-        if port.get("declared") == "in" and port["name"] not in outputs
-    }
 
 
 #: The codes of the two warnings of an action wfpy infers.

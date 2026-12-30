@@ -30,8 +30,9 @@ import wfpy
 from wfpy import Port, _node_rules, _port_types, action, agent, connect, guard, run, task, workflow
 from wfpy._action_keys import listed, quoted
 from wfpy._agent_io_runtime import _build_agent_runtime_instruction
+from wfpy._connection_rules import see
 from wfpy._mock_agent_runtime import build_mock_outputs
-from wfpy._node_rules import NodeRuleBroken, fires_for_ever, says_nothing, see, shown
+from wfpy._node_rules import NodeRuleBroken, fires_for_ever, says_nothing, shown
 from wfpy._run_event_stream import RunEventStream
 from wfpy._static_plan import static_graph_document
 from wfpy._validation_runtime import told_to_the_person
@@ -601,12 +602,11 @@ SENDS_NONE: dict[str, str] = {
     "Any": _task(NONE, _typed("Any")),
     "object": _task(NONE),
     "a type in a text": _task(NONE, _typed('"str | None"')),
-    # A run does not know what the name in the text stands for.
-    "a class of the file, named in a text": (
-        "class Article: ...\n\n\n" + _task(NONE, _typed('"Article"'))
-    ),
     "a name of the file that stands for such a type": (
         "Maybe = typing.Union[str, None]\n\n\n" + _task(NONE, _typed("Maybe"))
+    ),
+    "such a name in a text": (
+        "Maybe = typing.Union[str, None]\n\n\n" + _task(NONE, _typed('"Maybe"'))
     ),
     "a name of another package's": (
         "from optional_types import Text\n\n\n" + _task(NONE, _typed("Text"))
@@ -629,14 +629,9 @@ SENDS_NONE: dict[str, str] = {
     ),
     "one None for two ports": _task(f"{BOTH}    def go(self, x): self.seen = x\n", TWO_OUT),
     "a tuple with None": _task(f"{BOTH}    def go(self, x): return None, x\n", TWO_OUT),
-    "a port of no direction, named as an input": _task(
-        f"{ONE.replace('Out', 'Data')}    def go(self, x): return None\n",
-        IN_OUT.replace('Out = Port[object](direction="out")', "Data = Port[str | None]()"),
-    ),
 }
 
 
-@pytest.mark.filterwarnings("ignore:.*direction:FutureWarning")
 @pytest.mark.parametrize("row", SENDS_NONE)
 def test_none_is_sent_where_the_port_takes_it(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, row: str
@@ -647,9 +642,7 @@ def test_none_is_sent_where_the_port_takes_it(
         "from typing import Optional\n\nText = Optional[str]\n"
     )
     monkeypatch.syspath_prepend(package)
-    body = SENDS_NONE[row]
-    data = "Data = Port" in body
-    path = _file(tmp_path, body, FLOW.replace("n.Out", "n.Data") if data else FLOW)
+    path = _file(tmp_path, SENDS_NONE[row])
     path.write_text("import typing\n" + path.read_text(encoding="utf-8"), encoding="utf-8")
     try:
         assert _ran(path)["Out"] == [None]
@@ -795,8 +788,8 @@ def test_an_agent_s_port_of_a_typed_dict_is_right(tmp_path: Path) -> None:
 @pytest.mark.parametrize(
     "before, port",
     [
-        ("class Art: ...", '"Art"'),
-        ("import typing\n\n\nclass Art: ...", 'typing.Union["Art", bytes]'),
+        ("Art = dict", '"Art"'),
+        ("import typing\n\n\nArt = dict", 'typing.Union["Art", bytes]'),
         ("def as_dict(cls):\n    return dict\n\n\n@as_dict\nclass Art: ...", "Art"),
         ("class Art: ...\n\n\nArt = dict", "Art"),
         ("class Art: ...\n\n\nArt, other = dict, 1", "Art"),
@@ -807,8 +800,8 @@ def test_an_agent_s_port_of_a_typed_dict_is_right(tmp_path: Path) -> None:
 def test_a_drawing_leaves_an_agent_s_type_it_cannot_tell(
     tmp_path: Path, before: str, port: str
 ) -> None:
-    """What a run knows of the class, or does not know of a name in a text,
-    the source does not show: nothing is said of the port."""
+    """What a run knows of the class, or of a name in a text, the source does
+    not show: nothing is said of the port."""
     ports = IN_OUT.replace("Out = Port[object]", f"Out = Port[{port}]")
     path = _file(tmp_path, f"{before}\n\n\n" + _task("    pass\n", ports, '@agent(prompt="W.")'))
     assert _build_workflow_graph(_load_module(str(path)).flow._wfpy_workflow).actors
@@ -1179,6 +1172,67 @@ def test_a_firing_that_breaks_a_rule_fails_and_did_not_happen(tmp_path: Path, ro
     assert [queue["id"] for queue in queues if queue["tokens"]] == ["WF.In-->n.In"], queues
     (journal,) = (tmp_path / "out").rglob("run.wf-journal.jsonl")
     assert len(journal.read_text().splitlines()) == 1, "its header alone"
+
+
+OF_ITS_OWN = """
+
+class Text:
+    pass
+
+
+class Page:
+    pass
+
+
+"""
+
+
+@pytest.mark.parametrize("name", ["Text", "Page"])
+@pytest.mark.parametrize(
+    "port", ['Port["{}"](direction="out")', 'Port["{} | None"](direction="out")', 'Port["{}"]']
+)
+@pytest.mark.filterwarnings("ignore:.*direction:FutureWarning")
+def test_a_name_in_a_type_written_as_text_is_the_modules(
+    tmp_path: Path, name: str, port: str
+) -> None:
+    """A class that the module makes after the node, called as one of `typing`'s
+    or not, is what a connection of the port takes it for, and a firing too."""
+    ports = IN_OUT.replace('Port[object](direction="out")', port.format(name))
+    body = f"{ONE}    def go(self, x):\n        return {name}() if x == 'x' else 7\n"
+    path = _file(tmp_path, _task(body, ports) + OF_ITS_OWN)
+    (made,) = _ran(path)["Out"]
+    assert type(made).__name__ == name
+    assert str(_refused(path, "y")).startswith(f"n.Out takes {name}")
+
+
+def test_a_class_named_in_a_text_is_no_none_and_no_reply(tmp_path: Path) -> None:
+    """Known where the class is made, if the module has the name by then, and
+    else as the node joins the workflow."""
+    ports, words = _typed('"Text"'), 'N.go returns None for its port "Out", which takes Text.'
+    path = _file(tmp_path, OF_ITS_OWN + _task(NONE, ports), name="none.py")
+    with pytest.raises(NodeRuleBroken, match=f"^{words}"):
+        _load_module(str(path))
+    path = _file(tmp_path, _task(NONE, ports) + OF_ITS_OWN, name="later.py")
+    assert str(_refused(path)).startswith(words)
+    assert not (tmp_path / "out").exists(), "before anything runs"
+    path = _file(tmp_path, _task("    pass\n", ports, '@agent(prompt="W.")') + OF_ITS_OWN)
+    assert str(_refused(path)).startswith("N.Out takes Text, which no agent's reply can be")
+
+
+def test_a_name_in_an_inherited_ports_type_is_of_the_module_that_writes_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.syspath_prepend(str(tmp_path))
+    base = "from wfpy import Port\n\n\nclass Base:\n" + IN_OUT + OF_ITS_OWN
+    base = base.replace('Out = Port[object](', 'Out = Port["Text"](')
+    (tmp_path / "kinds_of_text.py").write_text(base, encoding="utf-8")
+    text = "kinds_of_text.Text() if x == 'x' else Text()"
+    body = f"{ONE}    def go(self, x):\n        return {text}\n"
+    ports = "    class Ports(kinds_of_text.Base.Ports):\n        pass\n\n"
+    path = _file(tmp_path, "import kinds_of_text\n\n\n" + _task(body, ports) + OF_ITS_OWN)
+    (made,) = _ran(path)["Out"]
+    assert type(made).__module__ == "kinds_of_text"
+    assert str(_refused(path, "y")).startswith("n.Out takes Text, and was given")
 
 
 def test_the_record_and_the_event_keep_the_whole_place(

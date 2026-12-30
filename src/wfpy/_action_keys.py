@@ -308,30 +308,18 @@ def _may_be_an_action(tree: ast.Module, value: ast.expr) -> bool:
     return True
 
 
-def static_may_use(index: Any, definition: Any, kind: str, side: str) -> bool:
-    """Whether an action of a node of class ``definition`` may take a token
-    from (``side`` ``in``), or put one on (``out``), a port that is declared
-    on the other side. No key says so, since a node with a key that names no
-    port of its side is refused (`_node_rules.check_node`); an action with no
-    ``consumes`` takes from whatever is connected. So it may, on either side,
-    of a class the source does not wholly tell."""
-    read = _static_actions(index, definition)
-    if read is None:
-        return True
-    chain, actions, unsure = read
-    if not _runs_its_actions(kind, _facade(chain[0][1])):
-        return False
-    if not all(_told_whole(index.tree(file), klass) for file, klass in chain):
-        return True
-    return side == "in" and (
-        bool(unsure)
-        or any(_is_none(written.keywords.get("consumes")) for written in actions.values())
-    )
-
-
 def _is_none(value: ast.expr | None) -> bool:
     """Whether a keyword is not given, or is written ``None``, which is the same."""
     return value is None or (isinstance(value, ast.Constant) and value.value is None)
+
+
+def class_told(index: Any, definition: Any) -> bool:
+    """Whether the source tells every port of class ``definition`` of the
+    project: it and each class it is read from is certain (`_told_whole`)."""
+    read = _static_actions(index, definition)
+    return read is not None and all(
+        _told_whole(index.tree(file), klass) for file, klass in read[0]
+    )
 
 
 def _names_bound(stmt: ast.stmt) -> list[str]:

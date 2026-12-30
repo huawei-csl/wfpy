@@ -801,8 +801,7 @@ def demo() -> None:
 def test_a_connection_the_workflow_already_has_is_refused(
     tmp_path: Path, op: str, source: str, target: str, line: int
 ) -> None:
-    """Before, `connect` wrote a second `connect()` of two ports already
-    joined, which the runtime ignores with a warning."""
+    """A run would refuse the second `connect()` of two ports already joined."""
     src = tmp_path / "wf.py"
     src.write_text(_WF_JOINED, encoding="utf-8")
     reply = _handle_request(
@@ -816,8 +815,7 @@ def test_a_connection_the_workflow_already_has_is_refused(
     assert (reply.diagnostic or {})["code"] == "duplicate_connection"
     assert (reply.diagnostic or {})["details"]["line"] == line
     assert reply.message.endswith(
-        f"at line {line}. One connection joins two ports: wfpy would keep the first and "
-        "ignore a second."
+        f". See line {line} of wf.py. Only one connection can join two ports."
     )
     assert src.read_text(encoding="utf-8") == _WF_JOINED
 

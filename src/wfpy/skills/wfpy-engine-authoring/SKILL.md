@@ -60,7 +60,9 @@ After each, `wfpy engines check NAME`. It loads no model, says every mistake of
 6. **The files:** listed in `engine.toml` with address, size and sha256, or `look`. wfpy
    downloads listed files with `wfpy models pull NAME`. That can be many GB: say how many,
    and let the person run it. A `look` is asked before each run: return the `files` its
-   answer rests on, and wfpy asks it again only when one of them changes.
+   answer rests on, and wfpy asks it again only when one of them changes. Beside a `look`,
+   `fetch` lets `wfpy models pull` download for a library with a store of its own: have it
+   call `job.progress` often, and have the look say which unfinished files a stop leaves.
 
 Then ask before `wfpy engines check NAME --real`: it loads the model on their machine and
 makes about ten small files, with the fewest steps that `engine.toml` allows. It makes the

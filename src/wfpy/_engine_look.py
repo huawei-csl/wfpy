@@ -25,11 +25,14 @@ if TYPE_CHECKING:
     from wfpy._engines import Ask, Engine
     from wfpy._generation_runtime import Resolved
     from wfpy._model_host_client import HostSpec, ModelHostError
+    from wfpy._secret_pairs import HeldBack
     from wfpy.connectors import LoraTable, ModelTable
 
 #: The most a check waits for a look, in seconds; the host's
 #: ``load_timeout_s`` where that is less. A look at a load has the load's.
 LOOK_S = 180.0
+#: The most an engine's ``discard`` may take, in seconds.
+DISCARD_S = 180.0
 #: A file's time is written by a clock that may be this late, in seconds.
 CLOCK_S = 0.01
 
@@ -55,6 +58,13 @@ class Look:
     #: What the agents ask of the model (`_engines.Ask.said`). Added to as the
     #: agents are read.
     asks: list[dict[str, Any]] = dataclasses.field(default_factory=list)
+    #: The table of the model or of the LoRA.
+    table: ModelTable | LoraTable | None = None
+    #: The model a LoRA is for: its engine, and its host, get the LoRA's token.
+    within: ModelTable | None = None
+    #: What is not here may be asked of the engine's hub too, with no weight
+    #: fetched: what a run that may download it would refuse is known first.
+    remote: bool = False
 
     def ask(self, ask: Ask) -> None:
         self.asks.append(ask.said())
@@ -66,6 +76,50 @@ class Look:
     @property
     def _is_folder(self) -> bool:
         return Path(self.request["model"]).is_absolute()
+
+    @property
+    def fetches(self) -> bool:
+        """Whether its engine can download it (``fetch``)."""
+        return "fetch" in self.engine.data["answers"] and not self._is_folder
+
+    @property
+    def fix(self) -> list[str]:
+        """What to do where nothing lets wfpy download it, a line each: its
+        engine does not, or its token may not be sent (`held`)."""
+        from wfpy._generation_runtime import not_downloaded
+
+        assert self.table is not None
+        if not self.fetches:
+            return self.how_to_get_it()
+        return self.held.lines(not_downloaded(self.table)) if self.held else []
+
+    @property
+    def held(self) -> HeldBack | None:
+        """Why the token its table names may not be given to the engine, whose
+        code says where it goes (`_secret_pairs`); None where it may, where
+        there is none, and for an engine that downloads nothing."""
+        from wfpy._generation_runtime import token_held_back
+
+        assert self.table is not None
+        if not self.fetches:
+            return None
+        return token_held_back(self.table, self.host, **self._of)
+
+    @property
+    def _of(self) -> dict[str, Any]:
+        return {"within": self.within} if self.within is not None else {}
+
+    def pull(self, download: bool, discard: bool = False) -> dict[str, Any]:
+        """The ``pull`` of ``wfpy models pull``, in a process of its own: its
+        engine's ``fetch`` where it is not here, or its ``discard``."""
+        from wfpy._generation_runtime import _download_said
+
+        assert self.table is not None
+        return {
+            **{key: value for key, value in self.request.items() if key != "key"},
+            **_download_said(self.table, self.host, download and not discard, **self._of),
+            **({"discard": True} if discard else {}),
+        }
 
     def without_a_host(self) -> dict[str, Any] | None:
         """The state of the model as its note says it, where the note holds and
@@ -81,13 +135,14 @@ class Look:
             return None
         return self._here(noted.file or noted.folder)
 
-    def asked(self, generations: Any) -> dict[str, Any]:
+    def asked(self, generations: Any, sizes: bool = False) -> dict[str, Any]:
         """The state of the model as its engine's look says it, asked of its
         host: the fields of ``wfpy models list --check``, and ``misfits``, what
-        a load would refuse of the agents. What it says is noted. The caller
-        holds a count of runs."""
+        a load would refuse of the agents. What it says is noted. With
+        ``sizes`` (``wfpy models needed --sizes``) what its download would
+        fetch is asked too. The caller holds a count of runs."""
         from wfpy import _models_needed
-        from wfpy._model_host_client import REGISTRY, ModelHostError, pull
+        from wfpy._model_host_client import REGISTRY, ModelHostError, ModelHostTimeout, pull
 
         question = self._question()
         noted = _ready_notes.read(question, os.environ)
@@ -96,15 +151,31 @@ class Look:
         if noted is not None and noted.folder:
             # It is here: what a load would refuse of the agents is asked alone.
             request["folder"] = noted.folder
+        if (self.remote or sizes) and self.fetches and not self.fix:
+            request["hubLook"] = True
         reply: dict[str, Any] = {}
+        not_here: list[str] = []
         began = 0.0
+
+        def on_event(event: dict[str, Any]) -> None:
+            if event.get("event") == "looked" and event.get("why"):
+                not_here.append(event["why"])
 
         def pulled() -> dict[str, Any]:
             nonlocal began
             host, _ = REGISTRY.host_for(self.host, generations)
             began = time.time() - CLOCK_S
             try:
-                reply.update(pull(host, request, generations=generations, late=self._late()))
+                said, late = generations, self.late()
+                reply.update(pull(host, request, on_event=on_event, generations=said, late=late))
+            except ModelHostTimeout:
+                if not not_here:
+                    raise
+                # Its look on this machine had answered. Its hub did not.
+                reply.update(cached=False, reason=not_here[0], refusedUnread=(
+                    f"the engine '{self.engine.name}' had no answer from its hub about the "
+                    f"{self._named}, and wfpy stopped it after {self._most()[1]}"
+                ))  # fmt: skip
             except ModelHostError as exc:
                 if exc.code != "not-cached":
                     raise
@@ -119,7 +190,8 @@ class Look:
             self._note(question, reply, asks, refusals, began)
         elif said["state"] == _models_needed.NOT_HERE:
             self.not_here()
-            said["fix"] = self.how_to_get_it()
+            said.update({"fix": self.fix} if self.fix else {})
+            said.update({k: reply[k] for k in ("filesTotal", "bytesTotal") if k in reply})
         elif not reply and f"'{self.engine.name}'" not in said["reason"]:
             # Whose code it was, where its process ended.
             said["reason"] += f". This was the engine '{self.engine.name}'"
@@ -157,15 +229,18 @@ class Look:
             return []
         return noted.new(self.asks, self.engine.data["look_reads"])
 
-    def _late(self) -> tuple[float, str]:
-        """The most the look may take, and what is said past it."""
-        most, limit = LOOK_S, f"{LOOK_S:g} s"
-        if self.host.load_timeout_s < most:
-            most, limit = self.host.load_timeout_s, self.host.limit("load_timeout_s")
+    def late(self) -> tuple[float, str]:
+        """The most a look may take, and what is said past it."""
+        most, limit = self._most()
         return most, (
             f"the engine '{self.engine.name}' did not say whether the {self._named} is here, and "
             f"wfpy stopped it after {limit}"
         )
+
+    def _most(self) -> tuple[float, str]:
+        if self.host.load_timeout_s < LOOK_S:
+            return self.host.load_timeout_s, self.host.limit("load_timeout_s")
+        return LOOK_S, f"{LOOK_S:g} s"
 
     @property
     def _named(self) -> str:
@@ -232,14 +307,15 @@ class Look:
         }  # fmt: skip
 
     def how_to_get_it(self) -> list[str]:
-        """What to do for a model that is not here: wfpy downloads nothing for
-        an engine that finds its files itself."""
+        """What to do for a model that is not here, and that its engine finds
+        and does not download."""
         from wfpy._engines import _shown
 
         if self._is_folder:
+            table = f"[{self._what}s.{self.request['name']}]"
             return [
-                f"Put what is missing in {_shown(self.request['model'])}, or give "
-                f"[models.{self.request['name']}] another folder."
+                f"Put what is missing in {_shown(self.request['model'])}, or give {table} another "
+                "folder."
             ]
         said = f"wfpy cannot download it: the engine '{self.engine.name}' keeps its own files."
         readme = Path(self.engine.folder) / "README.md"
@@ -268,7 +344,7 @@ def of_model(resolved: Resolved, load: dict[str, Any]) -> Look:
         **{key: load[key] for key in keys},
         **_download_said(resolved.model, resolved.host, False),
     }
-    return Look(engine, resolved.host, request)
+    return Look(engine, resolved.host, request, table=resolved.model)
 
 
 def of_lora(resolved: Resolved, load: dict[str, Any], lora: LoraTable) -> Look:
@@ -276,6 +352,7 @@ def of_lora(resolved: Resolved, load: dict[str, Any], lora: LoraTable) -> Look:
     from wfpy._generation_runtime import _download_said, _lora_id
 
     look = of_model(resolved, load)
+    look.table, look.within = lora, resolved.model
     look.request.update(
         kind="lora",
         name=lora.name,
@@ -287,9 +364,10 @@ def of_lora(resolved: Resolved, load: dict[str, Any], lora: LoraTable) -> Look:
     return look
 
 
-def of_table(name: str, workspace: str) -> Look:
+def of_table(name: str, workspace: str, revision: str | None = None) -> Look:
     """The look for the model of a table that no agent is named with (``wfpy
-    models list --check``): one ask, of no agent. Its process ends with it."""
+    models list --check``, ``wfpy models pull``): one ask, of no agent. Its
+    process ends with it."""
     import types
 
     from wfpy._generation_runtime import load_request, resolve
@@ -299,7 +377,7 @@ def of_table(name: str, workspace: str) -> Look:
     makes = list(resolved.model.runs_on.data["makes"])
     # What it is to make is the agent's to say: known where there is one thing.
     kind = makes[0] if len(makes) == 1 else ""
-    look = of_model(resolved, load_request(resolved, kind, None, None, False))
+    look = of_model(resolved, load_request(resolved, kind, revision, None, False))
     del look.request["key"]
     look.asks = [{"agent": None, "inputs": [], "options": {}}]
     return look
@@ -312,9 +390,10 @@ def found_missing(
     loras: list[LoraTable],
 ) -> list[str]:
     """What to do about ``exc``, which its host answered to a load or to a
-    generation, where it says that the model or a LoRA is not here; nothing
-    otherwise. The note of what was not here goes, and of a model that its look
-    refused, so that the next check asks the engine again."""
+    generation, where it says that a model or a LoRA that wfpy cannot download
+    is not here; nothing otherwise. The note of what was not here goes, and of
+    a model that its look refused, so that the next check asks the engine
+    again."""
     if not looks(resolved.model) or not (exc.looked or exc.code == "not-cached"):
         return []
     of = [of_lora(resolved, load, lora) for lora in loras if exc.lora in (None, lora.name)]
@@ -322,7 +401,8 @@ def found_missing(
         of.insert(0, of_model(resolved, load))
     for look in of:
         look.not_here()
-    return of[0].how_to_get_it() if exc.code == "not-cached" else []
+    ours = exc.code != "not-cached" or of[0].fetches
+    return [] if ours else of[0].how_to_get_it()
 
 
 __all__ = ["LOOK_S", "Look", "found_missing", "looks", "of_lora", "of_model", "of_table"]

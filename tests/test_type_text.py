@@ -9,6 +9,8 @@ source's text is read to the same, whatever quotes or shorthand it writes.
 
 from __future__ import annotations
 
+from typing import Any
+
 import pytest
 
 from wfpy.types import File, Resource, resource_names, type_text
@@ -82,12 +84,21 @@ def test_the_file_s_own_names_for_the_types_are_read() -> None:
     assert type_text("Resource('.md')", star) == 'Resource(ext=".md")'
 
 
+def _port_types(graph: dict[str, Any]) -> dict[str, str]:
+    """The type of each port of a drawing, by the node's name and the port's."""
+    return {
+        f"{node['id']}.{port['name']}": port["type"]
+        for node in graph["nodes"]
+        for port in node["ports"]
+    }
+
+
 def test_two_ports_of_one_type_compare_alike_whatever_quotes_they_use(tmp_path) -> None:
     import libcst as cst
 
     from wfpy.rewrite import RewriteEngine
 
-    text = """from wfpy import File, Port, task
+    text = """from wfpy import File, Port, action, connect, guard, task, workflow
 
 
 @task
@@ -95,18 +106,33 @@ class A:
     class Ports:
         Out = Port[File(ext='.md')](direction="out")
 
+    @action(consumes={}, produces={"Out": 1})
+    @guard(lambda self: False)
+    def go(self):
+        return "a.md"
+
 
 @task
 class B:
     class Ports:
         In = Port[File(ext=".md")](direction="in")
+
+    @action(consumes={"In": 1})
+    def go(self, doc):
+        pass
+
+
+@workflow()
+def flow():
+    a, b = A(), B()
+    connect(a.Out, b.In)
 """
     path = tmp_path / "flow.py"
     path.write_text(text, encoding="utf-8")
     engine = RewriteEngine(str(path), cst.parse_module(text), text)
-    out, into = engine.port_metadata("A", "Out"), engine.port_metadata("B", "In")
-    assert out is not None and into is not None
-    assert out["type"] == into["type"] == 'File(ext=".md")'
+    graph = engine.export_workflow_graph(workflow="flow")
+    assert _port_types(graph) == {"a.Out": 'File(ext=".md")', "b.In": 'File(ext=".md")'}
+    assert not graph.get("errors")
 
 
 def test_a_file_that_does_not_parse_reads_the_types_by_their_own_names() -> None:
@@ -185,13 +211,15 @@ def test_an_edit_not_yet_saved_reads_the_names_it_imports(tmp_path) -> None:
 
     from wfpy.rewrite import RewriteEngine
 
-    before = "from wfpy import Port, task\n\n\n@task\nclass A:\n    class Ports:\n        Out = Port[int]()\n"
-    after = before.replace("from wfpy import Port, task", "from wfpy import File as F, Port, task").replace(
-        "Port[int]()", "Port[F(ext='.md')]()"
+    before = "from wfpy import Port, task, workflow\n\n\n@task\nclass A:\n    class Ports:\n        Out = Port[int](direction='out')\n"
+    before += "\n\n@workflow()\ndef flow():\n    a = A()\n"
+    after = before.replace("import Port, task", "import File as F, Port, task").replace(
+        "Port[int]", "Port[F(ext='.md')]"
     )
     path = tmp_path / "flow.py"
     path.write_text(before, encoding="utf-8")
     engine = RewriteEngine(str(path), cst.parse_module(before), before)
     engine._set_module(cst.parse_module(after))
-    out = engine.port_metadata("A", "Out")
-    assert out is not None and out["type"] == 'File(ext=".md")'
+    assert _port_types(engine.export_workflow_graph(workflow="flow")) == {
+        "a.Out": 'File(ext=".md")'
+    }

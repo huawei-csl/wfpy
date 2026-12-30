@@ -453,9 +453,8 @@ def _refusal(path: Path, source: str, target: str) -> str | None:
 
 def test_such_a_port_is_held_to_the_side_its_name_gives(tmp_path: Path) -> None:
     """The side the runtime takes it for, the side it is drawn on, and the
-    direction the warning says to write. The runtime itself checks no
-    direction of a connection: one between two outputs is wired and never
-    fires, which is what an IDE must not let a user draw."""
+    direction the warning says to write. A run holds a connection to it, as
+    the sidecar does."""
     both_open = FLOW.replace('Out = Port[str](direction="out")', "Out = Port[str]()")
     assert both_open != FLOW
     path = _file(tmp_path, both_open.replace(EDGE, ""))
@@ -465,16 +464,17 @@ def test_such_a_port_is_held_to_the_side_its_name_gives(tmp_path: Path) -> None:
 
     wired = _file(tmp_path, both_open.replace(EDGE, "    connect(a.Out, b.Out)\n"), "wired.py")
     module, _warned = _loaded(wired)
-    assert run(module.flow, {"Text": "hello"}, out_dir=tmp_path / "out") == {"Result": None}
+    with pytest.raises(ValueError, match="b.Out cannot take a value: by its name it is"):
+        run(module.flow, {"Text": "hello"}, out_dir=tmp_path / "out")
     edge = next(e for e in _graph(wired)["edges"] if e["to"].get("port") == "Out")
     assert edge["meta"]["diagnostics"][0]["code"] == "invalid_target_direction"
 
 
-def test_a_port_used_against_its_name_is_refused_though_an_action_makes_it_run(
+def test_a_port_used_against_its_name_is_refused_though_an_action_uses_it_so(
     tmp_path: Path,
 ) -> None:
-    """As before this change. The warning names the side of each, so the
-    author is told what to state."""
+    """The warning and the refusal name the side of each, so the author is
+    told what to state; stated so, it runs."""
     edge = "    connect(a.Data, b.Result)\n"
     assert edge in AGAINST_THE_NAMES
     whole = _file(tmp_path, AGAINST_THE_NAMES)
@@ -482,7 +482,8 @@ def test_a_port_used_against_its_name_is_refused_though_an_action_makes_it_run(
     assert [str(w.message).split(":")[0] for w in warned] == ["Up.Ports.Data", "Bang.Ports.Result"]
     assert "for an input, by its name" in str(warned[0].message)
     assert "for an output, by its name" in str(warned[1].message)
-    assert run(module.flow, {"Text": "hello"}, out_dir=tmp_path / "out") == {"Final": ["HELLO!"]}
+    with pytest.raises(ValueError, match="a.Data takes a value and b.Result gives one"):
+        run(module.flow, {"Text": "hello"}, out_dir=tmp_path / "out")
 
     cut = _file(tmp_path, AGAINST_THE_NAMES.replace(edge, ""), "cut.py")
     assert _refusal(cut, "a.Data", "b.Result") == "invalid_source_direction"
@@ -493,6 +494,8 @@ def test_a_port_used_against_its_name_is_refused_though_an_action_makes_it_run(
     ).replace("Result = Port[str]()", 'Result = Port[str](direction="in")')
     stated_cut = _file(tmp_path, stated.replace(edge, ""), "stated.py")
     assert _refusal(stated_cut, "a.Data", "b.Result") is None
+    module, _warned = _loaded(_file(tmp_path, stated, "stated_whole.py"))
+    assert run(module.flow, {"Text": "hello"}, out_dir=tmp_path / "out") == {"Final": ["HELLO!"]}
 
 
 def test_a_stated_direction_is_still_held(tmp_path: Path) -> None:

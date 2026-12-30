@@ -558,7 +558,7 @@ def test_a_connection_to_a_node_of_a_tuple_assignment_is_checked_and_written(
     # They were "unknown node": the workflow did not know the names it binds.
     assert ask("checkConnection", source="first.Text", target="second.Text").status == "ok"
     refused = ask("checkConnection", source="first.Text", target="second.Answer")
-    assert refused.status == "error" and "not an input" in refused.message
+    assert refused.status == "error" and "it is an output of second" in refused.message
     assert ask("connect", from_expr="first.Text", to_expr="second.Text").status == "ok"
     assert "    connect(first.Text, second.Text)\n" in file_path.read_text(encoding="utf-8")
 

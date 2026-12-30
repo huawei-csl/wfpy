@@ -135,6 +135,24 @@ class Word:
         return self.word
 
 
+@task
+class Either:
+    """The one of two branches that ran."""
+
+    class Ports:
+        Then = Port[str](direction="in")
+        Else = Port[str](direction="in")
+        Out = Port[str](direction="out")
+
+    @action(consumes={"Then": 1}, produces={"Out": 1})
+    def from_then(self, value: str) -> str:
+        return value
+
+    @action(consumes={"Else": 1}, produces={"Out": 1})
+    def from_else(self, value: str) -> str:
+        return value
+
+
 @viewer
 class Show:
     class Ports:
@@ -189,13 +207,14 @@ def _a_nested_workflows_file() -> None:
 
 def _an_if() -> None:
     g = Give(values=[None])
-    c = if_(g.Out)
+    c, e = if_(g.Out), Either()
     with c.then:
         yes = Word(word="then")
-        connect(yes.Out, "Out")
+        connect(yes.Out, e.Then)
     with c.else_:
         no = Word(word="else")
-        connect(no.Out, "Out")
+        connect(no.Out, e.Else)
+    connect(e.Out, "Out")
 
 
 def _an_ifs_out() -> None:
@@ -298,7 +317,7 @@ def test_an_agent_is_given_none_as_null(tmp_path: Path, mock_invoke_agent: dict[
     class Ask:
         class Ports:
             Text = Port[str | None](direction="in")
-            Doc = Port[File | None](direction="in", ext=".md")
+            Doc = Port[File | None](direction="in", ext=".txt")
             Out = Port[str](direction="out")
 
     @workflow(outputs={"Out": object})

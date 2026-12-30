@@ -1276,7 +1276,11 @@ model carries `joined`, true, and has no `building`.
 
 A `pull` that asks an engine's own look sends the files it named in `looked`
 events before its reply, each with a part of them, `restsOn`: names of 5,000 files
-have no room in one line. The reply has their number, `files`.
+have no room in one line. The reply has their number, `files`. Where the look says
+that the model is not here and its hub is asked next (`sizes`, `hubLook`), one
+`looked` event has the reason, `why`, before that: a hub that does not answer within
+`load_timeout_s` then leaves a model that is said not to be here, and not one that
+could not be checked.
 
 wfpy publishes them on the run's event stream as agent events
 (`agent.generation.step` and so on), a load's `waiting` for room included
@@ -2551,11 +2555,15 @@ second (`PARENT_POLL_S`), and is ended the same way. It cannot do that to
 itself: it is many threads, and one of them can open a file after it has read
 which it has open, and before it ends. So it starts a process, the host's
 file in another mode (`<python> -I _model_host.py --end-download <download's
-pid> <cache> <partials>`, about 0.2 s to start), which stops the download, reads
-and removes its files and kills it by the host's own code (`_stop_download`),
-within the same 3 s. That process loads no library, is in the host's process
-group, which wfpy ends whole when only the host died, and ends with the
-download: past 5 s (`END_LATE_S` more) it kills the download as it is and
+pid> <cache> <partials> <scratch>`, the cache and the partials again for each
+place more, about 0.2 s to start), which stops the download, reads and removes
+its files and kills it by the host's own code (`_Download.end`), within the same
+3 s. That process reads what the download says in the host's place: first each
+unfinished file that an engine's own `fetch` has opened, before the stop, then
+each that it opens yet, so that one it had closed is removed too. It removes the
+folder the engine works in (`<scratch>`, empty where there is none). It loads
+no library, is in the host's process group, which wfpy ends whole when only the
+host died, and ends with the download: past 5 s (`END_LATE_S` more) it kills the download as it is and
 ends. Nobody has to wait for it: both are orphans, which the system reaps.
 Its command line holds the path of the cache's folder, which any user of the
 computer can read in `ps` while it runs (about 0.2 s, 5 s at most once it
@@ -2564,8 +2572,8 @@ start (`END_DOWNLOAD_ENV`: where its libraries are, and the locale): the rest
 holds the person's secrets, the token of the download's server among them, and
 it asks no server.
 Where no process can be started, or that one has not ended the download within
-10 s (`END_FROM_OUTSIDE_S`), the download removes the files it has open and
-ends by itself, and a file that another of its threads opens in between stays.
+10 s (`END_FROM_OUTSIDE_S`), the download removes the same files itself and
+ends, and a file that another of its threads opens in between stays.
 Until it is ended, the lines it writes for its host have no reader, which its
 fetch is not told: the error of such a write was read as the server's
 connection, dropped, and the server was asked again.

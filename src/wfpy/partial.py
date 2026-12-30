@@ -11,7 +11,9 @@ from wfpy.graph import ActorRecord
 from wfpy.graph import export_graph_json
 from wfpy._node_names import BodyNames
 from wfpy._node_rules import NodeRuleBroken
-from wfpy.graph import TwoSources, WorkflowGraph, two_sources
+from wfpy.graph import (
+    ConnectionRefused, TwoSources, WorkflowGraph, refused_connections, two_sources
+)
 
 
 @dataclass
@@ -55,7 +57,7 @@ def build_partial_graph(
     on the nodes it belongs to. Where that reading cannot be made either, a
     conservative AST-only stub keeps at least the node names.
     """
-    if isinstance(exc, TwoSources):
+    if isinstance(exc, (ConnectionRefused, TwoSources)):
         # The body ran to its end: the graph it made, the error on it.
         return _finalize_graph(exc.graph, [], partial=True)
     top_error = PartialError(message=_format_exc(exc), file=file_path)
@@ -224,9 +226,19 @@ def _connect_endpoints(stmt: ast.stmt) -> tuple[_End, _End] | None:
     """The two ends, each ``(node, port)``, if ``stmt`` is a ``connect(a, b)``."""
     if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call):
         call = stmt.value
-        if _call_name(call.func) == "connect" and len(call.args) >= 2:
-            return _parse_endpoint(call.args[0]), _parse_endpoint(call.args[1])
+        if _call_name(call.func) == "connect" and (ends := _connect_ends(call)) is not None:
+            return _parse_endpoint(ends[0]), _parse_endpoint(ends[1])
     return None
+
+
+def _connect_ends(call: ast.Call) -> tuple[ast.expr, ast.expr] | None:
+    """The source and the target a ``connect()`` call is given, by their places
+    or by their names."""
+    given = dict(zip(("source", "target"), call.args))
+    given.update((keyword.arg, keyword.value) for keyword in call.keywords if keyword.arg)
+    if "source" not in given or "target" not in given:
+        return None
+    return given["source"], given["target"]
 
 
 def _exec_stmt(
@@ -327,9 +339,8 @@ def _collect_partial(
     if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call):
         call = stmt.value
         func_name = _call_name(call.func)
-        if func_name == "connect" and len(call.args) >= 2:
-            from_expr = _expr_text(call.args[0])
-            to_expr = _expr_text(call.args[1])
+        if func_name == "connect" and (ends := _connect_ends(call)) is not None:
+            from_expr, to_expr = map(_expr_text, ends)
             try:
                 from wfpy.graph import connect
                 connect(from_expr, to_expr)
@@ -714,6 +725,36 @@ def _mark_two_sources(
         errors.append(PartialError(message, str(place.get("file", "")), place.get("line"), 1))
 
 
+def _mark_refused_connections(
+    data: dict[str, Any], graph: WorkflowGraph, errors: list[PartialError]
+) -> None:
+    """Say each connection that a run refuses (`graph.refused_connections`) on
+    the node it goes into, at its ``connect()``, mark its edge, and add it to
+    the graph's ``errors``, as the drawings of the source do: the export of
+    ``graph``, whose edges are its connections one for one. The later of two of
+    one pair of ports is none of them: the edge of the first is marked."""
+    exported = data["graph"]
+    nodes = {node["id"]: node for node in exported["nodes"]}
+    edges = {id(conn): edge for conn, edge in zip(graph.connections, exported["edges"])}
+    for refused in refused_connections(graph):
+        edge = edges[id(refused.edge)]
+        node = nodes[edge["toNode"]]
+        meta = node.setdefault("meta", {})
+        meta.setdefault("diagnostics", []).append(
+            {"severity": "error", "code": refused.code, "message": refused.message}
+        )
+        for flags in (meta, edge.setdefault("meta", {})):
+            flags["isErrored"] = True
+            flags.setdefault("errorMessage", refused.message)
+        place = refused.connection.called_at or refused.connection.source or {}
+        if isinstance(place.get("line"), int):
+            # For the Problems panel, as a failed connect's.
+            at = {"file": place["file"], "line": place["line"], "column": 1}
+            node.setdefault("location", at)
+        file, line = str(place.get("file", "")), place.get("line")
+        errors.append(PartialError(refused.message, file, line, 1))
+
+
 def _finalize_graph(
     graph: WorkflowGraph,
     errors: list[PartialError],
@@ -726,6 +767,7 @@ def _finalize_graph(
     if failed_connects:
         _apply_node_flags(data, failed_connects, errors, file_path)
     _mark_two_sources(data, graph, errors)
+    _mark_refused_connections(data, graph, errors)
     data["partial"] = partial
     data["errors"] = [
         {"message": e.message, "file": e.file, "line": e.line, "column": e.column}

@@ -90,8 +90,8 @@ whose code returns nothing at all, for a port that takes no `None`, is refused b
 
 An action with no `produces=` sends nothing, so one that returns a value is refused.
 
-Use **frozen dataclasses as tokens**, not dicts. Non-resource ports pass values through
-untouched, so a dataclass arrives as itself; a dict invites the rule above.
+Use **frozen dataclasses as tokens**, not dicts. A dataclass arrives as a dataclass equal
+to the one sent; a dict invites the rule above.
 
 ### A method named `action` needs its return type
 
@@ -125,6 +125,9 @@ class Ports:
   A port named `Verdict` with no direction is an input. **Always state the direction.**
   A port without `direction="in"` or `direction="out"` is deprecated: wfpy warns of it
   at the line that declares it (a `FutureWarning`), and wfpy 2.0 will refuse it.
+- **Declare the type a port really gives or takes.** wfpy compares the two types of every
+  connection, and a workflow that connects a `Port[str]` into a `Port[int]` does not start.
+  See `wfpy-graph-composition` for what goes with what.
 - **Declare `ext=` on every `File` port, and return a path that ends in it.**
   `Port[File(ext=".md")]` says the same as `Port[File](ext=".md")`; give it once, since
   two that differ are refused when the class is made. The copy
@@ -160,7 +163,21 @@ class Ports:
   items are not looked at. `Port[object]` and `Port[Any]` take anything. Not checked: a
   Python value given to `run(inputs=...)`, which goes in as it is unless it is text.
 - An output port **broadcasts**: wiring it to three consumers gives each its own copy of
-  the token. An input port does **not** fan in; see `wfpy-graph-composition`.
+  the token. An input port takes **one** connection: a second one is an error, and the
+  workflow does not start. For two producers, give the node an input port for each; see
+  `wfpy-graph-composition`.
+- **A token is a value of its own.** It is copied as it is sent and again for each task
+  that reads it, so changing a list after it was sent, or the list an action was given,
+  changes nothing another node reads. A number, text, `bytes`, a path, a date and a tuple of
+  these go as they are. A class is copied by `copy.deepcopy`'s rules; one whose `__deepcopy__`
+  returns `self` says its values never change, and is not copied (a large value that is
+  only read). A copy is not the same object: mark the end of a stream with `None` (on a
+  `Port[str | None]`), an enum member or a bare `object()`. An instance of a class is not found by `is`, nor by `==`
+  unless the class has an `__eq__` (a dataclass has one).
+- **A value that cannot be copied stops the run**: a generator (send a list of its items),
+  an open file (send its path), a picture opened from a file of several frames, as an
+  animated GIF (send its path), a lock, a socket, a database connection, or an object that
+  holds one (make it in the node that uses it).
 - One firing emits exactly **one** token per output port, so a count in `produces` is 1:
   `{"Out": 2}` is refused where the class is made. To send several values, send one a
   firing, or send them as one list. A count in `consumes` is 1 or more; an action that
@@ -310,7 +327,8 @@ called again on every pass of the scheduler while the token waits (measured: thr
 for one token). One that gives a field of its node another value fails the run (`The guard
 of gate.passes changed self._rounds, and a guard changes nothing. ...`). Count in the
 action, on the way round. Not caught: a change inside a value (`self._seen.append(...)`), of
-a class attribute or of a global.
+a class attribute or of a global. The value it reads is a copy: what it does to that, no
+action and no other node reads.
 
 ## Choosing the decorator
 

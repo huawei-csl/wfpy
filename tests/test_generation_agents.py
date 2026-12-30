@@ -193,10 +193,12 @@ def _illustrator(
     return Illustrate
 
 
-def _flow(illustrator: Any, subjects: tuple[str, ...] = ("a fox",)) -> Any:
+def _flow(
+    illustrator: Any, subjects: tuple[str, ...] = ("a fox",), of: type[Any] = File
+) -> Any:
     Subjects = _subjects(*subjects)
 
-    @workflow(outputs={"Image": File})
+    @workflow(outputs={"Image": of})
     def flow() -> None:
         s = Subjects()
         i = illustrator()
@@ -1171,7 +1173,7 @@ def test_a_firing_the_runs_stop_cancelled_is_said_stopped_not_failed(
 
     monkeypatch.setattr("wfpy.runner._invoke_agent", invoke)
     with pytest.raises(BaseException) as ended:
-        _run(_flow(make()), tmp_path, _project(tmp_path))
+        _run(_flow(make(), of=str if make is _talker else File), tmp_path, _project(tmp_path))
     if ask:
         assert isinstance(ended.value, wfpy.RunStopped), repr(ended.value)
     else:

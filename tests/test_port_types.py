@@ -134,7 +134,7 @@ READ: dict[str, tuple[Any, Any, str]] = {
     "a callable": (
         collections.abc.Callable[[int], str],
         (CLASS, collections.abc.Callable, UNREAD, str),
-        "Callable[[...], str]",
+        "Callable[[int], str]",
     ),
     "Annotated": (Annotated[int, "pixels"], int, "int"),
     "Annotated in Annotated": (Annotated[Annotated[File, 1], 2], FILE, "File"),
@@ -395,6 +395,9 @@ def test_numpys_numbers_are_numbers() -> None:
     assert [takes(boolean, one) for one in (whole, half, true)] == [False, False, True]
     assert takes(read(np.ndarray), np.zeros(2)) and not takes(read(np.ndarray), [0, 0])
     assert not takes(read(list), np.zeros(2))
+    assert feeds(read(np.bool_), boolean) and feeds(boolean, read(np.bool_))
+    assert feeds(read(np.number), number) and feeds(integer, read(np.generic))
+    assert not feeds(read(np.bool_), integer) and not feeds(read(np.number), boolean)
 
 
 def test_a_class_loaded_twice_is_one_class(
@@ -546,6 +549,30 @@ def test_a_class_loaded_twice_feeds_itself() -> None:
     assert feeds(read(loaded[0]), read(loaded[1]))
     made = type("LastBatch", (loaded[1],), {"__module__": "flow"})
     assert feeds(read(made), read(loaded[0])) and feeds(read(loaded[0]), read(made))
+
+
+def test_a_type_of_numpys_goes_with_what_its_values_go_with() -> None:
+    """By stand-ins of NumPy's classes, for a machine without it."""
+
+    def made(name: str, *bases: type) -> type:
+        return type(name, bases, {"__module__": "numpy"})
+
+    generic = made("generic")
+    number = made("number", generic)
+    whole, half = made("int64", number), made("float64", number, float)
+    numbers.Integral.register(whole)
+    text, true = made("str_", str, generic), made("bool_", generic)
+
+    def goes(one: type, other: type) -> bool:
+        both = feeds(read(one), read(other)), feeds(read(other), read(one))
+        assert both[0] is both[1]
+        return both[0]
+
+    assert goes(true, bool) and goes(generic, bool) and not goes(number, bool)
+    assert not goes(true, int) and not goes(true, whole)
+    assert goes(number, int) and goes(number, float) and not goes(number, str)
+    assert goes(generic, int) and goes(generic, str) and goes(generic, text)
+    assert feeds(read(whole), read(float)) and not feeds(read(half), read(int))
 
 
 def test_a_class_that_cannot_say_what_it_is_feeds_every_port() -> None:

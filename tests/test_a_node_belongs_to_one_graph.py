@@ -274,8 +274,7 @@ def test_an_if_and_a_loop_body_use_a_node_of_the_enclosing_body(tmp_path: Path) 
         with each:
             q = Pass()
             connect(each.item, q.In)
-            connect(q.Out, each.out)
-        connect(each.out, "Each")
+            connect(q.Out, "Each")
 
     outputs = run(flow, out_dir=tmp_path)
     assert outputs["Then"] == [4]

@@ -1,6 +1,6 @@
 ---
 name: wfpy-graph-composition
-description: "Wire wfpy nodes into a graph - nest sub-workflows, declare boundary ports, build a feedback loop that terminates, and work around the fact that input ports do not fan in. Use when composing a workflow from actors, nesting workflows, adding a loop or a retry edge, or deciding what becomes a sub-workflow. Triggers: connect, sub-workflow, nested workflow, boundary port, feedback edge, loop, retry, fan in, merge node, quiescence, workflow outputs."
+description: "Wire wfpy nodes into a graph - nest sub-workflows, declare boundary ports, build a feedback loop that terminates, and join streams when a port takes one connection only. Use when composing a workflow from actors, nesting workflows, adding a loop or a retry edge, or deciding what becomes a sub-workflow. Triggers: connect, sub-workflow, nested workflow, boundary port, feedback edge, loop, retry, fan in, merge node, quiescence, workflow outputs."
 ---
 
 # Composing a wfpy graph
@@ -78,17 +78,20 @@ the child run directory with the summary. The queue trace of the parent
 (`run.wf-queues.json`) shows the executor firing. The `run.wf-run.json` of the child
 lists its workers, and its own queue trace shows their firings.
 
-## Input ports do not fan in
+## A port takes one connection
 
-An output port broadcasts to every consumer. An input port reads **one** producer. Two
-`connect()` calls into the same input port raise no error: the node reads the producer
-connected first, and the other producer's tokens are never read. They show under
-`leftovers` in `run.wf-queues.json`, as `{"queueId": "b.Out-->t.In", "count": 1}`. This is
-the single most common wiring mistake. wfpy says it when the graph is built, as a
-`UserWarning` at the second `connect()` line (`t.In: b.Out is connected into this input
-port after a.Out. ...`); the run still goes on as written. A `@viewer` is the exception:
-it reads every producer. The same `connect(a.Out, t.In)` written twice is one connection,
-warned of at the second line (`t.In: a.Out is connected into this port a second time; ...`).
+An output port can be connected to any number of input ports, and each gets its own copy
+of every token. An input port has **exactly one** connection into it. A second one is an
+error, and the workflow does not start: `wfpy run` and `wfpy plan` print
+`Error: b.Out cannot go into t.In: a.Out is already connected to it. See lines 20 and 21 of
+flow.py. ...`, and `run()` raises it as a `ValueError`. This is the most common wiring
+mistake. The rule has no exception: it holds for every kind of node, a `@viewer` too, for an
+`if_`'s `cond`, a `loop`'s `iter`, and an output of the workflow itself
+(`connect(a.Out, "Out")` and `connect(b.Out, "Out")`), in a nested workflow as at the top.
+The same `connect(a.Out, t.In)` written twice is an error too.
+
+**To join streams, give the node one input port for each producer.** A `@viewer` with two
+input ports shows what comes on either.
 
 So a loop head needs **two input ports on one actor**, and a schedule that says in which
 order they are read:
@@ -129,9 +132,68 @@ connect(merge.Out, simulate.Kernel)
 connect(candidate.Kernel, merge.Retry)   # the feedback edge
 ```
 
+**The two branches of an `if_` that give one result need such a node too**, with a port and
+an action for each branch, since only one of them runs:
+
+```python
+@task
+class Merge:
+    class Ports:
+        Then = Port[str](direction="in")
+        Else = Port[str](direction="in")
+        Out  = Port[str](direction="out")
+
+    @action(consumes={"Then": 1}, produces={"Out": 1})
+    def from_then(self, value): return value
+
+    @action(consumes={"Else": 1}, produces={"Out": 1})
+    def from_else(self, value): return value
+
+# in the workflow's body:
+merge = Merge()
+branch = if_(value)
+with branch.then:
+    yes = Yes()
+    connect("In", yes.In)
+    connect(yes.Out, merge.Then)
+with branch.else_:
+    no = No()
+    connect("In", no.In)
+    connect(no.Out, merge.Else)
+connect(merge.Out, "Out")
+```
+
+Do not write one action that takes both ports (`consumes={"Then": 1, "Else": 1}`, or an
+`action` with a parameter for each): it waits for a token on each, the branch that does not
+run never sends one, and nothing comes out. wfpy does not warn of it. The token stays under
+`leftovers` in `run.wf-queues.json`, as `{"queueId": "yes.Out-->merge.Then", "count": 1}`.
+
 Note the asymmetry: a `@task` can have two input ports consumed by two different actions
 (OR), **and** two consumed together by one action (`consumes={"A": 1, "B": 1}`, AND). An
 `@agent` only has the AND form; see `wfpy-agent-nodes`.
+
+## A connection joins two ports that go together
+
+wfpy compares the two ends of every `connect()` when the graph is built, and a workflow with
+a connection that breaks one of these rules does not start. The message says what is wrong,
+the line of the `connect()` and what to write:
+
+- **From an output to an input.** A port that says `direction="inout"` may stand on either
+  side.
+- **A string is a port the workflow declares.** `connect("Kernal", a.In)` in a workflow with
+  `inputs={"Kernel": str}` is refused, and the message lists the inputs there are.
+- **The two types go together.** `str` into `int` does not, nor `list[str]` into `list[int]`,
+  nor `bool` into `int`. `int` into `float` does, and so do `File` and `Path` into each other
+  and into `str`. A `str` into a `File` does not: declare the port that gives the path as a
+  `File` too. Declare `Port[object]` for a port that takes any value.
+- **The file ends as the input says.** `File(ext=".png")` into `File(ext=".json")` is
+  refused. `.report.json` into `.json` goes, since the name ends in `.json`, and `.json` into
+  `.report.json` does not. A port that says no extension goes with every one, so a node that
+  reads any file declares `Port[File]`.
+- **Not across the branches of an `if_`, nor from one `loop` into another.** Connect both to a
+  node outside, which gets a port for each.
+
+Declare what a port really gives, since nothing converts a value on its way.
 
 ## A loop has no backpressure, so it must stop itself
 
