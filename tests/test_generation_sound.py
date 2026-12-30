@@ -34,7 +34,11 @@ from test_generation_diffusers import (
 )
 from wfpy import File, Port, agent, connect, workflow
 from wfpy import _generation_runtime as gen
+from wfpy import _model_host as host_program
+from wfpy._failure_fields import fields_of
 from wfpy._model_host_client import ModelHostError
+
+driver = host_program._driver()
 
 stub_python = diffusers_tests.stub_python
 _user_connectors_file = diffusers_tests._user_connectors_file
@@ -261,14 +265,14 @@ def test_a_sound_longer_than_the_model_makes_is_refused_in_its_words(
 
 
 @pytest.mark.parametrize(("kind", "dtype", "said"), [
-    ("nan", "float16", "it broke down at float16 for output 'S0', so nothing was saved. "
+    ("nan", "float16", "the model broke down at float16 for output 'S0', so nothing was saved. "
                        'Set dtype = "float32" in [models.'),
-    ("nan", "float32", "it broke down at float32 for output 'S0', so nothing was saved. "
+    ("nan", "float32", "the model broke down at float32 for output 'S0', so nothing was saved. "
                        "Try another prompt or seed. The model stays loaded."),
-    ("silent", "float16", "it made only silence for output 'S0', so nothing was saved. Try "
+    ("silent", "float16", "the model made only silence for output 'S0', so nothing was saved. Try "
                           'another prompt or seed. If it happens every time, set dtype = '
                           '"float32" in [models.'),
-    ("silent", "float32", "it made only silence for output 'S0', so nothing was saved. Try "
+    ("silent", "float32", "the model made only silence for output 'S0', so nothing was saved. Try "
                           "another prompt or seed. The model stays loaded."),
 ])  # fmt: skip
 def test_a_sound_of_numbers_not_finite_or_of_silence_is_not_delivered(
@@ -303,8 +307,9 @@ def test_a_compressed_sound_needs_the_hosts_ffmpeg_and_a_wav_does_not(
     tmp_path: Path, stub_python: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A .mp3 on a host whose imageio-ffmpeg finds no ffmpeg is refused
-    before any step (``engine-missing``) in words that name the install and
-    the .wav; a .wav is written; an ffmpeg that fails leaves no file."""
+    before any step (``engine-missing``) in words that say how to give it one
+    and name the .wav; a .wav is written; an ffmpeg that fails leaves no
+    file."""
     monkeypatch.delenv("IMAGEIO_FFMPEG_EXE", raising=False)
     folder = _audio_pipeline(tmp_path / "models" / "sao")
     with _stub_host(tmp_path, stub_python, WFPY_STUB_NO_FFMPEG=1) as host:
@@ -316,10 +321,11 @@ def test_a_compressed_sound_needs_the_hosts_ffmpeg_and_a_wav_does_not(
         steps = len(_events(tmp_path, "pipe.step"))
         host.request(_sound_request(tmp_path, folder, {"seconds": 1, "steps": 1}), timeout=60)
     assert missing.value.code == "engine-missing"
-    assert "cannot write a .mp3 file: it has no ffmpeg. Install it with: " in str(missing.value)
-    assert "-m pip install imageio-ffmpeg, or give the output port the extension .wav" in str(
-        missing.value
-    )
+    said = str(missing.value)
+    assert "cannot write a .mp3 file: the package imageio-ffmpeg is installed there, and" in said
+    # The package is there: to install it again would mend nothing.
+    assert "pip install" not in said and "name one with IMAGEIO_FFMPEG_EXE in the host's" in said
+    assert "or give the output port the extension .wav, which wfpy writes itself. Detail: " in said
     assert steps == 0
     with _stub_host(
         tmp_path, stub_python, IMAGEIO_FFMPEG_EXE=FFMPEG, WFPY_STUB_FFMPEG_FAILS=1
@@ -388,7 +394,7 @@ def test_a_picture_agent_on_a_sound_model_and_a_sound_agent_on_a_picture_model_a
     with _stub_host(tmp_path, stub_python) as host:
         for request, said in (
             (_load(sound, variant=None),
-             "it is a sound model (StableAudioPipeline), and the agent's output ports are "
+             "the model is a sound model (StableAudioPipeline), and the agent's output ports are "
              "images: give the agent audio output ports (.wav, .flac, .mp3, .ogg)"),
             (_audio_load(picture),
              "the agent's output ports are sounds, but this is an image model "
@@ -430,6 +436,13 @@ def test_a_gated_sound_model_says_what_to_do_and_never_the_token(
         said = str(err.value)
         assert err.value.code == "no-access", said
         assert "hf_not_accepted" not in said and "hf_accepted" not in said
+        # In fields, from the download's process on: the page to open, and the
+        # variable to look at or to set (`_failure_fields`).
+        fields = fields_of(err.value)
+        assert (fields["code"], fields["page"]) == ("no-access", page)
+        assert fields["reason"] in said and fields["fix"] in said
+        assert "hf_" not in json.dumps(fields)
+        assert (token_env or "HF_TOKEN") in fields["reason" if token_env else "fix"]
         if token_env:
             assert (
                 f"The hub refused the token in {token_env} for the model "
@@ -456,6 +469,14 @@ def test_a_gated_sound_model_says_what_to_do_and_never_the_token(
         "the hub's files were not read. The hub refused the token in WFPY_TEST_SAO_TOKEN"
     )
     assert "hf_not_accepted" not in needed.out + needed.err
+    page = "https://huggingface.co/stabilityai/stable-audio-open-1.0"
+    assert (row["refusedUnreadCode"], row["page"]) == ("no-access", page)
+    # The end of its pull says the page too, beside its message.
+    assert _cli(monkeypatch, "models", "pull", "sao", "--workspace", str(Path(source).parent),
+                "--json-lines") == 1  # fmt: skip
+    end = json.loads(capsys.readouterr().out.splitlines()[-1])
+    assert (end["outcome"], end["code"], end["page"]) == ("failed", "no-access", page)
+    assert page in end["message"] and not {"address", "file"} & set(end)
     assert _cli(monkeypatch, "models", "inspect", "stabilityai/stable-audio-open-1.0",
                 "--workspace", str(Path(source).parent), "--json") == 0  # fmt: skip
     inspected = json.loads(capsys.readouterr().out)
@@ -664,7 +685,6 @@ def test_the_no_access_words_of_search_and_inspect_name_the_option(tmp_path: Pat
     """``search`` and ``inspect`` refused by a gated repository's hub
     (`_hub_failure`) say the variable is named by --token-env; a pull's
     download, by the table it reads: a LoRA's ``[loras.<name>]``."""
-    from wfpy import _model_host as host
 
     class GatedRepoError(Exception):
         pass
@@ -673,7 +693,7 @@ def test_the_no_access_words_of_search_and_inspect_name_the_option(tmp_path: Pat
         (None, "give its name to --token-env: --token-env HF_TOKEN."),
         ("T", "The hub refused the token in T for the model org/m."),
     ):
-        made = host._hub_failure(
+        made = driver._hub_failure(
             GatedRepoError("401 Client Error: Access to model org/m is restricted"),
             "org/m", None, {"model": "org/m", "tokenEnv": token_env},
         )  # fmt: skip
@@ -682,9 +702,9 @@ def test_the_no_access_words_of_search_and_inspect_name_the_option(tmp_path: Pat
         assert made.message.endswith(
             "Detail: 401 Client Error: Access to model org/m is restricted"
         )
-    lora = host.gated_said("org/l", None, request={"kind": "lora", "name": "ink"})
+    lora = str(driver.gated_said("org/l", None, request={"kind": "lora", "name": "ink"}))
     assert lora.endswith('name that variable in [loras.ink]: token_env = "HF_TOKEN".')
-    model = host.gated_said("org/m", None, request={"name": "sao"})
+    model = str(driver.gated_said("org/m", None, request={"name": "sao"}))
     assert model.endswith('name that variable in [models.sao]: token_env = "HF_TOKEN".')
 
 
@@ -699,7 +719,7 @@ def test_a_sound_class_that_cannot_be_cancelled_is_refused_where_it_is_named() -
             pass
 
     with pytest.raises(host.HostError) as err:
-        host._check_kind(EndlessSoundPipeline, "audio", "org/x")
+        driver._check_kind(EndlessSoundPipeline, "audio", "org/x")
     assert err.value.code == "unsupported-pipeline"
     assert err.value.message == (
         "org/x: wfpy cannot run this model: it could not be stopped part way through a sound. "
@@ -768,7 +788,7 @@ def test_a_sound_model_no_agent_can_use_is_refused_before_its_download(
             pass
 
     with pytest.raises(host.HostError) as err:
-        host._check_inputs_given(
+        driver._check_inputs_given(
             StableAudio3AudioToAudioPipeline, "StableAudio3AudioToAudioPipeline", "org/x"
         )
     assert err.value.message == (
@@ -802,14 +822,14 @@ def test_a_sound_class_that_needs_a_sound_is_refused_by_name_and_a_mismatch_firs
 
     for cls, kind, words in (
         (StableAudio3InpaintPipeline, "audio", "This model needs 'audio'."),
-        (StableAudio3InpaintPipeline, "image", "it is a sound model"),
+        (StableAudio3InpaintPipeline, "image", "the model is a sound model"),
         (WanAnimatePipeline, "audio", "but this is a video model"),
         (WanAnimatePipeline, "video", "This model needs 'pose_video' and"),
     ):
         with pytest.raises(host.HostError) as err:
-            host._check_kind(cls, kind, "org/x")
+            driver._check_kind(cls, kind, "org/x")
         assert words in err.value.message, (cls, kind, err.value.message)
-    assert host._arguments_never_given(PictureToSound) == ["image"]
+    assert driver._arguments_never_given(PictureToSound) == ["image"]
 
 
 def test_packages_of_a_class_and_of_a_component_are_said_together(
@@ -818,20 +838,19 @@ def test_packages_of_a_class_and_of_a_component_are_said_together(
     """A model whose class and whose component each lack a package
     (`CLASS_PACKAGES`, `COMPONENT_PACKAGES`) is told of both, each with why,
     in one line that installs both."""
-    from wfpy import _model_host as host
 
-    monkeypatch.setattr(host, "_found", lambda module: False)
+    monkeypatch.setattr(driver, "_found", lambda module: False)
     component = "CosineDPMSolverMultistepScheduler"
     for own, why in (
         ("WanImageToVideoPipeline", "calls ftfy at every prompt"),
         ("Cosmos2TextToImagePipeline", "makes cosmos_guardrail's CosmosSafetyChecker"),
     ):
-        facts = host.packages_lacking([own, component], "default")
+        facts = driver.packages_lacking([own, component], "default")
         assert facts is not None and len(facts["packages"]) == 2 and "torchsde" in facts["packages"]
         assert facts["install"].endswith(" ".join(facts["packages"]))
         assert why in facts["detail"], facts["detail"]
         assert f"The model's {component} needs torchsde, and without it" in facts["detail"]
-    alone = host.packages_lacking([component], "default")
+    alone = driver.packages_lacking([component], "default")
     assert alone is not None and f"The model's {component} needs it, and" in alone["detail"]
 
 

@@ -39,6 +39,7 @@ from wfpy import _generation_runtime as gen
 from wfpy import _model_host as host_program
 from wfpy import _model_host_client as client
 from wfpy import connectors as connectors_files
+from wfpy._failure_fields import FailedGeneration
 from wfpy._model_host_client import (
     REGISTRY,
     HostSpec,
@@ -50,6 +51,8 @@ from wfpy._model_host_client import (
     generate,
     host_python,
 )
+
+driver = host_program._driver()
 
 # ── No host outlives the tests ──────────────────────────────────────────
 
@@ -325,7 +328,7 @@ def test_a_sampler_is_a_name_of_wfpys_table() -> None:
         _illustrator(options={"sampler": 2})
     # The host's table has the same names, and only the local transport
     # takes the option.
-    assert tuple(host_program.SAMPLERS) == gen.SAMPLERS
+    assert tuple(driver.SAMPLERS) == gen.SAMPLERS
     assert gen.OPTIONS["sampler"].transports == ("local",)
 
 
@@ -352,7 +355,7 @@ def test_extra_arguments_are_json_and_not_the_transports_own() -> None:
     with pytest.raises(TypeError, match="is not the name of an argument"):
         _illustrator(options={"extra": {"not a name": 1}})
     # The transport's own arguments are one list, the host's and wfpy's.
-    assert set(host_program._OWNED_ARGUMENTS) == set(gen.OWNED_ARGUMENTS)
+    assert set(driver._OWNED_ARGUMENTS) == set(gen.OWNED_ARGUMENTS)
 
 
 def test_a_size_takes_up_to_its_bound_on_a_side() -> None:
@@ -1156,6 +1159,10 @@ def test_a_firing_the_runs_stop_cancelled_is_said_stopped_not_failed(
 
     monkeypatch.setattr(_stop_runtime.StopRequest, "__init__", recorded)
     error = error_of()
+    if make is not _talker:  # as each transport of a generation gives its error
+        said_as = FailedGeneration("i", str(error).removeprefix("i: "), says_which=False)
+        assert said_as.line() == str(error)
+        error.failure = said_as  # type: ignore[attr-defined]
 
     def invoke(*args: Any, **kwargs: Any) -> Any:
         if ask:
@@ -2516,9 +2523,8 @@ def test_a_text_file_on_an_image_input_is_a_bad_input_that_names_its_role(
             source_path=_project(tmp_path),
         )
     assert err.value.code == "bad-input"
-    assert f"the reference image {reference.resolve()} is not a PNG, JPEG, WebP or GIF" in str(
-        err.value
-    )
+    says = f"the reference image is not a PNG, JPEG, WebP or GIF: {reference.resolve()}. "
+    assert says in str(err.value)
 
 
 @pytest.mark.parametrize(
@@ -2593,6 +2599,12 @@ def test_a_gif_on_a_gif_port_is_told_what_makes_an_image_input(tmp_path: Path) -
     ) in str(err.value)
 
 
+def _failed_firings(folder: Path) -> list[dict[str, Any]]:
+    record = json.loads((folder / "out" / "r" / "run.wf-run.json").read_text(encoding="utf-8"))
+    failed: list[dict[str, Any]] = record["error"]["firingsFailedOrStopped"]
+    return failed
+
+
 @pytest.mark.parametrize("case", ["missing", "directory", "unreadable"])
 def test_an_image_input_with_no_file_says_why(tmp_path: Path, case: str) -> None:
     pictures = tmp_path / "pictures"
@@ -2618,11 +2630,16 @@ def test_an_image_input_with_no_file_says_why(tmp_path: Path, case: str) -> None
         if case == "unreadable":
             reference.chmod(0o644)
     says = {
-        "missing": f"image input 'Reference': its file {reference} does not exist",
-        "directory": f"image input 'Reference': {reference} is a directory, not a file",
-        "unreadable": f"image input 'Reference': its file {reference} cannot be read",
+        "missing": f"the file of the image input 'Reference' does not exist: {reference}",
+        "directory": f"the image input 'Reference' was given a folder, not a file: {reference}",
+        "unreadable": "the file of the image input 'Reference' cannot be read (Permission "
+        f"denied): {reference}",
     }[case]
-    assert says in str(err.value)
+    # wfpy's own refusal is said as a host's: whose it is, and in fields.
+    (name,) = [f["instance"] for f in _failed_firings(tmp_path)]
+    assert str(err.value) == f"{name}: {says}"
+    (firing,) = _failed_firings(tmp_path)
+    assert (firing["code"], firing["reason"], firing["host"]) == ("bad-input", says, "default")
 
 
 # ── The [hosts.*] and [models.*] tables ─────────────────────────────────

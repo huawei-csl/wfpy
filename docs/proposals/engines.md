@@ -831,11 +831,13 @@ therefore reads the exception and not its class:
   is the last line of the engine's before a library's, and a refusal has none.
   A run's message does not repeat it; `engines check` prints it. A `release`
   that raised is said the same way, in `failed` of the release's reply.
+- A run's record and events say an engine's refusal in fields too: its `code`,
+  and its message as `reason` (docs/model-downloads.md).
 - A code the contract does not have is in `engineCode`, as the engine gave it. It
   is a mistake for whoever writes the engine, so a run's message does not say it:
   the run's record has it (`error.engineCode`), and `wfpy run --verbose` and
   `engines check` print it. An engine that gives no message is said to have
-  failed and not to have said why.
+  failed and to have given no reason.
 
 The codes are today's (`ERROR_CODES`), the whole list open to an engine but for
 `bad-request`, `cancelled` and `released`, which are the host's. An engine that
@@ -1534,7 +1536,7 @@ changes the same functions.
 | 3 | **Listed files.** The fetch, the cache folder, and the commands and the check for such engines, with a host only to download and to read what was placed by hand | 1,100 | 0 |
 | 4 | **For whoever writes an engine.** `wfpy engines new`, `check`, `list`; the template; `docs/engines.md`; a skill | 1,000 | 0 |
 | | *MMAudio in wfpy-generate: the engine, the Foley agent, a workflow. It begins after 2a with a text, has its video after 2b, and is whole after 3. It is the proof, by somebody outside, before the driver moves* | *400* | |
-| 5 | **The driver moves, whole.** Its text goes to `src/wfpy/engines/diffusers/`, loaded by its path in a model's process and in the download process, behind the functions it has today. Behaviour unchanged | 500 | 6,000 |
+| 5 | **The driver moves, whole.** Its text goes to `src/wfpy/engines/diffusers/`, loaded by its path behind the functions it has today: in a model's process, in a download from the hub, in the host for a check that the notes in the cache answer, and in wfpy for those notes and what a folder's configs refuse. Row 6 takes the last two away. The download process's own entry stays the host's, so that a fetch of listed files loads no driver. Behaviour unchanged | 500 | 6,000 |
 | 6 | **The look, the download, the search.** wfpy's notes; the asks; refusals with their words; `needed`, `list --check` and the check before a run through them, so that they ask the look of an engine and do not say "not checked"; then `fetch`, `discard`, `search`, `inspect`. Opened one at a time, inside the one folder | 1,700 | 0 |
 | 7 | **The load and the generation.** `load`, `start` and `generate` behind the door; the closed lists go (`SAMPLERS`, `OWNED_ARGUMENTS`, the table's values) | 800 | 0 |
 | 8 | **The second package.** The folder moves to `engines/diffusers/`, with its `pyproject.toml`, CI for both, the release of both, the extras, and the line of a missing engine | 500 | the folder |
@@ -1552,7 +1554,9 @@ What each is held by:
   bytes and redirects; the cancel, and the kill of wfpy, with no partial file
   left open.
 - **5 to 7.** The driver's tests of today, with their paths changed and nothing
-  else. After 7, the real model on GPU 0 and the drift check, which CI does not
+  else, and `tests/test_driver_loads.py`: which processes load the driver, and
+  that a model of another engine loads it in none. After 7, the
+  real model on GPU 0 and the drift check, which CI does not
   run and which must follow the moved tables.
 - **8.** An install of each row of the table What installs what, on 3.10 and
   3.13, from built packages: plain `wfpy` with a host on another Python gets

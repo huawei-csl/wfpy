@@ -167,7 +167,7 @@ class _Reader:
             if made == []:
                 return
             if made is not None and len(made) == 1:
-                ((where, stmt),) = made
+                ((where, stmt, _line),) = made
                 value = getattr(stmt, "value", None)
                 written = isinstance(stmt, ast.AnnAssign) or (
                     isinstance(stmt, ast.Assign)
@@ -176,9 +176,21 @@ class _Reader:
                 if written and value is not None and (where, expr.id) not in seen:
                     yield from self.whole(value, where, seen | {(where, expr.id)})
                     return
-        pieces: list[str] = []
-        if not self._pieces(expr, file, pieces, seen) or self.port.made_of(pieces):
+            # The statement that names it, or that is not read, by its line.
+            unread = [
+                Place(where, line, None)
+                for where, stmt, line in made or ()
+                if self._may_name(stmt, where, seen | {(where, expr.id)})
+            ]
+            if unread:
+                yield from unread
+                return
+        if self._may_name(expr, file, seen):
             yield Place(file, expr.lineno, None)
+
+    def _may_name(self, node: ast.expr | ast.stmt, file: Path, seen: _Seen) -> bool:
+        pieces: list[str] = []
+        return not self._pieces(node, file, pieces, seen) or self.port.made_of(pieces)
 
     def _pieces(self, node: ast.AST, file: Path, pieces: list[str], seen: _Seen) -> bool:
         """Add to ``pieces`` each text ``node`` is made of; False where it is
@@ -191,6 +203,9 @@ class _Reader:
         for part in ast.walk(node):
             if isinstance(part, ast.Constant) and isinstance(part.value, str):
                 pieces.append(part.value)
+            elif isinstance(part, (ast.For, ast.comprehension)):
+                if isinstance(part.iter, ast.Constant) and isinstance(part.iter.value, str):
+                    pieces.extend(part.iter.value)  # `for p in "AB"`
             elif isinstance(part, ast.keyword) and part.arg:
                 pieces.append(part.arg)
             elif isinstance(part, ast.Attribute) and part.attr in _READS_A_TEXT:
@@ -199,15 +214,16 @@ class _Reader:
                 made = self._made(part.id, file)
                 if made is None:
                     return False
-                for where, stmt in made:
+                for where, stmt, _line in made:
                     key = (where, part.id)
                     if key not in seen and not self._pieces(stmt, where, pieces, seen | {key}):
                         return False
         return True
 
-    def _made(self, name: str, file: Path) -> list[tuple[Path, ast.stmt]] | None:
+    def _made(self, name: str, file: Path) -> list[tuple[Path, ast.stmt, int]] | None:
         """The statements that give ``name`` its value at the top level of
-        module ``file``, or of the module it is imported from. None of them
+        module ``file``, or of the module it is imported from, each with its
+        file and the line that names it. None of them
         for a name of Python's own (``__file__``, ``str``, ``sys``), which
         names no port; None for one that is not read."""
         bound = self.index.binding(file, name)
@@ -219,22 +235,107 @@ class _Reader:
             return [] if python_s and name not in _READS_A_TEXT else None
         if self.index.definition_node(bound) is not None:
             return None
-        return [(bound.file, stmt) for stmt in self._statements_on(bound)]
+        found = self._statements_on(bound.file, bound.name)
+        if bound.file != file:
+            found += self._statements_on(file, name)  # an imported list, filled here
+        return found
 
-    def _statements_on(self, made: Definition) -> Iterator[ast.stmt]:
-        """The statements of the module that bind ``made`` or change it
-        (``ARGS += [...]``, ``ARGS.append(...)``, ``ARGS[0] = ...``)."""
-        tree = self.index.tree(made.file)
-        for stmt in _module_statements(tree.body) if tree is not None else ():
-            changed: list[ast.expr] = []
-            if isinstance(stmt, ast.Assign):
-                changed = list(stmt.targets)
-            elif isinstance(stmt, (ast.AnnAssign, ast.AugAssign)):
-                changed = [stmt.target]
-            elif isinstance(stmt, ast.Expr):
-                changed = [stmt.value]
-            if any(made.name in _roots(target) for target in changed):
-                yield stmt
+    def _statements_on(self, file: Path, name: str) -> list[tuple[Path, ast.stmt, int]]:
+        """The statements of module ``file`` that bind ``name`` or change what
+        it holds (``ARGS += [...]``, ``ARGS.append(...)``, ``ARGS[0] = ...``),
+        by itself or by another name (``Q = ARGS``), and the functions of the
+        project it is given to. A loop, a ``with``, a ``match`` or a function
+        that does is one statement, all of it, with the line that does."""
+        tree = self.index.tree(file)
+        body = list(_module_statements(tree.body)) if tree is not None else []
+        found: list[tuple[Path, ast.stmt, int]] = []
+        for one in (names := [name]):
+            for stmt in body:
+                changes = next(
+                    (
+                        at
+                        for at in _inner(stmt, one)
+                        if one in _changed(at) and (one == name or not _binds(at, one))
+                    ),
+                    None,
+                )
+                if changes is not None and all(stmt is not held for _file, held, _line in found):
+                    found.append((file, stmt, changes.lineno))
+                if isinstance(stmt, ast.Assign) and one in _held_in(stmt.value):
+                    names += [other for other in _changed(stmt) if other not in names]
+                for at in _inner(stmt, one):
+                    found += self._given_to(at, one, file)
+        return found
+
+    def _given_to(
+        self, stmt: ast.stmt, name: str, file: Path
+    ) -> Iterator[tuple[Path, ast.stmt, int]]:
+        """The functions of the project that ``stmt`` itself gives ``name`` to,
+        each of which may change what it holds."""
+        for call in _own_calls(stmt):
+            given = [*call.args, *(keyword.value for keyword in call.keywords)]
+            if isinstance(call.func, ast.Name) and any(name in _held_in(one) for one in given):
+                bound = self.index.binding(file, call.func.id)
+                node = self.index.definition_node(bound) if isinstance(bound, Definition) else None
+                if isinstance(bound, Definition) and isinstance(node, ast.FunctionDef):
+                    yield bound.file, node, call.lineno if bound.file == file else node.lineno
+
+
+def _changed(stmt: ast.stmt) -> set[str]:
+    """The names ``stmt``, less what is in it, binds or changes the value of."""
+    changed: list[ast.expr] = []
+    if isinstance(stmt, ast.Assign):
+        changed = list(stmt.targets)
+    elif isinstance(stmt, (ast.AnnAssign, ast.AugAssign)):
+        changed = [stmt.target]
+    elif isinstance(stmt, ast.Expr):
+        changed = [stmt.value]
+    return {name for target in changed for name in _roots(target)}
+
+
+def _binds(stmt: ast.stmt, name: str) -> bool:
+    """Whether ``stmt`` gives ``name`` a value, and changes none it holds."""
+    targets = stmt.targets if isinstance(stmt, ast.Assign) else []
+    return any(isinstance(target, ast.Name) and target.id == name for target in targets)
+
+
+def _inner(stmt: ast.stmt, name: str) -> Iterator[ast.stmt]:
+    """``stmt`` and each statement in it where ``name`` is the module's: not in
+    a class, nor in a function that has the name for itself."""
+    yield stmt
+    if isinstance(stmt, ast.ClassDef):
+        return
+    if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        parts = list(ast.walk(stmt))
+        shared = any(isinstance(at, ast.Global) and name in at.names for at in parts)
+        own = {at.arg for at in parts if isinstance(at, ast.arg)} | {
+            at.id for at in parts if isinstance(at, ast.Name) and isinstance(at.ctx, ast.Store)
+        }
+        if name in own and not shared:
+            return
+    for part in ast.iter_child_nodes(stmt):
+        blocks = [part] if isinstance(part, ast.stmt) else getattr(part, "body", [])
+        for inside in blocks if isinstance(blocks, list) else ():
+            if isinstance(inside, ast.stmt):
+                yield from _inner(inside, name)
+
+
+def _own_calls(stmt: ast.stmt) -> Iterator[ast.Call]:
+    """The calls ``stmt`` makes itself, not those of a statement in it."""
+    todo: list[ast.AST] = [
+        part for part in ast.iter_child_nodes(stmt) if isinstance(part, ast.expr)
+    ]
+    if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+        todo = []
+    for part in todo:
+        yield from (at for at in ast.walk(part) if isinstance(at, ast.Call))
+
+
+def _held_in(value: ast.expr) -> set[str]:
+    """The names whose own value ``value`` holds: ``ARGS``, ``[ARGS]``."""
+    if isinstance(value, (ast.List, ast.Tuple)):
+        return {name for part in value.elts for name in _held_in(part)}
+    return {value.id} if isinstance(value, ast.Name) else set()
 
 
 def _roots(target: ast.expr) -> set[str]:

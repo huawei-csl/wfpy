@@ -271,13 +271,14 @@ def test_a_part_that_names_no_port_stops_no_rename(tmp_path: Path, above: str, i
     )
 
 
-# The refusal names the line of the text the item reads (True), or the item's.
+# The refusal names the line of the text the item reads, or that is not read
+# (True), or the item's.
 COMPUTED = {
     "a text of the file": ('WORD = "{in.A}"', '"x", WORD', True, "is named in the command"),
     "a list of the file": ('WORD = ["x", "{in.A}"]', "*WORD", True, "is named in the command"),
     "a name for it": ('WORD = "{in.A}"; SAME = WORD', "SAME", True, "is named in the command"),
-    "a list added to": ('WORD = []; WORD += ["{in.A}"]', "*WORD", False, "cannot tell"),
-    "a list changed": ('WORD = ["x"]; WORD.append("{in.A}")', "*WORD", False, "cannot tell"),
+    "a list added to": ('WORD = []; WORD += ["{in.A}"]', "*WORD", True, "cannot tell"),
+    "a list changed": ('WORD = ["x"]; WORD.append("{in.A}")', "*WORD", True, "cannot tell"),
     "a text put together": ('WORD = "A"', '"{in." + WORD + "}"', False, "cannot tell"),
     "an f-string": ('WORD = "in"', 'f"{{{WORD}.A}}"', False, "cannot tell"),
     "a format": ("", '"{{{}.{}}}".format("in", "A")', False, "cannot tell"),
@@ -972,6 +973,82 @@ def test_a_class_that_may_have_the_port_is_said(tmp_path: Path, bases: str) -> N
     said = f"'Again' still names 'Text' in mock_outputs, on line {line}. "
     assert left == [(line, said + "Change it if that is the port of 'Asked'.")]
     assert sub in path.read_text()
+
+
+# A list filled where its module's own statements do not: the start of the line
+# that fills it.
+FILLED = {
+    "in a loop": ('for p in ("A", "C"):\n    WORD.append("{in." + p + "}")', "    WORD.append"),
+    "in a loop over letters": ('for p in "AB":\n    WORD += ["{in.%s}" % p]', "    WORD +="),
+    "in a while": ('while not WORD:\n    WORD.append("{in.A}")', "    WORD.append"),
+    "in a with": ('with open(__file__):\n    WORD = ["{in.A}"]', "    WORD = "),
+    "in a match": ('match 1:\n    case _:\n        WORD += ["{in.A}"]', "        WORD +="),
+    "in a try in a loop": (
+        'for p in "x":\n    try:\n        WORD[0:0] = ["{in.A}"]\n    finally:\n        pass',
+        "        WORD[0:0]",
+    ),
+    "in an if": ('if WORD == []:\n    WORD.insert(0, "{in.A}")', "    WORD.insert"),
+    "in a function": ('def fill():\n    WORD.append("{in.A}")\n\nfill()', "    WORD.append"),
+    "by a global": ('def fill():\n    global WORD\n    WORD = ["{in.A}"]\n\nfill()', "    WORD = "),
+    "by a function given it": (
+        'def fill(it):\n    it.append("{in.A}")\n\nfill(WORD)',
+        "fill(WORD)",
+    ),
+    "by a function given it by name": (
+        'def fill(*, it):\n    it[0].append("{in.A}")\n\nfill(it=[WORD])',
+        "fill(it=",
+    ),
+    "under another name": ('SAME = WORD\nSAME.append("{in.A}")', "SAME.append"),
+    "in a list of lists": ('BOTH = [WORD, []]\nBOTH[0].append("{in.A}")', "BOTH[0]"),
+}
+
+
+@pytest.mark.parametrize(("fills", "at"), FILLED.values(), ids=FILLED.keys())
+def test_a_list_filled_in_a_block_is_said_at_the_line_that_fills_it(
+    tmp_path: Path, fills: str, at: str
+) -> None:
+    """The run's command has the port, and no edit is `ok` without a word."""
+    text = HEAD + "\nWORD = []\n" + fills + ITEM.replace("[ITEM]", "WORD")
+    path = _file(tmp_path, text)
+    held = _load_module(str(path)).Copy._wfpy_meta.tool_spec.args
+    assert "{in.A}" in held
+
+    _refused(path, _rename(path, "A", "Doc"), _line(text, at), "port 'A' of 'Copy'", "cannot tell")
+    assert path.read_text() == text
+    assert _left(_delete(path, "A", "Copy")) == [(_line(text, at), MAY_USE.format(_line(text, at)))]
+
+
+def test_an_imported_list_filled_here_is_said_here(tmp_path: Path) -> None:
+    _file(tmp_path, "", "pyproject.toml")
+    _file(tmp_path, 'WORDS = ["-v"]\n', "kit.py")
+    fills = 'from kit import WORDS\n\nfor p in "A":\n    WORDS.append("{in." + p + "}")\n'
+    text = HEAD + fills + ITEM.replace("[ITEM]", "WORDS")
+    path = _file(tmp_path, text)
+    line = _line(text, "    WORDS.append")
+    _refused(path, _rename(path, "A", "Doc"), line, "port 'A' of 'Copy'", "cannot tell")
+    assert _left(_delete(path, "A", "Copy")) == [(line, MAY_USE.format(line))]
+
+
+# What fills another list, or this one with no word of the port.
+NOT_FILLED = {
+    "another word": 'for p in ("B", "AA"):\n    WORD.append("{in." + p + "}")',
+    "another list": 'OTHER = []\nfor p in ("A",):\n    OTHER.append("{in." + p + "}")',
+    "a function's own": 'def fill():\n    WORD = ["{in.A}"]\n    return len(WORD)\n\nfill()',
+    "a function's parameter": 'def fill(WORD):\n    WORD.append("{in.A}")\n\nfill([])',
+    "a class's own": 'class Kept:\n    WORD = ["{in.A}"]',
+    "another name given another list": 'SAME = WORD\nSAME = ["{in.A}"]',
+    "a function that gives it back": "def fill(it):\n    return len(it)\n\nfill(WORD)",
+}
+
+
+@pytest.mark.parametrize("beside", NOT_FILLED.values(), ids=NOT_FILLED.keys())
+def test_what_does_not_fill_the_list_stops_no_edit(tmp_path: Path, beside: str) -> None:
+    text = HEAD + "\nWORD = []\n" + beside + ITEM.replace("[ITEM]", '["{in.A}", *WORD]')
+    path = _file(tmp_path, text)
+    assert "{in.A}" not in _load_module(str(path)).Copy._wfpy_meta.tool_spec.args[1:]
+    answer = _rename(path, "A", "Doc")
+    assert (answer.status, answer.diagnostic) == ("ok", None)
+    assert '["{in.Doc}", *WORD]' in path.read_text()
 
 
 # --- what a viewer or a design shows ----------------------------------------

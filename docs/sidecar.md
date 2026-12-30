@@ -42,6 +42,21 @@ wfpy-sidecar-op --file workflow.py --op wfpy.createNode --args '{"workflow": "My
 }
 ```
 
+A request that is refused has `"status": "error"`, a `message` for a person and
+a `diagnostic` with its `code`; nothing is written. Two refusals say which field
+of an `@agent` they are of, so that an editor shows them beside it:
+
+| `code` | When | Fields |
+| --- | --- | --- |
+| `invalid_agent` | wfpy's decorator would refuse the class as the edit leaves it, and took it before | `entity`, `exception`, `file`; `argument` and `option` |
+| `invalid_expression` | a value is not Python | `expression`, `details`; `argument` |
+
+`argument` is the argument of the decorator, as the file or the edit spells it
+(`prompt`, `skill`, `claudeAgent`, `options`), and `option` the key of
+`options` (`steps`, `negative_prompt`, `roles`). `option` is there only where
+the refusal is of one option. Both are absent where the refusal is of no one
+argument: the ports of the class, or a value that is no argument's.
+
 ## Supported ops
 
 ### Workflow graph export (nested)
@@ -198,7 +213,7 @@ A direction written by a name (`direction=OUT`) is stated, and this reading
 does not follow the name: the port is drawn by its name, no warning is given
 for it, and no connection is refused for it.
 
-Two wiring mistakes the runtime warns of when the graph is built are said on
+Three wiring mistakes the runtime warns of when the graph is built are said on
 the node too, in the runtime's words and at the later `connect()`: a producer
 connected into an input port after another (code `second_producer`, on the
 node of the input, an `if_`'s `cond` and a `loop`'s `iter` included; not for a
@@ -207,6 +222,9 @@ viewer, which reads every producer), and a
 the node the connection goes into, or on its producer when it goes into an
 output of the workflow). The second of two such `connect()` calls is one edge
 with the first, here and at run time: the graph has one edge for the pair.
+A third is said in the same way: a `connect()` out of an input port of a class
+whose `action` wfpy infers (code `nothing_carried`, on that node), since the
+action gives its value to the output ports alone.
 Only what the source shows is said: nothing is said of a `connect()` inside
 a helper function, which the runtime warns of.
 
@@ -300,8 +318,11 @@ bases or one from another package, or one that another line changes; and nothing
 of an action whose keys are written by a name.
 
 The codes of a graph's warnings: `port_without_direction`, `second_producer`,
-`duplicate_connection`, `name_withheld`, `block_not_read`, `type_not_read`,
-`end_not_read`, `action_key`. The codes of its errors: `syntax_error`,
+`duplicate_connection`, `nothing_carried`, `name_withheld`, `block_not_read`,
+`type_not_read`, `end_not_read`, `action_key`, and, for a class whose `action`
+wfpy infers, `inferred_action_without_output` (what it returns goes nowhere) and
+`inferred_action_reads_less` (it has fewer parameters than the class has inputs,
+so it never reads some of them). The codes of its errors: `syntax_error`,
 `port_name_shared`, `node_not_port`, `not_a_port`.
 
 A nested workflow's node says the `*args` and `**kwargs` its body ran with in
@@ -393,18 +414,27 @@ the file with `getattr`).
 A node that the sidecar's graph does not draw, since a block makes it (an `if`,
 a loop, a `try`, a `match`), has its port written by the attribute too, where
 each line that makes the node makes one of a class the sidecar reads, and they
-agree on the attribute. Where a line does not say the class (`x, y = pair()`,
-`with open_one() as x`), or two classes do not agree, nothing is refused: the
-port is written with the word given, which is right where it has no `name=`, and
-the reply has a warning in `diagnostic.warnings`, code `port_not_read`, with
-the node as `name` and the line that makes it as `line`:
+agree on the attribute. Nothing is refused for what the source does not tell.
+Such a port is written with the word given, which is right where it has no
+`name=`, and the reply has a warning in `diagnostic.warnings`, code
+`port_not_read`, with the node as `name` and the line that makes it as `line`
+(none where no line is found). That is so where a line does not say the class
+(`x, y = pair()`, `with open_one() as x`); where the class is found and may have
+more ports than its source shows (one written twice, one of an installed
+package, one under a decorator that is not wfpy's, of a metaclass, or of a base
+with `__init_subclass__`); and where two classes write the port with different
+words:
 
 ```text
-Connected, but wfpy cannot read how 'x' is made (line 31). The line says 'x.X'. If the class writes that port with another word, the line fails: use that word.
+Connected, but wfpy cannot read how 'x' is made (line 31). The line says 'x.X'. If the class writes that port with another word, the line fails or connects another port: use that word.
+Connected, but wfpy cannot read every port of 'x', made by 'Make' (line 31). The line says 'x.X'. If the class writes that port with another word, the line fails or connects another port: use that word.
+Connected, but 'X' is 'x.A' for Make (line 31) and 'x.P' for Other (line 33), and the line says 'x.X'. Put one connection below each of those lines instead, with its own word.
 ```
 
-`checkConnection` says the same, from "Can be connected". An expression or an id
-gives the attribute, so it has no such warning.
+`checkConnection` says the same, from "Can be connected", and a new `if_`, `loop`
+or wrap that reads such a port says it from "Added" or "Wrapped". An expression or
+an id of a connection gives the attribute, so it has this warning only for a class
+that is found and does not show the port.
 
 `deleteEdge` takes an end in every form `connect` does (`sourceId` and
 `targetId`, `from_port` and `to_port`, `from_expr` and `to_expr`). By the ids
@@ -729,9 +759,11 @@ too: `{in.In}` and `{out.Out}` in a tool's `cmd` and `args`, as in the templates
 of a generation agent, `{input_In}` in the `args` of an agent's
 `output_validators`, and `In` in the `inputs` of a `@viewer` or a
 `@streamblocks`. Where the file computes a part of these (a name, a call, an
-f-string), its value is followed through the files of the project. The rename is
-refused (`port_used_by_name`, with the `line`, and the `file` where it is
-another) where that part names the port, or where wfpy cannot tell.
+f-string), its value is followed through the files of the project, a list that a
+loop, a `with` or a function fills among them. The rename is refused
+(`port_used_by_name`, with the `line` that names the port or is not read, and the
+`file` where it is another) where that part names the port, or where wfpy cannot
+tell.
 
 `deleteEntityPort` (`{"entityType": "TaskA", "portName": "Out"}`) takes the port
 out of its agent's `mock_outputs`, out of the `ports` of its `output_validators`

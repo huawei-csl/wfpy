@@ -79,6 +79,34 @@ and Claude Code a turn as well.
   `wfpy run --verbose` and `wfpy engines check` say it. In the host's protocol an
   error has two more optional fields, `engineCode` and `released`. About twenty
   sentences of the diffusers engine now begin with what is wrong.
+- **A failed generation says itself in fields**, beside its line, so that an
+  editor offers what mends it without reading the sentence: `code`, `engine`,
+  `model`, `lora`, `host`, `reason`, `fix`, `command` and `detail`; the `pull`
+  and the `store` of a model that is not here; the `page` of a gated model; and
+  the `case`, the `packages` and the `python` of a library the host lacks. They
+  are in the run's record (`error`, `error.cause` and each of
+  `error.firingsFailedOrStopped`) and in the firing's `agent.message.end`. What
+  wfpy itself refuses in a generation's firing (an input file that does not
+  exist, a host with no table) and what an image server answers are said the
+  same way, the agent first, and `wfpy run` ends on a refused input with one
+  `Error:` line and no traceback. The failed end of `wfpy models pull
+  --json-lines` has the `page`, or the `address` and `file` of a file a server
+  keeps back, and a row of `wfpy models needed --json` the `refusedUnreadCode`
+  and the `page`. An edit that the sidecar refuses says the `argument` and the
+  `option` it is of. docs/model-downloads.md and docs/sidecar.md have the tables.
+  In the host's protocol an error has one more optional field, `parts`.
+- The line of a failed generation says what is wrong before a path, which could
+  hide it, and says what "it" was: `the model broke down at float16`. An engine
+  that gives no message is said to have given no reason. A command to install a
+  package is quoted for a shell, `wfpy models pull` with a name that has a space
+  too. A host that has imageio-ffmpeg and no ffmpeg is no longer told to install
+  the package again: the line says to install ffmpeg or to name one.
+- A token that a library broke over two lines or spaced, or that the host's own
+  cut of a long message left in part, is masked in the line of a failure and in
+  its fields.
+- An edit in the editor that gives `transport=` a name wfpy does not have, or a
+  value to `contextBudget`, `timeoutMs` or a server's or a validator's entry
+  that cannot be read, is refused beside that argument.
 - A model that is released gives the computer's memory back too, on Linux: the C
   library kept what was freed, 4 to 5 GB more at each load of a model of 5 GB.
   The error of a model that raised says in fewer words that it was released.
@@ -1427,6 +1455,32 @@ and Claude Code a turn as well.
   3.11, a generator without parentheses in an f-string's field
   (`f"{x for x in y}"`). The IDE draws no node of such a file and gives
   libcst's error; `wfpy run` and `wfpy plan` run and draw it as before.
+- A connection written out of an input port of a class whose `action` wfpy
+  infers carries nothing, where the input is called `Out`, `Output`, `Result`,
+  `Report` or `Summary`. The action gives its value to the output ports alone,
+  and such a port is now an input, as it declares (see "The direction a port
+  declares is its side", under Fixed). For this class,
+
+  ```python
+  @task
+  class Read:
+      class Ports:
+          In = Port[str](direction="in")
+          Report = Port[str](direction="in")
+          Out = Port[str](direction="out")
+
+      def action(self, In) -> str:
+          return In + "!"
+  ```
+
+  `connect(r.Report, "Said")` gave `Said` the value `a!`, and gives it nothing
+  now: write `connect(r.Out, "Said")`. The action takes its parameters from the
+  inputs in the order they are declared, so with `Report` written above `In` its
+  `In` is given the value of `Report`. wfpy warns of both, and the sidecar's
+  graph has the same words on the node: at the `connect()` (code
+  `nothing_carried`), and at the `action` that has fewer parameters than its class
+  has inputs, with the input that each parameter takes and those it never reads
+  (code `inferred_action_reads_less`). Such a class still runs.
 
 ### Fixed
 - A workflow with an input and an output of one name (an image in, an image
@@ -1473,9 +1527,11 @@ and Claude Code a turn as well.
   - A node made in an `if`, a loop, a `try` or a `match`, by `x := Make()`, by
     another name of it or by a helper has its port written by the attribute too:
     the class is read from the lines that make the node. Where they do not say
-    it, as in `x, y = pair()`, the port is written with the word given, as
-    before, and the reply warns of it and says what to write (`port_not_read`
-    in `diagnostic.warnings`).
+    it, as in `x, y = pair()`, where the class may have more ports than its source
+    shows, or where two classes write the port with different words, it is written
+    with the word given, as before, and the reply warns of it and says what to
+    write (`port_not_read` in `diagnostic.warnings`). So does that of a new `if_`
+    or `loop`.
   - `checkConnection` answers what `connect` would do. Given `from_expr` and
     `to_expr` it answered ok to anything. A nested workflow's input is refused
     as a source, and its output as a target; both were written, and such a
@@ -1720,7 +1776,7 @@ and Claude Code a turn as well.
   `WanPipeline` guards it: a host without it loaded Wan 2.2 TI2V-5B whole
   (71.5 s, 21.7 GB) and failed at its first prompt with `NameError: name
   'ftfy' is not defined`, the model released as untrusted. The table
-  (`_model_host.CLASS_PACKAGES`) is held to the library's unguarded uses by
+  (`driver.CLASS_PACKAGES`) is held to the library's unguarded uses by
   the drift check; the load refuses it (`engine-missing`) before any
   weight, with the line that installs it, and so do the check before a
   run, `wfpy models needed`, `wfpy models list --check` (`refusedAtLoad`'s

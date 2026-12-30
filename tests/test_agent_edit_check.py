@@ -3048,3 +3048,141 @@ def test_the_runtime_reads_a_file_again_when_it_changes(tmp_path: Path) -> None:
     path.write_text("A = 22\n", encoding="utf-8")
     again = parsed(str(path))
     assert again is not None and again[0] == "A = 22\n"
+
+
+_IMAGE_IN = _PLAIN.replace(
+    'Subject = Port[str](direction="in")',
+    'Subject = Port[str](direction="in")\n        Photo = Port[File](direction="in", ext=".png")',
+)
+#: An edit that is refused, and the field it is of: ``argument``, and the
+#: ``option`` of ``options``. The last text is what of the refusal names it.
+_PLACES: dict[str, tuple[str, dict[str, str], tuple[str, str | None], str]] = {
+    "steps": (_PLAIN, {"options": '{"steps": 0}'}, ("options", "steps"), "option 'steps'"),
+    "no-such-option": (_PLAIN, {"options": '{"stepz": 3}'}, ("options", "stepz"), "'stepz'"),
+    "for-a-video": (_PLAIN, {"options": '{"fps": 8}'}, ("options", "fps"), "option 'fps'"),
+    "extra": (_PLAIN, {"options": '{"extra": {"a b": 1}}'}, ("options", "extra"), "['extra']"),
+    "loras": (_PLAIN, {"options": '{"loras": {"ink": 99}}'}, ("options", "loras"), "['loras']"),
+    "strength": (_PLAIN, {"options": '{"strength": 0.5}'}, ("options", "strength"), "'strength'"),
+    "roles": (
+        _PLAIN, {"options": '{"roles": {"Nope": "mask"}}'}, ("options", "roles"), "['roles']"),
+    "a-mask-alone": (
+        _IMAGE_IN, {"options": '{"roles": {"Photo": "mask"}}'}, ("options", "roles"),
+        "role 'mask'"),
+    "negative": (
+        _PLAIN, {"options": '{"negative_prompt": "{in.Nope}"}'}, ("options", "negative_prompt"),
+        "the negative_prompt names"),
+    "not-a-dict": (_PLAIN, {"options": "[1]"}, ("options", None), "options= must be a dict"),
+    "prompt": (_PLAIN, {"prompt": '"{in.Nope}, ink"'}, ("prompt", None), "the prompt names"),
+    "prompt-typo": (_PLAIN, {"prompt": '"{in Subject}"'}, ("prompt", None), "the prompt has"),
+    "skill": (_PLAIN, {"skill": '"ink"'}, ("skill", None), "remove skill="),
+    "an-editor-s-spelling": (_PLAIN, {"claudeAgent": '"a"'}, ("claudeAgent", None), "claudeAgent="),
+    "model": (_PLAIN, {"model": '""'}, ("model", None), "needs model="),
+    "no-prompt": (
+        _PLAIN, {"prompt": '""', "options": '{"negative_prompt": "{in.Subject}"}'},
+        ("prompt", None), "the prompt is blank"),
+    "a-prompt-dropped": (
+        _PLAIN, {"usePrompt": "False", "options": '{"negative_prompt": "{in.Subject}"}'},
+        ("usePrompt", None), "usePrompt=False drops the prompt"),
+    "transport": (
+        _PLAIN.replace(".png", ".mp4"), {"transport": '"http-media"'}, ("transport", None),
+        "runs on transport='local'"),
+    "another-transport": (_PLAIN, {"transport": '"acp"'}, ("options", None), "options= is for"),
+    "no-such-transport": (
+        _PLAIN, {"transport": '"nope"'}, ("transport", None), "wfpy has no transport 'nope'. The "),
+    "context": (
+        _PLAIN, {"contextBudget": '"abc"'}, ("contextBudget", None),
+        "contextBudget= must be a whole number, not 'abc'"),
+    "time": (_PLAIN, {"timeoutMs": "[1]"}, ("timeoutMs", None), "must be a whole number, not [1]"),
+    "firings": (
+        _PLAIN, {"fireableWithoutInput": '"x"'}, ("fireableWithoutInput", None), "whole number"),
+    "repairs": (
+        _PLAIN, {"lspMaxRepairAttempts": '"x"'}, ("lspMaxRepairAttempts", None), "whole number"),
+    "validators": (
+        _PLAIN, {"outputValidators": '[{"kind": "lsp", "server": "x"}]'},
+        ("outputValidators", None), "an entry of outputValidators= has no 'cmd'"),
+    "validators-in-python-s-spelling": (
+        _PLAIN, {"output_validators": '[{"kind": "lsp"}]'}, ("output_validators", None),
+        "an entry of output_validators= has no 'cmd'"),
+    "lsp": (_PLAIN, {"lspServers": '["clangd"]'}, ("lspServers", None), "string ind"),
+    "http-endpoint": (
+        _PLAIN, {"transport": '"http-media"', "endpoint": '"ftp://x"', "options": "{}"},
+        ("endpoint", None), "endpoint="),
+    "http-api": (
+        _PLAIN, {"transport": '"http-media"', "options": '{"api": "nope"}'}, ("options", "api"),
+        "option 'api'"),
+    "http-option": (
+        _PLAIN, {"transport": '"http-media"', "options": '{"api": "openai", "steps": 3}'},
+        ("options", "steps"), "option 'steps' is not taken by"),
+}  # fmt: skip
+
+
+@pytest.mark.parametrize("case", list(_PLACES))
+def test_a_refused_edit_says_the_field_it_is_of(tmp_path: Path, case: str) -> None:
+    """An editor shows the refusal beside that field: `diagnostic` says the
+    ``argument`` as the edit spelled it, and the ``option`` where it is of
+    one, and no other where the refusal is of the whole argument."""
+    source, updates, (argument, option), names = _PLACES[case]
+    path = tmp_path / f"gen_place_{case.replace('-', '_')}.py"
+    path.write_text(source, encoding="utf-8")
+    op, args = _merge_args(**updates)
+    answer = _handle_request({"file": str(path), "op": f"wfpy.{op}", "args": args})
+    assert (answer.status, answer.diagnostic["code"]) == ("error", "invalid_agent"), answer.message
+    assert names in answer.message, answer.message
+    said = answer.diagnostic
+    assert (said["argument"], said.get("option")) == (argument, option), answer.message
+    assert ("option" in said) is (option is not None)
+
+
+@pytest.mark.parametrize(
+    ("updates", "argument"),
+    [({"prompt": '"ink'}, "prompt"), ({"claudeAgent": "a b"}, "claudeAgent"),
+     ({"options": '{"steps": '}, "options")],
+)  # fmt: skip
+def test_a_value_that_is_not_python_says_its_argument(
+    tmp_path: Path, updates: dict[str, str], argument: str
+) -> None:
+    path = tmp_path / "gen_not_python.py"
+    path.write_text(_PLAIN, encoding="utf-8")
+    op, args = _merge_args(**updates)
+    answer = _handle_request({"file": str(path), "op": f"wfpy.{op}", "args": args})
+    assert answer.diagnostic["code"] == "invalid_expression"
+    assert answer.diagnostic["argument"] == argument
+    assert f"the value of {argument} on @agent" in answer.message
+    # The refusal of a whole decorator that is no Python is of no argument.
+    op, args = _whole("@agent(prompt=")
+    answer = _handle_request({"file": str(path), "op": f"wfpy.{op}", "args": args})
+    assert answer.diagnostic["code"] == "invalid_expression"
+    assert "argument" not in answer.diagnostic
+
+
+@pytest.mark.parametrize(
+    "argument",
+    ["mcp_servers", "mcpServers", "mcp_server_configs", "mcpServerConfigs", "lsp_servers",
+     "lspServers", "output_validators", "outputValidators"],
+)  # fmt: skip
+def test_an_entry_that_lacks_what_it_needs_is_of_its_argument(argument: str) -> None:
+    """An edit writes some of these in another way, or not at all: the file
+    may have any of them."""
+    from wfpy import Port, agent
+
+    class Asks:
+        class Ports:
+            Out = Port[str](direction="out")
+
+    with pytest.raises(ValueError, match=f"^an entry of {argument}= has no '") as refused:
+        agent(prompt="x", **{argument: [{"kind": "lsp"}]})(Asks)
+    assert (refused.value.refused_argument, refused.value.refused_option) == (argument, None)  # type: ignore[attr-defined]
+
+
+def test_a_refusal_of_the_ports_is_of_no_argument(tmp_path: Path) -> None:
+    """What no field of the decorator mends names none: an editor says it at
+    the top of the card."""
+    source = _PLAIN.replace('transport="local", model="fake", options={"steps": 2}', "")
+    source = source.replace(", )", ")").replace('ext=".png"', 'ext=".md"')
+    path = tmp_path / "gen_ports.py"
+    path.write_text(source, encoding="utf-8")
+    op, args = _merge_args(transport='"local"', model='"fake"')
+    answer = _handle_request({"file": str(path), "op": f"wfpy.{op}", "args": args})
+    assert answer.diagnostic["code"] == "invalid_agent", answer.message
+    assert "every output port must be" in answer.message
+    assert not {"argument", "option"} & set(answer.diagnostic)
