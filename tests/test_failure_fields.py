@@ -576,6 +576,32 @@ def test_what_another_interpreter_said_is_held_to_its_types() -> None:
     assert parts_read(["reason"], str) == {} == parts_read(None, str)
 
 
+def test_a_mask_keeps_the_parts_of_a_failure() -> None:
+    """An image server's failure is masked whole as it leaves: a refusal of
+    its setting keeps its fix and its command as fields of their own."""
+    from wfpy._failure_fields import FailedGeneration
+    from wfpy._http_media_runtime import _Said
+
+    said = _Said()
+    said.key(SECRET)
+    parts = InParts(
+        ("reason", f"it was asked with {SECRET}"),
+        ("fix", f"\n  write {SECRET} elsewhere"),
+        command=f"echo {SECRET}",
+    )
+    failure = FailedGeneration("painter", parts, model={"name": SECRET}, says_which=False)
+    masked = failure.masked(said.value)
+    hidden = said.text(SECRET)
+    assert SECRET not in hidden + masked.line() + json.dumps(masked.fields())
+    assert masked.line() == f"painter: it was asked with {hidden}\n  write {hidden} elsewhere"
+    assert masked.fields() == {
+        "model": {"name": hidden},
+        "reason": f"it was asked with {hidden}",
+        "fix": f"write {hidden} elsewhere",
+        "command": f"echo {hidden}",
+    }
+
+
 def test_a_part_is_said_by_the_line_and_by_its_field_alone() -> None:
     said = InParts(
         ("", "host 'x': "), ("reason", "no "), ("reason", "MY_KEY"), ("reason", " here."),
