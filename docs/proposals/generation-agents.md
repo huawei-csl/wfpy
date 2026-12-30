@@ -1276,7 +1276,11 @@ model carries `joined`, true, and has no `building`.
 
 A `pull` that asks an engine's own look sends the files it named in `looked`
 events before its reply, each with a part of them, `restsOn`: names of 5,000 files
-have no room in one line. The reply has their number, `files`.
+have no room in one line. The reply has their number, `files`. Where the look says
+that the model is not here and its hub is asked next (`sizes`, `hubLook`), one
+`looked` event has the reason, `why`, before that: a hub that does not answer within
+`load_timeout_s` then leaves a model that is said not to be here, and not one that
+could not be checked.
 
 wfpy publishes them on the run's event stream as agent events
 (`agent.generation.step` and so on), a load's `waiting` for room included
