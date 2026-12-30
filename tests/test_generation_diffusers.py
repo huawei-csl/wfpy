@@ -2,7 +2,7 @@
 generation-agents.md: Engines, Downloads, Safety, Configuration).
 
 CI has no diffusers, no PyTorch, no GPU and no network. The engine's own
-code (``_model_host.DiffusersEngine``) runs here in a real host process, on
+code (``driver.DiffusersEngine``) runs here in a real host process, on
 an interpreter whose site-packages hold stand-ins of torch, diffusers,
 Pillow and the Hugging Face hub (``tests/model_host_stubs``): a virtual
 environment made once for the module, with no package installed, whose
@@ -66,6 +66,8 @@ from wfpy._model_host_client import (
 )
 from wfpy._run_event_stream import RunEventStream
 from wfpy.connectors import SettingRefused
+
+driver = host_program._driver()
 
 STUBS = Path(__file__).resolve().parent / "model_host_stubs"
 #: macOS's libproc and waitid, answered on Linux (``macos_fakes``).
@@ -952,8 +954,8 @@ def test_a_pipeline_that_does_not_say_its_guidance_is_not_said_to_drop_anything(
             raise RuntimeError("no unet")
 
     request = {"negativePrompt": "fog"}
-    assert host_program._negative_prompt_unused(Plain(), request) is None
-    assert host_program._negative_prompt_unused(Raising(), request) is None
+    assert driver._negative_prompt_unused(Plain(), request) is None
+    assert driver._negative_prompt_unused(Raising(), request) is None
 
 
 # ── The sampler ─────────────────────────────────────────────────────────
@@ -1277,7 +1279,7 @@ def test_an_image_is_of_one_colour_only_when_every_band_is() -> None:
 
     def blank(extrema: Any) -> bool:
         try:
-            host_program._check_not_blank(Picture(extrema), {"port": "Image"}, {}, Model(), "P")
+            driver._check_not_blank(Picture(extrema), {"port": "Image"}, {}, Model(), "P")
         except host_program.HostError as exc:
             return exc.code == "blank-output"
         return False
@@ -2782,7 +2784,7 @@ def test_a_hub_that_cannot_be_asked_is_called_as_it_is() -> None:
     def old_snapshot_download(repo_id: str, *, revision: str | None = None) -> str:
         return "folder"
 
-    tally = host_program._Tally({"model": "org/vega"}, lambda line: None)
+    tally = driver._Tally({"model": "org/vega"}, lambda line: None)
     assert tally.planned(old_snapshot_download) is old_snapshot_download
     assert tally.state() is None
 
@@ -3163,7 +3165,7 @@ def _planned_calls() -> tuple[list[dict[str, Any]], Any]:
 def test_a_look_into_the_cache_is_asked_no_plan() -> None:
     """``local_files_only`` (diffusers' look into the cache, before and
     after a download) makes no dry run: a look asks the hub nothing."""
-    tally = host_program._Tally({"model": "org/vega"}, lambda line: None)
+    tally = driver._Tally({"model": "org/vega"}, lambda line: None)
     calls, snapshot_download = _planned_calls()
     planned = tally.planned(snapshot_download)
     assert planned("org/vega", local_files_only=True) == "folder"
@@ -3175,9 +3177,9 @@ def test_a_look_into_the_cache_is_asked_no_plan() -> None:
 
 def _planned_tally(tmp_path: Path, request: dict[str, Any]) -> Any:
     cache = tmp_path / "hub"
-    folder = Path(host_program._repo_folder(str(cache), str(request["model"])))
+    folder = Path(driver._repo_folder(str(cache), str(request["model"])))
     (folder / "snapshots" / "c").mkdir(parents=True)
-    tally = host_program._Tally(request, lambda line: None)
+    tally = driver._Tally(request, lambda line: None)
     tally.cache = str(cache)
     info = types.SimpleNamespace(
         filename="a.safetensors",
@@ -3200,11 +3202,11 @@ def test_a_lora_downloads_note_names_what_a_loras_pull_names(tmp_path: Path) -> 
     assert _the_note(folder)["kind"] == "lora"
     assert _the_note(folder)["weightName"] == "a.safetensors"
     cache = str(tmp_path / "hub")
-    assert host_program._pull_notes(cache, lora)
-    assert not host_program._pull_notes(cache, {"model": "org/style"})
-    assert not host_program._pull_notes(cache, {**lora, "weightName": "b.safetensors"})
-    assert host_program._pull_notes(cache, lora, True)
-    assert not host_program._pull_notes(cache, {"model": "org/style", "kind": "lora"}, True)
+    assert driver._pull_notes(cache, lora)
+    assert not driver._pull_notes(cache, {"model": "org/style"})
+    assert not driver._pull_notes(cache, {**lora, "weightName": "b.safetensors"})
+    assert driver._pull_notes(cache, lora, True)
+    assert not driver._pull_notes(cache, {"model": "org/style", "kind": "lora"}, True)
 
 
 def _write_note(folder: Path, **fields: Any) -> None:
@@ -3217,23 +3219,23 @@ def _write_note(folder: Path, **fields: Any) -> None:
         "files": [{"name": "a", "bytes": 5, "path": "snapshots/c/a"}],
         **fields,
     }
-    (folder / host_program.PULL_NOTE).write_text(json.dumps(note))
+    (folder / driver.PULL_NOTE).write_text(json.dumps(note))
 
 
 def test_a_note_is_of_the_revision_and_variant_it_names(tmp_path: Path) -> None:
     """A note says a download of one revision and variant: another's whole
     copy neither lists it as its own nor removes it."""
     cache = tmp_path / "hub"
-    folder = Path(host_program._repo_folder(str(cache), "org/vega"))
+    folder = Path(driver._repo_folder(str(cache), "org/vega"))
     (folder / "snapshots" / "c").mkdir(parents=True)
     _write_note(folder)
     fp16 = {"model": "org/vega", "variant": "fp16"}
-    assert host_program._unfinished(str(cache), fp16) is not None
+    assert driver._unfinished(str(cache), fp16) is not None
     for other in ({"model": "org/vega"}, {**fp16, "revision": "a" * 40}):
-        assert host_program._unfinished(str(cache), other) is None
-        host_program._drop_pull_note(str(cache), other)
+        assert driver._unfinished(str(cache), other) is None
+        driver._drop_pull_note(str(cache), other)
         assert _notes_in(folder), other
-    host_program._drop_pull_note(str(cache), fp16)
+    driver._drop_pull_note(str(cache), fp16)
     assert not _notes_in(folder)
 
 
@@ -3253,11 +3255,11 @@ def test_a_note_that_does_not_read_as_one_is_no_note(tmp_path: Path, files: Any)
     """A note another program wrote, or a hand edit, says nothing: the
     model is said from the cache alone, never ``unchecked``."""
     cache = tmp_path / "hub"
-    folder = Path(host_program._repo_folder(str(cache), "org/vega"))
+    folder = Path(driver._repo_folder(str(cache), "org/vega"))
     (folder / "snapshots" / "c").mkdir(parents=True)
     (folder / "snapshots" / "c" / "a").write_bytes(b"12345")
     _write_note(folder, files=files)
-    assert host_program._unfinished(str(cache), {"model": "org/vega", "variant": "fp16"}) is None
+    assert driver._unfinished(str(cache), {"model": "org/vega", "variant": "fp16"}) is None
 
 
 @pytest.mark.parametrize("path", ["/etc/hostname", "../../outside", "snapshots/../../x"])
@@ -3265,12 +3267,12 @@ def test_a_note_names_files_inside_its_models_folder_only(tmp_path: Path, path: 
     """A path of the note that leaves the model's folder (absolute, or by
     ``..``) is never looked at: the note is no note."""
     cache = tmp_path / "hub"
-    folder = Path(host_program._repo_folder(str(cache), "org/vega"))
+    folder = Path(driver._repo_folder(str(cache), "org/vega"))
     (folder / "snapshots" / "c").mkdir(parents=True)
     (tmp_path / "outside").write_bytes(b"12345")
     (cache / "x").write_bytes(b"12345")
     _write_note(folder, files=[{"name": "a", "bytes": 5, "path": path}])
-    assert host_program._unfinished(str(cache), {"model": "org/vega", "variant": "fp16"}) is None
+    assert driver._unfinished(str(cache), {"model": "org/vega", "variant": "fp16"}) is None
 
 
 def _continuing(tmp_path: Path, served: bytes, fail_at: int | None = None) -> Any:
@@ -3291,14 +3293,14 @@ def _continuing(tmp_path: Path, served: bytes, fail_at: int | None = None) -> An
 
     tally, folder = _planned_tally(tmp_path, {"model": "org/vega"})
     hub_file = types.SimpleNamespace(is_xet_available=lambda: False)
-    download = host_program._continued(hub_file, None, http_get, move, tally)
+    download = driver._continued(hub_file, None, http_get, move, tally)
     return download, calls, tally, folder
 
 
 def _notes_in(folder: Path) -> list[Path]:
     """The notes of wfpy's downloads in a model's folder of the cache (each
     download writes one of its own)."""
-    return sorted(p for p in folder.glob("wfpy-pull*.json") if host_program._is_note_name(p.name))
+    return sorted(p for p in folder.glob("wfpy-pull*.json") if driver._is_note_name(p.name))
 
 
 def _the_note(folder: Path) -> dict[str, Any]:
@@ -3328,13 +3330,13 @@ def test_a_stopped_file_goes_on_from_the_bytes_kept(tmp_path: Path) -> None:
     )  # fmt: skip
     with pytest.raises(OSError, match="dropped"):
         download(**args)
-    partial = Path(str(blob) + host_program.PARTIAL_SUFFIX)
+    partial = Path(str(blob) + driver.PARTIAL_SUFFIX)
     assert partial.stat().st_size == 180_000 and not blob.exists()
     note = _the_note(folder)
     assert note["partials"] == [
         {"name": "a.safetensors", "path": f"blobs/{tag}.wfpy-partial", "bytes": len(data)}
     ]
-    unfinished = host_program._unfinished(str(tmp_path / "hub"), {"model": "org/vega"})
+    unfinished = driver._unfinished(str(tmp_path / "hub"), {"model": "org/vega"})
     assert (unfinished["partialsKept"], unfinished["bytesKept"]) == (1, 180_000)
     # The next download: the rest only.
     download(**args)
@@ -3376,7 +3378,7 @@ def test_a_long_hash_check_of_a_continued_file_is_progress_whatever_the_hub(
     assert blob.name == hashlib.sha256(data).hexdigest()
     link.unlink()
     blob.unlink()
-    Path(str(blob) + host_program.PARTIAL_SUFFIX).write_bytes(data[: len(data) // 2])
+    Path(str(blob) + driver.PARTIAL_SUFFIX).write_bytes(data[: len(data) // 2])
     for note in blob.parent.parent.glob("wfpy-ready.*.json"):
         note.unlink()
     _project(
@@ -3427,7 +3429,7 @@ def test_a_pull_that_goes_on_says_what_it_fetched_now(
     link.unlink()
     blob.unlink()
     left = 2 * MIB
-    Path(str(blob) + host_program.PARTIAL_SUFFIX).write_bytes(data[:-left])
+    Path(str(blob) + driver.PARTIAL_SUFFIX).write_bytes(data[:-left])
     capsys.readouterr()
     assert _cli(monkeypatch, "models", "pull", "vega") == 0
     said = capsys.readouterr().out
@@ -3455,7 +3457,7 @@ def test_a_continued_file_held_to_its_hash_says_how_far_the_check_is(
     with pytest.raises(OSError, match="dropped"):
         download(**args)
     seen: list[dict[str, Any]] = []
-    matches = host_program._matches
+    matches = driver._matches
 
     def watched(path: str, size: Any, etag: Any, read: Any = None) -> bool:
         def counted(n: int) -> None:
@@ -3464,7 +3466,7 @@ def test_a_continued_file_held_to_its_hash_says_how_far_the_check_is(
 
         return matches(path, size, etag, counted)
 
-    monkeypatch.setattr(host_program, "_matches", watched)
+    monkeypatch.setattr(driver, "_matches", watched)
     download(**args)
     assert blob.read_bytes() == data
     checking = {"name": "a.safetensors", "bytes": len(data), "bytesChecked": len(data)}
@@ -3495,7 +3497,7 @@ def test_a_kept_part_that_is_not_the_file_is_fetched_again_once(tmp_path: Path) 
     data = os.urandom(200_000)
     download, calls, tally, folder = _continuing(tmp_path, data)
     blob, tag = _blob_of(folder, data)
-    partial = Path(str(blob) + host_program.PARTIAL_SUFFIX)
+    partial = Path(str(blob) + driver.PARTIAL_SUFFIX)
     partial.write_bytes(data[:100_000][:-1] + b"\0")
     args = dict(
         incomplete_path=Path(str(blob) + ".incomplete"), destination_path=blob,
@@ -3508,7 +3510,7 @@ def test_a_kept_part_that_is_not_the_file_is_fetched_again_once(tmp_path: Path) 
     # A server whose file is not the one its etag names: no blob.
     other, _ = _blob_of(folder, b"x")
     bad = {**args, "destination_path": other, "etag": hashlib.sha256(b"y").hexdigest()}
-    Path(str(other) + host_program.PARTIAL_SUFFIX).write_bytes(data[:10])
+    Path(str(other) + driver.PARTIAL_SUFFIX).write_bytes(data[:10])
     with pytest.raises(OSError, match="still not the file the hub names"):
         download(**bad)
     assert not other.exists()
@@ -3518,11 +3520,11 @@ def test_a_file_is_held_to_the_hubs_size_and_hash(tmp_path: Path) -> None:
     path = tmp_path / "f"
     path.write_bytes(b"hello\n")
     git = hashlib.sha1(b"blob 6\0hello\n").hexdigest()  # noqa: S324
-    assert host_program._matches(str(path), 6, hashlib.sha256(b"hello\n").hexdigest())
-    assert host_program._matches(str(path), 6, f'"{git}"')
-    assert not host_program._matches(str(path), 6, hashlib.sha256(b"x").hexdigest())
-    assert not host_program._matches(str(path), 7, None)
-    assert host_program._matches(str(path), 6, "W/not-a-hash")
+    assert driver._matches(str(path), 6, hashlib.sha256(b"hello\n").hexdigest())
+    assert driver._matches(str(path), 6, f'"{git}"')
+    assert not driver._matches(str(path), 6, hashlib.sha256(b"x").hexdigest())
+    assert not driver._matches(str(path), 7, None)
+    assert driver._matches(str(path), 6, "W/not-a-hash")
 
 
 def test_a_note_lists_only_wfpys_own_partial_files(tmp_path: Path) -> None:
@@ -3530,14 +3532,14 @@ def test_a_note_lists_only_wfpys_own_partial_files(tmp_path: Path) -> None:
     a note naming another (the hub's ``*.incomplete``) is no note, and a
     whole model's note takes its partial files with it."""
     cache = tmp_path / "hub"
-    folder = Path(host_program._repo_folder(str(cache), "org/vega"))
+    folder = Path(driver._repo_folder(str(cache), "org/vega"))
     (folder / "blobs").mkdir(parents=True)
     (folder / "blobs" / "e.wfpy-partial").write_bytes(b"12345")
     request = {"model": "org/vega", "variant": "fp16"}
     for path, read in (("blobs/e.incomplete", False), ("blobs/e.wfpy-partial", True)):
         _write_note(folder, partials=[{"name": "a", "bytes": 9, "path": path}])
-        assert (host_program._unfinished(str(cache), request) is not None) == read, path
-    host_program._drop_pull_note(str(cache), request)
+        assert (driver._unfinished(str(cache), request) is not None) == read, path
+    driver._drop_pull_note(str(cache), request)
     assert not (folder / "blobs" / "e.wfpy-partial").exists()
     assert not _notes_in(folder)
 
@@ -6667,7 +6669,7 @@ def test_a_loras_first_load_is_not_in_its_generations_figure(
 def test_release_forgets_the_models_adapters() -> None:
     """A released model's pipelines and adapters go together: an adapter
     left recorded would be taken as loaded into the pipeline made again."""
-    engine = host_program.DiffusersEngine.__new__(host_program.DiffusersEngine)
+    engine = driver.DiffusersEngine.__new__(driver.DiffusersEngine)
     engine._torch = None
     model = types.SimpleNamespace(
         pipelines={"text-to-image": object()}, adapters={"wfpy_x": {}}, device="cpu"
@@ -8160,7 +8162,8 @@ def test_the_image_form_rule_is_the_librarys(tmp_path: Path, stub_python: str) -
         "import json, sys\n"
         "import diffusers\n"
         "sys.path.insert(0, sys.argv[2])\n"
-        "import _model_host as h\n"
+        "import _model_host\n"
+        "h = _model_host._driver()\n"
         "from PIL import Image\n"
         "said = {}\n"
         "for name, folder in json.loads(sys.argv[1]).items():\n"
@@ -10127,7 +10130,7 @@ def test_a_stopped_pull_keeps_wfpys_partial_and_the_next_goes_on_from_it(
     (partial,) = (tmp_path / "hf" / "hub" / "models--org--vega" / "blobs").glob("*.wfpy-partial")
     # The file in flight: the one whose hash names the partial.
     files = tmp_path / "hub" / "org--vega" / "files"
-    digest = partial.name[: -len(host_program.PARTIAL_SUFFIX)]
+    digest = partial.name[: -len(driver.PARTIAL_SUFFIX)]
     (weights,) = [
         p
         for p in files.rglob("*")
@@ -10192,7 +10195,7 @@ def test_a_pull_with_discard_removes_what_a_stopped_download_kept(
     folder = tmp_path / "hf" / "hub" / "models--org--vega"
     (folder / "blobs").mkdir(parents=True)
     (folder / "blobs" / "e.wfpy-partial").write_bytes(b"12345")
-    (folder / host_program.PULL_NOTE).write_text(
+    (folder / driver.PULL_NOTE).write_text(
         json.dumps(
             {
                 "model": "org/vega",
@@ -10335,10 +10338,10 @@ def _revision_download(
 
     asked = {**(request or {"model": "org/vega"}), "revision": revision}
     cache = tmp_path / "hub"
-    folder = Path(host_program._repo_folder(str(cache), str(asked["model"])))
+    folder = Path(driver._repo_folder(str(cache), str(asked["model"])))
     (folder / "snapshots" / revision).mkdir(parents=True, exist_ok=True)
     (folder / "blobs").mkdir(exist_ok=True)
-    tally = host_program._Tally(asked, lambda line: None)
+    tally = driver._Tally(asked, lambda line: None)
     tally.start(str(cache))
     tally.stop()
     info = types.SimpleNamespace(
@@ -10349,7 +10352,7 @@ def _revision_download(
     )
     tally.plan([info])
     hub_file = types.SimpleNamespace(is_xet_available=lambda: False)
-    download = host_program._continued(
+    download = driver._continued(
         hub_file, None, http_get, lambda src, dst: os.replace(src, dst), tally
     )
     return download, calls, tally, folder
@@ -10379,7 +10382,7 @@ def test_a_pull_of_another_revision_leaves_the_others_partial(tmp_path: Path) ->
     first, _calls, _tally, folder = _revision_download(tmp_path, one, "r1", fail_at=120_000)
     with pytest.raises(OSError, match="dropped"):
         first(**_args_of(folder, one))
-    kept = Path(str(_blob_of(folder, one)[0]) + host_program.PARTIAL_SUFFIX)
+    kept = Path(str(_blob_of(folder, one)[0]) + driver.PARTIAL_SUFFIX)
     second, _calls, tally, _ = _revision_download(tmp_path, two, "r2")
     second(**_args_of(folder, two))
     assert kept.stat().st_size == 120_000
@@ -10404,7 +10407,7 @@ def test_a_changed_files_partial_is_removed_only_where_no_download_holds_it(
     with pytest.raises(OSError, match="dropped"):
         first(**_args_of(folder, old))
     tag = _blob_of(folder, old)[1]
-    partial = folder / "blobs" / f"{tag}{host_program.PARTIAL_SUFFIX}"
+    partial = folder / "blobs" / f"{tag}{driver.PARTIAL_SUFFIX}"
     locks = tmp_path / "hub" / ".locks" / folder.name
     locks.mkdir(parents=True, exist_ok=True)
     held = os.open(locks / f"{tag}.lock", os.O_RDWR | os.O_CREAT)
@@ -10435,7 +10438,7 @@ def test_a_whole_partial_of_a_size_the_hub_did_not_give_is_held_to_its_hash(
         tmp_path, data, "main", size=None, status=416
     )
     blob, tag = _blob_of(folder, data)
-    Path(str(blob) + host_program.PARTIAL_SUFFIX).write_bytes(data)
+    Path(str(blob) + driver.PARTIAL_SUFFIX).write_bytes(data)
     download(**_args_of(folder, data, size=None))
     assert calls == [80_000] and blob.read_bytes() == data
     # Nothing written by this download, the part kept counted as kept.
@@ -10450,7 +10453,7 @@ def test_a_part_kept_that_cannot_be_gone_on_from_is_said(tmp_path: Path) -> None
     data = os.urandom(60_000)
     download, calls, tally, folder = _revision_download(tmp_path, data, "main")
     blob, tag = _blob_of(folder, data)
-    partial = Path(str(blob) + host_program.PARTIAL_SUFFIX)
+    partial = Path(str(blob) + driver.PARTIAL_SUFFIX)
     partial.write_bytes(data + b"more")
     download(**_args_of(folder, data))
     assert calls == [0] and blob.read_bytes() == data
@@ -10483,7 +10486,7 @@ def test_a_plan_with_a_kept_part_longer_than_its_file_keeps_none_of_it(tmp_path:
     first, _calls, _tally, folder = _revision_download(tmp_path, data, "main", fail_at=5_000)
     with pytest.raises(OSError, match="dropped"):
         first(**_args_of(folder, data))
-    partial = Path(str(_blob_of(folder, data)[0]) + host_program.PARTIAL_SUFFIX)
+    partial = Path(str(_blob_of(folder, data)[0]) + driver.PARTIAL_SUFFIX)
     partial.write_bytes(os.urandom(20_000))
     _download, _calls, tally, _ = _revision_download(tmp_path, data, "main")
     assert tally.state()["bytesKept"] == 0
@@ -10505,13 +10508,13 @@ def test_a_discard_removes_a_partial_under_its_files_lock_only(tmp_path: Path) -
     held = os.open(locks / f"{tag}.lock", os.O_RDWR | os.O_CREAT)
     try:
         fcntl.flock(held, fcntl.LOCK_EX)
-        busy = host_program._drop_pull_note(cache, {"model": "org/vega"}, any_revision=True)
+        busy = driver._drop_pull_note(cache, {"model": "org/vega"}, any_revision=True)
         assert busy == ["a.safetensors"]
-        assert (folder / "blobs" / f"{tag}{host_program.PARTIAL_SUFFIX}").exists()
+        assert (folder / "blobs" / f"{tag}{driver.PARTIAL_SUFFIX}").exists()
         assert _notes_in(folder)
     finally:
         os.close(held)
-    assert host_program._drop_pull_note(cache, {"model": "org/vega"}, any_revision=True) == []
+    assert driver._drop_pull_note(cache, {"model": "org/vega"}, any_revision=True) == []
     assert not _notes_in(folder)
 
 
@@ -10635,7 +10638,7 @@ def _stopped_downloads(tmp_path: Path) -> tuple[dict[str, Path], dict[str, str]]
         with pytest.raises(OSError, match="dropped"):
             first(**_args_of(folder, data))
         tags[which] = _blob_of(folder, data)[1]
-        partials[which] = folder / "blobs" / f"{tags[which]}{host_program.PARTIAL_SUFFIX}"
+        partials[which] = folder / "blobs" / f"{tags[which]}{driver.PARTIAL_SUFFIX}"
         assert partials[which].stat().st_size == 10_000
     return partials, tags
 
@@ -10654,7 +10657,7 @@ def test_a_discard_is_of_its_own_model_or_lora_file_alone(
 
     partials, tags = _stopped_downloads(tmp_path)
     cache = str(tmp_path / "hub")
-    monkeypatch.setattr(host_program, "_hub_cache", lambda: cache)
+    monkeypatch.setattr(driver, "_hub_cache", lambda: cache)
     request = {**_ONE_REPOSITORY[discarded], "revision": "main"}
     where = {"cache": cache, **request}
     assert cli._kept_on_disk(where) == (10_000, 1)
@@ -10667,14 +10670,14 @@ def test_a_discard_is_of_its_own_model_or_lora_file_alone(
             if which != discarded:
                 held.append(os.open(locks / f"{tag}.lock", os.O_RDWR | os.O_CREAT))
                 fcntl.flock(held[-1], fcntl.LOCK_EX)
-        gone = host_program._discard(request, discarded)["discarded"]
+        gone = driver._discard(request, discarded)["discarded"]
     finally:
         for fd in held:
             os.close(fd)
     assert (gone["partialsKept"], gone["bytesKept"]) == (1, 10_000)
     assert {w: p.exists() for w, p in partials.items()} == {w: w != discarded for w in partials}
     for which, other in _ONE_REPOSITORY.items():
-        noted = host_program._pull_notes(cache, other, any_revision=True)
+        noted = driver._pull_notes(cache, other, any_revision=True)
         assert bool(noted) == (which != discarded), which
 
 
@@ -10694,12 +10697,12 @@ def test_a_lora_found_whole_drops_its_stale_note_alone(
         snapshot_download=lambda model, **kwargs: str(snapshot),
     )
     monkeypatch.setitem(sys.modules, "huggingface_hub", hub)
-    monkeypatch.setattr(host_program, "_hub_cache", lambda: cache)
+    monkeypatch.setattr(driver, "_hub_cache", lambda: cache)
     lora = {"name": "a", **_ONE_REPOSITORY[which], "revision": "main"}
-    engine = object.__new__(host_program.DiffusersEngine)
+    engine = object.__new__(driver.DiffusersEngine)
     assert engine._lora_file(lora) == (str(snapshot / "a.safetensors"), "")
     for other, request in _ONE_REPOSITORY.items():
-        noted = host_program._pull_notes(cache, request, any_revision=True)
+        noted = driver._pull_notes(cache, request, any_revision=True)
         assert bool(noted) == (other != which), other
 
 
@@ -10714,7 +10717,10 @@ def test_a_dry_looks_events_enter_no_download_state() -> None:
 
 
 def test_a_video_model_that_makes_sound_says_its_mp4_is_silent(
-    tmp_path: Path, stub_python: str, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path,
+    stub_python: str,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """LTX-2's call gives the sound it made beside the frames
     (``LTX2PipelineOutput.audio``): a video agent keeps the frames, and the
@@ -10739,6 +10745,14 @@ def test_a_video_model_that_makes_sound_says_its_mp4_is_silent(
     )
     assert printed.count(line) == 1, printed
 
+    # A driver that does not load in wfpy's own process costs the words of the
+    # line, never the video its host made.
+    monkeypatch.delitem(sys.modules, f"{host_program.__name__}.driver")
+    monkeypatch.setattr(host_program, "DRIVER_FILE", "/nowhere/driver.py")
+    assert len(_run(film, tmp_path, source)["Video"]) == 2
+    line = "f: a video agent keeps only the picture, so its .mp4 has no sound.\n"
+    assert capsys.readouterr().out.count(line) == 1
+
 
 def test_wan_2_2_ti2v_takes_sides_of_32_and_says_so(tmp_path: Path, stub_python: str) -> None:
     """Wan 2.2 TI2V-5B's VAE has a spatial factor of 16, so its sides are
@@ -10759,9 +10773,8 @@ def test_wan_2_2_ti2v_takes_sides_of_32_and_says_so(tmp_path: Path, stub_python:
         "not: give 1280x704 or 1280x736"
     )
     assert _events(tmp_path, "pipe.call") == []
-    from wfpy import _model_host as host_module
 
     configs = [{"patch_size": [1, 2, 2]}], {"scale_factor_spatial": 16}
-    assert host_module.wan_size_factor("WanPipeline", *configs) == 32
-    assert host_module.wan_size_factor("WanPipeline", [{}], {}) == 16
-    assert host_module.wan_size_factor("CogVideoXPipeline", *configs) is None
+    assert driver.wan_size_factor("WanPipeline", *configs) == 32
+    assert driver.wan_size_factor("WanPipeline", [{}], {}) == 16
+    assert driver.wan_size_factor("CogVideoXPipeline", *configs) is None

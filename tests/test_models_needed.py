@@ -40,11 +40,14 @@ from test_generation_diffusers import (
     _publish_lora,
     _run,
 )
+from wfpy import _model_host as host_program
 from wfpy import _models_needed, connect, workflow
 from wfpy._generation_runtime import SAMPLERS
 from wfpy._model_host_client import REGISTRY, ModelHostError
 from wfpy._models_needed import ModelsMissing
 from wfpy._validation_runtime import told_to_the_person
+
+driver = host_program._driver()
 
 pytestmark = pytest.mark.skipif(os.name != "posix", reason="a virtual environment's bin/python")
 
@@ -431,8 +434,7 @@ def test_a_model_with_no_folder_in_the_cache_is_said_by_the_host_alone(
 
 
 def test_the_hubs_cache_is_found_by_its_own_rule() -> None:
-    from wfpy._model_host import hub_cache_of
-
+    hub_cache_of = driver.hub_cache_of
     home = {"HOME": "/h"}
     assert hub_cache_of(home) == "/h/.cache/huggingface/hub"
     assert hub_cache_of({**home, "XDG_CACHE_HOME": "/x"}) == "/x/huggingface/hub"
@@ -556,8 +558,6 @@ def test_two_variants_of_one_model_are_two_asks(tmp_path: Path, stub_python: str
 
 
 def test_a_note_under_another_asks_name_is_no_note(tmp_path: Path, stub_python: str) -> None:
-    from wfpy import _model_host
-
     _publish(tmp_path, "org/vega")
     source = _project(tmp_path, stub_python, TABLES)
     assert gen_pull(source, "vega")
@@ -565,17 +565,15 @@ def test_a_note_under_another_asks_name_is_no_note(tmp_path: Path, stub_python: 
     cache = str(tmp_path / "hf" / "hub")
     fp16 = {"model": "org/vega", "variant": "fp16"}
     plain = {"model": "org/vega"}
-    assert _model_host.noted_ready(cache, fp16) is not None
-    copied = Path(_model_host._ready_note_path(cache, plain))
+    assert driver.noted_ready(cache, fp16) is not None
+    copied = Path(driver._ready_note_path(cache, plain))
     copied.write_text(note.read_text())
-    assert _model_host.noted_ready(cache, plain) is None
+    assert driver.noted_ready(cache, plain) is None
 
 
 def test_no_note_is_written_where_the_ref_names_another_commit(
     tmp_path: Path, stub_python: str
 ) -> None:
-    from wfpy import _model_host
-
     _publish(tmp_path, "org/vega")
     source = _project(tmp_path, stub_python, TABLES)
     assert gen_pull(source, "vega")
@@ -584,7 +582,7 @@ def test_no_note_is_written_where_the_ref_names_another_commit(
     note.unlink()
     (note.parent / "refs" / "main").write_text("0" * 40)
     cache = str(tmp_path / "hf" / "hub")
-    _model_host._note_ready(cache, {"model": "org/vega", "variant": "fp16"}, str(snapshot))
+    driver._note_ready(cache, {"model": "org/vega", "variant": "fp16"}, str(snapshot))
     assert _ready_notes(tmp_path) == []
 
 
