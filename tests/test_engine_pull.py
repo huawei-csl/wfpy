@@ -1300,6 +1300,10 @@ def test_a_file_whose_notes_are_all_lost_is_not_said_to_be_missing(
         "and each time the result was lost, or the file was touched after. Try again when no other "
         f"program is working in {project.cache}",
     )
+    # A firing's record has the two apart (`fields_of`), as the reply has them.
+    parts = refused.value.in_reply()["parts"]
+    assert parts["fix"] == f"Try again when no other program is working in {project.cache}"
+    assert f"{parts['reason']} {parts['fix']}" == refused.value.message
 
     # Told in the end, it is as if it had been told at once.
     def tells(more: dict[str, Any]) -> None:
