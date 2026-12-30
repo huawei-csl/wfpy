@@ -2701,7 +2701,12 @@ and Claude Code a turn as well.
   network drive) no longer leaves one either: the wait has the whole time of
   the stop, 2 to 3 seconds, where it gave up after half a second. While the
   disk does not answer, a Ctrl-C can therefore take about 3 seconds to end a
-  download, where it could take less than one. Of two downloads that end with
+  download, where it could take less than one. The removal of the files after
+  that has no time limit, as before: it takes as long as the disk does. A
+  second Ctrl-C makes `wfpy run` give it up, and one more than 5 seconds
+  after the second makes `wfpy models pull` do so. Files can then stay, and
+  the command still ends only once the disk has answered the removal it was
+  in. Of two downloads that end with
   their model host, one that the disk holds no longer takes the time of the
   other. On macOS the files are read again after each
   removal, which waits for a slow disk as the opening of a file does. A disk
