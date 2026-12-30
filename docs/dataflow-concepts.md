@@ -156,7 +156,7 @@ def record(self, x: int) -> None:
 ```
 
 An action with no `produces=` that returns a value is refused, and so is one with
-a `produces=` whose code returns none.
+a `produces=` whose code returns nothing.
 
 A firing that fails gives its tokens back and sends nothing, and a resume fires it
 again. What it wrote in the fields of its node before it failed stays, as when an

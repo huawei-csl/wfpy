@@ -1164,7 +1164,7 @@ and Claude Code a turn as well.
     prompt now tells the model the type of a port that takes no text (`Score
     (type: int)`), and a reply is read by it: `42` and `"42"` are a number, a
     list in a code fence is a list, and an object given for a `File(ext=".json")`
-    is the file, also when it has one key.
+    is the file, one like `{"a": 1}` too.
   - An agent's output port of a class of your own (`Port[Article]`) is refused
     before the run, since no reply can be one: declare `dict`, and build the
     `Article` in a task.
