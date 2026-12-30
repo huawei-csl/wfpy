@@ -52,6 +52,8 @@ from wfpy._model_host_client import (
     host_python,
 )
 
+driver = host_program._driver()
+
 # ── No host outlives the tests ──────────────────────────────────────────
 
 
@@ -326,7 +328,7 @@ def test_a_sampler_is_a_name_of_wfpys_table() -> None:
         _illustrator(options={"sampler": 2})
     # The host's table has the same names, and only the local transport
     # takes the option.
-    assert tuple(host_program.SAMPLERS) == gen.SAMPLERS
+    assert tuple(driver.SAMPLERS) == gen.SAMPLERS
     assert gen.OPTIONS["sampler"].transports == ("local",)
 
 
@@ -353,7 +355,7 @@ def test_extra_arguments_are_json_and_not_the_transports_own() -> None:
     with pytest.raises(TypeError, match="is not the name of an argument"):
         _illustrator(options={"extra": {"not a name": 1}})
     # The transport's own arguments are one list, the host's and wfpy's.
-    assert set(host_program._OWNED_ARGUMENTS) == set(gen.OWNED_ARGUMENTS)
+    assert set(driver._OWNED_ARGUMENTS) == set(gen.OWNED_ARGUMENTS)
 
 
 def test_a_size_takes_up_to_its_bound_on_a_side() -> None:
@@ -586,6 +588,92 @@ def test_the_firing_renders_the_template_and_the_negative_prompt(tmp_path: Path)
     # names no input.
     assert facts["prompt"] == "a {red} kite"
     assert facts["negativePrompt"] == "no rain"
+
+
+@pytest.mark.parametrize("words", [("Topic", "Rain"), ("Subject", "Avoid"), ("Subject", "Rain")])
+def test_a_port_with_a_name_is_read_by_either_word(tmp_path: Path, words: tuple[str, str]) -> None:
+    """A placeholder says a port's name or its attribute, and the agent
+    takes its tokens from the queues of the name, and gives its image."""
+
+    @agent(
+        prompt=f"{{in.{words[0]}}}, watercolor",
+        transport="local",
+        model="fake",
+        options={"negative_prompt": f"no {{in.{words[1]}}}"},
+    )
+    class Named:
+        class Ports:
+            Subject = Port[str](direction="in", name="Topic")
+            Avoid = Port[str](direction="in", name="Rain")
+            Image = Port[File](direction="out", ext=".png", name="../../A/Picture")
+
+    @workflow(inputs={"A": str, "B": str}, outputs={"Image": File})
+    def flow() -> None:
+        n = Named()
+        connect("A", n.Subject)
+        connect("B", n.Avoid)
+        connect(n.Image, "Image")
+
+    out = _run(flow, tmp_path, _project(tmp_path), inputs={"A": "a fox", "B": "fog"})
+    facts = _png_facts(out["Image"][0])
+    assert (facts["prompt"], facts["negativePrompt"]) == ("a fox, watercolor", "no fog")
+    # A name is no path: the picture is where every agent's is.
+    assert [made.parent.name for made in tmp_path.rglob("*__0__a0.png")] == ["generated"]
+
+
+@pytest.mark.parametrize("word", ["Rain", "Avoid"])
+def test_an_input_the_negative_prompt_names_is_no_prompt(word: str) -> None:
+    """An agent of a picture and of what to avoid gives its engine no text,
+    by either word of the port."""
+
+    @agent(
+        prompt="",
+        transport="local",
+        model="fake",
+        options={"negative_prompt": f"no {{in.{word}}}"},
+    )
+    class Drawn:
+        class Ports:
+            Base = Port[File](direction="in", ext=".png")
+            Avoid = Port[str](direction="in", name="Rain")
+            Image = Port[File](direction="out", ext=".png")
+
+    from wfpy import _engines
+
+    meta = Drawn._wfpy_meta
+    engine = _engines.shipped()["fake"]
+    ask = gen.ask_of("d", meta.agent_spec, meta.input_ports, meta.output_ports, engine)
+    assert ask.inputs == {"reference": "Base"}
+
+
+def test_a_placeholder_of_a_port_whose_name_is_no_word_is_refused() -> None:
+    with pytest.raises(TypeError, match="whose port is named 'the topic': a placeholder needs"):
+
+        @agent(prompt="{in.Subject}, ink", transport="local", model="fake")
+        class Drawn:
+            class Ports:
+                Subject = Port[str](direction="in", name="the topic")
+                Image = Port[File](direction="out", ext=".png")
+
+
+def test_a_role_names_a_port_by_either_word() -> None:
+    for word in ("Mask", "Cut"):
+
+        @agent(
+            prompt="x",
+            transport="local",
+            model="fake",
+            options={"roles": {word: "mask", "Base": "reference"}},
+        )
+        class Compose:
+            class Ports:
+                Base = Port[File](direction="in", ext=".png", name="Photo")
+                Mask = Port[File](direction="in", ext=".png", name="Cut")
+                Image = Port[File](direction="out", ext=".png")
+
+        meta = Compose._wfpy_meta
+        given = gen.given_roles(meta.input_ports, meta.agent_spec.options)
+        assert given == {"Photo": "reference", "Cut": "mask"}
 
 
 # ── A negative prompt fed by an input ───────────────────────────────────

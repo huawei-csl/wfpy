@@ -47,7 +47,15 @@ _RUNTIME_KIND = {
 _KIND_FLAGS = {"viewer": "viewer", "source": "external", "streamblocks": "external"}
 _SCOPE_KINDS = {"then": "if-then", "else": "if-else", "body": "loop-body"}
 # The codes of a node's diagnostics the static reading gives, copied into its meta.
-_NODE_CODES = ("name_withheld", "block_not_read", "type_not_read", "port_name_shared")
+_NODE_CODES = (
+    "name_withheld",
+    "block_not_read",
+    "type_not_read",
+    "end_not_read",
+    "node_not_port",
+    "port_name_shared",
+    "action_key",
+)
 
 
 class _Shown:
@@ -799,7 +807,7 @@ def _add_errors_elsewhere(errors: list[dict[str, Any]], payload: dict[str, Any])
         location = error.get("location") if isinstance(error, dict) else None
         if not isinstance(location, dict):
             continue
-        if error.get("code") == "block_not_read":
+        if error.get("code") in ("block_not_read", "end_not_read"):
             # A warning of the reading, not a fault: said as the sidecar says it.
             errors.append(
                 {
@@ -808,13 +816,13 @@ def _add_errors_elsewhere(errors: list[dict[str, Any]], payload: dict[str, Any])
                     "line": location.get("line"),
                     "column": location.get("column"),
                     "severity": "warning",
-                    "code": "block_not_read",
+                    "code": error["code"],
                 }
             )
             continue
         place = (_resolved(str(location.get("file", ""))), location.get("line"))
         message = str(error.get("message", ""))
-        refused = error.get("code") == "port_name_shared"
+        refused = error.get("code") in ("port_name_shared", "node_not_port", "not_a_port")
         # What importing the file raised may be this refusal, at the class.
         if place in seen or (refused and any(message in str(e["message"]) for e in errors)):
             continue

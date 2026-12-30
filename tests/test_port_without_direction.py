@@ -190,7 +190,7 @@ def test_a_port_that_states_its_direction_is_not_warned_of() -> None:
                 In = Port[str](direction="in")
                 Out = Port[str]("Text", direction="out")
 
-    assert set(Stated._wfpy_meta.output_ports) == {"Out"}  # type: ignore[attr-defined]
+    assert set(Stated._wfpy_meta.output_ports) == {"Text"}  # type: ignore[attr-defined]
 
 
 def test_the_workflow_runs_as_it_did(tmp_path: Path) -> None:

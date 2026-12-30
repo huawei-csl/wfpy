@@ -91,7 +91,7 @@ def _never_called_notice(owner: str, method: str, kind: str) -> str:
     )
 
 
-def _warn_at(fn: Any, owner: type, message: str) -> None:
+def warn_at_the_action(fn: Any, owner: type, message: str) -> None:
     """``message`` as a ``UserWarning`` at the first line of ``fn``, counted in
     the registry of the module that line is in (as a port's warning is,
     `types._warn_port_without_direction`)."""
@@ -136,7 +136,7 @@ def say_of_the_class(cls: type, kind: str) -> None:
     owner = cls.__name__
     if kind == "viewer":
         for adef in meta.actions:
-            _warn_at(adef.fn, cls, _never_called_notice(owner, adef.name, "viewer"))
+            warn_at_the_action(adef.fn, cls, _never_called_notice(owner, adef.name, "viewer"))
         return
     if kind == "source":
         own = getattr(cls, "action", None)
@@ -145,11 +145,13 @@ def say_of_the_class(cls: type, kind: str) -> None:
             and not hasattr(own, "_wfpy_action")
             and all(adef.name != "action" for adef in meta.actions)
         ):
-            _warn_at(own, cls, _never_called_notice(owner, "action", "source"))
+            warn_at_the_action(own, cls, _never_called_notice(owner, "action", "source"))
     for adef in meta.actions:
         for port, count in (adef.produces or {}).items():
             if count != 1:
-                _warn_at(adef.fn, cls, _produces_count_notice(owner, adef.name, port, count))
+                warn_at_the_action(
+                    adef.fn, cls, _produces_count_notice(owner, adef.name, port, count)
+                )
     if kind == "source" or len(meta.actions) != 1:
         return
     (adef,) = meta.actions
@@ -165,7 +167,7 @@ def say_of_the_class(cls: type, kind: str) -> None:
         dict(adef.consumes or {}),
         [(pd.attr_name, pd.name or pd.attr_name) for pd in outputs],
     )
-    _warn_at(adef.fn, cls, notice)
+    warn_at_the_action(adef.fn, cls, notice)
 
 
 # --- the source -----------------------------------------------------------
@@ -387,10 +389,7 @@ def _carries_dicts(actor: Any, port: str) -> bool:
     """Whether ``actor``'s output port ``port`` carries dicts."""
     from wfpy._action_runtime import _holds_dicts
 
-    ports = getattr(getattr(actor, "meta", None), "output_ports", None) or {}
-    declared = next(
-        (pd for attr, pd in ports.items() if (getattr(pd, "name", None) or attr) == port), None
-    )
+    declared = (getattr(getattr(actor, "meta", None), "output_ports", None) or {}).get(port)
     return declared is not None and _holds_dicts(declared.port_type)
 
 

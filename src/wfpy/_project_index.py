@@ -1056,6 +1056,7 @@ def _port_entry(text: str, file: Path, stmt: ast.stmt) -> dict[str, object] | No
     name = attrs[0]
     name_unread = False
     direction = "inout"
+    stated = False
     unread = False
     ext: str | None = None
     ext_text: str | None = None
@@ -1067,6 +1068,7 @@ def _port_entry(text: str, file: Path, stmt: ast.stmt) -> dict[str, object] | No
             name_unread = not isinstance(first, ast.Constant)
         for keyword in call.keywords:
             given = keyword.value
+            stated = stated or keyword.arg == "direction"
             if not isinstance(given, ast.Constant) or not isinstance(given.value, str):
                 # `direction=OUT`: stated, by a name this reading does not follow.
                 unread = unread or keyword.arg == "direction"
@@ -1083,7 +1085,8 @@ def _port_entry(text: str, file: Path, stmt: ast.stmt) -> dict[str, object] | No
                 ext = given.value
     # `declared` is the direction as it is written (`inout` when it is not),
     # which the runtime's graph gives, and empty when it is written in a way
-    # that is not read here; `direction` is the side it is drawn on.
+    # that is not read here; `stated` is whether it is written at all;
+    # `direction` is the side it is drawn on.
     declared = "" if unread else direction
     if direction not in ("in", "out"):
         direction = "out" if name.lower() in _OUTPUT_PORT_NAMES else "in"
@@ -1097,6 +1100,7 @@ def _port_entry(text: str, file: Path, stmt: ast.stmt) -> dict[str, object] | No
         "nameUnread": name_unread,
         "direction": direction,
         "declared": declared,
+        "stated": stated,
         "type": type_text(_segment(text, factory.slice) or "any", resource_names(text)),
         "role": "data",
         "file": str(file),
