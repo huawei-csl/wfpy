@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import contextlib
 import logging
+import operator
 import shutil
 from pathlib import Path
 from typing import Any
 
+from wfpy import _tokens
 from wfpy._agent_validation_runtime import _is_resource_type
 from wfpy._context_runtime import (
     _ActionContextFacade,
@@ -17,7 +20,6 @@ from wfpy._context_runtime import (
 )
 from wfpy._dropped_values import say_of_a_guard, say_of_a_result
 from wfpy._file_names import output_file
-from wfpy._run_artifacts import _record_edge_token
 from wfpy._stdio_runtime import say
 from wfpy.core import ActionDef, _active_wf_config, _WorkflowEnvConfig
 from wfpy.types import File, Resource
@@ -119,6 +121,35 @@ def _holds_dicts(port_type: Any) -> bool:
     return isinstance(origin, type) and issubclass(origin, (dict, collections.abc.Mapping))
 
 
+def _ask_guard(actor: Any, adef: ActionDef, tokens: list[Any]) -> Any:
+    """What the guard of an action answers on *tokens*, looking at a copy.
+
+    A guard that refuses is asked again at each step of the run while its
+    tokens wait, whatever node made the step, and a copy of a picture at each
+    is most of a run. So the copy a guard refused on is kept for it, as long as
+    the same tokens wait, and it is asked on that one first. No other code has
+    that copy, and it never decides a firing: only a refusal is taken from it,
+    and any other answer is asked again on a new copy of the tokens. So an
+    action fires on what its guard says of the tokens as they were sent,
+    whatever the guard did to the copy it had before."""
+    ask = adef.guard_fn
+    assert ask is not None
+    kept = actor.guard_copies.pop(adef.name, None)
+    if kept is not None and len(kept[0]) == len(tokens) and all(map(operator.is_, kept[0], tokens)):
+        with contextlib.suppress(Exception):  # said of a new copy, below
+            answer = ask(actor.instance, *kept[1])
+            if not answer:
+                actor.guard_copies[adef.name] = kept
+                return answer
+    kept = None  # gone before another is made
+    said = f"be read by the guard of {actor.name}.{adef.name}"
+    copies = [_tokens.sealed(token, said) for token in tokens]
+    answer = ask(actor.instance, *copies)
+    if not answer and not all(map(operator.is_, copies, tokens)):
+        actor.guard_copies[adef.name] = (tokens, copies)
+    return answer
+
+
 def _try_fire_action(
     actor: Any,
     adef: ActionDef,
@@ -151,12 +182,12 @@ def _try_fire_action(
     for port_name in consumes:
         flat_args.extend(peeked_values[port_name])
 
-    consumed_values = [value for values in peeked_values.values() for value in values]
-
     # Check guard
     if adef.guard_fn is not None:
         try:
-            guard_result = adef.guard_fn(actor.instance, *flat_args)
+            guard_result = _ask_guard(actor, adef, flat_args)
+        except _tokens.TokenNotCopied:
+            raise
         except Exception:
             logger.warning(
                 "Guard %s.%s raised; treating as not fireable",
@@ -169,13 +200,19 @@ def _try_fire_action(
         if not guard_result:
             return False, None
 
-    # Guard passed — commit consumption (dequeue tokens)
+    # Guard passed — commit consumption (dequeue tokens). The action works on
+    # a copy of its own: the token stays as it was sent, for the other
+    # consumers, the journal, and a firing that fails and gives it back.
+    actor.guard_copies.clear()
+    consumed_values: list[Any] = []
     for port_name, count in consumes.items():
         queues = actor.in_queues.get(port_name, [])
         if queues:
             q = queues[0]
+            said = _tokens.port_said(plan, actor.name, port_name)
             for _ in range(count):
-                q.dequeue()
+                consumed_values.append(_tokens.sealed(q.dequeue(), said))
+    flat_args = consumed_values
 
     policy = _actor_context_policy(actor)
     view = _build_context_view(plan, actor, policy)
@@ -205,19 +242,6 @@ def _try_fire_action(
         raise
     finally:
         _active_wf_config.reset(_wf_token)
-
-    patch = ctx_facade.context_patch()
-    if patch is not None:
-        _apply_context_patch(plan, actor, policy, patch, source="internal-action")
-
-    schedule = actor.meta.schedule
-    schedule_state_changed = False
-    if schedule is not None:
-        current_state = getattr(actor.instance, "_wfpy_schedule_state", schedule.initial)
-        next_state = schedule.by_state.get(current_state, {}).get(adef.name)
-        if next_state is not None:
-            setattr(actor.instance, "_wfpy_schedule_state", next_state)
-            schedule_state_changed = next_state != current_state
 
     def _is_within(base: Path, candidate: Path) -> bool:
         try:
@@ -317,34 +341,36 @@ def _try_fire_action(
     # What of the result goes to no port is said, once an action of a node.
     say_of_a_result(actor, adef, result, plan)
 
-    # Enqueue outputs (fan-out to all connected queues)
+    # The outputs, by port: each sealed here, before anything of the firing is
+    # kept, so that one refused leaves the context and the schedule as they
+    # were (`_atomic_firing` gives the inputs back).
+    sends: list[tuple[list[Any], Any]] = []
+
+    def _send(port_name: str, value: Any) -> None:
+        queues = actor.out_queues.get(port_name, [])
+        if queues:
+            said = _tokens.port_said(plan, actor.name, port_name)
+            sends.append((queues, _tokens.sealed(value, said)))
+
     if result is not None:
         produces = adef.produces
         if produces is None:
             # Auto: push to all output ports
-            for port_name, queues in actor.out_queues.items():
-                normalized = _normalize_internal_output(port_name, result)
-                for q in queues:
-                    q.enqueue(normalized)
-                    _record_edge_token(plan, q, normalized)
+            for port_name in actor.out_queues:
+                _send(port_name, _normalize_internal_output(port_name, result))
         else:
             if isinstance(result, dict) and len(produces) > 1:
                 # Dict result → distribute by port name
                 for port_name in produces:
                     val = _normalize_internal_output(port_name, result.get(port_name))
                     if val is not None:
-                        for q in actor.out_queues.get(port_name, []):
-                            q.enqueue(val)
-                            _record_edge_token(plan, q, val)
+                        _send(port_name, val)
             elif isinstance(result, (tuple, list)) and len(produces) > 1:
                 # Positional result → distribute by index
                 port_names = list(produces.keys())
                 for i, port_name in enumerate(port_names):
                     if i < len(result):
-                        val = _normalize_internal_output(port_name, result[i])
-                        for q in actor.out_queues.get(port_name, []):
-                            q.enqueue(val)
-                            _record_edge_token(plan, q, val)
+                        _send(port_name, _normalize_internal_output(port_name, result[i]))
             elif isinstance(result, dict) and len(produces) == 1:
                 # Single declared output may still be returned as {port_name: value}
                 port_name = next(iter(produces))
@@ -352,16 +378,28 @@ def _try_fire_action(
                     _say_dict_without_its_port(actor, adef.name, port_name, result, plan)
                 val = _normalize_internal_output(port_name, result.get(port_name))
                 if val is not None:
-                    for q in actor.out_queues.get(port_name, []):
-                        q.enqueue(val)
-                        _record_edge_token(plan, q, val)
+                    _send(port_name, val)
             else:
                 # Single output → all produced ports
                 for port_name in produces:
-                    val = _normalize_internal_output(port_name, result)
-                    for q in actor.out_queues.get(port_name, []):
-                        q.enqueue(val)
-                        _record_edge_token(plan, q, val)
+                    _send(port_name, _normalize_internal_output(port_name, result))
+
+    patch = ctx_facade.context_patch()
+    if patch is not None:
+        _apply_context_patch(plan, actor, policy, patch, source="internal-action")
+
+    schedule = actor.meta.schedule
+    schedule_state_changed = False
+    if schedule is not None:
+        current_state = getattr(actor.instance, "_wfpy_schedule_state", schedule.initial)
+        next_state = schedule.by_state.get(current_state, {}).get(adef.name)
+        if next_state is not None:
+            setattr(actor.instance, "_wfpy_schedule_state", next_state)
+            schedule_state_changed = next_state != current_state
+
+    # Enqueue outputs (fan-out to all connected queues)
+    for queues, token in sends:
+        _tokens.hand_on(plan, queues, token)
 
     # If the action consumed input tokens or advanced schedule state, it already
     # made observable progress even when it intentionally emits no output.

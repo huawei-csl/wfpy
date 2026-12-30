@@ -497,7 +497,9 @@ def told_to_the_person(exc: BaseException) -> str | None:
       only wfpy's wait for the answer;
     - an input that a generation cannot be given, a file that is not there or
       is no text (``_generation_runtime.InputRefused``);
-    - a file a token names, gone when wfpy copies it (`FileGone`).
+    - a file a token names, gone when wfpy copies it (`FileGone`);
+    - a value sent on a port that cannot be copied (`_tokens.TokenNotCopied`):
+      the task that made it has returned, and the traceback shows only wfpy.
     """
     from wfpy._generation_runtime import InputRefused
     from wfpy._http_media_runtime import Failure
@@ -508,6 +510,7 @@ def told_to_the_person(exc: BaseException) -> str | None:
         ModelHostStartError,
         ModelHostTimeout,
     )
+    from wfpy._tokens import TokenNotCopied
     from wfpy.connectors import SettingRefused
 
     said = refusal(exc)
@@ -524,6 +527,7 @@ def told_to_the_person(exc: BaseException) -> str | None:
         Failure,
         InputRefused,
         FileGone,
+        TokenNotCopied,
     )
     return str(exc) if isinstance(exc, told) else None
 

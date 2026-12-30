@@ -1094,6 +1094,24 @@ and Claude Code a turn as well.
     its limits.
 
 ### Changed
+- **A value that cannot be copied stops the run where it is sent on a port**: a
+  generator, an open file, a lock, a socket, a database connection, or an
+  object that holds one. Each node has its own copy of a token now (see Fixed),
+  and these have none. Before, one object went to every consumer: of two nodes
+  that read one generator, each got a part of it, and nothing said so. The
+  error names the node, the port and what to send instead: `Error: A generator
+  cannot go on a port (reader.Lines): wfpy gives each node its own copy of a
+  token, and this has none. Send a list of its items.` The firing that sent it
+  does not happen, so a resume fires it again, with your correction. An input
+  given to `run()` is refused the same way, before the run starts. A port that
+  nothing reads takes any value, as before.
+- A token is equal to what was sent, and no longer the same object: a node that
+  finds the end of a stream by `value is DONE` finds it where `DONE` is `None`,
+  an enum member or a bare `object()`, and not where it is an instance of your
+  own class. A class copies itself by `__deepcopy__`, and one that returns
+  `self` there is not copied. A large list, array or picture costs the time and
+  the memory of a copy as it is sent and of one for each task that reads it;
+  text, `bytes`, numbers and a `File` cost nothing.
 - A run stopped at once is continued from its journal: `wfpy run
   --resume-from <run>` with no `--at-step` (`run(resume_from=<run folder>)`)
   of a run with no checkpoint keeps every firing whose journal line is
@@ -1457,6 +1475,26 @@ and Claude Code a turn as well.
   libcst's error; `wfpy run` and `wfpy plan` run and draw it as before.
 
 ### Fixed
+- **What one node does to a value no longer changes what another reads.** One
+  output connected to two nodes gave both the same list: where one appended to
+  it, the other read the longer list or not, as they happened to fire. A task
+  that went on filling a list it had sent changed the tokens still waiting:
+  `[1]`, `[1, 2]` and `[1, 2, 3]` all came out as `[1, 2, 3]`. So it was for a
+  value of `run(inputs=...)`, whose caller found their own list changed, for
+  what a nested workflow, an `if_` or a `loop` hands on, and for the outputs
+  `run()` returns. A value is copied as it is sent, and again for each task that
+  reads it.
+- **A failed run is resumed with the value that was sent.** An action that
+  changed its input and then raised left the changed one in the checkpoint: sent
+  `[1]`, it was given `[1, 'added']` at the resume, and gave `[1, 'added',
+  'added']`.
+- **A run again at a step (`--at-step`) goes past an action that changes its
+  input.** The journal recorded what the action had made of the input, so the
+  replay stopped there, with `its inputs differ from the original run's`, and
+  every firing after it was done again.
+- A guard that changes the value it is given changes nothing. The action, the
+  node's other guards and the other nodes read the value as it was sent; before,
+  each time the guard was asked changed it further, and could make it true.
 - A workflow with an input and an output of one name (an image in, an image
   out), used as a node of another workflow, left the IDE's diagram blank. The
   exported graph gave the two ports one `id`, and an editor refuses such a

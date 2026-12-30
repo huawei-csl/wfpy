@@ -114,7 +114,8 @@ def record(self, x: int) -> None:
 A **guard** is a firing condition beyond token availability — a predicate on the
 token values, the actor's state, or both. It receives the same arguments the
 action would, and *peeks* without consuming: if it's false, the token stays for
-another action.
+another action. It looks at a copy of the token, so a guard that changes what it
+is given changes nothing the action, or another node, reads.
 
 ```python
 from wfpy import action, guard
@@ -227,11 +228,38 @@ sinks as actors inside.
 
 - **Sinks.** A task with no output ports, whose action has no `produces=`.
 - **Fan-out.** Connect one output to several consumers; each gets its own copy
-  of every token. Fan-out is a property of *outputs*.
+  of every token (see [below](#a-token-is-a-value-of-its-own)). Fan-out is a
+  property of *outputs*.
 - **Feedback.** An edge from a later actor back to an earlier one, seeded by a
   delay ("initial token") actor — this is how a running-sum ring, or an agent
   generate→check→revise loop, is built. See
   [`08_networks.py`](../examples/08_networks.py).
+
+## A token is a value of its own
+
+Nodes share nothing but queues. A value is copied as it is sent, and copied again
+for each task that reads it. So a task may go on filling a list it has sent, and a
+consumer may sort the list it was given: no other node reads the difference. The
+values you give `run(inputs=...)` are copied too, and so are the outputs `run()`
+returns.
+
+- **A value that nothing can change goes as it is**: a number, text, `bytes`, a
+  path, a tuple of these. A large `bytes` costs nothing. A large list, array or
+  picture is copied once as it is sent and once for each task that reads it; where
+  that is too much, write it to a file and send the `File`.
+- **Your own class is copied as Python copies it**, by `copy.deepcopy`'s rules: its
+  `__deepcopy__` where it has one. A class whose `__deepcopy__` returns `self` says
+  that its values never change, and wfpy hands them on as they are: use it for a
+  value that is large and only read. An exception is copied with its text, its
+  attributes and its traceback, whatever its constructor takes.
+- **A copy is equal, not the same object.** To mark a token (the end of a stream),
+  send `None`, an enum member or a bare `object()`, which are still found by `is`
+  on the other side; an instance of your own class is not.
+- **A value that cannot be copied stops the run**: a generator, an open file, a
+  lock, a socket, a database connection, or an object that holds one. The error
+  names the node, the port and what to send instead: *A generator cannot go on a
+  port (reader.Lines): wfpy gives each node its own copy of a token, and this has
+  none. Send a list of its items.*
 
 ## Agents are actors
 

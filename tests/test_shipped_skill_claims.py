@@ -1062,6 +1062,71 @@ class TestTheOtherDecorators:
                 run(wf, {}, out_dir=tmp_path / "out")
 
 
+class TestATokenIsAValueOfItsOwn:
+    def test_a_list_changed_by_one_consumer_is_read_as_sent_by_the_other(self, tmp_path):
+        @task
+        class Sorts:
+            class Ports:
+                In = Port[list](direction="in")
+                Out = Port[list](direction="out")
+
+            @action(consumes={"In": 1}, produces={"Out": 1})
+            def go(self, value: list[int]) -> list[int]:
+                value.sort()
+                return value
+
+        @workflow(inputs={"In": list}, outputs={"Sorted": list, "Read": str})
+        def flow() -> None:
+            sorts, reads = Sorts(), Upper(tag="r")
+            connect("In", sorts.In)
+            connect("In", reads.In)
+            connect(sorts.Out, "Sorted")
+            connect(reads.Out, "Read")
+
+        given = run(flow, inputs={"In": [3, 1]}, out_dir=str(tmp_path), max_workers=1)
+        assert given == {"Sorted": [[1, 3]], "Read": ["r:[3, 1]"]}
+
+    @pytest.mark.parametrize("marker, found", [(None, True), (object(), True), (Upper, True)])
+    def test_a_marker_that_cannot_change_is_the_same_object(self, tmp_path, marker, found):
+        assert self._is_the_marker(tmp_path, marker) is found
+
+    def test_a_marker_of_a_class_is_not_the_same_object(self, tmp_path):
+        class End:
+            pass
+
+        assert self._is_the_marker(tmp_path, End()) is False
+
+    def _is_the_marker(self, tmp_path: Path, marker: object) -> bool:
+        @task
+        class Finds:
+            class Ports:
+                In = Port[object](direction="in")
+                Out = Port[bool](direction="out")
+
+            @action(consumes={"In": 1}, produces={"Out": 1})
+            def go(self, value: object) -> bool:
+                return value is marker
+
+        @workflow(inputs={"In": object}, outputs={"Out": bool})
+        def flow() -> None:
+            finds = Finds()
+            connect("In", finds.In)
+            connect(finds.Out, "Out")
+
+        given = run(flow, inputs={"In": marker}, out_dir=str(tmp_path), max_workers=1)
+        return bool(given["Out"][0])
+
+    def test_a_generator_stops_the_run_and_says_what_to_send(self, tmp_path):
+        @workflow(inputs={"In": object}, outputs={"Out": str})
+        def flow() -> None:
+            reads = Upper(tag="r")
+            connect("In", reads.In)
+            connect(reads.Out, "Out")
+
+        with pytest.raises(TypeError, match="Send a list of its items."):
+            run(flow, inputs={"In": (n for n in [1])}, out_dir=str(tmp_path))
+
+
 # ── wfpy-graph-composition ─────────────────────────────────────────────────
 
 
