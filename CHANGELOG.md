@@ -1518,6 +1518,23 @@ and Claude Code a turn as well.
   (code `inferred_action_reads_less`). Such a class still runs.
 
 ### Fixed
+- **`wfpy run` and `wfpy plan` no longer run an older copy of a file.** A
+  workflow, or a module it imports from the project, saved twice within a
+  second with the same size (a digit changed, a name for another of its
+  length), with a `wfpy plan` between the two, ran as it was at the first
+  save, at every run until the next edit, and nothing said so: Python takes
+  its compiled copy (`__pycache__`) for the source's when their time in whole
+  seconds and their size agree. An editor that draws each edit does just that.
+  `wfpy run`, `wfpy plan` and `wfpy models needed` now read the project's
+  Python files from their source, a port's validator too, and leave no
+  `__pycache__` in the project; the ones there are not read, and can be
+  deleted. Installed packages are imported compiled as before. It costs the
+  compiling at each start, about 0.3 s for 150 files of 100 lines, and a
+  `SyntaxWarning` in a module is shown at each run, not at the first alone. A
+  library kept in the project outside a `.venv` is compiled each time too,
+  unless its folder is named `site-packages`. A program that calls `run()`
+  imports its modules itself, as Python does, and so does a Python that a
+  task or a tool starts, a pool of processes too: it is another program.
 - A workflow with an input and an output of one name (an image in, an image
   out), used as a node of another workflow, left the IDE's diagram blank. The
   exported graph gave the two ports one `id`, and an editor refuses such a
