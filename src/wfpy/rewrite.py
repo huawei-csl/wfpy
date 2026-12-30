@@ -305,7 +305,9 @@ def _options_from_edit(text: Any, entity: str, file_path: str) -> Any:
         value = json.loads(source, parse_constant=_Uncarried)
     except ValueError:
         expression = _json_names_to_python(
-            _parse_user_expression(source, f"the value of options on @agent {entity}")
+            _parse_user_expression(
+                source, f"the value of options on @agent {entity}", argument="options"
+            )
         )
         try:
             value = json_value(_ast_of(expression)[1], "options")
@@ -840,8 +842,11 @@ def _line_break(
                                        last_line=cst.SimpleWhitespace(""))
 
 
-def _parse_user_expression(text: Any, what: str, *, subscript: bool = False) -> cst.BaseExpression:
-    """`text` parsed as a Python expression, or a refusal naming it.
+def _parse_user_expression(
+    text: Any, what: str, *, subscript: bool = False, argument: str | None = None
+) -> cst.BaseExpression:
+    """`text` parsed as a Python expression, or a refusal naming it (with
+    `argument`, the argument of a decorator it is the value of).
 
     Everything the IDE hands over as source — a parameter's value, a port's
     type, an annotation's argument — goes through here, so a value that is
@@ -874,6 +879,7 @@ def _parse_user_expression(text: Any, what: str, *, subscript: bool = False) -> 
             diagnostic={
                 "code": "invalid_expression",
                 "expression": source,
+                **({"argument": argument} if argument else {}),
                 **({"details": detail[0]} if detail and detail[0] != "empty" else {}),
             },
         ) from None
@@ -8390,7 +8396,9 @@ class RewriteEngine:
                 options_value = _options_from_edit(expr_str, entityType, self.file_path)
                 parsed = cst.parse_expression(python_literal(options_value))
             else:
-                parsed = _json_names_to_python(_parse_user_expression(expr_str, what))
+                parsed = _json_names_to_python(
+                    _parse_user_expression(expr_str, what, argument=str(name))
+                )
             parsed_updates[name] = parsed
 
         # The same arg under any of its spellings: an update or removal names it once.
@@ -8744,6 +8752,7 @@ class RewriteEngine:
                             "entity": name,
                             "exception": verdict.exception,
                             "file": self.file_path,
+                            **verdict.place,
                         },
                     )
                 self.warnings.append(

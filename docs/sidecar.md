@@ -42,6 +42,21 @@ wfpy-sidecar-op --file workflow.py --op wfpy.createNode --args '{"workflow": "My
 }
 ```
 
+A request that is refused has `"status": "error"`, a `message` for a person and
+a `diagnostic` with its `code`; nothing is written. Two refusals say which field
+of an `@agent` they are of, so that an editor shows them beside it:
+
+| `code` | When | Fields |
+| --- | --- | --- |
+| `invalid_agent` | wfpy's decorator would refuse the class as the edit leaves it, and took it before | `entity`, `exception`, `file`; `argument` and `option` |
+| `invalid_expression` | a value is not Python | `expression`, `details`; `argument` |
+
+`argument` is the argument of the decorator, as the file or the edit spells it
+(`prompt`, `skill`, `claudeAgent`, `options`), and `option` the key of
+`options` (`steps`, `negative_prompt`, `roles`). `option` is there only where
+the refusal is of one option. Both are absent where the refusal is of no one
+argument: the ports of the class, or a value that is no argument's.
+
 ## Supported ops
 
 ### Workflow graph export (nested)
