@@ -372,7 +372,7 @@ def test_any_value_at_any_key_is_read_or_said() -> None:
 def test_the_answers_called_are_those_the_hosts_code_calls() -> None:
     """`CALLED` says of a data file's ``answers`` which this wfpy asks."""
     code = Path(host_program.__file__).read_text(encoding="utf-8")
-    called = set(re.findall(r'self\._call\("(\w+)"', code))
+    called = set(re.findall(r'\._call\("(\w+)"', code))
     assert called & set(_engines.ANSWERS) == set(_engines.CALLED)
 
 

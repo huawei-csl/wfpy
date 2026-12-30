@@ -222,6 +222,9 @@ class Trial:
 
     def _all(self) -> Iterator[Check]:
         yield from self._missing_files()
+        if "fetch" in self.engine.data["answers"]:
+            said = "The engine's download: not tried, because this check downloads nothing."
+            yield unchecked("fetch", "\n".join([said, *self._how_to_fetch(again=False)]))
         here = self._files_here()
         if here is not None:
             yield here
@@ -318,7 +321,7 @@ class Trial:
         self.kind = next(iter(self.engine.data["makes"]))
         load = self._load_request()
         asked = _engine_look.of_model(Resolved(model=self.table, host=self.spec), load).request
-        its = _engine_look.of_model(Resolved(model=self.table, host=self.theirs), load)
+        look = _engine_look.of_model(Resolved(model=self.table, host=self.theirs), load)
         limit = min(_engine_look.LOOK_S, self.spec.load_timeout_s)
         began = time.monotonic()
         reply = self._asked({**asked, "asks": load["asks"]}, limit, "look")
@@ -326,7 +329,7 @@ class Trial:
         if "code" in reply and reply["code"] != "not-cached":
             return failed("look", f"Its look: {reply['said']}")
         if reply.get("refusals"):
-            its.not_here()  # what a note says of it is of before
+            look.not_here()  # what a note says of it is of before
             no = reply["refusals"][0]
             said = " ".join(no[key] for key in ("reason", "fix") if key in no)
             return failed("look", f"Its look refuses what this check asks: {said}")
@@ -335,9 +338,12 @@ class Trial:
             said = f"Its look cannot tell whether the model '{name}' is here"
             return unchecked("look", f"{said}: {why}.")
         if not reply.get("cached"):
-            its.not_here()
+            look.not_here()
             why = str(reply.get("said") or reply.get("reason")).removesuffix(".")
-            return failed("look", f"The model '{name}' is not on this computer: {why}.")
+            lines = [f"The model '{name}' is not on this computer: {why}."]
+            if look.fetches:
+                lines += look.fix or self._how_to_fetch()
+            return failed("look", "\n".join(lines))
         said = f"Its look says that the model '{name}' is here, in {took:.1f} s"
         files, most = reply.get("restsOn") or [], _ready_notes.MOST_FILES
         if reply["files"] > most:
@@ -365,9 +371,10 @@ class Trial:
             'every file that the answer rests on too, by its whole path: {"files": [...]}.',
         )
 
-    def _how_to_fetch(self) -> list[str]:
+    def _how_to_fetch(self, again: bool = True) -> list[str]:
         """The command that downloads the model, a line each. It takes the
-        name of a model's table: one that the project lacks is written first."""
+        name of a model's table: one that the project lacks is written first.
+        ``again``: this check wants the files."""
         from wfpy._engines import _shown
         from wfpy._generation_runtime import _BARE_KEY
         from wfpy.connectors import file_to_write
@@ -376,16 +383,17 @@ class Trial:
         at = [] if self.workspace == "." else ["--workspace", self.workspace]
         pull = shlex.join(["wfpy", "models", "pull", name, *at])
         if self.table.origin:
-            return [f"Download it, then check again: {pull}"]
+            return [f"Download it, then check again: {pull}" if again else f"To try it: {pull}"]
         key = name if _BARE_KEY.fullmatch(name) else json.dumps(name)
         its = [] if engine.where else [f"  [engines.{engine.name}]",
                                        f"  path = {json.dumps(str(engine.folder))}"]  # fmt: skip
         return [
-            f"To download it, write this in {_shown(file_to_write(self.workspace))}:",
+            f"To {'download' if again else 'try'} it, write this in "
+            f"{_shown(file_to_write(self.workspace))}:",
             *its,
             f"  [models.{key}]",
             f"  engine = {json.dumps(engine.name)}",
-            f"Then run this, and check again: {pull}",
+            f"Then run this{', and check again' if again else ''}: {pull}",
         ]
 
     # Its requests -------------------------------------------------------
