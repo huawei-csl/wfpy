@@ -140,7 +140,8 @@ token carries is a whole file or none; a replayed one hands on the path the
 stopped run copied. The checkpoint and the trace name no queue for the
 child's output port, and the graph's fingerprint hashes each edge into it
 with the queues it puts on. The checkpoint and the journal's header record
-`graphScheme` (2) beside `wfpyVersion`; a checkpoint or journal of a wfpy
+`graphScheme` (3; 2 before a port given to `if_()` or `loop()` was a
+connection) beside `wfpyVersion`; a checkpoint or journal of a wfpy
 before this change, or of a build of the same version from before it (no
 `graphScheme`), for a workflow with a nested workflow, has another graph
 and is refused in `_checkpoint_runtime.graph_changed`'s words for a run of
@@ -363,7 +364,11 @@ there fires again (`error.firingsEndedPastTheStep`: each `instance`,
 from that checkpoint, restored first, and its own journal. A run that
 finished is not continued, and a run whose checkpoint is written but not
 resumable is not either (its journal could not replay the state that
-stopped the checkpoint).
+stopped the checkpoint). Nor is a run stopped by a number or `None` sent to a
+`loop`: the value waits on the loop's queue and would stop it again. Its
+checkpoint is not resumable and says why (`stopsAgain`), its record says
+`resumeBy: "none"`, and `resumableAtStep` is the last step before the value was
+sent.
 
 Like a checkpoint, a continuation keeps what ended: a node edited after the
 stop runs as edited only in the firings the stop cut, and the wiring cannot

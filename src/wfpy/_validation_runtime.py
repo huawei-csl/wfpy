@@ -16,6 +16,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from wfpy._project_imports import from_source
 from wfpy._stdio_runtime import say
 from wfpy.types import PortDescriptor
 
@@ -498,6 +499,9 @@ def told_to_the_person(exc: BaseException) -> str | None:
     - an input that a generation cannot be given, a file that is not there or
       is no text (``_generation_runtime.InputRefused``);
     - a file a token names, gone when wfpy copies it (`FileGone`);
+    - what an ``if_`` or a ``loop`` is given, or a ``loop`` is sent, that it
+      cannot use (``graph.ControlRefused``), and one with a value and a
+      connection (``graph.TwoSources``);
     - a node, or its class, that does what the model forbids
       (``_node_rules.NodeRuleBroken``), which says its place in the source.
     """
@@ -512,6 +516,7 @@ def told_to_the_person(exc: BaseException) -> str | None:
     )
     from wfpy._node_rules import NodeRuleBroken
     from wfpy.connectors import SettingRefused
+    from wfpy.graph import ControlRefused, TwoSources
 
     said = refusal(exc)
     if said is not None:
@@ -528,6 +533,8 @@ def told_to_the_person(exc: BaseException) -> str | None:
         InputRefused,
         FileGone,
         NodeRuleBroken,
+        ControlRefused,
+        TwoSources,
     )
     return str(exc) if isinstance(exc, told) else None
 
@@ -811,9 +818,11 @@ def _execute_module_validator(
 
     if module_obj is None:
         try:
-            module_spec = importlib.util.spec_from_file_location(
-                f"__wfpy_validator_{validator_id}__",
-                spec.module,
+            module_spec = from_source(
+                importlib.util.spec_from_file_location(
+                    f"__wfpy_validator_{validator_id}__",
+                    spec.module,
+                )
             )
             if module_spec is None or module_spec.loader is None:
                 return ValidationResult(

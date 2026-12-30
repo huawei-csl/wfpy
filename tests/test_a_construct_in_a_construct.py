@@ -198,6 +198,16 @@ def loop_if_loop() -> None:
                 connect(e.Out, "Else")
 
 
+def loop_loop_if_given_ports() -> None:
+    items = loop([[1, 2], [3]])
+    with items:
+        m = loop(items.item)
+        with m:
+            s = Sort()
+            connect(m.item, s.In)
+            _branches(if_(s.IsOdd), s.Odd, s.Even)
+
+
 def if_loop_if() -> None:
     c = if_(True)
     with c.then:
@@ -223,6 +233,7 @@ SHAPES: dict[str, tuple[Callable[[], None], list[Any], list[Any]]] = {
     "loop-of-a-value-in-a-loop": (loop_of_a_value_in_a_loop, [1, 2, 1, 2], ["a", "b"]),
     "loop-if-loop": (loop_if_loop, [7, 8, 7, 8], [9]),
     "if-loop-if": (if_loop_if, [1, 2], []),
+    "loop-loop-if-given-ports": (loop_loop_if_given_ports, [1, 3], [2]),
 }
 
 

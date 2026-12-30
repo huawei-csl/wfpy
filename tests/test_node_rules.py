@@ -872,6 +872,41 @@ def test_a_run_draws_each_fault_of_a_class_as_one_error(tmp_path: Path) -> None:
     ]
 
 
+def test_a_broken_node_and_a_construct_of_two_sources_are_each_drawn(tmp_path: Path) -> None:
+    """A node its class refuses beside an `if_` that a value and a connection
+    both feed (`graph.TwoSources`): a run raises the first of the two, and every
+    drawing says both, each once, on its own node."""
+    body = _task('    @action(consumes={"Inn": 1}, produces={"Out": 1})\n' + GO.split("\n", 1)[1])
+    c = "    c = if_(True)\n    connect(n.Out, c.cond)\n"
+    path = _file(tmp_path, "from wfpy import if_\n\n\n" + body, FLOW + c)
+    at, given = _line_of(path, "@action("), _line_of(path, "if_(True)")
+    broken = f'N.go consumes "Inn", which is no port of N. See line {at} of flow.py. '
+    both = (
+        "n.Out cannot go into c.cond: c already has the condition written in if_(...). "
+        f"See lines {given} and {given + 1} of flow.py."
+    )
+    assert str(_refused(path)).startswith(broken)
+
+    done = _wfpy("plan", str(path), "--format", "graph", "--best-effort", cwd=tmp_path)
+    assert done.returncode == 0, done.stderr
+    document = json.loads(done.stdout)
+    run_graph = dict(document["graph"], errors=document["errors"])
+    for graph, notes in [(run_graph, "meta"), *_drawings(path)]:
+        said = [e["message"] for e in graph["errors"] if "not imported" not in e["message"]]
+        assert [m for m in said if m.startswith(broken)] == [m for m in said if both not in m]
+        assert len(said) == 2 and sum(m.startswith(both) for m in said) == 1
+        by_name = {n.get("label") or n["id"]: n[notes] for n in graph["nodes"] if n.get(notes)}
+        assert by_name["n"]["errorMessage"].startswith(broken)
+        assert by_name["c"]["errorMessage"].startswith(both)
+
+    # What a construct is refused for is a message to the person under `plan`
+    # too, as a node's is.
+    path.write_text(path.read_text(encoding="utf-8").replace('"Inn"', '"In"'), encoding="utf-8")
+    done = _wfpy("plan", str(path), cwd=tmp_path)
+    assert (done.returncode, done.stdout) == (1, "")
+    assert done.stderr.startswith(f"Error: {both}")
+
+
 # --- a firing -------------------------------------------------------------------
 
 NO_VALUE = (

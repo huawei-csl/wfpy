@@ -50,8 +50,8 @@ def flow() -> None:
     a = Make()
     b = Take()
     size = len("abc")
-    each = loop("Items")
-    cond = if_("Go")
+    each = loop()
+    cond = if_()
 """
 
 

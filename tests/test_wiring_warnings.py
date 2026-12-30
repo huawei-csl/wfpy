@@ -447,7 +447,7 @@ def twoloops():
 @workflow(outputs={"Output": int})
 def into_cond():
     a = Src(value=1); b = Src(value=2)
-    c = if_(True)
+    c = if_()
     connect(a.Out, c.cond)
     connect(b.Out, c.cond)
     with c.then:
@@ -459,7 +459,7 @@ def into_cond():
 @workflow(outputs={"Output": int})
 def into_iter():
     a = Src(value=1); b = Src(value=2)
-    each = loop([])
+    each = loop()
     connect(a.Out, each.iter)
     connect(b.Out, each.iter)
     with each:
