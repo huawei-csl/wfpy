@@ -3104,10 +3104,13 @@ def _store_of(table: ModelTable, env: Any) -> Any:
     """The store of the files the table's engine lists (`listed_files`), in
     the cache its host keeps them in (``env``, of the host's table)."""
     from wfpy import _listed_files
+    from wfpy._model_host_client import REGISTRY
 
     environ = {**os.environ, **dict(env)}
     cache = _listed_files.cache_root(environ)
-    return _listed_files.Listed(table.engine, _model_id(table), listed_files(table), cache, environ)
+    return _listed_files.Listed(
+        table.engine, _model_id(table), listed_files(table), cache, environ, REGISTRY.unwritten
+    )
 
 
 def on_disk(table: ModelTable, env: Any) -> dict[str, Any] | None:
@@ -3174,10 +3177,10 @@ def on_disk(table: ModelTable, env: Any) -> dict[str, Any] | None:
 def _listed_pull(table: ModelTable, download: bool) -> dict[str, Any]:
     """The ``pull`` of a model whose files its engine lists: those placed by
     hand are read for their hash, whatever ``download`` says."""
-    from wfpy import _listed_files
+    from wfpy._model_host_client import REGISTRY
 
     assert table.runs_on is not None
-    notes = _listed_files.unwritten()
+    notes = dict(REGISTRY.unwritten)
     return {
         **({"unwritten": notes} if notes else {}),
         "op": "pull",
@@ -3195,7 +3198,6 @@ def check_placed(
     in its download process, said by the lines of a download (``prefix``;
     ``say_line`` for another stream than stdout). Its answer to a ``pull``
     that downloads nothing. The caller holds a count of runs."""
-    from wfpy import _listed_files
     from wfpy._model_host_client import REGISTRY, pull
 
     lines = _DownloadLines(prefix, table, host.name, say_line=say_line, in_place=say_line is None)
@@ -3207,7 +3209,7 @@ def check_placed(
     finally:
         lines.close()
     # What could be written nowhere, for `on_disk`.
-    _listed_files.remember(reply.pop("unwritten", {}))
+    REGISTRY.unwritten.update(reply.pop("unwritten", {}))
     return reply
 
 
@@ -3228,8 +3230,8 @@ def _links_said(folder: str) -> str:
     """Where the links to a model's files are when neither their cache nor
     the person's own folder takes them."""
     return (
-        "wfpy can write neither in the folder of the model's files nor in your own cache folder, "
-        f"so it made its links to them in {folder}. It removes them when it ends"
+        f"the links to the model's files are in {folder} for this run, because wfpy can make them "
+        "neither beside the files nor in your own cache folder. It removes them when it ends"
     )
 
 
@@ -3354,7 +3356,7 @@ def pull_model(
             on_event=on_event,
             generations=generations,
         )
-        _listed_files.remember(reply.pop("unwritten", {}))
+        REGISTRY.unwritten.update(reply.pop("unwritten", {}))
     finally:
         REGISTRY.run_finished()
     fault = token_fault(table, resolved.host)

@@ -1163,15 +1163,23 @@ kept once.
   say which are missing. An engine with a `look` of its own and no list is said
   `not checked` there, never that nothing is missing.
 - **The code is `_listed_files.py`**, of the standard library alone: wfpy
-  imports it, and the host's processes load it by its path.
+  imports it, and the host's processes load it by its path. The host, each
+  worker and the download process have one object of it each
+  (`_model_host._ListedFiles`), made as the process starts: the module, and the
+  notes no folder takes. No module holds them, so two loads that start at once
+  cannot have one each.
 - **A file is held to its hash before it is used**, whoever put it there. A
   download does so as it ends. A file placed by hand is read whole the first
   time a command or a run would use it, in the download process, with the lines
   of a download. What was found is kept beside the file with its size, times and
   inode, so it is read once, and again when it changed. A note has a short hash
   of those in its name, and the last eight of a file are kept: two files in turn
-  at one path are read once each. A file that is not the
-  listed one is said and not used. A wfpy that waits while another reads a file
+  at one path are read once each. An image of a disk built with fixed times can
+  give another file the same size, times and inode: it is taken for the one that
+  was read, until its note is removed. A file that is not the
+  listed one is said and not used, with the note to remove to have it read
+  again. A file whose note is lost is read again, never called missing or
+  changed. A wfpy that waits while another reads a file
   shows how much that one has read, and waits as long as it reads.
 - **A model's folder leads to the files the cache has now**: each link to the
   same disk and inode as the cache's name for the file, or the folder is made
@@ -1185,7 +1193,8 @@ kept once.
   check is there as well, so that of the runs that start together one reads.
   Where that folder cannot be written either, the run's processes keep what they
   found and tell one another, every run reads the files again, and the links are
-  in a temporary folder of the model's host. Where there is no place for that
+  in a temporary folder of the model's host. Whatever the error of one place,
+  the next is tried, before a run as at the load. Where there is no place for that
   one, no run starts. Nothing is fetched into such a cache.
 - **No other note is written** that such a model is here (The note is for a
   `look`). The look reads those small files and the disk's facts, and no

@@ -49,8 +49,13 @@ size, times and inode), so it is read once. A fetch keeps the same of a file it
 has checked as it arrived. A file with no such note was placed by hand, or
 changed since: `look` says so (``unchecked``) and never that it is here, and
 `make_folder` takes none. Of the times, that of the last change (``changedNs``)
-is the system's, and nobody can put it back: a file written over in place, at
-its size and with its old time, is read again. So is one whose rights changed.
+is the system's on a disk that keeps one: a file written over in place, at its
+size and with its old time, is read again there. So is one whose rights changed.
+An image of a disk may keep none (squashfs gives the last write's again): of two
+images built with fixed times, one in the place of the other, the notes of the
+first are taken for the files of the second where their size and inode are the
+same. The files are read again once those notes are removed, and `look` names the
+note that says a file is ``wrong``.
 A note's name says which file it is of (`_identity`), so that the notes of two
 files at one path, those of two machines with one home, are side by side. The
 disk's own number is not part of it: a disk mounted again, and one disk on two
@@ -63,11 +68,13 @@ in one folder for each cache, and held to the file as a note beside it is. So
 is a model's folder of links that the cache has not. No file is copied there.
 A fetch is refused before it asks for a byte. The lock of a check is there too:
 of the runs that start together one reads a file, and the others find its note.
-Where that folder cannot be written either, the process keeps what it found
-(`_note`) and hands it to the others of its run (`unwritten`, `remember`); the
-next run reads the file again. The links are then in a temporary folder of the
-model's host (`LINKS_ENV`), and where that cannot be made no run can load the
-model, which `no_place` says before one starts.
+Where that folder cannot be written either, what was found goes in the dict that
+the process gave (``unwritten`` of `Listed`: this module keeps nothing), which it
+hands to the others of its run; the next run reads the file again. The links are
+in the first of these places that takes them, whatever the error of the one
+before: the cache, the person's own folder, a temporary folder of the model's
+host (`LINKS_ENV`). Where none does no run can load the model, which `no_place`
+says before one starts.
 
 **The token** is for one origin (scheme, host, port), named with it. It goes to
 a listed address of that origin and to no other: a list may name several
@@ -136,9 +143,6 @@ _NOTE = 1024
 _NOTES = 8
 #: In a model's folder, the names of the files that are copies (`_link`).
 _COPIES = ".wfpy-copies"
-#: What the system says of a folder that this person, or anybody, may not write
-#: in: another one is tried then.
-_SHUT = (errno.EACCES, errno.EPERM, errno.EROFS)
 #: The suffix of one that no other fetch goes on from: a disk without locks
 #: cannot say whether another process writes it.
 OWN_SUFFIX = ".incomplete"
@@ -185,24 +189,9 @@ NO_PLACE = (
     "wfpy loads a model from a folder of links to its files, and it has no place to make that "
     "folder."
 )
-NO_PLACE_FIX = "Name a folder where you can write in TMPDIR, then try again."
+NO_PLACE_FIX = "Set TMPDIR to a folder you can write in, then try again."
 
 Progress = Callable[[dict[str, Any]], None]
-
-#: What this process, or one that told it (`remember`), found of files whose
-#: note could not be written: the note, by the path of the file.
-_UNWRITTEN: dict[str, Any] = {}
-
-
-def unwritten() -> dict[str, Any]:
-    """The notes that could not be written, for another process of the run."""
-    return dict(_UNWRITTEN)
-
-
-def remember(notes: Mapping[str, Any]) -> None:
-    """Take what another process has in `unwritten`. Each is held to the file
-    as the disk has it, as a note there is."""
-    _UNWRITTEN.update(notes)
 
 
 class Refused(Exception):
@@ -391,8 +380,13 @@ class Listed:
         files: Mapping[str, Any],
         cache: str,
         environ: Mapping[str, str] = os.environ,
+        unwritten: dict[str, Any] | None = None,
     ) -> None:
         self._listed = check_files(files)
+        #: The notes that no folder took, by the path of their file: the
+        #: caller's dict, with what other processes of its run found too. Each
+        #: is held to the file as the disk has it, as a note there is.
+        self._unwritten = {} if unwritten is None else unwritten
         #: Each content once, whatever the names it has.
         once: dict[str, _File] = {}
         for file in self._listed:
@@ -460,16 +454,22 @@ class Listed:
     # or ``""`` (none, or none that this person may read).
 
     def _state(self, file: _File) -> str:
-        seen = _seen(self._whole(file))
-        if seen is None or not os.access(self._whole(file), os.R_OK):
-            return ""
+        return self._judged(file)[0]
+
+    def _judged(self, file: _File) -> tuple[str, str]:
+        """Its state, and the path of the note that says it, or ""."""
+        whole = self._whole(file)
+        seen = _seen(whole)
+        if seen is None or not os.access(whole, os.R_OK):
+            return "", ""
         if seen.size != file.size:
-            return "wrong"
-        for note in (*map(_written, self._notes(file, seen)), _UNWRITTEN.get(self._whole(file))):
+            return "wrong", ""
+        notes = [(_written(path), path) for path in self._notes(file, seen)]
+        for note, path in (*notes, (self._unwritten.get(whole), "")):
             noted = _read_note(note)
             if noted is not None and noted[0] == seen:
-                return "here" if noted[1] == file.sha else "wrong"
-        return "unchecked"
+                return "here" if noted[1] == file.sha else "wrong", path
+        return "unchecked", ""
 
     def _is_here(self, file: _File) -> bool:
         return self._state(file) == "here"
@@ -485,7 +485,7 @@ class Listed:
 
     def _note(self, file: _File, seen: _Seen, sha: str) -> None:
         """Keep what a read of the file found: in the first place that takes it
-        (`_notes`), or else in this process. No file is refused for its note.
+        (`_notes`), or else in ``unwritten``. No file is refused for its note.
         One more than `_NOTES` there takes the place of the oldest."""
         said = {
             "sha256": sha, "bytes": seen.size, "mtimeNs": seen.mtime, "changedNs": seen.changed,
@@ -505,7 +505,7 @@ class Listed:
             finally:
                 with contextlib.suppress(OSError):
                     os.unlink(beside)
-        _UNWRITTEN[self._whole(file)] = said
+        self._unwritten[self._whole(file)] = said
 
     def _sweep(self, file: _File) -> None:
         """Remove what killed processes left of the file: a note cut before it
@@ -541,11 +541,14 @@ class Listed:
         ``missing`` nor ``filesHave``. ``bytesLeft``: what a fetch would ask
         for, of those that are missing. The others are
         those of ``unfinished`` in docs/model-downloads.md; a content listed
-        under two names counts once. ``closed``: the folder or the file of
-        these that this person may not open, or "". ``absent``: the cache that
-        is not there, where the environment names it or it cannot be made.
+        under two names counts once. ``wrong``: with the ``note`` that says so
+        of a file, to be removed for the file to be read again. ``closed``: the
+        folder or the file of these that this person may not open, or "".
+        ``absent``: the cache that is not there, where the environment names it
+        or it cannot be made.
         """
-        states = [(file, self._state(file)) for file in self._once]
+        judged = [(file, *self._judged(file)) for file in self._once]
+        states = [(file, state) for file, state, _ in judged]
         missing = [file for file, state in states if state in ("", "wrong")]
         unchecked = [file for file, state in states if state == "unchecked"]
         kept = [n for n in (self._kept(file) for file in missing) if n]
@@ -557,8 +560,8 @@ class Listed:
             "folder": self.folder,
             "missing": [file.name for file in missing],
             "wrong": [
-                {"name": file.name, "path": self._whole(file)}
-                for file, state in states
+                {"name": file.name, "path": self._whole(file), "note": note}
+                for file, state, note in judged
                 if state == "wrong"
             ],
             "unchecked": [file.name for file in unchecked],
@@ -572,7 +575,7 @@ class Listed:
             "bytesKept": sum(kept),
             "bytesLeft": left - sum(kept),
             "closed": self._closed(),
-            "absent": self.cache if self._is_absent() else "",
+            "absent": self._cache_said() if self._is_absent() else "",
         }
 
     def _kept(self, file: _File) -> int:
@@ -600,7 +603,10 @@ class Listed:
     def cannot_write(self, folder: str = "") -> str:
         """Why nothing can be written in ``folder`` (that of the files), tried
         there; "" where it can."""
-        folder = folder or self._files
+        exc = self._write_error(folder or self._files)
+        return "" if exc is None else _why(exc)
+
+    def _write_error(self, folder: str) -> OSError | None:
         # Named as a note cut before it had its name: `_sweep` removes one that
         # a kill left.
         name = f"{self._once[0].sha}{CHECKED_SUFFIX}.{os.urandom(4).hex()}.tmp"
@@ -611,14 +617,22 @@ class Listed:
             with contextlib.suppress(FileNotFoundError):  # `_sweep` of another process
                 os.unlink(path)
         except OSError as exc:
-            return _why(exc)
-        return ""
+            return exc
+        return None
 
     def looks_shut(self) -> bool:
-        """Whether the system says that nothing can be written there, or where
-        that folder would be made. Nothing is tried, so nothing is written."""
+        """Whether nothing can be written there, tried where that folder is:
+        some disks say that it can be written, and then take nothing. A full
+        disk is not shut: a fetch says that it is full. Where the folder is
+        not, what the system says of the place it would be made in, and no
+        folder is made."""
         at = self._files
+        if os.path.isdir(at):
+            exc = self._write_error(at)
+            return exc is not None and exc.errno not in (errno.ENOSPC, errno.EDQUOT)
         while not os.path.isdir(at) and os.path.dirname(at) != at:
+            if os.path.lexists(at):
+                return True  # a file, or a link to what is not there
             at = os.path.dirname(at)
         return not os.access(at, os.W_OK | os.X_OK)
 
@@ -642,29 +656,39 @@ class Listed:
 
     def _is_absent(self) -> bool:
         """Whether the cache is not there, and that is worth saying: the
-        environment names it, or wfpy cannot make it."""
-        if os.path.lexists(self.cache):
+        environment names it, or wfpy cannot make it. A link to a folder that
+        is not there is none, nor is a file."""
+        if os.path.isdir(self.cache):
             return False
         return bool(self._environ.get(CACHE_ENV)) or self.looks_shut()
+
+    def _cache_said(self) -> str:
+        """The cache as a person finds it: a link with where it leads, a file
+        as one."""
+        if os.path.exists(self.cache) and not os.path.isdir(self.cache):
+            return f"{self.cache} (a file has that name)"
+        if os.path.islink(self.cache):
+            return f"{self.cache} (a link to {os.path.realpath(self.cache)})"
+        return self.cache
 
     def shut_said(self) -> str:
         """What wfpy says of files to fetch into such a cache."""
         closed = self._closed()
         if closed:
             return (
-                f"You may not open {closed}, so wfpy downloaded nothing. Ask whoever owns it to "
-                f"let you read it, or name another folder in {CACHE_ENV}."
+                f"You may not open {closed}, so wfpy cannot download the files there. Ask whoever "
+                f"owns it to let you read it, or set {CACHE_ENV} to another folder."
             )
         if self._is_absent():
             return (
-                f"The folder {self.cache} is not there and wfpy cannot make it, so it downloaded "
-                "nothing. If it is on another disk, connect that disk. Or name a folder where you "
-                f"can write in {CACHE_ENV}."
+                f"The folder {self._cache_said()} is not there and wfpy cannot make it, so it "
+                "cannot download the files. If the folder is on another disk, connect that disk. "
+                f"Or set {CACHE_ENV} to a folder you can write in."
             )
         return (
-            f"wfpy cannot write in {self._files}, where it keeps such files, so it downloaded "
-            "nothing. Ask whoever owns that folder to put the missing files there, or name "
-            f"another folder in {CACHE_ENV}."
+            f"wfpy cannot write in {self._files}, where it keeps such files, so it cannot download "
+            "them. Ask whoever owns that folder to put the files there, or set "
+            f"{CACHE_ENV} to another folder."
         )
 
     # The model's folder
@@ -702,7 +726,9 @@ class Listed:
         file must be here (`look`), held to its hash. It is made beside and
         renamed, so that a load sees all of it or none; in the person's own
         folder for this cache where it takes none, and in a temporary folder of
-        the model's host where that takes none (`LINKS_ENV`)."""
+        the model's host where that takes none (`LINKS_ENV`). Whatever the error
+        of one place, the next is tried, as `no_place` does: a full disk, or one
+        that has no word for "read-only"."""
         run = _Run(_Tally(self._once, self._once, progress), cancelled)
         return self._make_folder(run)
 
@@ -713,12 +739,7 @@ class Listed:
             try:
                 return place._made(run)
             except (OSError, NotImplementedError) as exc:
-                why = _why(exc)
-                if place is self and getattr(exc, "errno", None) not in _SHUT:
-                    raise Refused(
-                        "failed", f"The model's folder {self.folder} could not be made: {why}."
-                    ) from exc
-                tried.append(f"{place._said()}: {why}")
+                tried.append(f"{place._said()}: {_why(exc)}")
         raise Refused("failed", f"{NO_PLACE} {NO_PLACE_FIX} Detail: {'; '.join(tried)}.")
 
     def no_place(self) -> str:
@@ -764,8 +785,8 @@ class Listed:
             return self.folder
         for file in self._once:
             state = self._state(file)
-            if state == "unchecked":
-                raise Refused("not-cached", f"The file {file.name!r} is not checked yet.")
+            if state == "unchecked":  # touched since the look that said it is here
+                raise Refused("failed", f"The file {file.name!r} is not checked yet. Try again.")
             if state != "here":
                 raise Refused("not-cached", f"The file {file.name!r} is not on this machine yet.")
         parent, name = os.path.split(self.folder)
@@ -821,17 +842,23 @@ class Listed:
         disks), held to its hash as it is made. Apart from the cache only the
         first: a hard link would change a file that is not this person's, and
         a copy would fill their home.
+
+        A symbolic link leads to the cache's own name for the file, never to
+        what that name leads to: where the cache's path is a link that leads
+        elsewhere on each machine, the one link in a home they share is right on
+        each, and none takes away the folder that another loads from.
         """
         whole = self._whole(file)
         folder = os.path.dirname(path)
         os.makedirs(folder, exist_ok=True)
         if self._is_apart:
-            os.symlink(os.path.realpath(whole), path)
+            os.symlink(whole, path)
             return False
         try:
             # Relative, so that a cache moved whole still holds; between the
             # real folders, since one of them may itself be a link.
-            os.symlink(os.path.relpath(os.path.realpath(whole), os.path.realpath(folder)), path)
+            files = os.path.relpath(os.path.realpath(self._files), os.path.realpath(folder))
+            os.symlink(os.path.join(files, file.sha), path)
             return False
         except (OSError, NotImplementedError, ValueError):
             pass

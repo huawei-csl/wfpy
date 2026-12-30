@@ -156,6 +156,9 @@ KIND_EXTS = {"image": IMAGE_EXTS, "video": VIDEO_EXTS, "audio": AUDIO_EXTS}
 
 #: How often a request waiting for a model or a device looks at its cancel.
 _POLL_S = 0.2
+#: How often a load reads the files placed by hand for their hash, at most,
+#: where what a read found of them is not there after it (``_ListedFiles``).
+CHECKS_AT_MOST = 3
 #: How long the host waits for a worker to say what it holds of the device
 #: (``device``). A worker answers on a thread of its own, with a few calls
 #: into PyTorch, while its other request runs; one deep in a library's call
@@ -6167,7 +6170,7 @@ def _run_download(
     files placed there by hand are read for their hash, as long a read as a
     download is, and the events say ``checkOnly``, with where what is found is
     kept, if not beside them (``Listed.notes_said``): ``notesIn`` a folder, or
-    ``notKept``, by this process alone (`_notes_unwritten`), until the host
+    ``notKept``, by this process alone (`_ListedFiles`), until the host
     ends."""
     host = job.host
     lora = request.get("kind") == "lora"
@@ -6290,7 +6293,7 @@ def _run_download(
             asked.update(
                 files=request["files"], engine=request.get("engine"), check=check,
                 tokenOrigin=request.get("tokenOrigin"), cache=partials.folder,
-                partials=partials.pattern, **_notes_unwritten(),
+                partials=partials.pattern, **job.host.listed_files.said(),
             )  # fmt: skip
         try:
             proc.stdin.write(json.dumps(asked).encode("utf-8"))
@@ -6324,7 +6327,8 @@ def _run_download(
             if stream is not None:
                 stream.close()
     answer = said.answer
-    _remember_notes(answer)
+    if listed:
+        job.host.listed_files.remember(answer)
     if not answer.get("ok"):
         raise HostError(
             str(answer.get("code") or "download-failed"),
@@ -6813,26 +6817,26 @@ def _fetch_listed(
             text = re.sub(re.escape(form), f"<{variable}>", text, flags=re.IGNORECASE)
         return text
 
-    store = _listed_files()
-    _remember_notes(request)
+    listed_files = _ListedFiles()
+    listed_files.remember(request)
     try:
-        listed = store.Listed(
+        listed = listed_files.of(
             str(request.get("engine")), str(request.get("model")), request["files"],
             str(request["cache"]),
         )  # fmt: skip
         if request.get("check"):
             listed.check(progress=progress)
-            return {"ok": True, "path": None, **_notes_unwritten()}
+            return {"ok": True, "path": None, **listed_files.said()}
         made = listed.fetch(
             token=token or None, token_origin=request.get("tokenOrigin"), progress=progress
         )
-    except store.Refused as exc:
+    except listed_files.store.Refused as exc:
         return {"ok": False, "code": exc.code, "message": hidden(exc.message)}
     except BaseException as exc:  # noqa: BLE001 - said to the host, whatever it is
         sys.stderr.write(hidden(traceback.format_exc()))
         said = hidden(f"{type(exc).__name__}: {exc}")
         return {"ok": False, "code": "download-failed", "message": said}
-    return {"ok": True, "path": made["folder"], **_notes_unwritten()}
+    return {"ok": True, "path": made["folder"], **listed_files.said()}
 
 
 def _dry_look(engine: Any, request: dict[str, Any], job: Job) -> None:
@@ -8897,6 +8901,7 @@ class _WorkerHost:
 
     def __init__(self, out: IO[str]) -> None:
         self._out = out
+        self.listed_files = _ListedFiles()
         self._write_lock = threading.Lock()
         self._guard = threading.Lock()
         self._answers: dict[Any, queue.Queue[dict[str, Any]]] = {}
@@ -9074,7 +9079,7 @@ class _WorkerHost:
         fields = {"request": request, "cache": cache, "partials": partials, "written": written}
         answer = self.ask(job.cancel.id, {"ask": "download", **fields})
         self._raise_for(answer)
-        _remember_notes(answer)
+        self.listed_files.remember(answer)
 
     def loaded_entries(self) -> list[Any]:
         """The host's models, this worker's among them, for a message."""
@@ -9321,7 +9326,7 @@ def _worker_run(
     request = requests[rid]
     whost._local.rid = rid
     try:
-        _remember_notes(message)
+        whost.listed_files.remember(message)
         asked = dict(message.get("request") or {})
         if "besides" in message:
             whost.besides = list(message.get("besides") or [])
@@ -9848,7 +9853,7 @@ class _Worker:
             answers: queue.Queue[dict[str, Any]] = queue.Queue()
             self._calls[wid] = answers
         try:
-            self._write({"id": wid, "op": op, **_notes_unwritten(), **(fields or {})})
+            self._write({"id": wid, "op": op, **self.host.listed_files.said(), **(fields or {})})
             deadline = None if timeout is None else time.monotonic() + timeout
             cancelled_at: float | None = None
             killed = False
@@ -10226,32 +10231,29 @@ class WorkerEngine(Engine):
         placed by hand, and fetched where they are not here and the request
         may. None of the engine's code is run and none of its packages is
         needed, so no worker is started: the download process does it."""
-        store, model = _listed_files(), str(request.get("model") or "")
-        cache = store.cache_root(os.environ)
-        _remember_notes(request)
+        listed_files = job.host.listed_files
+        listed_files.remember(request)
+        partials = listed_files.partials()
+        asked = _listed_request(self.name, request, files)
         try:
-            listed = store.Listed(self.name, model, files, cache)
-            asked = _listed_request(self.name, request, files)
-            found = listed.look()
-            partials = _listed_partials()
-            if found["bytesUnchecked"]:
-                _run_download({**asked, **_check_asked(listed, found)}, job, partials, "")
-                found = listed.look()
-            fetched = bool(request.get("download")) and not found["here"]
-            if fetched:
-                _run_download(asked, job, partials, "")
-                found = listed.look()
-        except store.Refused as exc:
+            listed = listed_files.of(self.name, str(request.get("model") or ""), files)
+            found, fetched = listed_files.brought(
+                listed,
+                bool(request.get("download")),
+                lambda more: _run_download({**asked, **more}, job, partials, ""),
+                checks_all=True,
+            )
+        except listed_files.store.Refused as exc:
             raise HostError(exc.code, exc.message) from None
         if not found["here"]:
             return {
-                "cached": False, "reason": listed_missing(found), "cache": cache,
-                **_notes_unwritten(),
+                "cached": False, "reason": listed_missing(found), "cache": listed.cache,
+                **listed_files.said(),
             }  # fmt: skip
         return {
             "cached": True, "path": listed.where(), "files": found["filesTotal"],
-            "bytes": found["bytesTotal"], "downloaded": fetched, "cache": cache,
-            **_notes_unwritten(),
+            "bytes": found["bytesTotal"], "downloaded": fetched, "cache": listed.cache,
+            **listed_files.said(),
         }  # fmt: skip
 
     def hub(self, op: str, request: dict[str, Any], job: Job) -> dict[str, Any]:
@@ -10890,7 +10892,7 @@ class FolderEngine(Engine):
         if os.path.isabs(asked["model"]):
             asked["folder"] = asked["model"]
         elif files:
-            asked["folder"] = _listed_folder(
+            asked["folder"] = job._host.listed_files.folder(
                 self.name, asked["model"], files, job.cancelled, may_fetch, download
             )
 
@@ -10941,7 +10943,7 @@ class FolderEngine(Engine):
         def download(more: dict[str, Any]) -> None:
             files = self.about["files"]
             wanted = {**_listed_request(self.name, request, files), **more}
-            host.download(wanted, job, *_listed_partials(), "")
+            host.download(wanted, job, *host.listed_files.partials(), "")
 
         self._find(asked, door, bool(request.get("download")), download)
         if not self._started and callable(getattr(self._module, "start", None)):
@@ -11127,18 +11129,103 @@ def _lora_asked(lora: dict[str, Any]) -> dict[str, Any]:
     return {to: lora[key] for key, to in names.items() if key in lora}
 
 
-def _listed_files() -> Any:
-    """wfpy's store of the files an engine lists, ``_listed_files.py`` beside
-    this file, loaded by its path: a host's Python has no wfpy."""
-    name = "wfpy_listed_files"
-    if name not in sys.modules:
+class _ListedFiles:
+    """wfpy's store of the files an engine lists, as one process of a run has
+    it: ``_listed_files.py`` beside this file, loaded by its path since a host's
+    Python has no wfpy, and what is known of files whose note no folder takes
+    (a cache mounted read-only, and a home that cannot be written either).
+
+    The host has one, and each worker, made with it, before any thread that
+    asks for it; the download process makes its own. No module holds any of
+    it, so two loads that start together have the one store and the one set of
+    notes, whichever is first. Another process is told of the notes in the
+    field ``unwritten`` of a message (`said`), and takes them (`remember`)."""
+
+    def __init__(self) -> None:
         file = os.path.join(os.path.dirname(os.path.realpath(__file__)), "_listed_files.py")
-        spec = importlib.util.spec_from_file_location(name, file)
+        spec = importlib.util.spec_from_file_location("wfpy_listed_files", file)
         assert spec is not None and spec.loader is not None
-        module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
-        sys.modules[name] = module
-    return sys.modules[name]
+        self.store: Any = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.store)
+        self._unwritten: dict[str, Any] = {}
+
+    def of(self, engine: str, model: str, files: dict[str, Any], cache: str = "") -> Any:
+        """The model's files in ``cache``, or in this process's own."""
+        cache = cache or self.store.cache_root(os.environ)
+        return self.store.Listed(engine, model, files, cache, os.environ, self._unwritten)
+
+    def said(self) -> dict[str, Any]:
+        """The notes as a field of a message; none where there is nothing."""
+        notes = dict(self._unwritten)
+        return {"unwritten": notes} if notes else {}
+
+    def remember(self, message: dict[str, Any]) -> None:
+        """Take what another process says of them (`said`)."""
+        self._unwritten.update(message.get("unwritten") or {})
+
+    def partials(self) -> PartialFiles:
+        """Where the unfinished files of a listed fetch are, and the only ones a
+        kill of it removes: those that no later fetch goes on from."""
+        return PartialFiles(self.store.cache_root(os.environ), "*" + self.store.OWN_SUFFIX)
+
+    def brought(
+        self, listed: Any, may_fetch: bool, download: Callable[[dict[str, Any]], None],
+        checks_all: bool = False,
+    ) -> tuple[dict[str, Any], bool]:  # fmt: skip
+        """A look at the files once ``download``, which asks the host's download
+        process, has read those placed by hand (``check``) and, where it may,
+        fetched those that are not here; and whether it fetched. Files of which
+        some are missing, and stay so, are read with ``checks_all`` alone.
+
+        A file with no note is one to read, whatever became of its note: it is
+        read again, `CHECKS_AT_MOST` times in all, and never said to be missing
+        or changed for want of one."""
+        found, checks, fetched = listed.look(), 0, False
+        while not found["here"]:
+            missing = bool(found["missing"])
+            to_read = found["bytesUnchecked"] and (may_fetch or checks_all or not missing)
+            if to_read and checks < CHECKS_AT_MOST:
+                checks += 1
+                download(_check_asked(listed, found))
+            elif missing and may_fetch and not fetched:
+                fetched = True
+                download({})
+            elif missing:
+                break
+            else:
+                raise HostError("failed", _not_confirmed(found, listed.cache))
+            found = listed.look()
+        return found, fetched
+
+    def folder(
+        self,
+        engine: str,
+        model: str,
+        files: dict[str, Any],
+        cancelled: Callable[[], bool],
+        may_fetch: bool,
+        download: Callable[[dict[str, Any]], None] | None,
+    ) -> str:
+        """The folder of a model whose files the engine lists, every one of them
+        in it and held to its hash (`brought`). Without a fetch, a refusal says
+        which are not here. An estimate gives no ``download``: it reads no file
+        for its hash, and has no folder until the load has."""
+        try:
+            listed = self.of(engine, model, files)
+            if download is not None:
+                found, _ = self.brought(listed, may_fetch, download)
+            else:
+                found = listed.look()
+                if found["bytesUnchecked"] and not found["missing"]:
+                    raise HostError("not-cached", "its files are checked as it loads")
+            if not found["here"]:
+                raise HostError("not-cached", listed_missing(found))
+            made: str = listed.make_folder(cancelled=cancelled)
+            return made
+        except self.store.Cancelled:
+            raise Cancelled() from None
+        except self.store.Refused as exc:
+            raise HostError(exc.code, exc.message) from None
 
 
 def _listed_request(
@@ -11176,62 +11263,16 @@ def _remove_links() -> None:
         shutil.rmtree(folder, ignore_errors=True)
 
 
-def _notes_unwritten() -> dict[str, Any]:
-    """What this process knows of listed files and could write nowhere (a cache
-    mounted read-only, and a home that is too), as the field ``unwritten`` of a
-    message to another process of the run; no field where there is nothing."""
-    store = sys.modules.get("wfpy_listed_files")
-    notes = store.unwritten() if store is not None else {}
-    return {"unwritten": notes} if notes else {}
-
-
-def _remember_notes(message: dict[str, Any]) -> None:
-    """Take what another process says of them (`_notes_unwritten`)."""
-    if message.get("unwritten"):
-        _listed_files().remember(message["unwritten"])
-
-
-def _listed_partials() -> PartialFiles:
-    """Where the unfinished files of a listed fetch are, and the only ones a
-    kill of it removes: those that no later fetch goes on from."""
-    store = _listed_files()
-    return PartialFiles(store.cache_root(os.environ), "*" + store.OWN_SUFFIX)
-
-
-def _listed_folder(
-    engine: str,
-    model: str,
-    files: dict[str, Any],
-    cancelled: Callable[[], bool],
-    may_fetch: bool,
-    download: Callable[[dict[str, Any]], None] | None,
-) -> str:
-    """The folder of a model whose files the engine lists, every one of them
-    in it and held to its hash. ``download`` asks the host's download process:
-    to read those placed by hand (``check``), whatever this load may fetch, and
-    to fetch those that are not here where it may. Without that, a refusal
-    says which they are. An estimate gives no ``download``: it reads no file
-    for its hash, and has no folder until the load has."""
-    store = _listed_files()
-    try:
-        listed = store.Listed(engine, model, files, store.cache_root(os.environ))
-        found = listed.look()
-        if found["bytesUnchecked"] and download and (may_fetch or not found["missing"]):
-            download(_check_asked(listed, found))
-            found = listed.look()
-        if not found["here"] and may_fetch and download:
-            download({})
-            found = listed.look()
-        if found["here"]:
-            made: str = listed.make_folder(cancelled=cancelled)
-            return made
-    except store.Cancelled:
-        raise Cancelled() from None
-    except store.Refused as exc:
-        raise HostError(exc.code, exc.message) from None
-    if download is None and found["bytesUnchecked"] and not found["missing"]:
-        raise HostError("not-cached", "its files are checked as it loads")
-    raise HostError("not-cached", listed_missing(found))
+def _not_confirmed(found: dict[str, Any], cache: str) -> str:
+    """What is said of files that were read `CHECKS_AT_MOST` times and have no
+    note that fits them all the same."""
+    names = [str(name) for name in found["unchecked"]]
+    return (
+        f"wfpy could not confirm {len(names)} of its {found['filesTotal']} files "
+        f"({', '.join(names[:3])}). It checked them {CHECKS_AT_MOST} times, and each time the "
+        f"result was lost, or the file was touched after. Try again when no other program is "
+        f"working in {cache}"
+    )
 
 
 def listed_missing(found: dict[str, Any]) -> str:
@@ -11240,27 +11281,30 @@ def listed_missing(found: dict[str, Any]) -> str:
     closed = str(found["closed"])
     if closed and os.path.isdir(closed):
         return f"you may not open the folder {closed}, so wfpy cannot see the model's files"
-    wrong = {str(file["name"]): str(file["path"]) for file in found["wrong"]}
+    wrong = [str(file["name"]) for file in found["wrong"]]
     gone = [str(name) for name in found["missing"] if name not in wrong]
     total, said = found["filesTotal"], []
     for names, one, more in (
         (gone, "is missing", "are missing"),
-        (list(wrong), "is not the right one", "are not the right ones"),
+        (wrong, "is not the right one", "are not the right ones"),
     ):
         if names:
             shown = ", ".join(names[:3]) + (f" and {len(names) - 3} more" if names[3:] else "")
             count = f"{len(names)} of its {total} files"
             said.append(f"{count} {one if len(names) == 1 else more} ({shown})")
-    if not said:
-        # A look after a check, which had read every file of these.
-        return f"files changed as wfpy checked them ({', '.join(found['unchecked'][:3])})"
     size = size_said(found["bytesTotal"] - found["bytesHave"] - found["bytesUnchecked"])
     if found["unchecked"]:
         size += f", and {size_said(found['bytesUnchecked'])} of files placed by hand are not "
         size += "checked yet"
     where = "".join(
-        f". The file {path} is not {name}: the engine lists other content for it"
-        for name, path in list(wrong.items())[:3]
+        f". The file {file['path']} is not {file['name']}: the engine lists other content for it"
+        + (
+            f". If you have put the right file there since, remove {file['note']} and wfpy checks "
+            "the file again"
+            if file["note"]
+            else ""
+        )
+        for file in found["wrong"][:3]
     )
     lead = ""
     if closed:
@@ -11440,6 +11484,7 @@ ENGINES: dict[str, Engine] = {name: WorkerEngine(name) for name in LIBRARY_ENGIN
 class Host:
     def __init__(self, out: IO[str]) -> None:
         self._out = out
+        self.listed_files = _ListedFiles()
         self._write_lock = threading.Lock()
         self._guard = threading.Lock()
         self._loaded: dict[str, Loaded] = {}
@@ -11686,7 +11731,7 @@ class Host:
                     )
                 finally:
                     job.download_s += time.monotonic() - began
-                return {"ok": True, **_notes_unwritten()}
+                return {"ok": True, **self.listed_files.said()}
             raise HostError("bad-request", f"no ask {kind!r}")
         except Cancelled:
             return {"ok": False, "code": "cancelled"}

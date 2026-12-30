@@ -1724,6 +1724,10 @@ class HostRegistry:
     use them. A host that ends leaves it (``ModelHost._finish``)."""
 
     def __init__(self) -> None:
+        #: What its hosts found of files placed by hand and could write in no
+        #: folder: wfpy's own looks at them read it, and the next host is told
+        #: (`_generation_runtime._store_of`, `_listed_pull`).
+        self.unwritten: dict[str, Any] = {}
         self._guard = _Guard()
         #: One start at a time per table, each bounded by HELLO_TIMEOUT_S; not
         #: under the guard, which a host that ends takes to leave the registry.

@@ -123,13 +123,24 @@ changes from one machine to another and at each mount. The cache is the
 person's own: wfpy believes a note that is written there by hand, as it
 believes its own.
 
+A disk image can give two files the same size, times and inode, where it was
+built with fixed times (a squashfs image keeps no time of the last change). If
+such an image takes the place of another at one path, wfpy takes the notes of
+the first for the second: a file that is wrong now is used, or one that was put
+right is still called wrong. To have the files read again, remove their
+`.checked` notes. The line that calls a file wrong names its note.
+
 Of several wfpy that start together one reads a file, and the others wait for
 its note (`waiting`). The lock is the system's: it ends with the process that
 holds it, killed or not.
 
 A file that is not the listed one is in `restarted` with the reason, is never
 used and is left where it is: the model is `not-cached`, and `reason` names the
-file and its path. A pull downloads the right one in its place.
+file and its path, and the note to remove for wfpy to check it again. A pull
+downloads the right one in its place.
+
+A file whose note is not there after its check is read again, three times in
+all. Then the load fails, and says that the file could not be confirmed.
 
 With `--json-lines` a check has its `start` and its `progress` lines, and a
 download that follows it has no second `start`. `end` says `downloaded` false
@@ -153,8 +164,12 @@ check's first line says where, and its events have `notesIn`:
 hum: checking 10.7 GB of files placed by hand, in /team/models/files. wfpy cannot write in that folder, so it keeps its notes in /home/me/.cache/wfpy/stores/models-1f0a2b3c/files
 ```
 
-A model's folder of links is made beside those notes where the cache has none.
-A note is under 200 bytes, a link is a link, and no file is copied there.
+A model's folder of links is made beside those notes where the cache has none
+and refuses one, whatever its error: a disk that is full, or one that has no
+word for "read-only", as some disks of FUSE. A note is under 200 bytes, a link
+is a link, and no file is copied there. Each link leads to the name the file has
+in the cache, so where that path is itself a link, to another disk on each of
+two machines with one home, both use the one folder.
 
 Where that folder cannot be written either, the events have `notKept`, and the
 line ends "wfpy can write neither in that folder nor in your own cache folder,
@@ -164,7 +179,7 @@ files. The links are made in a temporary folder of the model's host,
 that takes it, for this person alone. The run says so once:
 
 ```text
-[wfpy][agent] hum: wfpy can write neither in the folder of the model's files nor in your own cache folder, so it made its links to them in /tmp/wfpy-links-52c1f0a2b3c4d5e6. It removes them when it ends
+[wfpy][agent] hum: the links to the model's files are in /tmp/wfpy-links-52c1f0a2b3c4d5e6 for this run, because wfpy can make them neither beside the files nor in your own cache folder. It removes them when it ends
 ```
 
 The host removes that folder as it ends, also when its wfpy was killed; wfpy
@@ -182,7 +197,8 @@ model that misses a file is refused before a byte is asked for, by a pull, by a
 run before it starts, whatever lets it download, and by `needed` and `list
 --check`, with what to do in `fix`. They then name no `wfpy models pull` and no
 `--discard`, which would fail there. `reason` begins with what stands in the way:
-a cache that is not there, or a folder or a file that the person may not open.
+a cache that is not there (a link to a disk that is not connected is said with
+where it leads), or a folder or a file that the person may not open.
 
 A model's folder is used only while each link in it leads to the file that the
 cache's name leads to now (the same disk and inode). Where a cache's file is a
