@@ -672,8 +672,9 @@ at 0 and at 1 alike. A Ctrl-C ends the command as it ends `list --check`.
   longest sound the model's configs say it makes (`longest_sound`), and
   `links` where the files an engine lists are here and no place takes the
   model's folder of links (A cache that cannot be written, above). The
-  packages are the host's interpreter's to say, so a model of such a class
-  is asked of its host even where its note holds. Read from the model's folder on this
+  packages are the host's interpreter's to say, and the note of a model of
+  such a class rests on their files too: it holds while they are there.
+  Read from the model's folder on this
   machine or in the cache (its note's folder with the standard library;
   where the answer needs the library, a CogVideoX class, in the model's own
   process), and, for a model not in the cache, from the hub's configs as

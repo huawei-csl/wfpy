@@ -1516,10 +1516,13 @@ def test_a_model_not_in_the_cache_is_said_in_wfpys_words_on_every_path(
     folder = tmp_path / "hf" / "hub" / "models--org--absent"
     said_so = f"the cache has no folder of it ({folder})"
     reasons = []
+    of_a_lora = f"the cache has no folder of it ({folder.with_name('models--org--style')})"
     for sizes in ((), ("--sizes",)):
         status, said, err = _needed(monkeypatch, capsys, source, "--json", *sizes)
         assert status == 1, err
-        reasons.append({r["name"]: r for r in said["needed"]}["absent"]["reason"])
+        rows = {r["name"]: r for r in said["needed"]}
+        reasons.append(rows["absent"]["reason"])
+        assert rows["style"]["reason"] == of_a_lora
         status, text, err = _needed(monkeypatch, capsys, source, *sizes)
         assert status == 1 and said_so in text, text
         for words in ("local_files_only", "outgoing traffic", "Cannot find"):

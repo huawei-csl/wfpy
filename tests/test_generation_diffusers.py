@@ -6217,8 +6217,11 @@ def test_a_video_agent_on_an_image_model_is_told_so(tmp_path: Path, stub_python:
 
     source = _project(tmp_path, stub_python, _folder_model(tmp_path))
     # The run's check and the load, by one rule.
-    with pytest.raises(SettingRefused, match="This model makes pictures, and the outputs of 'c'"):
+    said = "This model makes pictures, and the outputs of 'c'"
+    with pytest.raises(SettingRefused, match=said) as refused:
         _run(flow, tmp_path, source)
+    # By the name of its table, not its folder's.
+    assert "Detail: m: StableDiffusionXLPipeline makes images" in str(refused.value)
     folder = tmp_path / "models" / "m"
     with _stub_host(tmp_path, stub_python) as host, pytest.raises(ModelHostError) as err:
         host.request(_load(folder, kind="video"), timeout=60)
@@ -7312,8 +7315,8 @@ def test_models_list_check_says_where_a_lora_is_in_plain_words(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """A hub id not in the cache is "not in the cache", without the hub's
-    words of an offline look; one whose cache holds another revision says
+    """A hub id not in the cache is "not in the cache", in the words said of a
+    model, never the hub's of an offline look; one whose cache holds another revision says
     which; a folder or file read where it is is found or not, its file
     chosen as a run chooses it."""
     _publish_lora(tmp_path, "org/style")
@@ -7336,7 +7339,11 @@ def test_models_list_check_says_where_a_lora_is_in_plain_words(
     monkeypatch.chdir(Path(source).parent)
     assert _cli(monkeypatch, "models", "list", "--check", "--json") == 1
     rows = {row["name"]: row for row in json.loads(capsys.readouterr().out)["loras"]}
-    assert (rows["style"]["state"], rows["style"]["reason"]) == ("not-cached", "")
+    absent = tmp_path / "hf" / "hub" / "models--org--style"
+    assert (rows["style"]["state"], rows["style"]["reason"]) == (
+        "not-cached",
+        f"the cache has no folder of it ({absent})",
+    )
     assert _cli(monkeypatch, "models", "pull", "style") == 0
     capsys.readouterr()
     assert _cli(monkeypatch, "models", "list", "--check") == 1
@@ -8109,7 +8116,9 @@ def test_list_check_reads_what_a_load_refuses_with_no_process_of_a_model(
     assert all(rows[n]["ready"] for n in rows), rows
     assert "refusedAtLoad" not in rows["vega"] and "refusedAtLoad" not in rows["cog"]
     for name in ("wan", "folder"):
-        assert rows[name]["refusedAtLoad"]["image-to-video"].endswith(CANNOT_TAKE["t2v"])
+        # By the name of its table, not its repository's nor its folder's.
+        said = rows[name]["refusedAtLoad"]["image-to-video"]
+        assert said.startswith(f"{name}: ") and said.endswith(CANNOT_TAKE["t2v"])
     assert rows["folder"]["reason"] == "a folder, loaded where it is"
     assert _cli(monkeypatch, "models", "list", "--check") == 0
     out = capsys.readouterr().out
@@ -8448,7 +8457,8 @@ def test_models_needed_says_the_runs_answer_with_sizes_and_unread_without(
     sized = json.loads(capsys.readouterr().out)
     (row,) = sized["needed"]
     assert sized["startsRun"] is False and sized["refused"] == ["wan"]
-    assert row["refusedAtLoad"]["image-to-video"].endswith(CANNOT_TAKE["t2v"])
+    said = row["refusedAtLoad"]["image-to-video"]
+    assert said.startswith("wan: ") and said.endswith(CANNOT_TAKE["t2v"])
     assert _cli(monkeypatch, "models", "needed", source, "--json") == 0
     plain = json.loads(capsys.readouterr().out)
     (row,) = plain["needed"]
