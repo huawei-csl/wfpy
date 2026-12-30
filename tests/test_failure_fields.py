@@ -2,8 +2,8 @@
 
 An editor offers what mends a failure from its fields, and shows its line. The
 two are made of one object, and each row here holds one to the other: what a
-field says is in the line, with one exception, the variable that holds a
-token, which the line names and no field does.
+field says, its part of the line says, word for word, and a secret is masked
+in both. The rows of the end hold it for every failure this file drives.
 
 `test_failure_lines.py` has the lines. The rows that need a stand-in of the
 hub or a server of files are beside those: `test_generation_diffusers.py`,
@@ -16,6 +16,8 @@ import ast
 import json
 import os
 import re
+import shlex
+import subprocess
 import sys
 import threading
 import time
@@ -29,6 +31,7 @@ from test_failure_lines import (
     ENGINE_TOML,
     HOST,
     LABEL,
+    SEEN,
     _command,
     _missing,
     _no_connectors_of_this_machine,
@@ -53,25 +56,32 @@ PYTHON = {"path": sys.executable, "version": ".".join(map(str, sys.version_info[
 
 
 def _pip(*packages: str) -> str:
-    return f"{sys.executable} -m pip install {' '.join(packages)}"
+    return shlex.join([sys.executable, "-m", "pip", "install", *packages])
 
 
-def held_to_its_line(fields: dict[str, Any], line: str) -> None:
-    """What the fields say is what the line says."""
+def held_to_its_line(fields: dict[str, Any], line: str, which: bool = True) -> None:
+    """What the fields say is what the line says, a mask included. ``which``:
+    the line says behind the reason what it was, as it does but where wfpy
+    refuses an input or a setting."""
     said = " ".join(line.split())
     for name in ("reason", "fix", "detail"):
         for each in str(fields.get(name) or "").splitlines():
             assert " ".join(each.split()) in said, (name, each, line)
     for name in ("page", "address", "file"):
         assert str(fields.get(name) or "") in said, (name, line)
-    if "store" not in fields:  # wfpy's own sentence of a model that is not here
-        which = f"engine '{fields['engine']}' with the model '{fields['model']['name']}'"
-        assert which in said and f"on the host '{fields['host']}'" in said
+    if "store" in fields:  # wfpy's own sentence of a model that is not here
+        which = False
+    assert (" This was the engine '" in said) is which
+    if which:
+        model = f"engine '{fields['engine']}' with the model '{fields['model']['name']}'"
+        assert model in said and f"on the host '{fields['host']}'" in said
     assert fields.get("lora", {}).get("name", "") in said
     assert all(package in said for package in fields.get("packages", []))
     if "command" in fields and fields["command"] not in said:
         # The line says what to install and for which Python; the field, how.
-        assert fields["command"] == _pip(*fields["packages"])
+        assert shlex.split(fields["command"]) == [
+            sys.executable, "-m", "pip", "install", *fields["packages"]
+        ]  # fmt: skip
 
 
 # ── A run: its record and its firing ──────────────────────────────────────
@@ -146,8 +156,6 @@ def test_what_an_engine_lacks_is_said_from_its_models_process(tmp_path: Path, mi
 
 
 def _run_again(command: list[str], tmp_path: Path) -> tuple[str, dict[str, Any]]:
-    import subprocess
-
     project = tmp_path / "project"
     done = subprocess.run(command, capture_output=True, text=True, cwd=project, timeout=120)
     assert done.returncode == 1, done.stderr
@@ -236,6 +244,11 @@ def _broken(folder: Path) -> Any:
     driver._import_classes(Library(), {}, "WanPipeline", LABEL, "default")
 
 
+def _needs_torchsde(_: Path) -> Any:
+    index = {"scheduler": ["d", "DPMSolverSDEScheduler"]}
+    driver._check_packages(HOST, {}, "StableAudioPipeline", LABEL, index)
+
+
 SOUNDS = [{"path": "a.mp3"}]
 #: To install the package again would mend nothing.
 NO_FFMPEG = "the package imageio-ffmpeg is installed there, and gives no ffmpeg."
@@ -288,8 +301,7 @@ NO_FFMPEG = "the package imageio-ffmpeg is installed there, and gives no ffmpeg.
          {"case": "does-not-import", "packages": None, "command": None},
          "this model cannot load on model host 'default': the library could not import its code.",
          "A Python package of that host may be broken; reinstall it."),
-        (lambda _: driver._check_packages(HOST, {}, "StableAudioPipeline", LABEL,
-                                          {"scheduler": ["d", "DPMSolverSDEScheduler"]}), (),
+        (_needs_torchsde, (),
          {"case": "package", "packages": ["torchsde"], "command": _pip("torchsde")},
          "model host 'default' is missing the Python package 'torchsde', which this model needs.",
          f"Install it with: {_pip('torchsde')}"),
@@ -341,19 +353,21 @@ def _failed(exc: Exception, **more: Any) -> Exception:
 
 @pytest.mark.parametrize("token", [None, "THE_HUB"])
 @pytest.mark.parametrize("request_", [{"name": "vega"}, {"kind": "lora", "name": "ink"}])
-def test_a_page_to_open_is_a_field_and_a_tokens_variable_is_not(
+def test_a_page_to_open_is_a_field_and_a_tokens_variable_is_named_in_what_to_do(
     tmp_path: Path, token: str | None, request_: dict[str, Any]
 ) -> None:
-    """The line says which variable holds the token the hub refused, and an
-    example of one where there is none: the fields name neither."""
+    """Which variable holds the token the hub refused, and what to set where
+    there is none: in the fields as in the line."""
     fields, line = _through(_gated(token, **request_), tmp_path)
     page = "https://huggingface.co/org/m"
     assert (fields["code"], fields["page"]) == ("no-access", page)
     assert (token or "HF_TOKEN") in line
     assert fields["detail"] == "403: ask for access"
-    assert not [v for v in ("THE_HUB", "HF_TOKEN") if v in json.dumps(fields)], fields
+    held_to_its_line(fields, line)
     if token:
-        assert fields["reason"].startswith("The hub refused the token for the model org/m. The ")
+        assert fields["reason"].startswith(
+            "The hub refused the token in THE_HUB for the model org/m. The "
+        )
         assert fields["fix"] == (
             f"Open {page} while signed in as that account, and accept the licence. Then try again."
         )
@@ -363,11 +377,12 @@ def test_a_page_to_open_is_a_field_and_a_tokens_variable_is_not(
         assert fields["fix"] == (
             f"Open {page} while signed in, and accept the licence. Then make a read token at "
             "https://huggingface.co/settings/tokens, put it in a variable of the host's "
-            f"environment, and name that variable in {table} with token_env."
+            "environment (HF_TOKEN, for example), and name that variable in "
+            f'{table}: token_env = "HF_TOKEN".'
         )
 
 
-def test_a_variable_that_is_not_set_is_named_by_the_line_alone(tmp_path: Path) -> None:
+def test_a_variable_that_is_not_set_is_named(tmp_path: Path) -> None:
     def ask(_: Path) -> Any:
         driver._run_download({"model": "org/m", "tokenEnv": "THE_HUB"}, job, "*.part", "")
 
@@ -376,8 +391,9 @@ def test_a_variable_that_is_not_set_is_named_by_the_line_alone(tmp_path: Path) -
     assert line.startswith("painter: token_env names THE_HUB, which is not set in the environment")
     assert fields["code"] == "download-failed"
     assert fields["reason"] == (
-        "the variable that token_env names is not set in the environment of host 'default'"
+        "token_env names THE_HUB, which is not set in the environment of host 'default'"
     )
+    held_to_its_line(fields, line)
     assert fields["fix"] == "set it, or remove token_env if org/m needs no token"
 
 
@@ -452,8 +468,9 @@ def test_the_document_has_each_field_and_each_case() -> None:
     }  # fmt: skip
     said = {name: set(re.findall(r"`([^`]+)`", " ".join(rows))) for name, rows in column.items()}
     whole = _failure_fields.FailedGeneration(
-        "a", "b", "e", {}, "h", "c", {}, dict.fromkeys(_failure_fields._SENTENCES, "x"), "d"
-    )
+        instance="a", said="b, c, d", engine="e", model={"name": "m"}, host="h", code="c",
+        lora={"name": "l"}, parts={"fix": "c", "detail": "d"}, engine_code="x",
+    )  # fmt: skip
     assert said["fields"] == {*whole.fields(), "command"}
     of_a_model_not_here = {"pull", "store"}
     known = {*_failure_fields._WHOLE, "packages", "python", *of_a_model_not_here}
@@ -472,15 +489,14 @@ def test_the_document_has_each_field_and_each_case() -> None:
 # ── What no field holds ───────────────────────────────────────────────────
 
 
-def test_a_secret_and_the_name_of_its_variable_are_in_no_field(
+def test_a_secret_is_masked_in_a_field_as_in_the_line_and_its_variable_is_named(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The line has the variable's name in the secret's place."""
     monkeypatch.setenv("MOON_TOKEN", "tok-1234567890abcdef")
     prompt = "no-access|It refused tok-1234567890abcdef, of MOON_TOKEN."
     said, error = _run(tmp_path, "mine", prompt)
     assert "It refused <MOON_TOKEN>, of MOON_TOKEN." in said
-    assert error["reason"] == "It refused ..., of ...."
+    assert error["reason"] == "It refused <MOON_TOKEN>, of MOON_TOKEN."
     (firing,) = error["firingsFailedOrStopped"]
     assert firing["reason"] == error["reason"] and "tok-123" not in json.dumps(error)
 
@@ -495,18 +511,24 @@ def test_a_secret_in_what_the_host_worded_is_in_no_field(
     code.write_text('raise RuntimeError("no luck with tok-1234567890abcdef")\n')
     said, error = _run_again(command, tmp_path)
     assert "no luck with <MOON_TOKEN>" in said
-    assert "no luck with ..." in error["detail"] and "tok-123" not in json.dumps(error)
+    assert "no luck with <MOON_TOKEN>" in error["detail"] and "tok-123" not in json.dumps(error)
 
 
-def test_a_variable_a_table_names_is_in_no_field_whatever_it_is_called() -> None:
-    message = "token_env names THE_HUB, or INKS, or NPM_TOKEN; the token of MY_CARD is a KEY"
-    fields = fields_of(_failed(ModelHostError("download-failed", message)))
-    assert fields["reason"] == (
-        "token_env names ..., or ..., or ...; the token of MY_CARD is a KEY"
-    )
-    # A mask names its variable, in small letters too; `<card>` is no mask.
-    fields = fields_of(_failed(ModelHostError("failed", "it sent <moon_token> to <card>")))
-    assert fields["reason"] == "it sent ... to <card>"
+@pytest.mark.parametrize(
+    "said",
+    [
+        "Set MAX_TOKENS lower, or the KEY_FRAMES higher.",
+        'token_env names NPM_TOKEN; write token_env = "THE_HUB" in [models.vega].',
+        "it sent <moon_token> to <card>, and API_KEY is ...",
+    ],
+)
+def test_a_field_leaves_no_word_of_its_line_out(said: str) -> None:
+    """A name in capitals may be a variable's, a setting's or an option's: the
+    person needs it to act, and a value alone is masked."""
+    failed = _failed(ModelHostError("failed", said, parts={"fix": said, "detail": said}))
+    fields = fields_of(failed)
+    assert [fields[name] for name in ("reason", "fix", "detail")] == [said] * 3
+    held_to_its_line(fields, str(failed))
 
 
 def test_each_text_has_a_bound_and_a_command_is_whole_or_left_out() -> None:
@@ -535,18 +557,157 @@ def test_what_another_interpreter_said_is_held_to_its_types() -> None:
 
 def test_a_part_is_said_by_the_line_and_by_its_field_alone() -> None:
     said = InParts(
-        ("", "host 'x': "), ("reason", "no "), ("reason", "MY_KEY", "key"), ("reason", " here."),
+        ("", "host 'x': "), ("reason", "no "), ("reason", "MY_KEY"), ("reason", " here."),
         ("fix", "\n  one"), ("", "      "), ("fix", " way\n  two"), case="k", packages=None,
     )  # fmt: skip
     assert str(said) == "host 'x': no MY_KEY here.\n  one       way\n  two"
-    assert said.fields() == {"reason": "no key here.", "fix": "one way\ntwo", "case": "k"}
+    assert said.fields() == {"reason": "no MY_KEY here.", "fix": "one way\ntwo", "case": "k"}
     assert str(said.after("who: ")).startswith("who: host 'x'")
     assert said.after("who: ").with_detail("d").fields() == {**said.fields(), "detail": "d"}
 
 
 @pytest.mark.skipif(os.name != "posix", reason="the shell's words")
-def test_the_line_that_installs_is_words_of_a_shell(monkeypatch: pytest.MonkeyPatch) -> None:
-    import shlex
+@pytest.mark.parametrize("folder", ["a folder", "python (3.12)", "it's; here"])
+@pytest.mark.parametrize("case", ["sound-writer", "video-writer", "lora", "tokenizer", "package"])
+def test_the_command_that_installs_is_words_of_a_shell(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, folder: str, case: str
+) -> None:
+    """Whatever the interpreter's path holds, a shell runs the command as it
+    is written: this one starts that interpreter, which says what it got."""
+    python = tmp_path / folder / "python"
+    python.parent.mkdir()
+    python.write_text('#!/bin/sh\nprintf "%s|" "$0" "$@"\n')
+    python.chmod(0o755)
+    monkeypatch.setattr(driver, "_found", lambda module: False)
+    monkeypatch.setitem(sys.modules, "imageio_ffmpeg", None)
+    find = driver.importlib.util.find_spec
+    monkeypatch.setattr(
+        driver.importlib.util, "find_spec", lambda name: None if name == "peft" else find(name)
+    )
+    monkeypatch.setattr(sys, "executable", str(python))
+    asks: dict[str, tuple[Callable[[Path], Any], list[str]]] = {
+        "sound-writer": (lambda _: driver._check_sound_writer(HOST, SOUNDS), ["imageio-ffmpeg"]),
+        "video-writer": (lambda _: driver._check_mp4_writer(HOST), ["imageio", "imageio-ffmpeg"]),
+        "lora": (_peft, ["peft"]),
+        "tokenizer": (_tokenizer, ["sentencepiece", "protobuf"]),
+        "package": (_needs_torchsde, ["torchsde"]),
+    }
+    ask, packages = asks[case]
+    fields, line = _through(ask, tmp_path)
+    assert (fields["case"], fields["packages"]) == (case, packages)
+    argv = [str(python), "-m", "pip", "install", *packages]
+    assert shlex.split(fields["command"]) == argv
+    ran = subprocess.run(["sh", "-c", fields["command"]], capture_output=True, text=True)
+    assert (ran.returncode, ran.stdout) == (0, "|".join(argv) + "|"), ran.stderr
+    held_to_its_line(fields, line)
+    # The path of the interpreter stands behind what is wrong.
+    assert str(python) not in line[:SEEN]
+
+
+# ── What wfpy itself refuses in a generation's firing ─────────────────────
+
+
+_OWN: dict[str, tuple[str, str, dict[str, Any], str]] = {
+    # what goes wrong: (the tables, the options, the fields beside, the reason)
+    "no file": ("", "", {"code": "bad-input", "host": "default"},
+                "the file of the image input 'Photo' does not exist: "),
+    "a folder": ("", "", {"code": "bad-input", "host": "default"},
+                 "the image input 'Photo' was given a folder, not a file: "),
+    "no text": ("", "", {"code": "bad-input", "host": "default"},
+                "input 'Notes' is a text input of the prompt, and its file is binary"),
+    "a host of no table": ('host = "gpu2"', "", {"host": "gpu2"},
+                           "[models.mine] runs on host 'gpu2', which no [hosts.*] table declares"),
+    "a LoRA of no table": ("", "'loras': {'ink': 1.0}",
+                           {"code": "bad-options", "lora": {"name": "ink", "id": "ink"}},
+                           "options['loras'] names 'ink', which is no [loras.*] table"),
+    "a LoRA of another kind": (
+        "", "'loras': {'LORA': 1.0}", {"code": "bad-options"},
+        "options['loras'] names a file that is not a .safetensors file, and wfpy reads no other "
+        "kind of weights: "),
+}  # fmt: skip
+
+
+def _declares(tmp_path: Path, tables: str) -> None:
+    """A project below ``tmp_path``, where the home folder of these tests is."""
+    (tmp_path / "project" / ".wfpy").mkdir(parents=True)
+    (tmp_path / "project" / ".wfpy" / "connectors.toml").write_text(tables)
+
+
+def _own_flow(options: str) -> Any:
+    from wfpy import File, Port, agent, connect, workflow
+
+    @agent(prompt="{in.Notes}", transport="local", model="mine",
+           options=ast.literal_eval("{" + options + "}"))  # fmt: skip
+    class Painter:
+        class Ports:
+            Notes = Port[File](direction="in")
+            Photo = Port[File](direction="in", ext=".png")
+            Picture = Port[File](direction="out", ext=".png")
+
+    @workflow(inputs={"Notes": File, "Photo": File}, outputs={"Picture": File})
+    def flow() -> None:
+        painter = Painter()
+        connect("Notes", painter.Notes)
+        connect("Photo", painter.Photo)
+        connect(painter.Picture, "Picture")
+
+    return flow
+
+
+def _fires(tmp_path: Path, flow: Any, inputs: dict[str, str]) -> tuple[Exception, dict[str, Any]]:
+    """The error of the run, and its record's."""
+    from wfpy import run
+
+    with pytest.raises(Exception) as raised:
+        run(flow, inputs, out_dir=str(tmp_path / "out"), run_id="r",
+            source_path=str(tmp_path / "project" / "flow.py"))  # fmt: skip
+    path = tmp_path / "out" / "r" / "run.wf-run.json"
+    assert path.exists(), raised.value
+    return raised.value, json.loads(path.read_text(encoding="utf-8"))["error"]
+
+
+@pytest.mark.parametrize("what", list(_OWN))
+def test_what_wfpy_refuses_in_a_firing_names_the_agent_and_has_fields(
+    tmp_path: Path, what: str
+) -> None:
+    """Before a host is asked: said as a failure of the host is."""
+    table, options, more, reason = _OWN[what]
+    notes, photo = tmp_path / "notes.txt", tmp_path / "photo.png"
+    notes.write_text("ink")
+    photo.write_bytes(b"\x89PNG")
+    lora = tmp_path / "ink.bin"
+    lora.write_bytes(b"")
+    if what == "no text":
+        notes.write_bytes(b"%PDF-1.7\n" + b"\0\1\2" * 40)
+    photo = {"no file": tmp_path / "nowhere.png", "a folder": tmp_path}.get(what, photo)
+    _declares(tmp_path, f'[models.mine]\nengine = "fake"\n{table}')
+    flow = _own_flow(options.replace("LORA", str(lora)))
+    raised, error = _fires(tmp_path, flow, {"Notes": str(notes), "Photo": str(photo)})
+    assert str(raised) == error["message"]
+    assert error["message"].startswith(f"painter: {reason}"), error["message"]
+    assert error["message"] == f"painter: {error['reason']}"
+    model = {"name": "mine", "id": "mine", "revision": None}
+    assert (error["engine"], error["model"]) == ("fake", model)
+    assert {name: error.get(name) for name in more} == more
+    assert ("code" in error) is ("code" in more)
+    held_to_its_line(error, error["message"], which=False)
+    (firing,) = error["firingsFailedOrStopped"]
+    fields = fields_of(raised)
+    assert fields == {name: firing[name] for name in fields} and firing["error"] == str(raised)
+
+
+def test_a_model_of_no_table_at_a_firing_is_said_as_the_others() -> None:
+    """`run()` refuses it before the run; a plan run without it does not."""
+    unknown = _generation_runtime.UnknownModel("There is no model 'nope'.", "Add one.")
+    said = _generation_runtime._with_context(
+        unknown, "painter", None, None, [], "default", name="nope"
+    )
+    assert isinstance(said, _generation_runtime.UnknownModel)
+    assert str(said) == "painter: there is no model 'nope'.\n  Add one."
+    fields = fields_of(said)
+    assert (fields["reason"], fields["fix"]) == ("there is no model 'nope'.", "Add one.")
+    assert fields["model"]["name"] == "nope" and "engine" not in fields
+
 
     monkeypatch.setattr(sys, "executable", "/a folder/python")
     argv = ["/a folder/python", "-m", "pip", "install", "x>=2"]

@@ -1442,7 +1442,7 @@ def test_no_token_goes_where_a_projects_engine_says(
         _run(gated.folder, tmp_path / "runs", **more)
     assert all(f"\n  {line}" in str(err.value) for line in fault)
     fields = fields_of(err.value)
-    why, *ways = [line.replace(VARIABLE, "...").strip() for line in fault]
+    why, *ways = [line.strip() for line in fault]
     assert (fields["code"], fields["store"]) == ("not-cached", "listed-files")
     assert fields["reason"].endswith(f"\n{why}") and fields["fix"].splitlines() == ways
     assert not {"pull", "command"} & set(fields)

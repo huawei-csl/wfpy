@@ -31,7 +31,7 @@ from collections.abc import Iterator
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from wfpy._failure_fields import FailedGeneration
+from wfpy._failure_fields import FailedGeneration, in_parts, saying
 from wfpy._generation_progress import PROGRESS_LINE_S, Progress
 from wfpy._stdio_runtime import remove_status_line, say, status_line
 from wfpy.connectors import HUB_ID, SettingRefused, Told
@@ -1228,7 +1228,7 @@ def _text_values(
                 hint = (
                     _image_hint(_ext(input_ports.get(port))) if media.startswith("image/") else ""
                 )
-                raise ValueError(
+                raise InputRefused(
                     f"input {port!r} is a text input of the prompt, and its file is binary "
                     f"({media or 'not text'}){hint}"
                 )
@@ -1263,30 +1263,33 @@ def _image_paths(payload: dict[str, Any], roles: dict[str, str]) -> dict[str, st
         path = entry.get("path") if isinstance(entry, dict) else None
         if not path:
             what = role if role in FILE_ROLES else "image"
-            raise ValueError(f"{what} input {port!r}: {_no_file(inputs.get(port))}")
+            raise InputRefused(_no_file(f"the {what} input {port!r}", inputs.get(port)))
         paths[role] = str(Path(str(path)).resolve())
     return paths
 
 
-def _no_file(value: Any) -> str:
-    """Why the staging gave an image input no file: the token is no path, or
-    its path is missing, a directory, or a file that cannot be read."""
+def _no_file(the_input: str, value: Any) -> str:
+    """Why the staging gave ``the_input`` no file: the token is no path, or
+    its path is missing, a directory, or a file that cannot be read. The path
+    last, for it can hide what is wrong."""
     if value is None:
-        return "no token reached it"
+        return f"no token reached {the_input}"
     path = value.get("path") if isinstance(value, dict) else value
     if not isinstance(path, str) or not path:
-        return f"its token is not the path of a file ({value!r})"
+        said = repr(value)
+        said = said if len(said) <= 200 else f"{said[:200]} [cut]"
+        return f"the token of {the_input} is not the path of a file: {said}"
     where = Path(path)
     if not where.exists():
-        return f"its file {path} does not exist"
+        return f"the file of {the_input} does not exist: {path}"
     if where.is_dir():
-        return f"{path} is a directory, not a file"
+        return f"{the_input} was given a folder, not a file: {path}"
     try:
         with open(where, "rb"):
             pass
     except OSError as exc:
-        return f"its file {path} cannot be read ({exc.strerror or exc})"
-    return f"its file {path} could not be read when the firing began"
+        return f"the file of {the_input} cannot be read ({exc.strerror or exc}): {path}"
+    return f"the file of {the_input} could not be read when the firing began: {path}"
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1304,6 +1307,36 @@ class Resolved:
         """``residency = "auto"`` and where it was set, for a line."""
         where = f", set in {self.residency_where}" if self.residency_where else ", wfpy's default"
         return f'residency = "{self.residency}"{where}'
+
+
+class InputRefused(ValueError):
+    """What reached an input of a generation agent that no model can be given:
+    a file that is not there, a picture on a text input. wfpy's message to the
+    person, about their input."""
+
+    code = "bad-input"
+
+
+class UnfitForItsEngine(ValueError):
+    """What an agent asks that its model's engine does not do
+    (`_engines.misfits`), found at the firing of a plan run without
+    ``run()``, which refuses it before the run."""
+
+    code = "bad-options"
+
+    def __init__(self, text: str, unfit: list[dict[str, Any]] | None = None) -> None:
+        self.unfit = unfit or []
+        super().__init__(text)
+
+
+class UnknownLora(SettingRefused):
+    """A name of ``options["loras"]`` that is no LoRA wfpy can read."""
+
+    code = "bad-options"
+
+    def __init__(self, text: str, lora: str = "") -> None:
+        self.lora = lora
+        super().__init__(text)
 
 
 class UnknownModel(Told):
@@ -1365,7 +1398,7 @@ def resolve(spec: Any, options: dict[str, Any]) -> Resolved:
     host = hosts.get(table.host)
     if host is None:
         if table.host != "default":
-            raise ValueError(
+            raise SettingRefused(
                 f"[models.{table.name}] runs on host {table.host!r}, which no [hosts.*] table "
                 "declares"
             )
@@ -1446,20 +1479,22 @@ def resolve_loras(
             if path.is_dir() or (path.is_file() and path.suffix == ".safetensors"):
                 table = connectors.LoraTable(name=name, model=str(path.resolve()))
             elif path.exists():
-                raise ValueError(
-                    f"{asked} the file {name}, which is not a .safetensors "
-                    "file: wfpy reads no other kind of weights"
+                raise UnknownLora(
+                    f"{asked} a file that is not a .safetensors file, and wfpy reads no other "
+                    f"kind of weights: {name}",
+                    name,
                 )
             elif _HUB_ID.fullmatch(name):
                 table = connectors.LoraTable(name=name, model=name)
             else:
                 known = ", ".join(sorted(tables)) or "none"
-                raise ValueError(
+                raise UnknownLora(
                     f"{asked} {name!r}, which is no [loras.*] table of the "
                     + ("run's " if asked == _LORAS_OF_A_RUN else "")
                     + f"connectors files (they declare {known}), no folder or .safetensors "
                     "file on this machine, and no hub id (org/name)"
-                    + _granted_only("loras", name, connectors.lora_grants(source))
+                    + _granted_only("loras", name, connectors.lora_grants(source)),
+                    name,
                 )
         found.append((table, float(weight)))
     return found
@@ -2175,7 +2210,7 @@ def invoke_generation(
         # Refused before the run already: a plan run without `run()` was not.
         unfit = _engines.misfits_of(table, ask)
         if unfit:
-            raise ValueError("\n".join(_engines.lines(unfit)))
+            raise UnfitForItsEngine("\n".join(_engines.lines(unfit)), unfit)
         loras = resolve_loras(options, plan_options.get("source_path"))
         medium, takes = ask.kind, _taken_by(engine, ask.kind)
         fire_count = int(plan_options.get("_wf_fire_count", 0) or 0)
@@ -2476,7 +2511,7 @@ def invoke_generation(
         source = plan_options.get("source_path")
         fetch_to = resolved.host if ours else None
         error = _with_context(
-            exc, instance, table, revision, loras, host_name, source, fetch_to=fetch_to
+            exc, instance, table, revision, loras, host_name, source, fetch_to, name
         )
         return "", [], error, debug_meta
     except BaseException:
@@ -2623,10 +2658,77 @@ def _reason_first(
         lora_label=lora_label,
         interpreter=interpreter,
         released=released,
-        variables=frozenset(
-            str(name) for name in (table.token_env, *(each.token_env for each, _ in loras)) if name
-        ),
     )
+
+
+def _words_of(exc: Exception) -> str | InParts:
+    """What an error that no host said says went wrong: wfpy's own sentence,
+    in its parts where it has them, or the type and the text of any other."""
+    if isinstance(exc, UnfitForItsEngine) and exc.unfit:
+        return in_parts(exc.unfit)
+    if isinstance(exc, Told):
+        reason = exc.reason
+        if reason.startswith(("The ", "There ")):  # after the agent's name
+            reason = reason[:1].lower() + reason[1:]
+        asked = {"fix": exc.fix, "command": exc.command, "detail": exc.detail}
+        return in_parts([{"reason": reason, **asked}])
+    if isinstance(exc, SettingRefused):
+        # The file that a setting is in, behind what is wrong with it.
+        folder, file, wrong = str(exc).partition("connectors.toml: ")
+        if file and os.path.isabs(folder) and "\n" not in wrong:
+            wrong += "" if wrong.endswith(".") else "."
+            return f"{wrong} The file is {folder}connectors.toml"
+    if type(exc) in (ValueError, RuntimeError) or isinstance(
+        exc, (InputRefused, SettingRefused, UnfitForItsEngine)
+    ):
+        return str(exc) or type(exc).__name__
+    from wfpy._model_host import _error_words
+
+    return _error_words(exc)
+
+
+def _table_named(name: str, source: Any) -> ModelTable | None:
+    """The table of a model whose firing failed before it was resolved."""
+    from wfpy import connectors
+
+    try:
+        return connectors.load_models(source).get(name)
+    except Exception:  # noqa: BLE001 - a connectors file refused: the failure itself, perhaps
+        return None
+
+
+def failed_firing(
+    exc: Exception,
+    instance: str,
+    name: str,
+    table: ModelTable | None = None,
+    revision: Any = None,
+    host: str = "",
+    source: Any = None,
+) -> Exception:
+    """The failure of a generation agent's firing that no model host said,
+    with the agent in its line and the fields that a host's failure has:
+    wfpy's own refusal (an input, a setting, an option), or a fault. ``name``
+    is the agent's ``model=``, all that is known of its model before its table
+    is found."""
+    table = table or _table_named(name, source)
+    model = {"name": name, "id": name, "revision": revision or None}
+    if table is not None:
+        model.update(name=table.name, id=_model_id(table), revision=revision or table.revision)
+    lora = getattr(exc, "lora", None) if isinstance(exc, UnknownLora) else None
+    failure = FailedGeneration(
+        instance=instance,
+        said=_words_of(exc),
+        engine=table.engine if table is not None else None,
+        model=model,
+        host=host or (table.host if table is not None and table.engine != "http" else None),
+        code=getattr(type(exc), "code", None)
+        if isinstance(exc, (InputRefused, UnknownLora, UnfitForItsEngine))
+        else None,
+        lora={"name": lora, "id": lora} if lora else None,
+        says_which=False,
+    )
+    return saying(exc, failure)
 
 
 def _with_context(
@@ -2638,12 +2740,13 @@ def _with_context(
     host: str,
     source: Any = None,
     fetch_to: Any = None,
+    name: str = "",
 ) -> Exception:
     """The same error, in the words a person reads and in the fields an
     editor reads: both of one `FailedGeneration`, which the error keeps as
     ``failure``. ``fetch_to``: the host whose cache a model or a LoRA that is
     not on this machine goes into, where it is wfpy's to fetch: the ways to
-    have it fetched are said."""
+    have it fetched are said. ``name`` is the agent's ``model=``."""
     from wfpy._model_host_client import (
         ModelHostDied,
         ModelHostError,
@@ -2654,7 +2757,7 @@ def _with_context(
 
     hosts = (ModelHostTimeout, ModelHostDied, ModelHostStartError, ModelHostInterrupted)
     if table is None or not isinstance(exc, (ModelHostError, *hosts)):
-        return exc
+        return failed_firing(exc, instance, name, table, revision, host, source)
     if not isinstance(exc, ModelHostError):
         failure = _reason_first(str(exc), instance, table, revision, loras, host, False)
         error: Exception = type(exc)(failure.line())

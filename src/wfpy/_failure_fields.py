@@ -12,18 +12,20 @@ it: the run's record (its ``error``, ``error.cause`` and each of
 ``error.firingsFailedOrStopped``) and the firing's ``agent.message.end``, all
 by `fields_of`. ``docs/model-downloads.md`` has their table.
 
-No field names the variable that holds a token, nor holds a token; the line
-names the variable, since the person has to set it.
+A field says what its part of the line says, word for word. Neither holds a
+token: its value is masked before both are made (`HostText`). The variable
+that holds one is named, since the person has to set it.
 """
 
 from __future__ import annotations
 
+import copy
 import dataclasses
-import re
-from collections.abc import Callable, Mapping
+import urllib.parse
+from collections.abc import Callable, Iterable, Mapping
 from typing import TYPE_CHECKING, Any
 
-from wfpy._agent_text import secret_name
+from wfpy._agent_text import in_one_line, visible
 
 if TYPE_CHECKING:
     from wfpy._model_host import InParts
@@ -32,54 +34,83 @@ if TYPE_CHECKING:
 #: cuts a message there too (``_model_host.MAX_ERROR_CHARS``).
 MOST_CHARS = 4000
 MOST_PACKAGES = 50
+#: The most of a package's name with its version, of a code, of a LoRA's name.
+MOST_NAME_CHARS = 200
 
 #: The fields that are sentences: cut where they are too long.
 _SENTENCES = ("reason", "fix", "detail")
-#: Those a program uses as they are: left out where they are too long.
+#: Those a program uses as they are: left out where they are too long, or
+#: hold a control character, which no command, address or name of wfpy's does.
 _WHOLE = ("command", "case", "page", "address", "file")
-
-#: A word of a sentence that may name a variable, as written or as the mask
-#: of a secret (`AgentText`: ``<HF_TOKEN>``).
-_WORD = re.compile(r"<\w+>|\w+")
-_VARIABLE = re.compile(r"[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+")
+#: Those of them that a browser opens.
+_ADDRESSES = ("page", "address")
 
 
-def _without_variables(text: str, variables: frozenset[str]) -> str:
-    """``text`` with ``...`` for each variable that holds a token: those of
-    ``variables``, and any whose name says it does."""
-
-    def shown(word: re.Match[str]) -> str:
-        said = word.group()
-        name = said.strip("<>")
-        looks = said != name or _VARIABLE.fullmatch(name) is not None
-        return "..." if name in variables or (looks and secret_name(name)) else said
-
-    return _WORD.sub(shown, text)
-
-
-def _sentence(text: str, variables: frozenset[str] = frozenset()) -> str:
-    text = _without_variables(text.strip(), variables)
+def _sentence(text: str) -> str:
+    text = visible(text.strip())
     if len(text) > MOST_CHARS:
         half = MOST_CHARS // 2
         text = f"{text[:half]} [cut] {text[-half:]}"
     return text
 
 
+def _whole(name: str, text: str, most: int = MOST_CHARS) -> str | None:
+    """``text`` where a program can use it as it is, else None."""
+    if not text.strip() or len(text) > most or in_one_line(text) != text:
+        return None
+    return text if name not in _ADDRESSES or _of_the_web(text) else None
+
+
+def _of_the_web(address: str) -> bool:
+    try:
+        return urllib.parse.urlsplit(address).scheme in ("http", "https")
+    except ValueError:
+        return False
+
+
+def _name(text: str) -> str:
+    """A code or a name that a host gave, in one line and bounded."""
+    return in_one_line(text)[:MOST_NAME_CHARS]
+
+
+def _bounded(said: Mapping[str, Any]) -> dict[str, Any]:
+    """The parts of a failure, each held to its bound; one with nothing in it
+    is left out."""
+    held: dict[str, Any] = dict(said)
+    for name in _SENTENCES:
+        if name in held:
+            held[name] = _sentence(str(held[name])) or None
+    for name in _WHOLE:
+        if held.get(name) is not None:
+            held[name] = _whole(name, str(held[name]))
+    if "packages" in held:
+        named = [_whole("packages", str(p), MOST_NAME_CHARS) for p in held["packages"] or []]
+        held["packages"] = [name for name in named if name][:MOST_PACKAGES] or None
+    if held.get("python"):
+        python = {key: _whole(key, str(value)) for key, value in held["python"].items()}
+        held["python"] = {key: value or "" for key, value in python.items()}
+    return {name: value for name, value in held.items() if value is not None}
+
+
 def parts_read(given: Any, masked: Callable[[str], str]) -> dict[str, Any]:
     """The ``parts`` of a host's error, each held to its type and ``masked``
-    as the message is: what a process of another interpreter said."""
+    as the message is: what a process of another interpreter said. An empty
+    one is none."""
     if not isinstance(given, dict):
         return {}
     read: dict[str, Any] = {
         name: masked(given[name])
         for name in (*_SENTENCES, *_WHOLE)
-        if isinstance(given.get(name), str)
+        if isinstance(given.get(name), str) and given[name].strip()
     }
     packages, python = given.get("packages"), given.get("python")
     if isinstance(packages, list):
         read["packages"] = [masked(p) for p in packages if isinstance(p, str)]
     if isinstance(python, dict):
-        read["python"] = {key: masked(str(python.get(key) or "")) for key in ("path", "version")}
+        own = {key: python.get(key) for key in ("path", "version")}
+        read["python"] = {
+            key: masked(value) if isinstance(value, str) else "" for key, value in own.items()
+        }
     return read
 
 
@@ -91,10 +122,11 @@ class FailedGeneration:
     #: What went wrong, as the line says it: a host's message without what it
     #: has before its reason, or wfpy's own sentence in its pieces.
     said: str | InParts
-    engine: str
+    #: Each None where the firing failed before it was known.
+    engine: str | None = None
     #: ``name``, ``id`` and ``revision``.
-    model: Mapping[str, Any]
-    host: str
+    model: Mapping[str, Any] | None = None
+    host: str | None = None
     code: str | None = None
     #: ``name`` and ``id``, of the LoRA the failure is of.
     lora: Mapping[str, Any] | None = None
@@ -102,16 +134,17 @@ class FailedGeneration:
     parts: Mapping[str, Any] = dataclasses.field(default_factory=dict)
     engine_code: str | None = None
     #: Whether the line says behind the reason which engine, model and host it
-    #: was: not where the reason is wfpy's own sentence about them.
+    #: was: not where the reason is wfpy's own sentence, about them, an input
+    #: or a setting.
     says_which: bool = True
+    #: Where the model ran, for one that is on no host: an image server's.
+    ran_on: str = ""
     #: What the host's message had before its reason: how it names the model
     #: and the LoRA, and its interpreter.
     model_label: str = ""
     lora_label: str = ""
     interpreter: str = ""
     released: bool = False
-    #: The variables that hold a token, which no field names.
-    variables: frozenset[str] = frozenset()
 
     def line(self) -> str:
         """What a person reads: the agent, the reason, which engine, model
@@ -119,14 +152,15 @@ class FailedGeneration:
         because a row and a notification of an IDE show the first 65
         characters or so."""
         said = str(self.said)
-        if not self.says_which:
-            return f"{self.instance}: {said}"
+        if not self.says_which or self.model is None:
+            named = said.startswith(f"Agent '{self.instance}' ")
+            return said if named else f"{self.instance}: {said}"
         model = f"the model '{self.model['name']}'"
         if self.model_label:
             model += f" ({self.model_label})"
         if self.lora is not None and self.lora_label:
             model += f" and the LoRA '{self.lora['name']}' ({self.lora_label})"
-        on = f"the host '{self.host}'{self.interpreter}"
+        on = self.ran_on or f"the host '{self.host}'{self.interpreter}"
         which = f"This was the engine '{self.engine}' with {model}, on {on}."
         if self.released:
             which += " The model was unloaded, and loads again at its next use."
@@ -134,28 +168,66 @@ class FailedGeneration:
             return f"{self.instance}: {said}\n  {which}"
         return f"{self.instance}: {said}{'' if said.endswith(('.', '!', '?')) else '.'} {which}"
 
+    def masked(self, mask: Callable[[Any], Any]) -> FailedGeneration:
+        """The same, each text of a server's or of a setting given to ``mask``."""
+        model = mask(dict(self.model)) if self.model is not None else None
+        return dataclasses.replace(
+            self, said=mask(str(self.said)), model=model, ran_on=mask(self.ran_on)
+        )
+
     def fields(self) -> dict[str, Any]:
         """The same in fields, each left out where nothing is known of it."""
         own = {"reason": self.said} if isinstance(self.said, str) else self.said.fields()
-        said: dict[str, Any] = {**own, **self.parts}
-        for name in _SENTENCES:
-            if said.get(name):
-                said[name] = _sentence(str(said[name]), self.variables)
-        for name in _WHOLE:
-            if len(str(said.get(name) or "")) > MOST_CHARS:
-                del said[name]
-        if "packages" in said:
-            said["packages"] = list(said["packages"])[:MOST_PACKAGES]
+        said = _bounded({**own, **self.parts})
         fields = {
-            "code": self.code,
-            "engineCode": self.engine_code,
+            "code": _name(self.code) if self.code else None,
+            "engineCode": _name(self.engine_code) if self.engine_code else None,
             "engine": self.engine,
-            "model": dict(self.model),
-            "lora": dict(self.lora) if self.lora is not None else None,
+            "model": dict(self.model) if self.model is not None else None,
+            "lora": {k: _name(str(v)) for k, v in self.lora.items()} if self.lora else None,
             "host": self.host,
             **said,
         }
         return {name: value for name, value in fields.items() if value is not None}
+
+
+def in_parts(refusals: Iterable[Mapping[str, Any]]) -> InParts:
+    """wfpy's own refusals as one failure says them: each a ``reason`` and,
+    below it, a line each, what to do, a ``command`` that is not in it, and
+    the ``detail``."""
+    from wfpy._model_host import InParts
+
+    pieces: list[tuple[str, str]] = []
+    command = None
+    for refusal in refusals:
+        pieces.append(("reason", ("\n" if pieces else "") + str(refusal["reason"])))
+        fix, its_command = str(refusal.get("fix") or ""), refusal.get("command")
+        pieces += [("fix", f"\n  {line}") for line in fix.splitlines()]
+        if its_command and its_command not in fix:
+            pieces.append(("", f"\n  {its_command}"))
+        if refusal.get("detail"):
+            pieces += [("", "\n  Detail: "), ("detail", str(refusal["detail"]))]
+        command = command or its_command
+    return InParts(*pieces, command=command)
+
+
+def saying(error: Exception, failure: FailedGeneration) -> Exception:
+    """``error`` again with the line of ``failure``, which it keeps: of the
+    same type, which says who it is told to
+    (``_validation_runtime.told_to_the_person``), but where the type words
+    its text itself (``KeyError``, ``OSError``)."""
+    line = failure.line()
+    try:
+        said = copy.copy(error)
+        said.args = (line,)
+        same = str(said) == line
+    except Exception:  # noqa: BLE001 - a class made of more than its text
+        same = False
+    if not same:
+        said = RuntimeError(line)
+    said.failure = failure  # type: ignore[attr-defined]
+    said.__cause__ = error
+    return said
 
 
 def fields_of(error: BaseException) -> dict[str, Any]:
@@ -170,7 +242,5 @@ def fields_of(error: BaseException) -> dict[str, Any]:
     if not isinstance(error, Told):
         return {}
     said = {"reason": error.reason, "fix": error.fix, "detail": error.detail}
-    fields: dict[str, Any] = {name: _sentence(text) for name, text in said.items() if text}
-    if error.command and len(error.command) <= MOST_CHARS:
-        fields["command"] = error.command
-    return fields
+    said = {name: text for name, text in said.items() if text}
+    return _bounded({**said, "command": error.command})

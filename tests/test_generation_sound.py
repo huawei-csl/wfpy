@@ -433,16 +433,14 @@ def test_a_gated_sound_model_says_what_to_do_and_never_the_token(
         said = str(err.value)
         assert err.value.code == "no-access", said
         assert "hf_not_accepted" not in said and "hf_accepted" not in said
-        # In fields, from the download's process on: the page to open, and no
-        # variable of a token (`_failure_fields`).
+        # In fields, from the download's process on: the page to open, and the
+        # variable to look at or to set (`_failure_fields`).
         fields = fields_of(err.value)
         assert (fields["code"], fields["page"]) == ("no-access", page)
-        assert fields["reason"] in said or token_env
-        assert "TOKEN" not in json.dumps(fields) and "hf_" not in json.dumps(fields)
+        assert fields["reason"] in said and fields["fix"] in said
+        assert "hf_" not in json.dumps(fields)
+        assert (token_env or "HF_TOKEN") in fields["reason" if token_env else "fix"]
         if token_env:
-            assert fields["reason"].startswith(
-                "The hub refused the token for the model stabilityai/stable-audio-open-1.0. "
-            )
             assert (
                 f"The hub refused the token in {token_env} for the model "
                 f"stabilityai/stable-audio-open-1.0. The account that token belongs to has not "

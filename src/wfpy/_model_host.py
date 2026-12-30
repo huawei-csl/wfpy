@@ -317,18 +317,16 @@ class InParts:
     different things: the line is every piece in its order (``str``), and a
     field the pieces of its name (`fields`). A piece is ``(field, text)``,
     where the field is ``reason``, ``fix``, ``detail``, or "" for what only
-    the line says (who says it, what joins two parts); a third text is what
-    the field says in the piece's place, for the one thing the fields never
-    name, the variable that holds a token. ``facts`` are the fields that are
-    no words: ``case``, ``packages``, ``python``, ``command``, ``page``,
-    ``address`` and ``file``."""
+    the line says (who says it, what joins two parts). ``facts`` are the
+    fields that are no words: ``case``, ``packages``, ``python``,
+    ``command``, ``page``, ``address`` and ``file``."""
 
-    def __init__(self, *pieces: tuple[str, ...], **facts: Any) -> None:
+    def __init__(self, *pieces: tuple[str, str], **facts: Any) -> None:
         self.pieces = pieces
         self.facts = {name: fact for name, fact in facts.items() if fact is not None}
 
     def __str__(self) -> str:
-        return "".join(piece[1] for piece in self.pieces)
+        return "".join(text for _, text in self.pieces)
 
     def after(self, before: str) -> InParts:
         """The same, with ``before`` said first by the line alone."""
@@ -340,7 +338,7 @@ class InParts:
     def fields(self) -> dict[str, Any]:
         said = {}
         for name in ("reason", "fix", "detail"):
-            text = "".join(piece[-1] for piece in self.pieces if piece[0] == name).strip()
+            text = "".join(said for of, said in self.pieces if of == name).strip()
             if text:  # a line of its own is indented in the line alone
                 said[name] = "\n".join(line.strip() for line in text.splitlines())
         return {**said, **self.facts}
@@ -6321,9 +6319,8 @@ def _run_download(
     token_env = request.get("tokenEnv")
     if token_env and not os.environ.get(str(token_env)):
         why = InParts(
-            ("reason", f"token_env names {token_env}, which is",
-             "the variable that token_env names is"),
-            ("reason", f" not set in the environment of host '{host.name}'"),
+            ("reason", f"token_env names {token_env}, which is not set in the environment of "
+             f"host '{host.name}'"),
             ("", ": "),
             ("fix", f"set it, or remove token_env if {label} needs no token"),
         )  # fmt: skip
@@ -8005,7 +8002,7 @@ def gated_said(
     the variable is named by ``--token-env`` (``inspect``, ``search``), else
     by the table of the request (a LoRA's ``[loras.<name>]``, a model's
     ``[models.<name>]``). The token's value is never said, only the name of
-    the variable that holds it, and that by the line alone."""
+    the variable that holds it."""
     page = f"https://huggingface.co/{model}"
     lora = (request or {}).get("kind") == "lora"
     table_name = (request or {}).get("name")
@@ -8013,33 +8010,26 @@ def gated_said(
     table = f"[{kind}.{table_name}]" if table_name else f"the {'LoRA' if lora else 'model'}'s table"
     if token_env:
         return InParts(
-            ("reason", "The hub refused the token"),
-            ("reason", f" in {token_env}", ""),
-            ("reason", f" for the model {model}. The account that token belongs to has not "
-             "accepted the model's licence, or the token cannot read it."),
+            ("reason", f"The hub refused the token in {token_env} for the model {model}. The "
+             "account that token belongs to has not accepted the model's licence, or the token "
+             "cannot read it."),
             ("", " "),
             ("fix", f"Open {page} while signed in as that account, and accept the licence. Then "
              "try again."),
             page=page,
         )  # fmt: skip
     name = (
-        ("give its name to --token-env: --token-env HF_TOKEN", "give its name to --token-env")
+        "give its name to --token-env: --token-env HF_TOKEN"
         if option
-        else (
-            f'name that variable in {table}: token_env = "HF_TOKEN"',
-            f"name that variable in {table} with token_env",
-        )
+        else f'name that variable in {table}: token_env = "HF_TOKEN"'
     )
     return InParts(
         ("reason", f"The model {model} is gated: the hub gives its files only to an account that "
          "accepted its licence, and wfpy sent no token."),
         ("", " "),
         ("fix", f"Open {page} while signed in, and accept the licence. Then make a read token at "
-         "https://huggingface.co/settings/tokens, put it in a variable of the host's environment"),
-        ("fix", " (HF_TOKEN, for example)", ""),
-        ("fix", ", and "),
-        ("fix", *name),
-        ("fix", "."),
+         "https://huggingface.co/settings/tokens, put it in a variable of the host's environment "
+         f"(HF_TOKEN, for example), and {name}."),
         page=page,
     )  # fmt: skip
 

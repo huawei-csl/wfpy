@@ -125,20 +125,20 @@ def _fires(tmp_path: Path, source: str, lora: bool, **more: Any) -> None:
 
 def _in_fields(error: Exception, address: str | None) -> None:
     """What the run's record has beside the line: why and what to do, and no
-    way that would download, since none does. The line names the variable, and
-    no field."""
+    way that would download, since none does. Both name the variable that the
+    person has to set, and neither its value."""
     fields = fields_of(error)
     assert (fields["code"], fields["store"]) == ("not-cached", "hub")
     assert not {"pull", "command"} & set(fields)
-    assert "wfpy sent your token (...) to no one, and downloaded nothing." in fields["reason"]
+    named = re.search(r"wfpy sent your token \((\w+)\) to no one, and downloaded", fields["reason"])
+    assert named is not None, fields["reason"]
     first, *lines = fields["fix"].splitlines()
     assert first.startswith("If you trust this, ") and "[" in "".join([first, *lines])
     assert "If you trust this" not in fields["reason"]
     assert ("HF_ENDPOINT = " in fields["fix"]) is bool(address)
-    assert ('token_env = "..."' in lines) is not bool(address)
-    assert not [name for name in ("OTHER", "NOT_SET", "HF_TOKEN") if name in json.dumps(fields)]
-    # The two are one text, but for the name.
-    said = " ".join(re.sub(r"\b(OTHER|HF_TOKEN)\b", "...", str(error)).split())
+    assert (f'token_env = "{named.group(1)}"' in lines) is not bool(address)
+    # The two are one text.
+    said = " ".join(str(error).split())
     assert " ".join(f"{fields['reason']} {fields['fix']}".split()) in said
 
 

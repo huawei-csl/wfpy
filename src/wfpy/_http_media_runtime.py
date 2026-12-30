@@ -53,6 +53,7 @@ from typing import TYPE_CHECKING, Any
 
 from wfpy import _generation_runtime as gen
 from wfpy._agent_text import any_form
+from wfpy._failure_fields import FailedGeneration
 from wfpy._generation_progress import Progress
 from wfpy._stdio_runtime import say
 from wfpy.connectors import SettingRefused
@@ -1267,6 +1268,9 @@ class _Said:
         if error is None:
             return None
         said = type(error)(self.text(str(error)))
+        failure = getattr(error, "failure", None)
+        if isinstance(failure, FailedGeneration):  # its fields leave with it
+            said.failure = failure.masked(self.value)  # type: ignore[attr-defined]
         if type(error.__cause__).__name__ == "Interrupted":
             from wfpy import _http_media_client as client
 
@@ -1318,6 +1322,7 @@ def _fire(
     counts = {"requests": 0, "fetches": 0}
     session: Session | None = None
     progress: Progress | None = None
+    server: Server | None = None
     generations = plan_options.get("_wf_generations")
     try:
         payload = json.loads(payload_text)
@@ -1477,8 +1482,8 @@ def _fire(
                 "interrupted: the request was cancelled (a server may still finish, and bill, it)"
             )
         else:
-            message = str(exc)
-        where = f"{instance}: model {str(spec.model)!r} on transport='http-media'"
+            its_own = from_client or isinstance(exc, Failure)
+            message = str(exc) if its_own else str(gen._words_of(exc))
         error_type: type[Exception] = ValueError if isinstance(exc, ValueError) else RuntimeError
         if isinstance(exc, Failure) or from_client:
             # wfpy's own message, whole in the run's line
@@ -1488,8 +1493,22 @@ def _fire(
             # The server the agent names, refused (`resolve_server`): wfpy's
             # message to the person, about their files or the decorator.
             error_type = SettingRefused
+        elif isinstance(exc, gen.InputRefused):
+            error_type = gen.InputRefused
         debug_meta.update(requests=counts["requests"], fetches=counts["fetches"])
-        error = error_type(f"{where}: {message}")
+        name = str(spec.model or "")
+        failure = FailedGeneration(
+            instance=instance,
+            said=message,
+            engine="http",
+            model={"name": name, "id": server.model if server else name, "revision": None},
+            code=exc.code if isinstance(exc, gen.InputRefused) else None,
+            # wfpy's own refusal of an input or a setting is about them.
+            says_which=error_type is Failure and server is not None,
+            ran_on=f"the image server {server.endpoint}" if server else "",
+        )
+        error = error_type(failure.line())
+        error.failure = failure  # type: ignore[attr-defined]
         if from_client and type(exc).__name__ == "Interrupted":
             # What tells the run's line a cancel by its stop from a failure.
             error.__cause__ = exc

@@ -615,16 +615,21 @@ parts, so that a program never takes the sentence apart. They are:
 - in the run's events, in the `agent.message.end` of the firing, beside its
   `error`.
 
+That holds for every failure of a generation's firing: what a model's host or
+an image server answered, and what wfpy itself refuses or meets in it, such as
+an input file that does not exist, a host with no table, or a disk that is
+full. A firing of a task, a tool or a conversing agent has its line and none of
+these.
+
 Each field is there only where wfpy knows it, so a reader asks for a field
-before it reads it. A firing that failed for another reason (a task, a tool, a
-conversing agent, an image server's reply) has its line and none of these.
+before it reads it. Every failure has `reason` and `model`.
 
 | Field | Type | What it is |
 | --- | --- | --- |
-| `code` | string | one of the host's error codes (docs/proposals/generation-agents.md has the list): `not-cached`, `no-access`, `engine-missing`, `bad-options`, `out-of-memory`, `failed`, ... Absent where the host gave no answer (it ended, or a time limit passed) |
+| `code` | string | one of the host's error codes (docs/proposals/generation-agents.md has the list): `not-cached`, `no-access`, `engine-missing`, `bad-options`, `out-of-memory`, `failed`, ... Of what wfpy refuses itself, `bad-input` for an input and `bad-options` for an option. Absent where the host gave no answer (it ended, or a time limit passed), for a setting wfpy refuses, for a fault, and for what an image server answered |
 | `engineCode` | string | a code of the engine's own that is none of those; `code` is `failed` then |
-| `engine`, `host` | string | the engine that runs the model, and the host it runs on |
-| `model` | object | `name` (its `[models.*]` table), `id` (the hub's id, or a folder) and `revision` (or null) |
+| `engine`, `host` | string | the engine that runs the model (`http` for an image server's), and the host it runs on. Absent where the firing failed before wfpy knew it; an image server's model is on no host |
+| `model` | object | `name` (its `[models.*]` table, or what `model=` says where there is none), `id` (the hub's id, a folder, or an image server's name for it) and `revision` (or null) |
 | `lora` | object | `name` and `id` of the LoRA, where the failure is a LoRA's |
 | `reason` | string | what went wrong, without the agent's name before it and without the engine, the model and the host behind it |
 | `fix` | string | what to do, one way a line |
@@ -645,8 +650,9 @@ By code, there is more:
 | | `python` | the host's interpreter: `path` and `version` |
 
 `command` of an `engine-missing` installs what `pip` can of `packages` in
-`python`. It is absent where one command does not do it: PyTorch, whose build
-depends on the card, or another version of Python.
+`python`, and is quoted for a shell. It is absent where one command does not do
+it: PyTorch, whose build depends on the card, another version of Python, or a
+package that is there already.
 
 | `case` | What is missing |
 | --- | --- |
@@ -658,14 +664,19 @@ depends on the card, or another version of Python.
 | `tokenizer` | the packages that read the model's tokenizer |
 | `sound-writer` | the package that writes a `.flac`, `.mp3` or `.ogg` file |
 | `video-writer` | the packages that write an `.mp4` file |
-| `no-ffmpeg` | ffmpeg, though the package that brings it is there |
+| `no-ffmpeg` | ffmpeg, though the package that brings it is there: `fix` says how to give the host one |
 | `engine-code` | nothing: the engine's own code cannot be loaded, and `detail` says why |
 
 More codes and cases may come: a reader shows `reason` and `fix` of one it does
 not know. A text of more than 4,000 characters keeps its start and its end; a
-command or an address that long is left out. No field holds a token or the name
-of the variable that holds one: `...` stands there. The line names the
-variable, since the person has to set it.
+command or an address that long is left out, and so is one with a control
+character in it, or a package's name of more than 200.
+
+A field says what its part of the line says, in the same words. The value of a
+secret (a token, a key) stands in neither: `<HF_TOKEN>`, the name of the
+variable that holds it, is in its place, also where a program broke the value
+over two lines, spaced it, or where a part of it is left beside a cut
+(`[cut]`). The variable's name is said wherever the person needs it to act.
 
 ## Finding a model: `wfpy models search` and `wfpy models inspect`
 

@@ -56,6 +56,7 @@ import wfpy._stop_runtime as _stop_runtime
 import wfpy._viewer_files as _viewer_files
 from wfpy._stdio_runtime import say
 from wfpy._generation_runtime import GENERATION_TRANSPORTS, LocalModels
+from wfpy._generation_runtime import failed_firing as failed_generation
 from wfpy._generation_runtime import parse_reply as parse_generation_reply
 from wfpy._generation_runtime import prompt_template as generation_template
 from wfpy._generation_runtime import cancelled_by_an_interrupt as generation_cancelled
@@ -1990,7 +1991,13 @@ def _agent_firing(actor: RuntimeActor, out_dir: Path, plan: FifoPlan, verbose: b
     """`_step_agent`, and the end of the firing it starts in the run's event
     stream, with its outcome (`_agent_firing_events`)."""
     try:
-        fired = _step_agent(actor, out_dir, plan, verbose)
+        try:
+            fired = _step_agent(actor, out_dir, plan, verbose)
+        except Exception as exc:
+            if hasattr(exc, "failure") or not _a_generation(actor):
+                raise
+            # Outside the transport's own work: before it, or with its reply.
+            raise _generation_failed(actor, exc, plan) from exc
     except BaseException as exc:
         events = actor.__dict__.pop("_wf_firing_events", None)
         if events is not None:
@@ -2004,6 +2011,15 @@ def _agent_firing(actor: RuntimeActor, out_dir: Path, plan: FifoPlan, verbose: b
     # Otherwise its end is published by `_step_actor` once settled
     # (`_end_agent_events`): a stop at once's look may still cut it.
     return fired
+
+
+def _generation_failed(actor: RuntimeActor, exc: Exception, plan: FifoPlan) -> Exception:
+    """A generation agent's firing that failed in the runner's own part of
+    it, as its transport says a failure (`_failure_fields`)."""
+    spec = actor.meta.agent_spec
+    name = str(getattr(spec, "model", "") or "")
+    path = _journal_runtime.actor_path(plan, actor)
+    return failed_generation(exc, path, name, source=plan.options.get("source_path"))
 
 
 def _note_generated(actor: RuntimeActor, outputs: Any) -> None:

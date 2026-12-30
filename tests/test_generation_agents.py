@@ -39,6 +39,7 @@ from wfpy import _generation_runtime as gen
 from wfpy import _model_host as host_program
 from wfpy import _model_host_client as client
 from wfpy import connectors as connectors_files
+from wfpy._failure_fields import FailedGeneration
 from wfpy._model_host_client import (
     REGISTRY,
     HostSpec,
@@ -1070,6 +1071,10 @@ def test_a_firing_the_runs_stop_cancelled_is_said_stopped_not_failed(
 
     monkeypatch.setattr(_stop_runtime.StopRequest, "__init__", recorded)
     error = error_of()
+    if make is not _talker:  # as each transport of a generation gives its error
+        said_as = FailedGeneration("i", str(error).removeprefix("i: "), says_which=False)
+        assert said_as.line() == str(error)
+        error.failure = said_as  # type: ignore[attr-defined]
 
     def invoke(*args: Any, **kwargs: Any) -> Any:
         if ask:
@@ -2506,6 +2511,12 @@ def test_a_gif_on_a_gif_port_is_told_what_makes_an_image_input(tmp_path: Path) -
     ) in str(err.value)
 
 
+def _failed_firings(folder: Path) -> list[dict[str, Any]]:
+    record = json.loads((folder / "out" / "r" / "run.wf-run.json").read_text(encoding="utf-8"))
+    failed: list[dict[str, Any]] = record["error"]["firingsFailedOrStopped"]
+    return failed
+
+
 @pytest.mark.parametrize("case", ["missing", "directory", "unreadable"])
 def test_an_image_input_with_no_file_says_why(tmp_path: Path, case: str) -> None:
     pictures = tmp_path / "pictures"
@@ -2531,11 +2542,16 @@ def test_an_image_input_with_no_file_says_why(tmp_path: Path, case: str) -> None
         if case == "unreadable":
             reference.chmod(0o644)
     says = {
-        "missing": f"image input 'Reference': its file {reference} does not exist",
-        "directory": f"image input 'Reference': {reference} is a directory, not a file",
-        "unreadable": f"image input 'Reference': its file {reference} cannot be read",
+        "missing": f"the file of the image input 'Reference' does not exist: {reference}",
+        "directory": f"the image input 'Reference' was given a folder, not a file: {reference}",
+        "unreadable": "the file of the image input 'Reference' cannot be read (Permission "
+        f"denied): {reference}",
     }[case]
-    assert says in str(err.value)
+    # wfpy's own refusal is said as a host's: whose it is, and in fields.
+    (name,) = [f["instance"] for f in _failed_firings(tmp_path)]
+    assert str(err.value) == f"{name}: {says}"
+    (firing,) = _failed_firings(tmp_path)
+    assert (firing["code"], firing["reason"], firing["host"]) == ("bad-input", says, "default")
 
 
 # ── The [hosts.*] and [models.*] tables ─────────────────────────────────
