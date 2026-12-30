@@ -1659,7 +1659,7 @@ def _changeable(value: Any, seen: dict[int, Any] | None = None) -> set[int]:
     return own.union(*(_changeable(item, seen) for item in inside))
 
 
-#: One value of each type of `tokens._NEVER_CHANGE`.
+#: One value of each type of `tokens._NEVER_CHANGE`, and a time zone.
 NEVER_CHANGE: list[Any] = [
     *(None, True, 5, 1.5, 1j, "text", b"bytes", range(3), object(), ..., NotImplemented),
     *(re.compile("a"), re.match("a", "ab"), Path("a")),
@@ -1692,6 +1692,7 @@ def _closed() -> Any:
         *NEVER_CHANGE,
         *(datetime.datetime(2026, 1, 1, tzinfo=zone) for zone in (None, datetime.timezone.utc)),
         *(datetime.time(1, tzinfo=zone) for zone in (None, zoneinfo.ZoneInfo("UTC"))),
+        zoneinfo.ZoneInfo.no_cache("UTC"),  # Python's own copy of one is another
         *((1, "a", (2.5, None)), frozenset({1, 2}), Colour.RED, OfObjects.ONE),
         *(len, _items, Record, json, _closed()),
     ],
@@ -1706,7 +1707,8 @@ def test_what_goes_as_it_is_has_nothing_to_set() -> None:
     """Of each type wfpy hands on as it is: a type is not added to the list
     for being called immutable."""
     others = {pathlib.WindowsPath, pathlib.PosixPath}
-    assert {type(value) for value in NEVER_CHANGE} | others == tokens._NEVER_CHANGE
+    known = tokens._NEVER_CHANGE | {zoneinfo.ZoneInfo}
+    assert {type(value) for value in NEVER_CHANGE} | others == known
     for value in NEVER_CHANGE:
         for name in [name for name in dir(value) if not name.startswith("_")] + ["another"]:
             with pytest.raises((AttributeError, TypeError)):

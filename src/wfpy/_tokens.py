@@ -53,13 +53,13 @@ import threading
 import types
 import uuid
 import weakref
-import zoneinfo
 from collections.abc import Callable, Iterable
 from typing import Any
 
 from wfpy._run_artifacts import _record_edge_token
 
-#: The types of Python whose values nothing can change.
+#: The types of Python whose values nothing can change, but for a time zone's
+#: (`_is_a_zone`).
 _NEVER_CHANGE: frozenset[type] = frozenset(
     {
         *(type(None), bool, int, float, complex, str, bytes, range, object),
@@ -67,7 +67,7 @@ _NEVER_CHANGE: frozenset[type] = frozenset(
         *(pathlib.PosixPath, pathlib.WindowsPath, pathlib.PurePosixPath, pathlib.PureWindowsPath),
         # A `datetime` and a `time` hold a time zone, which may be of a
         # person's own class: `_dated`.
-        *(datetime.date, datetime.timedelta, datetime.timezone, zoneinfo.ZoneInfo),
+        *(datetime.date, datetime.timedelta, datetime.timezone),
         *(decimal.Decimal, fractions.Fraction, uuid.UUID),
         *(ipaddress.IPv4Address, ipaddress.IPv6Address),
     }
@@ -109,7 +109,7 @@ def _copy(value: Any, memo: dict[int, Any]) -> Any:
     known = memo.get(id(value), memo)
     if known is not memo:
         return known
-    if issubclass(cls, (type, enum.Enum)):
+    if issubclass(cls, (type, enum.Enum)) or _is_a_zone(cls):
         return value  # one of a kind
     copier = _COPIERS.get(cls)
     try:
@@ -238,7 +238,16 @@ def _proxy(value: types.MappingProxyType[Any, Any], memo: dict[int, Any]) -> Any
 def _dated(value: Any, memo: dict[int, Any]) -> Any:
     """A ``datetime`` or a ``time``: as it is, but for a time zone of a class
     that may hold more."""
-    return value if type(value.tzinfo) in _NEVER_CHANGE else _made_again(value, memo)
+    zone = type(value.tzinfo)
+    return value if zone in _NEVER_CHANGE or _is_a_zone(zone) else _made_again(value, memo)
+
+
+def _is_a_zone(cls: type) -> bool:
+    """Whether *cls* is ``zoneinfo.ZoneInfo``, whose values nothing can change.
+    Whoever has one has imported its module. wfpy does not as it is imported:
+    that reads how Python was built (``sysconfig``), which not every Python
+    can say (the tests' stand-in for macOS)."""
+    return cls is getattr(sys.modules.get("zoneinfo"), "ZoneInfo", None)
 
 
 def _refused(value: Any, memo: dict[int, Any]) -> Any:
