@@ -233,7 +233,9 @@ def test_a_model_in_use_is_waited_for_and_never_released(tmp_path: Path) -> None
     assert reply["roomWaitMs"] >= 500
     assert 50 <= reply["loadMs"] < 450
     # Its load starts, waits for room, and goes on.
-    assert [e["event"] for e in events] == ["loading", "waiting", "loading"]
+    assert [e["event"] for e in events] == [
+        "loading", "starting", "building", "waiting", "loading"
+    ]  # fmt: skip
 
 
 def test_a_load_that_cannot_fit_is_refused_saying_what_was_released_and_what_not(
@@ -1127,7 +1129,7 @@ def test_a_reload_during_the_models_own_release_waits_for_its_room(tmp_path: Pat
         host.wait(first, 30)
         assert _until(lambda: bool(done))
     assert done[0]["roomWaitMs"] > 0
-    assert [e.get("event") for e in events] == ["loading", "waiting", "loading"]
+    assert [e.get("event") for e in events] == ["loading", "building", "waiting", "loading"]
 
 
 def test_beside_a_model_kept_for_the_run_a_models_own_generation_is_counted(
@@ -1236,7 +1238,9 @@ def test_a_model_that_takes_no_room_leaves_a_reload_alone(tmp_path: Path, beside
             "models"
         ]
     assert "madeRoom" not in reply
-    assert [e.get("event") for e in events] == ["loading"]
+    assert [e.get("event") for e in events] == [
+        "loading", "building"
+    ]  # it waited for nothing  # fmt: skip
     assert [m["loaded"] for m in models] == [True, True]
 
 
