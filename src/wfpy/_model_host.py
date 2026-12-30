@@ -1682,6 +1682,7 @@ def _run_download(
                 or f"the download process ended with status {proc.returncode} and no answer"
             ),
             lora=of.get("lora"),
+            where=answer.get("where"),
         )
     if request.get("dryRun"):
         # A dry look (``wfpy models needed --sizes``): what a download would
@@ -2078,11 +2079,14 @@ def _download_main(host: int) -> None:
 
     with _own_stdin() as asked:
         request = json.loads(asked.read().decode("utf-8") or "{}")
-    if request.get("files"):
-        caches.append(PartialFiles(str(request["cache"]), str(request["partials"])))
-        answer = _fetch_listed(request, lambda state: send({"progress": state}))
-    else:
-        answer = _driver()._hub_download(request, send, caches)
+    try:
+        if request.get("files"):
+            caches.append(PartialFiles(str(request["cache"]), str(request["partials"])))
+            answer = _fetch_listed(request, lambda state: send({"progress": state}))
+        else:
+            answer = _driver()._hub_download(request, send, caches)
+    except HostError as exc:  # a file of wfpy's that does not load
+        answer = {"ok": False, **exc.in_reply()}
     try:
         send(answer)
     except (OSError, ValueError):
@@ -2772,10 +2776,14 @@ def _worker_main(engine_name: str, host: int) -> None:
     whost = _WorkerHost(out)
     _WORKER_HOST = whost
     engine: Engine | None = None
-    if engine_name == DRIVER:
-        engine = _driver().DiffusersEngine()
-    elif os.path.isabs(engine_name):
-        engine = _engine_in(engine_name)
+    no_engine = HostError("bad-request", f"no engine {engine_name!r}")
+    try:
+        if engine_name == DRIVER:
+            engine = _driver().DiffusersEngine()
+        elif os.path.isabs(engine_name):
+            engine = _engine_in(engine_name)
+    except HostError as exc:
+        no_engine = exc  # the answer of its setup
     requests: dict[Any, Request] = {}
     lines = _own_stdin()
     _kept_from_its_forks(protocol_fd, lines.fileno())
@@ -2810,7 +2818,7 @@ def _worker_main(engine_name: str, host: int) -> None:
             whost.max_concurrent = int(message.get("maxConcurrent") or 1)
             try:
                 if engine is None:
-                    raise HostError("bad-request", f"no engine {engine_name!r}")
+                    raise no_engine
                 if isinstance(engine, FolderEngine):
                     engine.about = dict(message.get("about") or {})
                 # Its libraries now, before its first request: the process's
@@ -3627,8 +3635,10 @@ class _NeedContext(Exception):
 #: The package a model's process makes of an engine's folder, so that
 #: ``engine.py`` imports a file beside it with a dot.
 _ENGINE_PACKAGE = "wfpy_engine"
-#: wfpy's own engine, beside this file.
-_FAKE_FOLDER = os.path.join(os.path.dirname(os.path.realpath(__file__)), "engines", "fake")
+#: wfpy's folder, which holds this file.
+_WFPY_FOLDER = os.path.dirname(os.path.realpath(__file__))
+#: wfpy's own engine.
+_FAKE_FOLDER = os.path.join(_WFPY_FOLDER, "engines", "fake")
 
 
 def engine_part(path: str) -> str:
@@ -4431,13 +4441,46 @@ def _listed_files() -> Any:
     this file, loaded by its path: a host's Python has no wfpy."""
     name = "wfpy_listed_files"
     if name not in sys.modules:
-        file = os.path.join(os.path.dirname(os.path.realpath(__file__)), "_listed_files.py")
-        spec = importlib.util.spec_from_file_location(name, file)
-        assert spec is not None and spec.loader is not None
-        module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
-        sys.modules[name] = module
+        sys.modules[name] = _own_file(name, os.path.join(_WFPY_FOLDER, "_listed_files.py"))
     return sys.modules[name]
+
+
+def _own_file(name: str, file: str, **given: Any) -> Any:
+    """The module ``name`` of a ``file`` of wfpy's beside this one, loaded by
+    its path, from its source, with the names ``given`` in it. One that is
+    not there, cannot be read or does not load is said to the person: a host
+    may be shown less of wfpy's folder than wfpy has."""
+    loader = _source_loader(importlib.import_module("importlib.machinery"))
+    spec = importlib.util.spec_from_file_location(name, file, loader=loader(name, file))
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    vars(module).update(given)
+    try:
+        spec.loader.exec_module(module)
+    except Exception as exc:  # noqa: BLE001 - said, whatever it is
+        if __name__ == "__main__":
+            traceback.print_exc()  # in the host's log
+        raise _own_file_refused(file, exc) from None
+    return module
+
+
+def _own_file_refused(file: str, exc: Exception) -> HostError:
+    """Why a file of wfpy's did not load, then what to do."""
+    place = None
+    if isinstance(exc, OSError) and exc.filename == file:
+        gone = isinstance(exc, FileNotFoundError)
+        said = "is not there" if gone else f"cannot be read: {exc.strerror}"
+        fix = (
+            f"If this model host is shut in (a container, bwrap), let it see wfpy's whole "
+            f"folder, {_WFPY_FOLDER}, not _model_host.py alone. Otherwise, install wfpy again."
+        )
+    else:
+        place = _place_in(os.path.dirname(file), exc)
+        line = f"line {place['line']}: " if place and place["line"] else ""
+        words = str(exc.msg) if isinstance(exc, SyntaxError) else _error_words(exc)
+        said = f"does not load: {line}{_shown(words, lines=True)}"
+        fix = "Install wfpy again."
+    return HostError("engine-missing", f"wfpy's file {file} {said}.\n  {fix}", where=place)
 
 
 def _listed_request(
@@ -4543,18 +4586,26 @@ def _where_it_failed(exc: BaseException, folder: str) -> str:
     return f"{at.filename}, line {at.lineno}: {_shown(_error_words(exc), lines=True)}"
 
 
-def _read_from_source(machinery: Any, folder: str) -> Any:
-    """Every import of a file under an engine's ``folder`` read from its
-    source, however it is imported, with no bytecode read or written there:
-    Python knows bytecode is old by the time and the size of the source, and
-    would run the old code after an edit made within the same second. Returns
-    the loader. A library installed in the folder is imported as anywhere."""
+def _source_loader(machinery: Any) -> Any:
+    """A loader that reads a file's source each time, with no bytecode read or
+    written: Python knows bytecode is old by the time and the size of the
+    source, and would run the old code after an edit made within the same
+    second; and a host's Python would leave a file of its own in wfpy's
+    folder, which no uninstall removes."""
 
     class FromSource(machinery.SourceFileLoader):  # type: ignore[misc]
         def get_code(self, fullname: str) -> Any:
             path = self.get_filename(fullname)
             return self.source_to_code(self.get_data(path), path)
 
+    return FromSource
+
+
+def _read_from_source(machinery: Any, folder: str) -> Any:
+    """Every import of a file under an engine's ``folder`` read from its
+    source (`_source_loader`), however it is imported. Returns the loader. A
+    library installed in the folder is imported as anywhere."""
+    FromSource = _source_loader(machinery)
     finder = machinery.FileFinder.path_hook(
         (machinery.ExtensionFileLoader, machinery.EXTENSION_SUFFIXES),
         (FromSource, machinery.SOURCE_SUFFIXES),
@@ -4667,15 +4718,13 @@ def _driver() -> Any:
     hub, the host for a check that the notes in the cache answer, and wfpy
     for those notes and a folder's configs. Nothing else does, and nothing
     of another engine's model. It reads this file's names from ``_host``,
-    this module itself. A file that ``WFPY_DRIVER_TRACE`` names gets a line
-    for each load: its process and its pid."""
+    this module itself. A driver that does not load is a `HostError`
+    (`_own_file`), in a host's process the answer of its request. A file that
+    ``WFPY_DRIVER_TRACE`` names gets a line for each load: its process and
+    its pid."""
     name = f"{__name__}.driver"
     if name not in sys.modules:
-        spec = importlib.util.spec_from_file_location(name, DRIVER_FILE)
-        assert spec is not None and spec.loader is not None
-        module = importlib.util.module_from_spec(spec)
-        vars(module)["_host"] = sys.modules[__name__]
-        spec.loader.exec_module(module)
+        module = _own_file(name, DRIVER_FILE, _host=sys.modules[__name__])
         trace = os.environ.get("WFPY_DRIVER_TRACE")
         if trace:
             roles = {WORKER_ARG: "worker", DOWNLOAD_ARG: "download"}

@@ -9,6 +9,9 @@ that those notes answer.
 
 Each command runs in a wfpy of its own, and the driver's loader says each load
 itself (``WFPY_DRIVER_TRACE``): a test's process may hold the driver already.
+
+And what is said of a driver that does not load, and what a load leaves on the
+disk: nothing.
 """
 
 from __future__ import annotations
@@ -21,6 +24,7 @@ import signal
 import subprocess
 import sys
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -33,6 +37,7 @@ from test_listed_files import new_server as new_server
 from test_listed_files import server as server
 from test_listed_files import stalls_after, until
 from wfpy import _model_host as host_program
+from wfpy import _models_needed
 from wfpy._listed_files import _size
 
 pytestmark = pytest.mark.skipif(os.name != "posix", reason="a virtual environment's bin/python")
@@ -238,3 +243,222 @@ def test_the_driver_imports_the_standard_library_alone_when_it_is_loaded() -> No
     )
     names = set(json.loads(done.stdout)) - {"h"}
     assert names <= set(sys.stdlib_module_names), names - set(sys.stdlib_module_names)
+
+
+# ── A driver that does not load, and what a load leaves ─────────────────
+
+
+def _copy_of_wfpy(tmp_path: Path) -> Path:
+    """wfpy's folder as an installation has it, for a test to change."""
+    copy = tmp_path / "site" / "wfpy"
+    real = Path(host_program.__file__).parent
+    shutil.copytree(real, copy, ignore=shutil.ignore_patterns("__pycache__"))
+    return copy
+
+
+def _shut_in(tmp_path: Path, copy: Path, python: str) -> str:
+    """A host's ``python`` that is shown `_model_host.py` of ``copy``, and
+    nothing else of wfpy's folder."""
+    alone = tmp_path / "alone"
+    alone.mkdir()
+    shutil.copy(copy / "_model_host.py", alone)
+    script = tmp_path / "shut-in"
+    script.write_text(
+        "#!/bin/sh\nfor one; do\n  shift\n"
+        f'  case "$one" in */_model_host.py) one="{alone}/_model_host.py";; esac\n'
+        f'  set -- "$@" "$one"\ndone\nexec "{python}" "$@"\n'
+    )
+    script.chmod(0o755)
+    return str(script)
+
+
+_FAULTS = ["absent", "unreadable", "broken", "shut in"]
+
+
+def _break(copy: Path, fault: str) -> str:
+    """Do ``fault`` to the driver of ``copy``: what is said of its file."""
+    file = copy / "engines" / "diffusers" / "driver.py"
+    if fault == "unreadable":
+        if os.geteuid() == 0:
+            pytest.skip("root reads every file")
+        file.chmod(0)
+        return "cannot be read: Permission denied."
+    if fault == "broken":
+        lines = file.read_text(encoding="utf-8").split("\n")
+        at = lines.index("import math")
+        lines[at] = "import math math"
+        file.write_text("\n".join(lines), encoding="utf-8")
+        return f"does not load: line {at + 1}: invalid syntax."
+    if fault == "absent":
+        file.unlink()
+    return "is not there."
+
+
+@pytest.mark.parametrize("fault", _FAULTS)
+def test_a_driver_that_does_not_load_is_said_with_its_reason(
+    tmp_path: Path, stub_python: str, fault: str
+) -> None:
+    """The reason first, then what to do, in each command; never only how a
+    process of the host's ended."""
+    _publish(tmp_path, "org/vega")
+    copy = _copy_of_wfpy(tmp_path)
+    python = _shut_in(tmp_path, copy, stub_python) if fault == "shut in" else stub_python
+    seen = tmp_path / "alone" if fault == "shut in" else copy
+    why = f"wfpy's file {seen / 'engines' / 'diffusers' / 'driver.py'} {_break(copy, fault)}"
+    fix = "Install wfpy again."
+    if fault != "broken":
+        fix = (
+            "If this model host is shut in (a container, bwrap), let it see wfpy's whole "
+            f"folder, {seen}, not _model_host.py alone. Otherwise, install wfpy again."
+        )
+    table = '[models.m]\nmodel = "org/vega"\nvariant = "fp16"\n'
+    source = _project(tmp_path, python, table)
+    Path(source).write_text(FLOW.replace("MODEL", "m").replace("EXT", ".png"))
+
+    def told(*argv: str, status: int = 1) -> str:
+        done = subprocess.run(
+            [sys.executable, "-c", "from wfpy.cli import main; main()", *argv],
+            cwd=Path(source).parent,
+            env={**_child_env(tmp_path), "PYTHONPATH": str(copy.parent)},
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=120,
+            check=False,
+        )
+        assert done.returncode == status, (argv, done.stdout, done.stderr)
+        assert "Traceback" not in done.stdout + done.stderr, done.stderr
+        return done.stdout + done.stderr
+
+    assert f"Error: {why}\n  {fix}\n" in told("models", "pull", "m")
+    assert f"Error: {why}\n  {fix}\n" in told("models", "inspect", "org/vega")
+    unchecked = "not checked: its engine cannot be used: "
+    assert f"{unchecked}{why}\n{'':<48}  {fix}\n" in told("models", "list", "--check")
+    # As of any engine that a host cannot use: said, and no refusal of a run.
+    assert f"{unchecked}{why}\n  {fix}\n" in told("models", "needed", source, status=0)
+    out = tmp_path / "out"
+    which = "This was the engine 'diffusers' with the model 'm', on the host 'default'."
+    assert f"Error: make: {why}\n  {fix}\n  {which}\n" in told(*_run_argv(source, out))
+    [record] = out.glob("*/run.wf-run.json")
+    assert why in json.loads(record.read_text())["error"]["message"]
+
+
+def _answer(copy: Path, entry: str, request: dict[str, object], *more: str) -> dict[str, Any]:
+    """What a process of a host's (``entry``) answers to one request."""
+    argv = [str(copy / "_model_host.py"), entry, *more, str(os.getpid())]
+    done = subprocess.run(
+        [sys.executable, "-I", *argv],
+        input=json.dumps(request) + "\n",
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert done.returncode == 0, done.stderr
+    answer: dict[str, Any] = json.loads(done.stdout)
+    return answer
+
+
+@pytest.mark.parametrize("fault", ["absent", "broken"])
+@pytest.mark.parametrize("process", ["model", "download"])
+def test_each_process_of_a_host_answers_why_and_where(
+    tmp_path: Path, process: str, fault: str
+) -> None:
+    """A status alone says no reason. The line is for whoever changed it."""
+    copy = _copy_of_wfpy(tmp_path)
+    why = f"wfpy's file {copy / 'engines' / 'diffusers' / 'driver.py'} {_break(copy, fault)}\n"
+    if process == "model":
+        setup = {"id": 1, "op": "setup", "host": "default"}
+        error = _answer(copy, host_program.WORKER_ARG, setup, "diffusers")["error"]
+    else:
+        error = _answer(copy, host_program.DOWNLOAD_ARG, {"model": "org/vega"})
+        assert error["ok"] is False
+    assert error["code"] == "engine-missing" and error["message"].startswith(why)
+    if fault == "broken":
+        assert error["where"] == {"file": "driver.py", "line": int(why.split()[-3][:-1])}
+    else:
+        assert "where" not in error
+
+
+def test_a_download_of_listed_files_answers_why_too(tmp_path: Path) -> None:
+    copy = _copy_of_wfpy(tmp_path)
+    (copy / "_listed_files.py").unlink()
+    request = {"model": "small", "files": {"w": {}}, "cache": str(tmp_path), "partials": "*.part"}
+    answer = _answer(copy, host_program.DOWNLOAD_ARG, request)
+    assert (answer["ok"], answer["code"]) == (False, "engine-missing")
+    assert answer["message"].startswith(f"wfpy's file {copy / '_listed_files.py'} is not there.\n")
+
+
+def test_wfpy_asks_the_host_where_the_driver_does_not_load_in_its_own_process(
+    monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.delitem(sys.modules, f"{host_program.__name__}.driver", raising=False)
+    monkeypatch.setattr(host_program, "DRIVER_FILE", "/nowhere/driver.py")
+    assert _models_needed.driver_here() is None
+    entry = _models_needed.Entry(row={}, request=None, host=None, asks={"tasks": {}})
+    assert entry.asks_the_load
+    assert not _models_needed._refused_here({}, "/nowhere", {"model": "org/vega"})
+    assert capfd.readouterr() == ("", "")
+
+
+def test_a_host_writes_no_file_into_wfpys_folder(tmp_path: Path, stub_python: str) -> None:
+    """Its Python can be another than wfpy's, whose files no uninstall of wfpy
+    removes; and ``-I`` has it read no ``PYTHONDONTWRITEBYTECODE``."""
+    _publish(tmp_path, "org/vega")
+    copy = _copy_of_wfpy(tmp_path)
+    before = sorted(copy.rglob("*"))
+    source = _project(tmp_path, stub_python, '[models.m]\nmodel = "org/vega"\nvariant = "fp16"\n')
+    Path(source).write_text(FLOW.replace("MODEL", "m").replace("EXT", ".png"))
+    environ = {
+        **_child_env(tmp_path),
+        "PYTHONPATH": str(copy.parent),
+        "PYTHONDONTWRITEBYTECODE": "1",
+    }
+    check = ["models", "list", "--check"]
+    for argv in (["models", "pull", "m"], check, _run_argv(source, tmp_path / "out")):
+        subprocess.run(
+            [sys.executable, "-c", "from wfpy.cli import main; main()", *argv],
+            cwd=Path(source).parent,
+            env=environ,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=120,
+            check=True,
+        )
+    assert len(_made(tmp_path / "out", ".png")) == 1
+    assert sorted(copy.rglob("*")) == before
+
+
+@pytest.mark.parametrize(
+    ("file", "loads"),
+    [("engines/diffusers/driver.py", "_driver"), ("_listed_files.py", "_listed_files")],
+)
+def test_the_code_that_runs_is_the_files(tmp_path: Path, file: str, loads: str) -> None:
+    """An edit of the same size, within the same second as the last load: the
+    time and the size by which Python knows old bytecode say nothing of it."""
+    copy = _copy_of_wfpy(tmp_path)
+    before = sorted(copy.rglob("*"))
+    code = (
+        "import importlib.util, sys\n"
+        "spec = importlib.util.spec_from_file_location('h', sys.argv[1])\n"
+        "host = sys.modules['h'] = importlib.util.module_from_spec(spec)\n"
+        "exec(compile(open(sys.argv[1]).read(), sys.argv[1], 'exec'), vars(host))\n"
+        "print(getattr(host, sys.argv[2])().__doc__[:3])\n"
+    )
+
+    def loaded() -> str:
+        return subprocess.run(
+            [sys.executable, "-I", "-c", code, str(copy / "_model_host.py"), loads],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=True,
+        ).stdout.strip()
+
+    text = (copy / file).read_text(encoding="utf-8")
+    at = (copy / file).stat().st_mtime_ns
+    assert loaded() == text[3:6]
+    (copy / file).write_text(text[:3] + "NEW" + text[6:], encoding="utf-8")
+    os.utime(copy / file, ns=(at, at))
+    assert loaded() == "NEW"
+    assert sorted(copy.rglob("*")) == before

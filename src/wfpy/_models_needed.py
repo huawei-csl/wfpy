@@ -91,15 +91,26 @@ class Entry:
         reference, a dtype by part): asked whatever the run may download."""
         if not self.asks:
             return False
-        from wfpy._model_host import _driver
-
-        return bool(_driver().asks_the_load(self.asks))
+        driver = driver_here()
+        return driver is None or bool(driver.asks_the_load(self.asks))
 
     @property
     def refused_at_load(self) -> bool:
         """Its load would refuse what its agents ask, or its engine does not
         do it (``misfits``): what refuses a run as a missing model does."""
         return bool(self.row.get("refusedAtLoad") or self.row.get("misfits"))
+
+
+def driver_here() -> Any | None:
+    """The driver of diffusers in wfpy's own process, for what it can say
+    without a host; None where it does not load (`_model_host._own_file`): the
+    host is asked then, which says why."""
+    from wfpy import _model_host
+
+    try:
+        return _model_host._driver()
+    except _model_host.HostError:
+        return None
 
 
 @dataclasses.dataclass
@@ -617,8 +628,6 @@ def look_here(
     The entries left for their hosts: listed files placed by hand are, since
     reading gigabytes for their hash is the download process's. ``on_entry``
     is told each as it is read."""
-    from wfpy import _model_host
-
     left: list[Entry] = []
     for entry in needed.entries:
         if (
@@ -652,7 +661,10 @@ def look_here(
                     left.append(entry)
             continue
         environ = {**os.environ, **dict(getattr(entry.host, "env", None) or {})}
-        driver = _model_host._driver()
+        driver = driver_here()
+        if driver is None:
+            left.append(entry)
+            continue
         cache = driver.hub_cache_of(environ)
         noted = driver.noted_ready(cache, entry.request)
         # Read of every noted model, asked or not: a package a class of it
@@ -674,10 +686,10 @@ def _refused_here(
     model's note says its class runs; False where it needs
     the library or the host's interpreter (a class that calls a package
     unguarded, `driver.CLASS_PACKAGES`), and the host is to be asked."""
-    from wfpy import _model_host
+    from wfpy._model_host import _model_label
 
-    label = _model_host._model_label(request)
-    refused = _model_host._driver().folder_refusals(folder, request, label, runs=runs)
+    driver = driver_here()
+    refused = driver and driver.folder_refusals(folder, request, _model_label(request), runs=runs)
     if refused is None:
         return False
     if refused:
