@@ -927,6 +927,63 @@ def test_an_edit_of_a_construct_writes_the_port_a_diagram_shows(tmp_path: Path) 
     assert _body(file).endswith("c = if_(p.Out)")
 
 
+#: Two classes that write the port `Sent` each by a word of its own.
+TWO_WORDS = "\n\n".join(
+    f"""@task
+class {name}:
+    class Ports:
+        {word} = Port[str](name="Sent", direction="out")
+
+    @action(consumes={{}}, produces={{"{word}": 1}})
+    def go(self) -> str:
+        return "a"
+"""
+    for name, word in (("Va", "P"), ("Vb", "Q"))
+)
+
+
+@pytest.mark.parametrize(
+    ("entity", "parameter"), [("c", "condition"), ("l", "iterable")], ids=["an-if", "a-loop"]
+)
+@pytest.mark.parametrize(
+    "body",
+    [
+        "k = [Va()][0]\n{made}",
+        "k = Va()\nif 1:\n    k = Vb()\n{made}",
+        # The edit takes lines away above the second one.
+        "k = Va()\n{made}\nif 1:\n    k = Vb()",
+    ],
+    ids=["not-read", "two-classes", "two-classes-one-below"],
+)
+def test_an_edit_of_a_construct_says_the_lines_of_a_port_that_is_not_read(
+    tmp_path: Path, entity: str, parameter: str, body: str
+) -> None:
+    """Its lines are those of the file as the edit leaves it, and they are
+    two, so nothing is said of giving each node a line."""
+    head = f"from wfpy import Port, action, if_, loop, task, workflow\n\n\n{TWO_WORDS}\n\n"
+    made = "c = if_(\n    [\n        1,\n    ]\n)\nl = loop(\n    [\n        1,\n    ]\n)"
+    lines = "".join(f"    {line}\n" for line in body.format(made=made).split("\n"))
+    file = tmp_path / "flow.py"
+    file.write_text(f"{head}@workflow\ndef flow() -> None:\n{lines}")
+    edited = {"entity": entity, "parameterName": parameter, "newValue": "k.Sent"}
+    reply = _edit(file, "updateNodeParameter", workflow="flow", **edited)
+    assert reply.status == "ok", reply.message
+    after = file.read_text().splitlines()
+    at = [number for number, line in enumerate(after, 1) if line.strip().startswith("k = ")]
+    [said] = [w for w in reply.diagnostic["warnings"] if w["code"] == "port_not_read"]
+    assert said["line"] == at[0]
+    if len(at) == 1:
+        assert said["message"].startswith(
+            f"Changed, but wfpy cannot read how 'k' is made (line {at[0]}). The line says 'k.Sent'."
+        )
+    else:
+        assert said["message"] == (
+            f"Changed, but 'Sent' is 'k.P' for Va (line {at[0]}) and 'k.Q' for Vb (line {at[1]}), "
+            "and the line says 'k.Sent'. Put one connection below each of those lines instead, "
+            "with its own word."
+        )
+
+
 @pytest.mark.xfail(
     strict=True,
     reason="an input port as a source is refused by the connection rules (pull request 202): "

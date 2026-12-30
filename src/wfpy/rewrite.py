@@ -1757,7 +1757,9 @@ def _named_strings(root: cst.CSTNode, name: str, connect_keywords: bool = False)
 
 
 class _ReplaceNode(cst.CSTTransformer):
-    """Puts `replacement` where `target` (that very node) is."""
+    """Puts `replacement` where `target` (that very node) is. Every other node
+    but those around it stays the node it was, so that its line can be asked
+    of the edited module (`_line_of`)."""
 
     def __init__(self, target: cst.CSTNode, replacement: cst.CSTNode) -> None:
         super().__init__()
@@ -1772,7 +1774,8 @@ class _ReplaceNode(cst.CSTTransformer):
         if original_node is self._target:
             self.done = True
             return self._replacement
-        return updated_node
+        # Nothing was changed yet, so nothing in this node was.
+        return updated_node if self.done else original_node
 
 
 class _ReplaceNodes(cst.CSTTransformer):
@@ -9008,7 +9011,7 @@ class RewriteEngine:
         class _UpdateParam(_WorkflowBodyTransformer):
             def __init__(self) -> None:
                 super().__init__(fn)
-                self.updated = False
+                self.updated: tuple[cst.Assign, cst.Assign] | None = None
 
             def _set(self, call: cst.Call) -> cst.Call:
                 args = list(call.args)
@@ -9033,15 +9036,18 @@ class RewriteEngine:
                 call = updated_node.value
                 if not (isinstance(target, cst.Name) and target.value == entity and isinstance(call, cst.Call)):
                     return updated_node
-                self.updated = True
                 if isinstance(call.func, cst.Call) and not call.args:
                     # `factory(...)()`: the parameters are the factory's.
-                    return updated_node.with_changes(value=call.with_changes(func=self._set(call.func)))
-                return updated_node.with_changes(value=self._set(call))
+                    call = call.with_changes(func=self._set(call.func))
+                else:
+                    call = self._set(call)
+                changed = updated_node.with_changes(value=call)
+                self.updated = (original_node, changed)
+                return changed
 
         transformer = _UpdateParam()
-        updated = fn.visit(transformer)
-        if not transformer.updated or not isinstance(updated, cst.FunctionDef):
+        fn.visit(transformer)
+        if transformer.updated is None:
             if self._body_assigns(fn, entity):
                 # `x = A() if dry else B()`: no one call is the node's.
                 raise RewriteError(
@@ -9058,7 +9064,9 @@ class RewriteEngine:
                 ),
                 diagnostic={"code": "node_not_found", "name": entity},
             )
-        self._replace_node(fn, updated)
+        # That statement alone: the lines `_warn_not_read` says are of the
+        # nodes read before the edit, as the edit leaves them.
+        self._replace_node(*transformer.updated)
         self._warn_not_read(not_read)
 
     @_checks_agent_arguments
