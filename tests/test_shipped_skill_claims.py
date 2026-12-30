@@ -18,6 +18,7 @@ import subprocess
 import sys
 import time
 from dataclasses import dataclass
+from datetime import date
 from pathlib import Path
 from typing import Any
 
@@ -1087,9 +1088,9 @@ class TestATokenIsAValueOfItsOwn:
         given = run(flow, inputs={"In": [3, 1]}, out_dir=str(tmp_path), max_workers=1)
         assert given == {"Sorted": [[1, 3]], "Read": ["r:[3, 1]"]}
 
-    @pytest.mark.parametrize("marker, found", [(None, True), (object(), True), (Upper, True)])
-    def test_a_marker_that_cannot_change_is_the_same_object(self, tmp_path, marker, found):
-        assert self._is_the_marker(tmp_path, marker) is found
+    @pytest.mark.parametrize("marker", [None, object(), Upper, date(2026, 1, 1)])
+    def test_a_marker_that_cannot_change_is_the_same_object(self, tmp_path, marker):
+        assert self._is_the_marker(tmp_path, marker) is True
 
     def test_a_marker_of_a_class_is_not_the_same_object(self, tmp_path):
         class End:

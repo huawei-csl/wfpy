@@ -1122,6 +1122,10 @@ and Claude Code a turn as well.
   does not happen, so a resume fires it again, with your correction. An input
   given to `run()` is refused the same way, before the run starts. A port that
   nothing reads takes any value, as before.
+  - A picture that Pillow opened from a file of several frames or sizes (an
+    animated GIF, an icon) is refused too, since it reads each from its
+    file: send its path, a `File`. Any other is copied whole, with a PNG's
+    `text` or a TIFF's tags.
 - A token is a copy of what was sent, and no longer the same object: a node that
   finds the end of a stream by `value is DONE` finds it where `DONE` is `None`,
   an enum member or a bare `object()`, and not where it is an instance of your
@@ -1129,7 +1133,7 @@ and Claude Code a turn as well.
   `__eq__`, as a dataclass has. A class copies itself by `__deepcopy__`, and one that returns
   `self` there is not copied. A large list, array or picture costs the time and
   the memory of a copy as it is sent and of one for each task that reads it;
-  text, `bytes`, numbers and a `File` cost nothing.
+  text, `bytes`, numbers, dates and a `File` cost nothing.
 - A run stopped at once is continued from its journal: `wfpy run
   --resume-from <run>` with no `--at-step` (`run(resume_from=<run folder>)`)
   of a run with no checkpoint keeps every firing whose journal line is

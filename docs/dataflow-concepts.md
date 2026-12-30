@@ -117,6 +117,10 @@ action would, and *peeks* without consuming: if it's false, the token stays for
 another action. It looks at a copy of the token, so a guard that changes what it
 is given changes nothing the action, or another node, reads.
 
+It is asked again each time any node fires, for as long as its token waits. A large
+picture or array is copied for it each time: where such a token may wait long, send
+what the guard asks about (its size) on a port of its own, and ask about that.
+
 ```python
 from wfpy import action, guard
 
@@ -244,14 +248,21 @@ values you give `run(inputs=...)` are copied too, and so are the outputs `run()`
 returns.
 
 - **A value that nothing can change goes as it is**: a number, text, `bytes`, a
-  path, a tuple of these. A large `bytes` costs nothing. A large list, array or
+  path, a date or a time, a `Decimal`, a `Fraction`, a `UUID`, an IP address, an enum
+  member, a tuple of these. A large `bytes` costs nothing. A large list, array or
   picture is copied once as it is sent and once for each task that reads it; where
-  that is too much, write it to a file and send the `File`.
+  that is too much, write it to a file and send the `File`. A frozen dataclass is
+  copied too, since its fields may hold a list.
 - **Your own class is copied as Python copies it**, by `copy.deepcopy`'s rules: its
   `__deepcopy__` where it has one. A class whose `__deepcopy__` returns `self` says
   that its values never change, and wfpy hands them on as they are: use it for a
-  value that is large and only read. An exception is copied with its text, its
-  attributes and its traceback, whatever its constructor takes.
+  value that is large and only read. One whose `__getstate__` leaves a part out
+  loses that part. An exception is copied with its text, its attributes and its
+  traceback, whatever its constructor takes.
+- **A picture of Pillow is copied whole**, with what the file it was opened from
+  said beside the pixels (a PNG's `text`, a TIFF's tags). A file of several frames
+  or sizes (an animated GIF, an icon) reads each as it is asked for, and is refused:
+  send its path.
 - **A copy is not the same object.** To mark a token (the end of a stream), send
   `None`, an enum member or a bare `object()`, which are still found by `is` on the
   other side. An instance of your own class is not, nor by `==`, unless the class
@@ -260,7 +271,11 @@ returns.
   lock, a socket, a database connection, or an object that holds one. The error
   names the node, the port and what to send instead: *A generator cannot go on a
   port (reader.Lines): wfpy gives each node its own copy of a token, and this has
-  none. Send a list of its items.*
+  none. Send a list of its items.* A row of `sqlite3` has no copy either: send
+  `dict(row)`.
+- **What a copy does not reach is still shared**: what a function you send holds (its
+  closure), what a `weakref` leads to, and the `bytearray` a `re.Match` was made over.
+  So is an object you give two nodes as a parameter: it never goes on a queue.
 
 ## Agents are actors
 

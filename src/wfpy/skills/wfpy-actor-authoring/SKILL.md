@@ -139,14 +139,15 @@ class Ports:
   the token. An input port does **not** fan in; see `wfpy-graph-composition`.
 - **A token is a value of its own.** It is copied as it is sent and again for each task
   that reads it, so changing a list after it was sent, or the list an action was given,
-  changes nothing another node reads. A number, text, `bytes`, a path and a tuple of these
-  go as they are. A class is copied by `copy.deepcopy`'s rules; one whose `__deepcopy__`
+  changes nothing another node reads. A number, text, `bytes`, a path, a date and a tuple of
+  these go as they are. A class is copied by `copy.deepcopy`'s rules; one whose `__deepcopy__`
   returns `self` says its values never change, and is not copied (a large value that is
   only read). A copy is not the same object: mark the end of a stream with `None`, an enum
   member or a bare `object()`. An instance of a class is not found by `is`, nor by `==`
   unless the class has an `__eq__` (a dataclass has one).
 - **A value that cannot be copied stops the run**: a generator (send a list of its items),
-  an open file (send its path), a lock, a socket, a database connection, or an object that
+  an open file (send its path), a picture opened from a file of several frames, as an
+  animated GIF (send its path), a lock, a socket, a database connection, or an object that
   holds one (make it in the node that uses it).
 - One firing emits exactly **one** token per output port. The count in `produces` does not
   change that: with `produces={"Out": 2}`, a returned list is one token, and wfpy warns of
