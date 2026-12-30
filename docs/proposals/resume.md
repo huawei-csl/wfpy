@@ -158,7 +158,12 @@ sketch below in three places:
   done. A failure inside leaves it set; the checkpoint records it (for an if,
   with the token it passes on). A resumed run finishes that firing rather than
   starting it again: the child carries on its sub-plan without new input, the
-  if or loop runs its branch or body to quiescence, then completes.
+  if or loop runs its branch or body to quiescence, then completes. The
+  checkpoint records `controlScheme` (2): how an `if_` or a `loop` inside
+  another runs. A checkpoint without it, of a workflow that has one inside
+  another, does not say what is left of the inner one, so its run is continued
+  from the journal beside it. Where there is none and it stopped inside one, it
+  is refused in words (`_checkpoint_runtime._not_from_here`).
 - **A loop's position** is the iterable and the number of items taken. The
   iterator is rebuilt on restore and advanced that far. A loop over something
   that cannot be saved (a generator) makes the checkpoint not resumable.
