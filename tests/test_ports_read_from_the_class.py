@@ -1535,10 +1535,13 @@ def _drawn_ports(document: dict[str, Any]) -> list[list[str]]:
 
 def _with_a_workflow(text: str, consumes: str = "{}") -> str:
     """The class as a node of a workflow, with the action a node needs."""
-    does = rf"\g<0>\1    @wf_action(consumes={consumes})\n\1    def go(self, *read): pass\n"
+    does = (
+        rf"\g<0>\1    @wf_action(consumes={consumes})\n\1    @wf_guard(lambda *read: True)\n"
+        r"\1    def go(self, *read): pass" "\n"
+    )
     text, made = re.subn(r"^( *)class T\b[^\n]*:\n", does, text, count=1, flags=re.M)
     assert made == 1
-    takes = "from wfpy import action as wf_action, workflow,"
+    takes = "from wfpy import action as wf_action, guard as wf_guard, workflow,"
     return text.replace("from wfpy import", takes, 1) + (
         "\n\n@workflow\ndef flow():\n    t = T()\n"
     )

@@ -295,7 +295,7 @@ def test_sidecar_error_has_code_and_revision(tmp_path: Path) -> None:
 
 
 _WF_TYPED = '''
-from wfpy import workflow, task
+from wfpy import guard, workflow, task
 
 
 @task
@@ -303,6 +303,7 @@ class Producer:
     class Ports:
         Out = Port[int](direction="out")
 
+    @guard(lambda self: True)
     def action(self) -> int:
         return 1
 
@@ -453,7 +454,7 @@ def test_sidecar_graph_emits_control_flow_scopes(tmp_path: Path) -> None:
 
 
 _WF_BAD_EDGE = '''
-from wfpy import workflow, task
+from wfpy import guard, workflow, task
 
 
 @task
@@ -461,6 +462,7 @@ class Producer:
     class Ports:
         Out = Port[int](direction="out")
 
+    @guard(lambda self: True)
     def action(self) -> int:
         return 1
 

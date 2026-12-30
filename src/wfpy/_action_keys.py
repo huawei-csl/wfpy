@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import ast
 import builtins
-from typing import Any, Iterable, NamedTuple
+from typing import Any, Callable, Iterable, NamedTuple
 
 from wfpy.types import port_side, port_side_by_name
 
@@ -29,11 +29,36 @@ Words = tuple[str, str]
 
 def quoted(value: Any) -> str:
     """A name or a text as a message has it, in double quotes, as a workflow
-    is mostly written; anything else as Python writes it."""
+    is mostly written; anything else as Python writes it; a long one its
+    start."""
     if not isinstance(value, str):
-        return repr(value)
-    inside = "".join('\\"' if char == '"' else repr(char)[1:-1] for char in value)
+        try:
+            return shortened(repr(value))
+        except Exception:  # a class's own, or an int of too many digits
+            return shortened(f"<{type(value).__name__}>")
+    inside = "".join('\\"' if char == '"' else repr(char)[1:-1] for char in shortened(value))
     return f'"{inside}"'
+
+
+def shortened(text: str, most: int = 60) -> str:
+    """``text``, or its start where it is longer than a line of a message has
+    room for."""
+    return text if len(text) <= most else f"{text[: most - 3]}..."
+
+
+#: The most names a message lists.
+_LISTED = 5
+
+
+def listed(items: Iterable[Any], last: str = "and", show: Callable[[Any], str] = str) -> str:
+    """``items``, each as ``show`` writes it, as a sentence lists them: the
+    first few, and how many more there are."""
+    given = list(items)
+    if len(given) > _LISTED + 1:
+        return f"{', '.join(map(show, given[:_LISTED]))} {last} {len(given) - _LISTED} more"
+    if len(given) <= 1:
+        return "".join(map(show, given))
+    return f"{', '.join(map(show, given[:-1]))} {last} {show(given[-1])}"
 
 
 def port_of_key(key: Any, side: str, ports: Iterable[PortRow]) -> str | None:
@@ -121,15 +146,13 @@ def _names_none(action: str, keyword: str, key: Any, ports: list[PortRow]) -> Wo
             if attr != name:
                 others.append(attr)
     could = [
-        quoted(name) + (f" (or {' or '.join(map(quoted, others))})" if others else "")
+        quoted(name) + (f" (or {listed(others, 'or', quoted)})" if others else "")
         for name, others in words.items()
     ]
     if not could:
         hint = f"{owner} has no {kind} port: declare one in its class Ports"
-    elif len(could) == 1:
-        hint = f"Its {kind} port is {could[0]}"
     else:
-        hint = f"Its {kind} ports are {', '.join(could[:-1])} and {could[-1]}"
+        hint = f"Its {kind} port{' is' if len(could) == 1 else 's are'} {listed(could)}"
     named = any(key in port[:2] for port in ports)
     what = f"an {other} port of {owner}" if named else f"no port of {owner}"
     return f"{action} {keyword} {quoted(key)}, which is {what}", f"{hint}."

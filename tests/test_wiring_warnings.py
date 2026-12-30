@@ -18,7 +18,7 @@ from typing import Any
 
 import pytest
 
-from wfpy import Port, action, connect, run, task, workflow
+from wfpy import Port, action, connect, guard, run, task, workflow
 from wfpy.cli import _load_module
 from wfpy.graph import duplicate_connection_notice, second_producer_notice
 from wfpy.sidecar import _handle_request
@@ -380,7 +380,7 @@ def test_the_graph_has_one_edge_for_a_pair_joined_twice(tmp_path: Path) -> None:
 # --- what is one node, what reads its first producer, and where it is said ---
 
 MORE = """\
-from wfpy import Port, action, connect, if_, loop, task, workflow
+from wfpy import Port, action, connect, guard, if_, loop, task, workflow
 
 
 @task
@@ -391,8 +391,9 @@ class Src:
         Out = Port[int](direction="out")
 
     @action(consumes={}, produces={"Out": 1})
+    @guard(lambda self: False)
     def go(self):
-        return None
+        return self.value
 
 
 @task
@@ -596,8 +597,9 @@ def test_a_streamblocks_node_reads_every_producer() -> None:
             Out = Port[str](direction="out")
 
         @action(consumes={}, produces={"Out": 1})
-        def go(self) -> None:
-            return None
+        @guard(lambda self: False)
+        def go(self) -> str:
+            return ""
 
     @streamblocks(facade="instance", network="n.py")
     class Design:

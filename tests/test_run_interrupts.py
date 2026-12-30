@@ -1390,7 +1390,7 @@ def test_a_second_ctrl_c_ends_the_process_and_what_it_started(tmp_path: Path, ho
 
 
 _CLOSING_FLOW = """
-from wfpy import Port, action, connect, task, workflow
+from wfpy import Port, action, connect, guard, task, workflow
 
 
 @task
@@ -1401,9 +1401,8 @@ class Src:
         Out = Port[int](direction="out")
 
     @action(consumes={}, produces={"Out": 1})
+    @guard(lambda self: self._n < 3)
     def go(self):
-        if self._n >= 3:
-            return None
         self._n += 1
         return self._n
 
@@ -1457,7 +1456,7 @@ pathlib.Path.write_text = _slow
 _BIG_FLOW = """
 import os, time
 from pathlib import Path
-from wfpy import Port, action, connect, task, workflow
+from wfpy import Port, action, connect, guard, task, workflow
 
 
 @task
@@ -1468,9 +1467,8 @@ class Big:
         Out = Port[str](direction="out")
 
     @action(consumes={}, produces={"Out": 1})
+    @guard(lambda self: self._n < 2)
     def go(self):
-        if self._n >= 2:
-            return None
         self._n += 1
         return str(self._n) * int(os.environ["BIG"])
 
@@ -3462,7 +3460,7 @@ _ASKS_AND_FAILS = (
     _ASKS.split("@workflow")[0]
     + """
 import time
-from wfpy import action, task
+from wfpy import action, guard, task
 
 
 @task
@@ -3473,9 +3471,8 @@ class Fails:
         Out = Port[int](direction="out")
 
     @action(consumes={}, produces={"Out": 1})
+    @guard(lambda self: not self._done)
     def go(self):
-        if self._done:
-            return None
         self._done = True
         (MARKS / "fails.began").touch()
         deadline = time.monotonic() + 60
@@ -4486,7 +4483,7 @@ def test_the_lines_of_a_stopped_run_are_in_order_in_one_log(tmp_path: Path) -> N
 _EARLY_AND_HELD = """
 import os, time
 from pathlib import Path
-from wfpy import Port, action, connect, task, workflow
+from wfpy import Port, action, connect, guard, task, workflow
 
 MARKS = Path(os.environ["MARKS"])
 
@@ -4505,9 +4502,8 @@ class Early:
         Out = Port[int](direction="out")
 
     @action(consumes={}, produces={"Out": 1})
+    @guard(lambda self: not self._done)
     def go(self):
-        if self._done:
-            return None
         self._done = True
         print("the early firing's line")  # stdout: a block, not a terminal's
         return 1
@@ -4521,9 +4517,8 @@ class Holds:
         Out = Port[int](direction="out")
 
     @action(consumes={}, produces={"Out": 1})
+    @guard(lambda self: not self._done)
     def go(self):
-        if self._done:
-            return None
         self._done = True
         # Printed once the early firing's end has flushed stdout (its
         # `finished` line): nothing flushes it again before the stop's line.
@@ -4746,7 +4741,7 @@ def test_the_first_stop_names_a_generation_its_cancel_ends_at_once(
 _HOLDS = """
 import os, sys, time
 from pathlib import Path
-from wfpy import Port, action, connect, task, workflow
+from wfpy import Port, action, connect, guard, task, workflow
 
 MARKS = Path(os.environ["MARKS"])
 
@@ -4759,9 +4754,8 @@ class Holds:
         Out = Port[int](direction="out")
 
     @action(consumes={}, produces={"Out": 1})
+    @guard(lambda self: not self._done)
     def go(self):
-        if self._done:
-            return None
         self._done = True
         print("the action began")  # stdout: a block when it is not a terminal
         (MARKS / "began").write_text("1")

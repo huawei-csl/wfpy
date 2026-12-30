@@ -20,7 +20,7 @@ import pytest
 from wfpy.sidecar import _handle_request
 
 FLOW = """import wfpy
-from wfpy import Port, action, agent, connect, task, workflow
+from wfpy import Port, action, agent, connect, guard, task, workflow
 
 
 @task
@@ -31,6 +31,7 @@ class Source:
         Out = Port[str](direction="out")
 
     @action(consumes={}, produces={"Out": 1})
+    @guard(lambda self: True)
     def emit(self) -> dict:
         return {"Out": self.path}
 

@@ -18,7 +18,7 @@ from wfpy._context_runtime import (
 from wfpy._file_names import output_file
 from wfpy._node_rules import check_fields, check_guard, fields_of, tokens_of
 from wfpy._run_artifacts import _record_edge_token
-from wfpy.core import ActionDef, _active_wf_config, _WorkflowEnvConfig
+from wfpy.core import ActionDef, PriorityDef, _active_wf_config, _WorkflowEnvConfig
 from wfpy.types import File, Resource
 
 logger = logging.getLogger("wfpy")
@@ -39,8 +39,12 @@ def _ordered_internal_actions(actor: Any) -> list[ActionDef]:
         if not allowed:
             return []
         actions = [adef for adef in actions if adef.name in allowed]
+    return by_priority(actions, meta.priority)
 
-    priority = meta.priority
+
+def by_priority(actions: list[ActionDef], priority: PriorityDef | None) -> list[ActionDef]:
+    """``actions`` in the order they are tried: as defined, or as a class's
+    ``Priority`` says."""
     if priority is None:
         return actions
 

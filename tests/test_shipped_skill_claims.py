@@ -229,7 +229,7 @@ class TestWhatAnActionReturns:
             self.two_outputs(tmp_path / "one", lambda v: {"A": v})
 
     @pytest.mark.parametrize("nothing", [None, {"A": "x", "B": None}, ("x", None)])
-    def test_none_is_never_sent(self, tmp_path, nothing):
+    def test_a_port_given_nothing_fails_the_firing(self, tmp_path, nothing):
         with pytest.raises(NodeRuleBroken, match="^split.go returned (nothing|None) for its port"):
             self.two_outputs(tmp_path, lambda v: nothing)
 
@@ -242,6 +242,42 @@ class TestWhatAnActionReturns:
             self.two_outputs(tmp_path / "long", lambda v: (v, v, v))
         with pytest.raises(NodeRuleBroken, match='^split.go returned a value for "C", which is no'):
             self.two_outputs(tmp_path / "keys", lambda v: {"A": v, "B": v, "C": v})
+
+    def test_an_action_whose_code_returns_nothing_is_refused_before_the_run(self):
+        with pytest.raises(NodeRuleBroken, match='^Split.go returns nothing for its ports "A"'):
+
+            @task
+            class Split:
+                class Ports:
+                    In = Port[str](direction="in")
+                    A = Port[str](direction="out")
+                    B = Port[str](direction="out")
+
+                @action(consumes={"In": 1}, produces={"A": 1, "B": 1})
+                def go(self, value):
+                    self.seen = value
+
+    def test_an_action_that_nothing_stops_is_refused_before_the_run(self):
+        @task
+        class Tick:
+            n: int = 0
+
+            class Ports:
+                Out = Port[int](direction="out")
+
+            @action(consumes={}, produces={"Out": 1})
+            def go(self):
+                self.n += 1
+                return self.n
+
+        @workflow(outputs={"Out": int})
+        def wf() -> None:
+            connect(Tick().Out, "Out")
+
+        with pytest.raises(NodeRuleBroken, match="^Tick.go would never stop firing") as caught:
+            _build_workflow_graph(wf._wfpy_workflow)
+        begun = str(caught.value).split(" See line")[0]
+        assert f"(`{begun} ...`)" in " ".join(_authoring().split())
 
     def test_a_method_named_action_without_its_return_type_sends_nothing(self, tmp_path):
         with pytest.warns(UserWarning, match="^Show.action says no return type") as warned:

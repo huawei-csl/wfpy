@@ -166,6 +166,7 @@ class TestMultiAction:
                 Out = Port[int]()
 
             @action(consumes={}, produces={"Out": 1})
+            @guard(lambda self: True)
             def emit(self) -> int:
                 return 1
 

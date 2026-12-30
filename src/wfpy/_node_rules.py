@@ -5,12 +5,13 @@ node runs. Each rule is held at the first place that can know it is broken:
 
 - the class, where `@task` and its kin make it (`check_class`): a count no
   firing has, a schedule that starts nowhere, a viewer that sends, an action
-  that returns a value and sends on no port;
+  that returns a value and sends on no port, or sends on a port and returns
+  nothing;
 - the node, as it joins a graph (`check_node`): a node of ports and no action,
   a key that names no port, an action whose return type is sent on every output
-  port of a class that has none, an agent's port that no reply can fill. Not
-  the class, since a base may leave its actions, or the ports they name, to
-  the classes made from it;
+  port of a class that has none, an action that nothing could ever stop, an
+  agent's port that no reply can fill. Not the class, since a base may leave its
+  actions, or the ports they name, to the classes made from it;
 - the firing (`check_guard`, `tokens_of`, `check_fields`): a value for each
   port the action sends on and no other, each of its port's type, a guard that
   answers True or False and changes nothing, a parameter left as it was given.
@@ -23,6 +24,8 @@ shows the mistake (`static_faults`)."""
 from __future__ import annotations
 
 import ast
+import collections.abc
+import enum
 import functools
 import inspect
 import sys
@@ -39,15 +42,18 @@ from wfpy._action_keys import (
     Words,
     Written,
     _facade,
+    _is_none,
     _names_bound,
     _runs_its_actions,
     _static_actions,
     _told_whole,
     key_faults,
     keys_by_name,
+    listed,
     quoted,
     rows_declared,
     rows_of,
+    shortened,
 )
 from wfpy.types import Resource, port_side
 
@@ -125,20 +131,21 @@ def _place_of_class(cls: type) -> Place | None:
 # --- the words ----------------------------------------------------------------
 
 
-def _listed(items: Iterable[str], last: str = "and") -> str:
-    given = list(items)
-    if len(given) <= 1:
-        return "".join(given)
-    return f"{', '.join(given[:-1])} {last} {given[-1]}"
-
-
 def _rates(ports: Iterable[str]) -> str:
-    return "{" + ", ".join(f'"{port}": 1' for port in ports) + "}"
+    given = list(ports)
+    more = ["..."] if len(given) > 6 else []
+    some = given[:5] if more else given
+    return "{" + ", ".join([f"{quoted(port)}: 1" for port in some] + more) + "}"
+
+
+def _type(form: _port_types.Form) -> str:
+    """A port's type as a message to a person has it."""
+    return shortened(form.text)
 
 
 def _viewer_output(owner: str, ports: list[str]) -> Words:
     many = len(ports) > 1
-    what = f"output ports, {_listed(ports)}" if many else f"an output port, {ports[0]}"
+    what = f"output ports, {listed(ports)}" if many else f"an output port, {ports[0]}"
     return (
         f"{owner} is a @viewer, and declares {what}",
         f'A viewer sends nothing. Write direction="in", or make {owner} a @task.',
@@ -155,7 +162,7 @@ def _schedule_start(owner: str, initial: str, states: list[str]) -> Words:
     return (
         f"{owner}.Schedule starts in {quoted(initial)}, which no transition starts from",
         f"{owner} would never fire. Its transitions start from "
-        f"{_listed(map(quoted, states))}: write {one} as initial.",
+        f"{listed(states, show=quoted)}: write {one} as initial.",
     )
 
 
@@ -168,14 +175,16 @@ def _rates_of_no_dict(action: str, keyword: str, given: str) -> Words:
 
 def _consumes_count(action: str, port: Any, count: Any) -> Words:
     return (
-        f"{action} consumes {count!r} of {quoted(port)}, and a count is a whole number from 1",
+        f"{action} consumes {quoted(count)} of {quoted(port)}, "
+        "and a count is a whole number from 1",
         "Write how many tokens one firing reads. An action that reads no port has consumes={}.",
     )
 
 
 def _produces_count(action: str, port: Any, count: Any) -> Words:
     return (
-        f"{action} produces {count!r} on {quoted(port)}, and a firing sends one value on a port",
+        f"{action} produces {quoted(count)} on {quoted(port)}, "
+        "and a firing sends one value on a port",
         "Write 1. To send several values, send one at each firing, or send them as one list.",
     )
 
@@ -185,6 +194,27 @@ def _no_action(owner: str, inputs: list[str], outputs: list[str]) -> Words:
         f"{owner} has ports and no action, so it would never fire",
         f"Write @action(consumes={_rates(inputs)}, produces={_rates(outputs)}) on the method "
         "that does its work.",
+    )
+
+
+def _never_stops(action: str, schedule: bool) -> Words:
+    return (
+        f"{action} would never stop firing: it reads no port and has no guard",
+        "Give it a guard that stops it, @guard(lambda self: not self.done), "
+        + (
+            "a port to read, or a transition to a state without it."
+            if schedule
+            else "or a port to read."
+        ),
+    )
+
+
+def _returns_nothing(action: str, ports: list[str], inferred: bool) -> Words:
+    each = "its port" if len(ports) == 1 else "its ports"
+    instead = "say that it returns nothing (-> None)" if inferred else "leave out produces"
+    return (
+        f"{action} returns nothing for {each} {listed(ports, show=quoted)}",
+        f"A firing sends on every port it produces. Return a value for each, or {instead}.",
     )
 
 
@@ -219,7 +249,7 @@ def _not_annotated(
     given = "" if consumes is None else f"consumes={_rates(consumes)}, "
     return (
         f"{action} says no return type, so wfpy takes it to send nothing, and "
-        f"{_listed(ports)} {'is' if len(ports) == 1 else 'are'} never written. A firing that "
+        f"{listed(ports)} {'is' if len(ports) == 1 else 'are'} never written. A firing that "
         "returns a value fails. Write the type it returns (-> int), or what it sends: "
         f"@action({given}produces={_rates(name for _attr, name in outputs)})."
     )
@@ -241,10 +271,10 @@ def unread_inputs_notice(
         for param, name in zip(params, inputs)
         if param != name
     ]
-    why = _listed(waits) or f"it has no parameter for {'it' if one else 'them'}"
+    why = listed(waits) or f"it has no parameter for {'it' if one else 'them'}"
     consumes = params if set(params) <= set(inputs) else inputs[: len(params)]
     return (
-        f"{owner}.action never reads the input{'' if one else 's'} {_listed(left)}: {why}. "
+        f"{owner}.action never reads the input{'' if one else 's'} {listed(left)}: {why}. "
         "wfpy gives the parameters the inputs in the order the class declares them. "
         "Write a parameter for each input, or say which it reads: "
         f"@action(consumes={_rates(consumes)}, produces={_rates(outputs)})."
@@ -273,13 +303,30 @@ def nothing_carried_notice(
 
 
 def _no_reply_is(where: str, form: _port_types.Form) -> Words:
-    instead = "list" if form.kind == _port_types.CONTAINER else "dict"
-    if form.cls is bytes:
-        instead = "str"
     return (
-        f"{where} takes {form.text}, which no agent's reply can be",
-        f"A reply is text or JSON. Declare {instead}, and build the {form.text} in a task.",
+        f"{where} takes {_type(form)}, which no agent's reply can be",
+        f"A reply is text or JSON. Declare {_in_json(form)}, and build the {_type(form)} in a "
+        "task.",
     )
+
+
+def _in_json(form: _port_types.Form) -> str:
+    """The type to declare for a port of a type no reply can be: the one of
+    JSON's that a value of it is made from."""
+    of = next((one for one in form.members() if one.kind != _port_types.NONE), form)
+    if not isinstance(of.cls, type):
+        return "str or dict"
+    if issubclass(of.cls, enum.Enum):
+        numbers = [isinstance(member.value, int) for member in of.cls]
+        return "int" if numbers and all(numbers) else "str"
+    if issubclass(of.cls, collections.abc.Mapping):
+        return "dict"
+    if of.kind == _port_types.CONTAINER:
+        return "list"
+    if issubclass(of.cls, (bytes, bytearray)):
+        return "str"
+    standard = str(of.cls.__module__).partition(".")[0] in sys.stdlib_module_names
+    return "str or dict" if standard else "dict"
 
 
 def _never_called(owner: str, method: str, kind: str) -> str:
@@ -319,18 +366,83 @@ def returns_a_value(fn: ast.stmt | None) -> bool:
         kinds = {member.kind for member in form.members()}
         if not form.is_open and _port_types.NONE not in kinds and None not in form.values:
             return True
-    returned: list[ast.expr] = []
+    parts = _own_parts(fn)
+    if any(isinstance(part, (ast.Yield, ast.YieldFrom)) for part in parts):
+        return False  # what it returns is the generator
+    return any(
+        _is_never_none(part.value)
+        for part in parts
+        if isinstance(part, ast.Return) and part.value is not None
+    )
+
+
+def _own_parts(fn: ast.FunctionDef) -> list[ast.AST]:
+    """Each part of a function's body, but for what is of one written in it."""
+    found: list[ast.AST] = []
     pending: list[ast.AST] = list(fn.body)
     while pending:
         part = pending.pop()
         if isinstance(part, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
             continue
-        if isinstance(part, (ast.Yield, ast.YieldFrom)):
-            return False  # what it returns is the generator
-        if isinstance(part, ast.Return) and part.value is not None:
-            returned.append(part.value)
+        found.append(part)
         pending.extend(ast.iter_child_nodes(part))
-    return any(_is_never_none(value) for value in returned)
+    return found
+
+
+def returns_no_value(fn: ast.stmt | None) -> bool:
+    """Whether the source of an action tells that a firing which comes to its
+    end returned nothing, and that one may come to it."""
+    if not isinstance(fn, ast.FunctionDef):
+        return False
+    bare = False
+    for part in _own_parts(fn):
+        if isinstance(part, (ast.Yield, ast.YieldFrom)):
+            return False
+        if isinstance(part, ast.Return):
+            value = part.value
+            if value is not None and not (isinstance(value, ast.Constant) and value.value is None):
+                return False
+            bare = True
+    return bare or _comes_to_its_end(fn.body)
+
+
+def _comes_to_its_end(body: list[ast.stmt]) -> bool:
+    """Whether ``body`` may be run to its end, as far as its last statement
+    says: not where that raises, ends the program, or is one not read here."""
+    last = body[-1]
+    if isinstance(last, ast.If):
+        return not last.orelse or any(map(_comes_to_its_end, (last.body, last.orelse)))
+    if isinstance(last, ast.With):
+        return _comes_to_its_end(last.body)
+    if isinstance(last, (ast.While, ast.Try, ast.Return)) or hasattr(last, "cases"):
+        return False
+    return not _ends_the_run(last.value if isinstance(last, ast.Expr) else last)
+
+
+def _ends_the_run(part: ast.AST) -> bool:
+    """Whether this ends the firing by an error, or the program."""
+    return isinstance(part, ast.Raise) or (
+        isinstance(part, ast.Call)
+        and ast.unparse(part.func).rpartition(".")[2] in ("exit", "_exit", "quit", "abort", "fail")
+    )
+
+
+def _is_a_stub(fn: ast.stmt | None) -> bool:
+    """Whether a method's body does nothing (``pass``, ``...``, a docstring):
+    a base may leave it to the classes made from it."""
+    return isinstance(fn, ast.FunctionDef) and all(
+        isinstance(stmt, ast.Pass)
+        or (isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Constant))
+        for stmt in fn.body
+    )
+
+
+def _may_end_the_run(fn: ast.stmt | None) -> bool:
+    """Whether an action has a ``raise`` or an ``assert`` of its own, or ends
+    the program: it may stop by that."""
+    return isinstance(fn, ast.FunctionDef) and any(
+        isinstance(part, ast.Assert) or _ends_the_run(part) for part in _own_parts(fn)
+    )
 
 
 _NEVER_NONE = (
@@ -391,6 +503,57 @@ def inferred_action(meta: Any) -> Any:
     return None if adef.name != "action" or hasattr(adef.fn, "_wfpy_action") else adef
 
 
+#: What an action may do in a state of its node: its name, whether it may fire
+#: whatever the node is sent, and the state it leads to.
+Move = tuple[str, bool, str]
+
+
+def fires_for_ever(initial: str, moves: dict[str, list[Move]]) -> str | None:
+    """The action that a node, once it comes to it, fires for ever: one that
+    waits for nothing, in a state that every action it may fire there leaves
+    for such a state again, if it leaves it at all. ``moves`` are the actions
+    of each state in the order they are tried: none after one that waits for
+    nothing is ever reached."""
+    tried: dict[str, list[Move]] = {}
+    for state, every in moves.items():
+        free = next(
+            (at for at, (_name, waits_for_nothing, _to) in enumerate(every) if waits_for_nothing),
+            None,
+        )
+        tried[state] = every if free is None else every[: free + 1]
+    stays = {state for state, some in tried.items() if some and some[-1][1]}
+    while leaves := {s for s in stays if any(to not in stays for _name, _free, to in tried[s])}:
+        stays -= leaves
+    reached = [initial]
+    for state in reached:
+        if state in stays:
+            return tried[state][-1][0]
+        reached += [to for _n, _f, to in tried.get(state, ()) if to not in reached]
+    return None
+
+
+def _endless_action(meta: Any) -> Any:
+    """The action of a node of class ``meta`` that would fire for ever."""
+
+    def free(adef: Any) -> bool:
+        reads = adef.consumes if adef.consumes is not None else meta.input_ports
+        return not reads and adef.guard_fn is None and not _may_end_the_run(_source_of(adef.fn))
+
+    def moves(to: dict[str, str] | None) -> list[Move]:
+        some = [adef for adef in in_order if to is None or adef.name in to]
+        return [(adef.name, free(adef), "" if to is None else to[adef.name]) for adef in some]
+
+    from wfpy._action_runtime import by_priority
+
+    in_order = by_priority(meta.actions, meta.priority)
+    if meta.schedule is None:
+        found = fires_for_ever("", {"": moves(None)})
+    else:
+        by_state = {state: moves(to) for state, to in meta.schedule.by_state.items()}
+        found = fires_for_ever(meta.schedule.initial, by_state)
+    return next((adef for adef in meta.actions if adef.name == found), None)
+
+
 def _sends_on_any_output(adef: Any, actions: list[Any]) -> bool:
     """Whether what an action sends is each output port of its class, by its
     return type: a base with none may leave them to the classes made from it."""
@@ -423,6 +586,9 @@ def check_class(cls: type, kind: str) -> None:
         at = _place_of(adef.fn)
         for words in _rate_faults(f"{owner}.{adef.name}", adef.consumes, adef.produces):
             faults.append(_fault(words, at))
+        nothing = _sends_nothing(adef, meta)
+        if nothing is not None and not _is_a_stub(_source_of(adef.fn)):
+            faults.append(nothing)
         if (
             not adef.produces
             and not _sends_on_any_output(adef, meta.actions)
@@ -458,6 +624,17 @@ def check_class(cls: type, kind: str) -> None:
         ):
             consumes = None if adef.consumes is None else list(adef.consumes)
             _warn_at(adef.fn, cls, _not_annotated(f"{owner}.{adef.name}", owner, consumes, outputs))
+
+
+def _sends_nothing(adef: Any, meta: Any) -> Fault | None:
+    """The fault of an action that sends on a port and returns nothing."""
+    if not isinstance(adef.produces, dict) or not adef.produces:
+        return None
+    if not returns_no_value(_source_of(adef.fn)):
+        return None
+    inferred = is_inferred(adef, meta.actions)
+    words = _returns_nothing(f"{meta.name}.{adef.name}", list(adef.produces), inferred)
+    return _fault(words, _place_of(adef.fn))
 
 
 def _rate_faults(action: str, consumes: Any, produces: Any) -> list[Words]:
@@ -525,7 +702,11 @@ def _warn_at(fn: Any, owner: type, message: str) -> None:
 def check_node(meta: Any) -> None:
     """Refuse a node whose class, that of ``meta``, has ports and no action, a
     key of an action that names no port of it, or, for an agent that converses,
-    an output port of a type no reply can be."""
+    an output port of a type no reply can be. An action that would fire for
+    ever, or whose body is left empty, is refused here too: a class made from
+    its own may give it a guard, or a body."""
+    if "_wfpy_held" in meta.__dict__:
+        return  # another node of this class was
     if meta.kind == "agent":
         _refuse(_ports_no_reply_fills(meta))
         return
@@ -557,7 +738,15 @@ def check_node(meta: Any) -> None:
         ):
             words = _returned_for_nothing(f"{meta.name}.{adef.name}", adef, meta)
             faults.append(_fault(words, _place_of(adef.fn)))
+        nothing = _sends_nothing(adef, meta)
+        if nothing is not None:
+            faults.append(nothing)
+    endless = _endless_action(meta)
+    if endless is not None:
+        words = _never_stops(f"{meta.name}.{endless.name}", meta.schedule is not None)
+        faults.append(_fault(words, _place_of(endless.fn)))
     _refuse(faults)
+    meta.__dict__["_wfpy_held"] = True
 
 
 def _converses(transport: Any) -> bool:
@@ -613,16 +802,19 @@ def _a(noun: str) -> str:
 def shown(value: Any) -> str:
     """A value, short, as a message says what was given."""
     if isinstance(value, str):
-        return f"the text {quoted(value if len(value) <= 40 else value[:37] + '...')}"
+        return f"the text {quoted(shortened(value, 40))}"
     if value is None or isinstance(value, (bool, int, float)):
-        return repr(value)[:40]
+        return shortened(quoted(value), 40)
     if isinstance(value, Resource):
-        return f"the {type(value).__name__} {quoted(str(value.path))}"
+        path = str(value.path)  # its end says which it is
+        return (
+            f"the {type(value).__name__} {quoted(path if len(path) <= 60 else '...' + path[-57:])}"
+        )
     if isinstance(value, type):
-        return f"the class {value.__name__}"
-    if callable(value) and hasattr(value, "__name__"):
-        return f"the function {value.__name__}, not called"
-    return _a(type(value).__name__)
+        return f"the class {shortened(value.__name__)}"
+    if inspect.isroutine(value) and isinstance(getattr(value, "__name__", None), str):
+        return f"the function {shortened(value.__name__)}, not called"
+    return _a(shortened(type(value).__name__))
 
 
 #: A field that is not there.
@@ -666,7 +858,7 @@ def check_guard(actor: Any, adef: Any, verdict: Any, before: dict[str, Any], pla
     where = f"The guard of {node_name(actor, plan)}.{adef.name}"
     changed = _changed(actor.instance, before, every=True)
     if changed:
-        fields = _listed(f"self.{name}" for name in changed)
+        fields = listed(f"self.{name}" for name in changed)
         words = (
             f"{where} changed {fields}, and a guard changes nothing",
             "It may be asked many times for one firing. Make the change in the action.",
@@ -687,7 +879,7 @@ def check_fields(actor: Any, adef: Any, given: dict[str, Any], plan: Any) -> Non
     changed = _changed(actor.instance, given, every=False)
     if changed:
         many = len(changed) > 1
-        fields = _listed(f"self.{name}" for name in changed)
+        fields = listed(f"self.{name}" for name in changed)
         words = (
             f"{node_name(actor, plan)}.{adef.name} changed {fields}, "
             f"{'parameters' if many else 'a parameter'} of the node",
@@ -719,7 +911,7 @@ def tokens_of(actor: Any, adef: Any, result: Any, plan: Any) -> dict[str, Any]:
             values = f"{len(result)} value{'' if len(result) == 1 else 's'}"
             words = (
                 f"{where} returned {values} for its {len(ports)} ports "
-                f"{_listed(map(quoted, ports))}",
+                f"{listed(ports, show=quoted)}",
                 "Return one for each, in that order, or a dict keyed by port.",
             )
             raise _broken(words, at)
@@ -728,7 +920,7 @@ def tokens_of(actor: Any, adef: Any, result: Any, plan: Any) -> dict[str, Any]:
         found = {port: result for port in ports}
     for port, value in found.items():
         if value is None:
-            wrong = f"{where} returned None for its port {quoted(port)}, and None is never sent"
+            wrong = f"{where} returned None for its port {quoted(port)}"
             raise _broken((wrong, _NO_VALUE), at)
         check_type(node_name(actor, plan), _port(actor, port), port, value, where, at)
     return found
@@ -747,7 +939,7 @@ def _returned_nothing(where: str, ports: list[str]) -> Words:
             "A firing sends on every port it produces. If there is no more to send, stop it with "
             "a @guard, or use @source to send one file.",
         )
-    return f"{where} returned nothing for its ports {_listed(map(quoted, ports))}", _NO_VALUE
+    return f"{where} returned nothing for its ports {listed(ports, show=quoted)}", _NO_VALUE
 
 
 def _keyed(
@@ -758,7 +950,7 @@ def _keyed(
     stray = [key for key in given if key not in ports]
     if missing and len(ports) == 1:
         (port,) = ports
-        keys = _listed(quoted(key) for key in list(given)[:5])
+        keys = listed(given, show=quoted)
         instead = "To send the dict itself, return" if dicts else "Return the value itself, or"
         words = (
             f"{where} returned a dict with no value for its port {quoted(port)}",
@@ -771,16 +963,16 @@ def _keyed(
         many = len(stray) > 1
         instead = f" To send a dict, return {{{quoted(ports[0])}: value}}." if dicts else ""
         words = (
-            f"{where} returned a value for {_listed(map(quoted, stray))}, "
+            f"{where} returned a value for {listed(stray, show=quoted)}, "
             f"{'which are no ports' if many else 'which is no port'} it sends on",
             "wfpy reads a returned dict as {port: value}, and this action sends on "
-            f"{_listed(map(quoted, ports))}.{instead}",
+            f"{listed(ports, show=quoted)}.{instead}",
         )
         raise _broken(words, at)
     if missing:
         wrong = (
             f"{where} returned no value for its port{'s' if len(missing) > 1 else ''} "
-            f"{_listed(map(quoted, missing))}"
+            f"{listed(missing, show=quoted)}"
         )
         raise _broken((wrong, _NO_VALUE), at)
     return {port: given[port] for port in ports}
@@ -825,7 +1017,7 @@ def form_of(port: Any) -> _port_types.Form:
 def not_taken(node: str, port: str, form: _port_types.Form, value: Any) -> str:
     """A value that is not of its port's type: the port, what it takes, and
     what it was given."""
-    return f"{node}.{port} takes {form.text}, and was given {shown(value)}"
+    return f"{node}.{port} takes {_type(form)}, and was given {shown(value)}"
 
 
 def check_type(
@@ -852,9 +1044,9 @@ def reply_refused(
     more times; ``note`` is what is known of how the reply ended."""
     again = {1: "again", 2: "again twice"}.get(asked, f"again {asked} times")
     words = (
-        f"{where} takes {form.text}, and the agent gave it {shown(value)}{note}",
+        f"{where} takes {_type(form)}, and the agent gave it {shown(value)}{note}",
         (f"wfpy told the model so and asked {again}. " if asked else "")
-        + f"Say in the prompt to answer with {form.text}, or declare the port of the type "
+        + f"Say in the prompt to answer with {_type(form)}, or declare the port of the type "
         "the agent gives.",
     )
     return _broken(words, _place_of_class(agent))
@@ -869,13 +1061,13 @@ def mock_refused(
     outputs = f"mock_outputs={{{quoted(port)}: ...}}"
     if given:
         words = (
-            f"{where} takes {form.text}, and mock_outputs gives it {shown(value)}",
+            f"{where} takes {_type(form)}, and mock_outputs gives it {shown(value)}",
             f"Write a value the port takes: {outputs}.",
         )
     else:
         words = (
-            f"{where} takes {form.text}, and the mock has none to give",
-            f"wfpy makes up a number, a text, a list or a dict, and no {form.text}. "
+            f"{where} takes {_type(form)}, and the mock has none to give",
+            f"wfpy makes up a number, a text, a list or a dict, and no {_type(form)}. "
             f"Write one in {outputs}.",
         )
     return _broken(words, _place_of_class(agent))
@@ -924,11 +1116,19 @@ def static_faults(
             for _attr, name, side in _each_once(rows):
                 sides[port_side(name, side)].append(name)
             faults.append(_fault(_no_action(node.name, sides["in"], sides["out"]), of_class))
-        if none:
-            inferred = _static_inferred(chain, rows)
-            refused = None if inferred is None else _inferred_fault(inferred)
-            if refused is not None:
-                faults.append(refused)
+        inferred = _static_inferred(chain, rows) if none else None
+        refused = None if inferred is None else _inferred_fault(inferred)
+        if refused is not None:
+            faults.append(refused)
+        # The order the actions are tried in is not read from a `Priority`.
+        ordered = any(
+            "Priority" in _names_bound(stmt) for _f, klass in chain for stmt in klass.body
+        )
+        if schedule is not False and not unsure and not ordered:
+            told = schedule if isinstance(schedule, _Schedule) else None
+            endless = _static_endless(node.name, actions, inferred, rows, told)
+            if endless is not None:
+                faults.append(endless)
     # Looked at last: only of a class there is something to say of.
     if faults and all(_told_whole(index.tree(held_in), klass) for held_in, klass in chain):
         return faults
@@ -1076,7 +1276,54 @@ def _static_action_faults(
         consumes = list(rates["consumes"]) if isinstance(rates.get("consumes"), dict) else None
         words = _no_port_for(where, owner, bare and returns is None, consumes, outputs)
         faults.append(_fault(words, at))
+    if isinstance(sends, (dict, list)) and sends and returns_no_value(written.fn):
+        faults.append(_fault(_returns_nothing(where, list(sends), bare), at))
     return faults
+
+
+def _static_endless(
+    owner: str,
+    actions: dict[str, Written],
+    inferred: _Inferred | None,
+    rows: list[PortRow],
+    schedule: _Schedule | None,
+) -> Fault | None:
+    """The fault of an action of a class that would fire for ever, of
+    ``actions``, all it has, or of the one wfpy infers."""
+    reads_ports = any(port_side(name, side) == "in" for _attr, name, side in rows)
+    free: dict[str, bool] = {}
+    places: dict[str, Place] = {}
+    if inferred is not None:
+        method = inferred.method
+        guarded = bool(method.decorator_list)
+        free["action"] = not inferred.consumes and not guarded and not _may_end_the_run(method)
+        places["action"] = inferred.at
+    for name, written in actions.items():
+        given = written.keywords.get("consumes")
+        if _is_none(given):
+            reads = reads_ports
+        elif isinstance(given, ast.Dict):
+            reads = bool(given.keys)
+        else:
+            return None  # written by a name, or worked out
+        guarded = len(getattr(written.fn, "decorator_list", ())) > 1
+        free[name] = not reads and not guarded and not _may_end_the_run(written.fn)
+        places[name] = (written.file, written.line)
+    if schedule is None:
+        found = fires_for_ever("", {"": [(name, held, "") for name, held in free.items()]})
+    else:
+        moves: dict[str, list[Move]] = {}
+        for state, action, to in schedule.transitions:
+            if action not in free:
+                return None
+            moves.setdefault(state, []).append((action, free[action], to))
+        order = list(free)
+        for some in moves.values():
+            some.sort(key=lambda move: order.index(move[0]))
+        found = fires_for_ever(schedule.initial, moves)
+    if found is None:
+        return None
+    return _fault(_never_stops(f"{owner}.{found}", schedule is not None), places[found])
 
 
 def _ast_says_nothing(returns: ast.expr | None) -> bool:
@@ -1203,9 +1450,13 @@ def _static_inferred(
 
 def _inferred_fault(read: _Inferred) -> Fault | None:
     """What a run refuses of the action wfpy infers: it returns a value, and
-    sends nothing, for want of a return type or of an output port."""
-    if read.outputs and not _ast_says_nothing(read.method.returns):
-        return None  # it sends on each of them
+    sends nothing, for want of a return type or of an output port; or it says
+    a return type, and returns nothing."""
+    if read.outputs and not _ast_says_nothing(read.method.returns):  # it sends on each
+        if not returns_no_value(read.method):
+            return None
+        ports = [name for _attr, name in read.outputs]
+        return _fault(_returns_nothing(f"{read.owner}.action", ports, True), read.at)
     if not returns_a_value(read.method):
         return None
     words = _no_port_for(
