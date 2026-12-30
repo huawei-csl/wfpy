@@ -2093,17 +2093,20 @@ def _step_internal(actor: RuntimeActor, out_dir: Path, plan: FifoPlan, verbose: 
 # ── Control nodes ─────────────────────────────────────────────────────────
 
 
-def _control_scopes(plan: FifoPlan, scope_id: str) -> set[str]:
-    """Return a set containing scope_id and all descendant scopes."""
-    scopes = {scope_id}
-    added = True
-    while added:
-        added = False
-        for scope in plan.scopes.values():
-            if scope.parent_id in scopes and scope.id not in scopes:
-                scopes.add(scope.id)
-                added = True
-    return scopes
+def _start_scope(plan: FifoPlan, scope_id: str) -> list[str]:
+    """A branch or a body about to run: the scopes that run with it.
+
+    Itself alone. An `if_` or a `loop` in it is one of its actors, and opens
+    its own branch or body when it fires: a scope opened from above it runs
+    with nobody asked, both branches of an `if_` for every item. Each of them
+    starts afresh, as the body does: a value written in the source
+    (`if_(FLAG)`, `loop([1, 2])`) is read each time the body runs.
+    """
+    for actor in plan.actors:
+        if actor.scope_id == scope_id and actor.kind.startswith("control-"):
+            actor._control_condition_used = False  # type: ignore[attr-defined]
+            actor._control_iter_used = False  # type: ignore[attr-defined]
+    return [scope_id]
 
 
 def _execute_scope_until_quiescence(
@@ -2174,7 +2177,7 @@ def _step_control_if(
 
     # Execute branch subgraph to quiescence (root remains active)
     actor.pending = {
-        "scopes": sorted(_control_scopes(plan, branch_scope)),
+        "scopes": _start_scope(plan, branch_scope),
         "emit": cond_value,
     }
     return _finish_control(actor, plan, out_dir, verbose, active_scopes)
@@ -2193,7 +2196,10 @@ def _finish_control(
     holds the scopes it was running and, for an if, the token it passes on.
     """
     pending = actor.pending
-    assert pending is not None
+    assert pending is not None and actor.control is not None
+    # The construct's own: a checkpoint of an earlier wfpy holds the scopes
+    # below it too.
+    running = set(pending["scopes"]) & set(actor.control.scopes.values())
     base_scopes = active_scopes or {"scope:root"}
     actor._control_running = True
     try:
@@ -2201,7 +2207,7 @@ def _finish_control(
             plan,
             out_dir,
             verbose,
-            base_scopes | set(pending["scopes"]),
+            base_scopes | running,
         )
     finally:
         actor._control_running = False
@@ -2280,7 +2286,7 @@ def _step_control_loop(
     # Execute loop body subgraph to quiescence (root remains active)
     body_scope = record.scopes.get("body")
     if body_scope:
-        actor.pending = {"scopes": sorted(_control_scopes(plan, body_scope))}
+        actor.pending = {"scopes": _start_scope(plan, body_scope)}
         return _finish_control(actor, plan, out_dir, verbose, active_scopes)
 
     actor.fire_count += 1

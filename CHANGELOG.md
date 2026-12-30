@@ -1460,6 +1460,10 @@ and Claude Code a turn as well.
   3.11, a generator without parentheses in an f-string's field
   (`f"{x for x in y}"`). The IDE draws no node of such a file and gives
   libcst's error; `wfpy run` and `wfpy plan` run and draw it as before.
+- A value written in an `if_()` or a `loop()` that is in a loop's body or in a
+  branch is read each time that body or branch runs. `loop([1, 2])` in the
+  body of a loop over two items goes through its list twice; it did for the
+  first item only.
 
 ### Fixed
 - A workflow with an input and an output of one name (an image in, an image
@@ -2996,6 +3000,11 @@ and Claude Code a turn as well.
   reader reads what is left in the log once it has seen the host gone
   (it returned without a last read where the host wrote and ended
   between two of its looks).
+- An `if_` inside a loop's body, or inside a branch, ran both of its branches,
+  whatever the condition: `with loop([1, 2, 3])` around an `if_` that is
+  always true fired the nodes of `else_` for every item. A construct that ran
+  opened every branch and body below its own. It opens its own alone, and an
+  `if_` or a `loop` inside opens one when it fires.
 
 ### Documentation
 - A task's folder for the files it makes: the run's, which
