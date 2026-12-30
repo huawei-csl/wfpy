@@ -504,8 +504,9 @@ class ProjectIndex:
     def uses_of(self, target: Definition) -> tuple[list[dict[str, object]], list[dict[str, str]]]:
         """Each workflow of the project with an instance of ``target`` (its
         file, name and instances), and the files that could not be read. A
-        file where a function makes one some other way has an entry of its
-        own, with no workflow and no instances: an edit looks there too."""
+        file with no such workflow, where a function makes one or is given
+        one, has an entry with no workflow and no instances: an edit reads
+        the whole of each file."""
         used_in: list[dict[str, object]] = []
         unchecked: list[dict[str, str]] = []
         may, words = self._files_that_may(target)
@@ -529,6 +530,7 @@ class ProjectIndex:
                     }
                 )
                 continue
+            found = len(used_in)
             for workflow in self.workflows(path):
                 instances = self.instances_of(path, workflow, target)
                 if instances:
@@ -539,7 +541,7 @@ class ProjectIndex:
                             "instances": instances,
                         }
                     )
-            if path.resolve() in may:
+            if path.resolve() in may and len(used_in) == found:
                 used_in.append({"file": str(path.resolve()), "workflow": "", "instances": []})
         return used_in, unchecked
 
