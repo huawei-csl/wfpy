@@ -15,6 +15,9 @@ A field is added to these, never renamed or given another meaning; each line
 of `--json-lines` carries `"v": 1`, which a change that a reader must know of
 raises.
 
+Where the rest of a generation is (its model's process starting, the load, the
+steps) is `docs/generation-progress.md`.
+
 ## How far a download is
 
 A download first asks the hub what it will fetch (huggingface_hub's own

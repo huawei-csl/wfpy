@@ -1734,14 +1734,22 @@ class HostRegistry:
         self.on_start: list[Callable[[ModelHost], None]] = []
 
     def host_for(
-        self, spec: HostSpec, generations: Generations | None = None
+        self,
+        spec: HostSpec,
+        generations: Generations | None = None,
+        on_wait: Callable[[], None] | None = None,
     ) -> tuple[ModelHost, bool]:
         """The running host for ``spec``, and whether it was started now. A
         host being closed is not handed out: this waits for it to end, and
         starts another; one whose process has exited already is replaced at
         once. A run interrupted meanwhile (``generations``), while another
         run's start of the table or a close is waited for, stops waiting at
-        once, and starts no host."""
+        once, and starts no host. ``on_wait`` is called first where no host
+        is ready: one is started, or its start is waited for."""
+        with self._guard:
+            ready = self._hosts.get(spec)
+        if on_wait is not None and (ready is None or not ready.alive()):
+            on_wait()
         with self._guard:
             # One lock per table for the life of the process: a lock dropped
             # while a run waits on it would let a second start begin.
@@ -1980,9 +1988,10 @@ def generate(
     cancelled, and a host that does not end it within the grace is killed. An
     interrupt cancels the load: a download ends at once, and a load in the
     library ends on the host, where the next firing finds the model loaded;
-    ``on_load_event`` gets the load's events (``downloading``,
-    ``downloaded``). The wait for the model and the device, from
-    ``waiting``, is bounded by ``wait_timeout_s``.
+    ``on_load_event`` gets the load's events (``loading``, ``starting``,
+    ``building``, ``waiting``, ``downloading``, ``downloaded``). The wait
+    for the model and the device, from ``waiting``, is bounded by
+    ``wait_timeout_s``.
     Everything else counts against ``timeout_s``: at that limit a generation
     is cancelled, and a host that does not end it within ``cancel_grace_s``
     is killed, with every model it held. An interrupt of the run cancels it

@@ -22,7 +22,7 @@ from wfpy import _child_group, _run_folder
 from wfpy._agent_validation_runtime import _is_resource_type
 from wfpy._context_runtime import _actor_context_policy, _apply_context_patch
 from wfpy._run_artifacts import _record_edge_token
-from wfpy._stdio_runtime import say
+from wfpy._stdio_runtime import say, terminal_given
 from wfpy._validation_runtime import run_port_validators
 from wfpy.core import TaskMeta
 
@@ -320,9 +320,10 @@ def _step_external(
     if tool_spec.inherit_stdio:
         # Streamed to our own output as it comes, with the last lines kept:
         # a failure then says what the tool said, not "(no stderr)".
-        returncode, stdout_text, stderr_text = _run_streaming(
-            run_cmd, cwd=cwd, env=env, shell=tool_spec.shell
-        )
+        with terminal_given():
+            returncode, stdout_text, stderr_text = _run_streaming(
+                run_cmd, cwd=cwd, env=env, shell=tool_spec.shell
+            )
     else:
         # No terminal: a session of its own, stdin /dev/null (`_child_group`).
         proc = _child_group.run(
