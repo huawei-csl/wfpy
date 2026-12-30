@@ -632,7 +632,7 @@ By code, there is more:
 
 | Code | Field | What it is |
 | --- | --- | --- |
-| `not-cached` | `pull` | the command that downloads it, as a list of words, the same as in `wfpy models needed --json`. It names the project's folder, so it runs from anywhere |
+| `not-cached` | `pull` | the command that downloads it, as a list of words, the same as in `wfpy models needed --json`. It names the project's folder, so it runs from anywhere. Absent where wfpy downloads nothing whatever allows it, since the table's token may be sent to no one: `reason` says why and `fix` the settings that let it (docs/proposals/generation-agents.md, Trust and safety) |
 | | `store` | `hub`: a model or a LoRA of the Hugging Face hub. `listed-files`: the files an engine lists |
 | `no-access` | `page` | the page of a gated model, where the person accepts its licence |
 | | `address`, `file` | a file an engine lists that its server refused: its address and its name |

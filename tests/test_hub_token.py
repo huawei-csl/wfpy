@@ -8,6 +8,7 @@ by what the stand-in hub received."""
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 from typing import Any
 
@@ -27,6 +28,7 @@ from test_generation_diffusers import (
 )
 from test_hub_models import _hub, _image
 from wfpy import _hub_models, connectors
+from wfpy._failure_fields import fields_of
 from wfpy._model_host_client import ModelHost, ModelHostError
 from wfpy._models_needed import ModelsMissing
 
@@ -121,6 +123,25 @@ def _fires(tmp_path: Path, source: str, lora: bool, **more: Any) -> None:
     _run(_flow(_illustrator(options=options)), tmp_path, source, **more)
 
 
+def _in_fields(error: Exception, address: str | None) -> None:
+    """What the run's record has beside the line: why and what to do, and no
+    way that would download, since none does. The line names the variable, and
+    no field."""
+    fields = fields_of(error)
+    assert (fields["code"], fields["store"]) == ("not-cached", "hub")
+    assert not {"pull", "command"} & set(fields)
+    assert "wfpy sent your token (...) to no one, and downloaded nothing." in fields["reason"]
+    first, *lines = fields["fix"].splitlines()
+    assert first.startswith("If you trust this, ") and "[" in "".join([first, *lines])
+    assert "If you trust this" not in fields["reason"]
+    assert ("HF_ENDPOINT = " in fields["fix"]) is bool(address)
+    assert ('token_env = "..."' in lines) is not bool(address)
+    assert not [name for name in ("OTHER", "NOT_SET", "HF_TOKEN") if name in json.dumps(fields)]
+    # The two are one text, but for the name.
+    said = " ".join(re.sub(r"\b(OTHER|HF_TOKEN)\b", "...", str(error)).split())
+    assert " ".join(f"{fields['reason']} {fields['fix']}".split()) in said
+
+
 @pytest.mark.parametrize("word", WORDS)
 @pytest.mark.parametrize("lora", [False, True], ids=["model", "lora"])
 @pytest.mark.parametrize("way", ["firing", "run", "pull", "check"])
@@ -157,6 +178,7 @@ def test_a_token_goes_only_where_the_person_or_the_hub_says(
                 _fires(tmp_path, source, lora, allow_missing_models=True)
             assert err.value.code == "not-cached"
             said = str(err.value)
+            _in_fields(err.value, address)
     elif way == "run" and goes:
         _fires(tmp_path, source, lora)
     elif way == "run":
