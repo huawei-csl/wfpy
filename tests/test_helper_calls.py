@@ -860,6 +860,15 @@ def test_a_factory_s_own_workflow_is_not_said_for_the_call(written: Any) -> None
     assert _said(_sidecar(path)) == []
 
 
+def test_a_dict_of_the_body_is_not_python_s(written: Any) -> None:
+    path = written(
+        "def line(nodes):\n    connect(nodes['a'].Out, nodes['b'].In)\n",
+        THREE + "    dict = lambda a, b: {'a': a, 'b': c}\n    line(dict(a=a, b=b))\n",
+    )
+    assert _drawn(_run(path)[0])[1] == ["a.Out -> c.In"]
+    assert _drawn(_sidecar(path))[1] == []
+
+
 def test_a_namespace_of_the_file_is_not_python_s(written: Any) -> None:
     path = written(
         "def SimpleNamespace(**of):\n    return Kit(of['b'], of['a'])\n"
