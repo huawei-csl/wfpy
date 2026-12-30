@@ -385,9 +385,11 @@ def _write_queue_trace(
     """Write run.wf-queues.json -- for a run that failed as for one that did not.
 
     A failed run is the run most worth stepping through, and the trace is what
-    the IDE steps through and what a resume at a step reads.
+    the IDE steps through and what a resume at a step reads. A run in which
+    no node fired has one too, with no step: its ``leftovers`` say what waits,
+    and no other file does.
     """
-    if plan.queue_trace and plan.queue_trace.steps:
+    if plan.queue_trace:
         trace_json = plan.queue_trace.build(finished_at.isoformat(), plan)
         qt_path = run_out_dir / "run.wf-queues.json"
         steps = list(trace_json.get("steps") or [])

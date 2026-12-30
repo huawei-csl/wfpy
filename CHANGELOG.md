@@ -1483,6 +1483,14 @@ and Claude Code a turn as well.
   3.11, a generator without parentheses in an f-string's field
   (`f"{x for x in y}"`). The IDE draws no node of such a file and gives
   libcst's error; `wfpy run` and `wfpy plan` run and draw it as before.
+- A run in which no node fired writes its `run.wf-queues.json` too, with a
+  `stepCount` of 0 and its `leftovers`. It was left out, so nothing said what
+  waited on the queues of a run given part of its inputs, of one whose first
+  firing failed, or of one continued from a checkpoint with nothing left to
+  fire. No file now means that the queue trace was off, or that the run ended
+  before it could write it. Run again at a step (`--at-step 1`), such a run is
+  refused because it completed no step, and not because it "kept no queue
+  trace".
 - A value written in an `if_()` or a `loop()` that is in a loop's body or in a
   branch is read each time that body or branch runs. `loop([1, 2])` in the
   body of a loop over two items goes through its list twice; it did for the
