@@ -206,7 +206,7 @@ def test_a_model_of_the_driver_loads_it_where_it_is_asked_and_nowhere_else(
 def test_a_token_held_back_loads_the_driver_in_wfpy_alone(tmp_path: Path, stub_python: str) -> None:
     """A project names a variable of the person's for a model of the hub
     (`wfpy._secret_pairs`): wfpy sees by itself that the cache has nothing of
-    it, and starts no host to refuse it."""
+    it, or its index alone, and starts no host to refuse it."""
     _publish(tmp_path, "org/vega")
     source = _project(tmp_path, stub_python, '[models.m]\nmodel = "org/vega"\ntoken_env = "MINE"\n')
     Path(source).write_text(FLOW.replace("MODEL", "m").replace("EXT", ".png"))
@@ -217,6 +217,10 @@ def test_a_token_held_back_loads_the_driver_in_wfpy_alone(tmp_path: Path, stub_p
         [*_run_argv(source, tmp_path / "out"), "--allow-model-download"],
     ):
         assert _loads(tmp_path, source, *argv, status=1) == {"wfpy": 1}, argv
+    index = tmp_path / "hf" / "hub" / "models--org--vega" / "snapshots" / "abc" / "model_index.json"
+    index.parent.mkdir(parents=True)
+    index.write_text("{}")
+    assert _loads(tmp_path, source, "models", "pull", "m", status=1) == {"wfpy": 1}
 
 
 def test_a_token_held_back_of_listed_files_loads_the_driver_in_no_process(
