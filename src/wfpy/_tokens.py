@@ -19,9 +19,14 @@ with no copy (`hand_on`).
 A value that nothing can change is handed on as it is, at both ends
 (`_AS_IT_IS`). Everything else is copied as Python copies it (`copy.deepcopy`:
 a class's ``__deepcopy__``, else its ``__reduce_ex__``), by a walk of this
-module's own for three reasons: a list of numbers is copied at the speed of C,
-an exception is copied by its state (`_exception`), and a value that cannot be
-copied is known, so that the error can name it (`TokenNotCopied`).
+module's own for four reasons: a list of numbers is copied at the speed of C,
+an exception is copied by its state (`_exception`), so is a picture of Pillow
+(`_picture`), and a value that cannot be copied is known, so that the error can
+name it (`TokenNotCopied`). A copy is whole, or it is refused.
+
+What stays shared, since a copy does not reach it: what a function holds (its
+closure, its defaults), what a ``weakref`` leads to, and the ``bytearray`` a
+``re.Match`` was made over.
 """
 
 from __future__ import annotations
@@ -29,40 +34,59 @@ from __future__ import annotations
 import collections
 import contextlib
 import copyreg
+import datetime
+import decimal
+import enum
+import fractions
 import io
+import ipaddress
 import itertools
 import operator
 import pathlib
 import re
+import sys
 import threading
 import types
+import uuid
 import weakref
+import zoneinfo
 from collections.abc import Callable, Iterable
 from typing import Any
 
 from wfpy._run_artifacts import _record_edge_token
 
-#: The types whose values go on a queue as they are. Nothing can change a
-#: value of the first two rows; the third names code, which `copy.deepcopy`
-#: does not copy either and every node reaches by an import. By the exact
-#: type: a subclass may hold more.
-_AS_IT_IS: frozenset[type] = frozenset(
+#: The types of Python whose values nothing can change.
+_NEVER_CHANGE: frozenset[type] = frozenset(
     {
         *(type(None), bool, int, float, complex, str, bytes, range, object),
         *(type(...), type(NotImplemented), re.Pattern, re.Match),
         *(pathlib.PosixPath, pathlib.WindowsPath, pathlib.PurePosixPath, pathlib.PureWindowsPath),
-        *(type, types.FunctionType, types.BuiltinFunctionType, types.ModuleType, types.CodeType),
-        *(property, weakref.ref),
+        # A `datetime` and a `time` hold a time zone, which may be of a
+        # person's own class: `_dated`.
+        *(datetime.date, datetime.timedelta, datetime.timezone, zoneinfo.ZoneInfo),
+        *(decimal.Decimal, fractions.Fraction, uuid.UUID),
+        *(ipaddress.IPv4Address, ipaddress.IPv6Address),
     }
 )
 
+#: The types whose values go on a queue as they are: those, and code, which
+#: `copy.deepcopy` does not copy either and every node reaches by an import.
+#: By the exact type, since a subclass may hold more. So a frozen dataclass is
+#: not here: its fields may hold a list, and are copied. Nor is the token an
+#: action returns as it was given it: that it is the same object does not say
+#: that the action left it alone, or that it keeps none on ``self``.
+_AS_IT_IS: frozenset[type] = _NEVER_CHANGE | {
+    *(type, types.FunctionType, types.BuiltinFunctionType, types.ModuleType, types.CodeType),
+    *(property, weakref.ref),
+}
 
-def own(value: Any) -> Any:
+
+def own(value: Any, memo: dict[int, Any] | None = None) -> Any:
     """A copy of *value* that shares nothing with it that can change; *value*
     itself where nothing can change it. Raises `_NotCopied`."""
     if type(value) in _AS_IT_IS:
         return value
-    return _copy(value, {})
+    return _copy(value, {} if memo is None else memo)
 
 
 class _NotCopied(Exception):
@@ -81,19 +105,26 @@ def _copy(value: Any, memo: dict[int, Any]) -> Any:
     known = memo.get(id(value), memo)
     if known is not memo:
         return known
-    if issubclass(cls, type):
-        return value
+    if issubclass(cls, (type, enum.Enum)):
+        return value  # one of a kind
     copier = _COPIERS.get(cls)
     try:
         if copier is not None:
             return copier(value, memo)
-        by_the_class = getattr(value, "__deepcopy__", None)
+        # Asked of the class, as Python asks for its special methods: a value
+        # may answer for any name (a dict whose keys are its attributes, an
+        # object that hands its attributes on).
+        by_the_class = getattr(cls, "__deepcopy__", None)
         if by_the_class is not None:
             # One that returns the value itself says that nothing can change
             # it, and is taken at its word.
-            new = by_the_class(memo)
-        elif isinstance(value, BaseException):
+            new = by_the_class(value, memo)
+        elif issubclass(cls, BaseException):
             new = _exception(value, memo)
+        elif _is_a_picture(cls):
+            new = _picture(value, memo)
+        elif issubclass(cls, io.IOBase) and value.closed:
+            new = value  # nobody reads it, or writes to it, any more
         else:
             new = _made_again(value, memo)
     except (_NotCopied, RecursionError, MemoryError):
@@ -200,6 +231,12 @@ def _proxy(value: types.MappingProxyType[Any, Any], memo: dict[int, Any]) -> Any
     return types.MappingProxyType(_copy(held, memo))
 
 
+def _dated(value: Any, memo: dict[int, Any]) -> Any:
+    """A ``datetime`` or a ``time``: as it is, but for a time zone of a class
+    that may hold more."""
+    return value if type(value.tzinfo) in _NEVER_CHANGE else _made_again(value, memo)
+
+
 def _refused(value: Any, memo: dict[int, Any]) -> Any:
     """A ``TemporaryDirectory``'s clean-up is tied to the first one: Python
     would copy the object, and remove its folder as the sender's went."""
@@ -215,6 +252,8 @@ _COPIERS: dict[type, Callable[[Any, dict[int, Any]], Any]] = {
     frozenset: _frozenset,
     types.MethodType: _method,
     types.MappingProxyType: _proxy,
+    datetime.datetime: _dated,
+    datetime.time: _dated,
     weakref.finalize: _refused,
     **{type(getattr({}, name)()): _view(name) for name in ("keys", "values", "items")},
     **{type(getattr(_ORDERED, name)()): _view(name) for name in ("keys", "values", "items")},
@@ -228,18 +267,19 @@ def _made_again(value: Any, memo: dict[int, Any]) -> Any:
     """A copy of *value* made of what it reduces to, as `copy.deepcopy` makes
     one of a class with no ``__deepcopy__``."""
     reductor = copyreg.dispatch_table.get(type(value))
-    reduced = reductor(value) if reductor is not None else value.__reduce_ex__(4)
+    reduced = reductor(value) if reductor is not None else _reduced(value)
     if isinstance(reduced, str):
         return value  # known by a name of its module: one of a kind
     _keep(reduced, memo)
-    make, args, state, items, pairs, setter = (*reduced, None, None, None, None)[:6]
+    make, args = reduced[:2]
+    state, items, pairs, setter = (*reduced[2:], None, None, None, None)[:4]
     new = make(*[_copy(arg, memo) for arg in args])
     memo[id(value)] = new
     if state is not None:
         state = _dict(state, memo) if type(state) is dict else _copy(state, memo)
         if setter is not None:
             setter(new, state)
-        elif hasattr(new, "__setstate__"):
+        elif hasattr(type(new), "__setstate__"):
             new.__setstate__(state)
         else:
             slots = None
@@ -256,6 +296,98 @@ def _made_again(value: Any, memo: dict[int, Any]) -> Any:
         _keep((key, item), memo)
         new[_copy(key, memo)] = _copy(item, memo)
     return new
+
+
+def _reduced(value: Any) -> Any:
+    """What *value* reduces to, by Python's own rule."""
+    cls = type(value)
+    if (
+        sys.version_info >= (3, 11)
+        or not hasattr(cls, "__getattr__")
+        or hasattr(cls, "__getstate__")
+        or any({"__reduce__", "__reduce_ex__"} & vars(owner).keys() for owner in cls.__mro__[:-1])
+    ):
+        return value.__reduce_ex__(4)
+    # Python 3.10 asks the value for its ``__getstate__``, and not the class:
+    # the ``__getattr__`` of one that hands its attributes on answers, with
+    # the state of another object. So the rule is written out here (`copyreg`
+    # and `object.__reduce_ex__`, protocol 4), asked of the class.
+    named: dict[str, Any] = {}
+    if hasattr(cls, "__getnewargs_ex__"):
+        args, named = value.__getnewargs_ex__()
+    else:
+        args = value.__getnewargs__() if hasattr(cls, "__getnewargs__") else ()
+    slots = copyreg._slotnames(cls)  # type: ignore[attr-defined]
+    if not (args or named or isinstance(value, (list, dict))):
+        room = object.__basicsize__ + 8 * len(slots)
+        room += 8 * (bool(cls.__dictoffset__) + bool(cls.__weakrefoffset__))
+        if cls.__itemsize__ or cls.__basicsize__ > room:
+            raise TypeError(f"cannot pickle {cls.__name__!r} object")
+    state = value.__dict__ if cls.__dictoffset__ else None
+    held = {name: getattr(value, name) for name in slots if hasattr(value, name)}
+    return (
+        copyreg.__newobj_ex__ if named else copyreg.__newobj__,  # type: ignore[attr-defined]
+        (cls, args, named) if named else (cls, *args),
+        (state, held) if held else state,
+        iter(value) if isinstance(value, list) else None,
+        iter(value.items()) if isinstance(value, dict) else None,
+    )
+
+
+# ── A picture of Pillow ──────────────────────────────────────────────────
+
+
+#: The memo's key that says a picture was copied (every other is an `id`).
+_A_PICTURE = -1
+
+#: What a picture opened from a file keeps to read on in it: the open file,
+#: and what decodes it. A picture that is read whole has no more use for them.
+_OF_THE_FILE = frozenset({"fp", "_fp", "map", "png", "_decoder"})
+
+
+def _is_a_picture(cls: type) -> bool:
+    pillow = sys.modules.get("PIL.Image")  # never imported for the question
+    return pillow is not None and issubclass(cls, pillow.Image)
+
+
+def _picture(value: Any, memo: dict[int, Any]) -> Any:
+    """A copy of a picture of Pillow, whole.
+
+    Pillow's own state is the pixels, the palette and ``info``. It leaves out
+    without a word what a picture opened from a file holds beside them: the
+    ``text`` of a PNG, the tags of a TIFF, how many frames there are. So each
+    attribute is copied, and the pixels as Pillow copies them. A picture opened
+    from a file is read whole first. One of several frames reads each from its
+    file when it is asked for: it has no copy that is whole."""
+    frames = getattr(value, "n_frames", 1)
+    if frames > 1:
+        raise _NotCopied(value, _Said(f"a picture file of {frames} frames", _A_FRAME))
+    value.load()
+    pixels = type(value.im)
+    new: Any = object.__new__(type(value))
+    memo[id(value)] = new
+    memo[_A_PICTURE] = True
+    of_the_file = _OF_THE_FILE if "fp" in vars(value) else frozenset()
+    for name, held in list(vars(value).items()):
+        if name in of_the_file:
+            held = None
+        elif type(held) is pixels:
+            held = held.copy()
+        else:
+            held = _copy(held, memo)
+        new.__dict__[name] = held
+    return new
+
+
+class _Said(Exception):
+    """Why a value has no copy, in words of its own: what it is, and what to
+    send instead."""
+
+
+_A_FRAME = "Send its path (a File), or the frame you need, picture.copy()."
+
+
+# ── An exception ─────────────────────────────────────────────────────────
 
 
 #: The attributes of an exception `_exception` copies by name, or that are no
@@ -350,17 +482,22 @@ class TokenNotCopied(TypeError):
     show wfpy's own lines alone: the task that made the value has returned."""
 
 
-def sealed(value: Any, where: str) -> Any:
+def sealed(value: Any, where: str, memo: dict[int, Any] | None = None) -> Any:
     """The token of *value*: a copy no task's code holds. *where* says the
     port in the error of a value that cannot be copied (`port_said`)."""
     try:
-        return own(value)
+        return own(value, memo)
     except RecursionError:
         raise TokenNotCopied(
             f"{_kind_of(value)} cannot {where}: it is nested too deeply to copy, and {_EACH}. "
             "Send it flatter, or write it to a file and send the file."
         ) from None
     except _NotCopied as exc:
+        if isinstance(exc.reason, RuntimeError) and "during iteration" in str(exc.reason):
+            raise TokenNotCopied(
+                f"{_kind_of(value)} cannot {where}: it was changed while wfpy copied it. "
+                "Send it once nothing changes it any more (a thread the task started)."
+            ) from exc.reason
         kind, advice = _said_of(exc, value)
         if exc.value is value:
             said = f"{kind[:1].upper()}{kind[1:]} cannot {where}: {_EACH}, and this has none"
@@ -403,6 +540,9 @@ def _said_of(exc: _NotCopied, whole: Any) -> tuple[str, str]:
     """The kind of the value that cannot be copied, and what to send in the
     place of *whole*, which is it or holds it."""
     value = exc.value
+    if isinstance(exc.reason, _Said):
+        kind, advice = exc.reason.args
+        return kind, advice
     said = next((row[1:] for row in _KINDS if isinstance(value, row[0])), None)
     kind, advice = said or (_kind_of(value), "")
     if said is None:
@@ -423,6 +563,109 @@ def _said_of(exc: _NotCopied, whole: Any) -> tuple[str, str]:
         if said is None:
             advice += f" Python says: {type(exc.reason).__name__}: {exc.reason}"
     return kind, advice
+
+
+# ── What a guard looks at ────────────────────────────────────────────────
+
+
+class Asked:
+    """The tokens a guard is asked about, and the copy of them it looks at.
+
+    A guard that refuses is asked again at each step of the run while its
+    tokens wait, whatever node made the step, and a copy of a long list at each
+    is most of a run. So the copy it refused on is kept for it, which no other
+    code has, and is what it looks at the next time, as long as it equals the
+    tokens. It is asked once each time, as often as if nothing were copied:
+    any answer is of the tokens as they were sent, and none is asked for twice,
+    which a guard that counts, or keeps to a rate, would answer otherwise.
+
+    A guard that changed its copy is given a new one each time, and so it is
+    where equality does not say (an array has no one truth). So it is with a
+    picture of Pillow: its pixels are copied in less time than two pictures are
+    compared.
+    """
+
+    def __init__(self, tokens: list[Any], where: str) -> None:
+        self._tokens = tokens
+        self._where = where
+        self._kept: list[Any] | None = None
+        self._compares = True
+
+    def about(self, tokens: list[Any]) -> bool:
+        """Whether these are the same tokens, and not equal ones."""
+        return len(tokens) == len(self._tokens) and all(map(operator.is_, tokens, self._tokens))
+
+    def copies(self) -> list[Any]:
+        """What the guard is to look at now."""
+        kept, self._kept = self._kept, None
+        if kept is not None:
+            return kept
+        copies: list[Any] = []
+        for token in self._tokens:
+            memo: dict[int, Any] = {}
+            copies.append(sealed(token, self._where, memo))
+            if _A_PICTURE in memo:
+                self._compares = False
+        return copies
+
+    def refused_on(self, copies: list[Any]) -> Asked:
+        """This, with *copies* kept where the guard left them as they were."""
+        if self._compares:
+            try:
+                self._compares = _equal(copies, self._tokens)
+            except Exception:  # a class's ``==``, which does not say
+                self._compares = False
+            if self._compares:
+                self._kept = copies
+        return self
+
+
+class _Plain:
+    """An object of a class that keeps all it holds in its ``__dict__``."""
+
+
+#: The ``==`` of a class that has none: an object equals itself alone.
+_ITSELF_ALONE: Any = object.__eq__
+
+
+def _equal(mine: list[Any], sent: list[Any]) -> bool:
+    """``mine == sent``, and an object of a class with no ``__eq__``, which
+    equals itself alone, is taken by what it holds. An answer in doubt is no."""
+    met: dict[int, int] = {}
+    while not mine == sent:
+        if len(mine) != len(sent):
+            return False
+        inside: tuple[list[Any], list[Any]] = ([], [])
+        for one, other in zip(mine, sent):
+            if one is other or one == other:
+                continue
+            cls = type(one)
+            if cls is not type(other) or met.get(id(one), id(other)) != id(other):
+                return False
+            if id(one) in met:
+                continue  # an object that holds itself
+            met[id(one)] = id(other)
+            if cls is list or cls is tuple:
+                if len(one) != len(other):
+                    return False
+                inside[0].extend(one)
+                inside[1].extend(other)
+            elif cls is dict:
+                if one.keys() != other.keys():
+                    return False
+                inside[0].extend(one.values())
+                inside[1].extend(map(other.__getitem__, one))
+            elif (
+                cls.__eq__ is _ITSELF_ALONE
+                and cls.__basicsize__ == _Plain.__basicsize__
+                and cls.__dictoffset__ == _Plain.__dictoffset__
+            ):
+                inside[0].append(one.__dict__)
+                inside[1].append(other.__dict__)
+            else:
+                return False
+        mine, sent = inside
+    return True
 
 
 # ── On and off the queues ────────────────────────────────────────────────

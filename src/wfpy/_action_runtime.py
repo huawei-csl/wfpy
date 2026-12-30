@@ -2,9 +2,7 @@
 
 from __future__ import annotations
 
-import contextlib
 import logging
-import operator
 import shutil
 from pathlib import Path
 from typing import Any
@@ -121,35 +119,6 @@ def _holds_dicts(port_type: Any) -> bool:
     return isinstance(origin, type) and issubclass(origin, (dict, collections.abc.Mapping))
 
 
-def _ask_guard(actor: Any, adef: ActionDef, tokens: list[Any]) -> Any:
-    """What the guard of an action answers on *tokens*, looking at a copy.
-
-    A guard that refuses is asked again at each step of the run while its
-    tokens wait, whatever node made the step, and a copy of a picture at each
-    is most of a run. So the copy a guard refused on is kept for it, as long as
-    the same tokens wait, and it is asked on that one first. No other code has
-    that copy, and it never decides a firing: only a refusal is taken from it,
-    and any other answer is asked again on a new copy of the tokens. So an
-    action fires on what its guard says of the tokens as they were sent,
-    whatever the guard did to the copy it had before."""
-    ask = adef.guard_fn
-    assert ask is not None
-    kept = actor.guard_copies.pop(adef.name, None)
-    if kept is not None and len(kept[0]) == len(tokens) and all(map(operator.is_, kept[0], tokens)):
-        with contextlib.suppress(Exception):  # said of a new copy, below
-            answer = ask(actor.instance, *kept[1])
-            if not answer:
-                actor.guard_copies[adef.name] = kept
-                return answer
-    kept = None  # gone before another is made
-    said = f"be read by the guard of {actor.name}.{adef.name}"
-    copies = [_tokens.sealed(token, said) for token in tokens]
-    answer = ask(actor.instance, *copies)
-    if not answer and not all(map(operator.is_, copies, tokens)):
-        actor.guard_copies[adef.name] = (tokens, copies)
-    return answer
-
-
 def _try_fire_action(
     actor: Any,
     adef: ActionDef,
@@ -182,12 +151,16 @@ def _try_fire_action(
     for port_name in consumes:
         flat_args.extend(peeked_values[port_name])
 
-    # Check guard
+    # Check guard. It is asked once, on a copy of the tokens as they were sent
+    # (`_tokens.Asked`). A copy that cannot be made is no refusal, and an
+    # answer with no truth (`x > 0` of an array) is no answer: both stop the run.
     if adef.guard_fn is not None:
+        asked = actor.guard_copies.pop(adef.name, None)
+        if asked is None or not asked.about(flat_args):
+            asked = _tokens.Asked(flat_args, f"be read by the guard of {actor.name}.{adef.name}")
+        copies = asked.copies()
         try:
-            guard_result = _ask_guard(actor, adef, flat_args)
-        except _tokens.TokenNotCopied:
-            raise
+            guard_result = adef.guard_fn(actor.instance, *copies)
         except Exception:
             logger.warning(
                 "Guard %s.%s raised; treating as not fireable",
@@ -195,10 +168,13 @@ def _try_fire_action(
                 adef.name,
                 exc_info=True,
             )
+            actor.guard_copies[adef.name] = asked.refused_on(copies)
             return False, None
         say_of_a_guard(actor, adef, guard_result, plan)
         if not guard_result:
+            actor.guard_copies[adef.name] = asked.refused_on(copies)
             return False, None
+        del copies, guard_result  # gone before the action's own copy is made
 
     # Guard passed — commit consumption (dequeue tokens). The action works on
     # a copy of its own: the token stays as it was sent, for the other

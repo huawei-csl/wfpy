@@ -741,9 +741,9 @@ class RuntimeActor:
         # resumed run is another run, and says it again.
         self.said_dicts_without_port: set[str] = set()
 
-        # By action, the tokens its guard refused last and the copy it looked
-        # at (`_action_runtime._ask_guard`). Not checkpointed: made again.
-        self.guard_copies: dict[str, tuple[list[Any], list[Any]]] = {}
+        # By action, the tokens its guard refused last and the copy it looks
+        # at (`_tokens.Asked`). Not checkpointed: made again.
+        self.guard_copies: dict[str, _tokens.Asked] = {}
 
         # Conversation history used for UI/debug overlays; only stateful agents
         # feed it back into subsequent requests.

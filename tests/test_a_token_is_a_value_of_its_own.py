@@ -12,9 +12,15 @@ import collections
 import collections.abc
 import copy
 import dataclasses
+import datetime
+import decimal
 import enum
+import fractions
+import io
+import ipaddress
 import json
 import os
+import pathlib
 import re
 import subprocess
 import sys
@@ -22,7 +28,9 @@ import tempfile
 import threading
 import traceback
 import types
+import uuid
 import weakref
+import zoneinfo
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -40,10 +48,12 @@ from wfpy import (
     if_,
     loop,
     run,
+    streamblocks,
     task,
     workflow,
 )
 from wfpy._checkpoint_runtime import decode
+from wfpy._step_streamblocks_runtime import CALPY_COMMAND_ENV
 
 # ── The nodes ────────────────────────────────────────────────────────────
 
@@ -230,6 +240,60 @@ def test_a_workflow_instances_output_is_each_consumers_own(tmp_path: Path) -> No
         _both(child.Out)
 
     assert _run(from_an_instance, tmp_path) == AS_SENT
+
+
+def test_a_streamblocks_design_reads_a_value_of_its_own(tmp_path: Path) -> None:
+    """It fires as a task does."""
+
+    @streamblocks(facade="design")
+    class Design:
+        class Ports:
+            In = Port[object](direction="in")
+            Out = Port[object](direction="out")
+
+        @action(consumes={"In": 1}, produces={"Out": 1})
+        def go(self, value: Any) -> object:
+            value.append("added")
+            return value
+
+    @workflow(outputs=BOTH)
+    def flow() -> None:
+        source, design, reads = Source(value=[1]), Design(), Reads()
+        connect(source.Out, design.In)
+        connect(source.Out, reads.In)
+        connect(design.Out, "Added")
+        connect(reads.Out, "Read")
+
+    assert _run(flow, tmp_path) == AS_SENT
+
+
+def test_a_streamblocks_instance_is_given_what_was_sent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """As a word of the command it runs: the text of the token, after another
+    consumer has changed its own."""
+    said = tmp_path / "argv.txt"
+    calpy = tmp_path / "calpy"
+    calpy.write_text(
+        f"#!{sys.executable}\nimport sys\nopen({str(said)!r}, 'a').write(sys.argv[-1])\n"
+    )
+    calpy.chmod(0o755)
+    monkeypatch.setenv(CALPY_COMMAND_ENV, str(calpy))
+
+    @streamblocks(facade="instance", network="adder.py")
+    class Adder:
+        class Ports:
+            In = Port[object](direction="in")
+
+    @workflow(outputs={"Added": object})
+    def flow() -> None:
+        source, adds, adder = Source(value=[1]), Adds(), Adder()
+        connect(source.Out, adds.In)
+        connect(source.Out, adder.In)
+        connect(adds.Out, "Added")
+
+    assert _run(flow, tmp_path) == {"Added": [[1, "added"]]}
+    assert said.read_text() == "[1]"
 
 
 def test_what_a_producer_does_after_it_sent_a_value_changes_no_token(tmp_path: Path) -> None:
@@ -508,32 +572,48 @@ def test_a_guard_that_changes_its_value_changes_nobody_elses(tmp_path: Path) -> 
 
 @task
 class Ticks:
+    """A node that fires beside the one that waits."""
+
     class Ports:
         In = Port[int](direction="in")
         Out = Port[int](direction="out")
 
     @action(consumes={"In": 1}, produces={"Out": 1})
     def go(self, value: int) -> int:
+        if value == STATE.get("fails"):
+            del STATE["fails"]
+            raise RuntimeError("on purpose")
+        if value % 3 == 2:
+            STATE["permits"] = STATE.get("permits", 0) + 1
         return value
 
 
-class Counted:
-    """A value that counts the copies made of it."""
-
-    made: list[int] = []
-
-    def __init__(self, items: list[Any]) -> None:
-        self.items = items
-
-    def __deepcopy__(self, memo: dict[int, Any]) -> Counted:
-        Counted.made.append(1)
-        return Counted(copy.deepcopy(self.items, memo))
+#: What a guard sees that is no token: how often it was asked, the permits.
+STATE: dict[str, int] = {}
+#: Each question to a guard, with what it was given and what it answered.
+ASKED: list[tuple[str, str, Any]] = []
 
 
-ASKED: list[Any] = []
+@pytest.fixture(autouse=True)
+def _nothing_asked_yet() -> None:
+    STATE.clear()
+    ASKED.clear()
 
 
-def _waits_beside(ask: Callable[[Any, Any], Any], steps: int) -> Any:
+def _noted(ask: Callable[..., Any]) -> Callable[..., Any]:
+    """*ask* as a guard, each question to it noted in `ASKED`."""
+
+    def noted(self: Any, *values: Any) -> Any:
+        given = json.dumps(values, default=repr)
+        ASKED.append((ask.__name__, given, "raised"))
+        said = ask(self, *values)
+        ASKED[-1] = (ask.__name__, given, said)
+        return said
+
+    return noted
+
+
+def _waits_beside(ask: Callable[..., Any], steps: int) -> Any:
     """A value that waits on a guard while another node fires *steps* times."""
 
     @task
@@ -543,7 +623,7 @@ def _waits_beside(ask: Callable[[Any, Any], Any], steps: int) -> Any:
             Out = Port[object](direction="out")
 
         @action(consumes={"In": 1}, produces={"Out": 1})
-        @guard(ask)
+        @guard(_noted(ask))
         def go(self, value: Any) -> object:
             return value
 
@@ -558,45 +638,309 @@ def _waits_beside(ask: Callable[[Any, Any], Any], steps: int) -> Any:
     return flow
 
 
-def test_a_guard_that_refuses_is_not_given_a_copy_at_each_step(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+def refuses(self: Any, value: Any) -> bool:
+    return False
+
+
+def at_every_other_time(self: Any, value: Any) -> bool:
+    STATE["asked"] = STATE.get("asked", 0) + 1
+    return STATE["asked"] % 2 == 0
+
+
+def takes_a_permit(self: Any, value: Any) -> bool:
+    """A yes spends what let it say so, as a rate limit does."""
+    if not STATE.get("permits"):
+        return False
+    STATE["permits"] -= 1
+    return True
+
+
+def raises_twice(self: Any, value: Any) -> bool:
+    STATE["asked"] = STATE.get("asked", 0) + 1
+    if STATE["asked"] < 3:
+        raise ValueError("not yet")
+    return True
+
+
+def _several() -> Any:
+    """Several actions by priority: on one port, on two, and on the node's own
+    state, which the last changes."""
+
+    @task
+    class Several:
+        turn: int = 0
+
+        class Ports:
+            In = Port[object](direction="in")
+            Tick = Port[int](direction="in")
+            Out = Port[object](direction="out")
+
+        class Priority:
+            rules = [["both", "at_the_third"], ["counts"]]
+
+        @action(consumes={"Tick": 1})
+        @guard(_noted(lambda self, tick: tick != 4))
+        def counts(self, tick: int) -> None:
+            self.turn += 1
+
+        @action(consumes={"In": 1}, produces={"Out": 1})
+        @guard(_noted(lambda self, value: self.turn % 4 == 3))
+        def at_the_third(self, value: Any) -> object:
+            self.turn += 1
+            return {"Out": ["alone", value]}
+
+        @action(consumes={"In": 1, "Tick": 1}, produces={"Out": 1})
+        @guard(_noted(lambda self, value, tick: tick == 4 and len(value) == 2))
+        def both(self, value: Any, tick: int) -> object:
+            return {"Out": ["both", value, tick]}
+
+    @workflow(inputs={"In": object}, outputs={"Out": object, "Ticks": int})
+    def flow() -> None:
+        ticks, several, again = loop(list(range(12))), Several(), Ticks()
+        values = loop([STATE_VALUE[0]] * 3)
+        connect(ticks.item, several.Tick)
+        connect(ticks.item, again.In)
+        connect(values.item, several.In)
+        connect(several.Out, "Out")
+        connect(again.Out, "Ticks")
+
+    return flow
+
+
+#: The value `_several` sends three times.
+STATE_VALUE: list[Any] = [None]
+
+SHAPES: dict[str, Callable[[], Any]] = {
+    "refuses": lambda: _waits_beside(refuses, 10),
+    "at every other time": lambda: _waits_beside(at_every_other_time, 10),
+    "takes a permit": lambda: _waits_beside(takes_a_permit, 10),
+    "raises twice": lambda: _waits_beside(raises_twice, 10),
+    "several actions": _several,
+}
+
+
+@pytest.mark.parametrize("shape", SHAPES)
+@pytest.mark.parametrize("how", ["run", "run again at a step", "continued"])
+def test_a_guard_is_asked_as_often_as_if_nothing_were_copied(
+    shape: str, how: str, tmp_path: Path
 ) -> None:
-    """It is asked again each time any node fires. One copy is kept for it as
-    long as the same token waits: with a picture a copy at each of those was
-    most of a run."""
-    monkeypatch.setattr(Counted, "made", [])
-    monkeypatch.setattr(sys.modules[__name__], "ASKED", [])
-    flow = _waits_beside(lambda self, value: ASKED.append(value.items) or False, 40)
-    given = _run(flow, tmp_path, inputs={"In": Counted([1])}, queue_trace=False)
+    """Once each time. The same questions, answers and outputs for a list,
+    which it is given a copy of, as for the tuple of the same items, which goes
+    as it is: a guard that spends something as it says yes says it once."""
+    seen: list[Any] = []
+    for name, value in (("list", [1, [2]]), ("tuple", (1, (2,)))):
+        STATE.clear()
+        ASKED.clear()
+        STATE_VALUE[0] = value
+        flow, options = SHAPES[shape](), {} if shape == "several actions" else {"In": value}
+        if how == "continued":
+            STATE["fails"] = 5
+            with pytest.raises(RuntimeError, match="on purpose"):
+                _run(flow, tmp_path, name, inputs=options)
+            given = _run(flow, tmp_path, f"{name}-2", resume_from=str(tmp_path / "out" / name))
+        else:
+            given = _run(flow, tmp_path, name, inputs=options)
+        if how == "run again at a step":
+            STATE.clear()
+            trace = json.loads((tmp_path / "out" / name / "run.wf-queues.json").read_text())
+            again = {"resume_from": str(tmp_path / "out" / name)}
+            given = _run(flow, tmp_path, f"{name}-2", at_step=trace["stepCount"] // 2, **again)
+        seen.append((json.dumps(given), list(ASKED)))
+    assert seen[0] == seen[1]
+    assert len(ASKED) > 1
+    out = json.loads(seen[0][0])["Out"]
+    if shape == "several actions" and how == "run":
+        assert out == [["alone", [1, [2]]], ["both", [1, [2]], 4], ["alone", [1, [2]]]]
+    elif shape in ("at every other time", "takes a permit", "raises twice"):
+        assert out == [[1, [2]]], "its token was read"
+
+
+class Plain:
+    """Of a class with no ``==``: equal to itself alone."""
+
+    def __init__(self, items: list[Any]) -> None:
+        self.items = items
+
+    def __repr__(self) -> str:
+        return f"{type(self).__name__}({self.items})"
+
+
+class Column(Plain):
+    """As a column of a table or an array: compared, it gives a column, which
+    has no one truth."""
+
+    def __eq__(self, other: object) -> Any:
+        return Column([True])
+
+    def __gt__(self, other: int) -> Any:
+        return Column([item > other for item in self.items])
+
+    def __bool__(self) -> bool:
+        raise ValueError("The truth value of a Column is ambiguous")
+
+
+class Equal(Plain):
+    """Of a class with an ``==``, which counts the copies made of it."""
+
+    made: list[int] = []
+
+    def __eq__(self, other: object) -> bool:
+        return isinstance(other, Equal) and self.items == other.items
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> Equal:
+        Equal.made.append(1)
+        return type(self)(copy.deepcopy(self.items, memo))
+
+
+@pytest.mark.parametrize("when", ["at once", "later"])
+@pytest.mark.parametrize("make", [list, Plain, Column, Equal])
+def test_a_guard_looks_at_the_token_as_it_was_sent_each_time(
+    make: Callable[[list[Any]], Any], when: str, tmp_path: Path
+) -> None:
+    """Whatever it did to what it looked at before, and whenever it did it: so
+    no answer is of a value nobody sent."""
+
+    def adds(self: Any, value: Any) -> bool:
+        items = value if isinstance(value, list) else value.items
+        if when == "at once" or len(ASKED) > 5:
+            items.append(9)
+        return len(items) > 4
+
+    given = _run(_waits_beside(adds, 10), tmp_path, inputs={"In": make([1])}, queue_trace=False)
+    assert given["Out"] is None and len(given["Ticks"]) == 10
+    assert len(ASKED) > 10 and len({question for _name, question, _said in ASKED}) == 1
+
+
+class Unequal(Equal):
+    """Of a class with no ``==``, which counts the copies made of it."""
+
+    __eq__ = object.__eq__
+
+
+class Buffer(io.BytesIO):
+    """It keeps what it holds where no ``__dict__`` says it."""
+
+
+class Bare:
+    __slots__ = ("items",)
+
+
+def _linked() -> Any:
+    one, other = Plain([1]), Plain([2])
+    one.next, other.next = other, one  # type: ignore[attr-defined]
+    return one
+
+
+@pytest.mark.parametrize(
+    "make, change, look",
+    [
+        (lambda: Buffer(b"a"), lambda value: value.write(b"b"), lambda value: value.getvalue()),
+        (
+            lambda: [setattr(bare := Bare(), "items", 1), bare][1],
+            lambda value: setattr(value, "items", 2),
+            lambda value: value.items,
+        ),
+        (
+            _linked,
+            lambda value: value.next.items.append(3),
+            lambda value: (value.items, value.next.items),
+        ),
+        (
+            _linked,
+            lambda value: setattr(value, "next", value),
+            lambda value: value.next is value,
+        ),
+        (
+            lambda: {"a": Plain([1])},
+            lambda value: value.update(b=value.pop("a")),
+            lambda value: list(value),
+        ),
+        (
+            lambda: {"a": Plain([1]), "b": Plain([2])},
+            lambda value: value.pop("a"),
+            lambda value: list(value),
+        ),
+        (
+            lambda: (Plain([1]), Plain([1, 2])),
+            lambda value: value[1].items.pop(),
+            lambda value: repr(value),
+        ),
+        (lambda: Plain([1]), lambda value: vars(value).update(more=1), lambda value: vars(value)),
+        (
+            lambda: Plain([1]),
+            lambda value: setattr(value, "items", tuple(value.items)),
+            lambda value: value.items,
+        ),
+        (
+            lambda: [Plain([1]), [Plain([2])], [3, 4]],
+            lambda value: value[1].append(value[2].pop(0)),
+            lambda value: repr(value[1:]),
+        ),
+    ],
+    ids=[
+        *("a buffer", "slots", "a ring", "a ring cut", "a key", "a key gone"),
+        *("a tuple", "an attribute", "a list made a tuple", "an item moved"),
+    ],
+)
+def test_a_guards_change_is_seen_whatever_it_changed(
+    make: Callable[[], Any], change: Any, look: Any, tmp_path: Path
+) -> None:
+    seen: list[str] = []
+
+    def ask(self: Any, value: Any) -> bool:
+        seen.append(str(look(value)))
+        if len(seen) > 2:
+            change(value)
+        return False
+
+    _run(_waits_beside(ask, 4), tmp_path, inputs={"In": make()}, queue_trace=False)
+    assert len(seen) > 5 and set(seen) == {str(look(make()))}
+
+
+def raises(self: Any, value: Any) -> bool:
+    ASKED.append(1)
+    raise ValueError("not yet")
+
+
+@pytest.mark.parametrize("guard", [refuses, raises])
+@pytest.mark.parametrize("cls", [Equal, Unequal])
+@pytest.mark.parametrize(
+    "holds",
+    [
+        lambda value: {"held": [value]},
+        lambda value: Plain([(value, {"held": value})]),
+        lambda value: [value, _linked()],
+    ],
+    ids=["a dict", "an object", "a ring"],
+)
+def test_a_guard_that_refuses_is_not_given_a_copy_at_each_step(
+    guard: Any,
+    cls: type[Equal],
+    holds: Callable[[Any], Any],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """It is asked again each time any node fires, and a copy of a long list
+    at each of those was most of a run. One copy is kept for it, as long as it
+    equals the token, an object of a class with no ``==`` by what it holds."""
+    monkeypatch.setattr(Equal, "made", [])
+    value = holds(cls([1]))
+    given = _run(_waits_beside(guard, 40), tmp_path, inputs={"In": value}, queue_trace=False)
     assert given["Out"] is None and len(given["Ticks"]) == 40
     assert len(ASKED) > 40
-    assert len(Counted.made) == 2, "one at the send, one for the guard"
+    assert len(Equal.made) == 2, "one at the send, one for the guard"
 
 
-def test_a_guards_change_to_its_kept_copy_never_fires_the_action(tmp_path: Path) -> None:
-    """The fourth time it is asked on the copy it lengthened, it says yes:
-    asked again on the token as it was sent, it says no."""
-    flow = _waits_beside(lambda self, value: value.append(9) or len(value) > 4, 10)
-    given = _run(flow, tmp_path, inputs={"In": [1]})
-    assert given["Out"] is None and len(given["Ticks"]) == 10
-
-
-def test_a_guard_that_emptied_its_kept_copy_is_asked_on_the_token(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture
+@pytest.mark.parametrize("sent", [5, [5]], ids=["as it is", "a copy"])
+def test_a_guard_whose_answer_has_no_truth_stops_the_run(
+    sent: Any, tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """The second time, the copy it emptied makes it raise: it is asked again
-    on the token as it was sent, so the firing it allows then is not lost, and
-    no fault of the guard is said."""
-    seen: list[int] = []
-
-    def ask(self: Any, value: list[str]) -> bool:
-        word = value.pop()
-        seen.append(1)
-        return word == "go" and len(seen) > 3
-
-    given = _run(_waits_beside(ask, 10), tmp_path, inputs={"In": ["go"]})
-    assert given["Out"] == [["go"]]
-    assert "Guard" not in caplog.text
+    """``x > 0`` of an array: neither a yes nor a refusal, so the token would
+    wait with no word of it."""
+    flow = _waits_beside(lambda self, value: Column([1]) > 0, 1)
+    with pytest.raises(ValueError, match="truth value of a Column is ambiguous"):
+        _run(flow, tmp_path, inputs={"In": sent})
+    assert "not fireable" not in caplog.text
 
 
 def test_a_guards_copy_goes_with_its_token(tmp_path: Path) -> None:
@@ -629,7 +973,8 @@ def test_a_guards_copy_goes_with_its_token(tmp_path: Path) -> None:
 
 def test_a_guards_copy_is_gone_as_its_action_starts(tmp_path: Path) -> None:
     """A picture is in memory as the token and as the action's copy, and not
-    as what the guard looked at too."""
+    as what a guard looked at too: the one that refused, or the one that said
+    yes, whatever it answered with."""
     living: weakref.WeakSet[Any] = weakref.WeakSet()
 
     class Picture:
@@ -638,6 +983,11 @@ def test_a_guards_copy_is_gone_as_its_action_starts(tmp_path: Path) -> None:
 
         def __deepcopy__(self, memo: dict[int, Any]) -> Picture:
             return Picture()
+
+        def __eq__(self, other: object) -> bool:
+            return True
+
+        __hash__ = object.__hash__
 
     @task
     class Waits:
@@ -653,6 +1003,7 @@ def test_a_guards_copy_is_gone_as_its_action_starts(tmp_path: Path) -> None:
             return 0
 
         @action(consumes={"In": 1}, produces={"Out": 1})
+        @guard(lambda self, value: value)
         def go(self, value: Any) -> int:
             return len(living)
 
@@ -982,18 +1333,76 @@ def _changeable(value: Any, seen: dict[int, Any] | None = None) -> set[int]:
     return own.union(*(_changeable(item, seen) for item in inside))
 
 
+#: One value of each type of `tokens._NEVER_CHANGE`.
+NEVER_CHANGE: list[Any] = [
+    *(None, True, 5, 1.5, 1j, "text", b"bytes", range(3), object(), ..., NotImplemented),
+    *(re.compile("a"), re.match("a", "ab"), Path("a")),
+    *(pathlib.PurePosixPath("a"), pathlib.PureWindowsPath("a")),
+    *(datetime.date(2026, 1, 1), datetime.timedelta(1), datetime.timezone.utc),
+    datetime.timezone(datetime.timedelta(hours=1), "X"),
+    *(zoneinfo.ZoneInfo("UTC"), decimal.Decimal("1.50"), fractions.Fraction(1, 3)),
+    *(uuid.uuid4(), ipaddress.ip_address("127.0.0.1"), ipaddress.ip_address("::1")),
+]
+
+
+class Holder:
+    def __init__(self, items: list[Any]) -> None:
+        self.items = items
+
+
+class OfObjects(enum.Enum):
+    ONE = Holder([1])
+
+
+def _closed() -> Any:
+    opened = open(os.devnull)
+    opened.close()
+    return opened
+
+
 @pytest.mark.parametrize(
     "value",
     [
-        *(None, True, 5, 1.5, "text", b"bytes", range(3), object(), ...),
-        *((1, "a", (2.5, None)), frozenset({1, 2}), Path("a"), Colour.RED),
-        *(len, _items, Record, json, re.compile("a")),
+        *NEVER_CHANGE,
+        *(datetime.datetime(2026, 1, 1, tzinfo=zone) for zone in (None, datetime.timezone.utc)),
+        *(datetime.time(1, tzinfo=zone) for zone in (None, zoneinfo.ZoneInfo("UTC"))),
+        *((1, "a", (2.5, None)), frozenset({1, 2}), Colour.RED, OfObjects.ONE),
+        *(len, _items, Record, json, _closed()),
     ],
     ids=lambda value: type(value).__name__,
 )
 def test_a_value_nothing_can_change_is_handed_on_as_it_is(value: Any) -> None:
     assert tokens.own(value) is value
     assert tokens.own([value])[0] is value
+
+
+def test_what_goes_as_it_is_has_nothing_to_set() -> None:
+    """Of each type wfpy hands on as it is: a type is not added to the list
+    for being called immutable."""
+    others = {pathlib.WindowsPath, pathlib.PosixPath}
+    assert {type(value) for value in NEVER_CHANGE} | others == tokens._NEVER_CHANGE
+    for value in NEVER_CHANGE:
+        for name in [name for name in dir(value) if not name.startswith("_")] + ["another"]:
+            with pytest.raises((AttributeError, TypeError)):
+                setattr(value, name, getattr(value, name, None))
+        assert not hasattr(value, "__setitem__") and not hasattr(value, "append")
+
+
+def test_a_time_in_a_zone_of_a_persons_own_is_copied_with_it() -> None:
+    class Zone(datetime.tzinfo):
+        def __init__(self, minutes: int = 0) -> None:
+            self.shift = [minutes]
+
+        def utcoffset(self, moment: Any) -> datetime.timedelta:
+            return datetime.timedelta(minutes=self.shift[0])
+
+    zone = Zone(5)
+    for value in (datetime.datetime(2026, 1, 1, tzinfo=zone), datetime.time(1, tzinfo=zone)):
+        copied = tokens.own([value])[0]
+        zone.shift[0] = 60
+        assert type(copied) is type(value) and copied.tzinfo is not zone
+        assert copied.utcoffset() == datetime.timedelta(minutes=5)
+        zone.shift[0] = 5
 
 
 def test_a_class_says_by_its_own_copy_what_a_token_of_it_is() -> None:
@@ -1007,6 +1416,272 @@ def test_a_class_says_by_its_own_copy_what_a_token_of_it_is() -> None:
     model = Model()
     assert tokens.own(model) is model
     assert tokens.own({"model": [model]})["model"][0] is model
+
+
+class Attributes(dict[str, Any]):
+    """A dict whose keys are its attributes: it raises a `KeyError` for any
+    other name."""
+
+    __getattr__ = dict.__getitem__
+
+
+class Quiet(dict[str, Any]):
+    """A dict that gives None for a name it does not have."""
+
+    def __getattr__(self, name: str) -> Any:
+        return self.get(name)
+
+
+class QuietList(list[Any]):
+    def __getattr__(self, name: str) -> Any:
+        return None
+
+
+class QuietLocal(threading.local):
+    """It keeps what it holds where Python does not say it."""
+
+    def __getattr__(self, name: str) -> Any:
+        return None
+
+
+class HandsOn:
+    """An object that hands its attributes on to another."""
+
+    def __init__(self, inner: Any) -> None:
+        self._inner = inner
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+
+class SlotsHandOn:
+    __slots__ = ("inner", "never")
+
+    def __init__(self, inner: Any) -> None:
+        self.inner = inner
+
+    def __getattr__(self, name: str) -> Any:
+        if name in ("inner", "never"):
+            raise AttributeError(name)
+        return getattr(self.inner, name)
+
+
+class NumberHandsOn(int):
+    def __getattr__(self, name: str) -> Any:
+        raise KeyError(name)
+
+
+class MadeByName:
+    """Made again from what it says of itself, by name."""
+
+    def __new__(cls, *, inner: Any) -> MadeByName:
+        made = super().__new__(cls)
+        made.inner = inner  # type: ignore[attr-defined]
+        return made
+
+    def __getnewargs_ex__(self) -> Any:
+        return (), {"inner": self.inner}
+
+    def __getattr__(self, name: str) -> Any:
+        raise KeyError(name)
+
+
+@pytest.mark.parametrize(
+    "value, held",
+    [
+        (Attributes(a=[1]), lambda value: value["a"]),
+        (Quiet(a=[1]), lambda value: value["a"]),
+        (QuietList([[1]]), lambda value: value[0]),
+        (HandsOn([1]), lambda value: value._inner),
+        (HandsOn(HandsOn([1])), lambda value: value._inner._inner),
+        (HandsOn(Stateful("x", [1])), lambda value: value.items),
+        (SlotsHandOn([1]), lambda value: value.inner),
+        (MadeByName(inner=[1]), lambda value: value.inner),
+    ],
+    ids=lambda given: type(given).__name__,
+)
+def test_a_value_that_answers_for_any_name_is_copied_whole(value: Any, held: Any) -> None:
+    """The class is asked how it is copied, and not the value: that one says
+    how the object it stands before is copied, or raises."""
+    copied = tokens.sealed(value, "go on a port (a.Out)")
+    assert type(copied) is type(value)
+    assert held(copied) == [1] and held(copied) is not held(value)
+    if isinstance(copied, SlotsHandOn):
+        with pytest.raises(AttributeError):  # as the first: nothing was put there
+            _ = copied.never
+
+
+def test_a_value_that_answers_for_any_name_is_refused_where_python_cannot_say_it() -> None:
+    value = QuietLocal()
+    value.held = [1]
+    with pytest.raises(tokens.TokenNotCopied, match="A QuietLocal cannot go on a port"):
+        tokens.sealed(value, "go on a port (a.Out)")
+
+
+def test_a_number_that_answers_for_any_name_keeps_its_value_and_its_state() -> None:
+    value = NumberHandsOn(5)
+    value.held = [1]  # type: ignore[attr-defined]
+    copied = tokens.own(value)
+    assert copied == 5 and type(copied) is NumberHandsOn
+    assert copied.held == [1] and copied.held is not value.held  # type: ignore[attr-defined]
+
+
+def test_a_value_changed_while_it_is_copied_says_so() -> None:
+    held: dict[str, Any] = {}
+
+    class Changes:
+        def __deepcopy__(self, memo: dict[int, Any]) -> Changes:
+            held["more"] = 1
+            return self
+
+    held["a"] = Changes()
+    said = "A dict cannot go on a port (a.Out): it was changed while wfpy copied it. Send it once"
+    with pytest.raises(tokens.TokenNotCopied, match=re.escape(said)):
+        tokens.sealed(held, "go on a port (a.Out)")
+
+
+# ── A picture of Pillow ──────────────────────────────────────────────────
+
+
+class Pixels:
+    """As Pillow's own: only itself makes a copy of it."""
+
+    def __init__(self, data: bytes) -> None:
+        self.data = bytearray(data)
+
+    def copy(self) -> Pixels:
+        return Pixels(self.data)
+
+    def __reduce_ex__(self, protocol: Any) -> Any:
+        raise TypeError("cannot pickle 'ImagingCore' object")
+
+
+class Picture:
+    """As a picture Pillow opened: its pixels read when they are asked for,
+    and a state of its own that leaves out what is beside them."""
+
+    n_frames = 1
+
+    def __init__(self, file: Any) -> None:
+        self._im: Pixels | None = None
+        self.fp = self._fp = file
+        self.info = {"dpi": [72]}
+        self.text = {"prompt": "a cat"}
+
+    @property
+    def im(self) -> Pixels | None:
+        return self._im
+
+    def load(self) -> None:
+        if self._im is None:
+            self._im = Pixels(self.fp.read())
+
+    def __getstate__(self) -> Any:
+        return [self.info]
+
+    def __setstate__(self, state: Any) -> None:
+        (self.info,) = state
+
+
+def test_a_picture_is_copied_whole_or_refused(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """With a stand-in for Pillow, which these tests do not have."""
+    pillow = types.ModuleType("PIL.Image")
+    pillow.Image = Picture  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "PIL.Image", pillow)
+    (tmp_path / "a").write_bytes(b"abc")
+    with open(tmp_path / "a", "rb") as file:
+        picture = Picture(file)
+        picture.mine = {"seen": [1]}  # type: ignore[attr-defined]
+        copied = tokens.sealed([picture], "go on a port (a.Out)")[0]
+        assert type(copied) is Picture and copied.fp is None and copied._fp is None
+        assert (copied.im.data, copied.info, copied.text) == (b"abc", *(picture.info, picture.text))
+        copied.im.data[0] = 0
+        copied.info["dpi"].append(1)
+        copied.mine["seen"].append(2)
+        assert picture.im is not None and picture.im.data == b"abc"
+        assert picture.info == {"dpi": [72]} and picture.mine == {"seen": [1]}  # type: ignore[attr-defined]
+
+        made = Picture(None)
+        del made.fp, made._fp
+        made._im, made.map = Pixels(b"x"), [1]  # type: ignore[attr-defined]
+        assert tokens.own(made).map == [1], "a name that is a file's in an opened one alone"
+
+        picture.n_frames = 3
+        said = f"A picture file of 3 frames cannot go on a port (a.Out): {_EACH}, and this has "
+        said += "none. Send its path (a File), or the frame you need, picture.copy()."
+        with pytest.raises(tokens.TokenNotCopied, match=re.escape(said)):
+            tokens.sealed(picture, "go on a port (a.Out)")
+        picture.n_frames = 1
+        picture.mine = threading.Lock()  # type: ignore[attr-defined]
+        with pytest.raises(tokens.TokenNotCopied, match="A Picture cannot .* it holds a lock"):
+            tokens.sealed(picture, "go on a port (a.Out)")
+
+
+def test_a_guard_looks_at_a_new_copy_of_a_picture_and_compares_none(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Two pictures are compared by the bytes of both, in more time than one
+    is copied."""
+
+    compared: list[int] = []
+
+    class Counts(Picture):
+        def __eq__(self, other: object) -> bool:
+            compared.append(1)
+            return True
+
+    pillow = types.ModuleType("PIL.Image")
+    pillow.Image = Picture  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "PIL.Image", pillow)
+    copies: list[Any] = []
+
+    def looks(self: Any, value: Any) -> bool:
+        copies.append(value["picture"])
+        return False
+
+    value = {"picture": Counts(io.BytesIO(b"abc"))}
+    _run(_waits_beside(looks, 3), tmp_path, inputs={"In": value}, queue_trace=False)
+    assert len(copies) == len({id(copied) for copied in copies}) > 3
+    assert compared == []
+
+
+def test_a_picture_pillow_opened_is_whole(tmp_path: Path) -> None:
+    image = pytest.importorskip("PIL.Image", reason="Pillow is not installed")
+    png = pytest.importorskip("PIL.PngImagePlugin")
+    red, blue = image.new("RGB", (8, 8), "red"), image.new("RGB", (8, 8), "blue")
+    text = png.PngInfo()
+    text.add_text("prompt", "a cat")
+    red.save(tmp_path / "a.png", pnginfo=text)
+    red.save(tmp_path / "a.gif")
+    red.save(tmp_path / "a.jpg", quality=70)
+    red.save(tmp_path / "a.tif")
+    red.save(tmp_path / "two.gif", save_all=True, append_images=[blue])
+
+    def sent(name: str) -> tuple[Any, Any]:
+        opened = image.open(tmp_path / name)
+        return opened, tokens.sealed(opened, "go on a port (a.Out)")
+
+    for name in ("a.png", "a.gif", "a.jpg", "a.tif"):
+        first, copied = sent(name)
+        assert type(copied) is type(first) and copied == first
+        assert (copied.filename, copied.info) == (first.filename, first.info)
+        assert getattr(copied, "n_frames", 1) == 1
+        copied.putpixel((0, 0), 9 if copied.mode == "P" else (1, 2, 3))
+        assert copied != first and image.open(tmp_path / name) == first
+    first, copied = sent("a.png")
+    assert copied.text == {"prompt": "a cat"} and copied.text is not first.text
+    first, copied = sent("a.jpg")
+    copied.save(tmp_path / "again.jpg", quality="keep")
+    first, copied = sent("a.tif")
+    assert dict(copied.tag_v2) == dict(first.tag_v2)
+    with pytest.raises(tokens.TokenNotCopied, match="A picture file of 2 frames cannot go"):
+        sent("two.gif")
+    assert tokens.own(blue) == blue and tokens.own(blue) is not blue
+
+
+# ── One value held twice ─────────────────────────────────────────────────
 
 
 def test_one_value_held_twice_is_one_in_the_copy_and_a_loop_ends() -> None:
