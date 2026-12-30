@@ -405,6 +405,23 @@ def test_a_construct_reads_the_port_of_a_node_made_in_a_block(
     assert line in file.read_text(encoding="utf-8")
 
 
+@pytest.mark.parametrize("made", ["if", "not-read"])
+def test_a_construct_with_a_value_takes_no_port_of_such_a_node(file: Path, made: str) -> None:
+    """The port is written by its attribute, or warned of, and the construct
+    reads one source: what is refused is the pair the line would say."""
+    text = HEAD.replace("import copy\n", "import copy\n\nimport wfpy\n")
+    text += (
+        READ["if"] if made == "if" else NOT_READ["helper-of-two"][0]
+    ) + "    c = wfpy.if_(True)\n"
+    file.write_text(text, encoding="utf-8")
+    for op in ("checkConnection", "connect"):
+        reply = _ask(file, op, from_expr="x.X", to_expr="c.cond")
+        assert (reply.status, (reply.diagnostic or {}).get("code")) == ("error", "two_sources")
+        assert ("x.A" if made == "if" else "x.X") in reply.message
+        assert "warnings" not in (reply.diagnostic or {})
+    assert file.read_text(encoding="utf-8") == text
+
+
 def test_a_word_that_is_no_port_of_the_class_is_refused_as_for_any_node(file: Path) -> None:
     file.write_text(HEAD + READ["if"], encoding="utf-8")
     ends = {**PORTS["port"], "from_port": {"type": "actor", "actor": "x", "port": "Nope"}}

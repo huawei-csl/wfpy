@@ -519,10 +519,13 @@ def write_checkpoint(
     source_path: str | None,
     run_id: str,
     error: dict[str, Any],
+    stays: str | None = None,
 ) -> Path | None:
     """Write ``run.wf-checkpoint.json`` for a run that stopped: whole or not
     at all (`_run_artifacts._write_text_atomic`). None when a stop at once
-    gave up on the writes into the run's folder (`cut_writes`)."""
+    gave up on the writes into the run's folder (`cut_writes`). ``stays`` is
+    why a resume from it would stop at once in the same place
+    (``graph.ControlRefused``): it is then not resumable, and says so."""
     problems: list[str] = []
     state = capture(plan, problems)
     context = {
@@ -541,8 +544,9 @@ def write_checkpoint(
         "sourcePath": source_path,
         "graph": graph_fingerprint(plan),
         "failed": error,
-        "resumable": not problems,
+        "resumable": not problems and stays is None,
         **({"notResumable": problems} if problems else {}),
+        **({"stopsAgain": stays} if stays is not None else {}),
         "plan": state,
         "context": context,
     }
@@ -572,8 +576,10 @@ def wfpy_version() -> str:
 #: beside the version (`graphScheme` of the checkpoint and the journal's
 #: header), so that a run of a build of the same version that read it
 #: otherwise is told so. 2: a nested workflow's output port has no queue of
-#: its own (`runner._Outlet`). A run that records none was made before it.
-GRAPH_SCHEME = 2
+#: its own (`runner._Outlet`). 3: a port given to `if_()` or `loop()` is a
+#: connection (`graph.if_`), where it was a value. A run that records none was
+#: made before both.
+GRAPH_SCHEME = 3
 
 #: How wfpy runs an `if_` or a `loop` inside another, recorded in the
 #: checkpoint (`controlScheme`). 2: each opens its own scope alone, and reads
@@ -613,7 +619,8 @@ def graph_changed(where: Path, recorded: Any, scheme: Any = None) -> str:
         "names a node made without a name (in a comprehension, in a connect()) from its "
         "definition, and a node, an if_ or a loop by the name the statement that makes it "
         "binds it to, which a later second name does not change, and gives a nested "
-        "workflow's output port no queue of its own. If the source "
+        "workflow's output port no queue of its own, and connects a port given to if_() "
+        "or loop(). If the source "
         "did not change, run the workflow again from its start: a resume, at a step too, "
         "takes the graph the run had. If it did, an "
         "action's code can change before a resume; its wiring cannot."
@@ -741,7 +748,8 @@ def restore_checkpoint(
             f"{checkpoint_path} is a run of {checkpoint.get('workflowName')!r}, "
             f"not {workflow_name!r}"
         )
-    if not checkpoint.get("resumable", False):
+    stays = checkpoint.get("stopsAgain")
+    if checkpoint.get("notResumable") or not (stays or checkpoint.get("resumable", False)):
         reasons = "; ".join(checkpoint.get("notResumable") or ["no reason recorded"])
         raise ValueError(
             f"{checkpoint_path} cannot be resumed: {reasons}. Its run cannot be continued "
@@ -753,6 +761,12 @@ def restore_checkpoint(
             graph_changed(
                 checkpoint_path, checkpoint.get("wfpyVersion"), checkpoint.get("graphScheme")
             )
+        )
+    if stays:
+        raise ValueError(
+            f"{checkpoint_path} cannot be resumed: {stays}. Change what sends it, then run the "
+            "workflow again from its start, or at a step before it was sent (--at-step; the "
+            "record's resumableAtStep is the last one)"
         )
     if _stopped_in_scopes_below(plan, checkpoint["plan"]):
         raise ValueError(_not_from_here(checkpoint_path))

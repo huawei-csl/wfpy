@@ -1526,7 +1526,7 @@ the contract had not settled is settled here, for pull requests 5 to 7:
 | each output's own time | the fact `ms` of `job.wrote`, given by the engine: only it knows whether one call made several |
 | facts a line of the run prints | names kept for them: `framesMade`, `fps`, `fpsFrom`, `fileFps` in `job.wrote`; `steps`, `vaeTiling`, `framesRule`, `framesAsked`, `adaptersLoaded`, `loras` in `job.record` |
 | `weights_mb` of a very small model | 0 is what the engine said, never a figure wfpy cut |
-| what the download process is sent | the whole request of the contract, and the `partials`: with its host gone, it removes its own unfinished files |
+| what the download process is sent | the whole request of the contract, and the `partials`: with its host gone, it has a process of its own end it and remove its unfinished files, as the host would have |
 | the folder whose bytes are counted | goes: `job.progress` says them |
 | the refusal under `HF_HUB_OFFLINE`, the label of a LoRA in the events, `HF_HUB_DISABLE_PROGRESS_BARS`, `HF_HUB_CACHE` | the driver's. Whether the variable of `token_env` is set is wfpy's to check, for every engine |
 | `inspect` reads the machine | `job.torch_device` there; its refusal is caught by the driver and becomes a `why` |
