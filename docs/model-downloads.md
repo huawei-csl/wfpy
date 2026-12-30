@@ -234,6 +234,8 @@ are what the engine says:
   nothing or fetched nothing.
 - The unfinished files that a download left, and that wfpy did not remove, are said
   by `left`, the paths of the first three, and `leftCount`, how many there are.
+  Of the hub's cache those are the files in the model's or the LoRA's own folder,
+  since other programs download into that cache too.
   Both are there only where it left some, in the event `downloaded` and in the
   `end` of a pull that is `done`. The message of a download that failed, or that
   was stopped for `download_stall_s`, ends with a line for them, which is the

@@ -2525,6 +2525,44 @@ def _json_lines(text: str) -> list[dict[str, Any]]:
     return lines
 
 
+@pytest.mark.parametrize("what", [["vega"], ["--lora", "style"]], ids=["model", "lora"])
+def test_a_pull_says_nothing_of_the_unfinished_file_of_another_program(
+    tmp_path: Path,
+    stub_python: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    what: list[str],
+) -> None:
+    """The Hugging Face cache is every program's. A file that one of them wrote
+    there during the pull, and that nobody is seen to hold (another person's, a
+    container's, a killed ``hf download``'s), is none that this pull left."""
+    _publish(tmp_path, "org/vega")
+    _publish_lora(tmp_path, "org/style")
+    model = '[models.vega]\nmodel = "org/vega"\nvariant = "fp16"\n'
+    source = _project(tmp_path, stub_python, f'{model}[loras.style]\nmodel = "org/style"\n')
+    monkeypatch.chdir(Path(source).parent)
+    blobs = tmp_path / "hf" / "hub" / "models--org--other" / "blobs"
+    blobs.mkdir(parents=True)
+    theirs = blobs / "a1b2.c3d4.incomplete"
+    theirs.touch()
+    ended = threading.Event()
+
+    def another() -> None:
+        while not ended.wait(0.01):
+            os.utime(theirs)  # as a write does, and nobody holds it open
+
+    program = threading.Thread(target=another)
+    program.start()
+    try:
+        status = _cli(monkeypatch, "models", "pull", *what, "--json-lines")
+    finally:
+        ended.set()
+        program.join()
+    end = _json_lines(capsys.readouterr().out)[-1]
+    assert (status, end["outcome"]) == (0, "done") and "left" not in end, end
+    assert theirs.is_file()
+
+
 def test_a_pull_says_what_it_will_fetch_and_how_far_it_is(
     tmp_path: Path,
     stub_python: str,
