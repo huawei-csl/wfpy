@@ -115,10 +115,11 @@ def duplicate_connection_notice(port: str, producer: str, first_line: int | None
     )
 
 
-def duplicate_connection_refusal(source: str, target: str, line: int) -> str:
+def duplicate_connection_refusal(source: str, target: str, line: int, by: str = "") -> str:
     """Why the sidecar's ``connect`` does not write a ``connect()`` of two
-    ports the workflow already joins, in words an editor can show."""
-    at = f" at line {line}" if line else ""
+    ports the workflow already joins, in words an editor can show; ``by`` is
+    the helper whose call at ``line`` joins them."""
+    at = (f" by {by}(...)" if by else "") + (f" at line {line}" if line else "")
     return (
         f"{source} is already connected to {target}{at}. One connection joins two "
         "ports: wfpy would keep the first and ignore a second."

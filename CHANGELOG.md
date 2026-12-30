@@ -1474,6 +1474,27 @@ and Claude Code a turn as well.
   libcst's error; `wfpy run` and `wfpy plan` run and draw it as before.
 
 ### Fixed
+- **The sidecar draws the connections a helper function writes.** For
+  `def wire(x, y): connect(x.Out, y.In)`, called `wire(a, b)` and
+  `wire(c, d)`, the graph had one edge between `x` and `y`, on no node. A
+  helper whose parameters have the names of the workflow's nodes gave wrong
+  edges, and a false "a second time" (`duplicate_connection`) for each
+  further call. Each call is read with what it gives now: by position, by
+  keyword, by default, through another helper, a method, or a function of
+  another file of the project.
+  - A call the sidecar cannot read (`wire(*pair)`, a helper that calls
+    itself, a decorated one) draws nothing, and the graph says so at the line
+    of the call.
+  - Two producers of one port, or a pair connected twice, through a helper
+    are said at the line of the body's call, in the run's words.
+  - `connect` refuses a pair that a helper joins already
+    (`duplicate_connection`), where it wrote a second connection.
+    `deleteEdge` of such an edge says which call writes it
+    (`connection_elsewhere`), where it said "Edge not found".
+  - An end on what an object holds (`n.x.In`) is no longer drawn as a port
+    named `x.In` of `n`, which gave a false second producer where `n.x` was
+    set to another node between two connections. It is left out and said
+    (`end_not_read`).
 - A workflow with an input and an output of one name (an image in, an image
   out), used as a node of another workflow, left the IDE's diagram blank. The
   exported graph gave the two ports one `id`, and an editor refuses such a

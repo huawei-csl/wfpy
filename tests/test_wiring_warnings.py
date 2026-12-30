@@ -659,9 +659,9 @@ def test_a_control_construct_s_input_reads_its_first_producer(
 def test_a_connect_in_a_helper_is_said_at_the_body_s_call(more: Path) -> None:
     """Before, every call was said at the helper's own `connect()` line."""
     line = _line(more, "    wire(b, p)")
-    assert _warned(more, "via_helper") == [(line, second_producer_notice("p.In", "a.Out", "b.Out"))]
-    # The static reading reads the helper with its parameters: it withholds.
-    assert _noticed(more, "via_helper") == []
+    text = second_producer_notice("p.In", "a.Out", "b.Out")
+    assert _warned(more, "via_helper") == [(line, text)]
+    assert _noticed(more, "via_helper") == [("p", line, text)]
 
 
 def test_an_alias_is_warned_of_by_the_run_and_by_the_static_graph(more: Path) -> None:
