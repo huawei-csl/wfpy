@@ -2571,8 +2571,9 @@ hold it past the 10 s below. It ends the programs that the `fetch` started, and
 removes the folder the engine works in (`<scratch>`, empty where there is none).
 It loads no library, is in the host's process group, which wfpy ends whole when
 only the host died, and ends with the download: past 5 s (`END_LATE_S` more) it
-kills the download as it is and ends. Nobody has to wait for it: both are
-orphans, which the system reaps.
+kills the download as it is, removes what the download had closed and that
+folder, for 2 s at most (`END_LATE_S`), and ends. Nobody has to wait for it: both
+are orphans, which the system reaps.
 Its command line holds the path of the cache's folder, which any user of the
 computer can read in `ps` while it runs (about 0.2 s, 5 s at most once it
 runs). Of the download's environment it is given only what a Python needs to

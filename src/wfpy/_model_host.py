@@ -2732,14 +2732,31 @@ def _end_download_main(download: int, *places: PartialFiles, scratch: str = "") 
     by the host's own end of one (``_Download.end``), whose deadline is the
     same, once the download has said on this one's stdin what it opened: said
     in part, the rest would stay. It ends with it. Should a disk hold it
-    longer, in a look at a path, it kills the download, which would stay
-    stopped, and ends. Nobody waits for it: the download that started it is
-    gone first, and the system (``init``) reaps both."""
+    longer, in a look at a path, or a computer with much to do, it kills the
+    download, which would stay stopped, removes what the download had closed
+    and the folder it worked in, for ``END_LATE_S`` at most, and ends. Nobody
+    waits for it: the download that started it is gone first, and the system
+    (``init``) reaps both."""
     starter = _Starter(download)
+    ended = _Download(starter, PartialFiles("", ""), scratch)
+    for place in places:
+        ended.add(place)
+
+    def tidy() -> None:
+        try:
+            starter.wait(END_LATE_S)
+        except subprocess.TimeoutExpired:
+            pass  # killed, and the disk holds a thread of it
+        if ended.said is not None:
+            _remove(_opened_partials(ended.said.opened, ended.partials))
+        _remove_scratch(scratch)
 
     def late() -> None:
         try:
             starter.kill()
+            tidies = threading.Thread(target=tidy, name="tidy", daemon=True)
+            tidies.start()
+            tidies.join(END_LATE_S)
         finally:
             os._exit(1)
 
@@ -2747,9 +2764,6 @@ def _end_download_main(download: int, *places: PartialFiles, scratch: str = "") 
     bound.daemon = True
     bound.start()
     deadline = time.monotonic() + DOWNLOAD_END_S
-    ended = _Download(starter, PartialFiles("", ""), scratch)
-    for place in places:
-        ended.add(place)
     ended.said = _DownloadSaid(sys.stdin.buffer)
     ended.said.whole.wait(DOWNLOAD_END_S)
     ended.end(deadline - time.monotonic())

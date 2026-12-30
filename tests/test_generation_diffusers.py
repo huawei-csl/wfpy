@@ -5850,7 +5850,7 @@ def test_a_host_that_reads_no_more_is_no_error_of_the_fetch(tmp_path: Path) -> N
 #: A download, and the process that ends it, which a disk holds in its work.
 _HELD_IN_ITS_END = """
 import importlib.util, os, subprocess, sys, time
-if len(sys.argv) == 3:
+if len(sys.argv) == 4:
     subprocess.Popen([*sys.orig_argv, "ends"])
     time.sleep(600)
 spec = importlib.util.spec_from_file_location("the_host_file", sys.argv[1])
@@ -5859,15 +5859,26 @@ sys.modules["the_host_file"] = host
 spec.loader.exec_module(host)
 host.DOWNLOAD_END_S = host.END_LATE_S = 0.1
 host._stop_download = lambda *held: time.sleep(600)
-host._end_download_main(os.getppid(), host.PartialFiles(sys.argv[2]))
+if sys.argv[3] == "its removal too":
+    host._remove_scratch = lambda *held: time.sleep(600)
+folder, scratch = sys.argv[2], sys.argv[2] + "/scratch"
+os.mkdir(scratch)
+open(folder + "/closed.x", "w").close()
+said, says = os.pipe()
+os.write(says, ('{"opened": ["%s/closed.x"]}\\n' % folder).encode())
+os.dup2(said, 0)
+host._end_download_main(os.getppid(), host.PartialFiles(folder, "*.x"), scratch=scratch)
 """
 
 
-def test_what_ends_a_download_from_outside_has_a_bound(tmp_path: Path) -> None:
+@pytest.mark.parametrize("held", ["its stop", "its removal too"])
+def test_what_ends_a_download_from_outside_has_a_bound(tmp_path: Path, held: str) -> None:
     """It may have stopped the download when a disk holds it: past its bound
-    it kills the download, which nobody else would continue, and ends."""
+    it kills the download, which nobody else would continue, and ends. What
+    the download had closed goes all the same, and its folder to work in."""
+    argv = [str(host_program.__file__), str(tmp_path), held]
     download = subprocess.Popen(
-        [sys.executable, "-I", "-c", _HELD_IN_ITS_END, str(host_program.__file__), str(tmp_path)],
+        [sys.executable, "-I", "-c", _HELD_IN_ITS_END, *argv],
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         start_new_session=True,
@@ -5877,6 +5888,7 @@ def test_what_ends_a_download_from_outside_has_a_bound(tmp_path: Path) -> None:
         said, _ = download.communicate(timeout=60)
         assert (download.returncode, said) == (-signal.SIGKILL, b"")
         assert _until_none_in_the_group_of(download.pid) == {}
+        assert os.listdir(tmp_path) == (["scratch"] if held == "its removal too" else [])
     finally:
         with contextlib.suppress(ProcessLookupError):
             os.killpg(download.pid, signal.SIGKILL)
