@@ -1124,7 +1124,7 @@ def test_a_model_of_listed_files_is_loaded_only_where_they_are(
     monkeypatch.setenv("WFPY_MODEL_CACHE", str(cache))
     started: list[Any] = []
     monkeypatch.setattr(REGISTRY, "on_start", [*REGISTRY.on_start, started.append])
-    missing = "1 of its 1 files is missing (w.bin), 1 KB"
+    missing = f"the folder {cache} is not there: 1 of its 1 files is missing (w.bin), 1 KB"
     with pytest.raises(ModelsMissing) as refused:
         _run(tones_project, tmp_path / "runs")
     said = str(refused.value)

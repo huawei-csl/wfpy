@@ -43,14 +43,21 @@ def on_the_card(pid: int | None) -> int | None:
 
 
 def off_the_card(pid: int | None) -> int | None:
-    """What a process holds of the computer's own memory, in MB, without the
+    """What a process holds of the computer's own memory, in kB, without the
     files it reads in place; None where the system is not Linux, whose own C
-    library alone gives back what a release freed (`_free_the_heap`)."""
-    try:
-        said = Path(f"/proc/{pid}/status").read_text(encoding="utf-8")
-        return int(re.findall(r"^RssAnon:\s*(\d+) kB$", said, re.M)[0]) // 1024
-    except (OSError, IndexError):
-        return None
+    library alone gives back what a release freed (`_free_the_heap`).
+
+    In kB as Linux says it, since what is said is the difference of two: each
+    cut to whole MB first, a growth of 100 MB and one page is 101 now and
+    then. ``status`` is inaccurate by Linux's own word (proc_pid_status(5)):
+    it is read only where ``smaps_rollup``, which is not, cannot be."""
+    for file, name in (("smaps_rollup", "Anonymous"), ("status", "RssAnon")):
+        try:
+            said = Path(f"/proc/{pid}/{file}").read_text(encoding="utf-8")
+            return int(re.findall(rf"^{name}:\s*(\d+) kB$", said, re.M)[0])
+        except (OSError, IndexError):
+            continue
+    return None
 
 
 def _ps(what: str, pid: int | None) -> str:
