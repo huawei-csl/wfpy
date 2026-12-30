@@ -742,15 +742,15 @@ def test_a_download_that_says_nothing_is_stopped(
     monkeypatch.setattr(connectors, "DOWNLOAD_STALL_MIN_S", 0.1)
     paint.does(fetch=_HELD)
     paint.allows("[hosts.default]", "download_stall_s = 2", "cancel_grace_s = 10")
-    with _kept_hosts(), pytest.raises(ModelHostTimeout) as err:
-        gen.pull_model("oil", workspace=str(paint.folder), progress=lambda event: None)
+    with _kept_hosts():
+        with pytest.raises(ModelHostTimeout) as err:
+            gen.pull_model("oil", workspace=str(paint.folder), progress=lambda event: None)
+        # The host goes on, as in a run: the folder of `job.scratch` is gone.
+        assert started[0].alive() and not paint.scratch()
     said = str(err.value)
     assert "the engine 'paint' reported no progress of its download for " in said
     assert "download_stall_s = 2" in said and "Hugging Face" not in said
     assert _left(paint) == ["a.half"]
-    # The host goes on, as in a run: the folder of `job.scratch` is gone by now.
-    (host,) = started
-    assert host.alive and not paint.scratch()
 
 
 # ── What a download would fetch, asked of the engine's hub ──────────────
