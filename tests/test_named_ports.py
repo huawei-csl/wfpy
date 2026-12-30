@@ -171,7 +171,7 @@ def test_two_ports_of_one_side_with_one_name_are_refused(
     tmp_path: Path, ports: list[str], said: str
 ) -> None:
     body = "@task\nclass K:\n    class Ports:\n" + "".join(f"        {p}\n" for p in ports)
-    body += "    @action(consumes={})\n    def go(self): pass\n"
+    body += "    @action(consumes={})\n    def go(self): raise NotImplementedError\n"
     text = f"{HEAD}{body}\n\n@workflow\ndef flow():\n    b = K()\n"
     path = _file(tmp_path, text)
     with pytest.raises(TypeError) as refused:
