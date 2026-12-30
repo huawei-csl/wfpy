@@ -9,6 +9,7 @@ with its line and what to write, where the file does not.
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from typing import Any
 
@@ -83,6 +84,12 @@ HELPERS = {
     "wire_on": "def wire_on(a, b):\n    wire(a, b)\n",
     "wire_all": "def wire_all(*nodes):\n    connect(nodes[0].A, nodes[1].Plain)\n",
     "wire_or": "def wire_or(a, b=None):\n    b = b or Take()\n    connect(a.A, b.Plain)\n",
+    "wire_may": (
+        "def wire_may(a, b=None):\n    if b is not None:\n        connect(a.A, b.Plain)\n"
+    ),
+    "port_of": "def port_of(node):\n    return node.Plain\n",
+    "note": "def note(item):\n    return item.Plain\n",
+    "share": "def share():\n    global SHARED\n    SHARED = Take()\n",
     "each": "def each():\n    yield Take()\n",
     "Held": (
         "class Held:\n    def __init__(self):\n        self.x = Take()\n\n"
@@ -126,6 +133,9 @@ FOLLOWED = {
         "x = None\n\ndef make():\n    nonlocal x\n    x = Take()\n\nmake()\n" + C
     ),
     "a function that gives it on": "x = Take()\nwire_on(m, x)\n",
+    "a name of the module a function gives": "share()\nconnect(m.A, SHARED.Plain)\n",
+    "a walrus in the end": "connect(m.A, (x := Take()).Plain)\n",
+    "a function that gives the port": "x = Take()\nconnect(m.A, port_of(x))\n",
     "a list of names": "[x, z] = [Take(), Other()]\n" + C,
     "a while": "x = None\nwhile x is None:\n    x = Take()\n" + C,
     "the port in a list": "x = one()\nends = [x.Plain]\nconnect(m.A, ends[0])\n",
@@ -145,6 +155,11 @@ SAID = {
     "an item put in a list": "xs = []\nxs.append(Take())\nconnect(m.A, xs[0].Plain)\n",
     "an item of a dict": "xs = {}\nxs['a'] = Take()\nconnect(m.A, xs['a'].Plain)\n",
     "a match": "match Take():\n    case x:\n        pass\n" + C,
+    "in the case of a match": "match Take():\n    case x:\n        connect(m.A, x.Plain)\n",
+    "a parameter of a lambda": "(lambda x: connect(m.A, x.Plain))(Take())\n",
+    "a function that gives the port of one": "x, z = pair()\nconnect(m.A, port_of(x))\n",
+    "a call of such a class in a call": "h = partial(Held)()\nconnect(m.A, h.x.Plain)\n",
+    "a function given a list for its default": "ends = (m, Take())\nwire_may(*ends)\n",
     "one of two": "x = Take() if YES else Other()\n" + C,
     "a class in a name": "kind = Take\nx = kind()\n" + C,
     "an item of a list of the module": "LISTED.append(Take())\nconnect(m.A, LISTED[-1].Plain)\n",
@@ -171,6 +186,8 @@ OF_ANOTHER = {
     "another name": "y, w = Take(), Other()\nx = w\n" + C,
     "a function that is given both": "x = Take()\nwire_the_other(m, x)\n",
     "a list of the others": "y, xs = Take(), [Other()]\nconnect(m.A, xs[0].Plain)\n",
+    "a function that is given none": "x = Take()\nconnect(m.A, x.Second)\nwire_may(m)\n",
+    "a function that builds nothing": "x = Take()\nconnect(m.A, x.Second)  # not note()\n",
     "a word that is computed": (
         "w = Take()\nfor p in ('Second',):\n    connect(m.A, getattr(w, p))\n"
     ),
@@ -178,7 +195,7 @@ OF_ANOTHER = {
 
 
 def _names(text: str, helper: str) -> bool:
-    return (helper if helper.isupper() else f"{helper}(") in text
+    return re.search(rf"\b{helper}\b", text) is not None
 
 
 def _write(folder: Path, body: str, name: str = "flow.py") -> Path:
@@ -326,8 +343,12 @@ def test_a_port_of_another_class_is_left(tmp_path: Path, form: str, op: str) -> 
         ),
         ("x = None\nif YES:\n    x = Take()\n" + C, ["x.New"]),
         ("x = Other()\nconnect(m.A, x.Plain)\nif NO:\n    x = Take()\n", ["x.Plain"]),
+        (
+            "x = Other()\nif NO:\n    x = Take()\nelse:\n    connect(m.A, x.Plain)\n",
+            ["x.Plain"],
+        ),
     ],
-    ids=["one after the other", "a branch each", "none first", "made below"],
+    ids=["one after the other", "a branch each", "none first", "made below", "the other branch"],
 )
 def test_each_word_is_read_where_it_stands(tmp_path: Path, body: str, after: list[str]) -> None:
     path = _write(tmp_path, body)
@@ -349,8 +370,9 @@ def test_each_word_is_read_where_it_stands(tmp_path: Path, body: str, after: lis
         "try:\n    x = Take()\nexcept ValueError:\n    x = Other()\n" + C,
         "x = Take()\nif NO:\n    x, z = pair()\n" + C,
         "wire(m, Take())\nwire(m, Other())\n",
+        "x = Other()\n\ndef join():\n    connect(m.A, x.Plain)\n\nx = Take()\njoin()\n",
     ],
-    ids=["an if", "a loop", "a try", "one not read", "a function given each"],
+    ids=["an if", "a loop", "a try", "one not read", "a function given each", "a function's"],
 )
 def test_a_word_renamed_in_doubt_is_said(tmp_path: Path, body: str) -> None:
     """The word of a node that is one of the class on one way and may be
@@ -369,6 +391,22 @@ def test_a_word_renamed_in_doubt_is_said(tmp_path: Path, body: str) -> None:
         "If so, write 'Plain' there."
     )
     assert f"{node}.New" in path.read_text(encoding="utf-8").splitlines()[line - 1]
+
+
+@pytest.mark.parametrize("op", ["renamePort", "deleteEntityPort"])
+def test_a_node_made_at_import_is_said(tmp_path: Path, op: str) -> None:
+    """Such a node belongs to no graph, so the file builds neither before nor
+    after; the word on it is said all the same."""
+    path = _write(tmp_path, "connect(m.A, MADE.Plain)\n")
+    text = path.read_text(encoding="utf-8")
+    path.write_text(text.replace("Alias = Take\n", "Alias = Take\nMADE = Take()\n"), "utf-8")
+
+    answer = _edit(path, op)
+
+    assert answer["status"] == "ok", answer
+    (said,) = answer["warnings"]
+    assert said["line"] == _connecting(path)
+    assert " still names 'Plain' of 'MADE', which may be a node of 'Take'." in said["message"]
 
 
 # ── A word that is computed ───────────────────────────────────────────
