@@ -397,7 +397,7 @@ def test_the_host_downloads_with_the_workers_pattern_and_says_one_it_does_not_ta
     removes nothing: said once in the host's log, with the engine's name."""
     ran = []
     monkeypatch.setattr(
-        host_program, "_run_download", lambda request, job, partials, *more: ran.append(partials)
+        host_program, "_run_download", lambda request, job, partials, *a, **k: ran.append(partials)
     )
     host = host_program.Host(io.StringIO())
     job = host_program.Job(host, host_program.Request(1, "m"))

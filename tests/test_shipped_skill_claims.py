@@ -9,6 +9,7 @@ skill is wrong now: change the skill in the commit that changes the behaviour.
 from __future__ import annotations
 
 import json
+import operator
 import os
 import re
 import shlex
@@ -17,6 +18,7 @@ import subprocess
 import sys
 import time
 from dataclasses import dataclass
+from datetime import date
 from pathlib import Path
 from typing import Any
 
@@ -1061,6 +1063,82 @@ class TestTheOtherDecorators:
             # "..., not 'File'" from Python 3.12, "..., not File" before it.
             with pytest.raises(TypeError, match=r"os\.PathLike object.*not '?File'?"):
                 run(wf, {}, out_dir=tmp_path / "out")
+
+
+class TestATokenIsAValueOfItsOwn:
+    def test_a_list_changed_by_one_consumer_is_read_as_sent_by_the_other(self, tmp_path):
+        @task
+        class Sorts:
+            class Ports:
+                In = Port[list](direction="in")
+                Out = Port[list](direction="out")
+
+            @action(consumes={"In": 1}, produces={"Out": 1})
+            def go(self, value: list[int]) -> list[int]:
+                value.sort()
+                return value
+
+        @workflow(inputs={"In": list}, outputs={"Sorted": list, "Read": str})
+        def flow() -> None:
+            sorts, reads = Sorts(), Upper(tag="r")
+            connect("In", sorts.In)
+            connect("In", reads.In)
+            connect(sorts.Out, "Sorted")
+            connect(reads.Out, "Read")
+
+        given = run(flow, inputs={"In": [3, 1]}, out_dir=str(tmp_path), max_workers=1)
+        assert given == {"Sorted": [[1, 3]], "Read": ["r:[3, 1]"]}
+
+    @pytest.mark.parametrize("marker", [None, object(), Upper, date(2026, 1, 1)])
+    def test_a_marker_that_cannot_change_is_the_same_object(self, tmp_path, marker):
+        assert self._is_the_marker(tmp_path, marker) is True
+
+    def test_a_marker_of_a_class_is_not_the_same_object(self, tmp_path):
+        class End:
+            pass
+
+        assert self._is_the_marker(tmp_path, End()) is False
+
+    def test_a_marker_of_a_class_is_equal_only_by_the_class_s_own_eq(self, tmp_path):
+        class End:
+            pass
+
+        @dataclass(frozen=True)
+        class Last:
+            number: int
+
+        assert self._is_the_marker(tmp_path / "plain", End(), operator.eq) is False
+        assert self._is_the_marker(tmp_path / "dataclass", Last(3), operator.eq) is True
+
+    def _is_the_marker(self, tmp_path: Path, marker: object, found=operator.is_) -> bool:
+        @task
+        class Finds:
+            class Ports:
+                In = Port[object](direction="in")
+                Out = Port[bool](direction="out")
+
+            @action(consumes={"In": 1}, produces={"Out": 1})
+            def go(self, value: object) -> bool:
+                return found(value, marker)
+
+        @workflow(inputs={"In": object}, outputs={"Out": bool})
+        def flow() -> None:
+            finds = Finds()
+            connect("In", finds.In)
+            connect(finds.Out, "Out")
+
+        given = run(flow, inputs={"In": marker}, out_dir=str(tmp_path), max_workers=1)
+        return bool(given["Out"][0])
+
+    def test_a_generator_stops_the_run_and_says_what_to_send(self, tmp_path):
+        @workflow(inputs={"In": object}, outputs={"Out": str})
+        def flow() -> None:
+            reads = Upper(tag="r")
+            connect("In", reads.In)
+            connect(reads.Out, "Out")
+
+        with pytest.raises(TypeError, match="Send a list of its items."):
+            run(flow, inputs={"In": (n for n in [1])}, out_dir=str(tmp_path))
 
 
 # ── wfpy-graph-composition ─────────────────────────────────────────────────

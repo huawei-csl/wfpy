@@ -191,15 +191,27 @@ def _workspace_flag(source: str) -> list[str]:
     return ["--workspace", str(connectors.workspace_root(folder) or folder)]
 
 
+def _hosts_of_the_hub(source: str) -> set[str]:
+    """The hosts the diffusers models of the settings of ``source`` run on:
+    with one, a LoRA's pull goes there and names none (`lora_host`)."""
+    from wfpy import connectors
+
+    models = connectors.load_models(source or ".").values()
+    return {table.host for table in models if table.engine == connectors.DEFAULT_ENGINE}
+
+
 def pull_argv(
     source: str, *, model: Any = None, revision: Any = None, lora: str = "", host: str = "default"
 ) -> list[str]:
     """The ``wfpy models pull`` of a model's table (``model``), or of a LoRA
-    (its name) into the cache of ``host``: what ``models needed --json`` and
-    a failed firing give as ``pull``."""
+    (its name) into the cache of ``host``, or by the engine of the ``model``
+    it is for: what ``models needed --json`` and a failed firing give as
+    ``pull``."""
     if lora:
         pull = ["wfpy", "models", "pull", "--lora", lora]
-        if host != "default":
+        if model is not None:
+            pull += ["--model", model.name]
+        elif host != "default" or _hosts_of_the_hub(source) - {host}:
             pull += ["--host", host]
     else:
         pull = ["wfpy", "models", "pull", model.name]
@@ -355,10 +367,11 @@ def _of_an_engine(
 ) -> None:
     """What an agent needs whose model runs on an engine of a folder. The
     files an engine lists are wfpy's to fetch, by the grants of every model;
-    what an engine finds itself (`_engine_look`) is not yet, nor is a LoRA of
-    one, so no permission lets a run download it. An engine that lists no
-    files, and does not look itself, needs nothing, and is said only where an
-    agent asks it for what it does not do (``unfit``)."""
+    what an engine finds itself (`_engine_look`), a LoRA too, is the engine's
+    own to fetch, by the same grants, and where it cannot no permission lets a
+    run download it. An engine that lists no files, and does not look itself,
+    needs nothing, and is said only where an agent asks it for what it does
+    not do (``unfit``)."""
     from wfpy import _generation_runtime as gen
 
     table, instance = resolved.model, ask.agent
@@ -370,12 +383,16 @@ def _of_an_engine(
         entry = _model_entry(
             table, resolved, revision, variant, load, source, allow_model_download
         )
-        if not gen.listed_files(table) or gen.fetch_fault(table, resolved.host):
-            entry.row.update(_held_back())
         entry.request, entry.host, entry.table = None, resolved.host, table
         if its_own:
             entry.look, entry.table = of_model(resolved, load), None
+            fetches = not entry.look.fix
         else:
+            fetches = bool(gen.listed_files(table))
+            fetches = fetches and not gen.fetch_fault(table, resolved.host)
+        if not fetches:
+            entry.row.update(_held_back())
+        if not its_own:
             entry.on_disk = lambda: gen.on_disk(table, resolved.host) or nothing
         models[key] = entry
     entry = models[key]
@@ -389,12 +406,18 @@ def _of_an_engine(
         lora_key = (resolved.host, lora.name, key)
         if lora_key not in loras:
             entry = _lora_entry(lora, resolved, key, source, False)
-            if entry.request is not None and its_own:
-                entry.request, entry.look = None, of_lora(resolved, load, lora)
+            its_look = of_lora(resolved, load, lora) if entry.request is not None else None
+            entry.row.update(_held_back())
+            if its_look is not None and its_own:
+                entry.request, entry.look, entry.fix = None, its_look, []
+                if not its_look.fix:
+                    entry.row.update(
+                        pull=pull_argv(source, model=table, lora=lora.name),
+                        mayDownload=_may_download(lora.download, allow_model_download),
+                    )
             elif entry.request is not None:
                 entry.request, unread = None, "only a run that loads the model looks for its files"
                 entry.on_disk = lambda: _said("unchecked", unread)
-            entry.row.update(_held_back())
             loras[lora_key] = entry
         loras[lora_key].row["agents"].append(instance)
 
@@ -624,9 +647,12 @@ def _look_on_the_hub(needed: Needed, *, every: bool = False, asked: bool = True)
     needed`` without ``--sizes`` (``asked`` false) asks the hub nothing, and
     says such a model ``refusedUnread`` (`hub_not_asked`)."""
     for entry in needed.entries:
-        if entry.request is not None and entry.row["kind"] == "model" and not entry.held_back:
-            if every or asked:
-                entry.request["hubLook"] = True
+        if entry.held_back or not (every or asked):
+            continue
+        if entry.look is not None:
+            entry.look.remote = True
+        elif entry.request is not None and entry.row["kind"] == "model":
+            entry.request["hubLook"] = True
 
 
 def hub_not_asked(needed: Needed) -> None:
@@ -637,7 +663,7 @@ def hub_not_asked(needed: Needed) -> None:
     for entry in needed.entries:
         row = entry.row
         if (
-            entry.request is not None
+            (entry.request is not None or entry.look is not None)
             and row["kind"] == "model"
             and not entry.held_back
             and row.get("state") == NOT_HERE
@@ -669,6 +695,7 @@ def look_here(
             and not entry.held_back
             and not entry.asks_the_load
             and not (entry.request or {}).get("hubLook")
+            and not (entry.look is not None and entry.look.remote)
         ):
             continue
         if on_entry is not None:
@@ -784,7 +811,7 @@ def ask_hosts(
             on_entry(entry if entry.table is None else None)
         row = entry.row
         if entry.look is not None:
-            found = entry.look.asked(gens)
+            found = entry.look.asked(gens, sizes)
             unfit = [*(row.get("misfits") or []), *found.pop("misfits")]
             row.update(found, **({"misfits": unfit} if unfit else {}))
             continue

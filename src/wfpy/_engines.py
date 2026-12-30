@@ -59,7 +59,7 @@ INPUTS = ("text", "reference", "mask", "video", "sound")
 ANSWERS = ("look", "fetch", "discard", "search", "inspect")
 #: Those of them that this wfpy calls. A data file may name the others: a later
 #: wfpy calls them.
-CALLED = ("look",)
+CALLED = ("look", "fetch", "discard")
 
 _TOP = (
     "contract", "version", "about", "python", "answers", "look_reads", "cache_env", "tasks",
@@ -220,7 +220,8 @@ class Engine:
         """The engine as an editor reads it (the feature ``agentTransports``,
         ``engines``): its kinds with what each can be given and needs, and its
         options, its own options and its table's keys, each entry in the form
-        ``transports.local.options`` has."""
+        ``transports.local.options`` has; and whether ``wfpy models pull``
+        downloads a model of it."""
         own = self.data["extra"]
         return {
             "kinds": {kind: dict(makes) for kind, makes in self.data["makes"].items()},
@@ -229,6 +230,7 @@ class Engine:
             "refusedExtra": {k: r["refused"] for k, r in own.items() if "refused" in r},
             "otherExtra": "*" in own,
             "table": {k: dict(rule) for k, rule in self.data["table"].items()},
+            "downloads": self.fetches(),
         }
 
     def replacing(self) -> str:
@@ -247,7 +249,7 @@ def described_fault(exc: EngineRefused) -> dict[str, Any]:
     """An installed engine that cannot be used, in the form of
     `Engine.described`: it makes nothing, and ``fault`` says why."""
     nothing: dict[str, Any] = {key: {} for key in ("kinds", "options", "extra", "refusedExtra")}
-    return {**nothing, "otherExtra": False, "table": {}, "fault": str(exc)}
+    return {**nothing, "otherExtra": False, "table": {}, "downloads": False, "fault": str(exc)}
 
 
 # ── The data file ─────────────────────────────────────────────────────────
@@ -745,6 +747,9 @@ def _content(found: dict[str, Any], name: str, notes: _Notes) -> dict[str, Any]:
     answers = _texts(found.get("answers", []), "answers", notes, "answers", among=ANSWERS)
     if "fetch" in answers and "look" not in answers:
         its = "answers has 'fetch' and no 'look': only a look says a model is not here."
+        notes.add(its, "answers")
+    if "discard" in answers and "fetch" not in answers:
+        its = "answers has 'discard' and no 'fetch': only a download leaves something to remove."
         notes.add(its, "answers")
     if "fetch" in answers and models:
         its = "answers has 'fetch', and wfpy fetches the files of [models]. Keep one."
