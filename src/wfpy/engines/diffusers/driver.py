@@ -1828,6 +1828,17 @@ def _repo_folder(cache: str, model: str) -> str:
     return os.path.join(cache, "models--" + model.replace("/", "--"))
 
 
+def never_fetched(cache: str, request: dict[str, Any]) -> str:
+    """Why the model or the LoRA ``request`` names is not in ``cache``, where
+    nothing of it is: no folder, or a model's index alone. Empty where
+    something is, and the library's look says what. The standard library
+    only: wfpy asks it too, before it starts a host."""
+    folder = _repo_folder(cache, str(request.get("model") or ""))
+    if not os.path.isdir(folder):
+        return f"the cache has no folder of it ({folder})"
+    return _index_only(folder) or ""
+
+
 def _index_only(folder: str) -> str | None:
     """Why the model is not in the cache, where its folder holds only what
     diffusers fetches before the snapshot (its ``model_index.json``, in a
