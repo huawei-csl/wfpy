@@ -12,8 +12,10 @@ from typing import Any
 
 import pytest
 
-from wfpy import run
+from wfpy import File, Port, agent, run
+from wfpy._agent_io_runtime import _materialize_agent_file_outputs
 from wfpy._agent_staging_runtime import _stage_cli_inputs
+from wfpy._agent_validation_runtime import validation_file_name
 from wfpy._file_names import MOST_BYTES, name_part, output_file
 from wfpy.cli import _find_workflows, _load_module
 
@@ -177,6 +179,76 @@ def test_the_files_an_agent_is_given_are_in_its_folder(tmp_path: Path, name: str
     assert Path(inner["path"]).parent == staged
     assert Path(inner["path"]).read_text() == "the text"
     assert {f.parent for f in tmp_path.rglob("*") if f.is_file()} == {source, staged}
+
+
+CHECKED = """
+import sys
+from wfpy import File, Port, agent, connect, workflow
+
+SAY = "import sys; open(sys.argv[1], 'a').write(sys.argv[2] + chr(10))"
+CHECK = {{"cmd": sys.executable, "args": ["-c", SAY, {log!r}, "{{file}}"]}}
+
+
+@agent(prompt="Say it", useSkill=False, output_validators=[CHECK])
+class Say:
+    class Ports:
+        In = Port[str](direction="in")
+        A = Port[File](direction="out", ext=".xml", name={name!r}, validate=["xml.wellFormed"])
+
+
+@workflow(inputs={{"In": str}}, outputs={{"Out": File(ext=".xml")}})
+def flow():
+    s = Say()
+    connect("In", s.In)
+    connect(s.A, "Out")
+"""
+
+
+@pytest.mark.parametrize("name", ["the/doc", "../x", "/ABSOLUTE/x", ".."])
+def test_an_agents_file_is_checked_whatever_its_port_is_named(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str
+) -> None:
+    """By the agent's `output_validators`, and by the port's `validate`."""
+    log, source = tmp_path / "log.txt", tmp_path / "flow.py"
+    source.write_text(CHECKED.format(name=name, log=str(log)), encoding="utf-8")
+    flow = _find_workflows(_load_module(str(source)))["flow"]
+    monkeypatch.setenv("WF_PORT_VALIDATION_MODE", "enforce")
+    said = ["<a/>", "<a>"]
+    monkeypatch.setattr("wfpy.runner._invoke_agent", lambda *a, **k: (said.pop(0), [], None, {}))
+
+    out = run(flow, {"In": "hi"}, out_dir=tmp_path / "runs", run_id="good")
+    with pytest.raises(RuntimeError, match="Output validation failed on s"):
+        run(flow, {"In": "hi"}, out_dir=tmp_path / "runs", run_id="bad")
+
+    assert Path(str(out["Out"][0])).read_text() == "<a/>"
+    checked = [Path(line) for line in log.read_text().splitlines()]
+    work = tmp_path / "runs" / "good" / "work"
+    assert checked[0] == work / f"s__{name_part(name)}__0.xml"
+
+
+class _Named:
+    def __init__(self, ext: str) -> None:
+        self.ext = ext
+
+
+@pytest.mark.parametrize("name", ["the/doc", "../x", ".."])
+def test_the_file_an_agent_saved_its_reply_in_is_found(tmp_path: Path, name: str) -> None:
+    """Its reply tells of the code, and the file it was told to save has it."""
+    code = "int main(void) { return 0; }\n" * 10
+    (tmp_path / validation_file_name(name, _Named(".c"))).write_text(code)
+    (tmp_path / "kernel.c").write_text("another\n" * 20)
+
+    @agent(prompt="x", useSkill=False)
+    class Say:
+        class Ports:
+            A = Port[File](direction="out", ext=".c", name=name)
+
+    meta = Say._wfpy_meta  # type: ignore[attr-defined]
+    told = "The code is written."
+    made = _materialize_agent_file_outputs(
+        meta.output_ports, {}, told, "s", 0, tmp_path, {}, meta.agent_spec, is_multi_output=False
+    )
+    assert Path(made[name]).parent == tmp_path and Path(made[name]).read_text() == code
 
 
 TOKENS = """

@@ -17,7 +17,6 @@ import textwrap
 import warnings
 from pathlib import Path
 from collections.abc import Collection
-from collections.abc import Collection
 from typing import (
     IO,
     TYPE_CHECKING,
@@ -4861,7 +4860,7 @@ class RewriteEngine:
                 return text, True
         if said is not None and said != side:
             return text, False
-        # A string of the source, as a run reads it, is as a port given.
+        # A string names the workflow's port as `from_port` does.
         as_port = of_id is None and not owner
         return text, self._stands_on(owner, word, side, workflow, as_port=as_port)
 
@@ -4869,8 +4868,8 @@ class RewriteEngine:
         """`end_given` for an end given as a port (`from_port`, `to_port`),
         whose word is the name a diagram shows. A port with no direction, and
         one of the workflow itself, may stand on either side here, with a
-        warning in the reply, and so may one that its class or its workflow
-        uses against its direction."""
+        warning in the reply. So may a port that its class, or the nested
+        workflow it is of, uses against its direction, with none."""
         text = self.port_as_written(self._port_expr_from_spec(spec), side, workflow, shown=True)
         name = own_port_name(text)
         owner, word = _node_and_port(text) if name is None else ("", name)
@@ -7727,19 +7726,15 @@ class RewriteEngine:
         `port_as_written`). An editor names a port as it is drawn, another
         caller as the file writes it: an expression is read both ways, and
         what is written decides. An id of the graph says the attribute, and a
-        port (`from_port`) the name. An id that says a side its port is not
-        drawn on is no port's, so no connection has it; nor has one the id of
-        the other of two ports of a name."""
+        port (`from_port`) the name. No connection has an end by an id that
+        says the other side: the drawing gives it to an end of its side."""
         if expr:
             text = str(expr).strip()
             if (of_id := _read_port_id(text)) is not None:
-                owner, said, word = of_id
-                if said is not None:
-                    sides = _sides_drawn(self._drawn_nodes(workflow), owner, word)
-                    if said not in sides or (said != side and side in sides):
-                        raise RewriteError(
-                            message="Edge not found", diagnostic={"code": "edge_not_found"}
-                        )
+                if of_id[1] not in (None, side):
+                    raise RewriteError(
+                        message="Edge not found", diagnostic={"code": "edge_not_found"}
+                    )
                 return self.end_given(text, side, workflow)[0], (False,)
             return text, (False, True)
         if port is not None:
@@ -7826,10 +7821,11 @@ class RewriteEngine:
         if without is None:
             raise RewriteError(message="Edge not found", diagnostic={"code": "edge_not_found"})
         if len(found) > 1:
-            lines = " and ".join(str(self._line_of(statement)) for statement in found.values())
+            at = list(dict.fromkeys(str(self._line_of(line)) for line in found.values()))
+            lines = f"line{'s' if len(at) > 1 else ''} {' and '.join(at)}"
             raise RewriteError(
                 message=(
-                    f"{from_text} to {to_text} may be either of two connections (lines {lines}): "
+                    f"{from_text} to {to_text} may be either of two connections ({lines}): "
                     "delete the one you mean in the file"
                 ),
                 diagnostic={"code": "ambiguous_port", "source": from_text, "target": to_text},

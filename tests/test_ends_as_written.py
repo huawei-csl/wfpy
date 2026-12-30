@@ -1478,6 +1478,19 @@ def test_a_deletion_that_names_no_connection_writes_nothing(tmp_path: Path) -> N
     assert Path(path).read_text(encoding="utf-8") == before
 
 
+def test_a_deletion_that_may_mean_two_of_one_line_writes_nothing(tmp_path: Path) -> None:
+    on_one = "    connect(a.Out, x.A); connect(a.Out, x.B)\n"
+    lines = "    connect(a.Out, x.A)\n    connect(a.Out, x.B)\n"
+    path = _file(tmp_path, CROSSED.replace(lines, on_one))
+    before = Path(path).read_text(encoding="utf-8")
+    assert on_one in before
+    answer = _ask(path, "deleteEdge", from_expr="a.Out", to_expr="x.A")
+    assert (answer.status, answer.diagnostic["code"]) == ("error", "ambiguous_port")
+    at = _line_of(path, "connect(a.Out, x.A)")
+    assert f"either of two connections (line {at})" in str(answer.message)
+    assert Path(path).read_text(encoding="utf-8") == before
+
+
 TWO_OF_A_NAME = """
 @workflow(inputs={"Go": str, "Both": str}, outputs={"R": str, "Both": str})
 def flow():
@@ -1796,8 +1809,9 @@ def test_a_port_with_no_direction_given_as_a_port_is_connected_with_a_warning(
     side its name gives (`tests/test_port_without_direction.py`)."""
     path = _file(tmp_path, EITHER.replace("SIDE", ""))
     before = Path(path).read_text(encoding="utf-8")
-    for form in ("expressions", "ids"):
-        answer = _ask(path, "connect", **FORMS_OF_AN_END[form][1])
+    of_one = {"from_expr": "a.Data", "to_port": _own("Out")}
+    for ends in (FORMS_OF_AN_END["expressions"][1], FORMS_OF_AN_END["ids"][1], of_one):
+        answer = _ask(path, "connect", **ends)
         assert (answer.status, answer.diagnostic["code"]) == ("error", "invalid_source_direction")
     ends = FORMS_OF_AN_END["ports"][1]
     warned = {
