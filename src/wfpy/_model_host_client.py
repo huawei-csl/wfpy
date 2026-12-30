@@ -628,9 +628,11 @@ class ModelHost:
             # Writes wait on poll() with a limit: a host that stops reading
             # cannot hold a firing, or close(), for longer than that.
             os.set_blocking(self._proc.stdin.fileno(), False)
+        # The log's first: the other ends a host that is gone already, and says
+        # its last lines (`_ended`).
         for stream, on_line, limit, kind in (
-            (self._proc.stdout, self._on_stdout, STDOUT_LINE_BYTES, "stdout"),
             (self._proc.stderr, self._on_stderr, STDERR_LINE_BYTES, "stderr"),
+            (self._proc.stdout, self._on_stdout, STDOUT_LINE_BYTES, "stdout"),
         ):
             assert stream is not None
             reader = threading.Thread(
@@ -1235,7 +1237,9 @@ class ModelHost:
                 if to_its_end:
                     self._log_idle += 1
                 if self._exited():
-                    return
+                    # What it wrote between the look that found nothing
+                    # and this one is still in the pipe: read below.
+                    break
         for _ in range(_LEFT_IN_THE_PIPE // _CHUNK if to_its_end else 0):
             try:
                 chunk = os.read(fd, _CHUNK)
@@ -1336,7 +1340,7 @@ class ModelHost:
         idle, until = self._log_idle, time.monotonic() + LOG_READ_S
         # Twice: the first may have begun before the answer came.
         while self._log_idle < idle + 2 and time.monotonic() < until:
-            if not any(reader.is_alive() for reader in self._readers[1:]):
+            if not any(reader.is_alive() for reader in self._readers[:1]):
                 break
             time.sleep(READ_POLL_S / 10)
         with self._guard:
@@ -1356,7 +1360,7 @@ class ModelHost:
         status = self._status() if exited else None
         # The stderr reader may be behind: give it the time to read the last
         # lines, which say why the host died.
-        for reader in self._readers[1:]:
+        for reader in self._readers[:1]:
             reader.join(timeout=2.0)
         how = (
             "is still running"

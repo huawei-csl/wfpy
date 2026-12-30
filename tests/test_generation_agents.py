@@ -3362,6 +3362,48 @@ def test_a_frozen_host_holds_a_firing_no_longer_than_its_limit(tmp_path: Path) -
         REGISTRY.run_finished()
 
 
+@pytest.mark.skipif(os.name != "posix", reason="a sh script")
+def test_a_host_that_ends_at_once_says_its_last_lines(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Its end is seen before ``start`` goes on past the thread that sees it:
+    the thread that reads its log is there already."""
+    python = tmp_path / "python"
+    python.write_text("#!/bin/sh\necho 'no such library' >&2\nexit 3\n")
+    python.chmod(0o755)
+    host = ModelHost(HostSpec(name="default", python=str(python)))
+    start = threading.Thread.start
+
+    def started(thread: threading.Thread) -> None:
+        start(thread)
+        if thread.name.endswith("-stdout"):
+            until = time.monotonic() + 30
+            while host._dead is None and time.monotonic() < until:
+                time.sleep(0.005)
+
+    monkeypatch.setattr(threading.Thread, "start", started)
+    said = "exited with status 3; the end of its stderr:\nno such library"
+    with pytest.raises(ModelHostStartError, match=said):
+        host.start()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="a pipe that is polled")
+def test_a_host_gone_between_two_looks_of_its_log_has_its_last_lines_read() -> None:
+    """The log's reader looks, finds nothing, and then finds the host gone:
+    what the host wrote between the two is read before the reader ends."""
+    read, write = os.pipe()
+    host = ModelHost(HostSpec(name="default", python=sys.executable))
+
+    def exited() -> bool:
+        os.write(write, b"no such library\n")
+        os.close(write)
+        return True
+
+    host._exited = exited  # type: ignore[method-assign]
+    with os.fdopen(read, "rb", buffering=0) as log:
+        assert b"".join(host._chunks(log, True)) == b"no such library\n"
+
+
 @pytest.mark.skipif(os.name != "posix", reason="SIGSTOP")
 def test_a_write_to_a_host_that_reads_nothing_has_a_deadline() -> None:
     host = ModelHost(HostSpec(name="frozen-write", python=sys.executable, cancel_grace_s=1.0))
