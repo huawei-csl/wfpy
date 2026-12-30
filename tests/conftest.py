@@ -6,7 +6,6 @@ like RuntimeActor, FifoPlan, TaskMeta, AgentSpec, and PortDescriptor.
 
 from __future__ import annotations
 
-import os
 from pathlib import Path
 from typing import Any, Iterator
 
@@ -314,32 +313,25 @@ def every_field_of_a_failure_is_in_its_line(monkeypatch: pytest.MonkeyPatch) -> 
     monkeypatch.setattr(FailedGeneration, "fields", fields)
 
 
-_TESTER_XDG_CONFIG_HOME = os.environ.get("XDG_CONFIG_HOME")
-
-
-@pytest.fixture(scope="session")
-def _no_config_dir(tmp_path_factory: pytest.TempPathFactory) -> Path:
-    return tmp_path_factory.mktemp("no-config")
-
-
-@pytest.fixture(autouse=True)
-def no_connectors_file_of_the_tester(
-    monkeypatch: pytest.MonkeyPatch, _no_config_dir: Path
-) -> None:
-    """An ACP agent that names no connector reads the user's connectors file
-    (`[connectors.opencode]`): in a test, the file of whoever runs the tests
-    is not read. A test that sets XDG_CONFIG_HOME reads the file under it,
-    and one that patches `user_file` reads the one it gives."""
-    from wfpy import connectors
-
-    real = connectors.user_file
-
-    def user_file() -> Path:
-        if os.environ.get("XDG_CONFIG_HOME") != _TESTER_XDG_CONFIG_HOME:
-            return real()
-        return _no_config_dir / "wfpy" / "connectors.toml"
-
-    monkeypatch.setattr(connectors, "user_file", user_file)
+@pytest.fixture(scope="session", autouse=True)
+def nothing_in_the_persons_home(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Path]:
+    """The home of whoever runs the tests is theirs: wfpy keeps its notes and
+    the files it fetched in its ``.cache``, and reads the connectors file, whose
+    `[connectors.opencode]` an agent that names no connector takes, in its
+    ``.config``. A session's tests, and the processes they start, have a home of
+    their own, for a fixture of a whole module too; a test that sets one of
+    these variables has the folder it says. Held by
+    ``tests/test_the_persons_home.py``."""
+    home = tmp_path_factory.mktemp("home")
+    folders = {
+        "HOME": home,
+        "XDG_CACHE_HOME": home / ".cache",
+        "XDG_CONFIG_HOME": home / ".config",
+    }
+    with pytest.MonkeyPatch.context() as session:
+        for name, folder in folders.items():
+            session.setenv(name, str(folder))
+        yield home
 
 
 @pytest.fixture
