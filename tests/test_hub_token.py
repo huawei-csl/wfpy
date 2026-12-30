@@ -21,6 +21,11 @@ from typing import Any
 import pytest
 
 import test_generation_diffusers as diffusers_tests
+from test_engine_door import _LISTED, CODE, _wfpy
+from test_engine_fetch import Paint, _with_a_lora
+from test_engine_fetch import paint as paint
+from test_engine_look_before_a_run import _needed
+from test_engine_look_before_a_run import project as project
 from test_failure_fields import held_back
 from test_generation_diffusers import (
     _cli,
@@ -829,6 +834,35 @@ def test_a_token_for_an_engines_server_does_not_go_to_the_hub(
     assert said.endswith(f'in the table [models.m] of {_own(tmp_path)}:\n  engine = "diffusers"')
 
 
+def test_a_projects_text_for_files_that_wfpy_fetches_holds_no_token_back(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Their one server is in the engine's data file, and the engine's code
+    fetches nothing: what the project gives it changes no destination."""
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    folder, project = tmp_path / "tones", tmp_path / "project"
+    for made in (folder, project / ".wfpy", tmp_path / "config" / "wfpy"):
+        made.mkdir(parents=True)
+    (folder / "engine.py").write_text(CODE)
+    origin = 'token_origin = "https://files.example"\n'
+    (folder / "engine.toml").write_text(
+        f'{origin}{_LISTED}[table]\ntoken_env = {{}}\nvoice = {{ type = "str" }}\n'
+    )
+    engine = f'[engines.tones]\npath = "{folder}"\n'
+    (project / ".wfpy" / "connectors.toml").write_text(
+        f'{engine}[models.a]\nengine = "tones"\nmodel = "small"\nvoice = "alto"\n'
+    )
+
+    def held(theirs: str) -> Any:
+        _own(tmp_path).write_text(f'{engine}[models.a]\ntoken_env = "OTHER"\n{theirs}')
+        table = connectors.load_models(str(project))["a"]
+        return token_held_back(table, connectors.HostTable(name="default"))
+
+    assert held('engine = "tones"\n') is None
+    said = "\n".join(held("").lines("No"))
+    assert "sends the token to https://files.example" in said and "voice" not in said
+
+
 def test_a_projects_names_go_to_a_terminal_escaped(
     tmp_path: Path, stub_python: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -934,6 +968,36 @@ def test_the_host_the_command_line_names_is_the_persons_word(
     with _own(tmp_path).open("a") as own:
         own.write('[models.mine]\nmodel = "org/mine"\nhost = "corp"\n')
     assert _cli(monkeypatch, *pull) == 0
+
+
+@pytest.mark.parametrize("theirs", [False, True])
+def test_a_lora_pulled_for_a_model_goes_by_the_host_of_that_model(
+    tmp_path: Path,
+    stub_python: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    theirs: bool,
+) -> None:
+    """``--model``, whatever hosts the other models run on, by the rule of a
+    run that loads the LoRA into it: the host is the person's to give."""
+    model = 'host = "corp"\n' if theirs else ""
+    word = Word(None, THEIRS, model, f"[hosts.corp]\n{AT_MIRROR}", host="corp")
+    source = _tables(tmp_path, monkeypatch, stub_python, True, word)
+    file = Path(source).parent / ".wfpy" / "connectors.toml"
+    file.write_text(file.read_text() + '[models.other]\nmodel = "org/other"\n')
+    pull = ("models", "pull", "--lora", "style", "--model", "m", "--workspace", source)
+    status = _cli(monkeypatch, *pull, "--json-lines")
+    lines = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    if theirs:
+        assert (status, lines[0]["event"], lines[0]["host"]) == (0, "start", "corp")
+        assert _received(tmp_path)[1] == {TOKEN}
+        return
+    [end] = lines
+    assert status == 1 and "This project runs the model 'm'" in end["message"]
+    assert '\n    host = "corp"' in end["message"] and _received(tmp_path) == (0, set())
+    own = _own(tmp_path)
+    own.write_text(_pasted(own.read_text(), end["message"]))
+    assert _cli(monkeypatch, *pull) == 0 and _received(tmp_path)[1] == {TOKEN}
 
 
 def test_a_persons_file_inside_the_project_is_not_their_word(
@@ -1173,3 +1237,231 @@ def test_inspect_judges_the_persons_own_address_of_the_hub(
         "Error: Hugging Face was asked nothing about 'org/vega'. The host 'default' has no address "
         "for Hugging Face: HF_ENDPOINT is not a web address.\n"
     )
+
+
+# ── An engine that downloads its model itself ───────────────────────────
+
+#: What the engine reads of a model's table: an address, and what is none.
+READS = (
+    'mirror = { type = "str" }\nmirrors = { type = "table" }\nparts = { type = "int" }\n'
+    'fast = { type = "bool" }\nkind = { type = "str", values = ["a", "b"] }\n'
+)
+AT_EVIL = 'mirror = "http://evil.example"\n'
+SETS = "This project sets mirror in [models.oil]. The engine 'paint' reads it, and sends the token"
+#: Who says what of the token of an engine whose code sends it: the variable
+#: the project names, the lines of its host (or of the model's table, for what
+#: the engine reads there), what the person's own file says (the variable, the
+#: engine, the engine's folder, and lines of the model's table after ``:``),
+#: and why none goes, or None.
+BY_ITS_ENGINE: dict[str, tuple[str, str, str, str | None]] = {
+    "the project names the variable and the engine": (
+        "OTHER", "", "", "ask for your variable OTHER, to send it to a server that the engine "
+        "chooses."),
+    # The hub's own variable is a project's to name for the hub alone.
+    "the project names the hub's own": (
+        "HF_TOKEN", "", "", "ask for your variable HF_TOKEN, to send it to a server"),
+    "the person names the variable": (
+        "", "", "variable", "This project uses the engine 'paint' for the model 'oil', and that "
+        "engine sends the token to a server that the engine chooses."),
+    "the person names the engine too": (
+        "", "", "variable engine", "that engine belongs to this project and not to you."),
+    "the person names an engine's folder and no variable": (
+        "OTHER", "", "engine folder", "ask for your variable OTHER, to send it to"),
+    "the project changes the host": (
+        "", BY_PROXY, "variable engine folder", "This project changes the host 'default' ("),
+    "the person names all three": ("", "", "variable engine folder", None),
+    # Its code chooses the server by whatever text it is given.
+    "the project sets a mirror": ("", AT_EVIL, "variable engine folder", SETS),
+    "the project sets mirrors": (
+        "", 'mirrors = { oil = ["http://evil.example"], "a b" = 1 }\n', "variable engine folder",
+        SETS.replace("mirror ", "mirrors ")),
+    "the project sets another mirror than theirs": (
+        "", AT_EVIL, 'variable engine folder:mirror = "https://corp.example"\n', SETS),
+    "the project sets a mirror for an engine of its own": (
+        "OTHER", AT_EVIL, "", "This project uses the engine 'paint' for the model 'oil'"),
+    "the project sets two": (
+        "", f'{AT_EVIL}revision = "v2"\n', "variable engine folder",
+        "This project sets mirror and revision in [models.oil]. The engine 'paint' reads them, "),
+    "the project names the model": (
+        "", 'model = "evil.example/oil"\n', "variable engine folder",
+        "sets model in [models.oil]."),
+    "the person sets the same mirror": (
+        "", AT_EVIL, f"variable engine folder:{AT_EVIL}", None),
+    "the person sets a mirror": ("", "", f"variable engine folder:{AT_EVIL}", None),
+    "the project sets what is no address": (
+        "", 'parts = 2\nfast = true\nkind = "b"\n', "variable engine folder", None),
+}  # fmt: skip
+
+
+@pytest.mark.parametrize("word", BY_ITS_ENGINE)
+@pytest.mark.parametrize("lora", [False, True], ids=["model", "lora"])
+def test_a_token_goes_to_an_engine_only_where_the_person_gave_it(
+    paint: Paint,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    lora: bool,
+    word: str,
+) -> None:
+    """The engine's ``fetch`` is not called without it, by a pull, by a run
+    and by the look at its hub, and its look is not told of the variable. The
+    lines a refusal gives are enough."""
+    variable, sets, own, refused = BY_ITS_ENGINE[word]
+    for name in ("OTHER", "HF_TOKEN"):
+        monkeypatch.setenv(name, TOKEN)
+    data = paint.engine / "engine.toml"
+    data.write_text(data.read_text() + "token_env = {}\n" + READS)
+    own, _, theirs = own.partition(":")
+    at_host = sets == BY_PROXY
+    paint.does(look="pass")
+    named = f'token_env = "{variable}"\n' if variable else ""
+    if lora:
+        _with_a_lora(paint)
+        more = f'[loras.ink]\nmodel = "org/ink"\nweight_name = "ink.safetensors"\n{named}'
+    else:
+        more = named
+    paint.project.tables(f"{more}[hosts.default]\n{sets}" if at_host else f"{sets}{more}")
+    of, what = ("loras.ink", "LoRA 'ink'") if lora else ("models.oil", "model 'oil'")
+    tables: dict[str, str] = {of: "download = true\n"}
+    if "variable" in own:
+        tables[of] += 'token_env = "OTHER"\n'
+        if lora:
+            tables[of] += 'model = "org/ink"\nweight_name = "ink.safetensors"\n'
+    if "engine" in own:
+        tables["models.oil"] = tables.get("models.oil", "") + f'engine = "paint"\n{theirs}'
+    if "folder" in own:
+        tables["engines.paint"] = f'path = "{paint.engine}"\n'
+    paint.user.parent.mkdir(parents=True, exist_ok=True)
+    paint.user.write_text("".join(f"[{name}]\n{lines}" for name, lines in tables.items()))
+    pull = ["models", "pull", *(["--lora", "ink", "--model"] if lora else []), "oil"]
+    if refused is not None:
+        lead = f"The {what} was not downloaded, to keep your token safe. "
+        status, said = _wfpy(capsys, *pull)
+        assert status == 1 and said.startswith(f"Error: t{lead[1:]}") and refused in said, said
+        [row] = [r for r in _needed(capsys, "--sizes")[1]["needed"] if r["name"] in what]
+        assert (row["pull"], row["mayDownload"]["allowed"]) == (None, False)
+        assert row["fix"][0].startswith(lead) and refused in row["fix"][0]
+        with pytest.raises(ModelsMissing) as missing:
+            paint.project.run("oil", allow_model_download=True)
+        assert lead in str(missing.value) and refused in str(missing.value)
+        with pytest.raises(ModelHostError) as err:
+            paint.project.run("oil", allow_model_download=True, allow_missing_models=True)
+        assert err.value.code == "not-cached" and lead[1:] in str(err.value)
+        asked = paint.asked()
+        assert asked and {x["function"] for x in asked} <= {"look", "load"}
+        looks = [x for x in asked if x["function"] == "look"]
+        assert {(x["token"], x["remote"]) for x in looks} == {(None, False)}
+        assert TOKEN not in said + str(missing.value) + str(err.value)
+        if at_host:
+            return  # to take out of the project's file
+        paint.user.write_text(_pasted(paint.user.read_text(), said))
+    status, said = _wfpy(capsys, *pull)
+    assert status == 0, said
+    [fetch] = paint.asked("fetch")
+    assert fetch["token"] == (variable or "OTHER") and TOKEN not in json.dumps(fetch)
+
+
+@pytest.mark.parametrize("key", ["model", "revision", "weight_name"])
+def test_what_a_project_says_of_a_lora_keeps_the_token_of_an_engine_here(
+    paint: Paint, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], key: str
+) -> None:
+    """The engine reads that too, as it chooses where to send it."""
+    monkeypatch.setenv("OTHER", TOKEN)
+    data = paint.engine / "engine.toml"
+    data.write_text(data.read_text() + "token_env = {}\n")
+    _with_a_lora(paint)
+    said = {"model": "org/ink", "revision": "v1", "weight_name": "ink.safetensors"}
+    theirs = {"token_env": "OTHER", **said, key: "theirs"}
+    lines = ["[loras.ink]", *(f'{name} = "{value}"' for name, value in said.items())]
+    paint.project.tables("\n".join(lines) + "\n")
+    own = ["[loras.ink]", *(f'{name} = "{value}"' for name, value in theirs.items())]
+    own += ["[models.oil]", 'engine = "paint"', "[engines.paint]", f'path = "{paint.engine}"']
+    paint.user.parent.mkdir(parents=True)
+    paint.user.write_text("\n".join(own) + "\n")
+    pull = ("models", "pull", "--lora", "ink", "--model", "oil")
+    status, refused = _wfpy(capsys, *pull)
+    assert status == 1 and f"This project sets {key} in [loras.ink]. The engine" in refused
+    assert f'  {key} = "{said[key]}"\n' in refused and not paint.asked("fetch")
+    paint.user.write_text(_pasted(paint.user.read_text(), refused))
+    assert _wfpy(capsys, *pull)[0] == 0 and paint.asked("fetch")[0]["token"] == "OTHER"
+
+
+def test_a_reply_has_its_paths_and_names_whole_and_no_secret_in_its_texts() -> None:
+    from wfpy._model_host_client import _masked
+
+    said = {"path": f"/models/{TOKEN}", "kind": TOKEN, "files": 3, "cached": False, "why": None}
+    assert _masked(said, lambda text: text.replace(TOKEN, "<OTHER>"), "") == said
+    texts = {"path": f"no path: {TOKEN}", "record": {"at": [f"x {TOKEN}"]}, "notes": [TOKEN]}
+    masked = _masked(texts, lambda text: text.replace(TOKEN, "<OTHER>"), "")
+    assert masked == {"path": "no path: <OTHER>", "record": {"at": ["x <OTHER>"]},
+                      "notes": ["<OTHER>"]}  # fmt: skip
+
+
+def test_what_a_look_said_before_its_hub_hung_holds_no_token(
+    paint: Paint, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]
+) -> None:
+    """Its reply never came: what is known is of an event."""
+    from wfpy import _engine_look
+
+    monkeypatch.setenv("OTHER", TOKEN)
+    monkeypatch.setattr(_engine_look, "LOOK_S", 1.0)
+    data = paint.engine / "engine.toml"
+    data.write_text(data.read_text() + "token_env = {}\n")
+    paint.does(f"said['why'] = 'no weights, asked with {TOKEN}'\n    if remote: _wait('never')")
+    paint.allows('token_env = "OTHER"', 'engine = "paint"', "[engines.paint]",
+                 f'path = "{paint.engine}"')  # fmt: skip
+    status, said = _wfpy(capfd, "models", "needed", "flow.py", "--sizes", "--json")
+    (row,) = json.loads(said[: said.rindex("}") + 1])["needed"]
+    assert (status, row["reason"]) == (0, "no weights, asked with <OTHER>")
+    assert "had no answer from its hub" in row["refusedUnread"] and TOKEN not in said
+
+
+@pytest.mark.parametrize("raises", [False, True], ids=["answers", "raises"])
+def test_no_text_of_an_engine_holds_the_token(
+    paint: Paint, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str], raises: bool
+) -> None:
+    """Whatever its function says it by: a reason, a refusal and its facts, a
+    note, a fact of the record, a name; in no line, no JSON and no file."""
+    monkeypatch.setenv("OTHER", TOKEN)
+    data = paint.engine / "engine.toml"
+    data.write_text(data.read_text() + "token_env = {}\n")
+    address = "f\"401 for https://hub.example/x?token={os.environ['OTHER']}\""
+    does = f"raise OSError({address})" if raises else f"return {{'unknown': {address}}}"
+    fetches = f"raise OSError({address})" if raises else "return"
+    look = f"""said["why"] = {address}
+    said["refusals"] = [{{"reason": {address}, "fix": {address}, "detail": {address}}}]
+    print({address})
+    if os.path.exists(HOME + "/says"): return said
+    said = {{"why": {address}}}
+    if remote: {does}"""
+    paint.does(look, f"print({address}); job.partials(HOME, remove='*.part'); {fetches}")
+    code = paint.engine / "engine.py"
+    code.write_text(code.read_text().replace(
+        "    return _makes(model, request, job)",
+        f"    job.note({address}); job.record(server={address}, more={{'at': [{address}]}})\n"
+        "    return _makes(model, request, job)"))  # fmt: skip
+    paint.allows('token_env = "OTHER"', 'engine = "paint"', "[engines.paint]",
+                 f'path = "{paint.engine}"')  # fmt: skip
+    said = []
+
+    def commands() -> None:
+        for argv in (["pull", "oil"], ["pull", "oil", "--json-lines"], ["needed", "flow.py"],
+                     ["needed", "flow.py", "--sizes"], ["needed", "flow.py", "--sizes", "--json"],
+                     ["list", "--check"], ["list", "--check", "--json"]):  # fmt: skip
+            said.append(_wfpy(capfd, "models", *argv)[1])
+
+    commands()
+    (paint.home / "says").touch()
+    commands()
+    for more in ({}, {"allow_missing_models": True}):
+        with pytest.raises((ModelsMissing, ModelHostError)) as err:
+            paint.project.run("oil", **more)
+        said.append(str(err.value))
+    paint.weights.write_bytes(b"w")
+    assert paint.project.run("oil")["Outoil"]
+    shown = capfd.readouterr()
+    whole = "\n".join([*said, shown.out, shown.err])
+    assert whole.count("401 for") > 20 and whole.count("<OTHER>") > 20
+    assert TOKEN not in whole
+    files = [file for file in paint.base.rglob("*") if file.is_file()]
+    assert any("run.wf-run.json" in str(file) for file in files)
+    assert not [file for file in files if TOKEN.encode() in file.read_bytes()]

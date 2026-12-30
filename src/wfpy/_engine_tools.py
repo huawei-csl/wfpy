@@ -117,6 +117,8 @@ def list_said(found: list[Found], workspace: str) -> list[str]:
                 needs = listed([INPUTS[role] for role in makes["needs"]])
                 must = f"; it needs {needs}" if needs and needs != gives else ""
                 lines.append(f"  Makes {MAKES[kind]} ({files}) from {gives}{must}.")
+            if one.engine.fetches():
+                lines.append("  wfpy can download its models: wfpy models pull NAME.")
         elif one.fault is not None:
             first, *rest = said_whole(one.fault)
             lines += [f"  It cannot be used. {first}", *(f"  {line}" for line in rest)]
