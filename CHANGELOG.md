@@ -1619,6 +1619,16 @@ and Claude Code a turn as well.
   `output_validators` is renamed, or refused, in the same way, and so is a port
   in the `inputs` of a `@viewer` or a `@streamblocks`. A list written out refused
   the rename before, and one the file computes kept the old word.
+- `renamePort` and `deleteEntityPort` follow the port on every node of its class.
+  Both answered `ok` and left the old word for a node that the workflow does not
+  make by a plain `x = Take()`: one of a tuple of calls, another name of a node,
+  a node that a helper makes or is given, one made in an `if` or a loop, or one
+  of a subclass or a helper in another file. The next run then failed. The word
+  is renamed where the file says that the node is one of the class, and the
+  deletion refused at that line. Where the file does not say it, as in `x, z =
+  pair()` or for an item of a list, the edit is written and the reply has a
+  warning for each place, with its line and what to write there
+  (`renamed_port_named`, `deleted_port_named`).
 - The direction a port declares is its side, whatever the port is called.
   `Report = Port[str](direction="in")` is an input for an inferred `action`,
   which consumes it; it was taken for an output by its name, so that the action

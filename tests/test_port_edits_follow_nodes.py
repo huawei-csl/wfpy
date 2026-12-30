@@ -21,6 +21,7 @@ from wfpy.sidecar import _handle_request
 
 HEAD = """import copy
 from contextlib import nullcontext
+from functools import partial
 
 from wfpy import Port, action, connect, if_, task, workflow
 
@@ -79,6 +80,18 @@ HELPERS = {
     "wire_the_other": "def wire_the_other(a, b):\n    connect(a.Plain, b.Second)\n",
     "wire_by_key": "def wire_by_key(a, *, b=None):\n    connect(a.A, b.Plain)\n",
     "by_name": "def by_name(a, b, port):\n    connect(a.A, getattr(b, port))\n",
+    "wire_on": "def wire_on(a, b):\n    wire(a, b)\n",
+    "wire_all": "def wire_all(*nodes):\n    connect(nodes[0].A, nodes[1].Plain)\n",
+    "wire_or": "def wire_or(a, b=None):\n    b = b or Take()\n    connect(a.A, b.Plain)\n",
+    "each": "def each():\n    yield Take()\n",
+    "Held": (
+        "class Held:\n    def __init__(self):\n        self.x = Take()\n\n"
+        "    def make(self):\n        return Take()\n"
+    ),
+    "Empty": "class Empty:\n    pass\n",
+    "LISTED": "LISTED = []\n",
+    "SHARED": "SHARED = None\n",
+    "KEPT": "KEPT = Empty()\n",
 }
 
 C = "connect(m.A, x.Plain)\n"
@@ -108,6 +121,14 @@ FOLLOWED = {
     "a function in the body": "x = Take()\n\ndef join():\n    connect(m.A, x.Plain)\n\njoin()\n",
     "a lambda": "w = Take()\nx = w\n(lambda: connect(m.A, x.Plain))()\n",
     "a branch": "with if_('Go').then:\n    w = Take()\n    x = w\n    connect(m.A, x.Plain)\n",
+    "a name of the module": "global SHARED\nSHARED = Take()\nconnect(m.A, SHARED.Plain)\n",
+    "a name a function of the body gives": (
+        "x = None\n\ndef make():\n    nonlocal x\n    x = Take()\n\nmake()\n" + C
+    ),
+    "a function that gives it on": "x = Take()\nwire_on(m, x)\n",
+    "a list of names": "[x, z] = [Take(), Other()]\n" + C,
+    "a while": "x = None\nwhile x is None:\n    x = Take()\n" + C,
+    "the port in a list": "x = one()\nends = [x.Plain]\nconnect(m.A, ends[0])\n",
     "the class's own Ports": "x = Take()\nconnect(m.A, x.Second)\nkept = Alias.Ports.Plain\n",
 }
 
@@ -126,6 +147,20 @@ SAID = {
     "a match": "match Take():\n    case x:\n        pass\n" + C,
     "one of two": "x = Take() if YES else Other()\n" + C,
     "a class in a name": "kind = Take\nx = kind()\n" + C,
+    "an item of a list of the module": "LISTED.append(Take())\nconnect(m.A, LISTED[-1].Plain)\n",
+    "an attribute of an object of the module": "KEPT.x = Take()\nconnect(m.A, KEPT.x.Plain)\n",
+    "an attribute of an object": "h = Empty()\nh.x = Take()\nconnect(m.A, h.x.Plain)\n",
+    "an attribute a class of the file gives": "h = Held()\nconnect(m.A, h.x.Plain)\n",
+    "a method that returns one": "x = Held().make()\n" + C,
+    "a call of a call": "x = partial(Take)()\n" + C,
+    "a lambda that makes it": "make = lambda: Take()\nx = make()\n" + C,
+    "a loop over a function's": "for x in each():\n    connect(m.A, x.Plain)\n",
+    "a loop over names": ("x, y = Take(), Take()\nfor n in (x, y):\n    connect(m.A, n.Plain)\n"),
+    "a function of any number": "x = Take()\nwire_all(m, x)\n",
+    "a function given a list of ends": "ends = (m, Take())\nwire(*ends)\n",
+    "a function that makes it for want of one": "wire_or(m)\n",
+    "an or": "x = None or Take()\n" + C,
+    "the first of a sorted list": "x = sorted([Take()], key=id)[0]\n" + C,
     "getattr of one": "x, z = pair()\nconnect(m.A, getattr(x, 'Plain'))\n",
     "a string in two parts": "w = Take()\nx = w\nconnect(m.A, getattr(x, 'Plain' ''))\n",
 }
@@ -140,9 +175,14 @@ OF_ANOTHER = {
 }
 
 
+def _names(text: str, helper: str) -> bool:
+    return (helper if helper.isupper() else f"{helper}(") in text
+
+
 def _write(folder: Path, body: str, name: str = "flow.py") -> Path:
     path = folder / name
-    used = [text for helper, text in HELPERS.items() if f"{helper}(" in body]
+    used = [text for helper, text in HELPERS.items() if _names(body, helper)]
+    used = [text for helper, text in HELPERS.items() if _names("".join([body, *used]), helper)]
     lines = "".join(
         f"    {line}\n" if line else "\n" for line in ["m = Make()", *body.splitlines()]
     )
@@ -210,8 +250,11 @@ def test_a_deletion_is_refused_for_a_node_the_file_reads(tmp_path: Path, form: s
     answer = _edit(path, "deleteEntityPort")
 
     assert (answer["status"], answer.get("code")) == ("error", "port_in_use"), answer
-    line = _connecting(path)
-    assert f"line {line} of flow.py" in answer["message"] and answer["line"] == line
+    if form in ("a name of the module", "a while"):  # drawn: said of the workflow
+        assert "is connected in workflow 'flow'" in answer["message"]
+    else:
+        line = _connecting(path)
+        assert f"line {line} of flow.py" in answer["message"] and answer["line"] == line
     assert path.read_text(encoding="utf-8") == before
 
 
@@ -434,6 +477,76 @@ def test_a_word_left_in_another_file_is_said_with_the_file(tmp_path: Path) -> No
         tmp_path / "tasks.py", "deleteEntityPort", portName="Second", usedIn=_uses(tmp_path)
     )
     assert deleted["warnings"] == []
+
+
+#: The body, another file it goes through, and what a rename and a deletion
+#: do: the file of the word that is followed or, with "said", that is said.
+THROUGH = {
+    "a subclass there": ("x = Heir()\n" + C, "from tasks import Heir, Make", "", "flow.py"),
+    "a subclass here": (
+        "x = Sub()\n" + C,
+        "from tasks import Make, Take\n\n\nclass Sub(Take):\n    pass\n\n",
+        "",
+        "flow.py",
+    ),
+    "a list of classes": (
+        "x = KINDS[0]()\n" + C,
+        "from tasks import Make, Take\n\nKINDS = [Take]\n",
+        "",
+        "flow.py said",
+    ),
+    "a function that returns one": (
+        "x = made()\n" + C,
+        "from tasks import Make\nfrom helpers import made",
+        "def made():\n    return Take()\n",
+        "flow.py said",
+    ),
+    "a function that is given it": (
+        "x = Take()\njoin(m, x)\n",
+        "from tasks import Make, Take\nfrom helpers import join",
+        "def join(a, b):\n    connect(a.A, b.Plain)\n",
+        "helpers.py said",
+    ),
+    "a function that makes it": (
+        "joined(m)\n",
+        "from tasks import Make\nfrom helpers import joined",
+        "def joined(a):\n    b = Take()\n    connect(a.A, b.Plain)\n",
+        "helpers.py",
+    ),
+}
+
+
+@pytest.mark.parametrize("form", THROUGH)
+def test_a_node_that_goes_through_another_file_is_followed_or_said(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, form: str
+) -> None:
+    monkeypatch.syspath_prepend(str(tmp_path))
+    body, imports, helper, where = THROUGH[form]
+    path = _two_files(tmp_path, body, imports)
+    if helper:
+        text = f"from tasks import Take\nfrom wfpy import connect\n\n\n{helper}"
+        (tmp_path / "helpers.py").write_text(text, encoding="utf-8")
+    name, _, said = where.partition(" ")
+    line = _connecting_in(tmp_path / name)
+    there = (str(tmp_path / name), line)
+    uses = _uses(tmp_path)
+    assert name in {Path(use["file"]).name for use in uses}
+
+    deleted = _edit(tmp_path / "tasks.py", "deleteEntityPort", usedIn=uses)
+    if said:
+        # The class has its port again, for the rename below.
+        (tmp_path / "tasks.py").write_text(HEAD, encoding="utf-8")
+        assert deleted["status"] == "ok", deleted
+        assert [(w["file"], w["line"]) for w in deleted["warnings"]] == [there]
+    else:
+        assert deleted["status"] == "error", deleted
+        assert f"(line {line} of {name}): delete its connections first" in deleted["message"]
+
+    renamed = _edit(tmp_path / "tasks.py", "renamePort", usedIn=uses)
+    assert renamed["status"] == "ok", renamed
+    assert [(w["file"], w["line"]) for w in renamed["warnings"]] == ([there] if said else [])
+    assert (".New)" in (tmp_path / name).read_text(encoding="utf-8")) is not bool(said)
+    assert path.read_text(encoding="utf-8").count(".Plain") == (where == "flow.py said")
 
 
 def _connecting_in(path: Path) -> int:

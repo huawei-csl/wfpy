@@ -780,6 +780,29 @@ has the `entity` (the class), the `port`, the `line` in the edited file, the
 
 A check left with no port reads every `File` output, and is said in the same way.
 
+Both follow the port on the nodes of its class (`x.In`, `getattr(x, "In")`,
+`TaskA.Ports.In`), in the workflows of the file and in the functions they call,
+and in each file that the request names (`usedIn`, as `portUses` gives it: a file
+where only a function makes the node, or connects it, has `workflow` `""` and no
+instances). Whether `x` is a node of the class is read from the lines that may
+have given it what it holds there: a call in a tuple, another name, a helper of
+the file, a block, or what a function is given.
+
+- It is one: `renamePort` renames the word, and `deleteEntityPort` is refused
+  (`port_in_use`, with the `line` and the `file`).
+- It is a node of another class: the word is left.
+- wfpy cannot tell (`x, z = pair()`, an item of a list, a class in a name): the
+  word is left, the edit is written, and `diagnostic.warnings` has an entry for
+  each place, of code `renamed_port_named` or `deleted_port_named`, with the
+  `line`, and the `file` where it is another.
+- It is one on one way through the workflow and another class's on the other: it
+  is renamed, and said.
+
+```text
+Line 31 still names 'In' of 'x', which may be a node of 'TaskA'. If so, write 'Input' there.
+Line 31 now names 'Input' of 'x', which may be a node of another class. If so, write 'In' there.
+```
+
 `reorderEntityPorts` puts a definition's ports in the order a diagram draws
 them: the lines of a class's `class Ports`, each with its comments, or the
 entries of a `@workflow` decorator's `inputs=` / `outputs=` dicts, each dict
