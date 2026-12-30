@@ -125,8 +125,10 @@ def _graph(file: Path) -> dict[str, Any]:
 
 
 def _warned(reply: Any) -> list[str]:
-    """What the reply says beside the edit, each of one code."""
+    """What the reply says beside the edit of its line's place, each of one
+    code. What it says of a port is `test_ports_of_nodes_in_blocks.py`'s."""
     said = (reply.diagnostic or {}).get("warnings", [])
+    said = [warning for warning in said if warning["code"] != "port_not_read"]
     assert {warning["code"] for warning in said} <= {"node_not_sure"}
     return [warning["message"] for warning in said]
 
