@@ -15,7 +15,9 @@ from typing import Any
 import pytest
 
 from wfpy import run
+from wfpy._graph_export import export_graph_json
 from wfpy.cli import _find_workflows, _load_module, main
+from wfpy.runner import _build_workflow_graph
 
 NODES = """
 from wfpy import File, Port, action, agent, connect, streamblocks, task, tool, viewer, workflow
@@ -332,3 +334,33 @@ def test_a_node_given_for_a_port_is_told_the_words_that_run(tmp_path: Path) -> N
     flow = _flow(tmp_path, text.replace("connect(a.B, ", "connect(a, "))
     with pytest.raises(TypeError, match=r"name an output port \(a\.B\)"):
         run(flow, {"Given": "x"}, out_dir=tmp_path / "out")
+
+
+@pytest.mark.parametrize(
+    ("written", "said"),
+    [
+        ('@viewer(inputs=["In"])', ["Picture"]),
+        ('@viewer(inputs=["Picture", "Notes"], viewType="x")', ["Picture", "Notes"]),
+        ('@viewer(inputs=["Other"])', ["Other"]),
+        ("@viewer", []),
+    ],
+    ids=["attribute", "names", "no port", "none"],
+)
+def test_a_viewer_s_inputs_are_said_as_the_graph_names_them(
+    tmp_path: Path, written: str, said: list[str]
+) -> None:
+    """An editor looks for the port `<node>_port_<name>`."""
+    path = tmp_path / "shown.py"
+    text = SHOWN.replace("@viewer\nclass Named:", f"{written}\nclass Named:")
+    path.write_text(
+        text.replace(
+            'name="Picture")\n', 'name="Picture")\n        Notes = Port[str](direction="in")\n'
+        ),
+        encoding="utf-8",
+    )
+    flow = _find_workflows(_load_module(str(path)))["flow"]
+    nodes = export_graph_json(_build_workflow_graph(flow._wfpy_workflow))["graph"]["nodes"]
+    (node,) = [n for n in nodes if [port["name"] for port in n["ports"]] == ["Picture", "Notes"]]
+    (viewer,) = [a for a in node["meta"]["definitionAnnotations"] if a["name"] == "viewer"]
+    found = [json.loads(a["value"]) for a in viewer["arguments"] if a["name"] == "inputs"]
+    assert found == [said]
