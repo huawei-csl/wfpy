@@ -831,7 +831,7 @@ read, put the model in a host rather than in the wfpy process:
    firing. In the wfpy process, it ends the run, possibly before the
    checkpoint is written.
 
-**The host is one file of wfpy, run by its path.** `src/wfpy/_model_host.py`
+**The host is a file of wfpy, run by its path.** `src/wfpy/_model_host.py`
 imports only the standard library. The code of diffusers is a file beside it,
 `engines/diffusers/driver.py`, which it loads by its path in the processes that
 need it, and which imports what it needs (torch, diffusers, Pillow) when it is
@@ -850,10 +850,16 @@ and not as `python -m wfpy.model_host`, for two reasons:
 
 `-I` keeps the working directory, the user's site directory and the `PYTHON*`
 variables out of the host's imports. The file is limited to Python 3.10
-syntax, since the `fake` engine runs on wfpy's own interpreter. It holds the
-diffusers engine; every other engine is a folder of two files, which the
-model's process loads by its path (docs/proposals/engines.md), wfpy's own
-`fake` one included (`src/wfpy/engines/fake`).
+syntax, since the `fake` engine runs on wfpy's own interpreter. It holds no
+engine. The diffusers engine is `engines/diffusers/driver.py`; every other one is
+a folder of two files, which the model's process loads by its path
+(docs/proposals/engines.md), wfpy's own `fake` one included
+(`src/wfpy/engines/fake`). All of them are read from their source, and a host
+writes no file into wfpy's folder.
+
+A host that is shut in (a container, `bwrap`) has to see wfpy's whole folder, not
+the host file alone. A file of wfpy's that it does not find, cannot read or cannot
+load is said with its path and what to do.
 
 **Which interpreter runs a host** is chosen in this order:
 
