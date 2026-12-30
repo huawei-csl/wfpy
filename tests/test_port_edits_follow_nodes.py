@@ -182,7 +182,8 @@ def _names(text: str, helper: str) -> bool:
 def _write(folder: Path, body: str, name: str = "flow.py") -> Path:
     path = folder / name
     used = [text for helper, text in HELPERS.items() if _names(body, helper)]
-    used = [text for helper, text in HELPERS.items() if _names("".join([body, *used]), helper)]
+    every = "".join([body, *used])  # one of them may call another
+    used = [text for helper, text in HELPERS.items() if _names(every, helper)]
     lines = "".join(
         f"    {line}\n" if line else "\n" for line in ["m = Make()", *body.splitlines()]
     )
