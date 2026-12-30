@@ -382,6 +382,22 @@ workflow whose name Python cannot write after a dot, as `a-b` or `in`
 (`invalid_expression`: give the port another name, or write the connection in
 the file with `getattr`).
 
+A node that the sidecar's graph does not draw, since a block makes it (an `if`,
+a loop, a `try`, a `match`), has its port written by the attribute too, where
+each line that makes the node makes one of a class the sidecar reads, and they
+agree on the attribute. Where a line does not say the class (`x, y = pair()`,
+`with open_one() as x`), or two classes do not agree, nothing is refused: the
+port is written with the word given, which is right where it has no `name=`, and
+the reply has a warning in `diagnostic.warnings`, code `port_not_read`, with
+the node as `name` and the line that makes it as `line`:
+
+```text
+Connected, but wfpy cannot read how 'x' is made (line 31). The line says 'x.X'. If the class writes that port with another word, the line fails: use that word.
+```
+
+`checkConnection` says the same, from "Can be connected". An expression or an id
+gives the attribute, so it has no such warning.
+
 `deleteEdge` takes an end in every form `connect` does (`sourceId` and
 `targetId`, `from_port` and `to_port`, `from_expr` and `to_expr`). By the ids
 of its ends it deletes the connection those two ports have, and no other. An
