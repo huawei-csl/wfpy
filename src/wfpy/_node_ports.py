@@ -299,6 +299,14 @@ class _Reader:
             return None
         return self._engine._resolve_expr_code(node)
 
+    def _callee_text(self, call: cst.Call) -> str | None:
+        """`_type_text` of what `call` makes a node of, a workflow that a
+        function builds among them: `flow_of(3)` of `flow_of(3)()`."""
+        made = call.func.func if isinstance(call.func, cst.Call) else call.func
+        if self._type_text(made) is None:
+            return None
+        return self._engine._resolve_expr_code(call.func)
+
     def _scope_of(self, name: cst.Name) -> cst.CSTNode | None:
         """What binds `name` where it is read, None for the module."""
         for scope in self._scopes(name):
@@ -502,12 +510,14 @@ class _Reader:
             if made is not None:
                 return made
         parts = self._tree.children.get(id(value), ())
+        if isinstance(value, cst.IfExp):
+            parts = [value.body, value.orelse]  # its test is no part of what it gives
         return any(self._may_hold(part, seen) for part in parts)
 
     def _call_may_make(self, call: cst.Call, seen: set[int]) -> bool | None:
         """Whether `call` may give a node of the class back; None where it can
         only give back what it is given."""
-        ref = self._type_text(call.func)
+        ref = self._callee_text(call)
         if isinstance(call.func, cst.Name):
             if self._keeps_one(call.func, seen):
                 return True

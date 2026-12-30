@@ -83,6 +83,11 @@ HELPERS = {
     "wire_the_other": "def wire_the_other(a, b):\n    connect(a.Plain, b.Second)\n",
     "wire_by_key": "def wire_by_key(a, *, b=None):\n    connect(a.A, b.Plain)\n",
     "by_name": "def by_name(a, b, port):\n    connect(a.A, getattr(b, port))\n",
+    "flow_of": (
+        "TAKES = {'Plain': str}\n\n\ndef flow_of(it):\n"
+        "    @workflow(inputs=TAKES, outputs={})\n    def inner():\n        Take()\n\n"
+        "    return inner\n"
+    ),
     "wire_on": "def wire_on(a, b):\n    wire(a, b)\n",
     "wire_all": "def wire_all(*nodes):\n    connect(nodes[0].A, nodes[1].Plain)\n",
     "wire_or": "def wire_or(a, b=None):\n    b = b or Take()\n    connect(a.A, b.Plain)\n",
@@ -155,6 +160,9 @@ SAID = {
     "an item of what a function returns": "x, z = pair()\n" + C,
     "a function of two returns": "x = early()\n" + C,
     "a function that gives it back": "x = same(Take())\n" + C,
+    "a class the body names again": "Other = Take\nx = [Other()][0]\n" + C,
+    "one of two nodes": "n = 1\nx = Take() if n else Other()\n" + C,
+    "the other of two nodes": "n = 0\nx = Other() if n else Take()\n" + C,
     "a copy": "x = copy.copy(Take())\n" + C,
     "a with": "with nullcontext(Take()) as x:\n    pass\n" + C,
     "a loop over nodes": "for x in [Take(), Take()]:\n    connect(m.A, x.Plain)\n",
@@ -194,6 +202,10 @@ OF_ANOTHER = {
     "another name": "y, w = Take(), Other()\nx = w\n" + C,
     "a function that is given both": "x = Take()\nwire_the_other(m, x)\n",
     "a list of the others": "y, xs = Take(), [Other()]\nconnect(m.A, xs[0].Plain)\n",
+    "a workflow that a function builds": "x = flow_of(2)()\n" + C,
+    "a workflow that says no port by its name": "x = flow_of('Plain')()\n" + C,
+    "a workflow in a function": "wire(m, flow_of(Take)())\n",
+    "the test of an if": "w = Take()\nx = Other() if w else Other()\n" + C,
     "a function that is given none": "x = Take()\nconnect(m.A, x.Second)\nwire_may(m)\n",
     "a function that builds nothing": "x = Take()\nconnect(m.A, x.Second)  # not note()\n",
     "a word that is computed": (
@@ -331,6 +343,18 @@ def test_a_port_of_another_class_is_left(tmp_path: Path, form: str, op: str) -> 
 
     assert (answer["status"], answer["warnings"]) == ("ok", []), answer
     assert path.read_text(encoding="utf-8").partition("Alias = Take")[2] == flow
+    assert _edges(path) == edges
+
+
+@pytest.mark.parametrize("op", ["renamePort", "deleteEntityPort"])
+def test_a_class_the_body_names_again_is_said_and_left(tmp_path: Path, op: str) -> None:
+    path = _write(tmp_path, "Take = Other\nx, z = Take(), 1\n" + C)
+    edges = _edges(path)
+
+    answer = _edit(path, op)
+
+    assert answer["status"] == "ok", answer
+    assert [w["line"] for w in answer["warnings"]] == [_line_of(path, "connect(m.A")]
     assert _edges(path) == edges
 
 
@@ -554,6 +578,14 @@ THROUGH = {
         "",
         "flow.py said",
     ),
+    "a task here that takes its ports by a call": (
+        "x, z = Odd(), Make()\n" + C,
+        "from tasks import Make, Take\nfrom wfpy import task\n\n\n"
+        "def pick(ports):\n    return ports\n"
+        "\n\n@task\nclass Odd(Take):\n    class Ports(pick(Take.Ports)):\n        pass\n\n",
+        "",
+        "flow.py said",
+    ),
     "a list of classes": (
         "x = KINDS[0]()\n" + C,
         "from tasks import Make, Take\n\nKINDS = [Take]\n",
@@ -612,6 +644,29 @@ def test_a_node_that_goes_through_another_file_is_followed_or_said(
     assert [(w["file"], w["line"]) for w in renamed["warnings"]] == ([there] if said else [])
     assert (".New)" in (tmp_path / name).read_text(encoding="utf-8")) is not bool(said)
     assert path.read_text(encoding="utf-8").count(".Plain") == (where == "flow.py said")
+
+
+@pytest.mark.parametrize(
+    "made",
+    ["flow_of(2)()", "helpers.flow_of(2)()", "[flow_of(2)()][0]", "[helpers.flow_of(2)()][0]"],
+)
+def test_a_node_of_a_workflow_that_another_file_builds_is_left(tmp_path: Path, made: str) -> None:
+    """The workflow has a port of the same word, which the source does not say."""
+    imports = "import helpers\nfrom helpers import flow_of\nfrom tasks import Make, Take"
+    path = _two_files(tmp_path, f"x, y = {made}, Take()\n{C}connect(m.A, y.Plain)\n", imports)
+    (tmp_path / "helpers.py").write_text(
+        "from tasks import Take\nfrom wfpy import workflow\n\nTAKES = {'Plain': str}\n\n\n"
+        "def flow_of(n):\n"
+        "    @workflow(inputs=TAKES, outputs={})\n    def inner():\n        Take()\n\n"
+        "    return inner\n",
+        encoding="utf-8",
+    )
+
+    answer = _edit(tmp_path / "tasks.py", "renamePort", usedIn=_uses(tmp_path))
+
+    assert (answer["status"], answer["warnings"]) == ("ok", []), answer
+    after = path.read_text(encoding="utf-8")
+    assert "x.Plain" in after and "y.New" in after
 
 
 def test_a_node_given_on_through_two_files_is_said(
