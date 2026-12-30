@@ -1316,7 +1316,7 @@ def _models_list(args: argparse.Namespace) -> None:
         for line in refusal_lines(row.get("refusals") or []):
             print(f"{'':<45} {line}")
         if isinstance(row.get("unfinished"), dict):
-            print(f"{'':<47} {_unfinished_said(row['name'], row['unfinished'])}")
+            print(f"{'':<47} {_unfinished_said(row)}")
         print(f"{'':<47} {row['file']}")
     print(f"\n{'host':<16} {'device':<10} python / file")
     for row in tables["hosts"]:
@@ -1341,7 +1341,7 @@ def _models_list(args: argparse.Namespace) -> None:
         for line in row.get("fix") or []:
             print(f"{'':<26} {line}")
         if isinstance(row.get("unfinished"), dict):
-            print(f"{'':<26} {_unfinished_said(row['name'], row['unfinished'])}")
+            print(f"{'':<26} {_unfinished_said(row)}")
         print(f"{'':<26} {row['file']}")
     # A table that defines nothing here: one line each, so that a grant left
     # behind is seen; it is not checked, and leaves the status alone.
@@ -1492,7 +1492,7 @@ def _needed_said(needed: Any) -> None:
         for line in refusal_lines(refusals_of(row)):
             print(f"  {line}")
         if isinstance(row.get("unfinished"), dict):
-            print(f"    {_unfinished_said(row['name'], row['unfinished'])}")
+            print(f"    {_unfinished_said(row)}")
         if row.get("filesTotal") is not None:
             size = _size(row["bytesTotal"]) if row.get("bytesTotal") is not None else "size unknown"
             print(f"    the whole: {row['filesTotal']} files, {size}")
@@ -2178,10 +2178,13 @@ def _model_check(row: dict[str, Any], workspace: str, looking: Any) -> dict[str,
     return asked(lambda: pull_model(row["name"], workspace=workspace, download=False, asks=asks))
 
 
-def _unfinished_said(name: str, unfinished: dict[str, Any]) -> str:
-    """A download that did not finish, as `wfpy models list --check` says it."""
+def _unfinished_said(row: dict[str, Any]) -> str:
+    """A download that did not finish, as `wfpy models list --check` says it,
+    with the commands that go on from it or remove it; none where wfpy
+    downloads nothing whatever allows it, whose ``fix`` says what to do."""
     from wfpy._generation_runtime import _size
 
+    name, unfinished = row["name"], row["unfinished"]
     sizes = f"{_size(unfinished.get('bytesHave'))} of {_size(unfinished.get('bytesTotal'))}"
     if unfinished.get("sizesUnknown"):
         sizes += f", {unfinished['sizesUnknown']} files of a size the hub did not give"
@@ -2193,10 +2196,14 @@ def _unfinished_said(name: str, unfinished: dict[str, Any]) -> str:
         )
     # Files an engine lists have no note of when their download began.
     began = f" begun at {unfinished['startedAt']}" if "startedAt" in unfinished else ""
-    return (
+    said = (
         f"the download{began} did not finish: "
-        f"{unfinished.get('filesHave')} of {unfinished.get('filesTotal')} files, {sizes}; "
-        f"`wfpy models pull {name}` fetches the rest"
+        f"{unfinished.get('filesHave')} of {unfinished.get('filesTotal')} files, {sizes}"
+    )
+    if row.get("fix"):
+        return said
+    return (
+        f"{said}; `wfpy models pull {name}` fetches the rest"
         + (
             f", and `wfpy models pull {name} --discard` removes what was kept"
             if unfinished.get("bytesKept")
