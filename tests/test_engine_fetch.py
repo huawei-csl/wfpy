@@ -39,7 +39,7 @@ from wfpy import _model_host_client as client
 from wfpy import connectors
 from wfpy._engines import EngineRefused, read
 from wfpy._failure_fields import fields_of
-from wfpy._model_host_client import ModelHostDied, ModelHostError, ModelHostTimeout
+from wfpy._model_host_client import ModelHost, ModelHostDied, ModelHostError, ModelHostTimeout
 from wfpy._models_needed import ModelsMissing
 from wfpy._stdio_runtime import LineWriter
 
@@ -716,6 +716,52 @@ def test_a_download_that_a_ctrl_c_stops_says_what_it_left(paint: Paint, by: str)
 
 
 @_LINUX
+@pytest.mark.parametrize("raised_in", ["another thread", "the thread that waits"])
+def test_what_a_stopped_download_left_is_said_before_its_request_is_dropped(
+    paint: Paint,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    raised_in: str,
+) -> None:
+    """It may be heard while the request that was interrupted is still there:
+    here always, since the request is dropped once it has been heard."""
+    drop, waited = client._drop, client._loaded_or_past
+    raises = raised_in == "the thread that waits"
+
+    def dropped(host: ModelHost, rid: int, generations: Any) -> None:
+        assert not (paint.home / "holding").exists() or host.wait_for_event("left")
+        drop(host, rid, generations)
+
+    def interrupted(host: ModelHost, rid: int, *args: Any, **kwargs: Any) -> Any:
+        if raises:
+            until((paint.home / "holding").exists)
+            raise KeyboardInterrupt
+        return waited(host, rid, *args, **kwargs)
+
+    def from_outside() -> None:
+        until((paint.home / "holding").exists)
+        [host] = client.REGISTRY.hosts()
+        for rid in list(host._pending):
+            host.interrupt(rid)
+
+    monkeypatch.setattr(client, "_drop", dropped)
+    monkeypatch.setattr(client, "_loaded_or_past", interrupted)
+    paint.does(fetch=_IN_C % True + _HELD)
+    thread = threading.Thread(target=from_outside)
+    if not raises:
+        thread.start()
+    try:
+        with pytest.raises(BaseException) as err:
+            gen.pull_model("oil", workspace=str(paint.folder))
+    finally:
+        if not raises:
+            thread.join(60)
+    assert isinstance(err.value, KeyboardInterrupt if raises else client.ModelHostInterrupted)
+    said = capsys.readouterr()
+    assert said.err.splitlines().count(f"wfpy: {_left_line(paint)}") == 1, said
+
+
+@_LINUX
 @pytest.mark.parametrize("by", ["pull", "run"])
 def test_a_download_that_is_stopped_for_its_silence_says_what_it_left(
     paint: Paint, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch, by: str
@@ -766,7 +812,7 @@ def test_a_download_that_ends_well_says_what_it_left(
     assert status == 0 and "c.part" not in said, said
 
 
-@pytest.mark.parametrize("many", ["folders", "files", "others"])
+@pytest.mark.parametrize("many", ["folders", "files", "others", "past the end's deadline"])
 def test_a_folder_of_many_files_does_not_hold_the_end_of_a_download(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, many: str
 ) -> None:
@@ -779,13 +825,62 @@ def test_a_folder_of_many_files_does_not_hold_the_end_of_a_download(
             yield folder, [], itertools.repeat("a.part")
         yield folder, [], ["a.part"]
         while many != "files":
-            yield folder, [], ["a.part" if many == "folders" else "b.txt"]
+            yield folder, [], ["b.txt" if many == "others" else "a.part"]
 
     monkeypatch.setattr(host_program.os, "walk", endless)
-    monkeypatch.setattr(host_program, "LEFT_LOOK_S", 0.1)
+    late = many.startswith("past")
+    monkeypatch.setattr(host_program, "LEFT_LOOK_S", 600.0 if late else 0.1)
+    places = [host_program.PartialFiles(str(tmp_path), "*.part")]
+    by = [time.monotonic() + 0.1] if late else []
+    left = host_program._left_by_a_download(places, 0.0, *by)
+    assert left == {"left": [str(tmp_path / "a.part")], "leftCount": 1}
+
+
+def test_an_unfinished_file_that_is_gone_since_was_not_left(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A program that goes on may have made another of it in between."""
+    gone, stays = tmp_path / "a.part", tmp_path / "b.part"
+    gone.touch()
+    stays.touch()
+
+    def read(files: Any) -> set[Any]:
+        gone.unlink()
+        return set()
+
+    monkeypatch.setattr(host_program, "_held_open", read)
     places = [host_program.PartialFiles(str(tmp_path), "*.part")]
     left = host_program._left_by_a_download(places, 0.0)
-    assert left == {"left": [str(tmp_path / "a.part")], "leftCount": 1}
+    assert left == {"left": [str(stays)], "leftCount": 1}
+
+
+@_LINUX
+@pytest.mark.parametrize("by", ["pull", "run"])
+def test_a_download_whose_model_died_says_what_it_left(
+    paint: Paint, capsys: pytest.CaptureFixture[str], by: str
+) -> None:
+    """The process of the model that asked for it ends: the host stops the
+    download, and the failure says it as every other does."""
+    paint.does(fetch=_IN_C % True + _HELD)
+
+    def killed() -> None:
+        until((paint.home / "holding").exists)
+        [host] = client.REGISTRY.hosts()
+        os.kill(_processes(host.pid)[host_program.WORKER_ARG], signal.SIGKILL)
+
+    thread = threading.Thread(target=killed)
+    thread.start()
+    try:
+        if by == "pull":
+            status, said = _wfpy(capsys, "models", "pull", "oil")
+            assert status == 1
+        else:
+            with pytest.raises(ModelHostError) as err:
+                paint.project.run("oil", allow_model_download=True)
+            said = str(err.value)
+    finally:
+        thread.join(60)
+    assert said.count(f"\n  {_left_line(paint)}") == said.count("c.part") == 1, said
 
 
 #: It always holds one unfinished file, and it is soon another.
@@ -834,6 +929,23 @@ def test_a_program_that_a_fetch_started_ends_with_the_host(
                 os.kill(host, signal.SIGKILL)
             until(lambda: not _alive(program))
         assert _left(paint) == ["a.half", "another.part"]
+    finally:
+        if program and _alive(program):
+            os.kill(program, signal.SIGKILL)
+
+
+@_LINUX
+def test_a_program_ends_though_the_host_had_a_word_for_a_wfpy_that_is_gone(paint: Paint) -> None:
+    """The host says what a download left, and nobody reads it."""
+    paint.does(fetch=_PROGRAM % False + _IN_C % True + _HELD)
+    program = 0
+    try:
+        with _holding(paint, "models", "pull", "oil") as (proc, _, _):
+            program = int((paint.home / "program").read_text())
+            proc.kill()
+            proc.wait(60)
+            until(lambda: not _alive(program))
+        assert _left(paint) == ["a.half", "another.part", "c.part", "d\n.part"]
     finally:
         if program and _alive(program):
             os.kill(program, signal.SIGKILL)
