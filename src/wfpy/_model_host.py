@@ -1955,7 +1955,7 @@ def _run_download(
     if listed:
         job.host.listed_files.remember(answer)
     if not answer.get("ok"):
-        who = f"the engine '{of['engine']}'" if its_own else "the download process"
+        who = f"the engine '{of['engine']}'" if "engine" in of else "the download process"
         how = f"status {proc.returncode}"
         if proc.returncode < 0:
             how = f"signal {-proc.returncode}"
