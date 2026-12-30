@@ -4873,8 +4873,8 @@ def test_a_download_of_many_threads_is_stopped_whole_before_its_files_are_read(
 #: signal ends that wait, nor stops the thread in it (state ``D``). It is the
 #: wait of a ``vfork``, whose child shares the download's descriptors and
 #: opens the partial file, here a FIFO, which has its descriptor once the test
-#: opens the other end. The child is in a group of its own, which no stop of
-#: the download reaches. Says the child's pid.
+#: opens the other end. The child is in a group of its own, which no stop
+#: reaches before the download's files are read. Says the child's pid.
 _HELD_IN_AN_OPEN = """
 import ctypes, os, sys, threading, time
 libc = ctypes.CDLL(None, use_errno=True)
@@ -5025,7 +5025,8 @@ def test_a_removal_held_past_the_stops_deadline_is_followed_by_a_read(
     with _held_in_an_open(tmp_path) as (proc, opened, waited_for, let_go):
         _stop_or_end("host", proc, tmp_path, 0.3)
         assert proc.wait(timeout=30) == -signal.SIGKILL
-    assert removed == [["a.incomplete"], ["b.incomplete"]]
+    # The child that stands for the disk is asked for its files too: none.
+    assert [names for names in removed if names] == [["a.incomplete"], ["b.incomplete"]]
     assert (opened.exists(), waited_for.exists()) == (False, False)
 
 

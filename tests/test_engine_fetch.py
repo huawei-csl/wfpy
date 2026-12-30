@@ -15,6 +15,7 @@ import os
 import re
 import signal
 import subprocess
+import sys
 import threading
 import time
 from collections.abc import Iterable, Iterator
@@ -1004,19 +1005,63 @@ def test_a_program_that_another_started_before_its_stop_ends_too() -> None:
 
 
 @_LINUX
-def test_a_program_ends_though_the_host_had_a_word_for_a_wfpy_that_is_gone(paint: Paint) -> None:
-    """The host says what a download left, and nobody reads it."""
-    paint.does(fetch=_PROGRAM % False + _IN_C % True + _HELD)
-    program = 0
+@pytest.mark.parametrize("killed", ["wfpy", "wfpy-held"])
+def test_a_program_that_outlived_its_fetch_ends_with_the_host(paint: Paint, killed: str) -> None:
+    """No download is left to end it by, so it goes with what is left of the
+    host's group: by the end of the host's stdin, and by its watch of wfpy."""
+    holds = "open(HOME + '/holding', 'w').close(); _wait('go')"
+    look = f"{_PARTIALS}\n    if os.path.exists(HOME + '/program'): {holds}"
+    paint.does(look, _PROGRAM % False + "return")
+    proc, program = paint.start("models", "pull", "oil"), 0
     try:
-        with _holding(paint, "models", "pull", "oil") as (proc, _, _):
-            program = int((paint.home / "program").read_text())
+        until(lambda: proc.poll() is not None or (paint.home / "holding").exists())
+        host, program = _processes(proc.pid)[""], int((paint.home / "program").read_text())
+        assert _alive(program)
+        with open(f"/proc/{host}/fd/0" if killed == "wfpy-held" else os.devnull, "wb"):
             proc.kill()
-            proc.wait(60)
-            until(lambda: not _alive(program))
-        assert _left(paint) == ["a.half", "another.part", "c.part", "d\n.part"]
+            proc.communicate(timeout=60)
+            until(lambda: not _alive(program) and not _alive(host))
+        assert _left(paint) == []
     finally:
+        proc.kill()
+        proc.communicate(timeout=60)
         if program and _alive(program):
+            os.kill(program, signal.SIGKILL)
+
+
+#: A host that has a line for a wfpy that is gone, as it ends, and a program of
+#: an engine's in its group.
+_LAST_WORD = """
+import importlib.util, subprocess, sys
+spec = importlib.util.spec_from_file_location("host", sys.argv[1])
+host = sys.modules["host"] = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(host)
+print(subprocess.Popen(["sleep", "600"], stderr=subprocess.DEVNULL).pid, file=sys.stderr)
+host.Host.release_all = lambda self: self.send({"event": "released"})
+del sys.argv[1:]
+host.main()
+"""
+
+
+@_LINUX
+def test_a_program_ends_though_the_host_had_a_word_for_a_wfpy_that_is_gone() -> None:
+    """The line stays in the host's stdout, whose flush then fails."""
+    reader, writer = os.pipe()
+    os.close(reader)
+    try:
+        done = subprocess.run(
+            [sys.executable, "-I", "-c", _LAST_WORD, str(host_program.__file__)],
+            stdin=subprocess.DEVNULL, stdout=writer, stderr=subprocess.PIPE, text=True,
+            start_new_session=True, timeout=60,
+        )  # fmt: skip
+    finally:
+        os.close(writer)
+    program = int(done.stderr.splitlines()[0])
+    try:
+        assert (done.returncode, done.stderr) == (0, f"{program}\n")
+        until(lambda: not _alive(program))
+    finally:
+        if _alive(program):
             os.kill(program, signal.SIGKILL)
 
 
