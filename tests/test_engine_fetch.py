@@ -39,6 +39,7 @@ from wfpy._engines import EngineRefused, read
 from wfpy._failure_fields import fields_of
 from wfpy._model_host_client import ModelHostDied, ModelHostError, ModelHostTimeout
 from wfpy._models_needed import ModelsMissing
+from wfpy._stdio_runtime import LineWriter
 
 pytestmark = pytest.mark.skipif(os.name != "posix", reason="processes and signals of POSIX")
 _LINUX = pytest.mark.skipif(not Path("/proc/self/task").exists(), reason="reads /proc")
@@ -257,6 +258,55 @@ def test_an_engine_leaves_out_what_it_does_not_know(
     assert line in (more or [planned])[-1], lines
     # What the hub's downloader does with a file is no news of this one.
     assert gen.ON_DISK_NOTE not in "".join(lines)
+
+
+def test_a_slow_reader_gets_one_line_however_often_an_engine_names_its_files(
+    paint: Paint, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """How far a download is waits for its reader as one line, the newest: an
+    engine that names an unfinished file before each figure (`job.partials`)
+    keeps no two of them apart."""
+    monkeypatch.setattr(gen, "PROGRESS_LINE_S", 0.0)
+    paint.does(
+        fetch="""for n in range(1, 5):
+        job.partials(HOME, remove=f"*.part{n}")
+        while not os.path.exists(f"{HOME}/go{n}"):
+            job.progress(bytes_total=8 << 20, bytes_done=(n - 1) << 20)
+            time.sleep(0.01)"""
+    )
+    lines: list[str] = []
+    reads, named = threading.Event(), []
+
+    def reader(line: str) -> None:
+        """It takes what the download will fetch, and then nothing more until
+        the download has ended."""
+        lines.append(line)
+        if line == "  8 MB":
+            assert reads.wait(60)
+
+    def watch(event: dict[str, Any]) -> None:
+        if event["event"] == "partials":
+            named.append(event["partials"])
+        elif event["event"] == "downloaded":
+            reads.set()
+        elif event.get("bytesTotal") and event["bytesDone"] == (len(named) - 1) << 20:
+            (paint.home / f"go{len(named)}").touch()
+
+    writer = LineWriter()
+    try:
+        gen.pull_model("oil", workspace=str(paint.folder), say=reader, watch=watch, writer=writer)
+        writer.make(lambda: None)
+    finally:
+        reads.set()
+        writer.close()
+    assert named == ["*.part1", "*.part2", "*.part3", "*.part4"]
+    # Its speed and the time left, which follow the figures, are the clock's.
+    assert [line.split(", ")[0] for line in _timeless("\n".join(lines))] == [
+        f"downloading oil into {paint.home}",
+        "  8 MB",
+        "  3 MB of 8 MB (37.5%)",
+        "  3 MB in N s",
+    ]
 
 
 @pytest.mark.parametrize(

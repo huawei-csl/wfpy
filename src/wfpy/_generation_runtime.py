@@ -3594,6 +3594,8 @@ def _pull_events(
     def on_event(event: dict[str, Any]) -> None:
         if watch is not None:
             watch({**event, **(kept or {})})
+        if event.get("event") == "partials":
+            return  # no line is made of it, and it would keep two lines apart
         if writer is None:
             said(event)
             return
