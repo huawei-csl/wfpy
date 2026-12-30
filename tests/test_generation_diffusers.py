@@ -107,6 +107,31 @@ def _no_model_host_left() -> Iterator[None]:
     for h in left:
         h.kill()
     assert not left, f"model hosts still running after the tests: {[h.pid for h in left]}"
+    # A host leads a group of its own: its workers, its downloads and what
+    # ends one of those from outside are in it, and end with it.
+    deadline = time.monotonic() + 10
+    hosts = {h.pid for h in _STARTED if h.pid}
+    while (others := _in_the_groups_of(hosts)) and time.monotonic() < deadline:
+        time.sleep(0.1)
+    for pid in others:
+        with contextlib.suppress(ProcessLookupError):
+            os.kill(pid, signal.SIGKILL)
+    assert not others, f"processes of model hosts still running after the tests: {others}"
+
+
+def _in_the_groups_of(hosts: set[int]) -> dict[int, str]:
+    """The processes that run in the process groups these hosts lead, each
+    with its command."""
+    listed = subprocess.run(
+        ["ps", "-A", "-ww", "-o", "pid=,pgid=,stat=,args="],
+        capture_output=True, text=True, check=False, timeout=60,
+    ).stdout  # fmt: skip
+    found = {}
+    for line in listed.splitlines():
+        pid, group, state, *command = line.split(None, 3)
+        if int(group) in hosts and not state.startswith("Z"):
+            found[int(pid)] = "".join(command)
+    return found
 
 
 @pytest.fixture(autouse=True)
@@ -5423,8 +5448,9 @@ def test_a_download_ends_with_a_wfpy_killed_outright(
     """No one is left to end the host's process group. Killed alone, wfpy
     leaves the host to end by itself, and the host ends its download first.
     Killed with wfpy, the host can end nothing: the download process, which
-    watches the host as the host watches wfpy, ends within a second of it
-    and removes its partial file. At its start, the host may be gone before
+    watches the host as the host watches wfpy, sees it gone within a second
+    and has itself ended, and its partial file removed, by a process it
+    starts, which ends with it. At its start, the host may be gone before
     the download process first looks; once it runs, its watch sees it go,
     and stderr has no reader left. Killed between its SIGSTOP of the
     download and its kill, the host leaves the download stopped, unable to
@@ -5483,8 +5509,262 @@ def test_a_download_ends_with_a_wfpy_killed_outright(
         assert proc.stdout is not None
         proc.stdout.close()
     assert _no_whole_weights(tmp_path, "org/vega")
-    # The download process removed its partial file before it ended.
+    # The partial file was removed before the download process ended, and what
+    # removed it is gone too.
     assert _incomplete(tmp_path, "org/vega") == []
+    assert _until_none_in_the_group_of(pids["host"]) == {}
+
+
+def _until_none_in_the_group_of(host: int, seconds: float = 10) -> dict[int, str]:
+    """What still runs in the process group of ``host``, ``seconds`` at most
+    after this asks."""
+    deadline = time.monotonic() + seconds
+    while (left := _in_the_groups_of({host})) and time.monotonic() < deadline:
+        time.sleep(0.05)
+    return left
+
+
+#: A host and its download, whose fetch is this script's: the host starts the
+#: download as the real one does, and the test kills the host outright. The
+#: rest of the download is wfpy's: its request, its watch of the host, its
+#: end. ``threads`` threads write and rename small files, as one that fetches
+#: many files does, or the download holds one file open (0). ``ends`` is what
+#: the download has to end it: the ``process`` wfpy starts, ``none`` (the
+#: system can make no process) or one that ``fails`` at once, and says its
+#: process group.
+_ITS_HOST_GONE = r"""
+import errno, importlib.util, json, os, subprocess, sys, threading, time
+program, folder, threads, ends = sys.argv[1:5]
+if len(sys.argv) == 5:
+    download = subprocess.Popen(
+        [*sys.orig_argv, str(os.getpid())], stdin=subprocess.PIPE, start_new_session=False
+    )
+    request = {"files": ["these"], "cache": folder, "partials": "*.incomplete"}
+    download.communicate(json.dumps(request).encode())
+    sys.exit("the download ended before its host")
+
+spec = importlib.util.spec_from_file_location("the_host_file", program)
+host = importlib.util.module_from_spec(spec)
+sys.modules["the_host_file"] = host
+spec.loader.exec_module(host)
+host.PARENT_POLL_S = 0.05
+
+def churn(k):
+    n = 0
+    while True:
+        path = os.path.join(folder, f"{k}-{n}.incomplete")
+        with open(path, "wb") as part:
+            part.write(b"x")
+            os.rename(path, path[: -len(".incomplete")])
+        n = (n + 1) % 250
+
+def fetch(request, progress):
+    if ends == "none":
+        def none(*args, **kwargs):
+            raise BlockingIOError(errno.EAGAIN, "Resource temporarily unavailable")
+        subprocess.Popen = none
+    elif ends == "fails":
+        sys.executable = os.path.join(folder, "fails")
+        with open(sys.executable, "w") as script:
+            script.write(f"#!/bin/sh\nps -o pgid= -p $$ > '{folder}/group'\nexit 1\n")
+        os.chmod(sys.executable, 0o755)
+    held = open(os.path.join(folder, "held.incomplete"), "wb") if threads == "0" else None
+    for k in range(int(threads)):
+        threading.Thread(target=churn, args=(k,), daemon=True).start()
+    while int(threads) and len(os.listdir(folder)) < 100:
+        time.sleep(0.002)
+    progress({"download": os.getpid()})
+    time.sleep(600)
+
+host._fetch_listed = fetch
+host._download_main(int(sys.argv[5]))
+"""
+
+
+def _end_a_download_by_its_hosts_death(
+    python: str, folder: Path, threads: int, ends: str = "process"
+) -> tuple[int, list[str]]:
+    """One end of ``_ITS_HOST_GONE``: the host's process group, and the
+    partial files left in ``folder``. Every process of it must be gone, and
+    what the host's pipe says must have come to its end, which any process
+    that held it would put off."""
+    host = subprocess.Popen(
+        [python, "-I", "-c", _ITS_HOST_GONE, str(host_program.__file__), str(folder)]
+        + [str(threads), ends],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        start_new_session=True,
+    )
+    try:
+        download = json.loads(_line(host.stdout, "{", 120))["progress"]["download"]
+        host.kill()
+        host.communicate(timeout=60)
+        assert _gone_within([download], 10)
+        assert _until_none_in_the_group_of(host.pid) == {}
+    finally:
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(host.pid, signal.SIGKILL)
+        host.wait(timeout=30)
+        assert host.stdout is not None
+        host.stdout.close()
+    return host.pid, sorted(path.name for path in folder.glob("*.incomplete"))
+
+
+@_READS_OPEN_FILES
+def test_a_download_whose_host_is_gone_is_ended_whole(tmp_path: Path, stub_python: str) -> None:
+    """A download that read its own open files and then ended left the file
+    that another of its threads opened in between: 227 ends of 240, of eight
+    threads that write small files on ext4. It has itself ended from outside
+    instead, by what its host would have done: every thread stopped before
+    its files are read. Nothing of it is left, that process neither. Not on
+    macOS's ways answered from Linux, where a disk that holds an ``open()``
+    longer than ``OPEN_FILES_SETTLE_S`` is not waited for: a limit of every
+    stop there."""
+    left = []
+    with _on_a_disk(tmp_path) as root:
+        for attempt in range(5):
+            folder = root / f"end-{attempt}"
+            folder.mkdir()
+            left += _end_a_download_by_its_hosts_death(stub_python, folder, 8)[1]
+    assert left == []
+
+
+@contextlib.contextmanager
+def _orphans_come_here() -> Iterator[None]:
+    """On Linux, a process whose parent ends is this process's child from
+    then on, as it is ``init``'s elsewhere: its end can be waited for."""
+    import ctypes
+
+    set_child_subreaper = 36
+    prctl = ctypes.CDLL(None, use_errno=True).prctl
+    assert prctl(set_child_subreaper, 1, 0, 0, 0) == 0
+    try:
+        yield
+    finally:
+        prctl(set_child_subreaper, 0, 0, 0, 0)
+
+
+@pytest.mark.skipif(not _LINUX_PROC, reason="Linux's way to wait for another's child")
+@_SYSTEMS
+def test_a_download_whose_host_is_gone_is_killed_and_what_kills_it_ends(
+    tmp_path: Path, host_python: str, on_system: str
+) -> None:
+    """How each process of that end ends, on both systems' ways, whatever the
+    disk does: the download by a SIGKILL, not by itself, once its partial file
+    is removed; and what killed it by its own exit. The system reaps both, as this
+    test does here: there is no third."""
+    with _orphans_come_here():
+        group, left = _end_a_download_by_its_hosts_death(host_python, tmp_path, 0)
+        ended = []
+        with contextlib.suppress(ChildProcessError):
+            while True:
+                ended.append(os.waitstatus_to_exitcode(os.waitpid(-group, 0)[1]))
+    assert left == []
+    assert sorted(ended) == [-signal.SIGKILL, 0]
+
+
+@_READS_OPEN_FILES
+@pytest.mark.parametrize("ends", ["none", "fails"])
+def test_a_download_that_nothing_ends_from_outside_ends_by_itself(
+    tmp_path: Path, stub_python: str, ends: str
+) -> None:
+    """Its host gone, and no process to be made, or one that does not do its
+    work: the download removes the files it has open, and ends. What it
+    starts is in the host's process group, which wfpy ends whole."""
+    group, left = _end_a_download_by_its_hosts_death(stub_python, tmp_path, 0, ends)
+    assert left == []
+    if ends == "fails":
+        assert int((tmp_path / "group").read_text()) == group
+
+
+#: A download whose fetch says how far it is, twice, and goes on.
+_SAYS_AND_GOES_ON = """
+import importlib.util, os, sys
+spec = importlib.util.spec_from_file_location("the_host_file", sys.argv[1])
+host = importlib.util.module_from_spec(spec)
+sys.modules["the_host_file"] = host
+spec.loader.exec_module(host)
+
+def fetch(request, progress):
+    for step in (1, 2):
+        progress({"bytes": step})
+    open(os.path.join(request["cache"], "went-on"), "w").close()
+    return {"ok": True, "path": None}
+
+host._fetch_listed = fetch
+host._download_main(os.getppid())
+"""
+
+
+def test_a_host_that_reads_no_more_is_no_error_of_the_fetch(tmp_path: Path) -> None:
+    """Between its host's death and its own end, a download's lines have no
+    reader. The error of one was raised inside the fetch, which took it for
+    its server's connection, dropped, and asked the server again."""
+    reader, writer = os.pipe()
+    os.close(reader)
+    try:
+        download = subprocess.run(
+            [sys.executable, "-I", "-c", _SAYS_AND_GOES_ON, str(host_program.__file__)],
+            input=json.dumps({"files": ["these"], "cache": str(tmp_path), "partials": "*.x"}),
+            stdout=writer, stderr=subprocess.PIPE, text=True, timeout=60,
+        )  # fmt: skip
+    finally:
+        os.close(writer)
+    assert (tmp_path / "went-on").exists(), download.stderr
+    assert (download.returncode, download.stderr) == (0, "")
+
+
+#: A download, and the process that ends it, which a disk holds in its work.
+_HELD_IN_ITS_END = """
+import importlib.util, os, subprocess, sys, time
+if len(sys.argv) == 3:
+    subprocess.Popen([*sys.orig_argv, "ends"])
+    time.sleep(600)
+spec = importlib.util.spec_from_file_location("the_host_file", sys.argv[1])
+host = importlib.util.module_from_spec(spec)
+sys.modules["the_host_file"] = host
+spec.loader.exec_module(host)
+host.DOWNLOAD_END_S = host.END_LATE_S = 0.1
+host._stop_download = lambda *held: time.sleep(600)
+host._end_download_main(os.getppid(), host.PartialFiles(sys.argv[2]))
+"""
+
+
+def test_what_ends_a_download_from_outside_has_a_bound(tmp_path: Path) -> None:
+    """It may have stopped the download when a disk holds it: past its bound
+    it kills the download, which nobody else would continue, and ends."""
+    download = subprocess.Popen(
+        [sys.executable, "-I", "-c", _HELD_IN_ITS_END, str(host_program.__file__), str(tmp_path)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        start_new_session=True,
+    )
+    try:
+        # The end of the pipe is the end of both.
+        said, _ = download.communicate(timeout=60)
+        assert (download.returncode, said) == (-signal.SIGKILL, b"")
+        assert _until_none_in_the_group_of(download.pid) == {}
+    finally:
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(download.pid, signal.SIGKILL)
+        download.wait(timeout=30)
+
+
+def test_what_ends_a_download_from_outside_ends_its_own_starter_only() -> None:
+    """A download that ended by itself meanwhile: its pid may be another
+    process's by now, which is not stopped nor killed."""
+    other = subprocess.Popen([sys.executable, "-I", "-c", "import time; time.sleep(60)"])
+    try:
+        starter = host_program._Starter(other.pid)
+        assert starter.poll() is not None
+        host_program._stop_download(starter, 5.0, "")
+        starter.kill()
+        assert starter.wait(5.0) == 0
+        assert _alive(other.pid) and other.poll() is None
+    finally:
+        other.kill()
+        assert other.wait(timeout=30) == -signal.SIGKILL
 
 
 # ── `wfpy models` ───────────────────────────────────────────────────────

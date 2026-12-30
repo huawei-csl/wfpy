@@ -540,15 +540,15 @@ and Claude Code a turn as well.
     `.incomplete`, which huggingface_hub never takes up again) is removed:
     by the host when it stops the download, and when the host ends by the
     end of its stdin or its parent gone (a wfpy killed outright included),
-    within 3 s; and by the download's own process, within a second, when
-    its host is gone without ending it (a host killed or crashed, one that
-    had stopped the download to read its files included: on Linux the
-    host's end continues it). When wfpy kills a host with its process group
-    (a Ctrl-C while a download is being stopped, a host that does not stop
-    within `cancel_grace_s`, one that does not exit within the 10 s a close
-    gives it, one that died), it stops the group first, reads the partial
-    files its processes hold open, kills it, removes them, and waits up to
-    2 s for the killed processes to be gone. The open files are read from
+    within 3 s; and when the host is gone without ending the download (a
+    host killed or crashed, one that had stopped the download to read its
+    files included: on Linux the host's end continues it), by a process that
+    the download starts within a second. When wfpy kills a host with its
+    process group (a Ctrl-C while a download is being stopped, a host that
+    does not stop within `cancel_grace_s`, one that does not exit within the
+    10 s a close gives it, one that died), it stops the group first, reads
+    the partial files its processes hold open, kills it, removes them, and
+    waits up to 2 s for the killed processes to be gone. The open files are read from
     `/proc` on Linux and from libproc on macOS; elsewhere none is read, and
     a download's partial file is left. Only a file in a Hugging Face cache
     that the host named for its download is removed, and only while its
@@ -2580,12 +2580,18 @@ and Claude Code a turn as well.
   call: there the files are now read every 10 ms until two reads agree
   (a Mac saw a file missed in 2 of about 1,220 stops); the macOS part has
   not yet run on a Mac.
-  A disk that takes long to open a file (a busy spinning one, a network
-  drive) no longer leaves one either: the wait has the whole time of the
-  stop, 2 to 3 seconds, where it gave up after half a second. A stop takes
-  no longer for it, since a thread that the disk holds cannot end sooner
-  than it can stop. A disk that takes longer still than the stop can leave
-  one.
+  On Linux, a disk that takes long to open a file (a busy spinning one, a
+  network drive) no longer leaves one either: the wait has the whole time of
+  the stop, 2 to 3 seconds, where it gave up after half a second. A stop
+  takes no longer for it, since a thread that the disk holds cannot end
+  sooner than it can stop. A disk that takes longer still than the stop can
+  leave one, and on macOS one that takes more than 10 ms. A download whose
+  model host was killed or crashed is stopped the same way. It removed the
+  files it had open and ended, while its other threads went on and opened
+  more: it now starts a small process that stops it, removes its files and
+  ends it, as the host does. Where the system can start no process, it ends
+  as before. Nor does such a download ask its server for the file once more
+  before it ends.
 - An agent on `transport="http"` with an OpenAI-shaped provider (`openai`,
   `openrouter`, `ollama`, or any other but `anthropic`) sends one system
   message, first: the agent's prompt and the runtime instruction joined

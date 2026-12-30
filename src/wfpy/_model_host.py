@@ -44,7 +44,8 @@ A load that may download (``download`` true) and has to downloads before it
 loads, with the events of a pull. The download runs in a process of its own,
 the host's child (``<python> -I <this file> --download``), so that a cancel
 ends it at once, which nothing inside a library's download allows, and the
-models the host holds stay loaded.
+models the host holds stay loaded. One whose host is gone starts this file
+once more (``--end-download``) to be stopped by it as its host would have.
 
 An error is ``{"id": ..., "ok": false, "error": {"code": ..., "message":
 ...}}``, the codes those of ``ERROR_CODES``. A message the host cannot read
@@ -164,7 +165,7 @@ PARENT_POLL_S = 1.0
 #: The variable in which wfpy gives the host its own process id.
 PARENT_ENV = "WFPY_MODEL_HOST_PARENT"
 #: What a process does before it ends because its parent is gone: a host ends
-#: its downloads, and a download process removes its partial files.
+#: its downloads, and a download process has itself ended from outside.
 _AT_END: list[Callable[[], None]] = []
 #: The variable in which wfpy gives the host its pid namespace (``_pid_namespace``).
 PID_NS_ENV = "WFPY_MODEL_HOST_PID_NS"
@@ -196,11 +197,21 @@ RATE_MIN_BYTES = 1024 * 1024
 HUB_PARTIALS = "*.incomplete"
 #: The argument that makes this file a download process (``_download_main``).
 DOWNLOAD_ARG = "--download"
+#: The argument that makes this file the process that ends a download whose
+#: host is gone (``_end_download_main``).
+END_DOWNLOAD_ARG = "--end-download"
+#: How long such a download waits for that process to end it, its start
+#: included, before it ends by itself (``_end_from_outside``): longer than
+#: the process's own bound (``DOWNLOAD_END_S``, and ``END_LATE_S`` past it).
+END_FROM_OUTSIDE_S = 10.0
 #: How long a host that ends (the end of its stdin, or its parent gone) waits,
 #: in all, for its downloads to end and their partial files to be removed
 #: (``_end_downloads``): well within the ten seconds wfpy gives a closing host
 #: before it kills its process group.
 DOWNLOAD_END_S = 3.0
+#: How long past ``DOWNLOAD_END_S`` the process that ends a download from
+#: outside may run, before it kills the download as it is and ends.
+END_LATE_S = 2.0
 #: On macOS, the time between two reads of a stopped process's open files
 #: (``_settled_open_files``): its state says stopped before the threads that
 #: were off a CPU in the kernel have finished their system calls, and an
@@ -1991,7 +2002,7 @@ _DOWNLOADS_ENDING = threading.Event()
 
 
 def _stop_download(
-    proc: subprocess.Popen[bytes], timeout: float, where: tuple[str, str] | str
+    proc: subprocess.Popen[bytes] | _Starter, timeout: float, where: tuple[str, str] | str
 ) -> None:
     """Stop a download process that runs, remove its partial files
     (``where``), and kill it. It is stopped (SIGSTOP) before its descriptors
@@ -2092,14 +2103,14 @@ def _continued_by_the_hosts_end() -> None:
     ``PR_SET_PDEATHSIG``). A host that dies between its SIGSTOP of a
     download and its kill (``_stop_download``) would leave the download
     stopped for good, its partial file open, and unable to run its watch:
-    continued, the watch sees the host gone, removes the partial files and
-    ends the process. The signal is sent when the thread that started the
-    process ends: the host's thread of the download, which waits for it and
-    ends it before it returns, or with the whole host. To a process that
-    runs, SIGCONT does nothing. A host already gone when this asks is seen
-    by the look that follows (``_end_if_gone``). Once asked, the process
-    takes the name ``DOWNLOAD_NAME``: the host stops only a download that
-    has it, so that none is left stopped before it asked."""
+    continued, the watch sees the host gone, and has the process ended and its
+    partial files removed (``_end_from_outside``). The signal is sent when the
+    thread that started the process ends: the host's thread of the download,
+    which waits for it and ends it before it returns, or with the whole host.
+    To a process that runs, SIGCONT does nothing. A host already gone when
+    this asks is seen by the look that follows (``_end_if_gone``). Once asked,
+    the process takes the name ``DOWNLOAD_NAME``: the host stops only a
+    download that has it, so that none is left stopped before it asked."""
     if not sys.platform.startswith("linux"):
         return
     try:
@@ -2135,6 +2146,83 @@ def _continued_at_the_hosts_end(pid: int) -> bool:
         return False
 
 
+class _Starter:
+    """The process that started this one, with what ``_stop_download`` asks of
+    a ``Popen``. It is no child of this one, so its end is read from this
+    one's parent, which changes once every thread of it is gone. That is
+    asked before the kill: its pid may be another process's by then."""
+
+    def __init__(self, pid: int) -> None:
+        self.pid = pid
+
+    def poll(self) -> int | None:
+        return None if os.getppid() == self.pid else 0
+
+    def kill(self) -> None:
+        if self.poll() is None:
+            try:
+                os.kill(self.pid, getattr(signal, "SIGKILL", signal.SIGTERM))
+            except ProcessLookupError:
+                pass  # gone since
+
+    def wait(self, timeout: float) -> int:
+        deadline = time.monotonic() + timeout
+        while self.poll() is None:
+            if time.monotonic() >= deadline:
+                raise subprocess.TimeoutExpired(f"pid {self.pid}", timeout)
+            time.sleep(0.005)
+        return 0
+
+
+def _end_from_outside(caches: list[PartialFiles]) -> None:
+    """The end of a download whose host is gone. It cannot read its own open
+    files and be sure of them: its other threads go on, and open one between
+    the read and the end. So it starts a process that does to it what its
+    host would have done (``_end_download_main``), and waits for that, which
+    ends it: this returns only where no process could be started, or that one
+    did not end it in time. It then removes the files it has open and ends,
+    and a file that a thread of it opens in between stays.
+
+    That process is in the host's group, as the download is, so that wfpy's
+    end of that group ends it too. ``caches``: where the partial files are;
+    none, and there is nothing to remove."""
+    if not caches:
+        return
+    where = caches[0]
+    program = [sys.executable, "-I", os.path.abspath(__file__)]
+    try:
+        subprocess.Popen(
+            [*program, END_DOWNLOAD_ARG, str(os.getpid()), where.folder, where.pattern],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+        ).wait(timeout=END_FROM_OUTSIDE_S)
+    except Exception:  # whatever kept it from that end, it ends all the same
+        pass
+    _remove(_partials(os.getpid(), where))
+
+
+def _end_download_main(download: int, where: PartialFiles) -> None:
+    """The process that ends ``download``, which started it, its host gone:
+    by the host's own stop (``_stop_download``), whose deadline is the same.
+    It ends with it. Should a disk hold it longer, in a look at a path, it
+    kills the download, which would stay stopped, and ends. Nobody waits for
+    it: the download that started it is gone first, and the system (``init``)
+    reaps both."""
+    starter = _Starter(download)
+
+    def late() -> None:
+        try:
+            starter.kill()
+        finally:
+            os._exit(1)
+
+    bound = threading.Timer(DOWNLOAD_END_S + END_LATE_S, late)
+    bound.daemon = True
+    bound.start()
+    _stop_download(starter, DOWNLOAD_END_S, where)
+    os._exit(0)
+
+
 def _download_main(host: int) -> None:
     """A download process: reads its request on stdin, fetches what it asks
     for (``_fetch_listed``, ``_hub_download``), and writes one JSON line, its
@@ -2151,12 +2239,7 @@ def _download_main(host: int) -> None:
     # Where the download's partial files are, once it says so: until then
     # it has opened none.
     caches: list[PartialFiles] = []
-
-    def remove_own() -> None:
-        for partials in caches:
-            _remove(_partials(os.getpid(), partials))
-
-    _AT_END.append(remove_own)
+    _AT_END.append(lambda: _end_from_outside(caches))
     _end_if_gone(parent, None, "the model host")
     threading.Thread(
         target=_watch_parent, args=(parent, None, "the model host"), name="parent", daemon=True
@@ -2165,9 +2248,15 @@ def _download_main(host: int) -> None:
     out_lock = threading.Lock()
 
     def send(line: dict[str, Any]) -> None:
+        """A line for the host. One that is gone reads none, which is nothing
+        to say to the fetch: it took the error of this write for one of its
+        server's connection, and asked the server again."""
         with out_lock:
-            out.write(json.dumps(line) + "\n")
-            out.flush()
+            try:
+                out.write(json.dumps(line) + "\n")
+                out.flush()
+            except (OSError, ValueError):
+                pass
 
     with _own_stdin() as asked:
         request = json.loads(asked.read().decode("utf-8") or "{}")
@@ -2179,10 +2268,7 @@ def _download_main(host: int) -> None:
             answer = _driver()._hub_download(request, send, caches)
     except HostError as exc:  # a file of wfpy's that does not load
         answer = {"ok": False, **exc.in_reply()}
-    try:
-        send(answer)
-    except (OSError, ValueError):
-        pass  # the host is gone: no one reads the answer
+    send(answer)
     _flush_prints()
     os._exit(0)
 
@@ -6824,6 +6910,9 @@ def main() -> None:
     os.environ["HF_HUB_DISABLE_TELEMETRY"] = "1"
     if sys.argv[1:2] == [DOWNLOAD_ARG]:
         _download_main(int(sys.argv[2]))
+        return
+    if sys.argv[1:2] == [END_DOWNLOAD_ARG]:
+        _end_download_main(int(sys.argv[2]), PartialFiles(sys.argv[3], sys.argv[4]))
         return
     if sys.argv[1:2] == [WORKER_ARG]:
         _worker_main(sys.argv[2], int(sys.argv[3]))
