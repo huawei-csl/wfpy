@@ -11,16 +11,20 @@ are the host's interpreter's, never wfpy's, and the verdict is the load's
 own checks applied to ``model_index.json`` and the repository's listing,
 without a weight. Nothing is downloaded and nothing is written to the
 project. A token is given to the hub as a pull gives it: the value of the
-variable ``--token-env`` names, which the table then names as
-``token_env``, and none without it (never ``HF_TOKEN`` or the hub's own
-login by themselves).
+variable ``--token-env`` names, and none without it (never ``HF_TOKEN`` or
+the hub's own login by themselves). The table then names the hub's own
+variable as ``token_env``; any other goes in the person's own file
+(``tokenTable``), since no project's file may name it.
 """
 
 from __future__ import annotations
 
 import json
 import re
+from pathlib import Path
 from typing import Any
+
+from wfpy.connectors import HUB_TOKENS
 
 #: The forms ``--task`` takes (`_model_host.HUB_TASKS`).
 TASKS = (
@@ -151,6 +155,33 @@ def _table(
     return "\n".join(lines) + "\n"
 
 
+def _token_table(name: str, token_env: str) -> dict[str, Any]:
+    """The lines for the person's own file that let wfpy send the hub the
+    token in ``token_env``, a variable that no project's file may name."""
+    from wfpy import connectors
+
+    return {
+        "name": name,
+        "file": str(connectors.user_file()),
+        "lines": f'[models.{name}]\ntoken_env = "{token_env}"\n',
+    }
+
+
+def _held_to_the_hub(token_env: str, spec: Any, workspace: str) -> None:
+    """Refuse a token to the address a project gives the hub
+    (`_generation_runtime.token_fault`): the command line names the variable,
+    and not who gets it."""
+    from wfpy import _generation_runtime as gen
+    from wfpy import connectors
+
+    address = gen.hub_address(spec)
+    users = connectors._users_file(workspace, None, None)
+    if address is not None and not users.names_hub(spec.name, address):
+        why, line = gen.server_said(spec, address)
+        said = f"wfpy sent your token ({token_env}) to no one, and asked nothing.{why}"
+        raise HubQuestionRefused("\n  ".join([said, *gen._own_lines(users, [line])]))
+
+
 def _lora_table(model: str, top: dict[str, Any], revision: Any, taken: set[str]) -> Any:
     """The ``[loras.*]`` table of a repository whose one file at its top is
     a LoRA's (``topWeights``: its header names a LoRA's layers), or None
@@ -200,9 +231,11 @@ def access_steps(model: str, host: str, token_env: str | None) -> list[str]:
             "wfpy runs in or in the host's env: wfpy reads no token by itself, neither the "
             "hub's own login nor HF_TOKEN, only the variable a table's token_env names"
         )
+    ours = token_env is None or token_env in HUB_TOKENS
     steps.append(
-        f"then inspect again with --token-env {token_env or 'HF_TOKEN'}: the table it gives "
-        "names token_env, which a pull and a run give the hub"
+        f"then inspect again with --token-env {token_env or 'HF_TOKEN'}: "
+        + ("the table it gives names" if ours else "the lines it gives for your own settings name")
+        + " token_env, which a pull and a run give the hub"
     )
     return steps
 
@@ -574,12 +607,19 @@ def inspect(
 
     default, parts = _dtype_asked(dtype or [])
     taken_names = set(connectors.load_models(workspace))
+    # A variable that is not the hub's own: the person's own file names it, in
+    # a table of the same name, which must not be there yet.
+    own = token_env if token_env not in (None, *connectors.HUB_TOKENS) else None
+    if own:
+        taken_names |= {grant.name for grant in connectors.model_grants(workspace)}
     if not connectors.HUB_ID.fullmatch(model):
         raise HubQuestionRefused(f"{model!r} is not a hub repository (org/name)")
     if task is not None and task not in TASKS:
         raise HubQuestionRefused(f"--task {task!r} is none of {', '.join(TASKS)}")
     if token_env is not None and not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", token_env):
         raise HubQuestionRefused(f"--token-env {token_env!r} is not the name of a variable")
+    if token_env is not None:
+        _held_to_the_hub(token_env, _host(workspace, host), workspace)
     reply, events, spec = _ask(
         {"op": "inspect", "engine": "diffusers", "model": model, "revision": revision,
          "variant": variant, "preferVariant": None if variant else "fp16",
@@ -634,7 +674,7 @@ def inspect(
         for name, table in tables.items()
         if table.model == model and table.revision in (None, reply.get("revision"))
     ]
-    name = table_name(model, set(tables))
+    name = table_name(model, taken_names)
     result: dict[str, Any] = {
         "host": spec.name,
         **{
@@ -692,12 +732,14 @@ def inspect(
                 reply.get("revision"),
                 chosen_variant,
                 memory["verdict"] == "fits-with-offload",
-                token_env if reply.get("gated") else None,
+                token_env if reply.get("gated") and not own else None,
                 default,
                 parts,
             ),
             "pull": ["wfpy", "models", "pull", name],
         }
+        if reply.get("gated") and own:
+            result["tokenTable"] = _token_table(name, own)
     said: dict[str, Any] = _said_sizes(result)
     return said
 
@@ -807,6 +849,12 @@ def inspect_said(found: dict[str, Any]) -> list[str]:
     if table:
         lines.append(f"  the table for {table['file']}:")
         lines += [f"    {line}" for line in table["lines"].splitlines()]
+    token = found.get("tokenTable")
+    if token:
+        from wfpy._generation_runtime import _home_path
+
+        lines.append(f"  and these lines for your own settings, {_home_path(Path(token['file']))}:")
+        lines += [f"    {line}" for line in token["lines"].splitlines()]
     return lines
 
 

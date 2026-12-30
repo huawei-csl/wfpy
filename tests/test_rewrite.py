@@ -1561,7 +1561,13 @@ def demo():
 
 def test_connect_and_create_node_write_strings_in_double_quotes(tmp_path: Path) -> None:
     source = """
-from wfpy import workflow, connect
+from wfpy import Port, workflow, connect
+
+
+class A:
+    class Ports:
+        inp = Port[str](direction="in")
+        out = Port[str](direction="out")
 
 
 class B:

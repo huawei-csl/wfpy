@@ -43,6 +43,16 @@ and Claude Code a turn as well.
   connectors file, kept outside the project, names its variable (`token_env`)
   and the engine is one you installed or named there: a project can neither
   choose which of your variables is sent nor who gets it.
+- **A project can no longer choose which of your variables is sent to the
+  Hugging Face hub, nor who gets it.** `token_env = "HF_TOKEN"` works in a
+  project's file as before, for `https://huggingface.co`. A project that named
+  another variable, or whose host sends what it asks of the hub to another
+  address (`HF_ENDPOINT`), downloads that model or LoRA only once your own
+  connectors file names the same: wfpy says which lines to add, and until then
+  sends no token and downloads nothing. What is on your machine already runs.
+  Where both files name a variable, yours is sent. `wfpy models inspect
+  --token-env` gives another variable than `HF_TOKEN` in lines for your own
+  file (`tokenTable`).
 - Tools for whoever writes an engine. `wfpy engines list [--json]` says the
   engines a project can use: what each makes and from what, where it is, and
   which one it is used in place of. `wfpy engines new NAME [--kind
@@ -1404,6 +1414,61 @@ and Claude Code a turn as well.
   libcst's error; `wfpy run` and `wfpy plan` run and draw it as before.
 
 ### Fixed
+- A workflow with an input and an output of one name (an image in, an image
+  out), used as a node of another workflow, left the IDE's diagram blank. The
+  exported graph gave the two ports one `id`, and an editor refuses such a
+  graph. Each of the two has an id of its own now, in `wfpy plan --format
+  graph`, in the sidecar's `exportGraph` and in the drawing of a file that
+  does not import. It was so since the first release.
+  - Only a name on both sides of a node has a new id, which says the side:
+    `port:in:<node id>:Image` and `port:out:<node id>:Image` in the plan's
+    graph, `n:<node>:in:p:Image` and `n:<node>:out:p:Image` in the
+    sidecar's, and `wf:in:Image` and `wf:out:Image` for the workflow's own
+    two. The ids of its edges follow. Every other id is as it was.
+  - The names of a run's queues do not change, so a checkpoint or a journal
+    of an earlier run resumes as before.
+  - Each of the two ports says its own extension and line. Both said those
+    of one of them.
+  - `connect` and `checkConnection` take these ids and refuse one at the
+    wrong end (an input's as the source), and do not write the other port. An
+    end is read from the port that has the id, so a name that holds `:p:` or
+    `in:` is taken for no other port.
+  - `renameNode` of such a name of the workflow's own is refused
+    (`ambiguous_port`): the request does not say which port, and both were
+    renamed. `deletePort` of one of the two is refused only while that one is
+    connected where the workflow is used, not while the other is.
+- Two inputs of a class with one `name=`, or two outputs, are refused where the
+  class is made, in words that name both attributes and the line:
+  `Two.Ports.A and Two.Ports.B are two inputs named 'X' (line 8). Give each a
+  name of its own: ...`. Such a class was made without a word. wfpy finds a
+  port by its name, so the node read one of the two and ignored the other, or
+  never fired. The sidecar's graph and the drawing of a file that does not
+  import say the same words on the node (`port_name_shared`). An input and an
+  output may still share a name, and two attributes of one port (`Input = In`)
+  are still that port, drawn once now.
+- An edit of a port that has a `name=` writes the attribute. The sidecar's
+  `connect` given the name a diagram shows wrote `b.X` for `A =
+  Port[str](name="X")`, which no run could read. `connect`,
+  `checkConnection`, `deleteEdge` and the condition of a new `if_` or `loop`
+  write and find `b.A`.
+  - A connection to a word that is no port of the node's class is refused
+    (`port_not_found`), and a name of a class the sidecar cannot read, as one
+    of an installed package, is refused unless the workflow's connections
+    already write it (`port_not_read`). Both were written.
+  - `checkConnection` answers what `connect` would do. Given `from_expr` and
+    `to_expr` it answered ok to anything. A nested workflow's input is refused
+    as a source, and its output as a target; both were written, and such a
+    connection carried nothing.
+  - `renamePort` and `deleteEntityPort` of a port drawn by its `name=` say
+    which attribute it is written as (`named_port`), where they said there was
+    no such port. `updatePortType` takes the name. No edit gives a port a
+    name another port of its side has (`port_exists`).
+  - `renamePort`, `deleteEntityPort` and `reorderEntityPorts` refuse to leave
+    a line of `Ports` that reads a port (`Input = In`) without it.
+- In the sidecar's `exportGraph`, no two edges share an `id`. It was counted
+  from `e1` again in the scope of each `loop` or `if_`, so a graph with a
+  connection in two of them was refused by an editor, as above. The ids run
+  over the whole graph now, in the order of the edges.
 - `wfpy run` into a pipe or a file: a line reached its reader late, an
   agent's `start` line or a task's `print` only when 8 KiB had gathered or
   the next flush came, which in an editor was the end of a generation of a
@@ -2708,7 +2773,7 @@ and Claude Code a turn as well.
   above its last entry above each new entry, and moved the comment on the
   last entry's line to the new last one. Each comment stays where it is.
 - The sidecar's edits left files that fail and answered `ok`. What changes,
-  with no edge refused that was written before and ran:
+  with no edge refused for its nodes that was written before and ran:
   - A connection to a name the workflow binds nowhere was written when an end
     came as an object (`from_port`/`to_port`, the form an editor sends when a
     person draws, moves or pastes an edge), and the file failed with a

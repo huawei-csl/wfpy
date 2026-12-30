@@ -6359,9 +6359,12 @@ def _run_download(
             return int((said.state or {}).get("written") or 0)
         return max(0, _blob_bytes(written) - before)
 
+    told: dict[str, Any] | None = None
+
     def report() -> None:
+        nonlocal told
         now = time.monotonic()
-        state = said.state
+        state = told = said.state
         if state is None and listed:
             return  # its process starts: it asks no one what it will fetch
         if state is not None:
@@ -6418,6 +6421,10 @@ def _run_download(
                 report()
                 next_report += DOWNLOAD_REPORT_S
         said.join(DOWNLOAD_END_S)
+        if said.state is not told:
+            # What it said between the last look at it and its end: a check of
+            # a small file, or a fast download, is whole within one look.
+            report()
     finally:
         download.end(DOWNLOAD_END_S)
         for stream in (proc.stdin, proc.stdout):

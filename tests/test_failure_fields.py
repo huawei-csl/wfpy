@@ -45,7 +45,7 @@ from wfpy._model_host_client import (
     ModelHostInterrupted,
     ModelHostTimeout,
 )
-from wfpy.connectors import LoraTable, ModelTable, Told
+from wfpy.connectors import HostTable, LoraTable, ModelTable, Told
 
 _no_connectors_of_this_machine = _no_connectors_of_this_machine
 
@@ -382,7 +382,7 @@ def test_a_variable_that_is_not_set_is_named_by_the_line_alone(tmp_path: Path) -
 
 def test_a_lora_that_is_not_here_is_named_beside_its_model() -> None:
     exc = ModelHostError("not-cached", "LoRA 'ink' (org/ink) is not in the cache", lora="ink")
-    said = _failed(exc, source="/x/flow.py", not_here=True)
+    said = _failed(exc, source="/x/flow.py", fetch_to=HostTable(name="default"))
     fields = fields_of(said)
     held_to_its_line(fields, str(said))
     assert fields["lora"] == {"name": "ink", "id": "org/ink"}
@@ -392,9 +392,8 @@ def test_a_lora_that_is_not_here_is_named_beside_its_model() -> None:
     assert fields["command"] == "wfpy models pull --lora ink"
     assert fields["pull"][:5] == ["wfpy", "models", "pull", "--lora", "ink"]
     # Into the cache of the host that lacks it.
-    said = _generation_runtime._with_context(
-        exc, "painter", ModelTable("vega", model="org/vega"), None, [], "big", not_here=True
-    )
+    big, vega = HostTable(name="big"), ModelTable("vega", model="org/vega")
+    said = _generation_runtime._with_context(exc, "painter", vega, None, [], "big", fetch_to=big)
     pull = ["wfpy", "models", "pull", "--lora", "ink", "--host", "big"]
     assert (fields_of(said)["pull"], fields_of(said)["command"]) == (pull, " ".join(pull))
     assert " ".join(pull) in str(said)
@@ -407,7 +406,7 @@ def test_a_model_whose_name_has_a_space_is_pulled_by_the_line_as_by_the_field() 
     exc = ModelHostError("not-cached", "why")
     table = ModelTable("two words", model="org/m")
     said = _generation_runtime._with_context(
-        exc, "painter", table, None, [], "default", None, not_here=True
+        exc, "painter", table, None, [], "default", fetch_to=HostTable(name="default")
     )
     fields = fields_of(said)
     held_to_its_line(fields, str(said))
