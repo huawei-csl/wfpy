@@ -1479,6 +1479,32 @@ and Claude Code a turn as well.
   `if_` or a `loop` inside another, is continued from its journal, not from
   its checkpoint, which does not say what is left of the inner one; with no
   journal, one that stopped inside such a construct is refused.
+- A connection written out of an input port of a class whose `action` wfpy
+  infers carries nothing, where the input is called `Out`, `Output`, `Result`,
+  `Report` or `Summary`. The action gives its value to the output ports alone,
+  and such a port is now an input, as it declares (see "The direction a port
+  declares is its side", under Fixed). For this class,
+
+  ```python
+  @task
+  class Read:
+      class Ports:
+          In = Port[str](direction="in")
+          Report = Port[str](direction="in")
+          Out = Port[str](direction="out")
+
+      def action(self, In) -> str:
+          return In + "!"
+  ```
+
+  `connect(r.Report, "Said")` gave `Said` the value `a!`, and gives it nothing
+  now: write `connect(r.Out, "Said")`. The action takes its parameters from the
+  inputs in the order they are declared, so with `Report` written above `In` its
+  `In` is given the value of `Report`. wfpy warns of both, and the sidecar's
+  graph has the same words on the node: at the `connect()` (code
+  `nothing_carried`), and at the `action` that has fewer parameters than its class
+  has inputs, with the input that each parameter takes and those it never reads
+  (code `inferred_action_reads_less`). Such a class still runs.
 
 ### Fixed
 - A workflow with an input and an output of one name (an image in, an image
@@ -1588,6 +1614,34 @@ and Claude Code a turn as well.
 - `{input_<port>}` in the `args` of an agent's `output_validators` may be the
   attribute of an input with a name of its own, as well as the name. The
   attribute stayed in the command as text.
+- A `@streamblocks` design whose output has a name of its own says that name in
+  the graph's `viewer` annotation. So do the `inputs=` of a design and of a
+  `@viewer`, whichever word of the port they are written with. The graph said the
+  attribute, which an editor finds no port of the node by.
+- `deleteEntityPort` takes the port out of its agent's `mock_outputs`, out of the
+  `ports` of its `output_validators` and `lsp_servers`, and out of the `inputs` of
+  a `@viewer` or a `@streamblocks`, by its name or its attribute. It answered `ok`
+  and left them, and the next run of a mock agent failed on the output that was
+  gone. Where the port's word stays, in a tool's command, in the `args` of a check
+  or in a part the file computes, the port is deleted and the reply has a warning
+  for each place (`deleted_port_named`), with its line and what to change.
+- `renamePort` of a port of a `@tool` renames `{in.<port>}` and `{out.<port>}` in
+  the tool's `cmd` and `args`, those of a subclass of the same file with a
+  `@tool` of its own among them. It answered `ok` and left them, so that the
+  tool was given the text `{in.<old>}` for a path. Where the file computes a part
+  of the command, its value is followed through the project's files, and the
+  rename is refused at the line that names the port, or where wfpy cannot tell
+  whether it does. `{input_<port>}` in the `args` of an agent's
+  `output_validators` is renamed, or refused, in the same way, and so is a port
+  in the `inputs` of a `@viewer` or a `@streamblocks`. A list written out refused
+  the rename before, and one the file computes kept the old word.
+- The direction a port declares is its side, whatever the port is called.
+  `Report = Port[str](direction="in")` is an input for an inferred `action`,
+  which consumes it; it was taken for an output by its name, so that the action
+  consumed nothing and the node never fired. The names `out`, `output`,
+  `result`, `report` and `summary` make an output of a port with no direction
+  alone. A class with such an input and an inferred `action` gives the action
+  its inputs in the order they are declared, this one among them.
 - An `@agent` or a `@tool` whose port has a name of its own (`A =
   Port[File](direction="in", name="Doc")`) fires and delivers. With such an
   input it never fired, and what it gave on such an output reached no node; a
