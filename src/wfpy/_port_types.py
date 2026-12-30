@@ -197,8 +197,11 @@ def _class(cls: type, arguments: list[Form | None]) -> Form:
         return _resource(cls, getattr(cls, "kind", ""), getattr(cls, "ext", ""), cls.__name__)
     if issubclass(cls, pathlib.PurePath):
         return Form(RESOURCE, cls.__name__, cls=cls)
+    if cls.__module__ == "typing":
+        # `TextIO`, `IO`, `SupportsInt`: they describe a value. No open file is
+        # an instance of the first two.
+        return Form(UNREAD, cls.__name__)
     if getattr(cls, "_is_protocol", False) and cls.__module__ not in (
-        "typing",
         "collections.abc",
         "_collections_abc",
     ):
