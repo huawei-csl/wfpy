@@ -68,8 +68,8 @@ _FILLER = b"."
 #: The command, with its terminal its own where it has one, and what a row
 #: waits for before it goes on written to a file: each rewrite of the status
 #: line as it begins and returns, the main thread's wait for the last line
-#: of a pull, its write of what stdout holds, and each Ctrl-C as wfpy's
-#: handler has it.
+#: of a pull, its write of what stdout holds, and each Ctrl-C as a handler
+#: has it, wfpy's or Python's own.
 _COMMAND = """
 import faulthandler, fcntl, os, signal, sys, termios, time
 signal.signal(signal.SIGINT, signal.default_int_handler)
@@ -85,19 +85,22 @@ marks, argv = sys.argv[1], sys.argv[2:]
 set_to, handler = signal.signal, signal.getsignal
 
 def noted(by):
-    if not callable(by) or by is signal.default_int_handler:
+    if not callable(by):
         return by
+    whose = "python " if by is signal.default_int_handler else "wfpy "
     def _noted(signum, frame):
         with open(marks + "/ctrl-c", "a") as fp:
-            fp.write("!")
+            fp.write(whose)
         return by(signum, frame)
     _noted.by = by
     return _noted
 
 signal.signal = lambda signum, by: set_to(signum, noted(by))
 signal.getsignal = lambda signum: getattr(handler(signum), "by", handler(signum))
+signal.signal(signal.SIGINT, signal.default_int_handler)
 for bound in ("_UNREAD_S", "_LAST_WRITES_S"):
-    setattr(cli, bound, float(os.environ.get("TEST" + bound, getattr(cli, bound))))
+    if "TEST" + bound in os.environ:
+        setattr(cli, bound, float(os.environ["TEST" + bound]))
 
 def marked(name, call):
     def _marked(*args):
@@ -268,7 +271,6 @@ class _Command:
         while self.proc.poll() is None and not (noted.exists() and noted.stat().st_size > had):
             assert time.monotonic() < deadline, "the Ctrl-C reached no handler"
             time.sleep(0.005)
-        assert noted.exists(), "the first Ctrl-C was Python's own to handle"
 
     def ended_by_sigint(self, seconds: float) -> None:
         """Within *seconds*, its host and download gone too."""
@@ -277,6 +279,8 @@ class _Command:
         except subprocess.TimeoutExpired:
             raise AssertionError(f"still running after {seconds:g} s") from None
         assert code == -signal.SIGINT, (code, self.err.text()[-3000:])
+        handled = self.marks / "ctrl-c"
+        assert not handled.exists() or "python" not in handled.read_text()
         assert _gone_within(self.pids, host_program.PARENT_POLL_S + 10), self.pids
 
     def end(self) -> None:
