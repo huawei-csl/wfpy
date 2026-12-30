@@ -68,7 +68,7 @@ from diffusers.pipelines.stable_audio import StableAudioProjectionModel
 # As diffusers 0.43.0's Wan modules: ftfy imported only where it is
 # installed; ``WanPipeline`` checks it before its use, its image-to-video
 # class does not (``pipeline_wan_i2v.py``'s ``basic_clean``), and fails at
-# its first prompt without it (`_model_host.CLASS_PACKAGES`).
+# its first prompt without it (`driver.CLASS_PACKAGES`).
 _FTFY_BROKEN: Exception | None = None
 try:
     import ftfy

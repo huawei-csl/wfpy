@@ -89,15 +89,28 @@ class Entry:
     def asks_the_load(self) -> bool:
         """Its agents ask what its load refuses before any weight is read (a
         reference, a dtype by part): asked whatever the run may download."""
-        from wfpy._model_host import asks_the_load
-
-        return asks_the_load(self.asks)
+        if not self.asks:
+            return False
+        driver = driver_here()
+        return driver is None or bool(driver.asks_the_load(self.asks))
 
     @property
     def refused_at_load(self) -> bool:
         """Its load would refuse what its agents ask, or its engine does not
         do it (``misfits``): what refuses a run as a missing model does."""
         return bool(self.row.get("refusedAtLoad") or self.row.get("misfits"))
+
+
+def driver_here() -> Any | None:
+    """The driver of diffusers in wfpy's own process, for what it can say
+    without a host; None where it does not load (`_model_host._own_file`): the
+    host is asked then, which says why."""
+    from wfpy import _model_host
+
+    try:
+        return _model_host._driver()
+    except _model_host.HostError:
+        return None
 
 
 @dataclasses.dataclass
@@ -265,7 +278,7 @@ def of_plan(plan: Any, source: str, *, allow_model_download: bool = False) -> Ne
                 entry.asks["dtypeParts"] = dict(table.dtype_parts)
             if medium == "video" and agent_options.get("size"):
                 # A size its model's sides may not take: its configs say
-                # before any weight (`_model_host.wan_size_factor`).
+                # before any weight (`driver.wan_size_factor`).
                 sizes = dict(entry.asks.get("frameSizes") or {})
                 # As the class was made: "1280 x 720" is a size too.
                 width, height = gen._parse_size(agent_options["size"]) or (0, 0)
@@ -273,7 +286,7 @@ def of_plan(plan: Any, source: str, *, allow_model_download: bool = False) -> Ne
                 entry.asks["frameSizes"] = sizes
             if medium == "audio" and agent_options.get("seconds") is not None:
                 # A length the model may not make: its configs say before
-                # any weight (`_model_host.longest_sound`).
+                # any weight (`driver.longest_sound`).
                 lengths = dict(entry.asks.get("seconds") or {})
                 lengths[instance] = float(agent_options["seconds"])
                 entry.asks["seconds"] = lengths
@@ -308,7 +321,7 @@ def of_plan(plan: Any, source: str, *, allow_model_download: bool = False) -> Ne
                     )
                 lora_entry.row["agents"].append(instance)
             # What this agent asks of the model's class: what it makes, from
-            # what (`_model_host._check_class`), whichever host is asked.
+            # what (`driver._check_class`), whichever host is asked.
             asked_of = entry.request if entry.request is not None else entry.folder_request
             tasks = entry.asks.setdefault("tasks", {})
             tasks[instance] = ask.task
@@ -490,7 +503,7 @@ def _said(state: str, reason: str, cached: bool | None = None) -> dict[str, Any]
 
 def lora_on_disk(path: Path, weight_name: Any) -> tuple[str, str]:
     """The state of a LoRA read where it is, as a host would choose its
-    file (``_model_host._lora_in``): the file is found, not read."""
+    file (``driver._lora_in``): the file is found, not read."""
     unread = "its file is found, and read only by a run"
     if path.is_file():
         if path.suffix != ".safetensors":
@@ -582,8 +595,8 @@ def _look_on_the_hub(needed: Needed, *, every: bool = False, asked: bool = True)
     """Each model a run may download asked of the hub's index and configs
     where it is not in the cache (``hubLook``, as ``inspect`` reads them, no
     weight fetched): what its load would refuse is said before the download
-    of gigabytes, for every refusal before the load (`_model_host.
-    refused_before_load`). A model in the cache is read where it is. With
+    of gigabytes, for every refusal before the load
+    (`driver.refused_before_load`). A model in the cache is read where it is. With
     ``every`` (``models needed --sizes``) every model is read; ``models
     needed`` without ``--sizes`` (``asked`` false) asks the hub nothing, and
     says such a model ``refusedUnread`` (`hub_not_asked`)."""
@@ -621,12 +634,10 @@ def look_here(
     """What this process can say without a host: a folder or a file on
     this machine's disk, the files an engine lists, and a model or a LoRA its
     host's library found whole, by the note it left that holds to the disk
-    (`_model_host.noted_ready`, in the cache the host's environment names).
+    (`driver.noted_ready`, in the cache the host's environment names).
     The entries left for their hosts: listed files placed by hand are, since
     reading gigabytes for their hash is the download process's. ``on_entry``
     is told each as it is read."""
-    from wfpy import _model_host
-
     left: list[Entry] = []
     for entry in needed.entries:
         if (
@@ -655,13 +666,17 @@ def look_here(
             row.update(_said(state, reason, state != NOT_HERE))
             if state == "ready" and entry.folder_request is not None:
                 # What its load would refuse, read here where the standard
-                # library can (`_model_host.folder_refusals`), else by its host.
+                # library can (`driver.folder_refusals`), else by its host.
                 if not _refused_here(row, str(path), entry.folder_request):
                     left.append(entry)
             continue
         environ = {**os.environ, **dict(getattr(entry.host, "env", None) or {})}
-        cache = _model_host.hub_cache_of(environ)
-        noted = _model_host.noted_ready(cache, entry.request)
+        driver = driver_here()
+        if driver is None:
+            left.append(entry)
+            continue
+        cache = driver.hub_cache_of(environ)
+        noted = driver.noted_ready(cache, entry.request)
         # Read of every noted model, asked or not: a package a class of it
         # calls unguarded is its host's interpreter's to say (`_refused_here`).
         if noted is not None and _refused_here(
@@ -677,14 +692,14 @@ def _refused_here(
     row: dict[str, Any], folder: str, request: dict[str, Any], runs: list[str] | None = None
 ) -> bool:
     """What a load of ``request`` would refuse, read from ``folder`` here
-    (`_model_host.folder_refusals`), put in ``row``; ``runs``, what the
+    (`driver.folder_refusals`), put in ``row``; ``runs``, what the
     model's note says its class runs; False where it needs
     the library or the host's interpreter (a class that calls a package
-    unguarded, `_model_host.CLASS_PACKAGES`), and the host is to be asked."""
-    from wfpy import _model_host
+    unguarded, `driver.CLASS_PACKAGES`), and the host is to be asked."""
+    from wfpy._model_host import _model_label
 
-    label = _model_host._model_label(request)
-    refused = _model_host.folder_refusals(folder, request, label, runs=runs)
+    driver = driver_here()
+    refused = driver and driver.folder_refusals(folder, request, _model_label(request), runs=runs)
     if refused is None:
         return False
     if refused:
@@ -1056,15 +1071,15 @@ _MAKES = {
 
 def _task_said(facts: dict[str, Any], agent: str | None) -> tuple[str, str, str | None]:
     """Why a model's class does not do what an agent asks of it
-    (`_model_host._check_class`), what to do, and the command that checks
+    (`driver._check_class`), what to do, and the command that checks
     another model: what the model is for first, then the agent."""
-    from wfpy._model_host import HUB_TASKS
+    from wfpy._hub_models import TASKS
 
     case, task = facts.get("case"), str(facts.get("task") or "")
     who = f"'{agent}'" if agent is not None else "the agent"
-    check = f"wfpy models inspect <org/name> --task {task}" if task in HUB_TASKS else None
+    check = f"wfpy models inspect <org/name> --task {task}" if task in TASKS else None
     if case == "makes":
-        wanted, _ = _MAKES[HUB_TASKS[task][1]]
+        wanted, _ = _MAKES["image" if task == "inpainting" else task.rpartition("-")[2]]
         if facts.get("makes") is None:
             return (
                 f"wfpy cannot make {wanted} with this model.",

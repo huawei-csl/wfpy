@@ -39,7 +39,7 @@ from test_failure_lines import (
     _tokenizer,
 )
 from wfpy import _failure_fields, _generation_runtime
-from wfpy import _model_host as driver
+from wfpy import _model_host as host_program
 from wfpy._agent_text import HostText
 from wfpy._failure_fields import MOST_CHARS, fields_of, parts_read
 from wfpy._model_host import HostError, InParts
@@ -50,6 +50,8 @@ from wfpy._model_host_client import (
     ModelHostTimeout,
 )
 from wfpy.connectors import HostTable, LoraTable, ModelTable, Told
+
+driver = host_program._driver()
 
 _no_connectors_of_this_machine = _no_connectors_of_this_machine
 
@@ -313,7 +315,8 @@ def test_what_a_host_lacks_is_in_fields(
     installed: tuple[str, ...], facts: dict[str, Any], reason: str, fix: str,
 ) -> None:  # fmt: skip
     """Each way a host is without a library (``engine-missing``), by its case."""
-    monkeypatch.setattr(driver, "_found", lambda module: module in installed)
+    for asked in (driver, host_program):  # the host's file writes a sound
+        monkeypatch.setattr(asked, "_found", lambda module: module in installed)
     monkeypatch.setitem(sys.modules, "imageio_ffmpeg", None)
     find = driver.importlib.util.find_spec
     monkeypatch.setattr(
@@ -332,8 +335,8 @@ def _through(ask: Callable[[Path], Any], folder: Path) -> tuple[dict[str, Any], 
     model's process, its host, and wfpy, by the lines of the protocol."""
     with pytest.raises(HostError) as raised:
         ask(folder)
-    sent = json.loads(json.dumps(driver._error_said(raised.value)))
-    sent = json.loads(json.dumps(driver._error_of(sent).in_reply()))
+    sent = json.loads(json.dumps(host_program._error_said(raised.value)))
+    sent = json.loads(json.dumps(host_program._error_of(sent).in_reply()))
     exc = ModelHostError(
         sent["code"], sent["message"], lora=sent.get("lora"),
         parts=parts_read(sent.get("parts"), str),
@@ -385,7 +388,7 @@ def test_a_page_to_open_is_a_field_and_a_tokens_variable_is_named_in_what_to_do(
 
 def test_a_variable_that_is_not_set_is_named(tmp_path: Path) -> None:
     def ask(_: Path) -> Any:
-        driver._run_download({"model": "org/m", "tokenEnv": "THE_HUB"}, job, "*.part", "")
+        host_program._run_download({"model": "org/m", "tokenEnv": "THE_HUB"}, job, "*.part", "")
 
     job: Any = SimpleNamespace(host=HOST)
     fields, line = _through(ask, tmp_path)
@@ -477,9 +480,10 @@ def test_the_document_has_each_field_and_each_case() -> None:
     known = {*_failure_fields._WHOLE, "packages", "python", *of_a_model_not_here}
     assert said["more"] == known - {"command"}
     # The cases, as the host writes them.
-    tree = ast.parse(Path(driver.__file__).read_text(encoding="utf-8"))
+    files = [Path(module.__file__) for module in (host_program, driver)]
+    trees = [ast.parse(file.read_text(encoding="utf-8")) for file in files]
     written = {"package"}  # `packages_refused` has it from its facts
-    for node in ast.walk(tree):
+    for node in (node for tree in trees for node in ast.walk(tree)):
         if isinstance(node, ast.Call) and getattr(node.func, "id", "") == "InParts":
             for given in (k.value for k in node.keywords if k.arg == "case"):
                 ends = [given.body, given.orelse] if isinstance(given, ast.IfExp) else [given]
@@ -579,7 +583,8 @@ def test_the_command_that_installs_is_words_of_a_shell(
     python.parent.mkdir()
     python.write_text('#!/bin/sh\nprintf "%s|" "$0" "$@"\n')
     python.chmod(0o755)
-    monkeypatch.setattr(driver, "_found", lambda module: False)
+    for asked in (driver, host_program):
+        monkeypatch.setattr(asked, "_found", lambda module: False)
     monkeypatch.setitem(sys.modules, "imageio_ffmpeg", None)
     find = driver.importlib.util.find_spec
     monkeypatch.setattr(
@@ -817,7 +822,7 @@ def test_no_piece_of_a_secret_is_in_the_line_or_a_field(
     monkeypatch.setenv("MOON_TOKEN", SECRET)
     command = _command(tmp_path, "mine", "x")
     code = tmp_path / "project" / "engines" / "mine" / "engine.py"
-    half = driver.MAX_ERROR_CHARS // 2
+    half = host_program.MAX_ERROR_CHARS // 2
     broken = SECRET[:9] + "\n  " + SECRET[9:]
     said = {
         "over two lines": f"It refused {broken}.",

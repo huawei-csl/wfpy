@@ -25,6 +25,8 @@ import pytest
 from wfpy import _model_host as host_program
 from wfpy import _model_host_client as client
 
+driver = host_program._driver()
+
 MIB = 1024 * 1024
 
 
@@ -279,7 +281,7 @@ def test_out_of_memory_releases_the_model_only_where_its_pipeline_raised_it(
     def generates(on_step: Any) -> None:
         error = OutOfMemoryError("CUDA out of memory")
         if by_the_pipeline:
-            host_program._not_called_again(error)
+            driver._not_called_again(error)
         raise error
 
     bench.engine.generates = generates

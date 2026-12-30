@@ -108,7 +108,7 @@ _PICTURES = ("image", "video")
 
 #: The names ``options["sampler"]`` takes: wfpy's table of samplers, each a
 #: scheduler of diffusers and the configuration it sets
-#: (``_model_host.SAMPLERS``, which holds the same names).
+#: (``driver.SAMPLERS``, which holds the same names).
 SAMPLERS = (
     "euler",
     "euler-a",
@@ -151,13 +151,13 @@ OPTIONS: dict[str, OptionRule] = {
     "variant": OptionRule("str", _LOCAL),
     "sampler": OptionRule("sampler", _LOCAL, media=("image",)),
     # A flow-matching scheduler's shift of its noise schedule, read under
-    # the key its class reads (``_model_host.SHIFTS``); more than 0.
+    # the key its class reads (``driver.SHIFTS``); more than 0.
     "shift": OptionRule("number", _LOCAL, low=0, low_exclusive=True),
     "loras": OptionRule("loras", _LOCAL, media=("image",)),
     "vae_tiling": OptionRule("bool", _LOCAL, media=("video",)),
     # A sound's length in seconds, more than 0; without it, the pipeline's
-    # own (`_model_host._SECONDS_ARGUMENTS`).
-    # at most the longest sound wfpy writes (`_model_host.SOUND_MAX_SECONDS`).
+    # own (`driver._SECONDS_ARGUMENTS`).
+    # at most the longest sound wfpy writes (`driver.SOUND_MAX_SECONDS`).
     "seconds": OptionRule(
         "number", _LOCAL, media=("audio",), low=0, low_exclusive=True, high=600
     ),
@@ -214,7 +214,7 @@ OWNED_ARGUMENTS = {
 #: Why an option is not for a kind, by kind, where the kind alone does not
 #: say it: the decorator's refusal adds it (`_check_options`), and the model
 #: host refuses a video's ``sampler`` and ``loras`` in the same words
-#: (``_model_host._NO_SAMPLER``, ``_model_host._NO_VIDEO_LORA``).
+#: (``driver._NO_SAMPLER``, ``driver._NO_VIDEO_LORA``).
 _ONE_KIND_WHY: dict[str, dict[str, str]] = {"video": {
     "sampler": (
         "a video model takes no sampler of wfpy's table in this version: Wan's, LTX's and "
@@ -1583,7 +1583,7 @@ def load_forms(medium: str, input_ports: dict[str, Any], options: dict[str, Any]
     """The forms an agent asks of its model beyond its own class's: the
     image-to-video form for a video agent that gives a reference, which the
     host refuses before any weight is read where the model cannot take one
-    (`_model_host._reference_refused`)."""
+    (`driver._reference_refused`)."""
     if medium == "video" and "reference" in image_roles(input_ports, options).values():
         return ["image-to-video"]
     return []
@@ -2499,9 +2499,12 @@ def invoke_generation(
             # Once a run for each agent: every firing would say the same.
             said_once = getattr(generations, "said_once", None)
             if said_once is None or ("soundDropped", instance) not in said_once:
-                from wfpy._model_host import _sound_dropped
+                from wfpy._models_needed import driver_here
 
-                words = _sound_dropped(str(dropped.get("pipeline")), f"{instance}'s")
+                # The file is made: words that are not here lose none of it.
+                words = "a video agent keeps only the picture, so its .mp4 has no sound."
+                if (driver := driver_here()) is not None:
+                    words = driver._sound_dropped(str(dropped.get("pipeline")), f"{instance}'s")
                 say(f"[wfpy][agent] {instance}: {words}")
                 if said_once is not None:
                     said_once.add(("soundDropped", instance))
