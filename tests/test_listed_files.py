@@ -1102,7 +1102,7 @@ def test_a_cache_that_is_not_there_is_said_as_that(
     (tmp_path / "disk").mkdir()
     with shut(tmp_path / "disk"):
         assert _missing(model) == f"the folder {model.cache} is not there: {missing}"
-        assert model.shut_said() == (
+        assert " ".join(model.shut_said()) == (
             f"The folder {model.cache} is not there and wfpy cannot make it, so it cannot "
             "download the files. If the folder is on another disk, connect that disk. Or set "
             "WFPY_MODEL_CACHE to a folder you can write in."
@@ -1115,7 +1115,7 @@ def test_a_cache_that_is_not_there_is_said_as_that(
     ):
         put()
         assert _missing(model) == f"the folder {said} is not there: {missing}"
-        assert model.looks_shut() and model.shut_said() == (
+        assert model.looks_shut() and " ".join(model.shut_said()) == (
             f"The folder {said} is not there and wfpy cannot make it, so it cannot download the "
             "files. If the folder is on another disk, connect that disk. Or set WFPY_MODEL_CACHE "
             "to a folder you can write in."
@@ -1155,7 +1155,7 @@ def test_what_the_person_may_not_open_is_said_as_that(
             )
         else:
             assert said == f"you may not open the folder {at}, so wfpy cannot see the model's files"
-        assert model.shut_said() == (
+        assert " ".join(model.shut_said()) == (
             f"You may not open {at}, so wfpy cannot download the files there. Ask whoever owns it "
             "to let you read it, or set WFPY_MODEL_CACHE to another folder."
         )

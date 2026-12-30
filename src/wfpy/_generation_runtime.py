@@ -1705,10 +1705,14 @@ def fetch_fault(table: ModelTable, env: Any) -> list[str]:
 
     offline = no_network_said({**os.environ, **dict(env)})
     # The engine says the server of its files, not its host (`token_fault`).
-    fault = token_fault(table, None) or ([offline] if offline else [])
-    if not fault and (store := _store_of(table, env)).looks_shut():
-        fault = [store.shut_said()]
-    return fault
+    return token_fault(table, None) or ([offline] if offline else _shut_fault(table, env))
+
+
+def _shut_fault(table: ModelTable, env: Any) -> list[str]:
+    """The same of a cache that cannot be written, or is not there: why, and
+    what to do."""
+    store = _store_of(table, env)
+    return [*store.shut_said()] if store.looks_shut() else []
 
 
 def token_fault(table: ModelTable | LoraTable, host: Any) -> list[str]:
@@ -3226,9 +3230,10 @@ def _home_path(path: Path) -> str:
         return str(path)
 
 
-def _no_token_sent(exc: Exception, what: str, fault: list[str]) -> InParts:
-    """A model or a LoRA whose token this run may send to no one: why, then
-    the settings that let it (`token_fault`)."""
+def _not_fetched(exc: Exception, what: str, fault: list[str]) -> InParts:
+    """A model or a LoRA that wfpy fetches for no run, whatever allows it: why,
+    then what lets it, for a token that may be sent to no one (`token_fault`)
+    or a cache that cannot be written (`_shut_fault`)."""
     from wfpy._model_host import InParts
 
     why, *ways = fault
@@ -3262,9 +3267,9 @@ def _not_cached(
 
     listed = bool(listed_files(table))
     store = {"store": "listed-files" if listed else "hub"}
-    fault = token_fault(table, host)
+    fault = token_fault(table, host) or (_shut_fault(table, host.env) if listed else [])
     if fault:
-        return _no_token_sent(exc, f"model '{table.name}'", fault), store
+        return _not_fetched(exc, f"model '{table.name}'", fault), store
     at = f" at {str(revision)[:7]}" if revision else ""
     # The name resolves as the agent's model= does: the table, or the hub id.
     command = shlex.join(pull_argv("", model=table, revision=revision))
@@ -3296,7 +3301,7 @@ def _lora_not_cached(
     table = connectors.load_loras(source).get(name)
     fault = token_fault(table, host) if table is not None else []
     if fault:
-        return _no_token_sent(exc, f"LoRA '{name}'", fault), {"store": "hub"}
+        return _not_fetched(exc, f"LoRA '{name}'", fault), {"store": "hub"}
     key = name if _BARE_KEY.fullmatch(name) else json.dumps(name)
     file = _home_path(connectors.user_file())
     allow = (

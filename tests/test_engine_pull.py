@@ -31,6 +31,7 @@ import wfpy
 from test_agent_firing_events import events as events
 from test_engine_door import _FLOW, CODE, DATA, _engine, _log, _run, _wfpy
 from test_engine_door import _no_connectors_of_this_machine as _no_connectors_of_this_machine
+from test_failure_fields import held_to_its_line
 from test_generation_progress import _of, _on_a_screen, _stages
 from test_listed_files import (
     HTML,
@@ -1505,8 +1506,10 @@ def test_no_command_that_would_fail_is_suggested(
     }[why]
     lines = said.splitlines()
     assert status == 1 and f"for hum: not in the cache: {reason}" in lines[0], said
-    assert f"    {fix}" in lines and lines[-1] == "a run is refused before it starts: see above"
-    assert f"not in the cache: {reason}" in listed and fix in listed
+    assert lines[-1] == "a run is refused before it starts: see above"
+    assert f"not in the cache: {reason}" in listed
+    # Why, and what to do, a line each.
+    assert all(fix in " ".join(text.split()) for text in (said, listed)), said + listed
     assert "models pull" not in said + listed and "--discard" not in said + listed
     assert ("the download did not finish" in said) == (why == "a-part-is-kept")
 
@@ -1570,32 +1573,35 @@ def test_nothing_is_downloaded_into_a_cache_that_cannot_be_written(
         (project.cache / "files" / sha(VOICE)).unlink()
     project.tables("[models.hum]", "download = true", file=project.user)
     files = project.cache / "files"
-    fix = (
-        f"wfpy cannot write in {files}, where it keeps such files, so it cannot download them. "
+    fix = [
+        f"wfpy cannot write in {files}, where it keeps such files, so it cannot download them.",
         "Ask whoever owns that folder to put the files there, or set WFPY_MODEL_CACHE to another "
-        "folder."
-    )
+        "folder.",
+    ]
     with shut(project.cache):
         status, said = _wfpy(capfd, "models", "needed", "flow.py", "--json")
         found, end = json.JSONDecoder().raw_decode(said)
         (row,) = found["needed"]
-        assert (status, row["state"], row["fix"], row["pull"]) == (1, "not-cached", [fix], None)
+        assert (status, row["state"], row["fix"], row["pull"]) == (1, "not-cached", fix, None)
         assert not row["mayDownload"]["allowed"] and not found["startsRun"]
         checked = said[end:].count(f"keeps its notes in {tmp_path / 'home'}")
         assert checked == (1 if left == "another" else 0)
         said = _wfpy(capfd, "models", "list", "--check", "--json")[1]
         (listed,) = json.loads(said)["models"]
-        assert (listed["reason"], listed["fix"]) == (row["reason"], [fix])
+        assert (listed["reason"], listed["fix"]) == (row["reason"], fix)
         for granted in (False, True):
             with pytest.raises(ModelsMissing) as refused:
                 _run(project.folder, tmp_path / "runs", allow_model_download=granted)
             lines = str(refused.value).splitlines()
             assert lines[2:] == [
-                f"    Detail: {row['reason']}.", f"    {fix}", "  Then start the run again."
-            ]  # fmt: skip
+                f"    Detail: {row['reason']}.",
+                *(f"    {line}" for line in fix),
+                "  Then start the run again.",
+            ]
         status, said = _wfpy(capfd, "models", "pull", "hum")
         assert (status, said) == (
-            1, f"Error: the model 'hum' is not on this machine: {row['reason']}\n  {fix}\n"
+            1, f"Error: the model 'hum' is not on this machine: {row['reason']}\n"
+            f"  {fix[0]}\n  {fix[1]}\n",
         )  # fmt: skip
         if left == "another":
             # The pull is the first to read it: no second look before it stops.
@@ -1606,7 +1612,7 @@ def test_nothing_is_downloaded_into_a_cache_that_cannot_be_written(
             read = [line["bytesChecked"] for line in lines if line["event"] == "progress"]
             assert max(read) == TOTAL and all(line["checkOnly"] for line in lines[1:-1])
             assert (status, lines[-1]["code"]) == (1, "download-failed")
-            assert lines[-1]["message"] == f"hum: {fix} Detail: Permission denied."
+            assert lines[-1]["message"] == f"hum: {fix[0]} {fix[1]} Detail: Permission denied."
     assert not project.server.asked and not (tmp_path / "runs").exists()
 
 
@@ -1964,6 +1970,69 @@ def test_a_firing_that_may_not_download_says_the_ways(project: Project, tmp_path
         "2 of its 2 files are missing (net.bin, voice/v.bin), 3 MB"
     )
     assert not project.server.asked
+
+
+@not_root
+@pytest.mark.parametrize("why", ["not-there", "not-there-to-download-into", "no-place"])
+def test_a_firing_a_store_stops_says_why_and_what_to_do_in_fields(
+    project: Project,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    no_home: None,
+    temporary: Path,
+    why: str,
+) -> None:
+    """In the run's record as in its line, each part apart; and no command that
+    would fail is in either."""
+    disk = tmp_path / "disk"
+    disk.mkdir()
+    if why == "no-place":
+        monkeypatch.setattr(lf, "temporary_folders", lambda _, name: [str(temporary / name)])
+        project.place()
+        project.cache.rename(disk / "models")
+    monkeypatch.setenv(lf.CACHE_ENV, str(disk / "models"))
+    may = why == "not-there-to-download-into"
+    with shut(disk), shut(temporary), pytest.raises(ModelHostError) as err:
+        _run(project.folder, tmp_path / "runs", allow_missing_models=True, allow_model_download=may)
+    fields, line = fields_of(err.value), str(err.value)
+    absent = f"The folder {disk / 'models'} is not there and wfpy cannot make it, so it cannot "
+    absent += "download the files."
+    mend = "If the folder is on another disk, connect that disk. Or set WFPY_MODEL_CACHE to a "
+    mend += "folder you can write in."
+    missing = "2 of its 2 files are missing (net.bin, voice/v.bin), 3 MB"
+    code, reason, fix, detail = {
+        "not-there": (
+            "not-cached",
+            "the model 'hum' is not on this machine: the folder "
+            f"{disk / 'models'} is not there: {missing}\n{absent}",
+            mend,
+            None,
+        ),
+        "not-there-to-download-into": ("download-failed", absent, mend, "Permission denied"),
+        "no-place": (
+            "failed",
+            lf.NO_PLACE,
+            "Set TMPDIR to a folder you can write in, then try again.",
+            fields.get("detail"),
+        ),
+    }[why]
+    assert (fields["code"], fields["reason"], fields["fix"], fields.get("detail")) == (
+        code, reason, fix, detail
+    )  # fmt: skip
+    assert why != "no-place" or str(detail).endswith(f"; {temporary}: Permission denied")
+    assert (fields["engine"], fields["host"], fields["model"]["name"]) == (
+        "tones",
+        "default",
+        "hum",
+    )
+    assert "pull" not in fields and "models pull" not in line and not project.server.asked
+    held_to_its_line(fields, line)
+    (record,) = (tmp_path / "runs").rglob("run.wf-run.json")
+    error = json.loads(record.read_text(encoding="utf-8"))["error"]
+    (firing,) = error["firingsFailedOrStopped"]
+    assert (error["message"], firing["error"]) == (line, line.splitlines()[0])
+    for said in (error, firing):
+        assert {name: said.get(name) for name in fields} == fields
 
 
 @pytest.mark.parametrize("answer", ["a-page", "refused"])

@@ -198,13 +198,23 @@ class Refused(Exception):
     """What could not be done, in words for a person. ``code`` is one of the
     host's ``ERROR_CODES``, so that the host says it as it is. ``facts`` are
     what an editor reads beside the words: of a file a server did not give,
-    its name (``file``) and the address the engine lists (``address``)."""
+    its name (``file``) and the address the engine lists (``address``); of what
+    a person can mend, the words themselves in their parts (`_refused`)."""
 
     def __init__(self, code: str, message: str, **facts: str) -> None:
         super().__init__(message)
         self.code = code
         self.message = message
         self.facts = facts
+
+
+def _refused(code: str, reason: str, fix: str, detail: str = "") -> Refused:
+    """One whose words are what is wrong, what to do and the technical facts:
+    said one after the other, and each in its field."""
+    parts = {"reason": reason, "fix": fix, **({"detail": detail} if detail else {})}
+    return Refused(
+        code, f"{reason} {fix}" + (f" Detail: {detail}." if detail else ""), **parts
+    )
 
 
 class Cancelled(Exception):
@@ -674,24 +684,28 @@ class Listed:
             return f"{self.cache} (a link to {os.path.realpath(self.cache)})"
         return self.cache
 
-    def shut_said(self) -> str:
-        """What wfpy says of files to fetch into such a cache."""
+    def shut_said(self) -> tuple[str, str]:
+        """What wfpy says of files to fetch into such a cache: why it does not,
+        and what to do."""
         closed = self._closed()
         if closed:
             return (
-                f"You may not open {closed}, so wfpy cannot download the files there. Ask whoever "
-                f"owns it to let you read it, or set {CACHE_ENV} to another folder."
+                f"You may not open {closed}, so wfpy cannot download the files there.",
+                "Ask whoever owns it to let you read it, or set "
+                f"{CACHE_ENV} to another folder.",
             )
         if self._is_absent():
             return (
                 f"The folder {self._cache_said()} is not there and wfpy cannot make it, so it "
-                "cannot download the files. If the folder is on another disk, connect that disk. "
-                f"Or set {CACHE_ENV} to a folder you can write in."
+                "cannot download the files.",
+                "If the folder is on another disk, connect that disk. Or set "
+                f"{CACHE_ENV} to a folder you can write in.",
             )
         return (
-            f"wfpy cannot write in {self._files}, where it keeps such files, so it cannot download "
-            "them. Ask whoever owns that folder to put the files there, or set "
-            f"{CACHE_ENV} to another folder."
+            f"wfpy cannot write in {self._files}, where it keeps such files, so it cannot "
+            "download them.",
+            "Ask whoever owns that folder to put the files there, or set "
+            f"{CACHE_ENV} to another folder.",
         )
 
     # The model's folder
@@ -743,7 +757,7 @@ class Listed:
                 return place._made(run)
             except (OSError, NotImplementedError) as exc:
                 tried.append(f"{place._said()}: {_why(exc)}")
-        raise Refused("failed", f"{NO_PLACE} {NO_PLACE_FIX} Detail: {'; '.join(tried)}.")
+        raise _refused("failed", NO_PLACE, NO_PLACE_FIX, "; ".join(tried))
 
     def no_place(self) -> str:
         """Why no run could load the model once its files are here: the places
@@ -789,7 +803,8 @@ class Listed:
         for file in self._once:
             state = self._state(file)
             if state == "unchecked":  # touched since the look that said it is here
-                raise Refused("failed", f"The file {file.name!r} is not checked yet. Try again.")
+                reason = f"The file {file.name!r} is not checked yet."
+                raise _refused("failed", reason, "Try again.")
             if state != "here":
                 raise Refused("not-cached", f"The file {file.name!r} is not on this machine yet.")
         parent, name = os.path.split(self.folder)
@@ -1014,7 +1029,7 @@ class Listed:
         """Refused before the first byte where the disk cannot take them."""
         why = self.cannot_write()
         if why:
-            raise Refused("download-failed", f"{self.shut_said()} Detail: {why}.")
+            raise _refused("download-failed", *self.shut_said(), why)
         with _disk(self._files):
             free = shutil.disk_usage(self._files).free
         left = sum(file.size - self._kept(file) for file in missing)

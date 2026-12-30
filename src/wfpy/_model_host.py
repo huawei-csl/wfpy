@@ -11407,16 +11407,17 @@ def _remove_links() -> None:
         shutil.rmtree(folder, ignore_errors=True)
 
 
-def _not_confirmed(found: dict[str, Any], cache: str) -> str:
+def _not_confirmed(found: dict[str, Any], cache: str) -> InParts:
     """What is said of files that were read `CHECKS_AT_MOST` times and have no
     note that fits them all the same."""
     names = [str(name) for name in found["unchecked"]]
-    return (
-        f"wfpy could not confirm {len(names)} of its {found['filesTotal']} files "
-        f"({', '.join(names[:3])}). It checked them {CHECKS_AT_MOST} times, and each time the "
-        f"result was lost, or the file was touched after. Try again when no other program is "
-        f"working in {cache}"
-    )
+    return InParts(
+        ("reason", f"wfpy could not confirm {len(names)} of its {found['filesTotal']} files "
+         f"({', '.join(names[:3])}). It checked them {CHECKS_AT_MOST} times, and each time the "
+         "result was lost, or the file was touched after."),
+        ("", " "),
+        ("fix", f"Try again when no other program is working in {cache}"),
+    )  # fmt: skip
 
 
 def listed_missing(found: dict[str, Any]) -> str:
