@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import Any
 
 from . import _child_group, _run_folder
+from ._file_names import output_file
 from ._run_artifacts import _record_edge_token
 from ._stdio_runtime import say
 from .core import TaskMeta
@@ -133,7 +134,7 @@ def _step_streamblocks_instance(
     output_values: dict[str, str] = {}
     for port_name, port_desc in meta.output_ports.items():
         ext = getattr(port_desc, "ext", "") or ""
-        target = out_dir / f"{actor.name}__{port_name}__{actor.fire_count}{ext}"
+        target = output_file(out_dir, actor.name, port_name, actor.fire_count, ext)
         output_values[port_name] = str(target)
 
     flags: dict[str, str] = dict(annotation.get("flags") or {})

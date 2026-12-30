@@ -143,6 +143,23 @@ def test_a_sink_whose_input_is_named_as_an_output_drops_no_token(tmp_path: Path)
     assert caught == []
 
 
+def test_an_input_named_as_an_output_is_no_source_of_an_inferred_action(tmp_path: Path) -> None:
+    """A connection from it would carry nothing, so `connect` refuses it."""
+    ports = ['Report = Port[str](direction="in")', 'Text = Port[str](direction="out")']
+    path = _task(tmp_path, ports, "Report", "Text")
+    before = path.read_text(encoding="utf-8")
+    ends = {
+        "from_port": {"type": "actor", "actor": "up", "port": "Report"},
+        "to_port": {"type": "workflow", "name": "Also"},
+    }
+    for op in ("checkConnection", "connect"):
+        request = {"file": str(path), "op": f"wfpy.{op}", "args": {"workflow": "flow", **ends}}
+        answer = _handle_request(request)
+        code = (answer.diagnostic or {}).get("code")
+        assert (answer.status, code) == ("error", "invalid_source_direction")
+    assert path.read_text(encoding="utf-8") == before
+
+
 CLASS = """
 from wfpy import File, Port, workflow
 

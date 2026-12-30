@@ -37,6 +37,7 @@ from __future__ import annotations
 import ast
 import builtins
 import sys
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -47,6 +48,10 @@ from wfpy._project_index import Definition, External, ProjectIndex, _past_aliase
 CODE = "block_not_read"
 TYPE_NOT_READ = "type_not_read"
 END_NOT_READ = "end_not_read"
+# An end that a run refuses whatever it holds then: a node, or no port at all
+# (the first is the code of `partial`, which replays the body).
+NODE_NOT_PORT = "node_not_port"
+NOT_A_PORT = "not_a_port"
 # What a call may write when what it is bound to is not known.
 _UNKNOWN = "unknown"
 
@@ -218,6 +223,102 @@ class Reader:
             return None, self._why_unknown(dotted)
         return False, None
 
+    def refused_end(
+        self,
+        role: str,
+        text: str,
+        ref: str | None,
+        held_by: set[str],
+        current: set[str],
+        lines: list[int],
+    ) -> tuple[str, str] | None:
+        """The code and the words of a run's refusal of an end of a
+        `connect()`, its `source` or its `target`, that is no port whatever
+        the run does; None where only a run can say.
+
+        `text` is the end as written; `ref` what makes the node it holds,
+        `held_by` every name that has held that node and `current` those that
+        do; `lines` a line of each function whose names they are, the one
+        with the `connect()` first."""
+        from wfpy._action_keys import _static_actions, _told_whole
+        from wfpy._agent_source import wfpy_name
+        from wfpy._project_index import declared_as, declared_ports, reads_every_port
+        from wfpy.graph import no_port_message, node_not_port_message
+
+        tree = self.index.tree(self.file)
+        if tree is None:
+            return None
+        functions = [_function_at(tree, line) for line in lines]
+        if not functions or None in functions:
+            return None
+        frames = [function for function in functions if function is not None]
+        if not all(_every_run_comes_to(frame, line) for frame, line in zip(frames, lines)):
+            return None
+        # `connect` is wfpy's: the file may have one that takes nodes.
+        if wfpy_name(tree, ast.Name("connect", ast.Load())) != "connect" or any(
+            _times_bound(frame, "connect") for frame in frames
+        ):
+            return None
+        written_out = _no_port_written_out(role, text)
+        if written_out is not None:
+            return NOT_A_PORT, written_out
+        # A name bound once holds what the reading says wherever it is read.
+        # A node's type given for a node (`connect(Up, b.In)`) is no local's.
+        a_type = ref is None and text.isidentifier()
+        ref = text if a_type else ref
+        if ref is None or any(
+            _times_bound(frame, name) > (0 if a_type else 1)
+            for frame in frames
+            for name in held_by | current
+        ):
+            return None
+        made_of = ref.split("(")[0].split(".")[0].strip()
+        if any(_times_bound(frame, made_of) for frame in frames):
+            return None
+        if ref in ("loop", "if_"):
+            if a_type or wfpy_name(tree, ast.Name(ref, ast.Load())) != ref:
+                return None
+        else:
+            found = declared_as(self.index, self.file, ref)
+            if found is None:
+                return None
+            node = self.index.definition_node(found[1])
+            made_of = found[1].name
+            if isinstance(node, ast.ClassDef):
+                read = _static_actions(self.index, found[1])
+                if read is None or not reads_every_port(self.index, self.file, ref):
+                    return None
+                if not all(
+                    (of_file := self.index.tree(file)) is not None and _told_whole(of_file, klass)
+                    for file, klass in read[0]
+                ):
+                    return None
+            else:
+                of_file = self.index.tree(found[1].file)
+                decorators = getattr(node, "decorator_list", None)
+                if of_file is None or not decorators:
+                    return None
+                if any(wfpy_name(of_file, decorator) is None for decorator in decorators):
+                    return None
+            if a_type:
+                kind = "type" if isinstance(node, ast.ClassDef) else "function"
+                return NOT_A_PORT, no_port_message(role, kind, text)
+        side = "out" if role == "source" else "in"
+        ports = [
+            str(port["attr"])
+            for port in declared_ports(self.index, self.file, ref) or []
+            if port["direction"] == side
+        ]
+        # The run names the node by the first local that holds it, one of an
+        # underscore apart, else by what makes it.
+        named = sorted(
+            (name for name in current if not name.startswith("_")),
+            key=lambda name: _first_place(frames[0], name),
+        )
+        return NODE_NOT_PORT, node_not_port_message(
+            role, named[0] if named else made_of, ports
+        )
+
     def _why_unknown(self, dotted: str) -> str:
         head = dotted.partition(".")[0]
         bound = _past_aliases(self.index, self.index.binding(self.file, head, runtime=True))
@@ -353,6 +454,128 @@ class Reader:
         return frozenset(writes)
 
 
+def _times_bound(function: ast.AST, name: str) -> int:
+    """How often ``function`` binds ``name``, in any block of it and in any
+    function in it: a value it is given, a parameter, an import, a `del`."""
+    times = 0
+    for part in ast.walk(function):
+        if isinstance(part, ast.Name):
+            times += part.id == name and not isinstance(part.ctx, ast.Load)
+        elif isinstance(part, ast.arg):
+            times += part.arg == name
+        elif isinstance(part, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            times += part.name == name and part is not function
+        elif isinstance(part, ast.alias):
+            times += (part.asname or part.name.partition(".")[0]) == name
+        elif isinstance(part, (ast.Global, ast.Nonlocal)):
+            times += name in part.names
+        else:
+            # `except E as name`, `case Up() as name`, `case {**name}`.
+            times += name in (getattr(part, "name", None), getattr(part, "rest", None))
+    return times
+
+
+def _first_place(function: ast.AST, name: str) -> tuple[int, int]:
+    """Where ``function`` first says ``name``."""
+    places = [
+        (part.lineno, part.col_offset)
+        for part in ast.walk(function)
+        if (isinstance(part, ast.Name) and part.id == name)
+        or (isinstance(part, ast.arg) and part.arg == name)
+    ]
+    return min(places, default=(0, 0))
+
+
+def _own_parts(function: ast.AST) -> Iterator[ast.AST]:
+    """The parts of ``function``, without those of a function in it."""
+    todo = list(ast.iter_child_nodes(function))
+    while todo:
+        part = todo.pop()
+        yield part
+        if not isinstance(part, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+            todo.extend(ast.iter_child_nodes(part))
+
+
+def _every_run_comes_to(function: ast.AST, line: int) -> bool:
+    """Whether a run of ``function`` comes to its statement at ``line``, one
+    of its own block or of an `if_`'s or a `loop`'s, and is refused if that
+    raises: no `return` before it, and no other `with`, which may take the
+    error (`with suppress(TypeError):`)."""
+    made = {
+        target.id
+        for part in _own_parts(function)
+        if isinstance(part, ast.Assign) and _makes_construct(part.value)
+        for target in part.targets
+        if isinstance(target, ast.Name) and _times_bound(function, target.id) == 1
+    }
+    for part in _own_parts(function):
+        if isinstance(part, ast.Return) and part.lineno < line:
+            return False
+        if isinstance(part, (ast.With, ast.AsyncWith)) and (
+            part.lineno <= line <= (part.end_lineno or part.lineno)
+        ):
+            for item in part.items:
+                entered: ast.expr = item.context_expr
+                if isinstance(entered, ast.Attribute):  # `with i.then:`
+                    entered = entered.value
+                if not (
+                    _makes_construct(entered)
+                    or (isinstance(entered, ast.Name) and entered.id in made)
+                ):
+                    return False
+    return True
+
+
+def _makes_construct(value: ast.expr) -> bool:
+    return (
+        isinstance(value, ast.Call)
+        and isinstance(value.func, ast.Name)
+        and value.func.id in ("if_", "loop")
+    )
+
+
+#: The type a run says of a value written out, where the text is not a value's.
+_WRITTEN_OUT = {
+    ast.List: "list",
+    ast.ListComp: "list",
+    ast.Tuple: "tuple",
+    ast.Dict: "dict",
+    ast.DictComp: "dict",
+    ast.Set: "set",
+    ast.SetComp: "set",
+    ast.GeneratorExp: "generator",
+    ast.Lambda: "function",
+}
+
+
+def _no_port_written_out(role: str, text: str) -> str | None:
+    """What a run says of an end written out as a value that is no string."""
+    from wfpy.graph import no_port_message
+
+    try:
+        end = ast.parse(text.strip(), mode="eval").body
+    except (SyntaxError, ValueError):
+        return None
+    try:
+        value = ast.literal_eval(end)
+    except (ValueError, TypeError, SyntaxError, MemoryError, RecursionError):
+        kind = _WRITTEN_OUT.get(type(end))
+        return no_port_message(role, kind, text) if kind is not None else None
+    if isinstance(value, str):
+        return None
+    return no_port_message(role, type(value).__name__, repr(value))
+
+
+def _function_at(tree: ast.Module, line: int) -> ast.AST | None:
+    """The innermost function of ``tree`` that ``line`` is in."""
+    found: ast.AST | None = None
+    for part in ast.walk(tree):
+        if isinstance(part, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            if part.lineno <= line <= (part.end_lineno or part.lineno):
+                found = part
+    return found
+
+
 def _joined(words: list[str]) -> str:
     return words[0] if len(words) == 1 else ", ".join(words[:-1]) + " and " + words[-1]
 
@@ -391,6 +614,16 @@ def end_entry(file_path: str, texts: list[str], line: int | None) -> dict[str, A
         "severity": "warning",
         "code": END_NOT_READ,
         "message": f"The connection{at} is not drawn: {_which_port(texts)}",
+        "location": {"file": file_path, "line": line},
+    }
+
+
+def refused_entry(file_path: str, code: str, message: str, line: int | None) -> dict[str, Any]:
+    """A run's refusal of an end, of the graph (in its `errors`)."""
+    return {
+        "severity": "error",
+        "code": code,
+        "message": message,
         "location": {"file": file_path, "line": line},
     }
 

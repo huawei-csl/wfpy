@@ -4,16 +4,17 @@ The runtime's graph, the drawing of a file that does not import
 (`_static_plan`) and the sidecar's `exportGraph` join the same ports, whatever
 way Python has to write an end; what only a run can say is not drawn, and the
 graph says so. An edit takes an end by what a diagram shows, by its id or as an
-expression, and by the side it is asked for. An action of a node names a port
-of the node's class, or the workflow is refused.
+expression, and by the side it is asked for. An action with a key that names no
+port of its node's class is warned of, by a run and by the graph, and stops
+nothing.
 """
 
 from __future__ import annotations
 
+import subprocess
+import sys
 import textwrap
 import warnings
-from contextlib import redirect_stderr
-from io import StringIO
 from pathlib import Path
 from typing import Any
 
@@ -23,7 +24,7 @@ import pytest
 from wfpy import run
 from wfpy._graph_export import export_graph_json
 from wfpy._static_plan import static_graph_document
-from wfpy.cli import _find_workflows, _load_module, main
+from wfpy.cli import _find_workflows, _load_module
 from wfpy.partial import build_partial_graph
 from wfpy.rewrite import RewriteEngine, RewriteError
 from wfpy.runner import _build_workflow_graph
@@ -367,6 +368,184 @@ def test_an_end_only_a_run_can_say_is_not_drawn_and_said(
         } == {name: [f"The connection of this node at line {at} {why}"] for name in nodes}
 
 
+NO_PORT = """
+import contextlib
+
+from wfpy import if_, loop
+
+
+@task
+class Sink:
+    class Ports:
+        In = Port[str](direction="in")
+
+    @action(consumes={"In": 1})
+    def go(self, x: str) -> None:
+        pass
+
+
+@task
+class Heir(Up):
+    pass
+
+
+@workflow(inputs={"X": str}, outputs={"Y": str})
+def kid():
+    k = Up()
+    connect("X", k.In)
+    connect(k.Out, "Y")
+
+
+def its_input(kind):
+    return lambda: kind().In
+
+
+@its_input
+@task
+class Odd(Up):
+    pass
+
+
+def wire(x):
+    connect("Go", x)
+
+
+def later(x):
+    x = x.In
+    connect("Go", x)
+
+
+def maybe(x, stop):
+    if stop:
+        return
+    connect("Go", x)
+
+
+@workflow(inputs={"Go": str}, outputs={"R": str})
+def flow():
+    a = Up()
+    b = Up()
+    many = [1]
+    LINE
+    connect("Go", b.In)
+    connect(b.Out, "R")
+"""
+
+
+def _refused_by_a_run(path: str) -> str | None:
+    with pytest.raises(TypeError) as raised:
+        _runtime(path)
+    return str(raised.value)
+
+
+@pytest.mark.parametrize(
+    ("line", "node"),
+    [
+        ('connect("Go", a)', "a"),
+        ('connect(a, "R")', "a"),
+        ("connect(a, b)", "a"),
+        ("connect(a.Out, b)", "b"),
+        ('connect(target=a, source="Go")', "a"),
+        ('other = a; connect("Go", other)', "a"),
+        ('connect("Go", other := a)', "a"),
+        ('_hidden = Up(); connect("Go", _hidden)', "_hidden"),
+        ('s = Sink(); connect(s, "R")', "s"),
+        ('h = Heir(); connect(h, "R")', "h"),
+        ('k = kid(); connect("Go", k)', "k"),
+        ('connect("Go", Up())', None),
+        ('connect("Go", kid())', None),
+        ("wire(a)", "a"),
+        ('turns = loop([1]); connect("Go", turns)', "turns"),
+        ('asked = if_("Go"); connect(asked, "R")', "asked"),
+        ('with loop([1]):\n        connect("Go", a)', "a"),
+        ('asked = if_("Go")\n    with asked.then:\n        connect("Go", a)', "a"),
+        ('connect("Go", 3)', None),
+        ("connect(None, a.In)", None),
+        ('connect(b"Go", a.In)', None),
+    ],
+)
+def test_an_end_that_is_no_port_is_said_as_a_run_refuses_it(
+    tmp_path: Path, line: str, node: str | None
+) -> None:
+    path = _file(tmp_path, NAMED + NO_PORT.replace("LINE", line))
+    refusal = _refused_by_a_run(path)
+    of_a_node = "is the node" in str(refusal)
+
+    graph = _sidecar(path)
+    (said,) = graph["errors"]
+    assert graph["partial"] is True
+    assert (said["severity"], said["message"]) == ("error", refusal)
+    assert said["code"] == ("node_not_port" if of_a_node else "not_a_port")
+    wrong = "x)" if line == "wire(a)" else line.rpartition("\n")[2].strip()
+    assert (
+        wrong in Path(path).read_text(encoding="utf-8").splitlines()[said["location"]["line"] - 1]
+    )
+    flagged = {
+        n["id"]: n["metadata"]["errorMessage"]
+        for n in graph["nodes"]
+        if (n.get("metadata") or {}).get("isErrored")
+    }
+    # A run gives a node held by no public name its class's, numbered.
+    node = "up_2" if node == "_hidden" else node
+    assert flagged == ({node: refusal} if node else {})
+    assert [e["message"] for e in _static(path)["errors"]][1:] == [refusal]
+
+
+@pytest.mark.parametrize(
+    ("line", "text"),
+    [
+        ('connect("Go", Up)', "type: Up"),
+        ('connect("Go", kid)', "function: kid"),
+        ('connect("Go", [a.In])', "list: [a.In]"),
+        ('connect("Go", (a.In, b.In))', "tuple: (a.In, b.In)"),
+        ('connect("Go", lambda: a.In)', "function: lambda: a.In"),
+    ],
+)
+def test_an_end_that_is_no_port_is_said_by_its_text(tmp_path: Path, line: str, text: str) -> None:
+    """Where the run shows the value it holds."""
+    path = _file(tmp_path, NAMED + NO_PORT.replace("LINE", line))
+    says = "connect() target must be a port (node.Port) or a workflow port name, not "
+    assert str(_refused_by_a_run(path)).startswith(says + text.partition(" ")[0])
+    assert [e["message"] for e in _sidecar(path)["errors"]] == [says + text]
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        'a = a.In; connect("Go", a)',
+        'if many: a = a.In\n    connect("Go", a)',
+        'for a in [a.In]: pass\n    connect("Go", a)',
+        'if many: a = a.In\n    other = a; connect("Go", other)',
+        'odd = Odd(); connect("Go", odd)',
+        'connect("Go", Odd())',
+        "later(a)",
+        "maybe(a, many)",
+        'if many: return\n    connect("Go", a)',
+        'with contextlib.suppress(TypeError):\n        connect("Go", a)',
+        'def connect(x, y): pass\n    connect("Go", a)',
+        'connect("Go", a.In if many else b.In)',
+    ],
+)
+def test_no_end_a_run_takes_is_said_to_be_refused(tmp_path: Path, line: str) -> None:
+    text = NO_PORT.replace("LINE", line)
+    if "def connect" in line:  # the workflow's other connections are that one's too
+        text = text.replace('    connect("Go", b.In)\n    connect(b.Out, "R")\n', "")
+    path = _file(tmp_path, NAMED + text)
+    _runtime(path)
+    graph = _sidecar(path)
+    assert not graph.get("partial")
+    assert {e["severity"] for e in graph.get("errors") or []} <= {"warning"}
+
+
+def test_an_end_of_no_name_is_drawn_as_a_run_draws_it(tmp_path: Path) -> None:
+    line = 'connect("", a.In); connect(a.Out, "")'
+    path = _file(tmp_path, NAMED + NO_PORT.replace("LINE", line))
+    readings = [_drawn(graph) for graph in (_runtime(path), _static(path), _sidecar(path))]
+    assert readings[0] == readings[1] == readings[2]
+    assert '"" -> a.In' in readings[0][1] and 'a.Out -> ""' in readings[0][1]
+    assert "errors" not in _sidecar(path)
+
+
 def test_a_string_is_a_port_though_a_local_has_its_name(tmp_path: Path) -> None:
     path = _file(
         tmp_path,
@@ -588,60 +767,70 @@ def test_a_returned_key_that_is_a_name_is_not_another_ports_attribute(tmp_path: 
     assert _run(_file(tmp_path, text), In="x", Other="b") == {"R": None, "S": ["x"]}
 
 
+def _said_of_keys(graph: dict[str, Any], flags: str, node: str = "n") -> list[tuple[str, str, int]]:
+    """What a graph says of the keys of a node's actions, on the node; nowhere
+    is it an error."""
+    found = next(n for n in graph["nodes"] if (n.get("label") or n["id"]) == node)
+    said = [
+        d for d in (found.get(flags) or {}).get("diagnostics") or [] if d["code"] == "action_key"
+    ]
+    assert not (found.get(flags) or {}).get("isErrored")
+    assert not graph.get("partial")
+    assert "can never fire" not in str(graph.get("errors") or [])
+    return [(d["severity"], d["message"], d["location"]["line"]) for d in said]
+
+
 @pytest.mark.parametrize(
     ("consumes", "words"),
     [
         (
             '{"Nope": 1, "B": 1}',
-            "Shown.go: consumes={'Nope': 1} names no port of Shown. "
+            "Shown.go can never fire: Shown has no port 'Nope'. "
             "Its input ports are 'X' (or 'A') and 'B'.",
         ),
         (
             '{"D": 1}',
-            "Shown.go: consumes={'D': 1} names an output port of Shown. "
+            "Shown.go may never fire: 'D' is an output port of Shown. "
+            "Its input ports are 'X' (or 'A') and 'B'.",
+        ),
+        (
+            '{"C": 1}',
+            "Shown.go can never fire: 'C' is an output port of Shown. "
             "Its input ports are 'X' (or 'A') and 'B'.",
         ),
         (
             '{"A": 1, "X": 1}',
-            "Shown.go: consumes names the port 'X' twice, as 'X' and as 'A'. Write it once.",
+            "Shown.go can never fire: consumes names the port 'X' twice, as 'X' and as 'A'. "
+            "Write it once.",
         ),
     ],
-    ids=["none", "an output", "twice"],
+    ids=["none", "an output", "an output by its attribute", "twice"],
 )
-def test_a_node_whose_action_reads_no_port_of_its_is_refused(
-    tmp_path: Path, consumes: str, words: str, monkeypatch: pytest.MonkeyPatch
+def test_a_node_whose_action_reads_no_port_of_its_is_warned_of(
+    tmp_path: Path, consumes: str, words: str
 ) -> None:
-    """At the build, before the run has a folder: such a node would wait for
-    ever. The class alone is made. The drawings keep the node and say it."""
-    path = _file(tmp_path, _keys(consumes=consumes))
-    _load_module(path)
-    with pytest.raises(TypeError) as refused:
-        _run(path, In="x", Other="b")
-    assert str(refused.value) == words
-    assert not (tmp_path / "out").exists()
+    """Once a class, at the action's line, in the run's words and in the
+    drawings': the node waits, and the run goes on. Of the class alone, which
+    is made, nothing is said."""
+    text = _keys(consumes=consumes)
+    path = _file(tmp_path, text.replace("    n = Shown()\n", "    n = Shown()\n    m = Shown()\n"))
+    line = _line_of(path, "@action(consumes={", last=True)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        _load_module(path)
+    with pytest.warns(UserWarning) as warned:
+        assert _run(path, In="x", Other="b") == {"R": None, "S": None}
+    assert {(w.filename, w.lineno, str(w.message)) for w in warned} == {(path, line, words)}
+    assert _said_of_keys(_sidecar(path), "metadata") == [("warning", words, line)]
+    assert _said_of_keys(_static(path), "meta") == [("warning", words, line)]
 
-    monkeypatch.setattr("sys.argv", ["wfpy", "run", path, "-i", "In=x"])
-    said = StringIO()
-    with redirect_stderr(said), pytest.raises(SystemExit) as ended:
-        main()
-    assert (ended.value.code, said.getvalue()) == (1, f"Error: {words}\n")
-
-    line = Path(path).read_text(encoding="utf-8").splitlines().index("    n = Shown()") + 1
-    at_action = _line_of(path, "@action(consumes={", last=True)
-    drawn = build_partial_graph(path, "flow", refused.value)
-    for graph, flags, prefix, at in (
-        (_sidecar(path), "metadata", "", at_action),
-        (_static(path), "meta", "", at_action),
-        (dict(drawn["graph"], errors=drawn["errors"]), "meta", "TypeError: ", line),
-    ):
-        node = next(n for n in graph["nodes"] if (n.get("label") or n["id"]) == "n")
-        said_on_it = [d for d in node[flags]["diagnostics"] if d["severity"] == "error"]
-        assert [(d["code"], d["message"]) for d in said_on_it] == [("action_key", words)]
-        assert node[flags]["isErrored"] and node[flags]["errorMessage"] == words
-        errors = [e for e in graph["errors"] if words in e["message"]]
-        assert [e["message"] for e in errors] == [prefix + words]
-        assert (errors[0].get("location") or errors[0])["line"] == at
-        assert len(_drawn(graph)[1]) == 4
+    ended = subprocess.run(
+        [sys.executable, "-m", "wfpy.cli", "run", path, "-i", "In=x"],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert (ended.returncode, ended.stderr.count(words)) == (0, 1), ended.stderr
 
 
 def _line_of(path: str, text: str, last: bool = False) -> int:
@@ -686,21 +875,153 @@ def test_an_action_of_a_base_may_name_the_ports_of_a_subclass(tmp_path: Path) ->
     # The base itself, as a node, waits for a port it does not have.
     path = _file(tmp_path, BASE.replace("MADE", "Base"))
     words = (
-        "Base.go: consumes={'In': 1} names no port of Base. "
+        "Base.go can never fire: Base has no port 'In'. "
         "Base has no input port: declare one in its class Ports."
     )
-    with pytest.warns(UserWarning, match="^Base.go: produces"), pytest.raises(TypeError) as refused:
+    with pytest.warns(UserWarning) as warned:
         _runtime(path)
-    assert str(refused.value) == words
-    assert words in str(_sidecar(path)["errors"])
+    assert words in [str(w.message) for w in warned]
+    assert words in [message for _s, message, _l in _said_of_keys(_sidecar(path), "metadata", "k")]
 
     # Its keys, held to the ports of a subclass that has others.
     path = _file(tmp_path, BASE.replace("MADE", "Kid").replace("        In = ", "        Text = "))
-    words = "Kid.go: consumes={'In': 1} names no port of Kid. Its input port is 'Text'."
-    with pytest.raises(TypeError) as refused:
+    words = (
+        "Kid.go can never fire: Kid has no port 'In'. Its input port is 'Text'. "
+        "The action is written in Base."
+    )
+    with pytest.warns(UserWarning) as warned:
         _runtime(path)
-    assert str(refused.value) == words
-    assert [e["message"] for e in _sidecar(path)["errors"]] == [words]
+    assert [str(w.message) for w in warned] == [words]
+    assert [m for _s, m, _l in _said_of_keys(_sidecar(path), "metadata", "k")] == [words]
+
+
+RESETS = """
+class Resets:
+    @action(consumes={"Reset": 1}, produces={})
+    def reset(self, _: str) -> None:
+        self._n = 0
+
+
+@task
+class Count(Resets):
+    _n: int = 0
+
+    class Ports:
+        In = Port[str](direction="in")
+        Out = Port[str](direction="out")
+
+    @action(consumes={"In": 1}, produces={"Out": 1})
+    def go(self, x: str) -> str:
+        self._n += 1
+        if x == "boom" and not MENDED:
+            raise RuntimeError("boom")
+        return f"{x}{self._n}"
+
+
+@workflow(inputs={"In": str}, outputs={"Out": str})
+def flow():
+    c = Count()
+    connect("In", c.In)
+    connect(c.Out, "Out")
+"""
+
+FEWER = """
+@task
+class Merge:
+    class Ports:
+        A = Port[str](direction="in")
+        B = Port[str](direction="in")
+        Out = Port[str](direction="out")
+
+    @action(consumes={"A": 1}, produces={"Out": 1})
+    def one(self, x: str) -> str:
+        return "a:" + x
+
+    @action(consumes={"B": 1}, produces={"Out": 1})
+    def two(self, x: str) -> str:
+        return "b:" + x
+
+
+@task
+class OnlyA(Merge):
+    class Ports:
+        A = Port[str](direction="in")
+        Out = Port[str](direction="out")
+
+
+@workflow(inputs={"In": str}, outputs={"Out": str})
+def flow():
+    c = OnlyA()
+    connect("In", c.A)
+    connect(c.Out, "Out")
+"""
+
+FED_BACK = """
+@task
+class Loop:
+    class Ports:
+        In = Port[str](direction="in")
+        State = Port[str](direction="out")
+        Out = Port[str](direction="out")
+
+    @action(consumes={"State": 1}, produces={"Out": 1})
+    def go(self, x: str) -> str:
+        return x + "7"
+
+
+@workflow(inputs={"In": str}, outputs={"Out": str})
+def flow():
+    c = Loop()
+    connect("In", c.State)
+    connect(c.Out, "Out")
+"""
+
+
+@pytest.mark.parametrize(
+    ("body", "gives", "words"),
+    [
+        (
+            RESETS.replace("MENDED", "True"),
+            "hi1",
+            "Count.reset can never fire: Count has no port 'Reset'. Its input port is 'In'. "
+            "The action is written in Resets.",
+        ),
+        (
+            FEWER,
+            "a:hi",
+            "OnlyA.two can never fire: OnlyA has no port 'B'. Its input port is 'A'. "
+            "The action is written in Merge.",
+        ),
+        (
+            FED_BACK,
+            "hi7",
+            "Loop.go may never fire: 'State' is an output port of Loop. Its input port is 'In'.",
+        ),
+    ],
+    ids=["a mixin", "fewer ports than its base", "fed through an output"],
+)
+def test_a_node_with_an_action_for_a_port_it_does_not_have_runs(
+    tmp_path: Path, body: str, gives: str, words: str
+) -> None:
+    """Its other actions fire, and the result is whole."""
+    path = _file(tmp_path, body)
+    with pytest.warns(UserWarning) as warned:
+        assert _run(path, In="hi") == {"Out": [gives]}
+    assert [str(w.message) for w in warned] == [words]
+    assert [m for _s, m, _l in _said_of_keys(_sidecar(path), "metadata", "c")] == [words]
+
+
+@pytest.mark.filterwarnings("ignore::UserWarning")
+def test_a_failed_run_of_a_node_with_such_an_action_resumes(tmp_path: Path) -> None:
+    path = _file(tmp_path, RESETS.replace("MENDED", "False"))
+    flow = _find_workflows(_load_module(path))["flow"]
+    with pytest.raises(RuntimeError, match="boom"):
+        run(flow, {"In": "boom"}, out_dir=tmp_path / "out")
+    (checkpoint,) = (tmp_path / "out").rglob("run.wf-checkpoint.json")
+    path = _file(tmp_path, RESETS.replace("MENDED", "True"))
+    mended = _find_workflows(_load_module(path))["flow"]
+    again = run(mended, {}, out_dir=tmp_path / "again", resume_from=checkpoint)
+    assert dict(again)["Out"] in (["boom1"], ["boom2"])
 
 
 PARENT = """
@@ -715,10 +1036,163 @@ def flow():
 def test_a_node_of_a_nested_workflow_is_held_to_its_keys(tmp_path: Path) -> None:
     child = _keys(consumes='{"Nope": 1}').replace("def flow():", "def child():")
     path = _file(tmp_path, child + PARENT)
-    with pytest.raises(TypeError) as refused:
+    with pytest.warns(UserWarning, match="^Shown.go can never fire: Shown has no port 'Nope'."):
         _run(path, Go="x")
-    assert str(refused.value).startswith("Shown.go: consumes={'Nope': 1} names no port of Shown.")
-    assert not (tmp_path / "out").exists()
+
+
+PORTS = """    class Ports:
+        In = Port[str](direction="in")
+        Out = Port[str](direction="out")
+"""
+GO = """    @action(consumes={"In": 1}, produces={"Out": 1})
+    def go(self, x): return x
+"""
+OLD = """    @action(consumes={"Old": 1}, produces={"Out": 1})
+    def old(self, x): return x
+"""
+MADE = """
+@workflow(inputs={"In": str}, outputs={"Out": str})
+def flow():
+    n = T()
+    connect("In", n.In)
+    connect(n.Out, "Out")
+"""
+BASED = "@task\nclass B:\n" + PORTS + OLD
+EXTRA = 'Port[str](direction="in")'
+
+#: Forms of a class with an action `old` for a port `Old`, and whether the
+#: drawing says that it can never fire: a run does wherever the drawing does.
+FORMS = {
+    "its own": (f"@task\nclass T:\n{PORTS}{GO}{OLD}", True),
+    "of a base": (f"{BASED}@task\nclass T(B):\n{PORTS}{GO}", True),
+    "of a mixin": (f"class B:\n{OLD}@task\nclass T(B):\n{PORTS}{GO}", True),
+    "of a base of a base": (f"{BASED}class C(B): pass\n@task\nclass T(C):\n{GO}", True),
+    "a base's, None in the class": (f"{BASED}@task\nclass T(B):\n    old = None\n{GO}", True),
+    "a base's, a method in the class": (
+        f"{BASED}@task\nclass T(B):\n    def old(self): ...\n{GO}",
+        True,
+    ),
+    "wfpy by another name": (
+        f"import wfpy as w\n@w.task\nclass T:\n{PORTS}{GO}{OLD.replace('@action', '@w.action')}",
+        True,
+    ),
+    "an action by another name": (
+        "from wfpy import action as act\n"
+        f"@task\nclass T:\n{PORTS}{GO}{OLD.replace('@action', '@act')}",
+        True,
+    ),
+    "a guard above it": (
+        "from wfpy import guard\n"
+        f"@task\nclass T:\n{PORTS}{GO}    @guard(lambda self, x: True)\n{OLD}",
+        True,
+    ),
+    "made good by an action of another name": (
+        f"from wfpy import action as act\n{BASED}@task\nclass T(B):\n"
+        + GO.replace("@action", "@act").replace("go", "old"),
+        False,
+    ),
+    "a port a decorator adds": (
+        f"def more(c):\n    c.Ports.Old = {EXTRA}\n    return c\n"
+        f"@task\n@more\nclass T:\n{PORTS}{GO}{OLD}",
+        False,
+    ),
+    "a port a base's decorator adds": (
+        f"def more(c):\n    c.Ports.Old = {EXTRA}\n    return c\n"
+        f"@more\nclass B:\n{PORTS}{OLD}@task\nclass T(B):\n{GO}",
+        False,
+    ),
+    "a port a base class adds": (
+        f"class B:\n    def __init_subclass__(cls): cls.Ports.Old = {EXTRA}\n"
+        f"@task\nclass T(B):\n{PORTS}{GO}{OLD}",
+        False,
+    ),
+    "a port a metaclass adds": (
+        "class M(type):\n    def __init__(cls, *a, **k):\n"
+        f"        cls.Ports.Old = {EXTRA}\n@task\nclass T(metaclass=M):\n{PORTS}{GO}{OLD}",
+        False,
+    ),
+    "a port a line below its base adds": (
+        f"class B:\n{PORTS}{OLD}B.Ports.Old = {EXTRA}\n@task\nclass T(B):\n{GO}",
+        False,
+    ),
+    "a port setattr adds": (
+        f"class B:\n{PORTS}{OLD}setattr(B.Ports, 'Old', {EXTRA})\n@task\nclass T(B):\n{GO}",
+        False,
+    ),
+    "a port a decorator of Ports adds": (
+        f"def more(c):\n    c.Old = {EXTRA}\n    return c\n"
+        f"@task\nclass T:\n    @more\n{PORTS}{GO}{OLD}",
+        False,
+    ),
+    "del below it": (f"@task\nclass T:\n{PORTS}{OLD}    del old\n{GO}", False),
+    "del of a base's": (f"{BASED}del B.old\n@task\nclass T(B):\n{GO}", False),
+    "None below it": (f"@task\nclass T:\n{PORTS}{OLD}    old = None\n{GO}", False),
+    "a base's, another's in its place": (
+        f"{BASED}class C:\n{GO}@task\nclass T(B):\n    old = C.go\n",
+        False,
+    ),
+    "under a decorator of the file": (
+        f"def bare(f): return f.__wrapped__ if 0 else (lambda s, x: x)\n"
+        f"@task\nclass T:\n{PORTS}{GO}    @bare\n{OLD}",
+        False,
+    ),
+    "in an if of the class": (
+        f"@task\nclass T:\n{PORTS}{GO}    if 0:\n" + textwrap.indent(OLD, "    "),
+        False,
+    ),
+    "a class in place of it": (
+        f"@task\nclass T:\n{PORTS}{GO}{OLD}\nclass _U:\n{PORTS}{GO}T = task(_U)\n",
+        False,
+    ),
+    "two classes of the name": (
+        "try:\n    import nope_nope\nexcept ImportError:\n    @task\n    class T:\n"
+        + textwrap.indent(PORTS + GO, "    ")
+        + "else:\n    @task\n    class T:\n"
+        + textwrap.indent(PORTS + GO + OLD, "    "),
+        False,
+    ),
+    "a base outside the project": (
+        f"from abc import ABC\n@task\nclass T(ABC):\n{PORTS}{GO}{OLD}",
+        False,
+    ),
+    "one of two bases": (
+        f"class B:\n{OLD}class C: ...\n@task\nclass T(C, B):\n{PORTS}{GO}",
+        False,
+    ),
+    "an action that is not wfpy's": (
+        "def action(**_): return lambda f: f\n"
+        f"@task\nclass T:\n{PORTS}{OLD}    def action(self, x) -> str: return x\n",
+        False,
+    ),
+    "keys by a name": (
+        f'KEYS = {{"Old": 1}}\n@task\nclass T:\n{PORTS}{GO}{OLD}'.replace('{"Old": 1},', "KEYS,"),
+        False,
+    ),
+}
+
+
+@pytest.mark.parametrize("form", FORMS)
+def test_a_drawing_says_of_a_key_only_what_a_run_says(tmp_path: Path, form: str) -> None:
+    """Of a class the source does not wholly tell, nothing."""
+    body, says = FORMS[form]
+    path = _file(tmp_path, body + MADE)
+    with warnings.catch_warnings(record=True) as warned:
+        warnings.simplefilter("always")
+        _runtime(path)
+    ran = {(str(w.message), w.lineno) for w in warned if "never fire" in str(w.message)}
+    drawn = {(message, line) for _s, message, line in _said_of_keys(_sidecar(path), "metadata")}
+    assert drawn == {(m, line) for _s, m, line in _said_of_keys(_static(path), "meta")}
+    assert drawn <= ran
+    assert bool(drawn) == says, ran
+
+
+def test_a_drawing_says_nothing_of_a_class_the_workflow_binds(tmp_path: Path) -> None:
+    """`T` of the workflow's own body hides the module's."""
+    inner = textwrap.indent(f"@task\nclass T:\n{PORTS}{GO}", "    ")
+    body = f"@task\nclass T:\n{PORTS}{GO}{OLD}{MADE}".replace(
+        "def flow():\n", f"def flow():\n{inner}"
+    )
+    assert "action_key" not in str(_sidecar(_file(tmp_path, body)))
 
 
 def test_a_drawing_says_nothing_of_keys_it_cannot_read(tmp_path: Path) -> None:
@@ -738,16 +1212,6 @@ def test_a_drawing_says_nothing_of_keys_it_cannot_read(tmp_path: Path) -> None:
         assert old in wrong
         path = _file(tmp_path, above + wrong.replace(old, new, 1))
         assert "action_key" not in str(_sidecar(path)), new
-
-
-def test_a_drawing_says_the_keys_of_an_own_action_whatever_its_bases_have(tmp_path: Path) -> None:
-    wrong = _keys(consumes='{"Nope": 1}')
-    for above, bases in (
-        ("import not_installed\n", "not_installed.Base"),
-        ("class One: ...\nclass Two: ...\n", "One, Two"),
-    ):
-        text = above + wrong.replace("class Shown:", f"class Shown({bases}):")
-        assert "action_key" in str(_sidecar(_file(tmp_path, text))), bases
 
 
 def test_a_node_that_runs_no_action_is_not_held_to_its_keys(tmp_path: Path) -> None:
@@ -931,6 +1395,74 @@ def test_a_connection_is_deleted_by_its_ports(tmp_path: Path) -> None:
     assert 'connect("a.b", n.A)' not in Path(path).read_text(encoding="utf-8")
 
 
+#: A line with a connection on it, what of it `deleteEdge` leaves, and what the
+#: file then gives.
+ON_ONE_LINE = [
+    ('a = Up(); connect("Go", a.In)', "a = Up()", None),
+    ('a = Up(); connect("Go", a.In);', "a = Up();", None),
+    ('a = Up(); connect("Go", a.In)  # fed', "a = Up()  # fed", None),
+    ('a = Up() ; connect("Go", a.In) ; b = Up()', "a = Up() ; b = Up()", None),
+    ('connect("Go", a.In); connect(a.Out, "S")', 'connect(a.Out, "S")', None),
+    ('connect(a.Out, "S"); connect("Go", a.In)', 'connect(a.Out, "S")', None),
+    ('connect("Go", a.In); connect("Go", a.In)', 'connect("Go", a.In)', "HI"),
+    ('connect("Go", a.In); connect("Go", b.In)', 'connect("Go", b.In)', None),
+    ('connect("Go", a.In)', None, None),
+    ('connect("Go", a.In)  # fed', None, None),
+]
+
+
+@pytest.mark.parametrize("form", ["ids", "ports", "expressions"])
+@pytest.mark.parametrize(("line", "left", "gives"), ON_ONE_LINE)
+def test_a_deletion_leaves_what_else_is_on_its_line(
+    tmp_path: Path, line: str, left: str | None, gives: str | None, form: str
+) -> None:
+    made = "" if line.startswith("a = ") else "    a = Up()\n"
+    path = _file(
+        tmp_path,
+        '\n@workflow(inputs={"Go": str}, outputs={"R": str, "S": str, "T": str})\ndef flow():\n'
+        f"{made}    b, c = Up(), Up()\n    # what goes in\n    {line}\n    # what comes out\n"
+        '    connect(a.Out, "R")\n    connect("Go", c.In)\n    connect(c.Out, "T")\n',
+    )
+    before = Path(path).read_text(encoding="utf-8")
+    ends: dict[str, Any] = {
+        "ids": {"sourceId": "wf:Go", "targetId": "n:a:p:In"},
+        "ports": {"from_port": _own("Go"), "to_port": _actor("a", "In")},
+        "expressions": {"from_expr": '"Go"', "to_expr": "a.In"},
+    }[form]
+    answer = _ask(path, "deleteEdge", **ends)
+    assert answer.status == "ok", answer.message
+    # The comment above a line that goes is the line's own.
+    whole = f"    # what goes in\n    {line}\n"
+    expected = before.replace(whole, "" if left is None else whole.replace(line, left))
+    assert Path(path).read_text(encoding="utf-8") == expected
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        given = _run(path, Go="hi")
+    assert (given["R"], given["T"]) == ([gives] if gives else None, ["HI"])
+
+
+@pytest.mark.parametrize(
+    ("line", "left"),
+    [
+        ("b = Up(); a = Up()", "b = Up()"),
+        ('a = Up(); connect("Go", a.In); b = Up()', "b = Up()"),
+        ('b = Up(); a = Up(); connect("Go", a.In)  # both', "b = Up()  # both"),
+    ],
+)
+def test_a_deleted_node_leaves_what_else_is_on_its_line(
+    tmp_path: Path, line: str, left: str
+) -> None:
+    path = _file(
+        tmp_path,
+        '\n@workflow(inputs={"Go": str}, outputs={"R": str})\ndef flow():\n'
+        f'    {line}\n    connect("Go", b.In)\n    connect(b.Out, "R")\n',
+    )
+    before = Path(path).read_text(encoding="utf-8")
+    assert _ask(path, "deleteNode", name="a").status == "ok"
+    assert Path(path).read_text(encoding="utf-8") == before.replace(line, left)
+    assert _run(path, Go="hi") == {"R": ["HI"]}
+
+
 def test_a_deletion_that_names_no_connection_writes_nothing(tmp_path: Path) -> None:
     path = _file(tmp_path, CROSSED)
     before = Path(path).read_text(encoding="utf-8")
@@ -944,6 +1476,92 @@ def test_a_deletion_that_names_no_connection_writes_nothing(tmp_path: Path) -> N
         answer = _ask(path, "deleteEdge", **ends)
         assert (answer.status, answer.diagnostic["code"]) == ("error", code), ends
     assert Path(path).read_text(encoding="utf-8") == before
+
+
+def test_a_deletion_that_may_mean_two_of_one_line_writes_nothing(tmp_path: Path) -> None:
+    on_one = "    connect(a.Out, x.A); connect(a.Out, x.B)\n"
+    lines = "    connect(a.Out, x.A)\n    connect(a.Out, x.B)\n"
+    path = _file(tmp_path, CROSSED.replace(lines, on_one))
+    before = Path(path).read_text(encoding="utf-8")
+    assert on_one in before
+    answer = _ask(path, "deleteEdge", from_expr="a.Out", to_expr="x.A")
+    assert (answer.status, answer.diagnostic["code"]) == ("error", "ambiguous_port")
+    at = _line_of(path, "connect(a.Out, x.A)")
+    assert f"either of two connections (line {at})" in str(answer.message)
+    assert Path(path).read_text(encoding="utf-8") == before
+
+
+TWO_OF_A_NAME = """
+@workflow(inputs={"Go": str, "Both": str}, outputs={"R": str, "Both": str})
+def flow():
+    a = Up()
+    b = Up()
+    connect("Go", a.In)
+    connect(a.Out, "R")
+    connect("Both", b.In)
+    connect(b.Out, "Both")
+"""
+
+
+@pytest.mark.parametrize(
+    ("source", "target", "gone"),
+    [
+        ("wf:Go", "n:a:p:In", 'connect("Go", a.In)'),
+        ("wf:in:Go", "n:a:p:In", 'connect("Go", a.In)'),
+        ("wf:input:Go", "n:a:in:p:In", 'connect("Go", a.In)'),
+        # `Go` is no output, `a.In` no output, `R` no input.
+        ("wf:out:Go", "n:a:p:In", None),
+        ("wf:output:Go", "n:a:p:In", None),
+        ("wf:Go", "n:a:out:p:In", None),
+        ("n:a:in:p:Out", "wf:R", None),
+        ("n:a:p:Out", "wf:in:R", None),
+        # Each of two ports of one name has the connections of its side.
+        ("wf:in:Both", "n:b:p:In", 'connect("Both", b.In)'),
+        ("wf:out:Both", "n:b:p:In", None),
+        ("n:b:p:Out", "wf:out:Both", 'connect(b.Out, "Both")'),
+        ("n:b:p:Out", "wf:in:Both", None),
+    ],
+)
+def test_an_id_of_a_side_its_port_does_not_have_names_no_connection(
+    tmp_path: Path, source: str, target: str, gone: str | None
+) -> None:
+    path = _file(tmp_path, TWO_OF_A_NAME)
+    before = Path(path).read_text(encoding="utf-8")
+    answer = _ask(path, "deleteEdge", sourceId=source, targetId=target)
+    if gone is None:
+        assert (answer.status, answer.diagnostic["code"]) == ("error", "edge_not_found")
+        assert Path(path).read_text(encoding="utf-8") == before
+    else:
+        assert answer.status == "ok", answer.message
+        assert Path(path).read_text(encoding="utf-8") == before.replace(f"    {gone}\n", "")
+
+
+@pytest.mark.parametrize(
+    ("line", "turned"),
+    [
+        ('connect(a.Out, "R")', 'connect("R", a.Out)'),
+        ('connect("Go", a.In)', 'connect(a.In, "Go")'),
+        ('connect("Go", a.In)', 'connect("R", a.In)'),
+        ('connect(a.Out, "R")', "connect(b.In, a.Out)"),
+        ('connect(b.Out, "Both")', 'connect("Both", a.Out)'),
+    ],
+)
+def test_every_connection_of_a_graph_is_deleted_by_its_ids(
+    tmp_path: Path, line: str, turned: str
+) -> None:
+    """One the wrong way round too: the ids of its ends say the sides it is
+    drawn on."""
+    path = _file(tmp_path, TWO_OF_A_NAME.replace(line, turned))
+    before = Path(path).read_text(encoding="utf-8")
+    gone = set()
+    for edge in _sidecar(path)["edges"]:
+        ids = {"sourceId": edge["from"]["portId"], "targetId": edge["to"]["portId"]}
+        answer = _ask(path, "deleteEdge", **ids)
+        assert answer.status == "ok", (ids, answer.message)
+        left = Path(path).read_text(encoding="utf-8").splitlines()
+        gone |= {text.strip() for text in before.splitlines() if text not in left}
+        Path(path).write_text(before, encoding="utf-8")
+    assert len(gone) == 4 and turned in gone
 
 
 SIDES = """
@@ -967,12 +1585,9 @@ def _own(name: str) -> dict[str, str]:
     [
         ({"from_port": _actor("a", "In"), "to_port": _own("R")}, "invalid_source_direction"),
         ({"from_port": _own("Go"), "to_port": _actor("a", "Out")}, "invalid_target_direction"),
-        ({"from_port": _own("R"), "to_port": _actor("a", "In")}, "invalid_source_direction"),
-        ({"from_port": _actor("a", "Out"), "to_port": _own("Go")}, "invalid_target_direction"),
-        ({"from_port": _actor("a", "Out"), "to_port": _own("in:Text")}, "invalid_target_direction"),
-        ({"from_expr": '"R"', "to_expr": "a.In"}, "invalid_source_direction"),
         ({"from_expr": 'getattr(a, "In")', "to_expr": '"R"'}, "invalid_source_direction"),
-        ({"from_expr": "a.Out", "to_port": _own("Go")}, "invalid_target_direction"),
+        ({"sourceId": "wf:R", "targetId": "n:a:p:In"}, "invalid_source_direction"),
+        ({"from_expr": "a.Out", "to_expr": "wf:in:in:Text"}, "invalid_target_direction"),
     ],
 )
 def test_a_port_given_on_the_wrong_side_is_refused(
@@ -1006,6 +1621,279 @@ def test_a_port_given_on_its_side_is_connected(
     answer = _ask(path, "connect", **ends)
     assert answer.status == "ok", answer.message
     assert f"    {line}\n" in Path(path).read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize(
+    ("ends", "line", "says", "gives"),
+    [
+        (
+            {"from_port": _own("R"), "to_port": _actor("a", "In")},
+            'connect("R", a.In)',
+            "'R' is an output of flow, and this connection uses it as an input. "
+            "If you mean that, add it to inputs= too.",
+            ("R", "New"),
+        ),
+        (
+            {"from_expr": '"R"', "to_expr": "a.In"},
+            'connect("R", a.In)',
+            "'R' is an output of flow, and this connection uses it as an input. "
+            "If you mean that, add it to inputs= too.",
+            ("R", "New"),
+        ),
+        (
+            {"from_port": _actor("a", "Out"), "to_port": _own("in:Text")},
+            'connect(a.Out, "in:Text")',
+            "'in:Text' is an input of flow, and this connection uses it as an output. "
+            "If you mean that, add it to outputs= too.",
+            ("New", "in:Text"),
+        ),
+        (
+            {"from_expr": "a.Out", "to_port": _own("Go")},
+            'connect(a.Out, "Go")',
+            "'Go' is an input of flow, and this connection uses it as an output. "
+            "If you mean that, add it to outputs= too.",
+            ("New", "Go"),
+        ),
+    ],
+)
+def test_a_port_of_the_workflow_given_on_its_other_side_is_connected_with_a_warning(
+    tmp_path: Path, ends: dict[str, Any], line: str, says: str, gives: tuple[str, str]
+) -> None:
+    """A run makes the port of that side too, and carries what it is given."""
+    path = _file(tmp_path, NAMED + SIDES)
+    warned = {
+        "code": "port_of_the_other_side",
+        "message": says,
+        "file": path,
+        "line": _line_of(path, '@workflow(inputs={"Go"') + 1,
+    }
+    assert _ask(path, "checkConnection", **ends).diagnostic["warnings"] == [warned]
+    answer = _ask(path, "connect", **ends)
+    assert (answer.status, answer.diagnostic) == ("ok", {"warnings": [warned]}), answer.message
+    assert f"    {line}\n" in Path(path).read_text(encoding="utf-8")
+    into, out = gives
+    other = 'connect(a.Out, "New")' if out == "New" else 'connect("New", a.In)'
+    Path(path).write_text(Path(path).read_text(encoding="utf-8") + f"    {other}\n")
+    assert _run(path, **{into: "hi"})[out] == ["HI"]
+
+
+CHILD = """
+@workflow(inputs={"X": str}, outputs={"Y": str})
+def child():
+    k = Up()
+    connect(TAKES, k.In)
+    connect(k.Out, GIVES)
+
+
+@workflow(inputs={"Go": str}, outputs={"R": str})
+def flow():
+    a = Up()
+    c = child()
+    LINE
+"""
+
+
+@pytest.mark.parametrize(
+    ("takes", "gives", "line", "ends", "written"),
+    [
+        (
+            '"Y"',
+            '"X"',
+            'connect(c.X, "R")',
+            {"from_port": _own("Go"), "to_port": _actor("c", "Y")},
+            'connect("Go", c.Y)',
+        ),
+        (
+            '"Y"',
+            '"X"',
+            'connect("Go", c.Y)',
+            {"from_port": _actor("c", "X"), "to_port": _own("R")},
+            'connect(c.X, "R")',
+        ),
+        # A line of the child that is not read may do it too.
+        (
+            '"Y"',
+            "[*'X'][0]",
+            'connect("Go", c.Y)',
+            {"from_port": _actor("c", "X"), "to_port": _own("R")},
+            'connect(c.X, "R")',
+        ),
+        (
+            '"X"',
+            '"Y"',
+            'connect(c.Y, "R")',
+            {"from_port": _own("Go"), "to_port": _actor("c", "Y")},
+            None,
+        ),
+        (
+            '"X"',
+            '"Y"',
+            'connect("Go", c.X)',
+            {"from_port": _actor("c", "X"), "to_port": _own("R")},
+            None,
+        ),
+    ],
+)
+def test_a_port_a_nested_workflow_uses_against_its_declaration_is_connected(
+    tmp_path: Path, takes: str, gives: str, line: str, ends: dict[str, Any], written: str | None
+) -> None:
+    """One that would carry nothing is refused, as a task's is."""
+    text = CHILD.replace("TAKES", takes).replace("GIVES", gives).replace("LINE", line)
+    path = _file(tmp_path, NAMED + text)
+    assert _ask(path, "checkConnection", **ends).status == ("error" if written is None else "ok")
+    answer = _ask(path, "connect", **ends)
+    if written is None:
+        assert answer.status == "error"
+        assert answer.diagnostic["code"].endswith("_direction")
+        return
+    assert answer.status == "ok", answer.message
+    assert f"    {written}\n" in Path(path).read_text(encoding="utf-8")
+    assert _run(path, Go="hi") == {"R": ["HI"]}
+
+
+EITHER = """
+@task
+class Pass:
+    class Ports:
+        Data = Port[str](SIDE)
+
+    @action(consumes={"Data": 1}, produces={"Data": 1})
+    def go(self, x: str) -> str:
+        return x + "!"
+
+
+@workflow(inputs={"In": str}, outputs={"Out": str})
+def flow():
+    a = Pass()
+    connect("In", a.Data)
+"""
+FORMS_OF_AN_END: dict[str, tuple[dict[str, Any], dict[str, Any]]] = {
+    "ports": (
+        {"from_port": _own("In"), "to_port": _actor("a", "Data")},
+        {"from_port": _actor("a", "Data"), "to_port": _own("Out")},
+    ),
+    "expressions": (
+        {"from_expr": '"In"', "to_expr": "a.Data"},
+        {"from_expr": "a.Data", "to_expr": '"Out"'},
+    ),
+    "ids": (
+        {"sourceId": "wf:In", "targetId": "n:a:p:Data"},
+        {"sourceId": "n:a:p:Data", "targetId": "wf:Out"},
+    ),
+}
+
+
+@pytest.mark.parametrize("form", FORMS_OF_AN_END)
+def test_a_port_of_both_sides_is_connected_on_either(tmp_path: Path, form: str) -> None:
+    """In every form, without a word of it, and the graph has no fault."""
+    path = _file(tmp_path, EITHER.replace("SIDE", 'direction="inout"'))
+    whole = Path(path).read_text(encoding="utf-8") + '    connect(a.Data, "Out")\n'
+    Path(path).write_text(whole, encoding="utf-8")
+    into, out = FORMS_OF_AN_END[form]
+    for ends in (out, into):
+        assert _ask(path, "deleteEdge", **ends).status == "ok"
+    for ends in (into, out):
+        assert _ask(path, "checkConnection", **ends).status == "ok"
+        answer = _ask(path, "connect", **ends)
+        assert (answer.status, answer.diagnostic) == ("ok", None), answer.message
+    assert Path(path).read_text(encoding="utf-8") == whole
+    graph = _sidecar(path)
+    assert not graph.get("partial") and not any(e.get("meta") for e in graph["edges"])
+    assert _run(path, In="hi") == {"Out": ["hi!"]}
+
+
+def test_a_port_with_no_direction_given_as_a_port_is_connected_with_a_warning(
+    tmp_path: Path,
+) -> None:
+    """The form an editor sends. By an id or an expression it is held to the
+    side its name gives (`tests/test_port_without_direction.py`)."""
+    path = _file(tmp_path, EITHER.replace("SIDE", ""))
+    before = Path(path).read_text(encoding="utf-8")
+    of_one = {"from_expr": "a.Data", "to_port": _own("Out")}
+    for ends in (FORMS_OF_AN_END["expressions"][1], FORMS_OF_AN_END["ids"][1], of_one):
+        answer = _ask(path, "connect", **ends)
+        assert (answer.status, answer.diagnostic["code"]) == ("error", "invalid_source_direction")
+    ends = FORMS_OF_AN_END["ports"][1]
+    warned = {
+        "code": "port_without_direction",
+        "message": (
+            'Pass.Ports.Data: a port declared without direction="in" or direction="out" is '
+            "deprecated, and wfpy 2.0 will refuse it. This connection uses it as an output: "
+            'write direction="out", or declare one port for each side.'
+        ),
+        "file": path,
+        "line": _line_of(path, "Data = Port"),
+    }
+    assert _ask(path, "checkConnection", **ends).diagnostic["warnings"] == [warned]
+    answer = _ask(path, "connect", **ends)
+    assert (answer.status, answer.diagnostic) == ("ok", {"warnings": [warned]}), answer.message
+    assert Path(path).read_text(encoding="utf-8") == before + '    connect(a.Data, "Out")\n'
+    assert _run(path, In="hi") == {"Out": ["hi!"]}
+    # On the side its name gives, nothing is said.
+    path = _file(tmp_path, EITHER.replace("SIDE", "").replace('    connect("In", a.Data)\n', ""))
+    answer = _ask(path, "connect", **FORMS_OF_AN_END["ports"][0])
+    assert (answer.status, answer.diagnostic) == ("ok", None)
+
+
+AGAINST = """
+@task
+class Loop:
+    class Ports:
+        In = Port[str](direction="in", name="Fed")
+        State = Port[str](direction="out", name="Kept")
+        Out = Port[str](direction="out")
+
+    ACTION
+    def go(self, x: str) -> str:
+        return x + "7"
+
+
+@workflow(inputs={"In": str}, outputs={"R": str})
+def flow():
+    a = Up()
+    n = Loop()
+    connect("In", FIRST)
+"""
+
+
+@pytest.mark.parametrize(
+    ("action", "side", "gives"),
+    [
+        # What each gives once connected, and None where the connection is refused.
+        ('@action(consumes={"Kept": 1}, produces={"Out": 1})', "in", "HI7"),
+        # A key that is the attribute is an input's: nothing waits for `State`.
+        ('@action(consumes={"State": 1}, produces={"Out": 1})', "in", None),
+        ('@action(produces={"Out": 1})', "in", "HI7"),
+        ('KEYS = {"Kept": 1}\n    @action(consumes=KEYS, produces={"Out": 1})', "in", "HI7"),
+        ('@action(consumes={"In": 1}, produces={"Out": 1})', "in", None),
+        ('@action(consumes={"In": 1}, produces={"Fed": 1})', "out", "HI7"),
+        ('@action(consumes={"In": 1})', "out", "HI7"),
+        ('@action(consumes={"In": 1}, produces={"Out": 1})', "out", None),
+    ],
+)
+@pytest.mark.filterwarnings("ignore::UserWarning")
+def test_a_port_an_action_uses_against_its_direction_is_connected(
+    tmp_path: Path, action: str, side: str, gives: str | None
+) -> None:
+    """Given as a port, where the connection carries what the action takes or
+    gives; one that would carry nothing is refused."""
+    text = AGAINST.replace("ACTION", action)
+    if side == "in":
+        text = text.replace("FIRST", "a.In") + '    connect(n.Out, "R")\n'
+        ends = {"from_port": _actor("a", "Out"), "to_port": _actor("n", "Kept")}
+        code, line = "invalid_target_direction", "    connect(a.Out, n.State)\n"
+    else:
+        text = text.replace("FIRST", "n.In") + '    connect(a.Out, "R")\n'
+        ends = {"from_port": _actor("n", "Fed"), "to_port": _actor("a", "In")}
+        code, line = "invalid_source_direction", "    connect(n.In, a.In)\n"
+    path = _file(tmp_path, text)
+    answer = _ask(path, "connect", **ends)
+    if gives is None:
+        assert (answer.status, answer.diagnostic["code"]) == ("error", code)
+        return
+    assert answer.status == "ok", answer.message
+    assert line in Path(path).read_text(encoding="utf-8")
+    assert _run(path, In="hi") == {"R": [gives]}
 
 
 # ── A file an action gives, by the name of its port ────────────────────

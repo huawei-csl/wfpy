@@ -53,6 +53,7 @@ from typing import TYPE_CHECKING, Any
 
 from wfpy import _generation_runtime as gen
 from wfpy._agent_text import any_form
+from wfpy._file_names import output_file
 from wfpy._generation_progress import Progress
 from wfpy._stdio_runtime import say
 from wfpy.connectors import SettingRefused
@@ -1336,8 +1337,8 @@ def _fire(
             ext = gen._ext(pd)
             seed = gen.firing_seed(base, instance, fire_count, attempt, port)
             seeds[port] = seed
-            path = (out_dir / f"{actor_name}__{port}__{fire_count}__a{attempt}{ext}").resolve()
-            path.parent.mkdir(parents=True, exist_ok=True)  # a name may hold a `/`
+            made = output_file(out_dir, actor_name, port, fire_count, f"__a{attempt}{ext}")
+            path = made.resolve()
             outputs.append({"port": port, "path": str(path), "ext": ext, "seed": seed})
         debug_meta.update(
             api=server.api,
