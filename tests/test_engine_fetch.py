@@ -447,6 +447,33 @@ def test_the_end_of_a_hosts_group_by_wfpy_removes_what_the_engine_says(
     assert _left(paint) == ["a.half", "another.part"]
 
 
+def test_a_fetch_that_says_a_place_waits_for_the_host() -> None:
+    """It may open such a file once the host knows, and not before; with the
+    host gone it goes no further."""
+    said: list[dict[str, Any]] = []
+    read_fd, write_fd = os.pipe()
+    returned = threading.Event()
+    with os.fdopen(read_fd, "rb") as asked, os.fdopen(write_fd, "wb") as host:
+        fetching = host_program._Fetching(said.append, asked, [])
+
+        def says() -> None:
+            fetching.partials({"folder": "/f", "remove": "*.part"})
+            returned.set()
+
+        thread = threading.Thread(target=says, daemon=True)
+        thread.start()
+        until(lambda: said)
+        assert said == [{"partials": {"folder": "/f", "remove": "*.part"}}]
+        assert not returned.wait(0.2)
+        host.write(b"{}\n")
+        host.flush()
+        assert returned.wait(60)
+        thread.join(60)
+        host.close()
+        with pytest.raises(host_program.HostError, match="the model host ended"):
+            fetching.partials({"folder": "/g", "remove": "*.part"})
+
+
 @_LINUX
 def test_what_an_engine_only_keeps_is_not_removed(paint: Paint) -> None:
     """No pattern to remove by removes nothing, whatever the download holds."""
@@ -671,12 +698,12 @@ def test_a_token_goes_where_the_person_lets_it(
     status, said = _wfpy(capsys, "models", "pull", "oil")
     assert status == 1 and "wfpy sent your token (PAINT_KEY) to no one" in said
     assert "This project names that variable, in " in said and "to be sent to" not in said
-    row = _needed(capsys)[1]["needed"][0]
+    row = _needed(capsys, "--sizes")[1]["needed"][0]
     assert (row["pull"], row["mayDownload"]["allowed"]) == (None, False)
     assert row["fix"][0].startswith("wfpy sent your token (PAINT_KEY) to no one")
     asked = paint.asked()
     assert asked and {x["function"] for x in asked} == {"look"}
-    assert all(x["token"] is None for x in asked)
+    assert all((x["token"], x["remote"]) == (None, False) for x in asked)
     file.write_text(before)
     paint.allows('token_env = "PAINT_KEY"', "[engines.paint]", f'path = "{paint.engine}"')
     status, said = _wfpy(capsys, "models", "pull", "oil")
@@ -744,6 +771,16 @@ def test_a_hub_that_does_not_answer_refuses_no_run(
     paint.does(look=f"{_PARTIALS}\n    if remote: {remote}")
     assert paint.project.run("oil", allow_model_download=True)["Outoil"]
     assert [x["remote"] for x in paint.asked("look")][:2] == [False, True]
+
+
+def test_a_remote_look_that_says_here_does_not_make_it_so(
+    paint: Paint, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The look on this machine found nothing: that is the answer."""
+    paint.does(look=f"{_PARTIALS}\n    if remote: return {{'folder': HOME}}")
+    status, needed = _needed(capsys, "--sizes")
+    (row,) = needed["needed"]
+    assert (status, row["state"]) == (1, "not-cached") and "no weights in" in row["reason"]
 
 
 # ── Its LoRAs ───────────────────────────────────────────────────────────

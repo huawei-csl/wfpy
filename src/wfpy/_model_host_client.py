@@ -1432,13 +1432,11 @@ def _exit_status(info: Any) -> int | None:
 
 def _remove_scratch(folder: str) -> None:
     """Remove the folder a host that was killed worked in (``job.scratch``):
-    one that has the name a host gives it, and is no link."""
+    one that has the name a host gives it."""
     from wfpy._model_host import SCRATCH_NAME
 
-    if not os.path.basename(folder).startswith(SCRATCH_NAME) or not os.path.isabs(folder):
-        return
-    if os.path.isdir(folder) and not os.path.islink(folder):
-        shutil.rmtree(folder, ignore_errors=True)
+    if os.path.basename(folder).startswith(SCRATCH_NAME) and os.path.isabs(folder):
+        shutil.rmtree(folder, ignore_errors=True)  # which goes through no link
 
 
 def _kill(group: int) -> None:
