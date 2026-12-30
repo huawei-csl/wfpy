@@ -790,18 +790,37 @@ the file, a block, or what a function is given.
 
 - It is one: `renamePort` renames the word, and `deleteEntityPort` is refused
   (`port_in_use`, with the `line` and the `file`).
-- It is a node of another class: the word is left.
-- wfpy cannot tell (`x, z = pair()`, an item of a list, a class in a name): the
-  word is left, the edit is written, and `diagnostic.warnings` has an entry for
-  each place, of code `renamed_port_named` or `deleted_port_named`, with the
-  `line`, and the `file` where it is another.
+- It is a node of another class, a name that held one of `TaskA` above included:
+  the word is left.
+- wfpy cannot tell: the word is left, the edit is written, and
+  `diagnostic.warnings` has an entry for the place, of code `renamed_port_named`
+  or `deleted_port_named`, with the `line`, and the `file` where it is another.
+  So it is for `x, z = pair()`, an item of a list, a class in a name, a field of
+  an object that is given the node, a function that is given `locals()`, and a
+  helper that the file defines twice or that has a decorator.
 - It is one on one way through the workflow and another class's on the other: it
-  is renamed, and said.
+  is renamed, and said. A deletion is refused at that line.
+- The word itself is computed (`getattr(x, p)`): the entry's `line` is the one
+  that gives the word, or the `getattr`'s where no line has it written whole.
 
 ```text
 Line 31 still names 'In' of 'x', which may be a node of 'TaskA'. If so, write 'Input' there.
 Line 31 now names 'Input' of 'x', which may be a node of another class. If so, write 'In' there.
+Line 29 gives 'In' to getattr(x, p) of line 31. If that is a port of 'TaskA', write 'Input' on line 29.
+Line 31 may name 'In' of 'x', by getattr(x, p). If so, write 'Input' where that is given.
 ```
+
+`portUses` names a file that reaches the class by its imports, those written in a
+function included: the class, a function, a method, a `lambda`, an object or a
+dict of another file that has it or was given it.
+
+These are not followed, and no entry says them:
+
+- a class or a function got by its name's text or by `importlib` in a file other
+  than the class's (`getattr(tasks, kind)()`);
+- a port got by a method of the node that wfpy does not read
+  (`x.__getattr__("In")`, `operator.methodcaller`);
+- a file that is not in `usedIn`, and one outside the project.
 
 `reorderEntityPorts` puts a definition's ports in the order a diagram draws
 them: the lines of a class's `class Ports`, each with its comments, or the
