@@ -186,10 +186,11 @@ def test_an_estimate_gives_the_folder_of_listed_files(tmp_path: Path) -> None:
         (tmp_path / "aside").rename(file)
         row = estimate()
         assert (row["weightsMb"], row["why"]) == (None, "its files are checked as it loads")
-        assert not _log(folder, "folder") and not Path(f"{file}.checked").exists()
+        assert not _log(folder, "folder") and not list(file.parent.glob("*.checked"))
         # What the check before a run asks.
         pull = {"op": "pull", "engine": asked["engine"], "model": "listed", "name": "m"}
         assert host.request(pull, timeout=30)["cached"] is True
+        assert len(list(file.parent.glob("*.checked"))) == 1
         row = estimate()
         assert row["weightsMb"] == 3, row
         assert host.request(asked, timeout=30)["weightsMb"] == 3
