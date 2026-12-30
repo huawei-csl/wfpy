@@ -302,10 +302,11 @@ class WorkflowGraph:
         self.factory_builder: Any = None
         self.factory_parameters: list[dict[str, Any]] = []
         # The declared `@workflow(inputs=, outputs=)` ports and where each is
-        # written; the runner fills them from the WorkflowDef.
+        # written, by its side (`in`, `out`) and its name, which an input and
+        # an output may share; the runner fills them from the WorkflowDef.
         self.input_names: dict[str, Any] = {}
         self.output_names: dict[str, Any] = {}
-        self.port_sources: dict[str, dict[str, Any]] = {}
+        self.port_sources: dict[tuple[str, str], dict[str, Any]] = {}
         # The code of the workflow's builder, whose frame names the line of a
         # helper's call (`Connection.called_at`); None for a class workflow.
         self.builder_code: Any = None
@@ -314,7 +315,7 @@ class WorkflowGraph:
         self.control_local_names: dict[str, str] = {}
         # The extension of each boundary port that declares one
         # (`core.declared_port_exts`), said as the port's `ext` in the export.
-        self.port_exts: dict[str, str] = {}
+        self.port_exts: dict[tuple[str, str], str] = {}
         self.actors: dict[str, ActorRecord] = {}
         self.connections: list[Connection] = []
         # Each `connect()` of two ports already joined, with the connection
