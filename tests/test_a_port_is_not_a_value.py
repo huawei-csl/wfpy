@@ -205,6 +205,7 @@ def test_a_port_used_as_a_value_is_refused_and_drawn_so(tmp_path: Path, form: st
         assert len(replayed["errors"]) == 1 and shown == {on: [said]}
     else:
         assert shown == {port.partition(".")[0]: [said]}
+        assert not [e for e in replayed["errors"] if "unsupported operand" in e["message"]]
 
     # The sidecar's, read from the source.
     graph = _sidecar(path)

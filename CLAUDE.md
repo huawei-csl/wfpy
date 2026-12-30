@@ -177,10 +177,10 @@ src/wfpy/
 │                              line: `FailedGeneration` makes both; `fields_of`,
 │                              `parts_read`
 ├── _graph_export.py           Graph JSON export (diagram IR serialization)
-├── _port_value.py         A port is no value in a workflow's body: the operators a
-│                          port refuses there (`NoValue`, the base of the two port
-│                          classes, `PortIsNoValue`), and the same read from the
-│                          source (`asked`, `refused_values`)
+├── _port_value.py             A port is no value in a workflow's body: the operators a
+│                              port refuses there (`NoValue`, the base of the two port
+│                              classes, `PortIsNoValue`), and the same read from the
+│                              source (`asked`, `refused_values`)
 ├── _graph_context.py          Shared _current_graph (breaks core↔graph cycle): a
 │                              module attribute held in a context variable, so
 │                              two graphs built at once on two threads keep apart

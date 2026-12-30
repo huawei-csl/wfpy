@@ -473,7 +473,9 @@ def test_a_name_that_holds_a_port_runs_and_is_said_not_drawn(tmp_path: Path) -> 
         ("end_not_read", "warning", line)
     ]
     assert "partial" not in graph
-    either = _file(tmp_path, "p, q = Send(values=[0]), Send(values=[1])\nc = if_(p.Out if NOW else q.Out)")
+    either = _file(
+        tmp_path, "p, q = Send(values=[0]), Send(values=[1])\nc = if_(p.Out if NOW else q.Out)"
+    )
     assert [e["code"] for e in _sidecar(either)["errors"]] == ["end_not_read"]
 
 
@@ -982,9 +984,10 @@ def test_a_value_written_beside_a_connection_is_refused(
     if refused:
         assert (reply.status, (reply.diagnostic or {})["code"]) == ("error", "two_sources")
         # The file has no condition: what is said is what `c` reads.
+        producer, line = made.rpartition("(")[2].partition(",")[0], len(before.splitlines())
         assert reply.message == (
-            f"c already reads {'p' if parameter == 'condition' else 's'}.Out. See line {len(before.splitlines())} of wf.py. It can have "
-            "one or the other: take that connection out to write a value."
+            f"c already reads {producer}. See line {line} of wf.py. It can have one or the other: "
+            "take that connection out to write a value."
         )
         assert file.read_text() == before
         return
