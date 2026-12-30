@@ -54,6 +54,7 @@ import wfpy._models_needed as _models_needed
 import wfpy._run_folder as _run_folder
 import wfpy._stop_runtime as _stop_runtime
 import wfpy._viewer_files as _viewer_files
+from wfpy._file_names import output_file
 from wfpy._stdio_runtime import say
 from wfpy._generation_runtime import GENERATION_TRANSPORTS, LocalModels
 from wfpy._generation_runtime import failed_firing as failed_generation
@@ -81,6 +82,7 @@ from wfpy.core import (
     declared_port_exts,
 )
 from wfpy.graph import (
+    READS_EVERY_PRODUCER,
     ControlNodeRecord,
     ControlPortInstance,
     ScopeRecord,
@@ -1323,9 +1325,13 @@ def _is_actor_maybe_ready(actor: RuntimeActor) -> bool:
                 if consumes == {}:
                     return True
 
-    # At least one input queue has a token
+    # At least one input queue it reads has a token: a port has a queue for
+    # each producer connected into it, and all but the kinds that read every
+    # producer read the first alone. Of a viewer's, any may hold the token
+    # there is: the first producer may have sent its last, or send none.
+    every = actor.kind in READS_EVERY_PRODUCER
     for queues in actor.in_queues.values():
-        if queues and queues[0].size() > 0:
+        if any(queue.size() > 0 for queue in (queues if every else queues[:1])):
             return True
 
     return False
@@ -2719,12 +2725,8 @@ def _step_agent(
     _has_validators = bool(_lsp_configs) or bool(agent_spec.output_validators)
     _max_val_attempts = _max_validator_attempts(agent_spec) if _has_validators else 0
     
-    # Build agent input file path map for {input_<Port>} validator substitution
-    _agent_input_paths: dict[str, str] = {}
-    for _port_name, _fi_meta in file_inputs.items():
-        _path = _fi_meta.get("path") if isinstance(_fi_meta, dict) else None
-        if _path and isinstance(_path, str) and os.path.isfile(_path):
-            _agent_input_paths[_port_name] = _path
+    # The files a validator's {input_<port>} stands for
+    _agent_input_paths = _agent_val_runtime.input_paths_by_word(file_inputs, meta.input_ports)
     
     # For ACP mode, pass validators to the agent so it can validate itself
     _acp_validators = None
@@ -3356,9 +3358,8 @@ def _step_agent(
         for port_name, pd in meta.output_ports.items():
             if _is_resource_type(pd.port_type):
                 # All File outputs are now materialized into _agent_out_dir
-                out_file = (
-                    _agent_out_dir
-                    / f"{actor.name}__{port_name}__{actor.fire_count}{pd.ext or '.txt'}"
+                out_file = output_file(
+                    _agent_out_dir, actor.name, port_name, actor.fire_count, pd.ext or ".txt"
                 )
                 file_path = str(out_file)
                 if not out_file.exists():
@@ -3734,9 +3735,18 @@ def _step_workflow_instance(
 
 
 def _step_viewer(actor: RuntimeActor, plan: FifoPlan, verbose: bool) -> bool:
-    """Consume tokens from viewer inputs (sink — no output)."""
+    """Consume tokens from viewer inputs (sink — no output).
+
+    A firing takes every token that waits, whichever producers sent them:
+    the ports in their order, each port's producers in the order they are
+    connected, each producer's tokens as it sent them. The order is read from
+    the graph and the queues alone, so a resume from a checkpoint, whose
+    queues hold what the stopped run's held, takes them alike. Which tokens
+    had come by a firing is the run's own (its producers fire in parallel):
+    the journal says each firing's queues, in the order taken, with how many
+    of each, and a replay takes those."""
     fired = False
-    for port_name, queues in actor.in_queues.items():
+    for queues in actor.in_queues.values():
         for q in queues:
             while q.size() > 0:
                 token = q.dequeue()

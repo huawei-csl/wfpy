@@ -1434,6 +1434,15 @@ class Make:
         return "a"
 
 
+@{w}task
+class Take:
+    class Ports:
+        In = {w}Port[str](direction="in")
+
+    def action(self, x: str) -> None:
+        return None
+
+
 @{w}workflow(inputs={{"Go": bool, "Items": list}}, outputs={{}})
 def flow() -> None:
     x = Make()
@@ -1629,9 +1638,8 @@ def test_a_connection_the_name_connect_cannot_write_is_refused_in_words(
     file: Path, lines: str, local: str, said: str
 ) -> None:
     text = BASE + lines + TASKS.format(w="") + local + "    b = Take()\n"
-    text = text.replace("Take", "Make")
     file.write_text(text, encoding="utf-8")
-    reply = _ask(file, "connect", from_port=_actor("x", "Out"), to_port=_actor("b", "Out"))
+    reply = _ask(file, "connect", from_port=_actor("x", "Out"), to_port=_actor("b", "In"))
     assert (reply.status, reply.message) == ("error", f"{said}, then try again.")
     assert file.read_text(encoding="utf-8") == text
 
@@ -1649,10 +1657,10 @@ def test_a_connection_the_name_connect_cannot_write_is_refused_in_words(
 )
 def test_a_name_connect_that_does_connect_is_used(file: Path, lines: str, local: str) -> None:
     text = BASE + lines + TASKS.format(w="").replace("    x = ", local + "    x = ")
-    file.write_text(text + "    b = Make()\n", encoding="utf-8")
-    reply = _ask(file, "connect", from_port=_actor("x", "Out"), to_port=_actor("b", "Out"))
+    file.write_text(text + "    b = Take()\n", encoding="utf-8")
+    reply = _ask(file, "connect", from_port=_actor("x", "Out"), to_port=_actor("b", "In"))
     assert (reply.status, reply.message) == ("ok", "ok")
-    assert _edges(file) == [("x.Out", "b.Out")]
+    assert _edges(file) == [("x.Out", "b.In")]
 
 
 @pytest.mark.parametrize("op", CONTROLS)
@@ -1695,12 +1703,12 @@ def test_a_file_with_other_uses_for_every_name_is_refused_in_words(file: Path, o
 
 def test_a_file_that_connects_nothing_yet_imports_connect(file: Path) -> None:
     file.write_text(
-        BASE.replace("connect, ", "") + TASKS.format(w="") + "    b = Make()\n", encoding="utf-8"
+        BASE.replace("connect, ", "") + TASKS.format(w="") + "    b = Take()\n", encoding="utf-8"
     )
-    reply = _ask(file, "connect", from_port=_actor("x", "Out"), to_port=_actor("b", "Out"))
+    reply = _ask(file, "connect", from_port=_actor("x", "Out"), to_port=_actor("b", "In"))
     assert (reply.status, reply.message) == ("ok", "ok")
     assert file.read_text(encoding="utf-8").startswith(BASE)
-    assert _edges(file) == [("x.Out", "b.Out")]
+    assert _edges(file) == [("x.Out", "b.In")]
 
 
 LATIN = "# -*- coding: latin-1 -*-\n" + HEAD + "    x = Make()  # caf\u00e9\n"

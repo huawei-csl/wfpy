@@ -31,7 +31,9 @@ from collections.abc import Iterator
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from wfpy._action_keys import name_in
 from wfpy._failure_fields import FailedGeneration, in_parts, saying
+from wfpy._file_names import output_file
 from wfpy._generation_progress import PROGRESS_LINE_S, Progress
 from wfpy._stdio_runtime import remove_status_line, say, status_line
 from wfpy.connectors import HUB_ID, SettingRefused, Told
@@ -42,6 +44,7 @@ if TYPE_CHECKING:
     from wfpy._engines import Ask, Engine
     from wfpy._model_host import InParts
     from wfpy._model_host_client import HostSpec
+    from wfpy._stdio_runtime import LineWriter
     from wfpy.connectors import LoraTable, ModelTable
 
 #: The transports that run a generation model: ``local``, on a model host of
@@ -596,9 +599,39 @@ def default_timeout_ms(transport: Any, output_ports: dict[str, Any]) -> int:
     return DEFAULT_TIMEOUT_MS.get(output_medium(output_ports) or "image", CONVERSING_TIMEOUT_MS)
 
 
+def _roles(input_ports: dict[str, Any], options: dict[str, Any]) -> dict[str, Any]:
+    """``options["roles"]`` by the names of the ports: a key may be a port's
+    attribute, as in an action's ``consumes``."""
+    return {name_in(word, input_ports): r for word, r in (options.get("roles") or {}).items()}
+
+
+def in_names(spec: Any, input_ports: dict[str, Any]) -> Any:
+    """``spec`` with each ``{in.<port>}`` of its prompt and its negative
+    prompt that is written by the port's attribute written by its name."""
+
+    def named(match: re.Match[str]) -> str:
+        kind, word = match.group(1), match.group(2)
+        name = name_in(word, input_ports) if kind == "in" and word else ""
+        # A placeholder holds a word: `_check_template` says it of another.
+        return f"{{in.{name}}}" if re.fullmatch(r"\w+", name) else match.group(0)
+
+    if all(pd.attr_name == name and not pd.aliases for name, pd in input_ports.items()):
+        return spec
+    changes: dict[str, Any] = {}
+    if isinstance(spec.prompt, str):
+        changes["prompt"] = _placeholders().sub(named, spec.prompt)
+    negative = (spec.options or {}).get("negative_prompt")
+    if isinstance(negative, str):
+        changes["options"] = {
+            **spec.options,
+            "negative_prompt": _placeholders().sub(named, negative),
+        }
+    return dataclasses.replace(spec, **changes)
+
+
 def image_roles(input_ports: dict[str, Any], options: dict[str, Any]) -> dict[str, str]:
     """The image inputs and their roles: a single one is the reference."""
-    roles = options.get("roles") or {}
+    roles = _roles(input_ports, options)
     images = [
         name
         for name, pd in input_ports.items()
@@ -624,7 +657,7 @@ def given_roles(
     (`_image_hint`). On ``http-media`` the pictures only."""
     if transport != LOCAL_TRANSPORT:
         return image_roles(input_ports, options)
-    roles = options.get("roles") or {}
+    roles = _roles(input_ports, options)
     others: dict[str, str] = {}
     for name, pd in input_ports.items():
         if not _is_file_port(pd):
@@ -750,6 +783,7 @@ def check_agent_class(
                 "transport='local'"
             )
 
+    spec = in_names(spec, meta.input_ports)
     options = spec.options or {}
     with refusal_of("options"):
         _check_options(where, transport, medium, options, meta)
@@ -981,9 +1015,8 @@ def _parse_size(text: Any) -> tuple[int, int] | None:
 
 
 def _check_inputs(where: str, transport: str, options: dict[str, Any], meta: Any) -> None:
-    roles = options.get("roles") or {}
-    for port in roles:
-        pd = meta.input_ports.get(port)
+    for port in options.get("roles") or {}:
+        pd = meta.input_ports.get(name_in(port, meta.input_ports))
         if pd is None or not _is_file_port(pd):
             raise TypeError(f"{where}: options['roles'] names {port!r}, which is not a File input")
     files = given_roles(meta.input_ports, options, transport)
@@ -1118,6 +1151,12 @@ def _check_placeholders(
             raise TypeError(
                 f"{where}: the {label} names {match.group(0)}, {what} input, which is "
                 "not text"
+            )
+        elif name_in(name, meta.input_ports) != name:
+            raise TypeError(
+                f"{where}: the {label} names {match.group(0)}, whose port is named "
+                f"{name_in(name, meta.input_ports)!r}: a placeholder needs a name of "
+                "letters, digits and _"
             )
         elif name not in texts:
             raise TypeError(
@@ -1602,6 +1641,7 @@ def ask_of(
     options."""
     from wfpy._engines import Ask
 
+    spec = in_names(spec, input_ports)
     options = dict(spec.options or {})
     kind = output_medium(output_ports) or "image"
     takes = _taken_by(engine, kind)
@@ -2209,6 +2249,7 @@ def invoke_generation(
         payload = json.loads(payload_text)
         instance = str(plan_options.get("_wf_instance_path") or payload.get("instance") or "")
         actor_name = str(payload.get("instance") or instance.rsplit("/", 1)[-1])
+        spec = in_names(spec, plan_options.get("_wf_input_ports") or {})
         options: dict[str, Any] = dict(spec.options or {})
         resolved = resolve(spec, plan_options)
         table = resolved.model
@@ -2241,7 +2282,8 @@ def invoke_generation(
             ext = _ext(pd)
             seed = firing_seed(base, instance, fire_count, attempt, port)
             seeds[port] = seed
-            path = (out_dir / f"{actor_name}__{port}__{fire_count}__a{attempt}{ext}").resolve()
+            file = output_file(out_dir, actor_name, port, fire_count, f"__a{attempt}{ext}")
+            path = file.resolve()
             outputs.append({"port": port, "path": str(path), "ext": ext, "seed": seed})
         revision = table.revision or options.get("revision")
         variant = table.variant or options.get("variant")
@@ -3513,6 +3555,39 @@ def _pull_request(
     }
 
 
+def _pull_events(
+    said: Any, writer: LineWriter | None, watch: Any, kept: dict[str, Any] | None = None
+) -> Any:
+    """What a pull does with each event of its download, on the thread that
+    reads the host: ``watch`` at once (``kept`` beside the event's own
+    fields), and ``said``, which writes its lines, by ``writer`` where the
+    command has one, so that a reader that has stopped reading does not hold
+    that thread."""
+
+    def on_event(event: dict[str, Any]) -> None:
+        if watch is not None:
+            watch({**event, **(kept or {})})
+        if writer is None:
+            said(event)
+            return
+        # How far the download is, not that it begins or has ended: a later
+        # one says all of it again.
+        progress = event.get("event") == "downloading" and "cache" not in event
+        writer.put(lambda: said(event), replaces=progress)
+
+    return on_event
+
+
+def _pull_lines_end(lines: _DownloadLines, writer: LineWriter | None) -> None:
+    """A pull's download has ended, or was stopped: its words are taken from
+    the terminal's line, by the thread that writes them, so that they do not
+    come back under the command's next line."""
+    if writer is None:
+        lines.close()
+    else:
+        writer.put(lines.close)
+
+
 def pull_model(
     name: str,
     *,
@@ -3524,12 +3599,14 @@ def pull_model(
     discard: bool = False,
     watch: Any = None,
     asks: dict[str, Any] | None = None,
+    writer: LineWriter | None = None,
 ) -> dict[str, Any]:
     """``wfpy models pull``: the model an agent's ``model=name`` would load,
     put in its host's cache (or, with ``download`` false, whether it is
     there). The host is started and ended here. A folder is not pulled: it
     is loaded where it is. ``progress``, where given, gets each event of the
-    download (``downloading``, ``downloaded``) in place of the lines."""
+    download (``downloading``, ``downloaded``) in place of the lines;
+    ``writer``, where given, writes them (`_pull_events`)."""
     import types
 
     from wfpy import connectors
@@ -3588,17 +3665,10 @@ def pull_model(
             f"model {name!r} is the folder {model_id}, which a run loads where it is: a folder is "
             "not pulled"
         )
-    on_event = progress or _DownloadLines("", table, resolved.host.name, say_line=say).event
-    if watch is not None:
-        said = on_event
-
-        # What a stop keeps of listed files is read from their store.
-        kept = {"look": _store_of(table, resolved.host.env).look} if listed else {}
-
-        def on_event(event: dict[str, Any]) -> None:
-            watch({**event, **kept})
-            said(event)
-
+    lines = _DownloadLines("", table, resolved.host.name, say_line=say)
+    # What a stop keeps of listed files is read from their store.
+    kept = {"look": _store_of(table, resolved.host.env).look} if watch and listed else {}
+    on_event = _pull_events(progress or lines.event, writer, watch, kept)
     generations = Generations()
     reply: dict[str, Any] = {}
     REGISTRY.run_started()
@@ -3618,6 +3688,7 @@ def pull_model(
             late=late,
         )
     finally:
+        _pull_lines_end(lines, writer)
         REGISTRY.run_finished()
         if look is not None and not discard and not reply.get("cached"):
             look.not_here()  # what a note says of it is of before
@@ -3699,6 +3770,7 @@ def pull_lora(
     discard: bool = False,
     watch: Any = None,
     model: str | None = None,
+    writer: LineWriter | None = None,
 ) -> dict[str, Any]:
     """``wfpy models pull --lora``: the LoRA ``options["loras"]`` would name
     by ``name``, put in the cache of its host (``lora_host``), or with
@@ -3724,14 +3796,8 @@ def pull_lora(
         if discard:
             late = DISCARD_S, _can_discard(look.engine)
     spec = _host_spec(lora_host(workspace, host)) if look is None else look.host
-    on_event = progress or _DownloadLines("", table, spec.name, lora=True, say_line=say).event
-    if watch is not None:
-        said = on_event
-
-        def on_event(event: dict[str, Any]) -> None:
-            watch(event)
-            said(event)
-
+    lines = _DownloadLines("", table, spec.name, lora=True, say_line=say)
+    on_event = _pull_events(progress or lines.event, writer, watch)
     request = {
         "op": "pull",
         "engine": "diffusers",
@@ -3753,6 +3819,7 @@ def pull_lora(
         started, _ = REGISTRY.host_for(spec, generations)
         reply = pull(started, request, on_event=on_event, generations=generations, late=late)
     finally:
+        _pull_lines_end(lines, writer)
         REGISTRY.run_finished()
         if look is not None and not discard and not reply.get("cached"):
             look.not_here()

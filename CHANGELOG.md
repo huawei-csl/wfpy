@@ -1530,6 +1530,92 @@ and Claude Code a turn as well.
     name another port of its side has (`port_exists`).
   - `renamePort`, `deleteEntityPort` and `reorderEntityPorts` refuse to leave
     a line of `Ports` that reads a port (`Input = In`) without it.
+- A port of a workflow whose name holds a dot (`inputs={"a.b": str}`) is drawn
+  with its connections. The sidecar's graph and the drawing of a file that
+  does not import read `connect("a.b", up.In)` as the port `b` of a node `a`,
+  and `connect` refused it (`unknown node: "a`).
+- `connect(getattr(a, "Out"), b.In)` is drawn from `a.Out` by the sidecar and
+  in the drawing of a file that does not import, as by a run. They drew the
+  text `getattr(a, "Out")` as an input of the workflow. An end that only a run
+  can say (`getattr(a, NAME)`, `ends["x"]`, an f-string, a variable) was drawn
+  as a port of the workflow too: the connection is left out now, and a warning
+  on the graph and on its nodes says so (`end_not_read`).
+  - `connect`, `deleteEdge` and `deleteNode` find a connection written with
+    `getattr`.
+- An action whose `consumes` names a port by its attribute fires:
+  `consumes={"A": 1}` for `A = Port[str](direction="in", name="X")`. Only the
+  name `X` was read, and with `A` the action never fired, without a word. The
+  same holds for `produces` and for the keys of a dict the action returns.
+  - A node with an action that reads a port its class does not have is warned
+    of, once a class, at the action's line: `Up.go can never fire: Up has no
+    port 'Inn'. Its input port is 'In'.` Nothing said so before. The run goes on
+    as it did, and the node's other actions fire: a class may have such an
+    action from a mixin, or from a base that has more ports. An action that
+    reads a port declared `direction="out"` fires only when something is
+    connected into that port, and is warned of too.
+  - A key of `produces` that names no output port of the node's class is warned
+    of. The action still fires, as before.
+  - The sidecar's graph, and the drawing of a file that does not import, say
+    both as a warning on the node (`action_key`), of a class the source wholly
+    tells.
+  - `deleteEntityPort` and `renamePort` find the port an action's key names by
+    the same rule.
+- `deleteEdge` takes the ends of a connection as `connect` does: by the ids of
+  the graph (`sourceId`, `targetId`, or an id in `from_expr` and `to_expr`)
+  and as ports (`from_port`, `to_port`), besides an expression. An id was
+  refused as `edge_not_found`, or with an internal error. An id that says a side
+  its port does not have (`wf:out:Go` of an input `Go`) names no connection.
+- `deleteEdge` takes out the one `connect(...)`. It removed the whole line: of
+  `a = Up(); connect("Go", a.In)` the node went too, and the file failed with a
+  `NameError`. `deleteNode` and `deletePort` of a workflow leave no `;` behind
+  at the end of such a line.
+- `connect` and `checkConnection` refuse an end given as a port (`from_port`,
+  `to_port`) that is declared on the other side, as they refuse one given by an
+  id (`invalid_source_direction`, `invalid_target_direction`). `connect` wrote
+  such a connection, which carried nothing. One that an action uses all the
+  same, by a key of `consumes` that is the name of an output or one of
+  `produces` that is the name of an input, is still written, and so is one that a
+  nested workflow joins so. A string that names an output of the workflow as the
+  source, or an input as the target, is written as before, and the reply warns of
+  it (`port_of_the_other_side`).
+  - A port declared `direction="inout"` is accepted on either side in every
+    form. By an id or an expression it was held to the side its name gives.
+  - A port declared with no direction is written on either side when it is given
+    as a port, as before, and the reply now warns of it
+    (`port_without_direction`) and says what to write.
+- `{input_<port>}` in the `args` of an agent's `output_validators` may be the
+  attribute of an input with a name of its own, as well as the name. The
+  attribute stayed in the command as text.
+- An `@agent` or a `@tool` whose port has a name of its own (`A =
+  Port[File](direction="in", name="Doc")`) fires and delivers. With such an
+  input it never fired, and what it gave on such an output reached no node; a
+  tool or an agent beside it ran, and nothing said why. A StreamBlocks instance
+  had the same fault, and `wfpy run` did not list the file of a viewer whose
+  port has a name when the token was the path as text. A tool's `{in.<port>}`,
+  `mock_outputs`, the `ports` of a validator and an agent's reply may use the
+  port's name or its attribute. An agent is told the name, and the files of its
+  outputs in `work/` carry it. `TaskMeta.input_ports` and `output_ports` are
+  keyed by the name.
+- A port's name is never read as a path. The file of a workflow's output named
+  `../x`, or `/tmp/x`, was written outside the run's folder, one named
+  `the/doc` in a folder `the` of it (and not at all for text, or from a nested
+  workflow: the run failed). Each file named after a port is now one file in
+  the folder the run made for it: a name that cannot be a file's name has `_`
+  for what it cannot hold and a mark after it, `the_doc-36c9f1cb.txt`. A name
+  that can be one is kept.
+- The sidecar's graph says of `connect("In", a)`, a node given for one of its
+  ports, what a run says when it refuses it, as an error at that line and on the
+  node, and the same of a value that is no port (`connect("In", 3)`). It drew a
+  port `a` of the workflow. A run says of a nested workflow made in the call
+  (`connect("In", child())`) the workflow's name, and of a `loop` or an `if_`
+  given whole its ports.
+- The tokens of two queues of a run whose port names differ only in letters
+  outside ASCII (`é`, `è`) are no longer written to one file, where the queue
+  trace showed the later one for both.
+- A file an action gives on a port with a name of its own (`Out =
+  Port[File](direction="out", name="Named")`) is copied into the run's `work/`
+  folder, as the file of any other port is. The next node was given the path
+  the action wrote to, which a later firing could write over.
 - In the sidecar's `exportGraph`, no two edges share an `id`. It was counted
   from `e1` again in the scope of each `loop` or `if_`, so a graph with a
   connection in two of them was refused by an editor, as above. The ids run
@@ -1556,6 +1642,41 @@ and Claude Code a turn as well.
   while an agent's question is open. After one, once its firings have
   ended, the process waits 5 seconds at most for a reader to take the
   outputs and the last line, and another Ctrl-C ends it at once.
+- `wfpy models pull`, with `--json-lines` or without, could not be stopped
+  once its reader had stopped reading without going (a pager on its first
+  page, a terminal held by Ctrl-S, an editor that no longer reads): no
+  number of Ctrl-C ended it, and the download went on. The same reader
+  also ended a download that went well, taken for one that receives nothing
+  once `download_stall_s` had passed. Its lines are now written by a thread
+  that does nothing else, so the model host is read whatever the reader
+  does, and the progress lines that wait for a reader are one, the last.
+  One Ctrl-C stops the download, keeps what it had as after any stop, says
+  so on the stream that is read, and gives up within 5 seconds the line
+  that nobody reads. With `--json-lines`, where that line was all the stop
+  said, a line on stderr now says after 2 seconds that nothing reads the
+  lines, and that wfpy waits 3 more seconds for a reader. One that reads,
+  however slowly, is waited for and has its `end`. The other `wfpy models` commands and `wfpy
+  engines` end the same way, also when the Ctrl-C comes while they print
+  what they found, and how far a check of files placed by hand is holds
+  back no model host. A second Ctrl-C now ends at once a model host that
+  does not close, which took 10 seconds.
+- `wfpy models pull` into a pipe or a file: its lines came all together at
+  its end. Each now comes as it is said.
+- What `wfpy models pull` says when it does not end as planned:
+  - A failure is on stderr whether or not anybody reads stdout, with
+    `--json-lines` too where its `end` found no reader. A Ctrl-C after it
+    says that the pull had failed.
+  - A Ctrl-C before the download began says so. It said that the files the
+    download had completed stay in the cache. With `--json-lines` there is an
+    `end` then too, and a Ctrl-C while the command starts or ends no longer
+    shows a Python traceback, in any `wfpy models` or `wfpy engines` command.
+  - A reader that goes once the pull has ended is said to have missed its
+    last lines. wfpy said that the pull had stopped.
+- A download that wfpy has ended while the disk still writes its file is said
+  so, once, and wfpy no longer waits for it twice. Its process is gone as soon
+  as the disk answers. wfpy said that it still ran, or nothing at all.
+- On Python 3.10, how far a download is was cut to one character on a
+  terminal that says no width; it is now taken as 80 columns wide.
 - What wfpy does around a model's load and generation is now one code for
   every engine, and six things differ from before:
   - After a picture, the free memory held to `headroom_mb` is read once its
@@ -2876,6 +2997,13 @@ and Claude Code a turn as well.
     request with no end at all, for a file `connect` may not write and for an
     `expectedRevision` that is no longer the file's. It answers what `connect`
     answers to the same request.
+- A viewer with several producers on one port shows what each of them sends. A
+  picture or a file whose producer finished after the one connected first had
+  sent its last was never shown, and stayed in the run's `leftovers`; with a
+  first producer that sent nothing, the viewer showed none at all. A firing of
+  a viewer takes what waits, the producers in the order they are connected.
+  Nothing changes for the nodes that read the producer connected first. It was
+  so since the first release.
 
 ### Documentation
 - A task's folder for the files it makes: the run's, which

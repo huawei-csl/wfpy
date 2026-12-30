@@ -19,8 +19,9 @@ from typing import Any
 
 import pytest
 
+from test_a_pull_without_a_reader import _HOST_END_S, _LOADED_S, _Command
 from test_engine_door import _LISTED, _wfpy
-from wfpy import _engine_look, _engines, _ready_notes, run
+from wfpy import _engine_look, _engines, _ready_notes, cli, run
 from wfpy._model_host_client import REGISTRY, ModelHostError
 from wfpy._models_needed import ModelsMissing
 
@@ -766,6 +767,37 @@ def test_a_look_that_takes_long_says_so_and_is_bounded_by_the_hosts_limit(
         "[wfpy] oil: not checked, and the run starts all the same: ",
     )
     assert waits in said and bound in said[said.index(goes_on) :]
+
+
+@pytest.mark.skipif(os.name != "posix", reason="SIGINT")
+@pytest.mark.parametrize("presses", [1, 2, 4])
+@pytest.mark.parametrize("argv", [("needed", "flow.py"), ("list", "--check")], ids="-".join)
+def test_a_ctrl_c_while_a_look_runs_ends_the_command_with_one_line(
+    project: Project, tmp_path: Path, argv: tuple[str, ...], presses: int
+) -> None:
+    """On a look that no signal ends and that never gives Python's lock back,
+    so that its host is still being ended as the next Ctrl-C comes."""
+    project.does(
+        "import re, signal",
+        "signal.pthread_sigmask(signal.SIG_BLOCK, signal.valid_signals())",
+        "with open(home + '/begun', 'w') as fp:",
+        "    fp.write(f'{os.getppid()} {os.getpid()} begun')",
+        "re.match('(a+)+$', 'a' * 60 + 'b')",
+    )
+    command = _Command(tmp_path, str(project.folder / "flow.py"), *argv)
+    try:
+        begun = project.home / "begun"
+        command.until(lambda: begun.exists() and "begun" in begun.read_text(), "look")
+        command.pids = [int(pid) for pid in begun.read_text().split()[:2]]
+        for _ in range(presses):
+            command.ctrl_c()
+        command.ended_by_sigint(cli._LAST_WRITES_S + _HOST_END_S + _LOADED_S)
+        said, line = command.err.whole(), "interrupted: the check was stopped\n"
+        # The third one ends the process at once, before the line or after it.
+        assert said == line or (presses > 2 and said == ""), said
+        assert command.out.whole() == ""
+    finally:
+        _Command.started.pop().end()
 
 
 # ── A model that is a folder, and a LoRA ────────────────────────────────
