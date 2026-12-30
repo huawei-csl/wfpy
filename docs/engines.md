@@ -489,7 +489,8 @@ the files that you tried your engine with: `wc -c FILE` and `sha256sum FILE`.
 wfpy keeps the files in `~/.cache/wfpy/models`, or in the folder that
 `WFPY_MODEL_CACHE` names. Where the host's `python` is a script that shuts the
 process in (a container, `bwrap`), let it see that folder, the engine's own
-folder and the run's folder.
+folder, the run's folder and the whole folder of wfpy, not `_model_host.py` alone.
+`python -c "import wfpy; print(wfpy.__path__[0])"` says where that one is.
 
 **A person who has the files already** can put them there by hand. They go in the
 folder `files` inside that one, each with its sha256 as its whole name, and no

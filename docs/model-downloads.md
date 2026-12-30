@@ -445,7 +445,7 @@ at 0 and at 1 alike. A Ctrl-C ends the command as it ends `list --check`.
   CogVideoX-2b), and `dtype` where its table's dtype names a part its class
   does not cast to (an SDXL `vae`), and `packages` where a class the load
   makes calls a package outside diffusers' check that it is installed and
-  the host's interpreter lacks it (`_model_host.CLASS_PACKAGES`: Wan's
+  the host's interpreter lacks it (`driver.CLASS_PACKAGES`: Wan's
   image-to-video, VACE and video-to-video classes, SkyReels-V2's,
   Helios's, ChronoEdit's and PRX's call `ftfy` at every prompt, and six
   Cosmos classes build `cosmos_guardrail`'s safety checker at their start;
@@ -461,7 +461,7 @@ at 0 and at 1 alike. A Ctrl-C ends the command as it ends `list --check`.
   pictures, it starts from a picture and the agent gives none, diffusers
   makes no picture from text with it, it cannot be stopped part way
   through): both by the load's own rule of the class
-  (`_model_host._check_class`), which reads the library, so a model with no
+  (`driver._check_class`), which reads the library, so a model with no
   note of what its class runs, and a folder, is asked of its host (`list
   --check`, which names no agent, does not ask it of a folder); `size`
   where a video agent's `options["size"]` has a width or a height its model
@@ -709,6 +709,7 @@ package that is there already.
 | `video-writer` | the packages that write an `.mp4` file |
 | `no-ffmpeg` | ffmpeg, though the package that brings it is there: `fix` says how to give the host one |
 | `engine-code` | nothing: the engine's own code cannot be loaded, and `detail` says why |
+| `wfpy-file` | a file of wfpy's own, which the host does not find, cannot read or cannot load: `reason` names it and says why |
 
 More codes and cases may come: a reader shows `reason` and `fix` of one it does
 not know. A text of more than 4,000 characters keeps its start and its end; a
@@ -769,7 +770,7 @@ line, with the lines for the person's own file.
 `--variant` names a variant of the repository's weights: one it has not is
 an `Error:` line, and no table names it.
 
-wfpy's verdict on a model is the load's own checks (`_model_host`'s
+wfpy's verdict on a model is the load's own checks (the driver's
 `_check_classes`, `_check_listing`, `_check_tokenizers`, `_check_kind`, and
 the class diffusers' auto pipelines make, by its own `_get_task_class`),
 applied to `model_index.json` and the repository's file listing as the hub
@@ -796,7 +797,7 @@ file's name, an error of the hub's) is said through one function
 (`_hub_models.shown`): each character that does not print is shown as its
 escape and not sent, at most 400 bytes of it (2,000 for an error line). The
 load's own words show a name from a model's files the same way
-(`_model_host._plain`), in a run's error line too. The JSON keeps the text
+(`driver._plain`), in a run's error line too. The JSON keeps the text
 whole, escaped by JSON.
 
 ### `search --json`
