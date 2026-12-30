@@ -1490,10 +1490,9 @@ def _end_group(
     first has all of it but ``GROUP_GONE_WAIT_S``: a thread that the disk
     holds in an ``open()`` writes its file into the folder when the disk
     answers, stopped or killed, and read sooner that file is not seen, and
-    stays. Nor would the end come sooner: a thread that cannot stop yet cannot
-    end either. On macOS, which says a group stopped while a thread of it is
-    still in an ``open()``, the files are removed before the kill, and read
-    again after each removal (the host's ``_stop_download`` says why)."""
+    stays. On macOS, which says a group stopped while a thread of it is still
+    in an ``open()``, the files are removed before the kill, and read again
+    after each removal (the host's ``_stop_download`` says why of both)."""
     deadline = time.monotonic() + GROUP_END_S if by is None else by
     stopped_by = deadline - GROUP_GONE_WAIT_S
     held = set() if held is None else held

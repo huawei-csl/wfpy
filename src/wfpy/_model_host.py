@@ -220,6 +220,15 @@ DOWNLOAD_END_S = 3.0
 #: How long past ``DOWNLOAD_END_S`` the process that ends a download from
 #: outside may run, before it kills the download as it is and ends.
 END_LATE_S = 2.0
+#: All that process is given of the download's environment: what a Python
+#: needs to start (where its libraries are, how the system writes a file's
+#: name). The rest holds the person's secrets, the token of the download's
+#: server among them, and it asks no server.
+END_DOWNLOAD_ENV = (
+    "LANG", "LC_ALL", "LC_CTYPE", "LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH",
+    "DYLD_FRAMEWORK_PATH", "DYLD_FALLBACK_LIBRARY_PATH",
+    "DYLD_FALLBACK_FRAMEWORK_PATH", "SYSTEMROOT",
+)  # fmt: skip
 #: On macOS, the time between two reads of a stopped process's open files
 #: (``_settled_open_files``): its state says stopped before the threads that
 #: were off a CPU in the kernel have finished their system calls, and an
@@ -2030,8 +2039,10 @@ def _stop_download(
     The stop has one deadline, ``timeout`` from now, and the wait for every
     thread to be stopped has all of it. A thread that the disk holds in an
     ``open()`` writes its file into the folder when the disk answers, stopped
-    or killed: read sooner, that file is not seen, and stays. Nor would the
-    stop be over sooner: a thread that cannot stop yet cannot end either.
+    or killed: read sooner, that file is not seen, and stays. On a local disk
+    the stop would be over no sooner, since such a thread cannot end either;
+    where a kill ends the wait and a stop does not (a network drive can be
+    one), it takes its whole time for it.
 
     A process can be said stopped while a thread of it is still in an
     ``open()``: on macOS always, on Linux past the deadline. That thread
@@ -2123,13 +2134,30 @@ def _every_task_stopped(pid: int) -> bool:
 
 def _end_downloads() -> None:
     """End every download of the host, within ``DOWNLOAD_END_S`` in all: the
-    host is ending, by the end of its stdin or its parent gone."""
+    host is ending, by the end of its stdin or its parent gone. Each is ended
+    on a thread of its own: ended in turn, one that the disk holds took the
+    whole of that time, and the next was read before it had stopped."""
     _DOWNLOADS_ENDING.set()
     deadline = time.monotonic() + DOWNLOAD_END_S
     with _DOWNLOADS_GUARD:
         running = list(_DOWNLOADS)
-    for download in running:
+
+    def end(download: _Download) -> None:
         download.end(deadline - time.monotonic())
+
+    threads, in_turn = [], []
+    for download in running:
+        thread = threading.Thread(target=end, args=(download,), name="end", daemon=True)
+        try:
+            thread.start()
+        except RuntimeError:  # the system has no thread to give
+            in_turn.append(download)
+        else:
+            threads.append(thread)
+    for download in in_turn:
+        end(download)
+    for thread in threads:
+        thread.join()
 
 
 def _continued_by_the_hosts_end() -> None:
@@ -2218,8 +2246,9 @@ def _end_from_outside(caches: list[PartialFiles]) -> None:
     and a file that a thread of it opens in between stays.
 
     That process is in the host's group, as the download is, so that wfpy's
-    end of that group ends it too. ``caches``: where the partial files are;
-    none, and there is nothing to remove."""
+    end of that group ends it too. It is given ``END_DOWNLOAD_ENV`` alone of
+    the environment. ``caches``: where the partial files are; none, and there
+    is nothing to remove."""
     if not caches:
         return
     where = caches[0]
@@ -2229,6 +2258,7 @@ def _end_from_outside(caches: list[PartialFiles]) -> None:
             [*program, END_DOWNLOAD_ARG, str(os.getpid()), where.folder, where.pattern],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
+            env={name: os.environ[name] for name in END_DOWNLOAD_ENV if name in os.environ},
         ).wait(timeout=END_FROM_OUTSIDE_S)
     except Exception:  # whatever kept it from that end, it ends all the same
         pass

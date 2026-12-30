@@ -4983,14 +4983,17 @@ def test_a_disk_that_does_not_answer_holds_a_stop_until_its_deadline(
 ) -> None:
     """The stop ends by its deadline all the same: the download is killed,
     the files it had open are removed, and wfpy's trace names the thread that
-    had not stopped. The file that the disk still owes is the one that stays."""
+    had not stopped. The file that the disk still owes is the one that stays.
+    The deadline is the one the end of a group is given (a stop at once gives
+    it its own), not the one it takes where it is given none, here a minute."""
     trace = tmp_path / "trace.txt"
     monkeypatch.setattr(_client_module, "_GROUP_END_TRACE", str(trace))
+    monkeypatch.setattr(_client_module, "GROUP_END_S", 60.0)
     with _held_in_an_open(tmp_path) as (proc, opened, waited_for, _let_go):
         assert opened.exists()
         took = _stop_or_end(by, proc, tmp_path, 1.0)
         assert not opened.exists() and waited_for.exists()
-        assert took < 10, took
+        assert took < 30, took
     assert proc.returncode == -signal.SIGKILL
     if by == "wfpy":
         said = trace.read_text()
@@ -5025,6 +5028,76 @@ def test_a_removal_held_past_the_stops_deadline_is_followed_by_a_read(
         assert proc.wait(timeout=30) == -signal.SIGKILL
     assert removed == [["a.incomplete"], ["b.incomplete"]]
     assert (opened.exists(), waited_for.exists()) == (False, False)
+
+
+class _InOrder(dict[Any, None]):
+    """A host's downloads, in the order they were started."""
+
+    def add(self, download: Any) -> None:
+        self[download] = None
+
+    def discard(self, download: Any) -> None:
+        self.pop(download, None)
+
+
+@_READS_OPEN_FILES
+@pytest.mark.skipif(not _LINUX_PROC, reason="Linux's threads, as /proc gives them")
+def test_a_download_that_the_disk_holds_takes_no_time_of_the_next(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A host that ends has two downloads, each with a thread in an
+    ``open()``. The disk answers the first only once the second is gone, and
+    the second a moment after it has been stopped. Ended in turn, the second
+    was sent its stop when the first had taken all of the time there is, and
+    was read before its thread had stopped: its late file stayed."""
+    monkeypatch.setattr(host_program, "_DOWNLOADS", _InOrder())
+    monkeypatch.setattr(host_program, "_DOWNLOADS_ENDING", threading.Event())
+    monkeypatch.setattr(host_program, "DOWNLOAD_END_S", 20.0)
+    folders = [tmp_path / name for name in ("first", "second")]
+    for folder in folders:
+        folder.mkdir()
+    with _held_in_an_open(folders[0]) as first, _held_in_an_open(folders[1]) as second:
+        for (proc, *_), folder in zip((first, second), folders):
+            host_program._Download(proc, host_program.PartialFiles(str(folder)))
+
+        def answer() -> None:
+            deadline = time.monotonic() + 60
+            while _client_module._state(second[0].pid) != b"T" and time.monotonic() < deadline:
+                time.sleep(0.001)
+            time.sleep(0.5)
+            second[3]()
+            while second[0].poll() is None and time.monotonic() < deadline:
+                time.sleep(0.001)
+            first[3]()
+
+        disk = threading.Thread(target=answer)
+        disk.start()
+        host_program._end_downloads()
+        left = list(host_program._DOWNLOADS)
+        disk.join(timeout=90)
+        assert [proc.wait(timeout=30) for proc, *_ in (first, second)] == [-signal.SIGKILL] * 2
+    assert left == [], "the host's end went on before its downloads had ended"
+    assert [sorted(path.name for path in folder.iterdir()) for folder in folders] == [[], []]
+
+
+def test_a_host_with_no_thread_to_end_its_downloads_on_ends_them_in_turn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A system that gives the host no thread: each download is ended all
+    the same, on the thread that ends the host."""
+
+    def none(self: threading.Thread) -> None:
+        raise RuntimeError("can't start new thread")
+
+    ended = []
+    monkeypatch.setattr(host_program, "_DOWNLOADS", _InOrder())
+    monkeypatch.setattr(host_program, "_DOWNLOADS_ENDING", threading.Event())
+    monkeypatch.setattr(host_program, "_stop_download", lambda proc, *how: ended.append(proc))
+    for proc in ("first", "second"):
+        host_program._Download(proc, host_program.PartialFiles(str(tmp_path)))
+    monkeypatch.setattr(threading.Thread, "start", none)
+    host_program._end_downloads()
+    assert ended == ["first", "second"] and not host_program._DOWNLOADS
 
 
 @_READS_OPEN_FILES
@@ -5579,7 +5652,7 @@ def _until_none_in_the_group_of(host: int, seconds: float = 10) -> dict[int, str
 #: many files does, or the download holds one file open (0). ``ends`` is what
 #: the download has to end it: the ``process`` wfpy starts, ``none`` (the
 #: system can make no process) or one that ``fails`` at once, and says its
-#: process group.
+#: process group and its environment.
 _ITS_HOST_GONE = r"""
 import errno, importlib.util, json, os, subprocess, sys, threading, time
 program, folder, threads, ends = sys.argv[1:5]
@@ -5614,7 +5687,8 @@ def fetch(request, progress):
     elif ends == "fails":
         sys.executable = os.path.join(folder, "fails")
         with open(sys.executable, "w") as script:
-            script.write(f"#!/bin/sh\nps -o pgid= -p $$ > '{folder}/group'\nexit 1\n")
+            script.write(f"#!/bin/sh\nps -o pgid= -p $$ > '{folder}/group'\n")
+            script.write(f"env > '{folder}/environment'\nexit 1\n")
         os.chmod(sys.executable, 0o755)
     held = open(os.path.join(folder, "held.incomplete"), "wb") if threads == "0" else None
     for k in range(int(threads)):
@@ -5715,15 +5789,26 @@ def test_a_download_whose_host_is_gone_is_killed_and_what_kills_it_ends(
 @_READS_OPEN_FILES
 @pytest.mark.parametrize("ends", ["none", "fails"])
 def test_a_download_that_nothing_ends_from_outside_ends_by_itself(
-    tmp_path: Path, stub_python: str, ends: str
+    tmp_path: Path, stub_python: str, monkeypatch: pytest.MonkeyPatch, ends: str
 ) -> None:
     """Its host gone, and no process to be made, or one that does not do its
     work: the download removes the files it has open, and ends. What it
-    starts is in the host's process group, which wfpy ends whole."""
+    starts is in the host's process group, which wfpy ends whole, and is given
+    no secret of the person's: neither the variable of a server's token, which
+    has any name, nor its value."""
+    monkeypatch.setenv("HF_TOKEN", "hf_madeup")
+    monkeypatch.setenv("ANY_NAME_AT_ALL", "sk-madeup")
+    monkeypatch.setenv("LD_LIBRARY_PATH", str(tmp_path / "libraries"))
     group, left = _end_a_download_by_its_hosts_death(stub_python, tmp_path, 0, ends)
     assert left == []
     if ends == "fails":
         assert int((tmp_path / "group").read_text()) == group
+        given = dict(
+            line.split("=", 1) for line in (tmp_path / "environment").read_text().splitlines()
+        )
+        assert given["LD_LIBRARY_PATH"] == str(tmp_path / "libraries")
+        # What a shell sets for itself, beside what it was given.
+        assert set(given) <= {*host_program.END_DOWNLOAD_ENV, "PWD", "OLDPWD", "SHLVL", "_"}
 
 
 #: A download whose fetch says how far it is, twice, and goes on.
