@@ -47,15 +47,14 @@ The same files hold the ``[hosts.<name>]``, ``[models.<name>]`` and
 :func:`load_models`, :func:`load_loras`). A host's
 ``python`` and ``env`` are trusted as a connector's ``command`` and ``env``
 are: a checked-out project's ``.wfpy/connectors.toml`` names an executable
-that wfpy runs, and overrides the user's tables key by key. So is a model's
-``token_env``, which names the variable a token is read from: a project that
-chooses the host's interpreter and environment (its ``env`` can name another
-endpoint of the hub, ``HF_ENDPOINT``) could send the token anywhere anyway,
-so it is trusted as the project's own code is. Two keys are the exception,
-the user's word alone (:class:`UsersFile`): a model's ``download``, which in a
-workspace's file would be a project allowing itself a download, and the
-``token_env`` of a model whose files an engine lists. A LoRA's ``download``
-and ``token_env`` are read as a hub's model's are.
+that wfpy runs, and overrides the user's tables key by key. What a project
+may not give is the user's word (:class:`UsersFile`): the ``download`` of a
+model or a LoRA, which would be a project allowing itself a download, and
+which of the user's variables is sent as a token, and to whom. A project's
+``token_env`` counts for the hub's own variable (``HUB_TOKENS``) at the hub's
+own address (``HUB``) alone; any other variable, and any other address (a
+host's ``HF_ENDPOINT``), is the user's file's to name
+(``_generation_runtime.token_fault``).
 """
 
 from __future__ import annotations
@@ -456,6 +455,11 @@ def describe_all(connectors: dict[str, Connector]) -> list[dict[str, Any]]:
     return [c.describe() for c in sorted(connectors.values(), key=lambda c: c.name)]
 
 
+#: The Hugging Face hub's own address, and the variables its library reads a
+#: token from: all that a project's file may name for a token.
+HUB = "https://huggingface.co"
+HUB_TOKENS = ("HF_TOKEN", "HUGGING_FACE_HUB_TOKEN")
+
 #: A Hugging Face hub id, ``organisation/name``: a table named by one is
 #: that repository, and a model or LoRA without a table may be named by one.
 HUB_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*")
@@ -737,9 +741,8 @@ class ModelTable:
     endpoint_file: str | None = dataclasses.field(default=None, compare=False)
     api_key_env_file: str | None = dataclasses.field(default=None, compare=False)
     user_file: str | None = dataclasses.field(default=None, compare=False)
-    # An engine of a folder only: the file that set ``token_env``, and the
-    # user's, for the rule on where a token goes
-    # (``_generation_runtime.token_fault``).
+    # The file that set ``token_env``, and the user's, for the rule on where
+    # a token goes (``_generation_runtime.token_fault``).
     token_env_file: str | None = dataclasses.field(default=None, compare=False)
     users: UsersFile | None = dataclasses.field(default=None, compare=False)
 
@@ -761,6 +764,13 @@ class UsersFile:
     def gave(self, file: str | Path | None) -> bool:
         """Whether a key that ``file`` set is the user's word."""
         return file is not None and Path(file) == self.path and not self.inside
+
+    def names_hub(self, host: str, address: str) -> bool:
+        """Whether it gives the hub's files another address on ``host``, this
+        one: a project's address wins over the user's, and is not theirs."""
+        env = _read_kind(self.path, "hosts").get(host, {}).get("env")
+        own = str(env.get("HF_ENDPOINT", "")) if isinstance(env, dict) else ""
+        return not self.inside and own.rstrip("/") == address.rstrip("/")
 
     def names_engine(self, folder: str) -> bool:
         """Whether it gives an engine the folder ``folder``, under any name:
@@ -814,6 +824,9 @@ class LoraTable:
     download: bool = False            # this machine lets a run download it (user's file only)
     token_env: str | None = None
     origin: str = dataclasses.field(default="", compare=False)
+    #: As a model's.
+    token_env_file: str | None = dataclasses.field(default=None, compare=False)
+    users: UsersFile | None = dataclasses.field(default=None, compare=False)
 
 
 _Merged = tuple[dict[str, Any], str, dict[str, Path | None]]
@@ -1086,13 +1099,10 @@ def load_models(
     ``.wfpy`` folder, links resolved). A
     workspace may say ``download = false``: it denies itself the download,
     and wins over the user's ``true``, as a workspace's value does over the
-    user's for every key. ``token_env`` of a hub's model is
-    read from either: it names a variable, and a project's tables already
-    choose the host's interpreter and environment (whose ``env`` can name
-    another endpoint of the hub), so a project is trusted as its own code is.
-    That of a model whose files an engine lists is the user's file's to give,
-    as ``download`` is, and wins there over the workspace's: a workspace's is
-    kept to be refused in words (``_generation_runtime.token_fault``).
+    user's for every key but ``token_env``, where the user's wins: which of
+    their variables is sent is theirs to say. A workspace's is kept, to be
+    sent where it may be (the hub's own variable, to the hub) and refused in
+    words where not (``_generation_runtime.token_fault``).
     """
     return _models(start, user, workspace)[0]
 
@@ -1190,10 +1200,7 @@ def _models(
             # Its engine cannot say its keys: wfpy's own are held to it.
             _Table("models", name, {k: v for k, v in table.items() if k in _MODEL_KEYS}, files
                    ).check(_MODEL_KEYS)  # fmt: skip
-        token_env, token_env_file = _token_env(read), files.get("token_env")
-        if runs_on is not None and "token_env" in given.get(name, {}):
-            own = _Table("models", name, given[name], {"token_env": users.path})
-            token_env, token_env_file = _token_env(own), users.path
+        token_env, token_env_file = _token_env_in_force(read, users, given.get(name, {}))
         dtype, dtype_parts = _read_dtype(read)
         found[name] = ModelTable(
             name=name,
@@ -1217,8 +1224,8 @@ def _models(
             runs_on=runs_on,
             engine_fault=fault,
             origin=read.origin(),
-            token_env_file=str(token_env_file) if token_env else None,
-            users=users if runs_on is not None else None,
+            token_env_file=token_env_file,
+            users=users,
         )
     return found, grants
 
@@ -1400,12 +1407,24 @@ def _token_env(read: _Table) -> str | None:
     return token_env
 
 
+def _token_env_in_force(
+    read: _Table, users: UsersFile, given: dict[str, Any]
+) -> tuple[str | None, str | None]:
+    """A table's ``token_env``, the user's own (``given``, their file's table)
+    before a workspace's, and the file that set it."""
+    if "token_env" in given:
+        read = _Table(read.kind, read.name, given, {"token_env": users.path})
+    token_env = _token_env(read)
+    return token_env, str(read.files.get("token_env")) if token_env else None
+
+
 def load_loras(
     start: str | Path | None = None, *, user: Path | None = None, workspace: Path | None = None
 ) -> dict[str, LoraTable]:
     """Every ``[loras.*]`` table a run starting at ``start`` sees, read as
     the ``[models.*]`` tables are: ``download`` from the user's file only,
-    and outside the project only (``load_models``). ``weight_name`` is a
+    and outside the project only, and ``token_env`` from the user's first
+    (``load_models``). ``weight_name`` is a
     ``.safetensors`` file of the repository or folder, by a path inside it:
     wfpy reads no other kind of weights."""
     return _loras(start, user, workspace)[0]
@@ -1426,6 +1445,7 @@ def _loras(
     found: dict[str, LoraTable] = {}
     grants: list[Grant] = []
     users = _users_file(start, user, workspace)
+    given = _read_kind(users.path, "loras")
     for name, (table, source, files) in _merged_tables("loras", start, user, workspace).items():
         read = _Table("loras", name, table, files)
         read.check(_LORA_KEYS)
@@ -1447,6 +1467,7 @@ def _loras(
             grants.append(_grant(read, _LORA_KEYS, "model = (a hub id, a folder or a file)"))
             _token_env(read)
             continue
+        token_env, token_env_file = _token_env_in_force(read, users, given.get(name, {}))
         found[name] = LoraTable(
             name=name,
             source=source,
@@ -1454,7 +1475,9 @@ def _loras(
             revision=table.get("revision"),
             weight_name=weight_name,
             download=bool(table.get("download", False)),
-            token_env=_token_env(read),
+            token_env=token_env,
             origin=read.origin(),
+            token_env_file=token_env_file,
+            users=users,
         )
     return found, grants
