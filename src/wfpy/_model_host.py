@@ -152,6 +152,9 @@ AUDIO_EXTS = (".wav", ".flac", ".mp3", ".ogg")
 
 #: How often a request waiting for a model or a device looks at its cancel.
 _POLL_S = 0.2
+#: A file's time is written by a clock that may be this late, in seconds: a file
+#: that changed so little before a look is as one that changed after it.
+CLOCK_S = 0.01
 #: How often a load reads the files placed by hand for their hash, at most,
 #: where what a read found of them is not there after it (``_ListedFiles``).
 CHECKS_AT_MOST = 3
@@ -5603,6 +5606,9 @@ class FolderEngine(Engine):
             pass
         elif request.get("download") and (found["why"] or found["unknown"]):
             self._fetch(asked, job, what, found)
+            # A download ends as it writes its last file, and wfpy notes no
+            # file as young as its look (`_ready_notes.write`).
+            time.sleep(2 * CLOCK_S)
             found = self._looked(asked, door, what)
             reply["downloaded"] = True
             if found["why"]:

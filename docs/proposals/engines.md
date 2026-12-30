@@ -1298,7 +1298,8 @@ the disk:
 - the look named no `files`, or one that is no file;
 - one of them changed after the look began, or so little before it that a change
   after it could have the same time (on a disk that keeps whole seconds, two
-  seconds);
+  seconds). The look after a download begins a little after its last file, so
+  that only such a disk leaves its model without a note, until the next check;
 - the engine's folder or the model has more than 5,000 files. The commands then
   say how many the look named.
 

@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from wfpy import _ready_notes
+from wfpy._model_host import CLOCK_S
 
 if TYPE_CHECKING:
     from wfpy._engines import Ask, Engine
@@ -33,8 +34,6 @@ if TYPE_CHECKING:
 LOOK_S = 180.0
 #: The most an engine's ``discard`` may take, in seconds.
 DISCARD_S = 180.0
-#: A file's time is written by a clock that may be this late, in seconds.
-CLOCK_S = 0.01
 
 
 def looks(table: ModelTable) -> bool:
