@@ -41,7 +41,7 @@ class Make:
         Out = Port[str](direction="out")
 
     def action(self) -> str:
-        return "a"
+        raise NotImplementedError  # planned, never run
 
 
 @task
@@ -71,7 +71,7 @@ class Sized:
         Out = Port[str](direction="out")
 
     def action(self) -> str:
-        return "a"
+        raise NotImplementedError  # planned, never run
 
 
 def pair():
@@ -1431,7 +1431,7 @@ class Make:
         Out = {w}Port[str](direction="out")
 
     def action(self) -> str:
-        return "a"
+        raise NotImplementedError  # planned, never run
 
 
 @{w}task
