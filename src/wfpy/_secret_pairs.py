@@ -427,11 +427,9 @@ def _read_by_its_engine(
     if engine.data["token_origin"]:
         return []
     rules = {k: rule for k, rule in engine.data["table"].items() if k != "token_env"}
-    free = {k for k, rule in rules.items() if rule["type"] in ("str", "table")}
-    free -= {k for k in free if rules[k].get("values")}
+    free = {k for k, rule in rules.items() if rule["type"] in ("str", "table")} | {"model"}
+    free -= {k for k, rule in rules.items() if rule.get("values")}
     given = {"model": table.model, **json.loads(table.values or "{}")}
-    if not engine.listed_models():
-        free.add("model")
     found = [("models", table.name, {k: v for k, v in given.items() if k in free})]
     if lora is not None:
         its = {key: getattr(lora, key) for key in ("model", "revision", "weight_name")}
