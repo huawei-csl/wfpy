@@ -1380,7 +1380,7 @@ def _streamed_output_path(
     is. *copied*, the firing's copies (`_stop_runtime.Copies`)."""
 
     port_desc = plan.wf_output_ports.get(port_name)
-    if isinstance(value, Resource):
+    if value is None or isinstance(value, Resource):
         return value
     locator = str(value)
     resource_kind = infer_resource_kind(locator)

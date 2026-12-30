@@ -347,14 +347,13 @@ def test_an_if_given_a_port_takes_the_branch_of_what_it_sends(tmp_path: Path, va
 @pytest.mark.parametrize("wired", ["c = if_(n.{0})", "c = if_(None)\nconnect(n.{0}, c.cond)"])
 @pytest.mark.parametrize("port", ["item", "out"])
 def test_a_none_an_if_is_sent_is_false(tmp_path: Path, wired: str, port: str) -> None:
-    """A loop sends an item that is None, and None from its `out` once it is
-    done. Either was taken off its queue and no branch ran. A task that gives
-    None for its port fails its firing."""
+    """A task may send None, on a port whose type takes it; a loop sends an
+    item that is None, and None from its `out` once it is done. Each was taken
+    off its queue and no branch ran."""
     file = _file(tmp_path, "n = loop([None])\n" + wired.format(port) + BRANCHES)
     assert _ran(file, tmp_path) == {"Else": ["e'b'"]}
     nothing = _file(tmp_path, "p = Send(values=[None])\nc = if_(p.Out)" + BRANCHES, "nothing")
-    with pytest.raises(TypeError, match='returned None for its port "Sent"'):
-        _ran(nothing, tmp_path)
+    assert _ran(nothing, tmp_path) == {"Else": ["e'b'"]}
 
 
 @pytest.mark.parametrize("value", ITERABLES)

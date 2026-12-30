@@ -229,10 +229,41 @@ class TestWhatAnActionReturns:
         with pytest.raises(NodeRuleBroken, match='^split.go returned no value for its port "B"'):
             self.two_outputs(tmp_path / "one", lambda v: {"A": v})
 
-    @pytest.mark.parametrize("nothing", [None, {"A": "x", "B": None}, ("x", None)])
-    def test_a_port_given_nothing_fails_the_firing(self, tmp_path, nothing):
-        with pytest.raises(NodeRuleBroken, match="^split.go returned (nothing|None) for its port"):
-            self.two_outputs(tmp_path, lambda v: nothing)
+    @pytest.mark.parametrize("none", [None, {"A": "x", "B": None}, ("x", None)])
+    def test_none_for_a_port_that_does_not_take_it_fails_the_firing(self, tmp_path, none):
+        with pytest.raises(NodeRuleBroken, match="^split.go returned None for its port .* str. "):
+            self.two_outputs(tmp_path, lambda v: none)
+
+    def test_none_is_a_token_on_a_port_that_takes_it(self, tmp_path):
+        @task
+        class Look:
+            class Ports:
+                In = Port[str](direction="in")
+                Found = Port[str | None](direction="out")
+
+            @action(consumes={"In": 1}, produces={"Found": 1})
+            def go(self, key: str) -> str | None:
+                return {"a": "1"}.get(key)
+
+        @task
+        class Say:
+            class Ports:
+                In = Port[str | None](direction="in")
+                Out = Port[str](direction="out")
+
+            @action(consumes={"In": 1}, produces={"Out": 1})
+            def go(self, found: str | None) -> str:
+                return "nothing found" if found is None else found
+
+        @workflow(inputs={"In": str}, outputs={"Out": str})
+        def wf() -> None:
+            look, say = Look(), Say()
+            connect("In", look.In)
+            connect(look.Found, say.In)
+            connect(say.Out, "Out")
+
+        assert run(wf, {"In": "a"}, out_dir=tmp_path / "a") == {"Out": ["1"]}
+        assert run(wf, {"In": "b"}, out_dir=tmp_path / "b") == {"Out": ["nothing found"]}
 
     def test_a_tuple_goes_by_position_and_another_value_to_every_port(self, tmp_path):
         assert self.two_outputs(tmp_path / "tuple", lambda v: (v, v.upper())) == ["k+K"]
@@ -245,7 +276,7 @@ class TestWhatAnActionReturns:
             self.two_outputs(tmp_path / "keys", lambda v: {"A": v, "B": v, "C": v})
 
     def test_an_action_whose_code_returns_nothing_is_refused_before_the_run(self):
-        with pytest.raises(NodeRuleBroken, match='^Split.go returns nothing for its ports "A"'):
+        with pytest.raises(NodeRuleBroken, match='^Split.go returns None for its port "A", which'):
 
             @task
             class Split:

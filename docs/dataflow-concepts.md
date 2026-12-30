@@ -81,9 +81,10 @@ The type of a port is a rule too. A firing that sends a value of another type
 fails: text on a `Port[int]`, a number on a `Port[File]`. An `int` may go where
 a `float` is asked, and a `bool` is no number. A `File` port takes a `File`, a
 `Path` or a path as text. A list is held to be a list; its items are not looked
-at. `Port[object]` and `Port[Any]` take anything, and a type wfpy cannot read is
-not checked. Nor is a Python value given to `run(inputs=...)`: it goes in as it
-is, unless it is text, which is read by the type the workflow declares.
+at. `None` goes where the type says so (`Port[str | None]`). `Port[object]` and
+`Port[Any]` take anything, `None` too, and a type wfpy cannot read is not
+checked. Nor is a Python value given to `run(inputs=...)`: it goes in as it is,
+unless it is text, which is read by the type the workflow declares.
 
 State the direction of every port: `direction="in"` or `direction="out"`. It
 is the port's side whatever the port is called (`Report` may be an input). A
@@ -115,14 +116,14 @@ def split(self, x: int):
     return (x, -x)          # P <- x, N <- -x
 ```
 
-A firing that leaves a port out fails, and stops the run: a dict without its key,
-a tuple too short, or `None`. The node that waits for the value would wait for
-ever. So where there may be nothing to send, the action does
-not fire: give it a guard that says when there is something, or write one action
-for each outcome, each with the one port it sends on (see
-[`12_repair_loop.py`](../examples/12_repair_loop.py)). Where only the work itself
-says which outcome it is, one action does the work and keeps the outcome in a
-field, and sends nothing; one more for each outcome sends it:
+A firing that leaves a port out fails, and stops the run: a dict without its
+key, or a tuple too short. The node that waits for the value would wait for
+ever. So where there may be nothing to send, the action does not fire: give it
+a guard that says when there is something, or write one action for each
+outcome, each with the one port it sends on (see
+[`12_repair_loop.py`](../examples/12_repair_loop.py)). Where only the work
+itself says which outcome it is, one action does the work and keeps the outcome
+in a field, and sends nothing; one more for each outcome sends it:
 
 ```python
 @action(consumes={"In": 1})
@@ -145,18 +146,36 @@ def stop(self):
 
 A value for a port the action does not send on fails the firing too.
 
+**`None` is a value, not a way to send nothing.** An action that returns `None` for
+a port sends a token whose value is `None`, and that token fires the node that
+waits for it. The port says that it takes one, and so does the port that reads it:
+
+```python
+class Ports:
+    Key = Port[str](direction="in")
+    Found = Port[str | None](direction="out")
+
+@action(consumes={"Key": 1}, produces={"Found": 1})
+def look(self, key: str) -> str | None:
+    return self.names.get(key)      # one token for each key, None where it has no name
+```
+
+A port of any other type refuses `None`, as it refuses every value of the wrong
+type, and the firing fails. An action that comes to its end with no `return` has
+returned `None` in Python, and is held to the same. Of an action of several ports,
+one `None` goes to each, as any one value does.
+
 An action that produces **nothing** — a sink, or a state-only step — simply has
-no `produces=` and returns `None`:
+no `produces=` and returns nothing:
 
 ```python
 @action(consumes={"In": 1})            # no produces -> emits nothing
 def record(self, x: int) -> None:
     self._log.append(x)
-    return None
 ```
 
-An action with no `produces=` that returns a value is refused, and so is one with
-a `produces=` whose code returns nothing.
+An action with no `produces=` that returns a value is refused, and so is one whose
+code returns nothing for a port that does not take `None`.
 
 A firing that fails gives its tokens back and sends nothing, and a resume fires it
 again. What it wrote in the fields of its node before it failed stays, as when an

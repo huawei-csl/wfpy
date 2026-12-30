@@ -71,9 +71,8 @@ says which port gets what: a tuple or a list is handed out by position, in the o
 `produces` names the ports, and must have a value for each; any other value is sent to
 **every** port.
 
-**A firing that returns nothing for a port it produces fails**, and so does one that returns
-`None` for it: its consumer would wait for ever. An action whose code returns nothing at all
-is refused before the run. When there may be nothing to send, do not fire:
+**A firing sends on every port it produces.** One that leaves a port out fails: its consumer
+would wait for ever. When there may be nothing to send, do not fire:
 
 - a node that sends some values and then stops has a guard that says when there is one more
   (`@guard(lambda self: self._sent < self.n)`), or a schedule; one that sends one file is
@@ -82,6 +81,12 @@ is refused before the run. When there may be nothing to send, do not fire:
   `produces` (see `Decide` below). An action that keeps its result inside has no
   `produces`, and returns nothing.
 - a value that is sometimes unavailable is sent as a fallback (a stub file, or a note).
+
+**`None` is a value, never "nothing to send".** On a port whose type takes it
+(`Port[str | None]`, `Port[object]`, `Port[Any]`) it is a token, and it fires the consumer,
+whose port declares it too. On any other port it fails the firing (`look.go returned None for
+its port "Found", which takes str. ...`). An action that comes to its end returned `None`: one
+whose code returns nothing at all, for a port that takes no `None`, is refused before the run.
 
 An action with no `produces=` sends nothing, so one that returns a value is refused.
 

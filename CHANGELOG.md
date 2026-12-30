@@ -1136,9 +1136,8 @@ and Claude Code a turn as well.
   value can be resumed, and the resume says which node and port: the value is
   not there, and `--at-step=0` runs the whole again.
   - An action sends a value on every port of its `produces`, at every firing. A
-    dict without one of the ports, `None`, or a tuple of another length fails
-    the firing: the node waiting for that value waited for ever. An action whose
-    code returns nothing at all is refused before the run. For a source that has
+    dict without one of the ports, or a tuple of another length, fails the
+    firing: the node waiting for that value waited for ever. For a source that has
     no more to send, give the action a guard (`@guard(lambda self: self.sent <
     self.n)`), or use `@source`. For an outcome with two exits, write an action
     for each, with a guard, as `examples/12_repair_loop.py` and
@@ -1146,6 +1145,16 @@ and Claude Code a turn as well.
     the ports of a round and the last one in its `produces`, and returns the one
     or the other: where only its own work says which, let that action keep the
     outcome in a field and send nothing, and send it from two more.
+  - `None` is a value, and never says that nothing is sent. An action that returns
+    `None` for a port sends a token whose value is `None`, which fires the node
+    that waits for it, where the port's type takes one (`Port[str | None]`,
+    `Port[object]`, `Port[Any]`). It sent nothing. A port of any other type
+    refuses `None`, and the error says what to declare if `None` is meant. An
+    action that comes to its end returned `None` too, so one whose code returns
+    nothing at all, for a port that takes no `None`, is refused before the run. One
+    `None` returned for several ports goes to each, as any one value does. On a
+    workflow's output of files a `None` stays `None` in the run's outputs, where
+    a file named `None` was looked for.
   - An action that reads no port has a guard, or a schedule that leaves the state
     it fires in. With neither it would fire for ever, and is refused before the
     run. One that sets a field and returns nothing fired once if its class had an
@@ -1190,8 +1199,9 @@ and Claude Code a turn as well.
     the file the command wrote, whatever its type says (`Port[int]`); a key of
     `mock_outputs` that names no port is not refused on an agent with one output
     port; and an agent leaves an output port without a value by a `null` for it.
-  - The `out` of a `loop` still sends `None` at the loop's end. A node may read
-    it, and one that hands it on now fails, where it sent nothing.
+  - The `out` of a `loop` still sends `None` at the loop's end. A node that hands
+    it on sends it, on a port that takes `None`, and fails on one that does not. It
+    sent nothing.
 - A `loop` given or sent a value it cannot go through is an error. `loop(5)`
   is refused when the graph is built (`loop() needs a list, and it was given
   5.`), and a number or `None` sent to `iter` stops the run (`s.Out sent 5 to

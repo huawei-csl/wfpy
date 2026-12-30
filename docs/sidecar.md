@@ -314,12 +314,12 @@ and the node is still drawn, with its edges. Two codes:
 
 - `action_key`: a key of `consumes` or `produces` that names no port of the class,
   or one of the other side;
-- `node_rule`: an action that returns a value and sends on no port, or that sends
-  on a port and returns nothing, one that reads no port and that nothing could
-  stop, a count of `consumes` below 1 or of `produces` that is not 1, a schedule
-  whose `initial` no transition starts from, a `@viewer` with an output port, a
-  task with ports and no action, a port of an agent that takes a class of the
-  project's own, which no reply can be.
+- `node_rule`: an action that returns a value and sends on no port, or that returns
+  nothing for a port that takes no `None`, one that reads no port and that nothing
+  could stop, a count of `consumes` below 1 or of `produces` that is not 1, a
+  schedule whose `initial` no transition starts from, a `@viewer` with an output
+  port, a task with ports and no action, a port of an agent that takes a class of
+  the project's own, which no reply can be.
 
 Only a node is held to a rule its subclasses may meet: a class with `@task` may
 name ports that its subclasses declare, or leave its action to them. The graph says
