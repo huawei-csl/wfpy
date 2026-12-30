@@ -116,12 +116,34 @@ def split(self, x: int):
 ```
 
 A firing that leaves a port out fails, and stops the run: a dict without its key,
-a tuple too short, or `None`, which is never sent. The node that waits for the
-value would wait for ever. So where there may be nothing to send, the action does
+a tuple too short, or `None`. The node that waits for the value would wait for
+ever. So where there may be nothing to send, the action does
 not fire: give it a guard that says when there is something, or write one action
 for each outcome, each with the one port it sends on (see
-[`12_repair_loop.py`](../examples/12_repair_loop.py)). A value for a port the
-action does not send on fails the firing too.
+[`12_repair_loop.py`](../examples/12_repair_loop.py)). Where only the work itself
+says which outcome it is, one action does the work and keeps the outcome in a
+field, and sends nothing; one more for each outcome sends it:
+
+```python
+@action(consumes={"In": 1})
+@guard(lambda self, job: self.found is None)
+def work(self, job) -> None:
+    self.found = compile_and_measure(job)
+
+@action(consumes={}, produces={"Next": 1})
+@guard(lambda self: self.found is not None and not self.found.good)
+def again(self):
+    found, self.found = self.found, None
+    return found
+
+@action(consumes={}, produces={"Best": 1})
+@guard(lambda self: self.found is not None and self.found.good)
+def stop(self):
+    found, self.found = self.found, None
+    return found
+```
+
+A value for a port the action does not send on fails the firing too.
 
 An action that produces **nothing** — a sink, or a state-only step — simply has
 no `produces=` and returns `None`:
@@ -133,7 +155,12 @@ def record(self, x: int) -> None:
     return None
 ```
 
-An action with no `produces=` that returns a value is refused.
+An action with no `produces=` that returns a value is refused, and so is one with
+a `produces=` whose code returns none.
+
+A firing that fails gives its tokens back and sends nothing, and a resume fires it
+again. What it wrote in the fields of its node before it failed stays, as when an
+action raises: write state last, once the value is there.
 
 ## Guards
 
@@ -267,6 +294,11 @@ sinks as actors inside.
   def emit(self) -> int: ...
   ```
 
+  One that reads no port and has no guard would fire for ever, and is refused:
+  give it a guard that stops it, a port to read, or a schedule that leaves the
+  state it fires in. A source that is to go on until you press Ctrl-C has a
+  guard that stays `True`.
+
 - **Sinks.** A task with no output ports, whose action has no `produces=`.
 - **Fan-out.** Connect one output to several consumers; each gets its own copy
   of every token. Fan-out is a property of *outputs*.
@@ -325,8 +357,7 @@ Behaviours that are easy to trip over, all verified against the current version.
   edge into the same port is silently ignored. To merge streams, give the actor
   one input port per source (a join) — see 03 and 06.
 - **No backpressure.** Queues are unbounded, so a feedback loop must
-  *self-terminate* (a guard eventually stops production). An endless generator
-  runs forever.
+  *self-terminate* (a guard eventually stops production).
 - **Parameters can't have defaults.** A default makes the field state. Parameters
   are required at construction.
 - **Action parameters bind by position, not name.** Keep the parameter order

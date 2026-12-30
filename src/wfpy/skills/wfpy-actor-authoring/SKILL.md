@@ -71,8 +71,9 @@ says which port gets what: a tuple or a list is handed out by position, in the o
 `produces` names the ports, and must have a value for each; any other value is sent to
 **every** port.
 
-**`None` is never sent**, and a firing that returns nothing for a port it produces fails:
-its consumer would wait for ever. When there may be nothing to send, do not fire:
+**A firing that returns nothing for a port it produces fails**, and so does one that returns
+`None` for it: its consumer would wait for ever. An action whose code returns nothing at all
+is refused before the run. When there may be nothing to send, do not fire:
 
 - a node that sends some values and then stops has a guard that says when there is one more
   (`@guard(lambda self: self._sent < self.n)`), or a schedule; one that sends one file is
@@ -159,6 +160,9 @@ class Ports:
   `{"Out": 2}` is refused where the class is made. To send several values, send one a
   firing, or send them as one list. A count in `consumes` is 1 or more; an action that
   reads no port has `consumes={}`.
+- **An action that reads no port has a guard, or a schedule that leaves its state.** With
+  neither it would fire for ever, and it is refused before the run (`Tick.go would never
+  stop firing: it reads no port and has no guard. ...`), one that only sets a field too.
 - **A key of `consumes`, `produces` or a returned dict names a port of the node.** One that
   names none is an error (`Count.add consumes "Inn", which is no port of Count. See line 9
   of flow.py. Its input port is "In".`). A base class may name ports that only its

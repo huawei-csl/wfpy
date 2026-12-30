@@ -1129,13 +1129,27 @@ and Claude Code a turn as well.
   `location` (`file`, `line`). What the class alone tells is refused before
   anything runs, and the sidecar's graph and `wfpy plan --best-effort` say the
   same words on the node as an error (codes `node_rule` and `action_key`). A
-  firing that fails gives its tokens back, and a resume fires it again.
+  firing that fails gives its tokens back and sends nothing, and a resume fires
+  it again. What it wrote in the fields of its node before it failed stays, as
+  when an action raises. A run of an earlier wfpy that left a port without a
+  value can be resumed, and the resume says which node and port: the value is
+  not there, and `--at-step=0` runs the whole again.
   - An action sends a value on every port of its `produces`, at every firing. A
     dict without one of the ports, `None`, or a tuple of another length fails
-    the firing: the node waiting for that value waited for ever. For a source
-    that has no more to send, give the action a guard (`@guard(lambda self:
-    self.sent < self.n)`), or use `@source`; for an outcome with two exits, write
-    two actions, as `examples/12_repair_loop.py` and `17_writer_critic.py` now do.
+    the firing: the node waiting for that value waited for ever. An action whose
+    code returns nothing at all is refused before the run. For a source that has
+    no more to send, give the action a guard (`@guard(lambda self: self.sent <
+    self.n)`), or use `@source`. For an outcome with two exits, write an action
+    for each, with a guard, as `examples/12_repair_loop.py` and
+    `17_writer_critic.py` now do. So must a node of a loop whose one action has
+    the ports of a round and the last one in its `produces`, and returns the one
+    or the other: where only its own work says which, let that action keep the
+    outcome in a field and send nothing, and send it from two more.
+  - An action that reads no port has a guard, or a schedule that leaves the state
+    it fires in. With neither it would fire for ever, and is refused before the
+    run. One that sets a field and returns nothing fired once if its class had an
+    output port, and for ever if it had none. A source that is to go on until
+    Ctrl-C needs a guard now, `@guard(lambda self: True)`.
   - An action returns no value that it has no port for: one with no `produces=`
     that returns a value, a method named `action` with no return type, a dict with
     a key that is none of the ports it sends on. With no `produces=` the value went
@@ -1148,7 +1162,9 @@ and Claude Code a turn as well.
     fit and asked again, twice at most, as for a reply that does not parse, and
     then the firing fails; a wrong value in `mock_outputs` fails it at once. The
     prompt now tells the model the type of a port that takes no text (`Score
-    (type: int)`), and a plain reply is read by it: `42` is a number.
+    (type: int)`), and a reply is read by it: `42` and `"42"` are a number, a
+    list in a code fence is a list, and an object given for a `File(ext=".json")`
+    is the file, also when it has one key.
   - An agent's output port of a class of your own (`Port[Article]`) is refused
     before the run, since no reply can be one: declare `dict`, and build the
     `Article` in a task.
@@ -1167,6 +1183,10 @@ and Claude Code a turn as well.
   - A `@viewer` has no output port.
   - A `@task` with ports has an action. The sidecar's `createTaskType` writes one
     that hands on what it is given.
+  - Three things are as they were: a `@tool`'s output port is given the path of
+    the file the command wrote, whatever its type says (`Port[int]`); a key of
+    `mock_outputs` that names no port is not refused; and an agent may leave an
+    output port without a value.
 - A run stopped at once is continued from its journal: `wfpy run
   --resume-from <run>` with no `--at-step` (`run(resume_from=<run folder>)`)
   of a run with no checkpoint keeps every firing whose journal line is
