@@ -469,7 +469,7 @@ class ProjectIndex:
                 for stmt in _module_statements(tree.body):
                     own = {Definition(path, name) for name in _names_bound(stmt)}
                     a_workflow = isinstance(stmt, ast.FunctionDef) and is_workflow_function(stmt)
-                    if own <= lead and not a_workflow:
+                    if own <= lead:
                         continue
                     if not any(
                         names(path, read) in lead for read in _run_in(stmt) if id(read) not in named
@@ -481,23 +481,24 @@ class ProjectIndex:
                         lead |= own
                         words |= {one.name for one in own}
                         grown = True
-        calling = [*may, *used]
+        calling: list[tuple[Path, ast.AST | None]] = [(path, self.tree(path)) for path in may | used]
+        called: set[Definition] = set()
         while calling:
-            path = calling.pop()
-            tree = self.tree(path)
-            for call in ast.walk(tree) if tree is not None else ():
+            path, runs = calling.pop()
+            for call in ast.walk(runs) if runs is not None else ():
                 if not (isinstance(call, ast.Call) and (call.args or call.keywords)):
                     continue
                 if not isinstance(call.func, (ast.Name, ast.Attribute)):
                     continue
                 of = _ref_binding(self, path, ast.unparse(call.func))[0]
-                if not isinstance(of, Definition) or of.file in may:
+                if not isinstance(of, Definition) or of in called:
                     continue
+                called.add(of)
                 node = self.definition_node(of)
                 if isinstance(node, ast.FunctionDef) and not is_workflow_function(node):
+                    calling.append((of.file, node))
                     if "connect" in (self.text(of.file) or ""):
                         may.add(of.file)
-                        calling.append(of.file)
         return may - {target.file}, words
 
     def uses_of(self, target: Definition) -> tuple[list[dict[str, object]], list[dict[str, str]]]:

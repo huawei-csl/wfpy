@@ -10253,12 +10253,7 @@ class RewriteEngine:
         (`usedIn`), as they are when it is called. What a type is, is what it
         was before the edit."""
         from wfpy._node_ports import port_words
-        from wfpy._project_index import (
-            class_named,
-            declared_as,
-            declared_ports,
-            reads_every_port,
-        )
+        from wfpy._project_index import class_named, declared_ports, reads_every_port
 
         here, entity = Path(self.file_path).resolve(), cls.name.value
         own: dict[str, bool | None] = {other.name.value: None for other in unsure}
@@ -10284,11 +10279,7 @@ class RewriteEngine:
                     if declared["attr"] == port:
                         of = (declared.get("owner"), declared.get("file"))
                         return of == (entity, str(here))
-                defined = declared_as(index, file, ref)
-                other = any("control" in declared for declared in ports) or (
-                    defined is not None and defined[0] == "workflow"
-                )
-                return False if other or reads_every_port(index, file, ref) else None
+                return False if reads_every_port(index, file, ref) else None
 
             return has
 

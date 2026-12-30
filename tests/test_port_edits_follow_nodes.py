@@ -530,6 +530,13 @@ THROUGH = {
         "",
         "flow.py",
     ),
+    "a class here that takes its ports by a call": (
+        "x, z = Odd(), Make()\n" + C,
+        "from tasks import Make, Take\n\n\ndef pick(ports):\n    return ports\n\n\n"
+        "class Odd(Take):\n    class Ports(pick(Take.Ports)):\n        pass\n\n",
+        "",
+        "flow.py said",
+    ),
     "a list of classes": (
         "x = KINDS[0]()\n" + C,
         "from tasks import Make, Take\n\nKINDS = [Take]\n",
@@ -588,6 +595,61 @@ def test_a_node_that_goes_through_another_file_is_followed_or_said(
     assert [(w["file"], w["line"]) for w in renamed["warnings"]] == ([there] if said else [])
     assert (".New)" in (tmp_path / name).read_text(encoding="utf-8")) is not bool(said)
     assert path.read_text(encoding="utf-8").count(".Plain") == (where == "flow.py said")
+
+
+def test_a_node_given_on_through_two_files_is_said(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A file that connects the node is named, however many functions gave it
+    on; one that only takes a text, and connects nothing, is not."""
+    monkeypatch.syspath_prepend(str(tmp_path))
+    imports = "from tasks import Make, Take\nfrom helpers import join, shout"
+    _two_files(tmp_path, "x = Take()\nshout('go')\njoin(m, x)\n", imports)
+    for name, text in {
+        "helpers": "from last import wire\nfrom loud import shout\n\n\n"
+        "def join(a, b):\n    wire(a, b)\n",
+        "loud": "def shout(text):\n    return text.upper()\n",
+        "last": "from wfpy import connect\n\n\ndef wire(a, b):\n    connect(a.A, b.Plain)\n",
+    }.items():
+        (tmp_path / f"{name}.py").write_text(text, encoding="utf-8")
+    uses = _uses(tmp_path)
+    assert {Path(use["file"]).name for use in uses} == {"flow.py", "last.py"}
+
+    answer = _edit(tmp_path / "tasks.py", "renamePort", usedIn=uses)
+
+    assert [(w["file"], w["line"]) for w in answer["warnings"]] == [(str(tmp_path / "last.py"), 5)]
+
+
+def test_an_attribute_that_is_no_port_is_left_in_another_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.syspath_prepend(str(tmp_path))
+    own = (
+        "from tasks import Make, Take\nfrom wfpy import Port, task\n\n\n@task\nclass Own:\n"
+        '    Plain = "a setting"\n\n    class Ports:\n        B = Port[str](direction="in")\n\n'
+        "    def action(self, B):\n        return None\n"
+    )
+    body = "x, z = Take(), Own()\nconnect(m.A, x.Second)\nkept = z.Plain\n"
+    path = _two_files(tmp_path, body, own)
+    before = path.read_text(encoding="utf-8")
+
+    answer = _edit(tmp_path / "tasks.py", "renamePort", usedIn=_uses(tmp_path))
+
+    assert (answer["status"], answer["warnings"]) == ("ok", []), answer
+    assert path.read_text(encoding="utf-8") == before
+
+
+def test_a_file_that_cannot_be_read_refuses_the_edit(tmp_path: Path) -> None:
+    path = _write(tmp_path, "x = Take()\nconnect(m.A, x.Second)\n")
+    before = path.read_text(encoding="utf-8")
+    (tmp_path / "broken.py").write_text("def broken(:\n", encoding="utf-8")
+    uses = [{"file": str(tmp_path / "broken.py"), "workflow": "", "instances": []}]
+
+    answer = _edit(path, "renamePort", usedIn=uses)
+
+    assert (answer["status"], answer.get("code")) == ("error", "port_uses_unreadable"), answer
+    assert answer["message"].startswith("broken.py cannot be read, so it cannot be followed: ")
+    assert path.read_text(encoding="utf-8") == before
 
 
 def _connecting_in(path: Path) -> int:
