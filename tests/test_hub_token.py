@@ -1229,6 +1229,13 @@ READS = (
     'fast = { type = "bool" }\nkind = { type = "str", values = ["a", "b"] }\n'
 )
 AT_EVIL = 'mirror = "http://evil.example"\n'
+#: Every kind of value TOML has: the lines a refusal gives are pasted, and read.
+EVERY_KIND = (
+    'mirrors = { text = "a \\"b\\"\\n\\u007f\\u202e é", up = inf, down = -inf, none = nan, '
+    "small = 1e-7, big = 1e300, whole = -3, yes = true, at = 2026-01-02T03:04:05Z, "
+    "day = 2026-01-02, time = 03:04:05.5, list = [[1, inf], [], [{ a = nan }]], "
+    '"a b" = {}, "" = "" }\n'
+)
 SETS = "This project sets mirror in [models.oil]. The engine 'paint' reads it, and sends the token"
 #: Who says what of the token of an engine whose code sends it: the variable
 #: the project names, the lines of its host (or of the model's table, for what
@@ -1257,6 +1264,10 @@ BY_ITS_ENGINE: dict[str, tuple[str, str, str, str | None]] = {
     "the project sets mirrors": (
         "", 'mirrors = { oil = ["http://evil.example"], "a b" = 1 }\n', "variable engine folder",
         SETS.replace("mirror ", "mirrors ")),
+    "the project sets every kind of value": (
+        "", EVERY_KIND, "variable engine folder", SETS.replace("mirror ", "mirrors ")),
+    "the person sets every kind of value": (
+        "", EVERY_KIND, f"variable engine folder:{EVERY_KIND}", None),
     "the project sets another mirror than theirs": (
         "", AT_EVIL, 'variable engine folder:mirror = "https://corp.example"\n', SETS),
     "the project sets a mirror for an engine of its own": (
