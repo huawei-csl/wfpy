@@ -1424,7 +1424,7 @@ class TestWiring:
             thread.join(timeout=60)
         assert result == {"Out": [2]}
 
-    def test_a_run_in_which_nothing_fired_writes_no_queue_trace(self, tmp_path):
+    def test_a_run_in_which_nothing_fired_writes_a_trace_of_no_step(self, tmp_path):
         @workflow(inputs={"In": str}, outputs={"Out": str})
         def wf() -> None:
             node = Upper(tag="a")
@@ -1433,7 +1433,8 @@ class TestWiring:
 
         assert run(wf, {}, out_dir=tmp_path, run_id="nothing") == {"Out": None}
         assert (tmp_path / "nothing" / "run.wf-run.json").is_file()
-        assert not (tmp_path / "nothing" / "run.wf-queues.json").exists()
+        trace = json.loads((tmp_path / "nothing" / "run.wf-queues.json").read_text())
+        assert (trace["stepCount"], trace["steps"], trace["leftovers"]) == (0, [], [])
 
     def test_a_task_that_consumes_nothing_does_not_stop(self, tmp_path):
         fired = 0
