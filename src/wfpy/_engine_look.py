@@ -282,7 +282,7 @@ def of_lora(resolved: Resolved, load: dict[str, Any], lora: LoraTable) -> Look:
         model=_lora_id(lora),
         revision=lora.revision,
         weightName=lora.weight_name,
-        **_download_said(lora, resolved.host, False),
+        **_download_said(lora, resolved.host, False, within=resolved.model),
     )
     return look
 

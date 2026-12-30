@@ -25,6 +25,7 @@ from test_generation_diffusers import (
     _cli,
     _events,
     _load,
+    _persons_host,
     _project,
     _run,
     _safetensors,
@@ -427,6 +428,7 @@ def test_a_gated_sound_model_says_what_to_do_and_never_the_token(
             tmp_path, stub_python, table,
             download=True, WFPY_TEST_SAO_TOKEN="hf_not_accepted", WFPY_STUB_TOKEN="hf_accepted",
         )  # fmt: skip
+        _persons_host(source, monkeypatch)
         if token_env:
             # Not the hub's own variable: the person's own file names it.
             with (tmp_path / "config" / "wfpy" / "connectors.toml").open("a") as own:

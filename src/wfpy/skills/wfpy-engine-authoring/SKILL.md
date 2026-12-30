@@ -29,7 +29,9 @@ script is what you turn into `load` and `generate`. If there is none that you ca
 for one. Do not write the calls from memory.
 
 Ask the person which Python has the library. It goes in the host's table
-(`[hosts.NAME] python = "..."`). Install nothing yourself, and download nothing.
+(`[hosts.NAME] python = "..."`) of their own `~/.config/wfpy/connectors.toml`: wfpy sends
+no token through a host that a project's file changed. Install nothing yourself, and
+download nothing.
 
 ## 2. Start from one that works
 

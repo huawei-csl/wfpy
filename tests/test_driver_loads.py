@@ -30,7 +30,7 @@ import pytest
 
 import test_generation_diffusers as diffusers_tests
 from test_engine_door import _engine
-from test_engine_pull import NET, PART, Project
+from test_engine_pull import NET, PART, Project, _data
 from test_engine_pull import project as project
 from test_generation_diffusers import _child_env, _project, _publish
 from test_listed_files import new_server as new_server
@@ -201,6 +201,43 @@ def test_a_model_of_the_driver_loads_it_where_it_is_asked_and_nowhere_else(
     assert _loads(tmp_path, source, "models", "list", "--check") == {"host": 2}
     inspect = ["models", "inspect", "org/vega", "--json"]
     assert _loads(tmp_path, source, *inspect) == {"worker": 1, "download": 1}
+
+
+def test_a_token_held_back_loads_the_driver_in_wfpy_alone(tmp_path: Path, stub_python: str) -> None:
+    """A project names a variable of the person's for a model of the hub
+    (`wfpy._secret_pairs`): wfpy sees by itself that the cache has nothing of
+    it, or its index alone, and starts no host to refuse it."""
+    _publish(tmp_path, "org/vega")
+    source = _project(tmp_path, stub_python, '[models.m]\nmodel = "org/vega"\ntoken_env = "MINE"\n')
+    Path(source).write_text(FLOW.replace("MODEL", "m").replace("EXT", ".png"))
+    for argv in (
+        ["models", "needed", source],
+        ["models", "list", "--check"],
+        ["models", "pull", "m"],
+        [*_run_argv(source, tmp_path / "out"), "--allow-model-download"],
+    ):
+        assert _loads(tmp_path, source, *argv, status=1) == {"wfpy": 1}, argv
+    index = tmp_path / "hf" / "hub" / "models--org--vega" / "snapshots" / "abc" / "model_index.json"
+    index.parent.mkdir(parents=True)
+    index.write_text("{}")
+    assert _loads(tmp_path, source, "models", "pull", "m", status=1) == {"wfpy": 1}
+
+
+def test_a_token_held_back_of_listed_files_loads_the_driver_in_no_process(
+    tmp_path: Path, project: Project
+) -> None:
+    data = _data(project.server, f'token_origin = "{project.server.url()}"', "[table.token_env]")
+    _engine(project.engine, data=data)
+    project.tables('token_env = "MINE"')
+    source = str(project.folder / "flow.py")
+    for argv in (
+        ["models", "needed", source],
+        ["models", "list", "--check"],
+        ["models", "pull", "hum"],
+        ["run", source, "-i", "Text=a hum", "--out-dir", "out", "--allow-model-download"],
+    ):
+        assert _loads(tmp_path, source, *argv, status=1) == {}, argv
+    assert project.server.ranges_asked("/net") == []
 
 
 def test_the_drivers_names_of_the_host_are_the_hosts_own() -> None:

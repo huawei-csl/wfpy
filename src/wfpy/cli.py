@@ -1622,7 +1622,7 @@ def _models_hub(args: argparse.Namespace) -> None:
     exit 1, a Ctrl-C ends as ``models pull``'s first stop does."""
     import json as _json
 
-    from wfpy import _hub_models
+    from wfpy import _hub_models, connectors
     from wfpy._validation_runtime import told_to_the_person
 
     try:
@@ -1648,7 +1648,7 @@ def _models_hub(args: argparse.Namespace) -> None:
             )
             said = _hub_models.inspect_said
     except Exception as exc:
-        own = isinstance(exc, _hub_models.HubQuestionRefused)
+        own = isinstance(exc, (_hub_models.HubQuestionRefused, connectors.Told))
         told = str(exc) if own else told_to_the_person(exc)
         # What its host has not is said in wfpy's words too.
         own = own or getattr(exc, "code", None) == "engine-missing"
@@ -2141,6 +2141,7 @@ def _model_check(row: dict[str, Any], workspace: str, looking: Any) -> dict[str,
     (safetensors only, no code of the model's own). ``state`` is a key of
     ``_CHECK_SAID``; ``ready`` whether a run would load it. ``looking`` says
     which model it is at, but for a check that says its own lines."""
+    from wfpy import connectors
     from wfpy._generation_runtime import pull_model
     from wfpy._models_needed import asked
 
@@ -2152,9 +2153,12 @@ def _model_check(row: dict[str, Any], workspace: str, looking: Any) -> dict[str,
     if row["engine"] == "http":
         from wfpy._http_media_runtime import check_served
 
-        state, ready, reason = check_served(row["name"], workspace)
+        try:
+            state, ready, reason = check_served(row["name"], workspace)
+        except connectors.Told as held:
+            # Its key may not be sent there, and the server was not asked.
+            return {**said("no-key", held.reason), "fix": held.fix.splitlines()}
         return {"state": state, "ready": ready, "cached": None, "reason": reason}
-    from wfpy import connectors
     from wfpy._engine_look import looks
     from wfpy._generation_runtime import nothing_to_pull, on_disk
 
@@ -2163,7 +2167,7 @@ def _model_check(row: dict[str, Any], workspace: str, looking: Any) -> dict[str,
         return _looked_for(table.name, workspace)
     if table is not None and table.runs_on is not None:
         host = connectors.load_hosts(workspace).get(str(row["host"]))
-        found = on_disk(table, host.env if host is not None else ())
+        found = on_disk(table, host or connectors.HostTable(name=str(row["host"])))
         if found is not None and found.pop("placed", 0):
             looking.entry(None)
             found.update(_placed_checked(table, workspace))
