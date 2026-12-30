@@ -49,6 +49,18 @@ time.sleep(120)
 """
 
 
+@pytest.mark.parametrize("module", ["wfpy.cli", "wfpy.sidecar"])
+def test_wfpy_is_imported_where_python_cannot_say_how_it_was_built(module: str) -> None:
+    """The stand-in's Python has no file of macOS's build settings, so a module
+    that reads them as it is imported (``sysconfig``, by ``zoneinfo`` too) ends
+    every wfpy process of these tests with nothing said."""
+    env = {**os.environ, "WFPY_EMULATE_MACOS": "1"}
+    env["PYTHONPATH"] = os.pathsep.join([str(Path(client.__file__).parents[1]), str(FAKES)])
+    code = f"import macos_on_linux, sys, {module}; print(sys.platform)"
+    done = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True)
+    assert (done.stdout, done.returncode) == ("darwin\n", 0), done.stderr
+
+
 @pytest.fixture
 def libproc(monkeypatch: pytest.MonkeyPatch) -> fake.LibprocOnLinux:
     """The host's and the client's macOS ways, on a libproc answered from
