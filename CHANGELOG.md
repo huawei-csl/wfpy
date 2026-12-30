@@ -1550,6 +1550,12 @@ and Claude Code a turn as well.
   the folder the run made for it: a name that cannot be a file's name has `_`
   for what it cannot hold and a mark after it, `the_doc-36c9f1cb.txt`. A name
   that can be one is kept.
+- The sidecar's graph says of `connect("In", a)`, a node given for one of its
+  ports, what a run says when it refuses it, as an error at that line and on the
+  node, and the same of a value that is no port (`connect("In", 3)`). It drew a
+  port `a` of the workflow. A run says of a nested workflow made in the call
+  (`connect("In", child())`) the workflow's name, and of a `loop` or an `if_`
+  given whole its ports.
 - The tokens of two queues of a run whose port names differ only in letters
   outside ASCII (`é`, `è`) are no longer written to one file, where the queue
   trace showed the later one for both.

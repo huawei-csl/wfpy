@@ -109,6 +109,11 @@ file that does not import. It is one a reader can draw:
   when the file runs."), and so does each node the connection is known to be
   on, in its `metadata.diagnostics`. The document of a file that does not
   import says the same. The runtime's graph draws them all.
+- A node given for one of its ports (`connect("In", a)`), or a value that is no
+  port (`connect("In", 3)`), is refused by a run. Where the source shows that
+  every run refuses it, the graph says so in the run's words, as an error of
+  code `node_not_port` or `not_a_port` at that line, on the node too, and is
+  `partial`.
 - Only the statements of the builder's own body are read (with a `with`
   scope's and those of a helper function of the same file it calls), never a
   Python `if`, `for`, `while` or `try` block: a node made or a `connect()`
@@ -297,7 +302,7 @@ of an action whose keys are written by a name.
 The codes of a graph's warnings: `port_without_direction`, `second_producer`,
 `duplicate_connection`, `name_withheld`, `block_not_read`, `type_not_read`,
 `end_not_read`, `action_key`. The codes of its errors: `syntax_error`,
-`port_name_shared`.
+`port_name_shared`, `node_not_port`, `not_a_port`.
 
 A nested workflow's node says the `*args` and `**kwargs` its body ran with in
 `meta.variadicParameters` (`name`, `variadic`: `positional` or `keyword`,

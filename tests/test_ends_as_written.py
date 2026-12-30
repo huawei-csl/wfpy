@@ -368,6 +368,184 @@ def test_an_end_only_a_run_can_say_is_not_drawn_and_said(
         } == {name: [f"The connection of this node at line {at} {why}"] for name in nodes}
 
 
+NO_PORT = """
+import contextlib
+
+from wfpy import if_, loop
+
+
+@task
+class Sink:
+    class Ports:
+        In = Port[str](direction="in")
+
+    @action(consumes={"In": 1})
+    def go(self, x: str) -> None:
+        pass
+
+
+@task
+class Heir(Up):
+    pass
+
+
+@workflow(inputs={"X": str}, outputs={"Y": str})
+def kid():
+    k = Up()
+    connect("X", k.In)
+    connect(k.Out, "Y")
+
+
+def its_input(kind):
+    return lambda: kind().In
+
+
+@its_input
+@task
+class Odd(Up):
+    pass
+
+
+def wire(x):
+    connect("Go", x)
+
+
+def later(x):
+    x = x.In
+    connect("Go", x)
+
+
+def maybe(x, stop):
+    if stop:
+        return
+    connect("Go", x)
+
+
+@workflow(inputs={"Go": str}, outputs={"R": str})
+def flow():
+    a = Up()
+    b = Up()
+    many = [1]
+    LINE
+    connect("Go", b.In)
+    connect(b.Out, "R")
+"""
+
+
+def _refused_by_a_run(path: str) -> str | None:
+    with pytest.raises(TypeError) as raised:
+        _runtime(path)
+    return str(raised.value)
+
+
+@pytest.mark.parametrize(
+    ("line", "node"),
+    [
+        ('connect("Go", a)', "a"),
+        ('connect(a, "R")', "a"),
+        ("connect(a, b)", "a"),
+        ("connect(a.Out, b)", "b"),
+        ('connect(target=a, source="Go")', "a"),
+        ('other = a; connect("Go", other)', "a"),
+        ('connect("Go", other := a)', "a"),
+        ('_hidden = Up(); connect("Go", _hidden)', "_hidden"),
+        ('s = Sink(); connect(s, "R")', "s"),
+        ('h = Heir(); connect(h, "R")', "h"),
+        ('k = kid(); connect("Go", k)', "k"),
+        ('connect("Go", Up())', None),
+        ('connect("Go", kid())', None),
+        ("wire(a)", "a"),
+        ('turns = loop([1]); connect("Go", turns)', "turns"),
+        ('asked = if_("Go"); connect(asked, "R")', "asked"),
+        ('with loop([1]):\n        connect("Go", a)', "a"),
+        ('asked = if_("Go")\n    with asked.then:\n        connect("Go", a)', "a"),
+        ('connect("Go", 3)', None),
+        ("connect(None, a.In)", None),
+        ('connect(b"Go", a.In)', None),
+    ],
+)
+def test_an_end_that_is_no_port_is_said_as_a_run_refuses_it(
+    tmp_path: Path, line: str, node: str | None
+) -> None:
+    path = _file(tmp_path, NAMED + NO_PORT.replace("LINE", line))
+    refusal = _refused_by_a_run(path)
+    of_a_node = "is the node" in str(refusal)
+
+    graph = _sidecar(path)
+    (said,) = graph["errors"]
+    assert graph["partial"] is True
+    assert (said["severity"], said["message"]) == ("error", refusal)
+    assert said["code"] == ("node_not_port" if of_a_node else "not_a_port")
+    wrong = "x)" if line == "wire(a)" else line.rpartition("\n")[2].strip()
+    assert (
+        wrong in Path(path).read_text(encoding="utf-8").splitlines()[said["location"]["line"] - 1]
+    )
+    flagged = {
+        n["id"]: n["metadata"]["errorMessage"]
+        for n in graph["nodes"]
+        if (n.get("metadata") or {}).get("isErrored")
+    }
+    # A run gives a node held by no public name its class's, numbered.
+    node = "up_2" if node == "_hidden" else node
+    assert flagged == ({node: refusal} if node else {})
+    assert [e["message"] for e in _static(path)["errors"]][1:] == [refusal]
+
+
+@pytest.mark.parametrize(
+    ("line", "text"),
+    [
+        ('connect("Go", Up)', "type: Up"),
+        ('connect("Go", kid)', "function: kid"),
+        ('connect("Go", [a.In])', "list: [a.In]"),
+        ('connect("Go", (a.In, b.In))', "tuple: (a.In, b.In)"),
+        ('connect("Go", lambda: a.In)', "function: lambda: a.In"),
+    ],
+)
+def test_an_end_that_is_no_port_is_said_by_its_text(tmp_path: Path, line: str, text: str) -> None:
+    """Where the run shows the value it holds."""
+    path = _file(tmp_path, NAMED + NO_PORT.replace("LINE", line))
+    says = "connect() target must be a port (node.Port) or a workflow port name, not "
+    assert str(_refused_by_a_run(path)).startswith(says + text.partition(" ")[0])
+    assert [e["message"] for e in _sidecar(path)["errors"]] == [says + text]
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        'a = a.In; connect("Go", a)',
+        'if many: a = a.In\n    connect("Go", a)',
+        'for a in [a.In]: pass\n    connect("Go", a)',
+        'if many: a = a.In\n    other = a; connect("Go", other)',
+        'odd = Odd(); connect("Go", odd)',
+        'connect("Go", Odd())',
+        "later(a)",
+        "maybe(a, many)",
+        'if many: return\n    connect("Go", a)',
+        'with contextlib.suppress(TypeError):\n        connect("Go", a)',
+        'def connect(x, y): pass\n    connect("Go", a)',
+        'connect("Go", a.In if many else b.In)',
+    ],
+)
+def test_no_end_a_run_takes_is_said_to_be_refused(tmp_path: Path, line: str) -> None:
+    text = NO_PORT.replace("LINE", line)
+    if "def connect" in line:  # the workflow's other connections are that one's too
+        text = text.replace('    connect("Go", b.In)\n    connect(b.Out, "R")\n', "")
+    path = _file(tmp_path, NAMED + text)
+    _runtime(path)
+    graph = _sidecar(path)
+    assert not graph.get("partial")
+    assert {e["severity"] for e in graph.get("errors") or []} <= {"warning"}
+
+
+def test_an_end_of_no_name_is_drawn_as_a_run_draws_it(tmp_path: Path) -> None:
+    line = 'connect("", a.In); connect(a.Out, "")'
+    path = _file(tmp_path, NAMED + NO_PORT.replace("LINE", line))
+    readings = [_drawn(graph) for graph in (_runtime(path), _static(path), _sidecar(path))]
+    assert readings[0] == readings[1] == readings[2]
+    assert '"" -> a.In' in readings[0][1] and 'a.Out -> ""' in readings[0][1]
+    assert "errors" not in _sidecar(path)
+
+
 def test_a_string_is_a_port_though_a_local_has_its_name(tmp_path: Path) -> None:
     path = _file(
         tmp_path,

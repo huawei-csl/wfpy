@@ -955,14 +955,30 @@ def _endpoint_error(role: str, endpoint: Any, caller: Any | None) -> str:
         ports: Any = [pd.attr_name for pd in side_ports.values()]
     elif wf_def is not None:
         ports = getattr(wf_def, "output_names" if role == "source" else "input_names", None)
+    elif isinstance(endpoint, _LoopContext):
+        ports = ["item", "out"] if role == "source" else ["iter"]
+    elif isinstance(endpoint, _IfContext):
+        ports = ["out"] if role == "source" else ["cond"]
     else:
-        return (
-            f"connect() {role} must be a port (node.Port) or a workflow port name, "
-            f"not {type(endpoint).__name__}: {endpoint!r}"
-        )
+        return no_port_message(role, type(endpoint).__name__, repr(endpoint))
     # The node is named by the variable that holds it: it is registered, and
     # given that name, only by a connect() that succeeds.
-    node = _local_name(endpoint, caller) or type(endpoint).__name__
+    made_of = wf_def.name if wf_def is not None else type(endpoint).__name__
+    if isinstance(endpoint, (_LoopContext, _IfContext)):
+        made_of = "loop" if isinstance(endpoint, _LoopContext) else "if_"
+    return node_not_port_message(role, _local_name(endpoint, caller) or made_of, list(ports or ()))
+
+
+def no_port_message(role: str, kind: str, text: str) -> str:
+    """A `connect()` given a value, of the type `kind`, that is no port."""
+    return (
+        f"connect() {role} must be a port (node.Port) or a workflow port name, not {kind}: {text}"
+    )
+
+
+def node_not_port_message(role: str, node: str, ports: list[str]) -> str:
+    """A `connect()` given the node `node` for one of its `ports`, those of
+    the side it is given on. A static reading says the same words."""
     side = "output" if role == "source" else "input"
     if not ports:
         return f"connect() {role} is the node {node!r}, which has no {side} port to connect from there"

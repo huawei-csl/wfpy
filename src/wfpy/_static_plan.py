@@ -52,6 +52,7 @@ _NODE_CODES = (
     "block_not_read",
     "type_not_read",
     "end_not_read",
+    "node_not_port",
     "port_name_shared",
     "action_key",
 )
@@ -821,7 +822,7 @@ def _add_errors_elsewhere(errors: list[dict[str, Any]], payload: dict[str, Any])
             continue
         place = (_resolved(str(location.get("file", ""))), location.get("line"))
         message = str(error.get("message", ""))
-        refused = error.get("code") == "port_name_shared"
+        refused = error.get("code") in ("port_name_shared", "node_not_port", "not_a_port")
         # What importing the file raised may be this refusal, at the class.
         if place in seen or (refused and any(message in str(e["message"]) for e in errors)):
             continue

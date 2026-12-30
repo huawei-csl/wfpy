@@ -1073,7 +1073,7 @@ def own_port_name(expr: str) -> str | None:
     names one, whatever it holds (`"a.b"` is the port `a.b`, never the port
     `b` of a node `a`), as in a run. None for any other expression."""
     try:
-        return _string_constant(cst.parse_expression(expr.strip())) or None
+        return _string_constant(cst.parse_expression(expr.strip()))
     except cst.ParserSyntaxError:
         return None
 
@@ -3774,7 +3774,7 @@ class RewriteEngine:
             name = own_port_name(bindings[end.value])
         else:
             name = _string_constant(end)
-        return _OwnPort(name) if name else None
+        return _OwnPort(name) if name is not None else None
 
     def _build_call_bindings(
         self,
@@ -4048,12 +4048,16 @@ class RewriteEngine:
     ) -> None:
         """Say a connection that is not drawn because only a run can say one
         of its ends: on the graph, at its line, and on each node it is known
-        to be a connection of. No port is drawn for the text of such an end."""
+        to be a connection of. No port is drawn for the text of such an end.
+        One that a run refuses whatever it holds then, a node given for one of
+        its ports, is an error in the run's words."""
         from wfpy._unread_blocks import END_NOT_READ, end_entry, end_message
 
         positions = self._source_positions()
         at = positions.get(simple) if positions is not None else None
         line = at.start.line if at is not None else None
+        if line is not None and self._note_refused_end(unread, flow, simple, line):
+            return
         texts = [" ".join(text.split()) for _end, text in unread]
         entry = end_entry(self.file_path, texts, line)
         if not any(e.get("message") == entry["message"] for e in flow.unread):
@@ -4073,6 +4077,64 @@ class RewriteEngine:
             said = node.setdefault("metadata", {}).setdefault("diagnostics", [])
             if not any(d.get("message") == message for d in said):
                 said.append({"severity": "warning", "code": END_NOT_READ, "message": message})
+
+    def _note_refused_end(
+        self,
+        unread: list[tuple[cst.BaseExpression, str]],
+        flow: _Flow,
+        simple: cst.CSTNode,
+        line: int,
+    ) -> bool:
+        """Say the first end of `unread` that a run refuses, if one is."""
+        from wfpy._unread_blocks import refused_entry
+
+        call = simple.value if isinstance(simple, cst.Expr) else None
+        # Only the body's own names and those of a helper it calls are read.
+        if not isinstance(call, cst.Call) or (flow.parent and flow.parent.parent):
+            return False
+        lines = [line, *([flow.call_site[0]] if flow.call_site is not None else [])]
+        for role, arg in zip(("source", "target"), call.args):
+            if arg.keyword is not None:
+                role = arg.keyword.value
+            text = next((text for end, text in unread if end is arg.value), None)
+            if text is None or arg.star:
+                continue
+            value, ref, key = arg.value, None, None
+            current: set[str] = set()
+            if isinstance(value, cst.NamedExpr) and isinstance(value.target, cst.Name):
+                current.add(value.target.value)
+                value = value.value
+            if isinstance(value, cst.Name):
+                current.add(value.value)
+                key = flow.lookup(value.value)
+                if key is None and text.isidentifier():
+                    key = flow.lookup(text)
+                ref = str(flow.made[key].get("ref", "")) if key in flow.made else None
+                current |= {name for name, held in flow.env.items() if held == key}
+            elif isinstance(value, cst.Call):
+                ref = self._resolve_expr_code(value.func, {})
+                if self._call_makes_node(ref)[0] is not True:
+                    ref = None
+            held_by = flow.ever.get(key, set()) if key is not None else set()
+            for outer in (flow.parent,) if flow.parent is not None else ():
+                held_by = held_by | (outer.ever.get(key, set()) if key is not None else set())
+            refused = self._unread_reader().refused_end(role, text, ref, held_by, current, lines)
+            if refused is None:
+                continue
+            code, message = refused
+            entry = refused_entry(self.file_path, code, message, line)
+            if entry not in flow.unread:
+                flow.unread.append(entry)
+            node = flow.made.get(key) if key is not None else None
+            if node is not None:
+                noted = node.setdefault("metadata", {})
+                said = noted.setdefault("diagnostics", [])
+                if not any(d.get("message") == message for d in said):
+                    said.append({"severity": "error", "code": code, "message": message})
+                noted["isErrored"] = True
+                noted.setdefault("errorMessage", message)
+            return True
+        return False
 
     def _unread_reader(self) -> Any:
         """The reader of what a call writes of the graph, for the module as
@@ -6288,6 +6350,9 @@ class RewriteEngine:
                 body, positions=self._source_positions(), workflow_fn=fn
             )
             unread: list[dict[str, Any]] = list(self.__dict__.get("_unread_blocks") or [])
+            # What a run refuses is a fault of the graph, no warning.
+            refused = [said for said in unread if said["severity"] == "error"]
+            unread = [said for said in unread if said["severity"] != "error"]
         finally:
             self._made_counts = saved_counts if saved_counts is not None else {}
         # Additively attach canonical, stable element ids (contract v2) without
@@ -6295,7 +6360,7 @@ class RewriteEngine:
         _augment_graph_ids(nodes, edges)
         # What a drawing needs and the nodes and edges alone do not say: the
         # ports an edge ends on, and the workflow's own inputs and outputs.
-        elsewhere = self._add_static_ports(fn, nodes, edges)
+        elsewhere = [*self._add_static_ports(fn, nodes, edges), *refused]
         _say_sides(nodes, edges)
         # A pair of ports connected twice is one edge, as at run time
         # (`graph.WorkflowGraph.add_connection`): no two edges of one
@@ -6878,8 +6943,7 @@ class RewriteEngine:
                     continue
                 named = str(end.get("port", ""))
                 if end.get("kind") == "workflow":
-                    if named:
-                        boundary_node(kind, named)
+                    boundary_node(kind, named)
                     continue
                 owner = by_name.get(str(end.get("nodeId", "")))
                 port_id = str(end.get("portId", ""))
