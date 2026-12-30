@@ -395,6 +395,51 @@ def test_a_download_of_listed_files_answers_why_too(tmp_path: Path) -> None:
     assert answer["message"].startswith(f"wfpy's file {copy / '_listed_files.py'} is not there.\n")
 
 
+def test_a_store_that_does_not_load_stops_only_the_models_that_need_it(
+    tmp_path: Path, project: Project, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A host and each process of its models load the store of listed files as
+    they start, before a second thread: a model whose engine lists no file
+    runs where it does not load, and the others are told why."""
+    python = _shut_in(tmp_path, Path(host_program.__file__).parent, sys.executable)
+    _engine(project.folder / "engines" / "plain")
+    project.tables("", "[engines.plain]", 'path = "engines/plain"', "[models.m]",
+                   'engine = "plain"', "[hosts.default]", f'python = "{python}"')  # fmt: skip
+    project.place()
+    flow = project.folder / "plain.py"
+    flow.write_text(FLOW.replace("MODEL", "m").replace("EXT", ".wav"))
+
+    def told(*argv: str) -> tuple[int, str]:
+        proc = project.start(*argv)
+        out, err = proc.communicate(timeout=120)
+        return proc.returncode, out + err
+
+    assert told(*_run_argv(str(flow), tmp_path / "plain"))[0] == 0
+    assert len(_made(tmp_path / "plain", ".wav")) == 1
+    alone = tmp_path / "alone"
+    why = f"wfpy's file {alone / '_listed_files.py'} is not there."
+    fix = "If this model host is shut in (a container, bwrap), let it see wfpy's whole folder, "
+    fix += f"{alone}, not _model_host.py alone. Otherwise, install wfpy again."
+    status, said = told("models", "pull", "hum")
+    assert status == 1 and f"Error: {why}\n  {fix}\n" in said
+    out = tmp_path / "out"
+    status, said = told("run", "flow.py", "-i", "Text=a low hum", "--out-dir", str(out))
+    assert status == 1 and f"Error: hum: {why}\n  {fix}\n" in said
+    [record] = out.glob("*/run.wf-run.json")
+    error = json.loads(record.read_text())["error"]
+    assert (error["code"], error["case"]) == ("engine-missing", "wfpy-file")
+    assert (error["reason"], error["fix"]) == (why, fix)
+    # Said anew to each that asks: one error of many threads would keep what
+    # each of them held.
+    monkeypatch.setattr(host_program, "LISTED_FILES", str(alone / "_listed_files.py"))
+    ours, seen = host_program._ListedFiles(), []
+    for asks in (lambda: ours.store, ours.partials, lambda: ours.of("tones", "small", {})):
+        with pytest.raises(host_program.HostError, match="is not there") as refused:
+            asks()
+        seen.append(refused.value)
+    assert len({id(each) for each in seen}) == 3 and ours.said() == {}
+
+
 def test_wfpy_asks_the_host_where_the_driver_does_not_load_in_its_own_process(
     monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]
 ) -> None:
@@ -442,7 +487,7 @@ def test_a_host_writes_no_file_into_wfpys_folder(tmp_path: Path, stub_python: st
 
 @pytest.mark.parametrize(
     ("file", "loads"),
-    [("engines/diffusers/driver.py", "_driver"), ("_listed_files.py", "_listed_files")],
+    [("engines/diffusers/driver.py", "_driver()"), ("_listed_files.py", "_ListedFiles().store")],
 )
 def test_the_code_that_runs_is_the_files(tmp_path: Path, file: str, loads: str) -> None:
     """An edit of the same size, within the same second as the last load: the
@@ -454,7 +499,7 @@ def test_the_code_that_runs_is_the_files(tmp_path: Path, file: str, loads: str) 
         "spec = importlib.util.spec_from_file_location('h', sys.argv[1])\n"
         "host = sys.modules['h'] = importlib.util.module_from_spec(spec)\n"
         "exec(compile(open(sys.argv[1]).read(), sys.argv[1], 'exec'), vars(host))\n"
-        "print(getattr(host, sys.argv[2])().__doc__[:3])\n"
+        "print(eval(sys.argv[2], vars(host)).__doc__[:3])\n"
     )
 
     def loaded() -> str:
