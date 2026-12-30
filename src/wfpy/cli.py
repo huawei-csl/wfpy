@@ -1515,7 +1515,7 @@ def _needed_said(needed: Any) -> None:
         if not row.get("ready"):
             if may["allowed"]:
                 print(f"    a run may download it ({may['by']}: {may['file']})")
-            elif row["pull"]:
+            elif row["pull"] and row.get("state") not in _NO_PULL:
                 print(f"    fetch it: {shlex.join(row['pull'])}")
             for line in row.get("fix") or []:
                 print(f"    {line}")
@@ -2186,7 +2186,10 @@ _CHECK_SAID = {
     "no-key": "no key",
 }
 
-#: The states of a LoRA's folder or file (``_lora_on_disk``).
+#: The states in which a pull would fail for the reason the check did.
+_NO_PULL = ("no-host", "no-engine")
+
+#: The states of a LoRA's folder or file (`_models_needed.lora_on_disk`).
 _FOUND_SAID = {"ready": "found", "not-cached": "not found", "refused": "found, and refused"}
 
 
@@ -2307,25 +2310,16 @@ def _unfinished_said(row: dict[str, Any]) -> str:
     )
 
 
-def _lora_on_disk(path: Path, weight_name: Any) -> tuple[str, str]:
-    """The state of a LoRA read where it is (`_models_needed.lora_on_disk`)."""
-    from wfpy._models_needed import lora_on_disk
-
-    return lora_on_disk(path, weight_name)
-
-
 def _lora_check(row: dict[str, Any], workspace: str) -> dict[str, Any]:
     """Whether a LoRA of `wfpy models list --check` is in the cache of the
     host `wfpy models pull --lora` fills (``_generation_runtime.lora_host``):
     the states of ``_model_check``."""
     from wfpy._generation_runtime import pull_lora
-    from wfpy._models_needed import asked
+    from wfpy._models_needed import asked, lora_said
 
     path = Path(str(row["model"]))
     if path.is_absolute():
-        state, reason = _lora_on_disk(path, row.get("weightName"))
-        return {"state": state, "ready": state == "ready", "cached": state != "not-cached",
-                "reason": reason}  # fmt: skip
+        return lora_said(path, row.get("weightName"))
     return asked(lambda: pull_lora(row["name"], workspace=workspace, download=False))
 
 

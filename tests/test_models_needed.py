@@ -235,6 +235,111 @@ def test_a_grant_or_the_runs_leave_is_no_refusal(
         }, row
 
 
+def test_cached_is_true_or_false_of_each_model_and_lora_that_was_looked_for(
+    tmp_path: Path,
+    stub_python: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """In ``models needed --json`` and in ``list --check --json`` alike: a
+    model or a LoRA of the hub, a folder, a file, one that is not there, and one
+    that is there and refused. None is for a check that could not be made."""
+    _publish(tmp_path, "org/vega")
+    _publish_lora(tmp_path, "org/style")
+    near = tmp_path / "near"
+    for name in ("file.safetensors", "one/a.safetensors", "two/a.safetensors", "two/b.safetensors"):
+        _lora(near / name)
+    (near / "pickled.bin").write_bytes(b"p")
+    loras = {
+        "style": ("org/style", True), "absentlora": ("org/absentlora", False),
+        "file": (near / "file.safetensors", True), "one": (near / "one", True),
+        "two": (near / "two", True), "pickled": (near / "pickled.bin", True),
+        "nofile": (near / "gone.safetensors", False), "nofolder": (near / "gone", False),
+    }  # fmt: skip
+    models = {
+        "vega": ("org/vega", True), "absent": ("org/absent", False),
+        "here": (tmp_path / "models" / "here", True), "gone": (tmp_path / "models" / "gone", False),
+    }  # fmt: skip
+    diffusers_tests._folder_model(tmp_path, "here")
+    tables = "".join(
+        f'[{kind}.{name}]\nmodel = {json.dumps(str(where))}\n'
+        + ('variant = "fp16"\n' if kind == "models" else "")
+        for kind, of in (("models", models), ("loras", loras))
+        for name, (where, _) in of.items()
+    )  # fmt: skip
+    source = _project(tmp_path, stub_python, tables, download=True)
+    monkeypatch.chdir(Path(source).parent)
+    for argv in (["vega"], ["--lora", "style", "--model", "vega"]):
+        assert _cli(monkeypatch, "models", "pull", *argv) == 0, capsys.readouterr()
+    loaded = {"loras": dict.fromkeys(loras, 0.5)}
+    agents = "".join(
+        f'    connect("Subject", painter("{name}", options={options!r})().Subject)\n'
+        for name in models
+        for options in [loaded if name == "vega" else {}]
+    )
+    of_a_subject = '@workflow(inputs={"Subject": str})\ndef flow():\n'
+    Path(source).write_text(FLOW.split("\nVega = ")[0] + f"\n\n{of_a_subject}{agents}")
+    _, needed, err = _needed(monkeypatch, capsys, source, "--json")
+    assert {row["name"]: row["cached"] for row in needed["needed"]} == {
+        name: here for name, (_, here) in {**models, **loras}.items()
+    }, err
+    _cli(monkeypatch, "models", "list", "--check", "--json")
+    listed = json.loads(capsys.readouterr().out)
+    rows = {row["name"]: row for row in [*listed["models"], *listed["loras"]]}
+    for row in needed["needed"]:
+        same = ("state", "ready", "cached", "reason")
+        assert [row[key] for key in same] == [rows[row["name"]][key] for key in same]
+
+
+def test_a_model_that_two_hosts_load_is_looked_for_on_each(
+    tmp_path: Path,
+    stub_python: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Each host has its own cache: the model of the second, which was not
+    looked for, was missing at its first firing."""
+    _publish(tmp_path, "org/vega")
+    other = json.dumps(
+        {"HF_HOME": str(tmp_path / "other"), "WFPY_STUB_LOG": str(tmp_path / "other.jsonl")}
+    ).replace(": ", " = ")
+    source = _flow_file(
+        tmp_path,
+        stub_python,
+        TABLES.replace('model = "org/absent"', 'model = "org/vega"\nhost = "other"'),
+        host=f"[hosts.other]\npython = {json.dumps(stub_python)}\nenv = {other}\n",
+    )
+    monkeypatch.chdir(Path(source).parent)
+    assert _cli(monkeypatch, "models", "pull", "vega") == 0, capsys.readouterr()
+    status, needed, err = _needed(monkeypatch, capsys, source, "--json")
+    rows = {row["name"]: row for row in needed["needed"] if row["kind"] == "model"}
+    assert {name: (row["host"], row["cached"]) for name, row in rows.items()} == {
+        "vega": ("default", True),
+        "absent": ("other", False),
+    }, err
+    assert status == 1 and str(tmp_path / "other") in rows["absent"]["reason"]
+
+
+@pytest.mark.parametrize("host", ["bare", "lost"])
+def test_a_pull_that_would_fail_as_the_check_did_is_not_said_to_fetch_it(
+    tmp_path: Path,
+    stub_python: str,
+    bare_python: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    host: str,
+) -> None:
+    """The host has no diffusers, or cannot start: a pull needs both."""
+    python = bare_python if host == "bare" else str(tmp_path / "no-such-python")
+    tables = TABLES.replace('model = "org/absent"', f'model = "org/absent"\nhost = "{host}"')
+    hosts = f"[hosts.{host}]\npython = {json.dumps(python)}\n"
+    source = _flow_file(tmp_path, stub_python, tables, host=hosts)
+    _, text, err = _needed(monkeypatch, capsys, source)
+    fetched = [line for line in text.splitlines() if line.startswith("    fetch it: ")]
+    assert "its engine cannot be used" in text or "its host cannot start" in text, text + err
+    assert len(fetched) == 2 and not any("pull absent" in line for line in fetched), text
+
+
 def test_models_needed_sizes_asks_the_hub_what_it_would_fetch_and_fetches_nothing(
     tmp_path: Path,
     stub_python: str,

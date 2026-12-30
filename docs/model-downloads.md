@@ -554,12 +554,13 @@ at 0 and at 1 alike. A Ctrl-C ends the command as it ends `list --check`.
  "unread": []}
 ```
 
-- `needed`: one entry per model as a run loads it (a model's table, its
+- `needed`: one entry per model as a run loads it on a host (a model's table, its
   revision and variant as the agent's options make them: two agents of one
   model share an entry, an agent whose `revision` differs from its table's
   has one of its own) and per LoRA on a host. An entry is the row `wfpy
   models list --check --json` gives of the model or the LoRA, with the same
-  fields and states (`state`, `ready`, `cached`, `reason`, `unfinished`),
+  fields and states (`state`, `ready`, `cached`, which is null only where the
+  check could not be made, `reason`, `unfinished`),
   `revision` and `variant` being what the agents load, and:
   - `kind`: `model` or `lora`; a LoRA's entry has `weightName`, and `host`,
     the host of the model it is loaded into;
