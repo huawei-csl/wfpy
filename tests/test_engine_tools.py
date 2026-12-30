@@ -16,7 +16,7 @@ import sys
 import tempfile
 import time
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
 
 import pytest
 
@@ -1374,12 +1374,14 @@ def test_a_stopped_check_ends_its_host(
     fixture holds that none is left), and the check's folder is gone."""
     _engine(project)
 
-    def ends(*, again_at_once: bool) -> None:
+    def ends(*writes: Callable[[], object]) -> None:
+        for write in writes:
+            write()
         raise SystemExit(130)
 
     monkeypatch.setattr(tempfile, "tempdir", str(project))
     monkeypatch.setattr(_engine_trial.Trial, "_steps", lambda self, first: signal.raise_signal(by))
-    monkeypatch.setattr(cli, "_end_as_python_does", ends)
+    monkeypatch.setattr(cli, "_models_interrupted", ends)
     was = signal.signal(signal.SIGINT, signal.default_int_handler)
     try:
         ended, said = _wfpy(capsys, "engines", "check", "mine", "--real")
