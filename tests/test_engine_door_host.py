@@ -340,7 +340,7 @@ def test_a_code_of_an_engines_own_is_said_again_in_part(tmp_path: Path, host: Mo
     folder = _engine(tmp_path / "e", _when_bad(r"raise job.error('\x1b' + 'm' * 9000, 'No.')"))
     host.request(_load(folder), timeout=30)
     code = _refused(host, _generate(tmp_path, prompt="bad")).engine_code
-    assert code == r"\x1b" + "m" * (host_program.MOST_CODE_CHARS - 4)
+    assert code == r"\x1b" + "m" * (host_program.MOST_CODE_CHARS - 4) + " [cut]"
 
 
 # ── What its functions answer ───────────────────────────────────────────

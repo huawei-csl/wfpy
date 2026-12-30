@@ -18,9 +18,10 @@ word.
 
 from __future__ import annotations
 
+import functools
 import json
 import re
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from typing import Any
 
 #: The parts of an environment variable's name that say its value is a
@@ -71,6 +72,21 @@ def secret_values(environment: Mapping[str, str], *given: Any) -> dict[str, str]
 _BREAK = r"(?:\r?\n|(?:\\r)?\\n)?"
 
 
+@functools.lru_cache(maxsize=4096)
+def _forms(char: str, breaks: bool) -> str:
+    """A pattern of one character in each form `any_form` reads."""
+    forms = {re.escape(char), re.escape(json.dumps(char)[1:-1])}
+    forms.add("(?i:" + "".join(f"%{byte:02x}" for byte in char.encode("utf-8")) + ")")
+    forms.add(f"(?i:\\\\u{ord(char):04x})" if ord(char) < 0x10000 else re.escape(char))
+    if char == "/":
+        forms.add(re.escape("\\/"))
+    if char == " ":
+        forms.add(re.escape("+"))
+    if breaks:
+        forms.add(re.escape("\\" + char))
+    return "(?:" + "|".join(sorted(forms, key=len, reverse=True)) + ")"
+
+
 def any_form(secret: str, *, breaks: bool = False) -> re.Pattern[str]:
     """A pattern of `secret` in the forms a program prints a value in: each
     character as written, percent-encoded (either case of hex, `+` for a
@@ -78,19 +94,7 @@ def any_form(secret: str, *, breaks: bool = False) -> re.Pattern[str]:
     mixes them; with `breaks`, also preceded by a shell's backslash and with
     a line break between any two characters (a long value wrapped). Not
     read: base64, hex, or any other encoding of the whole value."""
-    parts = []
-    for char in secret:
-        forms = {re.escape(char), re.escape(json.dumps(char)[1:-1])}
-        forms.add("(?i:" + "".join(f"%{byte:02x}" for byte in char.encode("utf-8")) + ")")
-        forms.add(f"(?i:\\\\u{ord(char):04x})" if ord(char) < 0x10000 else re.escape(char))
-        if char == "/":
-            forms.add(re.escape("\\/"))
-        if char == " ":
-            forms.add(re.escape("+"))
-        if breaks:
-            forms.add(re.escape("\\" + char))
-        parts.append("(?:" + "|".join(sorted(forms, key=len, reverse=True)) + ")")
-    return re.compile((_BREAK if breaks else "").join(parts))
+    return re.compile((_BREAK if breaks else "").join(_forms(char, breaks) for char in secret))
 
 
 #: The most characters one character of a secret is written as in
@@ -172,3 +176,104 @@ class AgentText:
                 cut = line_start + 1
         said = visible(self.masked(raw[cut:])).rstrip()
         return _cut_bytes(said, limit, keep_end=True), cut + cut_before
+
+
+#: A line break as JSON writes it, which stands in a text where white space is
+#: left out of it.
+_ESCAPED_BREAK = r"(?:(?:\\r)?\\n)?"
+#: White space of a secret itself, in the forms that are not white space.
+_ESCAPED_SPACE = r"(?:\+|\\[nrt]|(?i:%20|%0[9ad]|\\u00(?:20|0[9ad])))"
+#: What a cut inside one character's form leaves of it: its start before the
+#: cut, its end after it.
+_FORM_BEGUN = re.compile(r"(?:%[0-9A-Fa-f]{0,2}){1,4}|\\(?:u[0-9A-Fa-f]{0,3})?")
+_FORM_ENDED = re.compile(r"[0-9A-Fa-fu%]{1,11}")
+_CUT = re.compile(r"\[cut\]")
+
+
+class HostText(AgentText):
+    """`AgentText` for what a model host says. An engine or a library laid
+    that text out, and the host cut it, before wfpy masks it:
+
+    - a secret is looked for with the white space of the text and its own left
+      out, so it is found when a program broke it over two lines, indented
+      its next line, or spaced it;
+    - the host does not know the secrets, so its own bound (``[cut]``) can
+      take a part of one: what stands before a cut and is the beginning of a
+      secret, or after it and is its end, is masked too, from `LEAST`
+      characters on."""
+
+    LEAST = 4
+    #: The most of a text beside a cut that is read for a part of a secret.
+    WINDOW = 1 << 14
+
+    def __init__(self, secrets: Mapping[str, str] | None = None):
+        super().__init__(secrets)
+        self._spaced: list[tuple[re.Pattern[str], list[re.Pattern[str]], str]] = []
+        for name, value in (secrets or {}).items():
+            pieces = [
+                f"{_ESCAPED_SPACE}{{0,{len(run)}}}" if run.isspace() else _forms(run, True)
+                for run in re.findall(r"\s+|\S", value.strip())
+            ]
+            if pieces:
+                whole = re.compile(_ESCAPED_BREAK.join(pieces))
+                one_by_one = [re.compile(f"{_ESCAPED_BREAK}{piece}") for piece in pieces]
+                self._spaced.append((whole, one_by_one, f"<{name}>"))
+        self._spaced.sort(key=lambda item: -len(item[1]))
+
+    def masked(self, text: str) -> str:
+        """`text` whole, its secrets masked and nothing else changed."""
+        if not self._spaced:
+            return text
+        at = [i for i, char in enumerate(text) if not char.isspace()]
+        for whole, pieces, shown in self._spaced:
+            close = "".join(text[i] for i in at)
+            found = [match.span() for match in whole.finditer(close)]
+            found += self._cut_short(close, pieces)
+            if not found:
+                continue
+            said, end = [], 0
+            for first, last in sorted(found):
+                if at[first] >= end:
+                    said += [text[end : at[first]], shown]
+                    end = at[last - 1] + 1
+            text = "".join(said) + text[end:]
+            at = [i for i, char in enumerate(text) if not char.isspace()]
+        return text
+
+    def _cut_short(self, close: str, pieces: list[re.Pattern[str]]) -> Iterator[tuple[int, int]]:
+        """Where a part of the secret stands beside a cut of ``close``."""
+        for cut in _CUT.finditer(close):
+            for start in range(max(0, cut.start() - self.WINDOW), cut.start()):
+                if self._begins(close, start, cut.start(), pieces):
+                    yield start, cut.start()
+                    break
+            for piece in range(1, len(pieces) - self.LEAST + 1):
+                end = self._ends(close, cut.end(), pieces[piece:])
+                if end is not None:
+                    yield cut.end(), end
+                    break
+
+    def _begins(self, close: str, at: int, end: int, pieces: list[re.Pattern[str]]) -> bool:
+        """Whether ``close``, from ``at`` to ``end``, is the start of a secret."""
+        for read, piece in enumerate(pieces):
+            if at == end:
+                return read >= self.LEAST
+            match = piece.match(close, at, end)
+            if match is None:
+                return read >= self.LEAST and _FORM_BEGUN.fullmatch(close, at, end) is not None
+            at = match.end()
+        return False
+
+    def _ends(self, close: str, start: int, pieces: list[re.Pattern[str]]) -> int | None:
+        """Where the end of a secret that begins at ``start`` of ``close``
+        ends, None where it is none."""
+        begun = _FORM_ENDED.match(close, start)
+        for at in range(start, (begun.end() if begun else start) + 1):
+            for piece in pieces:
+                match = piece.match(close, at)
+                if match is None:
+                    break
+                at = match.end()
+            else:
+                return at
+        return None

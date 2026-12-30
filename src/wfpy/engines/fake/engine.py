@@ -185,11 +185,12 @@ def _read_input(role: str, path: str, job: Any) -> dict[str, Any]:
         with open(path, "rb") as fp:
             head = fp.read(16)
     except OSError as exc:
-        raise job.error("bad-input", f"cannot read the {said} {path}: {exc}") from exc
+        why = exc.strerror or exc
+        raise job.error("bad-input", f"the {said} cannot be read ({why}): {path}") from exc
     read, kinds = _KINDS.get(role, (_image_kind, "a PNG, JPEG, WebP or GIF"))
     kind = read(head)
     if kind is None:
-        raise job.error("bad-input", f"the {said} {path} is not {kinds}")
+        raise job.error("bad-input", f"the {said} is not {kinds}: {path}")
     return {
         "name": os.path.basename(path),
         "path": path,

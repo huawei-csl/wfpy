@@ -1239,16 +1239,19 @@ def agent(
         # when the decorator does not say. An agent with no input port fires
         # in no other way, so a count below 1 is one that never fires: refuse
         # it here, where the person who wrote it reads the message.
+        from wfpy._generation_runtime import refusal_of
+
         fire_count = normalized["fireable_without_input"]
         if fire_count is not None and fire_count < 1 and not meta.input_ports:
             written = (
                 "fireable_without_input" if fireableWithoutInput is None else "fireableWithoutInput"
             )
-            raise TypeError(
-                f"{klass.__name__}: {written}={fire_count} on an agent with no input port. "
-                "The count is how many times such an agent fires, so it is 1 or more; "
-                "leave it out and the agent fires once."
-            )
+            with refusal_of(written):
+                raise TypeError(
+                    f"{klass.__name__}: {written}={fire_count} on an agent with no input port. "
+                    "The count is how many times such an agent fires, so it is 1 or more; "
+                    "leave it out and the agent fires once."
+                )
 
         server_name_filters, inline_configs = _parse_mcp_configs(
             mcp_servers, mcp_server_configs, mcpServers, mcpServerConfigs
