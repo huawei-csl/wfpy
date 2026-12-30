@@ -93,7 +93,7 @@ import uuid
 from pathlib import Path
 from typing import IO, Any, Callable, Collection, Iterator
 
-from wfpy._agent_text import AgentText, secret_values
+from wfpy._agent_text import HostText, secret_values
 from wfpy._failure_fields import parts_read
 
 logger = logging.getLogger("wfpy.model_host")
@@ -561,7 +561,7 @@ class ModelHost:
         #: its log and its errors may quote a value of either.
         self._env: dict[str, str] = {}
         self._token_names: frozenset[str] = frozenset()
-        self._text = AgentText()
+        self._text = HostText()
         #: How many times the log's reader found nothing more to read.
         self._log_idle = 0
         self._readers: list[threading.Thread] = []
@@ -660,7 +660,7 @@ class ModelHost:
         # PWD is no password: the folder wfpy runs in, which errors name.
         env = {name: value for name, value in self._env.items() if name != "PWD"}
         given = {name: env[name].strip() for name in self._token_names if name in env}
-        self._text = AgentText(secret_values(env, given))
+        self._text = HostText(secret_values(env, given))
 
     def _hello(self, generations: Generations | None) -> dict[str, Any]:
         limit = f"HELLO_TIMEOUT_S = {HELLO_TIMEOUT_S:g} s"
@@ -1350,7 +1350,8 @@ class ModelHost:
                 f"was killed by signal {-status}" if status < 0 else f"exited with status {status}"
             )
         )
-        tail = "\n".join(self.log_tail()).strip()
+        # Again, whole: a secret broken over two lines is in neither of them.
+        tail = self._text.masked("\n".join(self.log_tail())).strip()
         message = f"model host '{self.spec.name}' (pid {self.pid}) {how}"
         if tail:
             message += f"; the end of its stderr:\n{tail}"

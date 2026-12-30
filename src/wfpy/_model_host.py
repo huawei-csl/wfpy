@@ -5045,7 +5045,7 @@ def _import_classes(
                 ("fix", "A Python package of that host may be broken; reinstall it."),
                 ("", " Detail: "),
                 ("detail", f"diffusers.{cls} raised {type(exc).__name__}: "
-                 f"{' '.join(str(exc).split())[:500]}"),
+                 f"{_start_of(' '.join(str(exc).split()), 500)}"),
                 case="does-not-import", python=_this_python(),
             )  # fmt: skip
             raise HostError("engine-missing", said) from None
@@ -5751,7 +5751,7 @@ def _refusal(exc: BaseException) -> str:
     if not lines:
         return type(exc).__name__
     sizes = [line for line in lines[1:] if line.startswith("size mismatch")]
-    head = lines[0] if len(lines[0]) <= _REFUSAL_CHARS else lines[0][:_REFUSAL_CHARS] + " ..."
+    head = _start_of(lines[0], _REFUSAL_CHARS)
     if not sizes:
         return head
     more = f" (and {len(sizes) - 1} more)" if len(sizes) > 1 else ""
@@ -9566,6 +9566,12 @@ def _shown(text: Any, lines: bool = False) -> str:
     return _CONTROLS.sub(lambda m: m.group().encode("unicode_escape").decode(), said)
 
 
+def _start_of(text: str, most: int) -> str:
+    """The first ``most`` characters. A cut is marked, for wfpy masks a secret
+    that lies across it by that mark (``_agent_text.HostText``)."""
+    return text if len(text) <= most else f"{text[:most]} [cut]"
+
+
 def _cut(message: str) -> str:
     if len(message) > MAX_ERROR_CHARS:
         half = MAX_ERROR_CHARS // 2
@@ -10688,8 +10694,8 @@ class _EngineJob:
         named = "; ".join(self._left_out[:5]) + (f"; and {more} more" if more > 0 else "")
         return [
             f"the engine '{self._engine.name}' said something wfpy cannot use, so it is not in the "
-            f"record: {_shown(named)[:NOTE_CHARS]}. A fact is a number or a text, or a list or "
-            "a dict of them"
+            f"record: {_start_of(_shown(named), NOTE_CHARS)}. A fact is a number or a text, or "
+            "a list or a dict of them"
         ]
 
     def steps_asked(self) -> int | None:
@@ -10912,7 +10918,7 @@ class FolderEngine(Engine):
             # `job.error`, with a code of the engine's own: a mistake for
             # whoever writes the engine, so its message does not say it.
             failed = self._fault(_text_of(message), exc)
-            failed.engine_code = _shown(code)[:MOST_CODE_CHARS]
+            failed.engine_code = _start_of(_shown(code), MOST_CODE_CHARS)
             return failed
         else:
             said = _error_words(exc)
@@ -10933,7 +10939,7 @@ class FolderEngine(Engine):
         """An answer of one of its functions that is not of the shape the
         contract has for it."""
         said = _shown(_text_of(answer))
-        said = said if len(said) <= 100 else f"{said[:100]} [cut]"
+        said = _start_of(said, 100)
         return self._fault(f"{function} returned {said}, of type {type(answer).__name__}. {takes}")
 
     def _advice(self, name: str) -> str:

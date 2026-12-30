@@ -40,6 +40,7 @@ from test_failure_lines import (
 )
 from wfpy import _failure_fields, _generation_runtime
 from wfpy import _model_host as driver
+from wfpy._agent_text import HostText
 from wfpy._failure_fields import MOST_CHARS, fields_of, parts_read
 from wfpy._model_host import HostError, InParts
 from wfpy._model_host_client import (
@@ -709,6 +710,147 @@ def test_a_model_of_no_table_at_a_firing_is_said_as_the_others() -> None:
     assert fields["model"]["name"] == "nope" and "engine" not in fields
 
 
-    monkeypatch.setattr(sys, "executable", "/a folder/python")
-    argv = ["/a folder/python", "-m", "pip", "install", "x>=2"]
-    assert shlex.split(driver._pip(["x>=2"])) == argv
+def test_what_an_engine_does_not_do_is_said_as_the_others() -> None:
+    unfit = [
+        {"reason": "the engine 'e' makes no video.", "fix": "Name another model.", "command": None},
+        {"reason": "it takes no sound.", "fix": "", "command": "wfpy engines list"},
+    ]
+    exc = _generation_runtime.UnfitForItsEngine("both", unfit)
+    said = _failed(exc)
+    assert str(said) == (
+        "painter: the engine 'e' makes no video.\n  Name another model.\n"
+        "it takes no sound.\n  wfpy engines list"
+    )
+    fields = fields_of(said)
+    assert (fields["code"], fields["command"]) == ("bad-options", "wfpy engines list")
+    held_to_its_line(fields, str(said), which=False)
+
+
+@pytest.mark.parametrize("fault", [KeyError("ear"), OSError(28, "No space left on device")])
+def test_a_fault_of_the_firing_outside_the_model_names_the_agent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fault: Exception
+) -> None:
+    """In the runner's own part of it, where no host is asked."""
+
+    def raises(*args: Any, **kwargs: Any) -> Any:
+        raise fault
+
+    monkeypatch.setattr("wfpy.runner._invoke_agent", raises)
+    _declares(tmp_path, '[models.mine]\nengine = "fake"\n')
+    for name in ("notes.txt", "photo.png"):
+        (tmp_path / name).write_bytes(b"x")
+    inputs = {"Notes": str(tmp_path / "notes.txt"), "Photo": str(tmp_path / "photo.png")}
+    raised, error = _fires(tmp_path, _own_flow(""), inputs)
+    says = {KeyError: "KeyError: 'ear'"}.get(type(fault), "[Errno 28] No space left on device")
+    assert str(raised) == error["message"] and error["message"].startswith("painter: ")
+    assert says in error["reason"] and error["model"]["name"] == "mine" and "code" not in error
+
+
+# ── What a host of another machine may say ────────────────────────────────
+
+
+@pytest.mark.parametrize("name", ["command", "page", "address", "file", "case"])
+def test_a_field_a_program_uses_as_it_is_is_whole_or_left_out(name: str) -> None:
+    right = {"page": "https://hub.example/m", "address": "http://a.example:80/x"}.get(name, "x y")
+    wrong = [right + "\n rm", right + "\x1b[2J", right + "a" * MOST_CHARS, " \n"]
+    if name in right or name in ("page", "address"):
+        wrong += ["javascript:alert(1)", "file:///etc/passwd", "//hub.example", "http://["]
+    for given in (right, *wrong):
+        fields = fields_of(_failed(ModelHostError("failed", "no", parts={name: given})))
+        assert fields.get(name) == (right if given == right else None), given
+
+
+def test_the_packages_and_the_python_of_a_host_are_bounded() -> None:
+    parts = {
+        "packages": ["x" * 600_030, "torch>=2", "a\nb", "", *(f"p{n}" for n in range(900))],
+        "python": {"path": "/p" * 100_000, "version": "3.12\x1b[2J"},
+    }
+    read = parts_read(json.loads(json.dumps(parts)), str)
+    fields = fields_of(_failed(ModelHostError("engine-missing", "no", parts=read)))
+    assert fields["packages"][:2] == ["torch>=2", "p0"]
+    assert len(fields["packages"]) == _failure_fields.MOST_PACKAGES
+    assert fields["python"] == {"path": "", "version": ""}
+    assert len(json.dumps(fields)) < 3000
+    # And a code and a name.
+    exc = ModelHostError("c" * 9000, "no", lora="l" * 9000)
+    assert len(json.dumps(fields_of(_failed(exc)))) < 3000
+
+
+# ── A secret, in pieces ───────────────────────────────────────────────────
+
+
+SECRET = "tok-1234567890abcdef"
+
+
+@pytest.mark.parametrize(
+    ("printed", "shown"),
+    [
+        ("tok-12345\n  67890abcdef", "<MOON_TOKEN>"),
+        ("tok-12345\r\n\t67890abc def", "<MOON_TOKEN>"),
+        ("t o k - 1 2 3 4 5 6 7 8 9 0 a b c d e f", "<MOON_TOKEN>"),
+        (r"tok-12345\n  67890abcdef", "<MOON_TOKEN>"),
+        ("tok%2D12345\n67890abcdef", "<MOON_TOKEN>"),
+        # Beside a cut: the start of it, then the end of it.
+        ("tok-1234567 [cut] so it goes", "<MOON_TOKEN> [cut] so it goes"),
+        ("tok-12\n 34 [cut] so", "<MOON_TOKEN> [cut] so"),
+        ("and so [cut] 67890abcdef.", "and so [cut] <MOON_TOKEN>."),
+        ("tok-123 [cut] 7890\nabcdef.", "<MOON_TOKEN> [cut] <MOON_TOKEN>."),
+        ("tok%2D1234%3 [cut] 390abcdef.", "<MOON_TOKEN> [cut] <MOON_TOKEN>."),
+        # No secret: too short to be told from a word, or not beside a cut.
+        ("tok [cut] def", "tok [cut] def"),
+        ("tok-1234 and [cut]", "tok-1234 and [cut]"),
+        ("tok-12345 or 67890abcdef", "tok-12345 or 67890abcdef"),
+    ],
+)
+def test_a_secret_in_pieces_is_masked(printed: str, shown: str) -> None:
+    """As a library lays a text out, and as the host cuts it: it does not
+    know the secrets."""
+    text = HostText({"MOON_TOKEN": SECRET})
+    assert text.masked(f"It refused {printed}") == f"It refused {shown}"
+
+
+@pytest.mark.parametrize("where", ["over two lines", "at the cut", "after the cut"])
+def test_no_piece_of_a_secret_is_in_the_line_or_a_field(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, where: str
+) -> None:
+    """The whole way: an engine that quotes its token, its host, the record."""
+    monkeypatch.setenv("MOON_TOKEN", SECRET)
+    command = _command(tmp_path, "mine", "x")
+    code = tmp_path / "project" / "engines" / "mine" / "engine.py"
+    half = driver.MAX_ERROR_CHARS // 2
+    broken = SECRET[:9] + "\n  " + SECRET[9:]
+    said = {
+        "over two lines": f"It refused {broken}.",
+        "at the cut": "a" * (half - 12) + SECRET + "b" * 9000,
+        "after the cut": "a" * 9000 + SECRET + "b" * (half - 12),
+    }[where]
+    code.write_text(
+        "def load(request, job):\n    return {}\n\n\ndef generate(model, request, job):\n"
+        f"    raise job.error('no-access', {said!r})\n"
+    )
+    line, error = _run_again(command, tmp_path)
+    _holds_no_piece(line, error)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="a script in the interpreter's place")
+def test_no_piece_of_a_secret_is_in_what_a_host_that_ended_had_said(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Its last lines, where neither line has the secret whole."""
+    monkeypatch.setenv("MOON_TOKEN", SECRET)
+    command = _command(tmp_path, "mine", "x")
+    python = tmp_path / "python"
+    python.write_text(f"#!/bin/sh\necho 'It refused {SECRET[:9]}\n  {SECRET[9:]}.' >&2\nexit 3\n")
+    python.chmod(0o755)
+    tables = tmp_path / "project" / ".wfpy" / "connectors.toml"
+    tables.write_text(tables.read_text() + f'[hosts.default]\npython = "{python}"\n')
+    line, error = _run_again(command, tmp_path)
+    assert "It refused <MOON_TOKEN>." in line, line
+    _holds_no_piece(line, error)
+
+
+def _holds_no_piece(line: str, error: dict[str, Any]) -> None:
+    everything = line + json.dumps(error)
+    assert "<MOON_TOKEN>" in line and "<MOON_TOKEN>" in error["reason"], error["reason"][-300:]
+    pieces = [SECRET[at : at + 4] for at in range(len(SECRET) - 3)]
+    assert not [piece for piece in pieces if piece in everything], everything[-600:]
