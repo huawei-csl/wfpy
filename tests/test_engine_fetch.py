@@ -534,9 +534,11 @@ _FAILS = {
     "exit": "os._exit(3)",
     "crash": "os.kill(os.getpid(), signal.SIGSEGV)",
 }
-#: Its unfinished files, by the four ways that Python opens one to write it.
+#: Its unfinished files, by the four ways that Python opens one to write it, and
+#: another's, which it reads.
 _OPENS = """import signal, tempfile
     from pathlib import Path
+    [other.read_bytes() for other in Path(HOME).glob("another.*")]
     half = open(HOME + "/a.half", "wb"); half.write(b"h" * 4096); half.flush()
     with open(HOME + "/a.part", "wb") as part:
         part.write(b"p" * 100)
@@ -555,7 +557,7 @@ def test_a_download_that_fails_leaves_what_the_engine_keeps_alone(
     paint: Paint, capsys: pytest.CaptureFixture[str], fails: str, by_fetch: bool, by: str
 ) -> None:
     """Whether it had closed them or not, and whatever is left of its process.
-    What it did not open is not its to remove, whatever its name."""
+    What it did not write is not its to remove, whatever its name."""
     (paint.home / "another.part").write_bytes(b"x")
     says = "job.partials(HOME, remove='*.part', keep='*.half')\n    " if by_fetch else ""
     paint.does("pass" if by_fetch else _PARTIALS, says + _OPENS + _FAILS[fails])
@@ -626,12 +628,13 @@ _PROGRAM = """import subprocess
 
 @_LINUX
 @pytest.mark.parametrize("session", [False, True], ids=["in-the-group", "in-its-own"])
-@pytest.mark.parametrize("killed", ["wfpy", "wfpy-and-host", "stopped"])
+@pytest.mark.parametrize("killed", ["wfpy", "wfpy-held", "wfpy-and-host", "stopped"])
 def test_a_program_that_a_fetch_started_ends_with_the_host(
     paint: Paint, killed: str, session: bool
 ) -> None:
     """With the unfinished file that it holds, whoever is there to end it: the
-    host, which knows its group, or the download, which knows its own."""
+    host, which knows its group, or the download, which knows its own. A host
+    whose stdin a fork of wfpy still holds ends by its watch of wfpy."""
     if session and killed != "wfpy-and-host":
         pytest.skip("a program that left the group is no more the host's to end")
     paint.does(fetch=_PROGRAM % session + _HELD)
@@ -640,13 +643,17 @@ def test_a_program_that_a_fetch_started_ends_with_the_host(
         with _holding(paint, "models", "pull", "oil") as (proc, host, _):
             program = int((paint.home / "program").read_text())
             assert _alive(program)
+            stdin = f"/proc/{host}/fd/0" if killed == "wfpy-held" else os.devnull
             if killed == "wfpy-and-host":
                 os.kill(host, signal.SIGSTOP)
-            if killed == "stopped":
-                proc.send_signal(signal.SIGINT)
-            else:
-                proc.kill()
-            proc.wait(60)
+            with open(stdin, "wb"):
+                if killed == "stopped":
+                    proc.send_signal(signal.SIGINT)
+                else:
+                    proc.kill()
+                proc.wait(60)
+                if killed == "wfpy-held":
+                    until(lambda: not _alive(program))
             if killed == "wfpy-and-host":
                 os.kill(host, signal.SIGKILL)
             until(lambda: not _alive(program))
@@ -1244,8 +1251,8 @@ def test_a_lora_of_a_loaded_model_is_looked_for_as_it_is_first_asked(
 def test_a_process_whose_look_for_a_lora_raised_is_not_used_again(
     paint: Paint, beside: bool
 ) -> None:
-    """As after a load that raised; but a generation of another agent that
-    runs in it ends first, and well."""
+    """As after a load that raised: it is ended. A generation of another agent
+    that runs in it ends first, and well."""
     _with_a_lora(paint)
     paint.does(look="if request['what'] == 'lora': raise OSError('the disk is gone')")
     paint.project.agents(oil=[{}, {"loras": {"ink": 0.5}}])
@@ -1272,8 +1279,11 @@ def test_a_process_whose_look_for_a_lora_raised_is_not_used_again(
             (paint.home / "failed").touch()
             other.join(60)
         assert made[0]["Outoil"]
+        # Its memory is given back then, and not once somebody asks for it.
+        asked = paint.asked("load", "generate")
+        until(lambda: not _alive(asked[0]["pid"]))
         assert paint.project.run("oil", **more)["Outoil"]
-    asked = paint.asked("load", "generate")
+    asked += paint.asked("load", "generate")
     assert [x["function"] for x in asked] == ["load", "generate"] * 2
     first, second = asked[0]["pid"], asked[2]["pid"]
     assert first != second and [x["pid"] for x in asked] == [first, first, second, second]

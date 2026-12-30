@@ -21,7 +21,7 @@ from typing import Any
 import pytest
 
 import test_generation_diffusers as diffusers_tests
-from test_engine_door import _wfpy
+from test_engine_door import _LISTED, CODE, _wfpy
 from test_engine_fetch import Paint, _with_a_lora
 from test_engine_fetch import paint as paint
 from test_engine_look_before_a_run import _needed
@@ -834,6 +834,35 @@ def test_a_token_for_an_engines_server_does_not_go_to_the_hub(
     assert said.endswith(f'in the table [models.m] of {_own(tmp_path)}:\n  engine = "diffusers"')
 
 
+def test_a_projects_text_for_files_that_wfpy_fetches_holds_no_token_back(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Their one server is in the engine's data file, and the engine's code
+    fetches nothing: what the project gives it changes no destination."""
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    folder, project = tmp_path / "tones", tmp_path / "project"
+    for made in (folder, project / ".wfpy", tmp_path / "config" / "wfpy"):
+        made.mkdir(parents=True)
+    (folder / "engine.py").write_text(CODE)
+    origin = 'token_origin = "https://files.example"\n'
+    (folder / "engine.toml").write_text(
+        f'{origin}{_LISTED}[table]\ntoken_env = {{}}\nvoice = {{ type = "str" }}\n'
+    )
+    engine = f'[engines.tones]\npath = "{folder}"\n'
+    (project / ".wfpy" / "connectors.toml").write_text(
+        f'{engine}[models.a]\nengine = "tones"\nmodel = "small"\nvoice = "alto"\n'
+    )
+
+    def held(theirs: str) -> Any:
+        _own(tmp_path).write_text(f'{engine}[models.a]\ntoken_env = "OTHER"\n{theirs}')
+        table = connectors.load_models(str(project))["a"]
+        return token_held_back(table, connectors.HostTable(name="default"))
+
+    assert held('engine = "tones"\n') is None
+    said = "\n".join(held("").lines("No"))
+    assert "sends the token to https://files.example" in said and "voice" not in said
+
+
 def test_a_projects_names_go_to_a_terminal_escaped(
     tmp_path: Path, stub_python: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1335,6 +1364,36 @@ def test_what_a_project_says_of_a_lora_keeps_the_token_of_an_engine_here(
     assert f'  {key} = "{said[key]}"\n' in refused and not paint.asked("fetch")
     paint.user.write_text(_pasted(paint.user.read_text(), refused))
     assert _wfpy(capsys, *pull)[0] == 0 and paint.asked("fetch")[0]["token"] == "OTHER"
+
+
+def test_a_reply_has_its_paths_and_names_whole_and_no_secret_in_its_texts() -> None:
+    from wfpy._model_host_client import _masked
+
+    said = {"path": f"/models/{TOKEN}", "kind": TOKEN, "files": 3, "cached": False, "why": None}
+    assert _masked(said, lambda text: text.replace(TOKEN, "<OTHER>"), "") == said
+    texts = {"path": f"no path: {TOKEN}", "record": {"at": [f"x {TOKEN}"]}, "notes": [TOKEN]}
+    masked = _masked(texts, lambda text: text.replace(TOKEN, "<OTHER>"), "")
+    assert masked == {"path": "no path: <OTHER>", "record": {"at": ["x <OTHER>"]},
+                      "notes": ["<OTHER>"]}  # fmt: skip
+
+
+def test_what_a_look_said_before_its_hub_hung_holds_no_token(
+    paint: Paint, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]
+) -> None:
+    """Its reply never came: what is known is of an event."""
+    from wfpy import _engine_look
+
+    monkeypatch.setenv("OTHER", TOKEN)
+    monkeypatch.setattr(_engine_look, "LOOK_S", 1.0)
+    data = paint.engine / "engine.toml"
+    data.write_text(data.read_text() + "token_env = {}\n")
+    paint.does(f"said['why'] = 'no weights, asked with {TOKEN}'\n    if remote: _wait('never')")
+    paint.allows('token_env = "OTHER"', 'engine = "paint"', "[engines.paint]",
+                 f'path = "{paint.engine}"')  # fmt: skip
+    status, said = _wfpy(capfd, "models", "needed", "flow.py", "--sizes", "--json")
+    (row,) = json.loads(said[: said.rindex("}") + 1])["needed"]
+    assert (status, row["reason"]) == (0, "no weights, asked with <OTHER>")
+    assert "had no answer from its hub" in row["refusedUnread"] and TOKEN not in said
 
 
 @pytest.mark.parametrize("raises", [False, True], ids=["answers", "raises"])
