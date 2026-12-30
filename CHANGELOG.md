@@ -1496,27 +1496,46 @@ and Claude Code a turn as well.
   `consumes={"A": 1}` for `A = Port[str](direction="in", name="X")`. Only the
   name `X` was read, and with `A` the action never fired, without a word. The
   same holds for `produces` and for the keys of a dict the action returns.
-  - A node whose action reads a port its class does not have is refused when
-    the workflow is built, before the run starts: `Up.go: consumes={'Inn': 1}
-    names no port of Up. Its input port is 'In'.` Before, such an action never
-    fired, and nothing said so. A port declared `direction="out"` is no port to
-    read from either. The class alone is not refused: a base class with `@task`
-    may name ports that its subclasses declare.
+  - A node with an action that reads a port its class does not have is warned
+    of, once a class, at the action's line: `Up.go can never fire: Up has no
+    port 'Inn'. Its input port is 'In'.` Nothing said so before. The run goes on
+    as it did, and the node's other actions fire: a class may have such an
+    action from a mixin, or from a base that has more ports. An action that
+    reads a port declared `direction="out"` fires only when something is
+    connected into that port, and is warned of too.
   - A key of `produces` that names no output port of the node's class is warned
     of. The action still fires, as before.
-  - The sidecar's graph, and the drawings of `wfpy plan --best-effort`, say
-    both on the node (`action_key`).
+  - The sidecar's graph, and the drawing of a file that does not import, say
+    both as a warning on the node (`action_key`), of a class the source wholly
+    tells.
   - `deleteEntityPort` and `renamePort` find the port an action's key names by
     the same rule.
 - `deleteEdge` takes the ends of a connection as `connect` does: by the ids of
   the graph (`sourceId`, `targetId`, or an id in `from_expr` and `to_expr`)
   and as ports (`from_port`, `to_port`), besides an expression. An id was
-  refused as `edge_not_found`, or with an internal error.
+  refused as `edge_not_found`, or with an internal error. An id that says a side
+  its port does not have (`wf:out:Go` of an input `Go`) names no connection.
+- `deleteEdge` takes out the one `connect(...)`. It removed the whole line: of
+  `a = Up(); connect("Go", a.In)` the node went too, and the file failed with a
+  `NameError`. `deleteNode` and `deletePort` of a workflow leave no `;` behind
+  at the end of such a line.
 - `connect` and `checkConnection` refuse an end given as a port (`from_port`,
   `to_port`) that is declared on the other side, as they refuse one given by an
   id (`invalid_source_direction`, `invalid_target_direction`). `connect` wrote
-  such a connection. A string that names an output of the workflow as the
-  source, or an input as the target, is refused too.
+  such a connection, which carried nothing. One that an action uses all the
+  same, by a key of `consumes` that is the name of an output or one of
+  `produces` that is the name of an input, is still written, and so is one that a
+  nested workflow joins so. A string that names an output of the workflow as the
+  source, or an input as the target, is written as before, and the reply warns of
+  it (`port_of_the_other_side`).
+  - A port declared `direction="inout"` is accepted on either side in every
+    form. By an id or an expression it was held to the side its name gives.
+  - A port declared with no direction is written on either side when it is given
+    as a port, as before, and the reply now warns of it
+    (`port_without_direction`) and says what to write.
+- `{input_<port>}` in the `args` of an agent's `output_validators` may be the
+  attribute of an input with a name of its own, as well as the name. The
+  attribute stayed in the command as text.
 - A `@streamblocks` design whose output has a name of its own says that name in
   the graph's `viewer` annotation. So do the `inputs=` of a design and of a
   `@viewer`, whichever word of the port they are written with. The graph said the
@@ -1538,9 +1557,6 @@ and Claude Code a turn as well.
   `output_validators` is renamed, or refused, in the same way, and so is a port
   in the `inputs` of a `@viewer` or a `@streamblocks`. A list written out refused
   the rename before, and one the file computes kept the old word.
-- `{input_<port>}` in the `args` of an agent's `output_validators` may be the
-  attribute of an input with a name of its own, as well as the name. The
-  attribute stayed in the command as text.
 - The direction a port declares is its side, whatever the port is called.
   `Report = Port[str](direction="in")` is an input for an inferred `action`,
   which consumes it; it was taken for an output by its name, so that the action
@@ -1558,6 +1574,22 @@ and Claude Code a turn as well.
   port's name or its attribute. An agent is told the name, and the files of its
   outputs in `work/` carry it. `TaskMeta.input_ports` and `output_ports` are
   keyed by the name.
+- A port's name is never read as a path. The file of a workflow's output named
+  `../x`, or `/tmp/x`, was written outside the run's folder, one named
+  `the/doc` in a folder `the` of it (and not at all for text, or from a nested
+  workflow: the run failed). Each file named after a port is now one file in
+  the folder the run made for it: a name that cannot be a file's name has `_`
+  for what it cannot hold and a mark after it, `the_doc-36c9f1cb.txt`. A name
+  that can be one is kept.
+- The sidecar's graph says of `connect("In", a)`, a node given for one of its
+  ports, what a run says when it refuses it, as an error at that line and on the
+  node, and the same of a value that is no port (`connect("In", 3)`). It drew a
+  port `a` of the workflow. A run says of a nested workflow made in the call
+  (`connect("In", child())`) the workflow's name, and of a `loop` or an `if_`
+  given whole its ports.
+- The tokens of two queues of a run whose port names differ only in letters
+  outside ASCII (`é`, `è`) are no longer written to one file, where the queue
+  trace showed the later one for both.
 - A file an action gives on a port with a name of its own (`Out =
   Port[File](direction="out", name="Named")`) is copied into the run's `work/`
   folder, as the file of any other port is. The next node was given the path

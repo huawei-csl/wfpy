@@ -16,6 +16,7 @@ from wfpy._context_runtime import (
     _build_context_view,
 )
 from wfpy._dropped_values import say_of_a_guard, say_of_a_result
+from wfpy._file_names import output_file
 from wfpy._run_artifacts import _record_edge_token
 from wfpy._stdio_runtime import say
 from wfpy.core import ActionDef, _active_wf_config, _WorkflowEnvConfig
@@ -282,7 +283,7 @@ def _try_fire_action(
             return value
 
         ext = path.suffix or (pd.ext or "")
-        target = out_dir / f"{actor.name}__{port_name}__{actor.fire_count}{ext}"
+        target = output_file(out_dir, actor.name, port_name, actor.fire_count, ext)
         target.parent.mkdir(parents=True, exist_ok=True)
 
         if path.is_dir():

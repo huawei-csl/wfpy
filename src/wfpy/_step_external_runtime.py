@@ -22,6 +22,7 @@ from wfpy import _child_group, _run_folder
 from wfpy._action_keys import name_in
 from wfpy._agent_validation_runtime import _is_resource_type
 from wfpy._context_runtime import _actor_context_policy, _apply_context_patch
+from wfpy._file_names import output_file
 from wfpy._run_artifacts import _record_edge_token
 from wfpy._stdio_runtime import say, terminal_given
 from wfpy._validation_runtime import run_port_validators
@@ -256,10 +257,9 @@ def _step_external(
     output_values: dict[str, str] = {}
     for port_name, pd in meta.output_ports.items():
         ext = pd.ext or ""
-        out_file = out_dir / f"{actor.name}__{port_name}__{actor.fire_count}{ext}"
-        # A name may hold what an attribute cannot, a `/` too.
-        out_file.parent.mkdir(parents=True, exist_ok=True)
-        output_values[port_name] = str(out_file)
+        output_values[port_name] = str(
+            output_file(out_dir, actor.name, port_name, actor.fire_count, ext)
+        )
 
     # Substitute placeholders in cmd and args
     ports = (meta.input_ports, meta.output_ports)
