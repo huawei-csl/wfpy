@@ -82,6 +82,7 @@ from wfpy.core import (
     declared_port_exts,
 )
 from wfpy.graph import (
+    READS_EVERY_PRODUCER,
     ControlNodeRecord,
     ControlPortInstance,
     ScopeRecord,
@@ -1325,9 +1326,13 @@ def _is_actor_maybe_ready(actor: RuntimeActor) -> bool:
                 if consumes == {}:
                     return True
 
-    # At least one input queue has a token
+    # At least one input queue it reads has a token: a port has a queue for
+    # each producer connected into it, and all but the kinds that read every
+    # producer read the first alone. Of a viewer's, any may hold the token
+    # there is: the first producer may have sent its last, or send none.
+    every = actor.kind in READS_EVERY_PRODUCER
     for queues in actor.in_queues.values():
-        if queues and queues[0].size() > 0:
+        if any(queue.size() > 0 for queue in (queues if every else queues[:1])):
             return True
 
     return False
@@ -3731,9 +3736,18 @@ def _step_workflow_instance(
 
 
 def _step_viewer(actor: RuntimeActor, plan: FifoPlan, verbose: bool) -> bool:
-    """Consume tokens from viewer inputs (sink — no output)."""
+    """Consume tokens from viewer inputs (sink — no output).
+
+    A firing takes every token that waits, whichever producers sent them:
+    the ports in their order, each port's producers in the order they are
+    connected, each producer's tokens as it sent them. The order is read from
+    the graph and the queues alone, so a resume from a checkpoint, whose
+    queues hold what the stopped run's held, takes them alike. Which tokens
+    had come by a firing is the run's own (its producers fire in parallel):
+    the journal says each firing's queues, in the order taken, with how many
+    of each, and a replay takes those."""
     fired = False
-    for port_name, queues in actor.in_queues.items():
+    for queues in actor.in_queues.values():
         for q in queues:
             while q.size() > 0:
                 token = q.dequeue()
