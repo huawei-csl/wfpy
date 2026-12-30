@@ -472,7 +472,8 @@ def test_an_end_that_is_no_port_is_said_as_a_run_refuses_it(
     of_a_node = "is the node" in str(refusal)
 
     graph = _sidecar(path)
-    (said,) = graph["errors"]
+    # A `with loop([1]):` is a call that is not read: a warning beside it.
+    (said,) = [entry for entry in graph["errors"] if entry["severity"] == "error"]
     assert graph["partial"] is True
     assert (said["severity"], said["message"]) == ("error", refusal)
     assert said["code"] == ("node_not_port" if of_a_node else "not_a_port")
@@ -488,7 +489,8 @@ def test_an_end_that_is_no_port_is_said_as_a_run_refuses_it(
     # A run gives a node held by no public name its class's, numbered.
     node = "up_2" if node == "_hidden" else node
     assert flagged == ({node: refusal} if node else {})
-    assert [e["message"] for e in _static(path)["errors"]][1:] == [refusal]
+    errors = [e for e in _static(path)["errors"] if e.get("severity") != "warning"]
+    assert [e["message"] for e in errors][1:] == [refusal]
 
 
 @pytest.mark.parametrize(

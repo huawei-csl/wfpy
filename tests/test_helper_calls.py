@@ -796,7 +796,7 @@ NOT_READ: dict[str, tuple[str, str, list[str], str, list[str]]] = {
         TWO + "    link(a.Out, b.In)\n",
         [],
         "link",
-        [],
+        ["a", "b"],
     ),
     "`connect` by another name, in a helper": (
         "from wfpy import connect as link\n" + WIRE.replace("connect", "link"),
