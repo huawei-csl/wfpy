@@ -16,6 +16,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from wfpy._project_imports import from_source
 from wfpy._stdio_runtime import say
 from wfpy.types import PortDescriptor
 
@@ -500,6 +501,9 @@ def told_to_the_person(exc: BaseException) -> str | None:
     - a file a token names, gone when wfpy copies it (`FileGone`);
     - a value sent on a port that cannot be copied (`_tokens.TokenNotCopied`):
       the task that made it has returned, and the traceback shows only wfpy.
+    - what an ``if_`` or a ``loop`` is given, or a ``loop`` is sent, that it
+      cannot use (``graph.ControlRefused``), and one with a value and a
+      connection (``graph.TwoSources``).
     """
     from wfpy._generation_runtime import InputRefused
     from wfpy._http_media_runtime import Failure
@@ -512,6 +516,7 @@ def told_to_the_person(exc: BaseException) -> str | None:
     )
     from wfpy._tokens import TokenNotCopied
     from wfpy.connectors import SettingRefused
+    from wfpy.graph import ControlRefused, TwoSources
 
     said = refusal(exc)
     if said is not None:
@@ -528,6 +533,8 @@ def told_to_the_person(exc: BaseException) -> str | None:
         InputRefused,
         FileGone,
         TokenNotCopied,
+        ControlRefused,
+        TwoSources,
     )
     return str(exc) if isinstance(exc, told) else None
 
@@ -811,9 +818,11 @@ def _execute_module_validator(
 
     if module_obj is None:
         try:
-            module_spec = importlib.util.spec_from_file_location(
-                f"__wfpy_validator_{validator_id}__",
-                spec.module,
+            module_spec = from_source(
+                importlib.util.spec_from_file_location(
+                    f"__wfpy_validator_{validator_id}__",
+                    spec.module,
+                )
             )
             if module_spec is None or module_spec.loader is None:
                 return ValidationResult(

@@ -88,6 +88,10 @@ from wfpy.graph import (
     ControlPortInstance,
     ScopeRecord,
     WorkflowGraph,
+    ControlRefused,
+    refuse_two_sources,
+    not_a_list_message,
+    sent_no_list_message,
     warn_wiring_mistakes,
 )
 from wfpy.types import (
@@ -1300,6 +1304,7 @@ def _build_workflow_graph(
     # nothing of the run is said, not left to the queue trace alone.
     definition = wf_def.builder_fn or wf_def.cls
     warn_wiring_mistakes(graph, getattr(definition, "__module__", None))
+    refuse_two_sources(graph)
     return graph
 
 
@@ -2151,6 +2156,15 @@ def _execute_scope_until_quiescence(
     return fired_any
 
 
+def _truth(actor: RuntimeActor, plan: FifoPlan, condition: Any) -> bool:
+    """Whether *condition* is true, its own error said of the `if_`."""
+    try:
+        return bool(condition)
+    except Exception as exc:
+        _note_failed_firing(exc, plan, actor)
+        raise
+
+
 def _step_control_if(
     actor: RuntimeActor,
     plan: FifoPlan,
@@ -2172,19 +2186,22 @@ def _step_control_if(
     cond_value: Any | None = None
     cond_queues = actor.in_queues.get("cond", [])
     if cond_queues and cond_queues[0].size() >= 1:
-        cond_value = cond_queues[0].dequeue()
+        # Any token is a condition, None too, which is false. It is taken
+        # once it is read: a value with no truth of its own (an array) stops
+        # the run with the token on its queue.
+        cond_value = cond_queues[0].peek()[0]
+        cond_truthy = _truth(actor, plan, cond_value)
+        cond_queues[0].dequeue()
     else:
         used = getattr(actor, "_control_condition_used", False)
-        if actor.control.condition is not None and not used:
-            cond_value = actor.control.condition
-            if actor.out_queues.get("out"):
-                said = _tokens.port_said(plan, actor.name, "out")
-                cond_value = _tokens.sealed(cond_value, said)
-            actor._control_condition_used = True  # type: ignore[attr-defined]
-
-    if cond_value is None:
-        return False
-    cond_truthy = bool(cond_value)
+        if actor.control.condition is None or used:
+            return False
+        cond_value = actor.control.condition
+        if actor.out_queues.get("out"):
+            said = _tokens.port_said(plan, actor.name, "out")
+            cond_value = _tokens.sealed(cond_value, said)
+        cond_truthy = _truth(actor, plan, cond_value)
+        actor._control_condition_used = True  # type: ignore[attr-defined]
 
     record = actor.control
     if cond_truthy:
@@ -2253,24 +2270,45 @@ def _step_control_loop(
     # Initialize iterator once we have an iterable token (or static iterable)
     if not actor._control_initialized:
         iter_queues = actor.in_queues.get("iter", [])
+        sent = iter_queues[0] if iter_queues and iter_queues[0].size() >= 1 else None
         iterable_value: Any | None = None
-        if iter_queues and iter_queues[0].size() >= 1:
+        if sent is not None:
             # A copy, since going through a value may change it (an iterator).
             iterable_value = _tokens.sealed(
-                iter_queues[0].dequeue(), _tokens.port_said(plan, actor.name, "iter")
+                sent.peek()[0], _tokens.port_said(plan, actor.name, "iter")
             )
-        else:
-            used = getattr(actor, "_control_iter_used", False)
-            if record.iterable is not None and not used:
-                iterable_value = record.iterable
-                actor._control_iter_used = True  # type: ignore[attr-defined]
-
-        if iterable_value is None:
+        elif record.iterable is None or getattr(actor, "_control_iter_used", False):
             return False
+        else:
+            iterable_value = record.iterable
         try:
             actor._loop_iter = iter(iterable_value)  # type: ignore[attr-defined]
-        except TypeError:
-            return False
+        except TypeError as exc:
+            # Nothing to go through: the run stops, the token on its queue.
+            if sent is None:
+                refused = ControlRefused(not_a_list_message(iterable_value, record.source))
+            else:
+                sender = f"{sent.from_actor}.{sent.from_port}" if sent.from_actor else (
+                    f'"{sent.from_port}"'
+                )
+                said = sent_no_list_message(iterable_value, sender, actor.name, record.fed_at)
+                # A class of the person's may be given an `__iter__`; no
+                # change of theirs makes a number a list.
+                never = type(iterable_value).__module__ == "builtins"
+                refused = ControlRefused(
+                    said,
+                    f"what {sender} sent to the loop {actor.name} is no list, and it is still "
+                    "on the loop's queue, so the run would stop there again"
+                    if never
+                    else None,
+                    (tuple(plan.overlay_path_prefix), sent.id, sent.size()) if never else None,
+                )
+            _note_failed_firing(refused, plan, actor)
+            raise refused from exc
+        if sent is not None:
+            sent.dequeue()
+        else:
+            actor._control_iter_used = True  # type: ignore[attr-defined]
         # The iterator itself cannot be saved; what it iterates and how far it
         # got can, and rebuild it.
         actor._loop_source = iterable_value  # type: ignore[attr-defined]
@@ -4468,6 +4506,8 @@ def run(
         elif last_active_entries and not a_stop:
             error_info["entityInstanceName"] = last_active_entries[-1].entity_instance_name
         cause = exc.__cause__ if isinstance(exc, KeyboardInterrupt) else None
+        # A loop sent what is no list: it stops there again, whatever resumes it.
+        refused = next((e for e in (exc, cause) if isinstance(e, ControlRefused)), None)
         if getattr(cause, "_wfpy_outcome", _stop_runtime.FAILED) != _stop_runtime.FAILED:
             # A firing the stop cancelled or cut is no cause: the failure the
             # stop met, if any, is the first firing that failed.
@@ -4535,6 +4575,7 @@ def run(
                     source_path=plan.source_path,
                     run_id=rid,
                     error=error_info,
+                    stays=refused.stays if refused is not None else None,
                 )
             except Exception as exc:
                 # Said, not raised: the record says how the run is resumed
@@ -4556,6 +4597,11 @@ def run(
         # at a step is taken.
         control.resume_by = _journal_runtime.resume_by(run_out_dir, resumed_from_checkpoint)
         if _journal_runtime.said_at_a_step(run_out_dir, control.resume_by):
+            if checkpoint and refused is not None and refused.waits_on and control.resumable_at:
+                # A step after the value was sent stops at it again.
+                control.resumable_at = _journal_runtime.step_before_sent(
+                    run_out_dir, control.resumable_at, *refused.waits_on
+                )
             error_info["resumableAtStep"] = control.resumable_at
             # The firings that ended past that step, whole in the journal (in
             # a composite whose own firing has no step): the continuation

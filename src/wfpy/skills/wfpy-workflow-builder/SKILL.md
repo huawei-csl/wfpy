@@ -126,4 +126,5 @@ In `run.wf-queues.json`, `leftovers` lists the queues that still held tokens whe
 ended: tokens that a node was waiting on, or that nothing read. A queue inside a
 sub-workflow is listed too, after the path of its instance (`child/inner:copy.Out-->two.A`),
 so a sub-workflow that stalled does not look like one that finished. A run in which no node
-fired writes no `run.wf-queues.json` at all. `wfpy-graph-composition` says how to read both.
+fired writes the file too, with a `stepCount` of 0. `wfpy-graph-composition` says how to read
+both.

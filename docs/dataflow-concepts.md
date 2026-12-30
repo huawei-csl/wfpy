@@ -252,6 +252,26 @@ sinks as actors inside.
 - **Fan-out.** Connect one output to several consumers; each gets its own copy
   of every token (see [below](#a-token-is-a-value-of-its-own)). Fan-out is a
   property of *outputs*.
+- **Choice and iteration.** `c = if_(p.Out)` runs its `then` or its `else_`
+  block for each value `p` sends, and `l = loop(s.Out)` its body for each item
+  of each list `s` sends (`l.item`). A port given so is a connection: the same
+  as `c = if_()` with `connect(p.Out, c.cond)`, and `l = loop()` with
+  `connect(s.Out, l.iter)`. A workflow's own input is connected by its name,
+  `connect("Go", c.cond)`; `if_("Go")` is a text, which is always true. `None`
+  sent to a condition is false. A value sent to a `loop` that is no list or
+  other iterable stops the run with an error. A construct has one source: a
+  value written in its call, or a connection, and both are an error before the
+  run.
+
+  A port is given as it is. The body of a workflow runs once, before any value
+  is sent, so `if_(p.Out == "PASS")` compares the port, not what `p` sends, and
+  is always false. A condition on a value is a node's work:
+
+  ```python
+  passed = IsPass()  # a task whose action returns `verdict == "PASS"`
+  connect(p.Out, passed.In)
+  c = if_(passed.Out)
+  ```
 - **Feedback.** An edge from a later actor back to an earlier one, seeded by a
   delay ("initial token") actor — this is how a running-sum ring, or an agent
   generate→check→revise loop, is built. See
@@ -340,6 +360,9 @@ Behaviours that are easy to trip over, all verified against the current version.
 - **A zero-input action needs `consumes={}` explicitly.** Omitting `consumes`
   means "infer from input ports"; such an action never fires on its own when the
   actor has any input port.
+- **A port is no value.** `if_(p.Out == "PASS")` is false for every value `p`
+  sends, and `p.Out and q.Out` is `q.Out` alone: no error, no warning. See
+  *Choice and iteration* above.
 - **Inputs do not fan in.** An input port reads from a single source; a second
   edge into the same port is silently ignored. To merge streams, give the actor
   one input port per source (a join) — see 03 and 06.
