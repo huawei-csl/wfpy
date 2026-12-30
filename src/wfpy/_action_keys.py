@@ -123,8 +123,10 @@ def _names_none(action: str, keyword: str, key: Any, count: Any, ports: list[Por
     named = any(key in port[:2] for port in ports)
     if keyword == "consumes":
         if named:
-            # A connection into an output is one a run takes, and then it fires.
-            return f"{action} may never fire: {key!r} is an output port of {owner}. {hint}."
+            # A run takes a connection into an output, whose queue has the
+            # port's name: an action that waits for that name fires then.
+            sure = "may" if any(key == port[1] for port in ports) else "can"
+            return f"{action} {sure} never fire: {key!r} is an output port of {owner}. {hint}."
         return f"{action} can never fire: {owner} has no port {key!r}. {hint}."
     what = f"an {other} port of {owner}" if named else f"no port of {owner}"
     return f"{action}: {keyword}={{{key!r}: {count!r}}} names {what}. {hint}."
@@ -178,43 +180,40 @@ def check_node(meta: Any) -> None:
                 warn_at_the_action(adef.fn, meta.cls, fault)
 
 
-def static_key_faults(
-    index: Any, definition: Any, kind: str, ports: list[dict[str, Any]]
-) -> list[tuple[str, str, int]]:
-    """What `check_node` says of a node of class ``definition`` of the
-    project, with the file and the line of the action, read from the source
-    alone, ``ports`` as `_project_index.declared_ports` reads them all.
-    Nothing is said of a class the source does not wholly tell: one that is
-    not certain (`_told_whole`), an action under a decorator that is not
-    wfpy's, keys that are no literals."""
+#: An action as the source writes it: the class it is written in, its file and
+#: line, and the keywords of its `@action`.
+_Written = tuple[str, str, int, dict[str, ast.expr]]
+#: A class and the bases it is read by, each with its file.
+_Chain = list[tuple[Any, ast.ClassDef]]
+
+
+def _static_actions(index: Any, definition: Any) -> tuple[_Chain, dict[str, _Written]] | None:
+    """The actions a run finds of class ``definition`` of the project, by
+    their names, and the classes they are read from, itself first; None where
+    a base is not followed. A class's own action takes the place of its
+    base's; one that may be something else is left out."""
     from wfpy._agent_source import wfpy_name
     from wfpy._project_index import Definition
 
-    rows = rows_declared(ports)
-    chain: list[tuple[Any, ast.ClassDef]] = []
+    chain: _Chain = []
     at = definition
     while True:
         node = index.definition_node(at)
         if not isinstance(node, ast.ClassDef) or len(chain) > 8:
-            return []
+            return None
         chain.append((at.file, node))
         bases = [b for b in node.bases if not (isinstance(b, ast.Name) and b.id == "object")]
         if not bases:
             break
         base = bases[0]
         if len(bases) != 1 or not isinstance(base, ast.Name):
-            return []
+            return None
         at = index.binding(at.file, base.id)
         if not isinstance(at, Definition):
-            return []
-    owner = chain[0][1]
-    if not _runs_its_actions(kind, _facade(owner)):
-        return []
-    # Each action a run finds, by its name: where it is written, and the
-    # keywords of its `@action`. A class's own takes the place of its base's.
-    actions: dict[str, tuple[str, str, int, dict[str, Any]]] = {}
+            return None
+    actions: dict[str, _Written] = {}
     for file, klass in reversed(chain):
-        own: dict[str, tuple[str, str, int, dict[str, Any]]] = {}
+        own: dict[str, _Written] = {}
         for stmt in klass.body:
             if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 own.pop(stmt.name, None)
@@ -231,6 +230,26 @@ def static_key_faults(
                     if not isinstance(getattr(stmt, "value", None), ast.Constant):
                         actions.pop(name, None)  # it may be an action
         actions.update(own)
+    return chain, actions
+
+
+def static_key_faults(
+    index: Any, definition: Any, kind: str, ports: list[dict[str, Any]]
+) -> list[tuple[str, str, int]]:
+    """What `check_node` says of a node of class ``definition`` of the
+    project, with the file and the line of the action, read from the source
+    alone, ``ports`` as `_project_index.declared_ports` reads them all.
+    Nothing is said of a class the source does not wholly tell: one that is
+    not certain (`_told_whole`), an action under a decorator that is not
+    wfpy's, keys that are no literals."""
+    read = _static_actions(index, definition)
+    if read is None:
+        return []
+    chain, actions = read
+    owner = chain[0][1]
+    if not _runs_its_actions(kind, _facade(owner)):
+        return []
+    rows = rows_declared(ports)
     found: list[tuple[str, str, int]] = []
     for name, (written_in, path, line, given) in actions.items():
         for keyword, side in (("consumes", "in"), ("produces", "out")):
@@ -246,6 +265,36 @@ def static_key_faults(
     if found and all(_told_whole(index.tree(file), klass) for file, klass in chain):
         return found
     return []
+
+
+def static_may_use(
+    index: Any, definition: Any, kind: str, ports: list[dict[str, Any]], attr: str, side: str
+) -> bool:
+    """Whether an action of a node of class ``definition`` may take a token
+    from (``side`` ``in``), or put one on (``out``), its port ``attr``, which
+    is declared on the other side: a run does, once something is connected
+    there. So it may of a class the source does not wholly tell."""
+    read = _static_actions(index, definition)
+    if read is None:
+        return True
+    chain, actions = read
+    if not _runs_its_actions(kind, _facade(chain[0][1])):
+        return False
+    if not all(_told_whole(index.tree(file), klass) for file, klass in chain):
+        return True
+    name = next(str(port["name"]) for port in ports if port["attr"] == attr)
+    if not actions:
+        # An inferred action gives its value to each port of an output's name.
+        return side == "out" and port_side_by_name(name) == "out"
+    for *_place, given in actions.values():
+        value = given.get("consumes" if side == "in" else "produces")
+        if value is None:
+            return True  # it takes from, or gives to, whatever is connected
+        keys = _literal_keys(value)
+        # Its attribute names a port of the side it is declared on alone.
+        if keys is None or name in keys:
+            return True
+    return False
 
 
 def _names_bound(stmt: ast.stmt) -> list[str]:

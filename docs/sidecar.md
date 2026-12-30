@@ -185,7 +185,9 @@ it is drawn on and the direction the warning says to write. `checkConnection`,
 refuse it as a target; a port named otherwise is the reverse. The runtime
 itself checks no direction of a connection, so one that goes against the
 names can still run where an action names the port; it is refused here until
-the direction is stated.
+the direction is stated, but for an end given as a port, which `connect`
+writes with a warning. A port that states `direction="inout"` has the
+runtime's warning too, is drawn by its name, and is taken on either side.
 
 A direction written by a name (`direction=OUT`) is stated, and this reading
 does not follow the name: the port is drawn by its name, no warning is given
@@ -391,10 +393,19 @@ either of two connections (`ambiguous_port`). A connection the wrong way round
 can be deleted, and one that names no connection is `edge_not_found`.
 
 An end given by an id is the port that has that id, whatever its name holds.
-An end of a port that is declared on the other side, given in any form, is
-refused (`invalid_source_direction`, `invalid_target_direction`), with an id
-of an older drawing that says a side the port no longer has. A side that only
-the connections written so far tell of refuses nothing.
+An end of a port that is declared on the other side is refused in any form
+(`invalid_source_direction`, `invalid_target_direction`), with an id of an
+older drawing that says a side the port no longer has. A side that only the
+connections written so far tell of refuses nothing. A port declared
+`direction="inout"` is accepted on either side. Two ends are written when they
+are given as a port (`from_port`, `to_port`), the form an editor sends:
+
+- a port declared with no direction, on the side its name does not give. The
+  reply then has a warning of code `port_without_direction`, with the
+  declaration's `file` and `line` and what to write there. Given by an id or an
+  expression it is held to the side its name gives;
+- a port that an action of its class uses against its direction (`consumes` of
+  an output, `produces` of an input), or may, where the source does not say.
 
 `checkConnection` answers the same (see "Connect ports" below). Its
 `sourceExpr` and `targetExpr` are the two ends as `connect` would write them.

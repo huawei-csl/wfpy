@@ -1517,8 +1517,17 @@ and Claude Code a turn as well.
 - `connect` and `checkConnection` refuse an end given as a port (`from_port`,
   `to_port`) that is declared on the other side, as they refuse one given by an
   id (`invalid_source_direction`, `invalid_target_direction`). `connect` wrote
-  such a connection. A string that names an output of the workflow as the
-  source, or an input as the target, is refused too.
+  such a connection, which carried nothing. One that an action uses all the
+  same, by a key of `consumes` that is the name of an output or one of
+  `produces` that is the name of an input, is still written. A string that names
+  an output of the workflow as the source, or an input as the target, is refused
+  too.
+  - A port declared `direction="inout"` is accepted on either side in every
+    form. By an id or an expression it was held to the side its name gives, and
+    the graph said an error of such a connection that the file had.
+  - A port declared with no direction is written on either side when it is given
+    as a port, as before, and the reply now warns of it
+    (`port_without_direction`) and says what to write.
 - An `@agent` or a `@tool` whose port has a name of its own (`A =
   Port[File](direction="in", name="Doc")`) fires and delivers. With such an
   input it never fired, and what it gave on such an output reached no node; a

@@ -1767,11 +1767,12 @@ def _parse_port_value(
     resource types (`resource_names`): every caller passes them, so a
     file's `File` is read alike whoever asks.
 
-    A port that states neither `in` nor `out` (no direction, `inout`, any
-    other string) has the side its name gives, as the runtime takes it
-    (`core._infer_direction`) and as it is drawn: `Out = Port[T]()` is an
-    output. A direction that is written but is no string (`direction=OUT`)
-    is not read here: it is `inout`, and no connection is refused for it."""
+    A port that states no direction, or a string that is none, has the side
+    its name gives, as the runtime takes it (`core._infer_direction`) and as
+    it is drawn: `Out = Port[T]()` is an output. One declared `inout` is on
+    both, and so, since it is not read here, is one whose direction is
+    written but is no string (`direction=OUT`): no connection is refused for
+    it."""
     call = value if isinstance(value, cst.Call) else None
     subscript = call.func if call and isinstance(call.func, cst.Subscript) else (
         value if isinstance(value, cst.Subscript) else None
@@ -1798,7 +1799,7 @@ def _parse_port_value(
                 if written is None:
                     return {"direction": "inout", "type": port_type}
                 direction = written
-    if direction not in ("in", "out"):
+    if direction not in ("in", "out", "inout"):
         direction = port_side_by_name(name)
     return {"direction": direction, "type": port_type}
 
@@ -4767,16 +4768,21 @@ class RewriteEngine:
 
     def port_given(self, spec: Any, side: str, workflow: str | None = None) -> tuple[str, bool]:
         """`end_given` for an end given as a port (`from_port`, `to_port`),
-        whose word is the name a diagram shows."""
+        whose word is the name a diagram shows. A port with no direction may
+        stand on either side here, with a warning in the reply, and so may
+        one that an action of its class uses against its direction."""
         text = self.port_as_written(self._port_expr_from_spec(spec), side, workflow, shown=True)
         name = own_port_name(text)
         owner, word = _node_and_port(text) if name is None else ("", name)
-        return text, self._stands_on(owner, word, side, workflow)
+        return text, self._stands_on(owner, word, side, workflow, as_port=True)
 
-    def _stands_on(self, owner: str, word: str, side: str, workflow: str | None) -> bool:
+    def _stands_on(
+        self, owner: str, word: str, side: str, workflow: str | None, *, as_port: bool = False
+    ) -> bool:
         """Whether the port `word` of the node `owner` (an attribute), or of
         the workflow (`owner` empty, a name), may stand on `side` of a
-        connection. It may where no declaration says its side."""
+        connection. It may where no declaration says its side, and where one
+        says both (`inout`). `as_port` is `port_given`'s."""
         fn, _body = self._get_workflow_body(workflow)
         cached = getattr(self, "_drawn_cache", None)
         if cached is None or cached[0] is not self.module or cached[1] != workflow:
@@ -4797,12 +4803,34 @@ class RewriteEngine:
         if not owner:
             names = self._workflow_port_names(fn)
             return word not in (*names["inputs"], *names["outputs"])
-        from wfpy._project_index import declared_ports
+        from wfpy._action_keys import static_may_use
+        from wfpy._project_index import declared_as, declared_ports
 
+        index = self._project()
         ref = next(str(node.get("ref", "")) for node in nodes if node["id"] == owner)
-        ports = (declared_ports(self._project(), self.file_path, ref) if ref else None) or []
+        ports = (declared_ports(index, self.file_path, ref) if ref else None) or []
+        found = next((port for port in ports if port["attr"] == word), {"declared": ""})
         # `declared` is empty for a direction written by a name (`direction=OUT`).
-        return not any(port["attr"] == word and port.get("declared", True) for port in ports)
+        declared = found.get("declared", "none")
+        if not declared or (declared == "inout" and found.get("stated")):
+            return True
+        of = declared_as(index, self.file_path, ref)
+        if not as_port or of is None or of[0] == "workflow":
+            return False
+        if declared in ("in", "out"):
+            return static_may_use(index, of[1], of[0], ports, word, side)
+        where = f"{found['owner']}.Ports.{word}"
+        self.warnings.append(
+            {
+                "code": "port_without_direction",
+                "message": port_without_direction_notice(where, None)
+                + f" This connection uses it as {'an output' if side == 'out' else 'an input'}: "
+                f'write direction="{side}", or declare one port for each side.',
+                "file": str(found["file"]),
+                "line": found["line"],
+            }
+        )
+        return True
 
     def port_as_written(
         self, expr: str, side: str, workflow: str | None = None, *, shown: bool = False
