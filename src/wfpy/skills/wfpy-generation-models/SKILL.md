@@ -28,6 +28,11 @@ of that skill's file.
 
 ## 1. Ask what is missing
 
+This skill is for models of the Hugging Face hub. `wfpy engines list` says whether the
+project has another engine that makes what they want. If so, `wfpy models search --engine
+NAME` lists its models, and `wfpy models inspect MODEL --engine NAME` gives a model's
+options and its table.
+
 Know these before searching, and ask only for what the person has not said:
 
 | They want | `--task` |

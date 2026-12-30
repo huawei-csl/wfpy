@@ -241,6 +241,8 @@ accepted and does nothing, and nobody is told: leave it out.
 | `look(request, job)` | before a run, by `wfpy models needed` and `wfpy models list --check`, and before the load: is the model on this computer? Only where you do not list its files. Optional; see An engine that looks for its files |
 | `fetch(request, job)` | to download a model or a LoRA that `look` says is not here: by `wfpy models pull`, and before a load where the run may download. Optional; see An engine that downloads its files |
 | `discard(request, job)` | to remove what a stopped download left, by `wfpy models pull --discard`. Optional; see the same |
+| `search(request, job)` | by `wfpy models search --engine NAME`: which models are there? Only where you do not list their files. Optional; see Finding a model |
+| `inspect(request, job)` | by `wfpy models inspect MODEL --engine NAME`: would this model run here? Optional; see the same |
 
 `load`, `weights_mb`, `look`, `fetch` and `discard` are given:
 
@@ -308,6 +310,8 @@ engine, model and host it was. The codes you will use:
 | `download-failed` | a download that did not end well |
 | `device-unsupported` | a card, or a Mac, that your library does not run on |
 | `blank-output` | a model that made nothing |
+| `not-on-the-hub` | a model that its server does not have |
+| `unsafe-model` | weights that could run code when they are read |
 
 Use these codes and no word of your own. A code that wfpy does not have, as
 `job.error("bad-text", ...)`, is taken for a fault, and ends the process. The
@@ -347,7 +351,7 @@ ends. A load that is stopped has one second to end.
 | `generate` | the agent's `timeout_ms` |
 | `release` | 10 seconds, then the process is ended |
 | `start`, `weights_mb` | the load's; 300 seconds where wfpy only asks how large a model is |
-| `look`, `discard` | 180 seconds |
+| `look`, `discard`, `search`, `inspect` | 180 seconds |
 | `fetch` | none, while `job.progress` says more than before; it is stopped after `download_stall_s` of the host with no more said, 300 seconds |
 
 wfpy ends what is past its limit. Give your own waits a shorter one, so that
@@ -672,6 +676,80 @@ environment, their tokens included, and wfpy does not shut it in. So does the
 engines check` too. Say it to whoever uses your engine: use only a project, and
 an engine, you trust.
 
+## Finding a model
+
+```bash
+wfpy models search [WORDS ...] --engine NAME
+wfpy models inspect MODEL --engine NAME
+```
+
+The first says which models your engine runs. The second says of one model what an
+agent can give it, how much there is to download, and the lines of its table, ready
+to paste. **Where you list the files of your models in `engine.toml`, both work as
+they are:** wfpy answers from your list and runs none of your code. For models that
+are too many to list, write the two functions:
+
+```toml
+answers = ["look", "search", "inspect"]
+tasks = ["hum", "drone"]
+```
+
+```python
+def search(request, job):
+    import their_store
+
+    found = their_store.find(request["words"], kind=request["task"])
+    return {"models": [{"model": one.name} for one in found[: request["limit"]]]}
+
+
+def inspect(request, job):
+    import their_store
+
+    try:
+        model = their_store.info(request["model"])
+    except their_store.NoSuchModel:
+        raise job.error("not-on-the-hub", "Their store has no model of that name.")
+    if model.pickled:
+        why = "its weights are no safetensors"
+        return {"checks": {"verdict": "refused", "code": "unsafe-model", "reason": why}}
+    return {"checks": {"verdict": "runs"}, "revision": model.version}
+```
+
+`tasks` are the words that `--task` takes. Leave the line out, and it takes any.
+
+`search` is given `words`, a list, `task`, the word or `None`, and `limit`. It returns
+`models`, a list of dicts:
+
+| Key | What it holds |
+|---|---|
+| `model` | what a table writes as its `model`. The one key that is needed |
+| `verdict` | `candidate`, which it is where you leave it out, `refused` or `unknown` |
+| `reason` | why it is refused, or not known |
+| `kinds` | what it makes, a list |
+
+`inspect` is given what `load` is, where `asks` and `loras` are empty, `folder` is
+`None`, and `table` holds what the person wrote on the command line (`--revision`,
+`--variant`, `--dtype`), of the options and the keys that you list. It returns a dict.
+Leave out what you do not know:
+
+| Key | What it holds |
+|---|---|
+| `checks` | would a load take it: `verdict`, which is `runs`, `refused` or `unknown`, with a `reason`, and for a refusal a `code` of Saying no |
+| `forms` | where a model may do some of your tasks and not others: for each task a dict as `checks` is |
+| `kind` | what it makes, where your engine makes more than one kind |
+| `revision`, `variant` | the ones you found. The table that wfpy proposes names them |
+| `weights` | `{"bytes": 3000000}`, what a load puts on the device |
+| `machine` | `{"device": "cuda:0", "memoryBytes": 34000000000, "ramBytes": 64000000000}`. With `weights`, wfpy says whether the model fits |
+| `card` | `{"text": "..."}`, what its publisher wrote of it |
+
+Everything in both answers is text, numbers, `True` or `False`, lists and dicts. A key
+that is not here is given to whoever reads `--json`. wfpy asks your `look` how much there
+is to download, with `remote` and `sizes`. Load nothing here, and fetch no weight.
+
+For `inspect`, `request["token"]` is the name of the variable that the person gave
+with `--token-env`, or `None`. With that option wfpy asks nothing of an engine that
+belongs to a project, until the person's own connectors file names its folder.
+
 ## Giving it to others
 
 A project's engine is a folder in the project. Commit it, with the tables of
@@ -731,6 +809,8 @@ It then looks at what this page asks of an engine:
   fails, and any other fetches with nothing said. List the files in
   `engine.toml`: `wfpy models pull` then downloads them, and wfpy looks for them
   before a run.
+- **What `search` and `inspect` answer.** The check sees that they are there, and
+  asks them nothing. Run the two commands.
 - **A thread left running after `generate` returns.** It takes time from the next
   firing, and nobody sees its errors. End it in a `finally`, and wait for its end
   with `join()`.
@@ -820,9 +900,3 @@ them of the engines it knows, so one reader reads both. A later wfpy may add a
 field. It renames none. The exit status is 0 with a faulty engine in the list.
 Where the connectors file itself cannot be read there is no JSON: the exit
 status is 1, and the standard error says why.
-
-## What this version does not call
-
-The contract, [proposals/engines.md](proposals/engines.md), names two functions
-more: `search` and `inspect`. This version of wfpy reads their names in `answers`,
-and calls them of its own engine `diffusers` alone. Leave them out.

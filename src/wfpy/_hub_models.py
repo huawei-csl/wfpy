@@ -15,16 +15,23 @@ variable ``--token-env`` names, and none without it (never ``HF_TOKEN`` or
 the hub's own login by themselves). The table then names the hub's own
 variable as ``token_env``; any other goes in the person's own file
 (``tokenTable``), since no project's file may name it.
+
+This is of wfpy's own engine ``diffusers``. The models of another, named with
+``--engine``, are `_engine_search`'s, which asks and says by the same functions.
 """
 
 from __future__ import annotations
 
 import json
 import re
+from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from wfpy.connectors import HUB_TOKENS
+from wfpy.connectors import DEFAULT_ENGINE, HUB_TOKENS
+
+if TYPE_CHECKING:
+    from wfpy._engines import Engine
 
 #: The forms ``--task`` takes (`driver.HUB_TASKS`).
 TASKS = (
@@ -54,8 +61,8 @@ _OPTION_SAID = re.compile(r"options\['(\w+)'\]")
 
 class HubQuestionRefused(ValueError):
     """A ``search`` or ``inspect`` that is not asked: a repository that is
-    not ``org/name``, a host no table declares (wfpy's message to the
-    person)."""
+    not ``org/name``, a host no table declares, an engine with no such function
+    (wfpy's message to the person)."""
 
 
 def _host(workspace: str, name: str | None) -> Any:
@@ -73,15 +80,16 @@ def _host(workspace: str, name: str | None) -> Any:
 
 
 def _ask(
-    request: dict[str, Any], workspace: str, host: str | None
+    request: dict[str, Any], workspace: str, host: str | None, engine: Engine | None = None
 ) -> tuple[dict[str, Any], Any]:
-    """The driver's answer to ``request``, and its host's spec. The host is
-    started here and ends with the answer."""
+    """The driver's answer to ``request``, or that of ``engine``, and its
+    host's spec. The host is started here and ends with the answer."""
     from wfpy._engines import driver
     from wfpy._model_host_client import REGISTRY, Generations, ask_hub
 
     spec = _host(workspace, host)
-    request = {**request, "engine": driver().host_said(str(request.get("model") or ""))}
+    asked = engine or driver()
+    request = {**request, "engine": asked.host_said(str(request.get("model") or ""))}
     generations = Generations()
     REGISTRY.run_started()
     try:
@@ -90,6 +98,11 @@ def _ask(
     finally:
         REGISTRY.run_finished()
     return {k: v for k, v in reply.items() if k not in ("id", "ok")}, spec
+
+
+def _held_to_a_count(limit: int) -> None:
+    if limit < 1:
+        raise HubQuestionRefused(f"--limit is a count of 1 or more, not {limit}")
 
 
 def search(
@@ -104,14 +117,13 @@ def search(
     ``task``, most downloaded first, each with the engine's verdict."""
     if task not in TASKS:
         raise HubQuestionRefused(f"--task {task!r} is none of {', '.join(TASKS)}")
-    if limit < 1:
-        raise HubQuestionRefused(f"--limit is a count of 1 or more, not {limit}")
+    _held_to_a_count(limit)
     reply, spec = _ask(
         {"op": "search", "words": list(words), "task": task, "limit": limit},
         workspace,
         host,
     )  # fmt: skip
-    said: dict[str, Any] = _said_sizes({"host": spec.name, **reply})
+    said: dict[str, Any] = _said_sizes({"host": spec.name, "engine": DEFAULT_ENGINE, **reply})
     return said
 
 
@@ -155,31 +167,47 @@ def _table(
     return "\n".join(lines) + "\n"
 
 
-def _token_table(name: str, token_env: str, host: str) -> dict[str, Any]:
+def _token_table(
+    name: str, token_env: str, host: str, which: Sequence[str] = ()
+) -> dict[str, Any]:
     """The lines for the person's own file that let wfpy send the hub the
     token in ``token_env``, a variable that no project's file may name, and
     the ``host`` asked here where it is not the default: another one may have
-    another address of the hub."""
+    another address of the hub. ``which``: the lines that say the model and its
+    engine, which another engine's need (`_secret_pairs`)."""
     from wfpy import connectors
 
     on = f"host = {json.dumps(host)}\n" if host != "default" else ""
+    its = "".join(f"{line}\n" for line in which)
     return {
         "name": name,
         "file": str(connectors.user_file()),
-        "lines": f'[models.{name}]\ntoken_env = "{token_env}"\n{on}',
+        "lines": f'[models.{name}]\n{its}token_env = "{token_env}"\n{on}',
     }
 
 
-def _held_to_the_hub(token_env: str, model: str, spec: Any, workspace: str) -> None:
+def _held_to_the_hub(
+    token_env: str, model: str, spec: Any, workspace: str, engine: Engine | None = None
+) -> None:
     """Refuse a question whose token may not go where the project sends it
     (`_secret_pairs`): the command line names the variable, and not who gets
-    it."""
+    it. ``engine``: the one that is asked, where it is not wfpy's own."""
     from wfpy import _secret_pairs, connectors
 
     users = connectors._users_file(workspace, None, None)
-    held = _secret_pairs.held_back(_secret_pairs.question(token_env, spec, users))
+    held = _secret_pairs.held_back(_secret_pairs.question(token_env, spec, users, engine))
     if held:
-        raise held.told(f"Hugging Face was asked nothing about '{model}'")
+        who = "Hugging Face" if engine is None else f"The engine '{engine.name}'"
+        raise held.told(f"{who} was asked nothing about '{_secret_pairs.shown(model)}'")
+
+
+def _toml(value: Any) -> str:
+    """A value of a table as its line has it: a text, or a table of texts."""
+    from wfpy import _secret_pairs
+
+    if isinstance(value, dict):
+        return "{ " + ", ".join(f"{key} = {_toml(one)}" for key, one in value.items()) + " }"
+    return _secret_pairs._toml(str(value))
 
 
 def _lora_table(model: str, top: dict[str, Any], revision: Any, taken: set[str]) -> Any:
@@ -287,14 +315,16 @@ def _python(value: Any) -> str:
     return json.dumps(value)
 
 
-def option_forms(options: list[str]) -> dict[str, dict[str, Any]]:
+def option_forms(
+    options: list[str], schema: Mapping[str, Any] | None = None
+) -> dict[str, dict[str, Any]]:
     """Each option's entry of the local transport's schema (its ``type``,
-    bounds and notes, as the sidecar's ``agentTransports`` gives it), with
-    ``example``, a value its bounds take, and ``written``, how a value of it
-    is written in ``options=``."""
+    bounds and notes, as the sidecar's ``agentTransports`` gives it), or of
+    ``schema``, an engine's, with ``example``, a value its bounds take, and
+    ``written``, how a value of it is written in ``options=``."""
     from wfpy._generation_runtime import LOCAL_TRANSPORT, _option_schema
 
-    schema = _option_schema(LOCAL_TRANSPORT)
+    schema = _option_schema(LOCAL_TRANSPORT) if schema is None else schema
     forms: dict[str, dict[str, Any]] = {}
     for option in options:
         entry = dict(schema.get(option) or {})
@@ -679,6 +709,7 @@ def inspect(
     name = table_name(model, taken_names)
     result: dict[str, Any] = {
         "host": spec.name,
+        "engine": DEFAULT_ENGINE,
         **{
             k: v
             for k, v in reply.items()
@@ -838,6 +869,12 @@ def inspect_said(found: dict[str, Any]) -> list[str]:
             lines.append(f"  shift: {shift['verdict']}, {shift['reason']}")
     if found.get("soundDropped"):
         lines.append(f"  sound: {found['soundDropped']}")
+    return lines + tables_said(found)
+
+
+def tables_said(found: dict[str, Any]) -> list[str]:
+    """The end of an ``inspect``: the tables there are, and the ones to write."""
+    lines = []
     if found.get("existing"):
         lines.append(f"  already a table of this workspace: {', '.join(found['existing'])}")
     top = found.get("topWeights")

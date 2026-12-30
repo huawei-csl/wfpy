@@ -310,14 +310,7 @@ def _code_checks(aim: Target, engine: Engine | None, spec: HostSpec) -> Iterator
         )
     answers = data.get("answers", [])
     has: dict[str, bool] = said["functions"]
-    unsaid = [name for name in _engines.CALLED if name in has and name not in answers]
-    later = [name for name in _engines.ANSWERS if name not in _engines.CALLED]
-    later = [name for name in later if name in has or name in answers]
-    if later:
-        yield unchecked(
-            "functions",
-            f"This version of wfpy does not call {listed(later)} of your engine. A later one will.",
-        )
+    unsaid = [name for name in _engines.ANSWERS if name in has and name not in answers]
     if unsaid and engine is not None:
         yield failed(
             "functions",

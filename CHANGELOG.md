@@ -80,6 +80,13 @@ and Claude Code a turn as well.
   the run starts all the same`). wfpy reads its old notes in the Hugging Face cache
   (`wfpy-ready.*.json`) no more, and leaves them there. An engine can name the options its look reads by kind (`look_reads`),
   and keep one unfinished file by its name (`job.partials(folder, keep=NAME)`).
+- **`wfpy models search` and `inspect` say the models of any engine**, with
+  `--engine NAME`. For an engine that lists its models' files they answer from its
+  `engine.toml` and start nothing. Another one can answer with a `search` and an
+  `inspect` of its own (docs/engines.md, Finding a model). `inspect` says what an
+  agent can give the model, how much there is to download, whether it fits where the
+  engine says what it takes, and the lines of its table. `--task` takes the engine's
+  own words. In the JSON, `engine` names it, `diffusers` for the models of the hub.
 - **A token or a key of yours goes only where you paired it, and only through
   a host that the project did not change.** wfpy sends one to a server only
   where your own connectors file, kept outside the project, names the variable

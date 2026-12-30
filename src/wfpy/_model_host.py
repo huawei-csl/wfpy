@@ -4430,6 +4430,36 @@ def _say_files(job: Job, files: list[str]) -> None:
         job.send("looked", restsOn=piece)
 
 
+def _search_takes(found: dict[str, Any]) -> str:
+    """What a ``search`` must return, where ``found`` is not that; or empty."""
+    rows = found.get("models")
+    for row in rows if isinstance(rows, list) else [None]:
+        if not isinstance(row, dict) or not (row.get("model") and isinstance(row["model"], str)):
+            return "Its models must be a list of dicts, each with the model's name in model."
+        if not isinstance(row.get("kinds") or [], list):
+            return "The kinds of a model must be a list."
+        if row.get("verdict", "candidate") not in ("candidate", "refused", "unknown"):
+            return "The verdict of a model must be candidate, refused or unknown."
+    return ""
+
+
+def _inspect_takes(found: dict[str, Any]) -> str:
+    """The same of an ``inspect``: the parts of it that wfpy reads."""
+    for key in ("checks", "forms", "weights", "machine", "card", "toFetch"):
+        if not isinstance(found.get(key) or {}, dict):
+            return f"Its {key} must be a dict."
+    for key in ("kind", "revision", "variant"):
+        if not isinstance(found.get(key) or "", str):
+            return f"Its {key} must be a text, or None."
+    checks, forms = found.get("checks") or {}, found.get("forms") or {}
+    for one in (checks, *forms.values()):
+        if not isinstance(one, dict) or one.get("verdict") not in (
+            "runs", "refused", "unknown", *([None] if one is checks else []),
+        ):  # fmt: skip
+            return "The verdict of its checks and of each form must be runs, refused or unknown."
+    return ""
+
+
 class FolderEngine(Engine):
     """The engine of a folder, in a model's process: `Engine`'s calls made
     of the functions of its ``engine.py``."""
@@ -5087,6 +5117,9 @@ class FolderEngine(Engine):
             takes = "It must return a dict of texts, numbers, true or false, lists and dicts."
             raise self._answered(op, answer, takes)
         found: dict[str, Any] = said
+        takes = _search_takes(found) if op == "search" else _inspect_takes(found)
+        if takes:
+            raise self._answered(op, answer, takes)
         refused = (found.get("checks") or {}).get("verdict") == "refused"
         if op == "inspect" and self._answers("look") and self._fetches(asked) and not refused:
             its = {key: found[key] for key in ("revision", "variant") if key in found}

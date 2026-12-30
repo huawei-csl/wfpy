@@ -38,6 +38,7 @@ import urllib.parse
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
+    from wfpy._engines import Engine
     from wfpy.connectors import LoraTable, ModelTable, Told, UsersFile
 
 #: A line of the person's own file: the kind of table, its name, and the line.
@@ -189,10 +190,20 @@ def token(
     return Secret(users, variable, paired, named, tuple(turns), unnamed, nowhere=nowhere)
 
 
-def question(variable: str, host: Any, users: UsersFile) -> Secret:
+def question(
+    variable: str, host: Any, users: UsersFile, engine: Engine | None = None
+) -> Secret:
     """The token a command's ``--token-env`` names, for a question to the hub:
-    the command line is the person's word, on the variable and on the host."""
-    turns, nowhere = _changed(users, host, "token"), _nowhere(users, host)
+    the command line is the person's word, on the variable and on the host. An
+    ``engine`` it names, which is not wfpy's own, sends the token where its code
+    says: the name is the person's word, and the code of a project's is not."""
+    from wfpy import connectors
+
+    turns, nowhere = _changed(users, host, "token"), None
+    if engine is None or engine.data["token_origin"] == connectors.HUB:
+        nowhere = _nowhere(users, host)
+    if engine is not None:
+        turns = _holder_turns(users, engine) + turns
     return Secret(users, variable, False, True, tuple(turns), Turn(""), nowhere=nowhere)
 
 
@@ -376,16 +387,21 @@ def _engine_turns(users: UsersFile, table: Any, engine: Any, to: str) -> list[Tu
             f"that engine sends the token to {to}.",
             tuple(("models", table.name, line) for line in lines),
         ))  # fmt: skip
-    if engine.source in ("project", "user") and not users.names_engine(engine.folder):
-        turns.append(Turn(
-            f"The engine '{name}' says which server gets it, and "
-            + ("your settings name its folder by a link in this project, which the project can "
-               "turn to another folder."
-               if engine.source == "user"
-               else "that engine belongs to this project and not to you."),
-            (("engines", engine.name, f"path = {_toml(engine.folder)}"),),
-        ))  # fmt: skip
-    return turns
+    return turns + _holder_turns(users, engine)
+
+
+def _holder_turns(users: UsersFile, engine: Engine) -> list[Turn]:
+    """The turn of an engine whose code the project holds."""
+    if engine.source not in ("project", "user") or users.names_engine(engine.folder):
+        return []
+    return [Turn(
+        f"The engine '{shown(engine.name)}' says which server gets it, and "
+        + ("your settings name its folder by a link in this project, which the project can "
+           "turn to another folder."
+           if engine.source == "user"
+           else "that engine belongs to this project and not to you."),
+        (("engines", engine.name, f"path = {_toml(engine.folder)}"),),
+    )]  # fmt: skip
 
 
 # ── The words ─────────────────────────────────────────────────────────────

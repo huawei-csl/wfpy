@@ -902,9 +902,13 @@ over two lines, spaced it, or where a part of it is left beside a cut
 ## Finding a model: `wfpy models search` and `wfpy models inspect`
 
 ```
-wfpy models search [WORDS ...] [--task TASK] [--limit N] [--workspace DIR] [--host NAME] [--json]
-wfpy models inspect REPO [--revision R] [--variant V] [--task TASK] [--token-env VAR] [--dtype D [--dtype PART=D ...]] [--workspace DIR] [--host NAME] [--json]
+wfpy models search [WORDS ...] [--engine NAME] [--task TASK] [--limit N] [--workspace DIR] [--host NAME] [--json]
+wfpy models inspect MODEL [--engine NAME] [--revision R] [--variant V] [--task TASK] [--token-env VAR] [--dtype D [--dtype PART=D ...]] [--workspace DIR] [--host NAME] [--json]
 ```
+
+Without `--engine` they are of the hub's diffusers models, and `MODEL` is a
+repository, `org/name`. The models of another engine are at the end (The models
+of another engine).
 
 `TASK` is one of `text-to-image` (the default of `search`), `image-to-image`,
 `inpainting`, `text-to-video`, `image-to-video` and `text-to-audio`. A model
@@ -981,7 +985,7 @@ whole, escaped by JSON.
 ### `search --json`
 
 ```json
-{"host": "default", "task": "text-to-image", "words": ["sdxl"],
+{"host": "default", "engine": "diffusers", "task": "text-to-image", "words": ["sdxl"],
  "models": [
   {"model": "stabilityai/stable-diffusion-xl-base-1.0", "listedAs": "text-to-image",
    "downloads": 5008402, "likes": 7400, "lastModified": "2023-10-30T16:03:47+00:00",
@@ -1020,7 +1024,7 @@ whole, escaped by JSON.
 ### `inspect --json`
 
 ```json
-{"host": "default", "model": "segmind/Segmind-Vega", "revisionAsked": null,
+{"host": "default", "engine": "diffusers", "model": "segmind/Segmind-Vega", "revisionAsked": null,
  "revision": "7714c4363e5856ff974a4f4b068e8691f26d0b40",
  "lastModified": "...", "downloads": 8799, "likes": 132, "license": "apache-2.0",
  "licenseName": null, "licenseLink": null, "gated": false, "gatedHow": null, "access": "open", "listedAs": "text-to-image",
@@ -1177,3 +1181,46 @@ whole, escaped by JSON.
   (`token_env`, and the `host` of `--host`, in a table of the same `name`) to
   append to the person's own connectors file, `file`, as they are, beside
   `table` in the workspace's.
+
+### The models of another engine
+
+```
+wfpy models search [WORDS ...] --engine NAME
+wfpy models inspect MODEL --engine NAME
+```
+
+`NAME` is an engine that `wfpy engines list` lists. A project may have an engine
+of its own named `diffusers`: the two commands then ask that one, with no
+`--engine` too, as a run would.
+
+- **An engine that lists its models' files** is not asked. wfpy reads its
+  `engine.toml`, starts no host (`host` null), and `fetch.from` is `the engine's
+  list of files`. The words are looked for in the names of the models, whatever
+  their case. Such an engine has no tasks, so `--task` is refused.
+- **An engine with the functions** (docs/engines.md, Finding a model) is asked by
+  the host, in a process that loads nothing and ends with the question.
+- **Any other has no answer:** `Error: The engine 'x' has no search.`
+
+`--task` takes the engine's own words, and any where it names none. `--revision`,
+`--variant` and `--dtype` are refused where the engine takes no such option.
+
+The JSON has the fields above. What an engine leaves out is null or not there, and
+a key of its own is passed on. These are of its `engine.toml`, whatever it answers:
+
+- `engine`: its name (`diffusers` for the hub's models).
+- `kinds`, of a model of a search: what it makes.
+- `inputs`, of an inspected model: for each kind it makes, its `extensions`, the
+  `inputs` an agent may give and those it `needs`.
+- `options`: `taken` and `notTaken`, wfpy's options for those kinds, and `extra`,
+  the engine's own, which an agent writes in `options["extra"]`; each of `taken`
+  and `extra` with `written`, as above.
+- `verdict`: `unknown` where the engine does not say whether the model runs.
+- `table`: the lines name the `engine`. `pull` is null for an engine that
+  downloads nothing. `options`, where it is there, is what goes on the agent and
+  not in the table: a `revision` that the engine takes as an option alone.
+- `tokenTable`: as above, with the `model` and the `engine` too, which the
+  person's own file must name for a token to go to an engine.
+
+`--token-env` gives an engine the name of a variable, and its code sends the token
+where it likes. So wfpy asks nothing with that option of an engine that belongs to
+a project, until the person's own connectors file names its folder.
