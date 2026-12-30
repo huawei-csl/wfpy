@@ -504,8 +504,8 @@ def told_to_the_person(exc: BaseException) -> str | None:
     - what an ``if_`` or a ``loop`` is given, or a ``loop`` is sent, that it
       cannot use (``graph.ControlRefused``), and one with a value and a
       connection (``graph.TwoSources``);
-    - two producers connected into one port, refused as the workflow is
-      built, before anything is made (``graph.SecondProducer``).
+    - a connection that a rule of the model forbids, refused as the workflow
+      is built, before anything is made (``graph.ConnectionRefused``).
     """
     from wfpy._generation_runtime import InputRefused
     from wfpy._http_media_runtime import Failure
@@ -518,7 +518,7 @@ def told_to_the_person(exc: BaseException) -> str | None:
     )
     from wfpy._tokens import TokenNotCopied
     from wfpy.connectors import SettingRefused
-    from wfpy.graph import ControlRefused, SecondProducer, TwoSources
+    from wfpy.graph import ConnectionRefused, ControlRefused, TwoSources
 
     said = refusal(exc)
     if said is not None:
@@ -537,7 +537,7 @@ def told_to_the_person(exc: BaseException) -> str | None:
         TokenNotCopied,
         ControlRefused,
         TwoSources,
-        SecondProducer,
+        ConnectionRefused,
     )
     return str(exc) if isinstance(exc, told) else None
 

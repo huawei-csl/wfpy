@@ -459,16 +459,55 @@ def test_a_name_that_is_another_ports_attribute(tmp_path: Path) -> None:
     assert Path(path).read_text(encoding="utf-8") == before
 
 
+def test_the_attribute_a_class_has_is_the_port_meant(tmp_path: Path) -> None:
+    """`b.A` is an input, though the output `B` is named `A`: it is refused, and
+    the other port is not written in its place. By the name a diagram shows, `A`
+    is that output."""
+    text = """\
+from wfpy import Port, action, connect, task, workflow
+
+
+@task
+class K:
+    class Ports:
+        A = Port[str](direction="in", name="L")
+        B = Port[str](direction="out", name="A")
+
+    @action(consumes={"A": 1}, produces={"B": 1})
+    def go(self, a):
+        return a
+
+
+@workflow
+def flow():
+    b, c = K(), K()
+"""
+    path = _file(tmp_path, text)
+    said = "b.A cannot give a value: it is an input of b. Use b.B."
+    for ends in (
+        {"from_expr": "b.A", "to_expr": "c.A"},
+        {"sourceId": "n:b:p:A", "targetId": "n:c:p:L"},
+    ):
+        for op in ("connect", "checkConnection"):
+            answer = _ask(path, op, **ends)
+            assert (answer.status, answer.message) == ("error", said), ends
+    assert Path(path).read_text(encoding="utf-8") == text
+    shown = {"from_port": _end("b", "A"), "to_port": _end("c", "L")}
+    assert _edit(path, "connect", **shown) == ["connect(b.B, c.A)"]
+
+
 # ── Refused, and never a guess ─────────────────────────────────────────
 
+_NO_SOURCE = "b.A cannot give a value: it is an input of b. Use b.B."
+_NO_TARGET = "b.B cannot take a value: it is an output of b. Use b.A."
 
 @pytest.mark.parametrize(
     ("source", "target", "code", "said"),
     [
         ("a.Out", "b.Nothing", "port_not_found", "'Both' has no port 'Nothing'"),
         ("a.Nothing", "b.X", "port_not_found", "'Plain' has no port 'Nothing'"),
-        ("b.A", "t.L", "invalid_source_direction", "source port is not an output"),
-        ("a.Out", "b.B", "invalid_target_direction", "target port is not an input"),
+        ("b.A", "t.L", "invalid_source_direction", _NO_SOURCE),
+        ("a.Out", "b.B", "invalid_target_direction", _NO_TARGET),
     ],
 )
 def test_an_end_that_is_no_port_is_refused(

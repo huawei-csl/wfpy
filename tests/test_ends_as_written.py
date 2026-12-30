@@ -104,7 +104,9 @@ def _drawn(graph: dict[str, Any]) -> tuple[list[str], list[str]]:
 # ── A string is the workflow's own port ────────────────────────────────
 
 DOTTED = """
-@workflow(inputs={"a.b": str, "up.In": str, "spare": str}, outputs={"R.x": str})
+@workflow(
+    inputs={"a.b": str, "up.In": str, "spare": str}, outputs={"R.x": str, "a.Out": str}
+)
 def flow():
     a = Up()
     up = Up()
@@ -537,7 +539,10 @@ def test_no_end_a_run_takes_is_said_to_be_refused(tmp_path: Path, line: str) -> 
 
 def test_an_end_of_no_name_is_drawn_as_a_run_draws_it(tmp_path: Path) -> None:
     line = 'connect("", a.In); connect(a.Out, "")'
-    path = _file(tmp_path, NAMED + NO_PORT.replace("LINE", line))
+    text = NAMED + NO_PORT.replace("LINE", line)
+    for keyword in ("inputs", "outputs"):
+        text = text.replace(f"{keyword}={{", f'{keyword}={{"": str, ')
+    path = _file(tmp_path, text)
     readings = [_drawn(graph) for graph in (_runtime(path), _static(path), _sidecar(path))]
     assert readings[0] == readings[1] == readings[2]
     assert '"" -> a.In' in readings[0][1] and 'a.Out -> ""' in readings[0][1]
@@ -658,8 +663,14 @@ def test_a_name_python_cannot_write_is_no_subtraction(tmp_path: Path) -> None:
     assert "getattr" not in Path(path).read_text(encoding="utf-8")
 
 
-def test_a_failed_connection_by_getattr_marks_its_node(tmp_path: Path) -> None:
-    path = _file(tmp_path, FLOW + '    connect(getattr(a, "Nope"), b.In)\n')
+@pytest.mark.parametrize(
+    "line",
+    ['connect(getattr(a, "Nope"), b.In)', "connect(target=b.In, source=a.Nope)"],
+)
+def test_a_failed_connection_marks_its_node_however_it_is_written(
+    tmp_path: Path, line: str
+) -> None:
+    path = _file(tmp_path, FLOW + f"    {line}\n")
     with pytest.raises(AttributeError) as raised:
         _runtime(path)
 
@@ -667,7 +678,9 @@ def test_a_failed_connection_by_getattr_marks_its_node(tmp_path: Path) -> None:
 
     marked = {node["label"]: bool(node["meta"].get("isErrored")) for node in graph["nodes"]}
     assert marked == {"a": True, "b": False}
-    assert [edge["meta"]["isErrored"] for edge in graph["edges"]] == [True]
+    [edge] = graph["edges"]
+    assert edge["meta"]["isErrored"]
+    assert (edge["fromNode"][-2:], edge["toNode"][-2:]) == (":a", ":b")
 
 
 # ── A key of an action's consumes and produces ─────────────────────────
@@ -788,7 +801,7 @@ def _said_of_keys(graph: dict[str, Any], flags: str, node: str = "n") -> list[tu
         ),
         (
             '{"D": 1}',
-            "Shown.go may never fire: 'D' is an output port of Shown. "
+            "Shown.go can never fire: 'D' is an output port of Shown. "
             "Its input ports are 'X' (or 'A') and 'B'.",
         ),
         (
@@ -954,26 +967,6 @@ def flow():
     connect(c.Out, "Out")
 """
 
-FED_BACK = """
-@task
-class Loop:
-    class Ports:
-        In = Port[str](direction="in")
-        State = Port[str](direction="out")
-        Out = Port[str](direction="out")
-
-    @action(consumes={"State": 1}, produces={"Out": 1})
-    def go(self, x: str) -> str:
-        return x + "7"
-
-
-@workflow(inputs={"In": str}, outputs={"Out": str})
-def flow():
-    c = Loop()
-    connect("In", c.State)
-    connect(c.Out, "Out")
-"""
-
 
 @pytest.mark.parametrize(
     ("body", "gives", "words"),
@@ -990,13 +983,8 @@ def flow():
             "OnlyA.two can never fire: OnlyA has no port 'B'. Its input port is 'A'. "
             "The action is written in Merge.",
         ),
-        (
-            FED_BACK,
-            "hi7",
-            "Loop.go may never fire: 'State' is an output port of Loop. Its input port is 'In'.",
-        ),
     ],
-    ids=["a mixin", "fewer ports than its base", "fed through an output"],
+    ids=["a mixin", "fewer ports than its base"],
 )
 def test_a_node_with_an_action_for_a_port_it_does_not_have_runs(
     tmp_path: Path, body: str, gives: str, words: str
@@ -1262,12 +1250,10 @@ def test_a_key_of_produces_that_names_no_output_is_warned_of(
         assert not node[flags].get("isErrored")
 
 
-def test_a_port_of_no_direction_is_read_by_its_action(tmp_path: Path) -> None:
-    """`Report` is an output by its name, and an input to an action that
-    reads it, as such classes run."""
-    path = _file(
-        tmp_path,
-        """
+def test_a_port_of_no_direction_an_action_reads_is_said_nothing_of(tmp_path: Path) -> None:
+    """`Report` is an output by its name, and the action reads it. No key is
+    faulted; the connection into it says what to write."""
+    text = """
         @task
         class Reader:
             class Ports:
@@ -1284,8 +1270,12 @@ def test_a_port_of_no_direction_is_read_by_its_action(tmp_path: Path) -> None:
             n = Reader()
             connect("In", n.Report)
             connect(n.Out, "R")
-        """,
-    )
+        """
+    path = _file(tmp_path, text)
+    with pytest.raises(ValueError, match=r'n\.Report cannot take a value.*direction="in"'):
+        _run(path, In="x")
+    assert "action_key" not in str(_sidecar(path))
+    path = _file(tmp_path, text.replace("Port[str]()", 'Port[str](direction="in")'))
     assert _run(path, In="x") == {"R": ["x"]}
     assert "action_key" not in str(_sidecar(path))
 
@@ -1607,8 +1597,6 @@ def test_a_port_given_on_the_wrong_side_is_refused(
         # One name on both sides: each end has the port of its side.
         ({"from_port": _own("Both"), "to_port": _actor("n", "X")}, 'connect("Both", n.A)'),
         ({"from_port": _actor("n", "X"), "to_port": _own("Both")}, 'connect(n.B, "Both")'),
-        # A port the workflow does not declare says no side.
-        ({"from_port": _own("New"), "to_port": _actor("a", "In")}, 'connect("New", a.In)'),
     ],
 )
 def test_a_port_given_on_its_side_is_connected(
@@ -1621,132 +1609,80 @@ def test_a_port_given_on_its_side_is_connected(
     assert f"    {line}\n" in Path(path).read_text(encoding="utf-8")
 
 
-@pytest.mark.parametrize(
-    ("ends", "line", "says", "gives"),
-    [
-        (
-            {"from_port": _own("R"), "to_port": _actor("a", "In")},
-            'connect("R", a.In)',
-            "'R' is an output of flow, and this connection uses it as an input. "
-            "If you mean that, add it to inputs= too.",
-            ("R", "New"),
-        ),
-        (
-            {"from_expr": '"R"', "to_expr": "a.In"},
-            'connect("R", a.In)',
-            "'R' is an output of flow, and this connection uses it as an input. "
-            "If you mean that, add it to inputs= too.",
-            ("R", "New"),
-        ),
-        (
-            {"from_port": _actor("a", "Out"), "to_port": _own("in:Text")},
-            'connect(a.Out, "in:Text")',
-            "'in:Text' is an input of flow, and this connection uses it as an output. "
-            "If you mean that, add it to outputs= too.",
-            ("New", "in:Text"),
-        ),
-        (
-            {"from_expr": "a.Out", "to_port": _own("Go")},
-            'connect(a.Out, "Go")',
-            "'Go' is an input of flow, and this connection uses it as an output. "
-            "If you mean that, add it to outputs= too.",
-            ("New", "Go"),
-        ),
-    ],
-)
-def test_a_port_of_the_workflow_given_on_its_other_side_is_connected_with_a_warning(
-    tmp_path: Path, ends: dict[str, Any], line: str, says: str, gives: tuple[str, str]
+NOT_DECLARED = "port_not_declared"
+ON_THE_WRONG_SIDE = [
+    ({"from_port": _own("R"), "to_port": _actor("a", "In")}, "invalid_source_direction"),
+    ({"from_expr": '"R"', "to_expr": "a.In"}, "invalid_source_direction"),
+    ({"from_port": _actor("a", "Out"), "to_port": _own("in:Text")}, "invalid_target_direction"),
+    ({"from_expr": "a.Out", "to_port": _own("Go")}, "invalid_target_direction"),
+    ({"from_port": _own("New"), "to_port": _actor("a", "In")}, NOT_DECLARED),
+    ({"from_expr": "a.Out", "to_expr": '"New"'}, NOT_DECLARED),
+    ({"sourceId": "n:a:p:Out", "targetId": "wf:New"}, NOT_DECLARED),
+]
+
+
+@pytest.mark.parametrize(("ends", "code"), ON_THE_WRONG_SIDE)
+def test_a_port_the_workflow_does_not_have_on_that_side_is_refused(
+    tmp_path: Path, ends: dict[str, Any], code: str
 ) -> None:
-    """A run makes the port of that side too, and carries what it is given."""
+    """An output of the workflow is no source, nor is a name it does not
+    declare, in each form of an end."""
     path = _file(tmp_path, NAMED + SIDES)
-    warned = {
-        "code": "port_of_the_other_side",
-        "message": says,
-        "file": path,
-        "line": _line_of(path, '@workflow(inputs={"Go"') + 1,
-    }
-    assert _ask(path, "checkConnection", **ends).diagnostic["warnings"] == [warned]
-    answer = _ask(path, "connect", **ends)
-    assert (answer.status, answer.diagnostic) == ("ok", {"warnings": [warned]}), answer.message
-    assert f"    {line}\n" in Path(path).read_text(encoding="utf-8")
-    into, out = gives
-    other = 'connect(a.Out, "New")' if out == "New" else 'connect("New", a.In)'
-    Path(path).write_text(Path(path).read_text(encoding="utf-8") + f"    {other}\n")
-    assert _run(path, **{into: "hi"})[out] == ["HI"]
+    before = Path(path).read_text(encoding="utf-8")
+    for op in ("checkConnection", "connect"):
+        answer = _ask(path, op, **ends)
+        assert (answer.status, answer.diagnostic["code"]) == ("error", code)
+    assert Path(path).read_text(encoding="utf-8") == before
+
+
+def test_a_workflow_that_declares_no_port_has_those_its_connections_name(tmp_path: Path) -> None:
+    path = _file(tmp_path, "@workflow\ndef flow():\n    a = Up()\n")
+    for ends in (
+        {"from_port": _own("New"), "to_port": _actor("a", "In")},
+        {"from_expr": "a.Out", "to_expr": '"Made"'},
+    ):
+        assert _ask(path, "checkConnection", **ends).status == "ok"
+        assert _ask(path, "connect", **ends).status == "ok"
+    assert _run(path, New="hi") == {"Made": ["HI"]}
 
 
 CHILD = """
 @workflow(inputs={"X": str}, outputs={"Y": str})
 def child():
     k = Up()
-    connect(TAKES, k.In)
-    connect(k.Out, GIVES)
+    connect("X", k.In)
+    connect(k.Out, "Y")
 
 
 @workflow(inputs={"Go": str}, outputs={"R": str})
 def flow():
     a = Up()
     c = child()
-    LINE
 """
 
 
 @pytest.mark.parametrize(
-    ("takes", "gives", "line", "ends", "written"),
+    ("ends", "code"),
     [
-        (
-            '"Y"',
-            '"X"',
-            'connect(c.X, "R")',
-            {"from_port": _own("Go"), "to_port": _actor("c", "Y")},
-            'connect("Go", c.Y)',
-        ),
-        (
-            '"Y"',
-            '"X"',
-            'connect("Go", c.Y)',
-            {"from_port": _actor("c", "X"), "to_port": _own("R")},
-            'connect(c.X, "R")',
-        ),
-        # A line of the child that is not read may do it too.
-        (
-            '"Y"',
-            "[*'X'][0]",
-            'connect("Go", c.Y)',
-            {"from_port": _actor("c", "X"), "to_port": _own("R")},
-            'connect(c.X, "R")',
-        ),
-        (
-            '"X"',
-            '"Y"',
-            'connect(c.Y, "R")',
-            {"from_port": _own("Go"), "to_port": _actor("c", "Y")},
-            None,
-        ),
-        (
-            '"X"',
-            '"Y"',
-            'connect("Go", c.X)',
-            {"from_port": _actor("c", "X"), "to_port": _own("R")},
-            None,
-        ),
+        ({"from_port": _own("Go"), "to_port": _actor("c", "Y")}, "invalid_target_direction"),
+        ({"from_port": _actor("c", "X"), "to_port": _own("R")}, "invalid_source_direction"),
+        ({"from_expr": '"Go"', "to_expr": "c.Y"}, "invalid_target_direction"),
+        ({"sourceId": "n:c:p:X", "targetId": "wf:R"}, "invalid_source_direction"),
+        # A port the child does not have: before, answered as a good connection.
+        ({"from_port": _own("Go"), "to_port": _actor("c", "Nope")}, "port_not_found"),
+        ({"from_expr": "c.Nope", "to_expr": '"R"'}, "port_not_found"),
+        ({"sourceId": "wf:Go", "targetId": "n:c:p:Nope"}, "port_not_found"),
     ],
 )
-def test_a_port_a_nested_workflow_uses_against_its_declaration_is_connected(
-    tmp_path: Path, takes: str, gives: str, line: str, ends: dict[str, Any], written: str | None
+def test_a_port_a_nested_workflow_does_not_have_on_that_side_is_refused(
+    tmp_path: Path, ends: dict[str, Any], code: str
 ) -> None:
-    """One that would carry nothing is refused, as a task's is."""
-    text = CHILD.replace("TAKES", takes).replace("GIVES", gives).replace("LINE", line)
-    path = _file(tmp_path, NAMED + text)
-    assert _ask(path, "checkConnection", **ends).status == ("error" if written is None else "ok")
-    answer = _ask(path, "connect", **ends)
-    if written is None:
-        assert answer.status == "error"
-        assert answer.diagnostic["code"].endswith("_direction")
-        return
-    assert answer.status == "ok", answer.message
-    assert f"    {written}\n" in Path(path).read_text(encoding="utf-8")
-    assert _run(path, Go="hi") == {"R": ["HI"]}
+    path = _file(tmp_path, NAMED + CHILD)
+    before = Path(path).read_text(encoding="utf-8")
+    for op in ("checkConnection", "connect"):
+        answer = _ask(path, op, **ends)
+        assert (answer.status, answer.diagnostic["code"]) == ("error", code)
+    assert Path(path).read_text(encoding="utf-8") == before
 
 
 EITHER = """
@@ -1800,33 +1736,21 @@ def test_a_port_of_both_sides_is_connected_on_either(tmp_path: Path, form: str) 
     assert _run(path, In="hi") == {"Out": ["hi!"]}
 
 
-def test_a_port_with_no_direction_given_as_a_port_is_connected_with_a_warning(
-    tmp_path: Path,
-) -> None:
-    """The form an editor sends. By an id or an expression it is held to the
-    side its name gives (`tests/test_port_without_direction.py`)."""
+def test_a_port_with_no_direction_is_held_to_the_side_its_name_gives(tmp_path: Path) -> None:
+    """In every form of an end; the message says what to write."""
     path = _file(tmp_path, EITHER.replace("SIDE", ""))
     before = Path(path).read_text(encoding="utf-8")
+    said = (
+        "a.Data cannot give a value: by its name it is an input of a. It declares no direction. "
+        'If it gives one, write direction="out" where the port is declared.'
+    )
     of_one = {"from_expr": "a.Data", "to_port": _own("Out")}
-    for ends in (FORMS_OF_AN_END["expressions"][1], FORMS_OF_AN_END["ids"][1], of_one):
-        answer = _ask(path, "connect", **ends)
-        assert (answer.status, answer.diagnostic["code"]) == ("error", "invalid_source_direction")
-    ends = FORMS_OF_AN_END["ports"][1]
-    warned = {
-        "code": "port_without_direction",
-        "message": (
-            'Pass.Ports.Data: a port declared without direction="in" or direction="out" is '
-            "deprecated, and wfpy 2.0 will refuse it. This connection uses it as an output: "
-            'write direction="out", or declare one port for each side.'
-        ),
-        "file": path,
-        "line": _line_of(path, "Data = Port"),
-    }
-    assert _ask(path, "checkConnection", **ends).diagnostic["warnings"] == [warned]
-    answer = _ask(path, "connect", **ends)
-    assert (answer.status, answer.diagnostic) == ("ok", {"warnings": [warned]}), answer.message
-    assert Path(path).read_text(encoding="utf-8") == before + '    connect(a.Data, "Out")\n'
-    assert _run(path, In="hi") == {"Out": ["hi!"]}
+    for ends in (*(FORMS_OF_AN_END[form][1] for form in FORMS_OF_AN_END), of_one):
+        for op in ("checkConnection", "connect"):
+            answer = _ask(path, op, **ends)
+            assert (answer.status, answer.message) == ("error", said)
+            assert answer.diagnostic["code"] == "invalid_source_direction"
+    assert Path(path).read_text(encoding="utf-8") == before
     # On the side its name gives, nothing is said.
     path = _file(tmp_path, EITHER.replace("SIDE", "").replace('    connect("In", a.Data)\n', ""))
     answer = _ask(path, "connect", **FORMS_OF_AN_END["ports"][0])
@@ -1850,48 +1774,27 @@ class Loop:
 def flow():
     a = Up()
     n = Loop()
-    connect("In", FIRST)
 """
 
 
 @pytest.mark.parametrize(
-    ("action", "side", "gives"),
+    "action",
     [
-        # What each gives once connected, and None where the connection is refused.
-        ('@action(consumes={"Kept": 1}, produces={"Out": 1})', "in", "HI7"),
-        # A key that is the attribute is an input's: nothing waits for `State`.
-        ('@action(consumes={"State": 1}, produces={"Out": 1})', "in", None),
-        ('@action(produces={"Out": 1})', "in", "HI7"),
-        ('KEYS = {"Kept": 1}\n    @action(consumes=KEYS, produces={"Out": 1})', "in", "HI7"),
-        ('@action(consumes={"In": 1}, produces={"Out": 1})', "in", None),
-        ('@action(consumes={"In": 1}, produces={"Fed": 1})', "out", "HI7"),
-        ('@action(consumes={"In": 1})', "out", "HI7"),
-        ('@action(consumes={"In": 1}, produces={"Out": 1})', "out", None),
+        '@action(consumes={"Kept": 1}, produces={"Out": 1})',
+        '@action(produces={"Out": 1})',
+        '@action(consumes={"In": 1}, produces={"Fed": 1})',
     ],
 )
-@pytest.mark.filterwarnings("ignore::UserWarning")
-def test_a_port_an_action_uses_against_its_direction_is_connected(
-    tmp_path: Path, action: str, side: str, gives: str | None
-) -> None:
-    """Given as a port, where the connection carries what the action takes or
-    gives; one that would carry nothing is refused."""
-    text = AGAINST.replace("ACTION", action)
-    if side == "in":
-        text = text.replace("FIRST", "a.In") + '    connect(n.Out, "R")\n'
-        ends = {"from_port": _actor("a", "Out"), "to_port": _actor("n", "Kept")}
-        code, line = "invalid_target_direction", "    connect(a.Out, n.State)\n"
-    else:
-        text = text.replace("FIRST", "n.In") + '    connect(a.Out, "R")\n'
-        ends = {"from_port": _actor("n", "Fed"), "to_port": _actor("a", "In")}
-        code, line = "invalid_source_direction", "    connect(n.In, a.In)\n"
-    path = _file(tmp_path, text)
-    answer = _ask(path, "connect", **ends)
-    if gives is None:
-        assert (answer.status, answer.diagnostic["code"]) == ("error", code)
-        return
-    assert answer.status == "ok", answer.message
-    assert line in Path(path).read_text(encoding="utf-8")
-    assert _run(path, In="hi") == {"R": [gives]}
+def test_no_action_turns_a_port_round(tmp_path: Path, action: str) -> None:
+    """An action that reads an output, or gives on an input, makes no input or
+    output of it: a run refuses the connection, so an edit does not write it."""
+    path = _file(tmp_path, AGAINST.replace("ACTION", action))
+    for ends, code in (
+        ({"from_port": _actor("a", "Out"), "to_port": _actor("n", "Kept")}, "target"),
+        ({"from_port": _actor("n", "Fed"), "to_port": _actor("a", "In")}, "source"),
+    ):
+        answer = _ask(path, "connect", **ends)
+        assert (answer.status, answer.diagnostic["code"]) == ("error", f"invalid_{code}_direction")
 
 
 # ── A file an action gives, by the name of its port ────────────────────

@@ -2266,8 +2266,10 @@ def test_every_use_of_a_queue_is_one_that_keeps_a_token_whole() -> None:
     found: set[str] = set()
     source = Path(wfpy.__file__).parent
     for path in source.glob("*.py"):
-        if path.name.startswith(("_sure", "_unread", "_agent_source", "rewrite", "types")):
-            continue  # they read `with` statements' items, of no queue
+        if path.name.startswith(
+            ("_sure", "_unread", "_agent_source", "rewrite", "types", "_port_types")
+        ):
+            continue  # they read `with` statements' items, or a type's, of no queue
         module = ast.parse(path.read_text(encoding="utf-8"))
         for function in ast.walk(module):
             if not isinstance(function, (ast.FunctionDef, ast.AsyncFunctionDef)):

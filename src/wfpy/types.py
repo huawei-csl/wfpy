@@ -371,17 +371,18 @@ class PortFactory:
         self,
         name: str | None = None,
         *,
-        direction: str = "inout",
+        direction: str | None = None,
         ext: str = "",
         validate: list[str] | None = None,
     ) -> PortDescriptor:
         descriptor = PortDescriptor(
             name=name,
             port_type=self._type,
-            direction=direction,
+            direction="inout" if direction is None else direction,
             ext=ext or _type_ext(self._type),
             validate=validate or [],
         )
+        descriptor.either_side = direction == "inout"
         if ext and _type_ext(self._type) and ext != _type_ext(self._type):
             # Two extensions for one port: refused when the class is made
             # (`extract_ports`), where the port has its name.
@@ -443,6 +444,10 @@ class PortDescriptor:
     aliases: tuple[str, ...] = dataclasses.field(
         default=(), init=False, repr=False, compare=False
     )
+    # Whether the declaration writes `direction="inout"`: such a port stands on
+    # either side of a connection, one that writes no direction on the side its
+    # name gives. Both have the `direction` "inout".
+    either_side: bool = dataclasses.field(default=False, init=False, repr=False, compare=False)
     # A port with no stated direction is warned of once, however many classes
     # share its declaration and however often their ports are read.
     _direction_warned: bool = dataclasses.field(

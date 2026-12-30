@@ -88,8 +88,7 @@ flow.py. ...`, and `run()` raises it as a `ValueError`. This is the most common 
 mistake. The rule has no exception: it holds for every kind of node, a `@viewer` too, for an
 `if_`'s `cond`, a `loop`'s `iter`, and an output of the workflow itself
 (`connect(a.Out, "Out")` and `connect(b.Out, "Out")`), in a nested workflow as at the top.
-The same `connect(a.Out, t.In)` written twice is one connection, warned of at the second
-line (`t.In: a.Out is connected into this port a second time; ...`).
+The same `connect(a.Out, t.In)` written twice is an error too.
 
 **To join streams, give the node one input port for each producer.** A `@viewer` with two
 input ports shows what comes on either.
@@ -172,6 +171,29 @@ run never sends one, and nothing comes out. wfpy does not warn of it. The token 
 Note the asymmetry: a `@task` can have two input ports consumed by two different actions
 (OR), **and** two consumed together by one action (`consumes={"A": 1, "B": 1}`, AND). An
 `@agent` only has the AND form; see `wfpy-agent-nodes`.
+
+## A connection joins two ports that go together
+
+wfpy compares the two ends of every `connect()` when the graph is built, and a workflow with
+a connection that breaks one of these rules does not start. The message says what is wrong,
+the line of the `connect()` and what to write:
+
+- **From an output to an input.** A port that says `direction="inout"` may stand on either
+  side.
+- **A string is a port the workflow declares.** `connect("Kernal", a.In)` in a workflow with
+  `inputs={"Kernel": str}` is refused, and the message lists the inputs there are.
+- **The two types go together.** `str` into `int` does not, nor `list[str]` into `list[int]`,
+  nor `bool` into `int`. `int` into `float` does, and so do `File` and `Path` into each other
+  and into `str`. A `str` into a `File` does not: declare the port that gives the path as a
+  `File` too. Declare `Port[object]` for a port that takes any value.
+- **The file ends as the input says.** `File(ext=".png")` into `File(ext=".json")` is
+  refused. `.report.json` into `.json` goes, since the name ends in `.json`, and `.json` into
+  `.report.json` does not. A port that says no extension goes with every one, so a node that
+  reads any file declares `Port[File]`.
+- **Not across the branches of an `if_`, nor from one `loop` into another.** Connect both to a
+  node outside, which gets a port for each.
+
+Declare what a port really gives, since nothing converts a value on its way.
 
 ## A loop has no backpressure, so it must stop itself
 

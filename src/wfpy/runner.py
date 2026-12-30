@@ -91,8 +91,8 @@ from wfpy.graph import (
     refuse_two_sources,
     not_a_list_message,
     sent_no_list_message,
-    refuse_second_producer,
-    warn_wiring_mistakes,
+    refuse_connections,
+    warn_unfed_constructs,
 )
 from wfpy.types import (
     File,
@@ -1226,6 +1226,7 @@ def _build_workflow_graph(
     workflow's are its parent's call's (`nested_workflow_arguments`); a
     workflow run on its own takes its defaults."""
     graph = WorkflowGraph(name=wf_def.name)
+    graph.definition = wf_def
     graph.factory_name = wf_def.factory_name
     if wf_def.factory_name:
         graph.factory_builder = wf_def.builder_fn
@@ -1299,13 +1300,13 @@ def _build_workflow_graph(
                         graph.connections[-1].source = dict(where)
                     elif len(graph.duplicate_connections) > again:
                         graph.duplicate_connections[-1][1].source = dict(where)
-    # Once the nodes have their names: a mistake of wiring that changes
-    # nothing of the run is said, not left to the queue trace alone, and a
-    # second producer into one port refuses the workflow.
+    # Once the nodes have their names, which each of these says: a construct
+    # that nothing feeds is warned of, one with two sources is refused, and so
+    # is a connection that a rule forbids.
     definition = wf_def.builder_fn or wf_def.cls
-    warn_wiring_mistakes(graph, getattr(definition, "__module__", None))
+    warn_unfed_constructs(graph, getattr(definition, "__module__", None))
     refuse_two_sources(graph)
-    refuse_second_producer(graph)
+    refuse_connections(graph)
     return graph
 
 
@@ -1347,7 +1348,7 @@ def _is_actor_maybe_ready(actor: RuntimeActor) -> bool:
                     return True
 
     # At least one input queue has a token (a port has one producer, so one
-    # queue: `graph.refuse_second_producer`).
+    # queue: `graph.refused_connections`).
     for queues in actor.in_queues.values():
         if queues and queues[0].size() > 0:
             return True
@@ -1402,7 +1403,7 @@ def _streamed_output_path(
     ext = port_desc.ext if port_desc and port_desc.ext else ""
     stem = _plan_outputs_runtime._output_stem(plan, port_name)
     # Each token its own index. A port has one producer, which fires once at a
-    # time (`graph.refuse_second_producer`): nothing else counts here.
+    # time (`graph.refused_connections`): nothing else counts here.
     index = plan._streamed_output_counts.get(port_name, 0)
     plan._streamed_output_counts[port_name] = index + 1
     out_dir = Path(plan.streamed_out_dir or ".")

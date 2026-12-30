@@ -154,7 +154,7 @@ _CASES = {
         ["-i", "In=x", "--resume-context-from", "{tmp}/nowhere.json"],
         "Error: --resume-context-from: no file {tmp}/nowhere.json",
     ),
-    "two producers into one port": (
+    "a connection a rule forbids": (
         ["{tmp}/twice.py", "--workflow", "twice", "-i", "In=x"],
         "Error: b.Out cannot go into e.In: a.Out is already connected to it. See lines 30 and "
         "31 of twice.py. Only one connection can go into a port. Give e an input port for "
@@ -292,7 +292,7 @@ def _told() -> dict[str, tuple[BaseException, bool]]:
     from wfpy._tokens import TokenNotCopied
     from wfpy._validation_runtime import FileGone, refused
     from wfpy.connectors import Refusal, SettingRefused
-    from wfpy.graph import Connection, SecondProducer, WorkflowGraph
+    from wfpy.graph import SECOND_PRODUCER, Connection, ConnectionRefused, WorkflowGraph
 
     rows: dict[str, tuple[BaseException, bool]] = {
         "refused by run()": (refused(ValueError("no such input")), True),
@@ -322,8 +322,11 @@ def _told() -> dict[str, tuple[BaseException, bool]]:
         "an http-media failure": (Failure("the server said 500"), True),
         "a generation's input with no file": (InputRefused("the file does not exist"), True),
         "a file a token names, gone": (FileGone("output 'Out' of k names ..."), True),
-        "two producers into one port": (
-            SecondProducer("b.Out cannot ...", WorkflowGraph("flow"), Connection("A", "Out")),
+        "a connection a rule forbids": (
+            ConnectionRefused(
+                *("b.Out cannot ...", WorkflowGraph("flow"), Connection("A", "Out")),
+                SECOND_PRODUCER,
+            ),
             True,
         ),
         "a value that cannot be copied, on a port": (TokenNotCopied("A lock cannot go on"), True),
@@ -351,7 +354,7 @@ _TOLD_ROWS = [
     "an http-media failure",
     "a generation's input with no file",
     "a file a token names, gone",
-    "two producers into one port",
+    "a connection a rule forbids",
     "a value that cannot be copied, on a port",
     "wfpy's own request to its host",
     "a ValueError of a task",

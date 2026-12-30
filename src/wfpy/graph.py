@@ -10,11 +10,11 @@ from typing import Any
 import inspect
 import weakref
 
-from wfpy import _graph_context
+from wfpy import _connection_rules, _graph_context
 from wfpy._node_names import BodyNames, frame_position, numbered_on
-from wfpy.core import TaskMeta, WorkflowDef
+from wfpy.core import TaskMeta, WorkflowDef, declared_port_exts
 from wfpy._action_keys import check_node
-from wfpy._dropped_values import inferred_action, nothing_carried_notice
+from wfpy._port_types import Names, names_where, read
 from wfpy.types import PortInstance
 
 __all__ = [
@@ -133,42 +133,26 @@ def second_producer_refusal(
     )
 
 
-class SecondProducer(ValueError):
-    """A workflow refused as it is built: two producers are connected into one
-    port. ``file`` and ``line`` are the later ``connect()``'s, and ``graph``
-    is the graph as the body made it, which a drawing shows with the error on
-    it (``partial.build_partial_graph``)."""
+class ConnectionRefused(ValueError):
+    """A workflow refused as it is built, for a connection its body makes.
+    ``code`` is the rule it breaks (`_connection_rules`, or `SECOND_PRODUCER`),
+    ``file`` and ``line`` are the ``connect()``'s, the later one's of two, and
+    ``graph`` is the graph as the body made it, which a drawing shows with the
+    error on it (``partial.build_partial_graph``)."""
 
-    def __init__(self, message: str, graph: WorkflowGraph, connection: Connection) -> None:
+    def __init__(
+        self, message: str, graph: WorkflowGraph, connection: Connection, code: str
+    ) -> None:
         super().__init__(message)
         self.graph = graph
+        self.code = code
         place = _said_at(connection)
         self.file: str | None = place.get("file")
         self.line: int | None = place.get("line")
 
 
-def duplicate_connection_notice(port: str, producer: str, first_line: int | None) -> str:
-    """What wfpy says of a ``connect()`` of two ports already joined:
-    ``port`` the end it goes into (``t.In``, or a boundary output as
-    ``"Out"``), ``producer`` its source, ``first_line`` the line of the
-    ``connect()`` that joined them first. The runtime's warning and the
-    sidecar's are this one text."""
-    first = f" at line {first_line}" if first_line is not None else ""
-    return (
-        f"{port}: {producer} is connected into this port a second time; it was "
-        f"connected{first} already. One connection joins two ports: wfpy keeps the "
-        "first and ignores this one. Remove one of the two."
-    )
-
-
-def duplicate_connection_refusal(source: str, target: str, line: int) -> str:
-    """Why the sidecar's ``connect`` does not write a ``connect()`` of two
-    ports the workflow already joins, in words an editor can show."""
-    at = f" at line {line}" if line else ""
-    return (
-        f"{source} is already connected to {target}{at}. One connection joins two "
-        "ports: wfpy would keep the first and ignore a second."
-    )
+#: The code of a second producer into one port (`second_producer_refusal`).
+SECOND_PRODUCER = "second_producer"
 
 
 def _endpoint_key(endpoint: Any) -> tuple[Any, ...]:
@@ -199,14 +183,10 @@ def _endpoint_text(endpoint: Any, control_names: dict[str, str] | None = None) -
     return repr(endpoint)
 
 
-def warn_wiring_mistakes(graph: WorkflowGraph, module: str | None = None) -> None:
-    """Warn of each ``connect()`` of two ports already joined, at the line of
-    the later ``connect()``, and of each ``connect()`` that carries nothing,
-    since it comes from an input port of a node whose action wfpy infers.
-    Neither changes the run: a pair joined twice is one edge
-    (`add_connection`). And of each ``if_()`` and ``loop()`` with nothing to
-    read, which does nothing. Called once the builder has returned, when the
-    nodes have the names the workflow's locals give them.
+def warn_unfed_constructs(graph: WorkflowGraph, module: str | None = None) -> None:
+    """Warn of each ``if_()`` and ``loop()`` with nothing to read, which does
+    nothing. Called once the builder has returned, when the constructs have the
+    names the workflow's locals give them.
 
     ``module`` is the name of the module of the workflow's function, whose
     registry counts the warning as one raised there would be."""
@@ -232,43 +212,11 @@ def warn_wiring_mistakes(graph: WorkflowGraph, module: str | None = None) -> Non
             ),
         )
 
-    def names(endpoint: Any) -> str:
-        return _endpoint_text(endpoint, graph.control_local_names)
-
-    for first_conn, again in graph.duplicate_connections:
-        first_line = (first_conn.called_at or first_conn.source or {}).get("line")
-        message = duplicate_connection_notice(
-            names(again.to_port),
-            names(again.from_port),
-            first_line if isinstance(first_line, int) else None,
-        )
-        warn(message, again.called_at or again.source)
-
     fed = {_construct_fed(conn) for conn in graph.connections}
     for node_id, made in graph.control_nodes.items():
         if made.empty and node_id not in fed:
             name = graph.control_local_names.get(node_id, made.name)
             warn(no_source_notice(made.kind, name), made.source)
-
-    inferred: dict[int, tuple[TaskMeta, Any]] = {}
-    for record in graph.actors.values():
-        meta = record.meta
-        action = inferred_action(meta) if isinstance(meta, TaskMeta) else None
-        if isinstance(meta, TaskMeta) and action is not None:
-            inferred[id(record.instance)] = (meta, action)
-    for conn in graph.connections:
-        source = conn.from_port
-        if not isinstance(source, PortInstance) or id(source.actor_instance) not in inferred:
-            continue
-        meta, action = inferred[id(source.actor_instance)]
-        port = source.port_descriptor
-        name = port.name or port.attr_name
-        if port.direction == "in" and name not in action.produces:
-            outputs = [pd.attr_name for pd in meta.output_ports.values()]
-            message = nothing_carried_notice(
-                names(source), name, names(conn.to_port), meta.name, outputs
-            )
-            warn(message, conn.called_at or conn.source)
 
 
 def _said_at(conn: Connection) -> dict[str, Any]:
@@ -277,68 +225,190 @@ def _said_at(conn: Connection) -> dict[str, Any]:
     return conn.called_at or conn.source or {}
 
 
-def second_producers(graph: WorkflowGraph) -> list[tuple[Connection, str]]:
-    """Each connection of *graph* into a port that has one already, in the
-    order the body makes them, with what wfpy says of it. An input port has
-    one producer, whatever the kind of its node, and so have an ``if_``'s
-    ``cond``, a ``loop``'s ``iter`` and an output of the workflow itself."""
+@dataclasses.dataclass(frozen=True)
+class RefusedConnection:
+    """A connection of a graph that a rule forbids: the rule's code and what
+    wfpy says of it. ``connection`` is an edge of the graph, or the later one
+    of two that join the same ports, which is none (``edge`` is the first)."""
+
+    connection: Connection
+    code: str
+    message: str
+    edge: Connection
+
+
+def refused_connections(graph: WorkflowGraph) -> list[RefusedConnection]:
+    """Each connection of *graph* that a rule forbids, in the order the body
+    makes them: one that `_connection_rules.refusal` refuses for its two ends,
+    one into a port that has a producer already, whatever has the port (a node
+    of any kind, an ``if_``'s ``cond``, a ``loop``'s ``iter``, an output of the
+    workflow itself), and, after those, one of two ports already joined. Every
+    connection of a graph is here, however it was made: they all go through
+    `WorkflowGraph.add_connection`."""
 
     def names(endpoint: Any) -> str:
         return _endpoint_text(endpoint, graph.control_local_names)
 
     first: dict[tuple[Any, ...], Connection] = {}
-    found: list[tuple[Connection, str]] = []
+    found: list[RefusedConnection] = []
+    ends = _Ends(graph)
     for conn in graph.connections:
+        at = _said_at(conn)
+        source = ends.of(conn.from_port, True)
+        said = _connection_rules.refusal(
+            source,
+            ends.of(conn.to_port, False),
+            line=at.get("line"),
+            file=at.get("file"),
+        )
         # By what the ends are, never by their text: two nodes may be
         # written alike (one name bound twice).
         earlier = first.setdefault(_endpoint_key(conn.to_port), conn)
+        if said is not None:
+            found.append(RefusedConnection(conn, *said, conn))
+            continue
         if earlier is conn:
             continue
         if isinstance(conn.to_port, str):
             into = "output"
         else:
             into = "control" if isinstance(conn.to_port, ControlPortInstance) else "node"
-        at, before = _said_at(conn), _said_at(earlier)
+        before = _said_at(earlier)
         same_file = before.get("file") == at.get("file")
         message = second_producer_refusal(
             names(conn.to_port),
             names(earlier.from_port),
             names(conn.from_port),
             into,
-            branches=in_two_branches(
-                _blocks(graph, earlier.from_port), _blocks(graph, conn.from_port)
-            ),
+            branches=in_two_branches(ends.of(earlier.from_port, True).scopes, source.scopes),
             lines=(before.get("line") if same_file else None, at.get("line")),
             file=at.get("file"),
         )
-        found.append((conn, message))
+        found.append(RefusedConnection(conn, SECOND_PRODUCER, message, conn))
+    for kept, again in graph.duplicate_connections:
+        at, before = _said_at(again), _said_at(kept)
+        same_file = before.get("file") == at.get("file")
+        message = _connection_rules.duplicate_refusal(
+            names(again.from_port),
+            names(again.to_port),
+            lines=(before.get("line") if same_file else None, at.get("line")),
+            file=at.get("file"),
+        )
+        found.append(RefusedConnection(again, _connection_rules.DUPLICATE, message, kept))
     return found
 
 
-def _blocks(graph: WorkflowGraph, endpoint: Any) -> tuple[str, ...]:
-    """The blocks that the node or the construct of ``endpoint`` is made in, as
-    `in_two_branches` reads them; none for a port of the workflow itself."""
-    scope: str | None = None
-    if isinstance(endpoint, ControlPortInstance):
-        scope = graph.control_nodes[endpoint.control_node_id].parent_scope_id
-    elif not isinstance(endpoint, str):
-        records = graph.actors.values()
-        node = endpoint.actor_instance
-        scope = next((record.scope_id for record in records if record.instance is node), None)
-    blocks: list[str] = []
+class _Ends:
+    """The ends of the connections of a graph as `_connection_rules` reads them,
+    each node's ports read once."""
+
+    def __init__(self, graph: WorkflowGraph) -> None:
+        self.graph = graph
+        self.scopes = {id(record.instance): record.scope_id for record in graph.actors.values()}
+        self._ports: dict[int, list[_connection_rules.PortOf]] = {}
+        self._own = [
+            {
+                name: (read(declared, names=names), graph.port_exts.get((side, name), ""))
+                for name, declared, names in _boundary(graph.definition, ports)
+            }
+            for side, ports in (("in", graph.input_names), ("out", graph.output_names))
+        ]
+
+    def of(self, endpoint: Any, giving: bool) -> _connection_rules.End:
+        """One end: the source where ``giving``, else the target."""
+        graph = self.graph
+        if isinstance(endpoint, str):
+            return _connection_rules.end_of_workflow(endpoint, giving, *self._own)
+        if isinstance(endpoint, ControlPortInstance):
+            record = graph.control_nodes[endpoint.control_node_id]
+            name = endpoint.port_name
+            text = _endpoint_text(endpoint, graph.control_local_names)
+            return _connection_rules.end_of_control(
+                text,
+                text.removesuffix(f".{name}"),
+                name,
+                record.kind,
+                _blocks(graph, record.parent_scope_id),
+            )
+        instance, port = endpoint.actor_instance, endpoint.port_descriptor
+        meta = node_definition(instance)
+        if id(meta) not in self._ports:
+            self._ports[id(meta)] = _ports_of(meta)
+        return _connection_rules.end_of_node(
+            getattr(instance, "_wfpy_instance_name", "") or "?",
+            port.attr_name or port.name or "",
+            giving,
+            self._ports[id(meta)],
+            _blocks(graph, self.scopes.get(id(instance))),
+        )
+
+
+def _ports_of(meta: Any) -> list[_connection_rules.PortOf]:
+    """The ports of a node made of ``meta``, a nested workflow's or a class's;
+    none of anything else."""
+    if isinstance(meta, WorkflowDef):
+        # Its port is the one of its name, on either side.
+        exts = declared_port_exts(meta)
+        return [
+            _connection_rules.PortOf(
+                name, side, read(declared, names=names), ext=exts.get((side, name), "")
+            )
+            for side, ports in (("in", meta.input_names), ("out", meta.output_names))
+            for name, declared, names in _boundary(meta, ports)
+        ]
+    if not isinstance(meta, TaskMeta):
+        return []
+    return [
+        _connection_rules.PortOf(
+            attr,
+            pd.direction,
+            read(pd.port_type, names=names_where(_writer_of(meta.cls, attr))),
+            pd.name or attr,
+            pd.either_side,
+            pd.ext,
+        )
+        for attr, pd in meta.ports.items()
+        if attr == (pd.attr_name or attr)  # not again by another attribute
+    ]
+
+
+def _boundary(
+    definition: WorkflowDef | None, ports: dict[str, Any]
+) -> Iterable[tuple[str, Any, Names]]:
+    """Each of ``ports``, the inputs or the outputs of the workflow
+    ``definition``, with its type and with what the names of a type written as
+    text stand for, where it is declared."""
+    made = definition.builder_fn or definition.cls if definition is not None else None
+    declared = definition.ports if definition is not None else {}
+    attrs = {pd.name or attr: attr for attr, pd in declared.items()}
+    for name, port_type in (ports or {}).items():
+        by = _writer_of(made, attrs[name]) if name in attrs else made
+        yield name, port_type, names_where(by)
+
+
+def _writer_of(cls: Any, attr: str) -> Any:
+    """The class whose body declares port ``attr`` of ``cls``: its ``Ports``, or
+    the one that inherits it from."""
+    classes = getattr(getattr(cls, "Ports", None), "__mro__", ())
+    return next((klass for klass in classes if attr in vars(klass)), cls)
+
+
+def _blocks(graph: WorkflowGraph, scope: str | None) -> tuple[str, ...]:
+    """``scope`` and those it is in, the workflow's own first: each construct's
+    by the construct's id and its branch, as `in_two_branches` reads them."""
+    chain: list[str] = []
     while scope is not None and (held := graph.scopes.get(scope)) is not None:
-        if held.control_node_id is not None:
-            blocks.insert(0, f"{held.control_node_id}:{held.kind}")
+        chain.insert(0, f"{held.control_node_id}:{held.kind}" if held.control_node_id else scope)
         scope = held.parent_id
-    return tuple(blocks)
+    return tuple(chain)
 
 
-def refuse_second_producer(graph: WorkflowGraph) -> None:
-    """Refuse a workflow whose body connects two producers into one port, in
-    the words of the first such ``connect()``. Called once the builder has
-    returned, as `warn_wiring_mistakes` is, for the names it says."""
-    for conn, message in second_producers(graph):
-        raise SecondProducer(message, graph, conn)
+def refuse_connections(graph: WorkflowGraph) -> None:
+    """Refuse a workflow whose body makes a connection a rule forbids, in the
+    words of the first (`refused_connections`). Called once the builder has
+    returned, when the nodes have the names the workflow's locals give them."""
+    for refused in refused_connections(graph):
+        raise ConnectionRefused(refused.message, graph, refused.connection, refused.code)
 
 
 @dataclasses.dataclass
@@ -350,8 +420,8 @@ class Connection:
     scope_id: str = "scope:root"
     source: dict[str, Any] | None = None
     # For a `connect()` written in a helper the workflow's body calls, the
-    # line of that call in the body, which the warnings name
-    # (`warn_wiring_mistakes`): the helper's own line is the same for each call.
+    # line of that call in the body, which a refusal names
+    # (`refused_connections`): the helper's own line is the same for each call.
     called_at: dict[str, Any] | None = None
 
 
@@ -422,6 +492,9 @@ class WorkflowGraph:
     def __init__(self, name: str = "") -> None:
         self.name = name
         self.factory_name: str | None = None
+        # The workflow this is the graph of, where a run builds it: the types
+        # of its ports are read where it is written (`_boundary`).
+        self.definition: WorkflowDef | None = None
         # The workflow function a factory built, for the factory's signature.
         self.factory_builder: Any = None
         self.factory_parameters: list[dict[str, Any]] = []
@@ -443,8 +516,8 @@ class WorkflowGraph:
         self.actors: dict[str, ActorRecord] = {}
         self.connections: list[Connection] = []
         # Each `connect()` of two ports already joined, with the connection
-        # that joined them first (`add_connection`): said once the builder
-        # has returned (`warn_wiring_mistakes`), and never a second edge.
+        # that joined them first (`add_connection`): never a second edge, and
+        # refused once the builder has returned (`refused_connections`).
         self.duplicate_connections: list[tuple[Connection, Connection]] = []
         self.scopes: dict[str, ScopeRecord] = {}
         self.control_nodes: dict[str, ControlNodeRecord] = {}
@@ -843,7 +916,8 @@ class WorkflowGraph:
         already. An edge is its pair of ports (its queue's id, its edge id,
         the journal's and the checkpoint's keys are made of them): a second
         `connect()` of the same pair is the same edge said twice, kept as
-        one, and recorded to be said (`warn_wiring_mistakes`)."""
+        one, and recorded, since it refuses the workflow
+        (`refused_connections`)."""
         key = (_endpoint_key(connection.from_port), _endpoint_key(connection.to_port))
         for existing in self.connections:
             if (_endpoint_key(existing.from_port), _endpoint_key(existing.to_port)) == key:
@@ -1351,7 +1425,7 @@ class TwoSources(ValueError):
 
 def _construct_fed(conn: Connection) -> str | None:
     """The `if_` or the `loop` that reads what ``conn`` sends, by its ``cond``
-    or its ``iter``; none for its ``out``, which a body may send to."""
+    or its ``iter``; none for its ``out``, which takes nothing."""
     into = conn.to_port
     if isinstance(into, ControlPortInstance) and into.port_name in ("cond", "iter"):
         return into.control_node_id
@@ -1389,7 +1463,7 @@ def two_sources(graph: WorkflowGraph) -> list[tuple[ControlNodeRecord, Connectio
 def refuse_two_sources(graph: WorkflowGraph) -> None:
     """Refuse a workflow with an `if_` or a `loop` that has two sources
     (`two_sources`). Called once the builder has returned, as
-    `warn_wiring_mistakes` is, for the names it says."""
+    `warn_unfed_constructs` is, for the names it says."""
     for conn in graph.connections:
         record = graph.control_nodes.get(_construct_fed(conn) or "")
         if record is not None and record.fed_at is None:

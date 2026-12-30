@@ -451,7 +451,7 @@ class Flow:
         Clip = Port[File](ext=".gif")
         Result = Port[File](ext=".mp4")
 
-    connections = [("Image", "Image"), ("Clip", "Result")]
+    connections = []
 """,
     )
     lines = path.read_text(encoding="utf-8").splitlines()

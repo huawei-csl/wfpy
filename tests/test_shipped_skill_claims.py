@@ -1181,7 +1181,7 @@ class TestWiring:
         assert lines[int(second) - 1].strip() == "connect(b.Out, port)"
         assert not (tmp_path / "out").exists()
 
-    def test_the_same_connection_written_twice_is_one_and_is_warned_of(self, tmp_path):
+    def test_the_same_connection_written_twice_is_refused(self, tmp_path):
         @workflow(inputs={"A": str}, outputs={"Out": str})
         def wf() -> None:
             a, t = Upper(tag="a"), Upper(tag="t")
@@ -1190,17 +1190,74 @@ class TestWiring:
             connect(a.Out, t.In)
             connect(t.Out, "Out")
 
-        with pytest.warns(UserWarning) as warned:
-            result = run(wf, {"A": "x"}, out_dir=tmp_path, run_id="twice")
-        assert result == {"Out": ["t:\"a:'x'\""]}
-        assert leftovers(tmp_path, "twice") == []
-        [said] = [w for w in warned if "a second time" in str(w.message)]
-        assert str(said.message).startswith(
-            "t.In: a.Out is connected into this port a second time;"
-        )
+        with pytest.raises(ValueError, match="^a.Out is already connected to t.In") as refused:
+            run(wf, {"A": "x"}, out_dir=tmp_path / "out")
+        [first, second] = re.findall(r"See lines (\d+) and (\d+) of ", str(refused.value))[0]
         lines = Path(__file__).read_text().splitlines()
-        written = "            connect(a.Out, t.In)"
-        assert lines[said.lineno - 1] == lines[said.lineno - 2] == written
+        for line in (first, second):
+            assert lines[int(line) - 1].strip() == "connect(a.Out, t.In)"
+        assert not (tmp_path / "out").exists()
+
+    @pytest.mark.parametrize(
+        ("source", "target", "said"),
+        [
+            ("b.Whole", "a.OutWhole", "The two ends are the wrong way round: "),
+            ("a.Either", "b.Text", None),
+            ("a.OutText", "b.Either", None),
+            ('"Kernal"', "a.Text", 'See line {} of wf.py. It has "Kernel".'),
+            ("a.OutText", "b.Whole", "it gives str, and b.Whole takes int"),
+            ("a.OutTexts", "b.Wholes", "it gives list[str], and b.Wholes takes list[int]"),
+            ("a.OutFlag", "b.Whole", "it gives bool, and b.Whole takes int"),
+            ("a.OutWhole", "b.Real", None),
+            ("a.OutPage", "b.Where", None),
+            ("a.OutWhere", "b.Page", None),
+            ("a.OutPage", "b.Text", None),
+            ("a.OutWhere", "b.Text", None),
+            ("a.OutText", "b.Page", "declare a.OutText as a File too"),
+            ("a.OutText", "b.Anything", None),
+            ("a.OutPng", "b.Json", "b.Json takes files whose name ends in .json"),
+            ("a.OutReport", "b.Json", None),
+            ("a.OutJson", "b.Report", "b.Report takes files whose name ends in .report.json"),
+            ("a.OutPng", "b.Page", None),
+            ("yes.OutText", "no.Text", "different if_ branches or loops"),
+            ("one.OutText", "two.Text", "different if_ branches or loops"),
+        ],
+    )
+    def test_a_connection_joins_two_ports_that_go_together(self, tmp_path, source, target, said):
+        kinds = {
+            **{"Text": "str", "Texts": "list[str]", "Wholes": "list[int]", "Whole": "int"},
+            **{"Real": "float", "Flag": "bool", "Page": "File", "Where": "Path"},
+            **{"Anything": "object", "Png": 'File(ext=".png")', "Json": 'File(ext=".json")'},
+            "Report": 'File(ext=".report.json")',
+        }
+        ports = "".join(
+            f"        {name} = Port[{kind}](direction='in')\n"
+            f"        Out{name} = Port[{kind}](direction='out')\n"
+            for name, kind in kinds.items()
+        )
+        path = tmp_path / "wf.py"
+        path.write_text(
+            "from pathlib import Path\n"
+            "from wfpy import File, Port, connect, if_, loop, task, workflow\n\n\n"
+            f"@task\nclass Any:\n    class Ports:\n{ports}"
+            "        Either = Port[str](direction='inout')\n\n\n"
+            "@workflow(inputs={'Kernel': str})\ndef wf():\n"
+            "    a, b, i, x, y = Any(), Any(), if_(True), loop([1]), loop([2])\n"
+            "    with i.then:\n        yes = Any()\n    with i.else_:\n        no = Any()\n"
+            "    with x:\n        one = Any()\n    with y:\n        two = Any()\n"
+            f"    connect({source}, {target})\n",
+            encoding="utf-8",
+        )
+        module = _load_module(str(path))
+        if said is None:
+            _build_workflow_graph(module.wf._wfpy_workflow)
+            return
+        with pytest.raises(ValueError) as refused:
+            run(module.wf, out_dir=tmp_path / "out")
+        line = len(path.read_text(encoding="utf-8").splitlines())
+        assert said.format(line) in str(refused.value)
+        assert f"See line {line} of wf.py." in str(refused.value)
+        assert not (tmp_path / "out").exists()
 
     def test_a_viewer_with_two_input_ports_shows_what_comes_on_either(self, tmp_path):
         from wfpy import viewer
