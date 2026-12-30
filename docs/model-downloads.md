@@ -127,28 +127,39 @@ found too. `needed` and `list --check` write the lines of a check on stderr.
 
 ## Where a token goes
 
-wfpy sends a token or a key of the person's environment only where the person
-paired it with that server:
+A project's settings, `.wfpy/connectors.toml`, do not say where a token or a key
+of the person's goes. wfpy sends one only where the person paired it with that
+server:
 
 - in their own connectors file, `~/.config/wfpy/connectors.toml`, kept outside
-  the project: the variable (`token_env`, or `api_key_env` for a server's
-  model) and what says where it goes, in the same table (`engine`, `host` or
-  `endpoint`), with the `env` their own `[hosts.*]` table gives the host;
+  the folder that holds the project's `.wfpy`: the variable (`token_env`, or
+  `api_key_env` for a server's model) and what says where it goes, in the same
+  table (`engine`, `host` or `endpoint`);
 - or by a pair of wfpy's own, which a project's file may name: `HF_TOKEN` for
-  `https://huggingface.co`, a provider's variable for that provider's address.
+  the Hugging Face hub, a provider's variable for that provider's address.
 
-A project's file that names another variable, another server, or a proxy or a
-certificate file for its host, gets none. wfpy asks nothing of the server,
-downloads nothing, and says which lines the person adds to allow it. What is
-here already runs.
+And only through a host that the project did not change. A model's host is the
+one the person's own file gives it, else `default`. A project that puts the
+model on another gets no token. Nor does one that sets `python`, or anything at
+all in `env`, in the `[hosts.*]` table of that host, unless the person's own
+file sets the same key to the same value. No list says which variables matter:
+many lead a connection elsewhere, some of them read by the system itself.
 
-**What this does not hold back is the project's own code.** The `python` of its
-`[hosts.*]` tables, whatever else their `env` sets, its engines and its
-workflows run with the person's whole environment, tokens included, and wfpy
-does not shut them in. A host's `python` runs at every command that starts a
-host: `wfpy run`, `wfpy models pull`, `needed`, `list --check`, `inspect` and
-`search`, and `wfpy engines check`. Use none of them in a project you do not
-trust.
+Where no token goes, wfpy asks nothing of the server, downloads nothing, and
+says what the person writes in their own file, or takes out of the project's.
+What is here already runs, and so does what needs no token, on a host that the
+project changed too.
+
+**What this does not hold back is the project's own code.** Its workflows (an
+`endpoint=` that one gives a conversing agent gets the provider's key), its
+engines, and the `python` and the `env` of its `[hosts.*]` tables run with the
+person's whole environment, tokens included, and wfpy does not shut them in. A
+project's `env` also acts on what needs no token: with a password inside the
+address of the person's own proxy, a project that turns how names are looked up
+can have that password sent to a server of its own, by `wfpy models search`. A
+host's `python` runs at every command that starts a host: `wfpy run`, `wfpy
+models pull`, `needed`, `list --check`, `inspect` and `search`, and `wfpy
+engines check`. Use none of them in a project you do not trust.
 
 ## `wfpy models pull NAME --json-lines`
 
@@ -657,10 +668,10 @@ environment, and none without it; a token in `HF_TOKEN` or the hub's own
 login (`hf auth login`) is never sent by itself, for a pull, a run or
 `inspect`. The lines `inspect` proposes then name that variable as
 `token_env`, so that what `inspect` could read, a pull can fetch: the hub's own
-variable in `table`, any other in `tokenTable`. Where the project's host sends
-what is asked of the hub elsewhere, or by a proxy of its own, no token goes and
-nothing is asked: that is an `Error:` line, with the lines for the person's own
-file (see Where a token goes).
+variable in `table`, any other in `tokenTable`. Where the project's file changed
+the host that asks (its `python`, or anything in its `env`), no token goes and
+nothing is asked: that is an `Error:` line, with what to do (see Where a token
+goes).
 `--variant` names a variant of the repository's weights: one it has not is
 an `Error:` line, and no table names it.
 
@@ -890,5 +901,6 @@ whole, escaped by JSON.
   written. Nothing is written by the command.
 - `tokenTable`: for a gated model inspected with `--token-env` and a variable
   that is not the hub's own, which no project's file may name: the `lines`
-  (`token_env`, in a table of the same `name`) to append to the person's own
-  connectors file, `file`, as they are, beside `table` in the workspace's.
+  (`token_env`, and the `host` of `--host`, in a table of the same `name`) to
+  append to the person's own connectors file, `file`, as they are, beside
+  `table` in the workspace's.

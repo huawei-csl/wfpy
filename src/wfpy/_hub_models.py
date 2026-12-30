@@ -155,15 +155,18 @@ def _table(
     return "\n".join(lines) + "\n"
 
 
-def _token_table(name: str, token_env: str) -> dict[str, Any]:
+def _token_table(name: str, token_env: str, host: str) -> dict[str, Any]:
     """The lines for the person's own file that let wfpy send the hub the
-    token in ``token_env``, a variable that no project's file may name."""
+    token in ``token_env``, a variable that no project's file may name, and
+    the ``host`` asked here where it is not the default: another one may have
+    another address of the hub."""
     from wfpy import connectors
 
+    on = f"host = {json.dumps(host)}\n" if host != "default" else ""
     return {
         "name": name,
         "file": str(connectors.user_file()),
-        "lines": f'[models.{name}]\ntoken_env = "{token_env}"\n',
+        "lines": f'[models.{name}]\ntoken_env = "{token_env}"\n{on}',
     }
 
 
@@ -736,7 +739,7 @@ def inspect(
             "pull": ["wfpy", "models", "pull", name],
         }
         if reply.get("gated") and own:
-            result["tokenTable"] = _token_table(name, own)
+            result["tokenTable"] = _token_table(name, own, spec.name)
     said: dict[str, Any] = _said_sizes(result)
     return said
 

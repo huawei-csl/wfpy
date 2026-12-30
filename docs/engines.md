@@ -505,9 +505,10 @@ For any other server or variable, the person writes two lines in the model's
 table of their own connectors file, `~/.config/wfpy/connectors.toml`:
 `token_env`, the variable that holds their token, and `engine`, your engine's
 name. For an engine that belongs to a project alone they name its folder there
-too. wfpy sends no token by a proxy, or with a certificate, that a project's file
-sets. Where it sends none, it says so, and which lines the person adds to allow
-it.
+too. wfpy sends no token through a host that a project's file changed: another
+`python`, or anything in its `env`. So leave both out of your project's
+`[hosts.*]` tables, and say in its README what the person writes in their own.
+Where wfpy sends no token, it says so, and what to do.
 
 This is about what wfpy sends. Your `engine.py` runs with the person's whole
 environment, their tokens included, and wfpy does not shut it in. So does the

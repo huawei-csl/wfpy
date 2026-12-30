@@ -2598,8 +2598,9 @@ class TestGenerationModels:
 
         _image(tmp_path, "org/vega", 9, gated=True)
         workspace = _workspace(
-            tmp_path, stub_python, HF_TOKEN="hf_stand_in", WFPY_STUB_TOKEN="hf_stand_in"
-        )
+            tmp_path, stub_python, persons=monkeypatch,
+            HF_TOKEN="hf_stand_in", WFPY_STUB_TOKEN="hf_stand_in",
+        )  # fmt: skip
         _, found, _ = _hub(
             monkeypatch, capsys, "inspect", "org/vega", "--workspace", workspace, "--json"
         )
@@ -2839,7 +2840,7 @@ class TestGenerationModels:
 
         _image(tmp_path, "org/vega", 9, gated=True)
         tokens = {"WFPY_STUB_TOKEN": "t", "MY_TOKEN": "t", "HF_TOKEN": "t"}
-        workspace = _workspace(tmp_path, stub_python, **tokens)
+        workspace = _workspace(tmp_path, stub_python, persons=monkeypatch, **tokens)
         for name in ("MY_TOKEN", "HF_TOKEN"):
             _, found, _ = _hub(
                 monkeypatch, capsys, "inspect", "org/vega", "--token-env", name,

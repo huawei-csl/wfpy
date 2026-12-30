@@ -2290,6 +2290,47 @@ def test_a_key_goes_only_where_the_person_paired_it(
     assert [post["headers"]["authorization"] for post in target.posts()] == [f"Bearer {KEY}"]
 
 
+def test_a_key_of_the_persons_file_goes_in_a_home_that_is_a_repository(
+    tmp_path: Path, stand_ins: Callable[..., StandIn], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A ``.git`` in the home folder, and no project's settings: the file
+    under it that names both is the person's."""
+    server = stand_ins("openai")
+    home = tmp_path / "home"
+    (home / ".git").mkdir(parents=True)
+    (home / "work").mkdir()
+    own = home / ".config" / "wfpy" / "connectors.toml"
+    own.parent.mkdir(parents=True)
+    own.write_text(
+        f'[models.m]\nengine = "http"\nmodel = "{server.model}"\n'
+        f'endpoint = "{server.endpoint}"\napi_key_env = "{KEY_ENV}"\n'
+    )
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(home / ".config"))
+    assert media.check_served("m", str(home / "work")) == ("served", True, "")
+    (home / ".wfpy").mkdir()
+    with pytest.raises(ValueError, match="are inside this project, which could have written them"):
+        media.check_served("m", str(home / "work"))
+
+
+@pytest.mark.parametrize(
+    ("endpoint", "said"),
+    [
+        ("https://[::1]@api.openai.com/v1", "'https://api.openai.com/v1' holds a user name or a"),
+        ("https://[x", "is not an http:// or https:// URL with a host"),
+    ],
+)
+def test_an_endpoint_no_parser_reads_is_refused_in_wfpys_words(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, endpoint: str, said: str
+) -> None:
+    from wfpy import connectors
+
+    table = {"engine": "http", "api_key_env": KEY_ENV, "endpoint": endpoint}
+    source = _two_files(tmp_path, monkeypatch, {}, table)
+    with pytest.raises(connectors.SettingRefused, match=said):
+        connectors.load_models(source)
+
+
 def test_a_projects_file_names_a_providers_own_variable_for_its_own_server_alone(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

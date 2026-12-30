@@ -356,14 +356,19 @@ def said_endpoint(endpoint: str) -> str:
 
 def endpoint_fault(endpoint: str) -> str | None:
     """Why ``endpoint`` is no base URL of an image server, or None."""
-    parsed = urllib.parse.urlsplit(endpoint)
-    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+    named = (
+        "holds a user name or a password, which would be written wherever the endpoint "
+        "is: name the variable of the key with api_key_env in a [models.*] table"
+    )
+    try:
+        parsed = urllib.parse.urlsplit(endpoint)
+        hostname = parsed.hostname
+    except ValueError:  # brackets round what is no address, before an @ or as the host
+        return named if "@" in endpoint else "is not an http:// or https:// URL with a host"
+    if parsed.scheme not in ("http", "https") or not hostname:
         return "is not an http:// or https:// URL with a host"
     if parsed.username is not None or parsed.password is not None:
-        return (
-            "holds a user name or a password, which would be written wherever the endpoint "
-            "is: name the variable of the key with api_key_env in a [models.*] table"
-        )
+        return named
     if parsed.query or parsed.fragment:
         return "has a query or a fragment: an endpoint is a base URL, such as http://host:8080/v1"
     try:

@@ -391,11 +391,18 @@ def test_a_refused_setting_of_the_connectors_file_is_one_line(tmp_path: Path) ->
     ("tables", "said"),
     [
         (
-            '[hosts.default]\nenv = { HF_ENDPOINT = "" }\n[models.ok]\nmodel = "org/m"\n',
+            '[hosts.default]\nenv = { RES_OPTIONS = "ndots:9" }\n'
+            '[models.ok]\nmodel = "org/m"\ntoken_env = "HF_TOKEN"\n',
             [
-                "Error: the host 'default' has no address for Hugging Face: HF_ENDPOINT is empty.",
-                "  Give it a whole address, or remove it, in the table [hosts.default] of {file}:",
-                '    HF_ENDPOINT = "https://huggingface.co"',
+                "    The model 'ok' was not downloaded, to keep your token safe. This project "
+                "changes the host 'default' (RES_OPTIONS), and your token is not sent through a "
+                "host that a project changed. Only your own settings may say where your token "
+                "(HF_TOKEN) goes.",
+                "    Take RES_OPTIONS out of the table [hosts.default] of this project's settings, "
+                "{file}.",
+                "    If you want it, set it instead in the table [hosts.default] of your own "
+                "settings, {own}, with any path in full: there it holds for every project.",
+                "  Then start the run again.",
             ],
         ),
         (
@@ -412,7 +419,7 @@ def test_a_refused_setting_of_the_connectors_file_is_one_line(tmp_path: Path) ->
             ],
         ),
     ],
-    ids=["an address of the hub that is none", "a token the person did not pair"],
+    ids=["a host the project changed", "a token the person did not pair"],
 )
 def test_where_a_secret_may_not_go_is_said_with_no_traceback(
     tmp_path: Path, tables: str, said: list[str]
@@ -444,7 +451,7 @@ def test_where_a_secret_may_not_go_is_said_with_no_traceback(
     assert "Traceback" not in done.stderr and "a-made-up-secret" not in done.stdout + done.stderr
     lines = [line.format(file=file, own=own) for line in said]
     assert done.stderr.splitlines()[-len(lines) :] == lines, done.stderr
-    assert (project / "out").exists() is lines[0].startswith("Error: the host ")
+    assert not (project / "out").exists()
 
 
 _FAILS = """

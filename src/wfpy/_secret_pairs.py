@@ -1,24 +1,30 @@
 """Where wfpy sends a secret of the person's environment (docs/proposals/
 generation-agents.md, Trust and safety).
 
-One rule, for every transport: **a secret goes only where the person paired
-it.** A pair is a variable of their environment and a destination. It is one
-of wfpy's own (``Secret.paired``: the Hugging Face hub's variables with the
-hub, a provider's with that provider's server), or the person's: what their
-own connectors file, outside the project, says for the table, with the
-destination that file and their shell give it, the project's file not read
-(``connectors.UsersFile``). A project's file names a variable only inside one
-of wfpy's own pairs, and changes neither half of a pair of the person's.
+One rule: **a secret goes only where the person paired it, and only through a
+host the project did not change.** A pair is a variable of their environment
+and a destination. It is one of wfpy's own (``Secret.paired``: the Hugging
+Face hub's variables with the hub, a provider's with that provider's server),
+or the person's: what their own connectors file, outside the project, says for
+the table, with the destination that file and their shell give it, the
+project's file not read (``connectors.UsersFile``). A project's file names a
+variable only inside one of wfpy's own pairs, and changes neither half of a
+pair of the person's.
 
-The route is part of the destination: a variable of a host's environment that
-says where its connections go, or whom they trust (``connectors.ROUTE``). No
-secret goes by a host whose route the project's file changed.
+The host is part of the pair (`_host_turns`): the one the person's own file
+gives the table, else ``default``. And a host carries a secret only as their
+own settings make it: a project that gives it another ``python``, or any
+variable of its ``env``, changed it (``UsersFile.changed``), whatever the
+variable is. A list of those that lead a connection elsewhere can never be
+whole.
 
 Each sender says what it is about to send, a `Secret` (`token`, `question`,
-`key`), and asks `held_back` before any request; a new sender does the same.
-What this does not hold is a project's own code (its workflows, the engines
-it brings, a host's ``python`` and the rest of its ``env``), which runs with
-the person's environment: a project not trusted is not run.
+`key`), with the host and the address it will use, and asks `held_back` before
+any request; a new sender does the same. The rule is on what the settings
+files say. What it does not hold is a project's own code (its workflows, with
+the ``endpoint=`` of a conversing agent; the engines it brings; the ``python``
+and the ``env`` of a host it changed, which still runs what needs no secret),
+which has the person's environment: a project not trusted is not run.
 """
 
 from __future__ import annotations
@@ -28,13 +34,13 @@ import json
 import os
 import re
 import shlex
+import urllib.parse
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from wfpy.connectors import LoraTable, ModelTable, UsersFile
 
-#: A line of the person's own file: the kind of table, its name, and the line
-#: (of a host, one of its ``env``).
+#: A line of the person's own file: the kind of table, its name, and the line.
 _Line = tuple[str, str, str]
 
 _COUNTS = {2: "two", 3: "three", 4: "four", 5: "five", 6: "six", 7: "seven", 8: "eight"}
@@ -44,12 +50,13 @@ _BARE_KEY = re.compile(r"[A-Za-z0-9_-]+")
 @dataclasses.dataclass(frozen=True)
 class Turn:
     """One part of a pair that is not the person's word: who said it, in a
-    sentence, and what makes it theirs, lines of their own file or, where no
-    line does, a command."""
+    sentence, and what makes it theirs: lines of their own file, a command,
+    or, where neither does, what to do (``fix``, a line each)."""
 
     why: str
     lines: tuple[_Line, ...] = ()
     command: str | None = None
+    fix: tuple[str, ...] = ()
 
 
 @dataclasses.dataclass(frozen=True)
@@ -67,6 +74,8 @@ class Secret:
     #: Who names the variable, where it is neither ``paired`` nor ``named``.
     unnamed: Turn
     word: str = "token"
+    #: The person's own address of the hub, where it is none.
+    nowhere: Turn | None = None
 
 
 class HeldBack:
@@ -74,27 +83,34 @@ class HeldBack:
     it holds a value of the person's environment."""
 
     def __init__(self, secret: Secret, turns: list[Turn]) -> None:
-        self.word = secret.word
-        lines = [line for turn in turns for line in turn.lines]
+        self.word, users = secret.word, secret.users
         why = [turn.why for turn in turns if turn.why]
-        why.append(
-            f"Only your own settings may say where your {secret.word} ({secret.variable}) goes."
-        )
-        hosts = [f"'{shown(name)}'" for kind, name, _ in lines if kind == "hosts"]
-        if hosts:
+        if turns:
             why.append(
-                f"What they say of the host {hosts[0]} counts for every project that uses it."
+                f"Only your own settings may say where your {secret.word} ({secret.variable}) goes."
             )
+        self.safe = f", to keep your {self.word} safe" if turns else ""
+        if secret.nowhere:
+            turns = [*turns, secret.nowhere]
+            why.append(secret.nowhere.why)
         self.why = " ".join(why)
-        self.fix = _own_lines(secret.users, lines)
         self.command = next((turn.command for turn in turns if turn.command), None)
-        if self.command and not secret.users.inside:
+        if not users.counts:
+            self.fix = [
+                f"Your own settings, {_file(users)}, are inside this project, which could have "
+                "written them, so they do not count. Keep them outside every project: the "
+                "variable XDG_CONFIG_HOME names the folder that holds wfpy/connectors.toml."
+            ]
+            return
+        self.fix = [line for turn in turns for line in turn.fix]
+        self.fix += _own_lines(users, [line for turn in turns for line in turn.lines])
+        if self.command:
             self.fix += ["If you trust this, name the host yourself:", f"  {self.command}"]
 
     def lines(self, lead: str) -> list[str]:
         """``lead``, which says who and what was not done, with the reason
         after it, then what to do, a line each."""
-        return [f"{lead}, to keep your {self.word} safe. {self.why}", *self.fix]
+        return [f"{lead}{self.safe}. {self.why}", *self.fix]
 
     def told(self, lead: str) -> Exception:
         """The same as a refusal (``connectors.Told``)."""
@@ -112,7 +128,7 @@ def held_back(secret: Secret | None) -> HeldBack | None:
     turns = list(secret.turns)
     if not (secret.paired or secret.named):
         turns.insert(0, secret.unnamed)
-    return HeldBack(secret, turns) if turns else None
+    return HeldBack(secret, turns) if turns or secret.nowhere else None
 
 
 # ── What each sender sends ────────────────────────────────────────────────
@@ -137,7 +153,7 @@ def token(
         return None
     kind = "loras" if isinstance(table, connectors.LoraTable) else "models"
     own, engine = users.table(kind, table.name), getattr(table, "runs_on", None)
-    turns = _turned(users, host)
+    turns, nowhere = [], None
     if engine is not None:
         origin = engine.data["token_origin"]
         to = shown(origin) if origin else "a server that the engine chooses"
@@ -147,6 +163,7 @@ def token(
             turns += _engine_turns(users, table, engine, own, to)
     else:
         to, paired = _hub_said(users, host), variable in connectors.HUB_TOKENS
+        nowhere = _nowhere(users, host)
         if not paired and own.get("engine", connectors.DEFAULT_ENGINE) != connectors.DEFAULT_ENGINE:
             line = f'engine = "{connectors.DEFAULT_ENGINE}"'
             turns.append(Turn(
@@ -154,17 +171,22 @@ def token(
                 "own settings get it from another server.",
                 ((kind, table.name, line),),
             ))  # fmt: skip
-        if not chosen:
-            turns += _host_turns(users, host, table, within)
     unnamed = _names(table.token_env_file, variable, to, (kind, table.name, "token_env"))
+    if not chosen:
+        # A table that names a variable of the person's own is theirs, or is
+        # once the line that says so is written.
+        theirs = bool(own) or not paired
+        turns += _host_turns(users, host, table, within, theirs, paired, to, unnamed)
+    turns += _changed(users, host, "token")
     named = own.get("token_env") == variable
-    return Secret(users, variable, paired, named, tuple(turns), unnamed)
+    return Secret(users, variable, paired, named, tuple(turns), unnamed, nowhere=nowhere)
 
 
 def question(variable: str, host: Any, users: UsersFile) -> Secret:
     """The token a command's ``--token-env`` names, for a question to the hub:
     the command line is the person's word, on the variable and on the host."""
-    return Secret(users, variable, False, True, tuple(_turned(users, host)), Turn(""))
+    turns, nowhere = _changed(users, host, "token"), _nowhere(users, host)
+    return Secret(users, variable, False, True, tuple(turns), Turn(""), nowhere=nowhere)
 
 
 def key(table: ModelTable, endpoint: str, provider: bool, by: str | None = None) -> Secret | None:
@@ -210,66 +232,105 @@ def _hub_said(users: UsersFile, host: Any) -> str:
     the person's own file gives, and of the environment only its variable."""
     from wfpy import connectors
 
-    for name, value in users.turned(host.name, host.env):
-        if name.upper() == "HF_ENDPOINT":
-            return shown(value)
-    own = users.env(host.name).get("HF_ENDPOINT")
-    if own is None and "HF_ENDPOINT" in os.environ:
+    given = dict(host.env).get("HF_ENDPOINT")
+    if given is None and "HF_ENDPOINT" in os.environ:
         return "the address in your variable HF_ENDPOINT"
-    return shown(own or connectors.HUB)
+    return shown((given or connectors.HUB).rstrip("/"))
 
 
-def _turned(users: UsersFile, host: Any) -> list[Turn]:
-    """The turn of a host's route (``connectors.ROUTE``) the project made."""
+def _nowhere(users: UsersFile, host: Any) -> Turn | None:
+    """The turn of a hub's address of the person's own that is none, which the
+    hub's library would fail on in words of its own. Asked only of a host
+    that is about to carry a secret."""
     from wfpy import connectors
 
-    turned = users.turned(host.name, host.env)
-    if not turned:
+    address = users.hub(host.name)
+    try:
+        at = urllib.parse.urlsplit(address)
+        whole = at.scheme in ("http", "https") and bool(at.hostname)
+    except ValueError:
+        whole = False
+    if whole:
+        return None
+    fix = [
+        f"Give your variable HF_ENDPOINT a whole address, such as {connectors.HUB}, or unset it."
+    ]
+    if "HF_ENDPOINT" in users.env(host.name):
+        table = head("hosts", host.name)
+        fix = [f"Give it a whole address, or remove it, in the table {table} of {_file(users)}:",
+               f'  HF_ENDPOINT = "{connectors.HUB}"']  # fmt: skip
+    return Turn(
+        f"The host '{shown(host.name)}' has no address for Hugging Face: HF_ENDPOINT is "
+        + ("not a web address." if address.strip(" ") else "empty."),
+        fix=tuple(fix),
+    )
+
+
+def _changed(users: UsersFile, host: Any, word: str) -> list[Turn]:
+    """The turn of a host the project changed: the names of what it sets, and
+    no value. What the person wants of them is theirs to write."""
+    names = [shown(name) for name in users.changed(host)]
+    if not names:
         return []
-    moved = [value for name, value in turned if name.upper() == "HF_ENDPOINT"]
-    route = [name for name, _ in turned if name.upper() != "HF_ENDPOINT"]
-    said, where = [], f"on the host '{shown(host.name)}'"
-    if moved:
-        another = users.hub(host.name) != connectors.HUB
-        said.append(
-            f"This project sends what is asked of Hugging Face {where} to {shown(moved[0])}"
-            + (", and your own settings give another address." if another else ".")
-        )
-    if route:
-        these = "It says" if len(route) == 1 else "They say"
-        named = " and ".join(filter(None, [", ".join(route[:-1]), route[-1]]))
-        said.append(
-            f"This project sets {named} {where}. {these} where a connection goes and who can "
-            "read it."
-        )
-    return [Turn(" ".join(said), tuple(("hosts", host.name, _env_line(*one)) for one in turned))]
+    said = " and ".join(filter(None, [", ".join(names[:-1]), names[-1]]))
+    them, there = ("it", "it holds") if len(names) == 1 else ("them", "they hold")
+    table = head("hosts", host.name)
+    file = f", {users.holder / '.wfpy' / 'connectors.toml'}" if users.holder else ""
+    return [Turn(
+        f"This project changes the host '{shown(host.name)}' ({said}), and your {word} is not "
+        "sent through a host that a project changed.",
+        fix=(f"Take {said} out of the table {table} of this project's settings{file}.",
+             f"If you want {them}, set {them} instead in the table {table} of your own settings, "
+             f"{_file(users)}, with any path in full: there {there} for every project."),
+    )]  # fmt: skip
 
 
 def _host_turns(
-    users: UsersFile, host: Any, table: ModelTable | LoraTable, within: ModelTable | None
+    users: UsersFile,
+    host: Any,
+    table: ModelTable | LoraTable,
+    within: ModelTable | None,
+    theirs: bool,
+    paired: bool,
+    to: str,
+    unnamed: Turn,
 ) -> list[Turn]:
-    """The turn of a host the project chose, where the person's settings give
-    the hub another address there than on the host those settings choose."""
+    """The turn of a host the person's own settings do not give the table: a
+    model goes by the one of their table of its name, else ``default``. A
+    LoRA has no host. One of theirs (``theirs``) goes by that of the model it
+    is loaded into, or, where their file has not that one, by the one host of
+    all their own models: where those have more than one, the project would
+    choose between them. Any other LoRA goes by ``default``, and so does one
+    whose variable wfpy itself pairs with the hub."""
     from wfpy import connectors
 
-    model, name = within if within is not None else table, shown(host.name)
-    if isinstance(model, connectors.LoraTable):
-        # `wfpy models pull --lora`: the hosts of the person's own models.
+    lora = isinstance(table, connectors.LoraTable)
+    model, name = within or table, shown(host.name)
+    own = {} if lora and within is None else users.table("models", model.name)
+    if lora and not own:
         default = connectors.DEFAULT_ENGINE
         ours = [t for t in users.tables("models").values() if t.get("engine", default) == default]
-        theirs = {str(one.get("host", "default")) for one in ours} or {"default"}
-        pull = ["wfpy", "models", "pull", "--lora", table.name, "--host", host.name]
-        turn = Turn(f"This project runs its models on the host '{name}'", (), shlex.join(pull))
+        of_theirs = {str(one.get("host", "default")) for one in ours} or {"default"}
+        hosts = {*(of_theirs if len(of_theirs) == 1 else ()), *(["default"] if paired else ())}
     else:
-        theirs = {str(users.table("models", model.name).get("host", "default"))}
-        turn = Turn(
-            f"This project runs the model '{shown(model.name)}' on the host '{name}'",
-            (("models", model.name, f"host = {_toml(host.name)}"),),
-        )
-    if all(users.hub(one) == users.hub(host.name) for one in theirs):
+        of_theirs = hosts = {str(own.get("host", "default"))}
+    if host.name in ({"default"} if lora and not theirs else hosts):
         return []
-    why = f"{turn.why}, where your own settings give Hugging Face another address."
-    return [dataclasses.replace(turn, why=why)]
+    said = "and your own settings do not"
+    if host.name in of_theirs - hosts:
+        said += f" say which of your hosts the LoRA '{shown(table.name)}' is for"
+    said += ". The token would go to"
+    if lora and within is None:
+        pull = ["wfpy", "models", "pull", "--lora", table.name, "--host", host.name]
+        why = f"This project runs its models on the host '{name}', {said} {to} from there."
+        return [Turn(why, command=shlex.join(pull))]
+    what = f"the model '{shown(model.name)}'"
+    lines = [] if host.name in hosts else [("models", model.name, f"host = {_toml(host.name)}")]
+    if lora:
+        what += f", with the LoRA '{shown(table.name)}',"
+        lines += [] if theirs else unnamed.lines
+    why = f"This project runs {what} on the host '{name}', {said} {to} from there."
+    return [Turn(why, tuple(lines))]
 
 
 def _engine_turns(
@@ -325,28 +386,18 @@ def shown(text: str) -> str:
     return _toml(said_endpoint(text) if "://" in text else text)[1:-1]
 
 
-#: In place of a value that may hold a user name and a password.
-_UNSHOWN = '"..."'
+def _file(users: UsersFile) -> str:
+    """The person's own file, as a message says it."""
+    from wfpy._generation_runtime import _home_path
 
-
-def _env_line(name: str, value: str) -> str:
-    """A variable's line of a host's ``env``, with the project's value."""
-    shown = _UNSHOWN if "@" in value else _toml(value)
-    return f"{name if _BARE_KEY.fullmatch(name) else _toml(name)} = {shown}"
+    return _home_path(users.path)
 
 
 def _own_lines(users: UsersFile, wanted: list[_Line]) -> list[str]:
     """What to write in the person's own file, a line each, by table."""
     from wfpy import connectors
-    from wfpy._generation_runtime import _home_path
 
-    file = _home_path(users.path)
-    if users.inside:
-        return [
-            f"Your own settings, {file}, are inside this project, which could have written them, "
-            "so they do not count. Keep them outside every project: the variable "
-            "XDG_CONFIG_HOME names the folder that holds wfpy/connectors.toml."
-        ]
+    file = _file(users)
     tables: dict[tuple[str, str], list[str]] = {}
     for kind, name, line in wanted:
         tables.setdefault((kind, name), []).append(line)
@@ -355,10 +406,6 @@ def _own_lines(users: UsersFile, wanted: list[_Line]) -> list[str]:
     for (kind, name), lines in tables.items():
         table = head(kind, name)
         there = connectors._read_kind(users.path, kind).get(name)
-        if kind == "hosts" and not (there and "env" in there):
-            lines = ["env = { " + ", ".join(lines) + " }"]
-        elif kind == "hosts":
-            table += ", in its env,"
         if there is None:
             new += [table, *lines]
             continue
@@ -368,11 +415,6 @@ def _own_lines(users: UsersFile, wanted: list[_Line]) -> list[str]:
     if new:
         fix.append(f"If you trust this, add these {_count(new)} lines to {file}:")
         fix += [f"  {line}" for line in new]
-    if any(_UNSHOWN in line for _, _, line in wanted):
-        fix.append(
-            f"In place of {_UNSHOWN}, write the value that this project's settings give it. It "
-            "may hold a password, so wfpy does not show it."
-        )
     return fix
 
 

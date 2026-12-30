@@ -1478,7 +1478,7 @@ What limits who runs what:
 - `download = true` stays the user's to give.
 - **A token of listed files goes only where the user paired it.** It is the one
   rule of every secret wfpy sends (`wfpy._secret_pairs`; generation-agents.md,
-  Trust and safety). Four things have to hold, and wfpy sends nothing and
+  Trust and safety). Five things have to hold, and wfpy sends nothing and
   downloads nothing where one does not:
   - the user's own file names the variable (`token_env`). A project's file can
     name any variable of the person's, and even an installed engine's server is
@@ -1486,24 +1486,29 @@ What limits who runs what:
     user's is the one sent;
   - the user's table of that model names the engine (`engine`), which is what
     says where the token goes: a project's table could name another;
-  - the project's file changes no route of the host (`connectors.ROUTE`): the
-    download obeys the proxy and the certificates of the host's `env`;
+  - the model runs on the host that the user's table gives it, else on
+    `default`: another of the user's own hosts can have another proxy;
+  - the project's file did not change that host: no other `python`, and no
+    variable of its `env` that the user's file does not set to the same value
+    (`UsersFile.changed`). The download is a process of that host and obeys its
+    whole environment;
   - the server (`token_origin`) is that of an engine the user has: one of an
     installed package, or one whose folder the user's file names. That folder is
     what the path points at when it is read, each link followed. A path through
     a link that is in the project names nothing, since the project can turn it.
 
-  The user's own file counts only outside the project, as for `download = true`
-  and by the same rule. wfpy says that nothing was downloaded, what was named and
-  by which file. The last thing said is what to do: `If you trust this, add these
-  two lines to ~/.config/wfpy/connectors.toml:`, and the lines. A server that
+  The user's own file counts only outside the folder that holds the project's
+  `.wfpy`. wfpy says that nothing was downloaded, what was named and by which
+  file. The last thing said is what to do: `If you trust this, add these two
+  lines to ~/.config/wfpy/connectors.toml:`, and the lines, which are enough. A
+  server that
   refuses a file that was asked for without a token is said too, with how to
   name one. An engine whose server is the hub itself may be given the hub's own
   variable by a project's file, as a model of the hub is: that pair is wfpy's.
 
-  This is what wfpy sends. An engine's code, and a host's `python` and the rest
-  of its `env`, run with the person's environment, and version 1.5.0 does not
-  shut them in.
+  This is what wfpy sends. An engine's code, and the `python` and the `env` of
+  a host that a project changed, run with the person's environment, and version
+  1.5.0 does not shut them in.
 - **A project's engine that stands in place of an installed one is said** in one
   line of the run (Finding an engine).
 

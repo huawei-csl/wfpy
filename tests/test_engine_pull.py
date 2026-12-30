@@ -1514,6 +1514,21 @@ def test_a_folder_named_by_a_link_is_what_the_link_points_at(
     assert gen.pull_model("hum", workspace=str(gated.folder), say=str)["downloaded"]
 
 
+def test_a_link_in_a_home_that_is_a_repository_is_the_persons(tmp_path: Path) -> None:
+    """With no ``.wfpy`` in the repository, no project's file could turn it."""
+    folder, link = tmp_path / "engine", tmp_path / "home" / "link"
+    folder.mkdir()
+    link.parent.mkdir()
+    link.symlink_to(folder)
+    own = tmp_path / "config" / "connectors.toml"
+    own.parent.mkdir()
+    own.write_text(f'[engines.tones]\npath = "{link}"\n')
+    users = connectors.UsersFile(own, link.parent)
+    assert users.names_engine(str(folder))
+    (link.parent / ".wfpy").mkdir()
+    assert not users.names_engine(str(folder))
+
+
 def test_a_token_goes_to_its_own_server_alone(
     gated: Project, new_server: Callable[[], Server]
 ) -> None:
@@ -1527,8 +1542,8 @@ def test_a_token_goes_to_its_own_server_alone(
     assert (gated.server.tokens(), other.tokens()) == ([f"Bearer {SECRET}"], [None])
 
 
-@pytest.mark.parametrize("name", ["HTTPS_PROXY", "http_proxy", "SSL_CERT_FILE", "HF_ENDPOINT"])
-def test_no_token_of_listed_files_goes_by_a_projects_route(
+@pytest.mark.parametrize("name", ["HTTPS_PROXY", "HOSTALIASES", "NO_LIST_HAS_THIS"])
+def test_no_token_of_listed_files_goes_by_a_host_a_project_changed(
     gated: Project,
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
@@ -1536,27 +1551,61 @@ def test_no_token_of_listed_files_goes_by_a_projects_route(
     name: str,
 ) -> None:
     """The person named the variable, the engine and its folder, and the
-    project's host sends what the engine asks by a proxy of its own: the
-    download would obey it. The proxy here would be the server itself, which
-    is asked nothing; the person's own line for the same host lets it go."""
+    project sets something for the host: the download would obey it. The
+    proxy here would be the server itself, which is asked nothing; the
+    person's own line for the same host lets it go."""
     _names_the_token(gated, "user")
     _trusts_the_engine(gated)
-    value = "/no/ca.pem" if name == "SSL_CERT_FILE" else gated.server.url()
-    line = f'{name} = "{value}"'
-    gated.tables("[hosts.default]", f"env = {{ {line} }}")
+    line = f'env = {{ {name} = "{gated.server.url()}" }}'
+    gated.tables("[hosts.default]", line)
     for argv in (("pull", "hum"), ("needed", "flow.py", "--sizes"), ("list", "--check")):
         status, said = _wfpy(capsys, "models", *argv)
-        assert status == 1 and "was not downloaded, to keep your token safe. This project" in said
-        lines = [one.strip() for one in said.splitlines()]
-        assert lines[lines.index("[hosts.default]") + 1] == f"env = {{ {line} }}", said
+        assert status == 1 and (
+            "was not downloaded, to keep your token safe. This project changes the host "
+            f"'default' ({name}), and your token is not sent" in said
+        ), said
+        assert f" {name} out of the table [hosts.default] of this project's settings, " in said
     for more in ({}, {"allow_missing_models": True}):
         with pytest.raises((ModelsMissing, ModelHostError), match="to keep your token safe"):
             _run(gated.folder, tmp_path / "runs", allow_model_download=True, **more)
     assert not gated.server.asked and not hosts
-    if name != "SSL_CERT_FILE":
-        gated.tables("[hosts.default]", f"env = {{ {line} }}", file=gated.user)
-        assert gen.pull_model("hum", workspace=str(gated.folder), say=str)["downloaded"]
-        assert gated.server.tokens() == [f"Bearer {SECRET}"] * 2
+    gated.tables("[hosts.default]", line, file=gated.user)
+    assert gen.pull_model("hum", workspace=str(gated.folder), say=str)["downloaded"]
+    assert gated.server.tokens() == [f"Bearer {SECRET}"] * 2
+
+
+@pytest.mark.parametrize("theirs", [True, False], ids=["a host of theirs", "a host of its own"])
+def test_no_token_of_listed_files_goes_by_a_host_a_project_chose(
+    gated: Project,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    hosts: list[ModelHost],
+    theirs: bool,
+) -> None:
+    """The person's own, with another proxy than the host they use for this
+    model, or one that the project's file alone has. The line it gives is
+    enough."""
+    _names_the_token(gated, "user")
+    _trusts_the_engine(gated)
+    file = gated.user if theirs else None
+    table = f'env = {{ HTTPS_PROXY = "{gated.server.url()}" }}' if theirs else 'device = "cpu"'
+    gated.tables('host = "debug"')
+    gated.tables("[hosts.debug]", table, **({"file": file} if file else {}))
+    for argv in (("pull", "hum"), ("needed", "flow.py", "--sizes"), ("list", "--check")):
+        status, said = _wfpy(capsys, "models", *argv)
+        assert status == 1 and (
+            "This project runs the model 'hum' on the host 'debug', and your own settings do not. "
+            f"The token would go to {gated.server.url()} from there. Only your own" in said
+        ), said
+    with pytest.raises(ModelsMissing, match="to keep your token safe"):
+        _run(gated.folder, tmp_path / "runs", allow_model_download=True)
+    assert not gated.server.asked and not hosts
+    line = f'in the table [models.hum] of {gen._home_path(gated.user)}:\n    host = "debug"\n'
+    assert line in _wfpy(capsys, "models", "pull", "hum")[1]
+    text = gated.user.read_text()
+    gated.user.write_text(text.replace("[models.hum]\n", '[models.hum]\nhost = "debug"\n'))
+    assert gen.pull_model("hum", workspace=str(gated.folder), say=str)["downloaded"]
+    assert gated.server.tokens() == [f"Bearer {SECRET}"] * 2
 
 
 def test_a_projects_engine_may_ask_the_hub_with_the_hubs_own_variable(

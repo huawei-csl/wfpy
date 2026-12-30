@@ -2239,7 +2239,7 @@ host = "default"
 | `host` | `default` | the `[hosts.*]` table it runs on |
 | `residency` | the host's | `auto`, `firing` or `run`, over the host's (see Residency) |
 | `download` | `false` | whether this machine allows a run to download it; read from the user's file only (see Downloads) |
-| `token_env` | none | the variable that holds a Hugging Face token, for a model that needs one; in a workspace's file, the hub's own (`HF_TOKEN`) only, for the hub's own address (see Trust and safety) |
+| `token_env` | none | the variable that holds a Hugging Face token, for a model that needs one; in a workspace's file, the hub's own (`HF_TOKEN`) only, for the hub, through a host that the file did not change (see Trust and safety) |
 | `endpoint`, `api`, `api_key_env` | none, `openai`, none | for `engine = "http"`: the server's base URL, its dialect, and the variable that holds its key (see The HTTP media transport) |
 
 A table of `engine = "http"` takes `engine`, `model`, `endpoint`, `api` and
@@ -2293,9 +2293,10 @@ weights are counted at each part's dtype (the load, the estimate, and
 force and the parts the pipeline takes one for.
 
 A host's `python` and `env` are trusted as a connector's `command` and `env`
-are, but for where a secret goes (see Trust and safety): a project checked out
-with a `.wfpy/connectors.toml` names an executable that wfpy runs, with that
-environment, and its tables override the user's key by key. A `python` that is a bare name is looked up on the `PATH`. One that is
+are, but that a host the project gives either carries no secret (see Trust and
+safety): a project checked out with a `.wfpy/connectors.toml` names an
+executable that wfpy runs, with that environment, and its tables override the
+user's key by key. A `python` that is a bare name is looked up on the `PATH`. One that is
 a relative path (it has a slash) is the project's, resolved against the folder
 that holds `.wfpy`; the user's file has no such folder and refuses one. An
 interpreter that cannot be started fails the firing with a message that names
@@ -3292,10 +3293,12 @@ line that installs it.
   process that downloads has them too. The host passes `token=False` unless
   the model's table names `token_env`. A token found on the machine is never
   used by default.
-- **A secret goes only where the person paired it.** One rule, for every
-  transport, in one function that each sender asks before any request
-  (`_secret_pairs.held_back`): a value of the person's environment is sent only
-  as a pair, a variable and a destination, that is wfpy's own or the person's.
+- **A secret goes only where the person paired it, and only through a host
+  the project did not change.** One rule on what the settings files say, for
+  every token and key that wfpy sends by them, in one function that each sender
+  asks before any request (`_secret_pairs.held_back`): a value of the person's
+  environment is sent only as a pair, a variable and a destination, that is
+  wfpy's own or the person's.
   - *wfpy's own pairs*, which a project's file may name: the hub's variables
     (`HF_TOKEN`, and `HUGGING_FACE_HUB_TOKEN`, the older name its library
     reads) with the hub; a provider's variable with that provider's address.
@@ -3305,37 +3308,61 @@ line that installs it.
     address on the host their table names (`HF_ENDPOINT`), for a server's model
     the table's `endpoint`, for files an engine lists the engine's server
     (engines.md, Trust and safety).
-  - *A project's file changes neither half.* Another variable, another
-    `endpoint`, another `HF_ENDPOINT` (the hub's own address included, where
-    the person's settings give a mirror), or a host of the person's that has
-    another address for the hub: nothing is sent.
-  - *The route is part of the destination* (`connectors.ROUTE`): a proxy, with
-    a certificate file that makes the connection trust it, reads what goes by
-    it, and `SSLKEYLOGFILE` writes down what decrypts it. No secret goes by a
-    host whose route a project's file sets, unless the person's own file or
-    shell sets the same variable to the same value for that host.
+  - *A project's file changes neither half*: with another variable or another
+    `endpoint`, nothing is sent.
+  - *The host is part of the pair.* It is the one the person's own file gives
+    the table, and `default` where that file says none, or where only the
+    project has the table. A LoRA has no host. One that the person's file has
+    goes by the host of the model it is loaded into. Where their file has not
+    that model, it goes by the one host of all their own models, so that a
+    mirror's token does not go to the hub with a new model of the project's; a
+    person whose models have two is asked, since the project would choose
+    between them. The hub's own variable goes by `default` too. A LoRA that only
+    the project has goes by `default` alone. A `--host` on the command line is
+    the person's word.
+  - *A host carries a secret only as the person's own settings make it.* A
+    project's file that gives it another `python`, or sets any variable of its
+    `env`, changed it, unless the person's own file sets that variable to the
+    same value (`UsersFile.changed`). What is compared is the whole table and no
+    list of variables.
 
   Where both files name a variable, the person's is the one sent. Their own
-  file counts outside the project only, as for `download = true`. A file that
-  their `XDG_CONFIG_HOME` names inside some other repository is theirs still:
-  a project cannot set that variable for wfpy. Where a secret may not go, wfpy
+  file counts outside the folder that holds the project's `.wfpy`: a home
+  folder that is a git repository makes nothing of theirs the project's (their
+  `download = true` is refused there, by the rule below). A file that their
+  `XDG_CONFIG_HOME` names inside some other repository is theirs still: a
+  project cannot set that variable for wfpy. Where a secret may not go, wfpy
   asks the server nothing and downloads nothing, whatever allows the download,
-  and says the lines for the person's own file. It starts no host for it, but
-  where the cache holds something of the model: a host then looks, and is
-  given no secret, so that a model that is here already runs. No text says the
-  value of a variable of the shell, nor a proxy's or an address's password.
+  and says what to do: lines for the person's own file, enough as they are, or,
+  for a changed host, which keys to take out of the project's file, by name. It
+  starts no host for it, but where the cache holds something of the model: a
+  host then looks, and is given no secret, so that a model that is here already
+  runs. A changed host runs whatever needs no secret, and nothing of a host is
+  judged before it is about to carry one (an `HF_ENDPOINT` of the person's that
+  is no address is said then). No text says the value of a variable of the
+  shell or of a project's `env`, but the address a secret would have gone to,
+  without its user name and password.
 
   Why the pair, and not the variable or the address alone: the first rules held
   one half each, and a review sent a made-up secret through the other half
   three times (a proxy in a host's `env`, an `endpoint` with a variable of the
   project's choosing, the hub's own address put back over the person's mirror).
-- **A project's code is not shut in.** The rule above is on what wfpy sends. A
-  project's `[hosts.*] python`, any other variable of that `env`, its engines'
-  folders and its workflow file are the project's code. They run with the
-  person's whole environment, at every command that starts a host (`run`,
-  `models pull`, `needed`, `list --check`, `inspect`, `search`, `engines
-  check`), and could read a secret and send it themselves. Version 1.5.0 has no
-  sandbox for them. A project not trusted is not run, nor asked about.
+  Why any variable: the rule then had a list of those that turn a connection,
+  and a second review got past it with three that the C library reads at each
+  look-up of a name (`LOCALDOMAIN`, `RES_OPTIONS`, `HOSTALIASES`), and with
+  another host of the person's own, whose proxy was another.
+- **A project's code is not shut in.** The rule above is on what wfpy sends by
+  the settings files. A project's workflow file, its engines' folders, and the
+  `python` and the `env` of its `[hosts.*]` tables are the project's code. A
+  conversing agent's `endpoint=`, in the workflow, gets the key of its provider.
+  They run with the person's whole environment, at every command that starts a
+  host (`run`, `models pull`, `needed`, `list --check`, `inspect`, `search`,
+  `engines check`), and could read a secret and send it themselves. A project's
+  `env` acts on a process that is sent no secret too: where the person's own
+  proxy has a password in its address, one that turns the look-up of names has
+  `wfpy models search` give that password to a server of the project's. Version
+  1.5.0 has no sandbox for them. A project not trusted is not run, nor asked
+  about.
 - **No download unless allowed** (see Downloads), and a workspace's file
   cannot allow one, nor a user's file inside the project: the run's project
   root (the first folder up with a `pyproject.toml`, a `.git` or a `.wfpy`
@@ -3468,7 +3495,8 @@ class is made, and the transport's `kinds` in the sidecar's feature lists
   variable of the person's to any server, `AWS_SECRET_ACCESS_KEY` in the
   review's proof, for two lines of a data file. The agent's `endpoint=` counts
   as the project's, as the workspace's file does. A user's file inside the
-  project is the project's to write, and pairs nothing.
+  folder that holds the project's `.wfpy` is the project's to write, and pairs
+  nothing.
 - **The start line** says where the request goes, the model, the dialect and
   the key's variable: `endpoint=http://127.0.0.1:8080/v1 ([models.vega]),
   model=segmind/Segmind-Vega, api=openai, key from WF_DEMO_MEDIA_KEY`.

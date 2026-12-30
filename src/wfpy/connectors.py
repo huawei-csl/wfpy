@@ -52,7 +52,8 @@ may not give is the user's word (:class:`UsersFile`): the ``download`` of a
 model or a LoRA, which would be a project allowing itself a download, and
 where a secret of the user's environment goes (``token_env``,
 ``api_key_env``): wfpy sends one only where the user paired it with its
-destination, whatever the project's file says (``_secret_pairs``).
+destination, and only through a host whose ``python`` and ``env`` the
+project's file did not change (``_secret_pairs``).
 """
 
 from __future__ import annotations
@@ -63,7 +64,6 @@ import re
 import shlex
 import shutil
 import sys
-import urllib.parse
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -458,23 +458,6 @@ def describe_all(connectors: dict[str, Connector]) -> list[dict[str, Any]]:
 #: token from: all that a project's file may name for a token.
 HUB = "https://huggingface.co"
 HUB_TOKENS = ("HF_TOKEN", "HUGGING_FACE_HUB_TOKEN")
-#: The variables of a host's environment that say where its connections go,
-#: whom they trust and who can read them (huggingface_hub, httpx, urllib,
-#: requests and OpenSSL read them): the route of a secret, which is part of
-#: its destination (``_secret_pairs``). Compared in any case of letters.
-ROUTE = (
-    "HF_ENDPOINT",
-    "HUGGINGFACE_CO_STAGING",  # huggingface_hub's own switch to another address
-    "HTTPS_PROXY",
-    "HTTP_PROXY",
-    "ALL_PROXY",
-    "NO_PROXY",
-    "SSL_CERT_FILE",
-    "SSL_CERT_DIR",
-    "REQUESTS_CA_BUNDLE",
-    "CURL_CA_BUNDLE",
-    "SSLKEYLOGFILE",  # the keys of its connections, written to a file
-)
 
 #: A Hugging Face hub id, ``organisation/name``: a table named by one is
 #: that repository, and a model or LoRA without a table may be named by one.
@@ -762,28 +745,39 @@ class ModelTable:
 @dataclasses.dataclass(frozen=True)
 class UsersFile:
     """The user's connectors file, for what only the person whose machine
-    this is may give: a download, a token. Inside the project (``project``,
-    links resolved) it gives nothing, since a project's own file could be it.
-    (docs/proposals/engines.md, Trust and safety.)
+    this is may give: a download, and where a secret of theirs goes. A file
+    that a project's own file could be gives neither, links resolved
+    (docs/proposals/engines.md, Trust and safety): no download inside the
+    run's project root (``project``), and no word on a secret inside the
+    folder that holds the project's ``.wfpy`` (``holder``).
 
-    ``table``, ``env``, ``environ``, ``hub`` and ``turned`` say what the
-    person's own settings give, their file and the environment wfpy runs in,
-    the project's file not read."""
+    ``table``, ``env``, ``hub`` and ``changed`` say what the person's own
+    settings give, their file and the environment wfpy runs in, the
+    project's file not read."""
 
     path: Path
     project: Path | None
 
-    @property
-    def inside(self) -> bool:
-        return self.project is not None and _path_is_within(self.path, self.project)
-
     def gave(self, file: str | Path | None) -> bool:
-        """Whether a key that ``file`` set is the user's word."""
-        return file is not None and Path(file) == self.path and not self.inside
+        """Whether a ``download`` that ``file`` set is the user's word."""
+        inside = self.project is not None and _path_is_within(self.path, self.project)
+        return file is not None and Path(file) == self.path and not inside
+
+    @property
+    def holder(self) -> Path | None:
+        """The folder that holds the project's ``.wfpy``: None where it has
+        none, so that a home folder that is a git repository, with no
+        ``.wfpy``, makes nothing of the person's the project's."""
+        return self.project if self.project and (self.project / ".wfpy").is_dir() else None
+
+    @property
+    def counts(self) -> bool:
+        """Whether what it says of a secret is the person's word."""
+        return self.holder is None or not _path_is_within(self.path, self.holder)
 
     def tables(self, kind: str) -> dict[str, dict[str, Any]]:
         """Its ``[<kind>.*]`` tables, as the person wrote them."""
-        return {} if self.inside else _read_kind(self.path, kind)
+        return _read_kind(self.path, kind) if self.counts else {}
 
     def table(self, kind: str, name: str) -> dict[str, Any]:
         return self.tables(kind).get(name, {})
@@ -793,29 +787,24 @@ class UsersFile:
         env = self.table("hosts", host).get("env")
         return {str(k): str(v) for k, v in env.items()} if isinstance(env, dict) else {}
 
-    def environ(self, host: str) -> dict[str, str]:
-        """The environment the person's own settings give ``host``."""
-        return {**os.environ, **self.env(host)}
-
     def hub(self, host: str) -> str:
         """The hub's address on ``host``, by the person's own settings."""
-        return self.environ(host).get("HF_ENDPOINT", HUB).rstrip("/")
+        return {**os.environ, **self.env(host)}.get("HF_ENDPOINT", HUB).rstrip("/")
 
-    def turned(self, host: str, env: tuple[tuple[str, str], ...]) -> list[tuple[str, str]]:
-        """The variables of ``env``, that of ``host`` in force, that turn the
-        route of its connections (``ROUTE``) from what the person's own
-        settings give: each was set by the project, with its value. In any
-        case of letters: urllib and httpx read a proxy's name so, and a child
-        process on Windows every name. One set to nothing is turned too: it
-        takes the person's own away."""
-        own, found = self.environ(host), []
-        for name, value in env:
-            if name.upper() not in ROUTE or own.get(name) == value:
-                continue
-            if name.upper() == "HF_ENDPOINT" and value.rstrip("/") == self.hub(host):
-                continue
-            found.append((name, value))
-        return found
+    def changed(self, host: Any) -> list[str]:
+        """What the project's file changes of ``host`` (a table or a spec, as
+        in force): ``python``, where another program runs, and each variable
+        of its ``env`` that this file does not set to the same value. Any
+        variable: what reads one, and what it does to a connection, no list
+        can say (the C library alone has three that lead a name elsewhere)."""
+        from wfpy._model_host_client import host_python
+
+        python = os.path.expanduser(str(self.table("hosts", host.name).get("python") or ""))
+        other = set(host.env) ^ set(self.env(host.name).items())
+        return [
+            *(["python"] if host_python(host.python) != host_python(python) else []),
+            *sorted({name for name, _ in other}),
+        ]
 
     def names_engine(self, folder: str) -> bool:
         """Whether it gives an engine the folder ``folder``, under any name:
@@ -832,12 +821,12 @@ class UsersFile:
     def _is_the_projects_to_turn(self, path: Path) -> bool:
         """Whether a link that is in the project is followed on the way to
         ``path``, which exists: its links lead round no circle."""
-        if self.project is None:
+        if self.holder is None:
             return False
         for step in (path, *path.parents):
             if step.is_symlink():
                 at = Path(os.path.realpath(step.parent))
-                if _path_is_within(at, self.project) or self._is_the_projects_to_turn(
+                if _path_is_within(at, self.holder) or self._is_the_projects_to_turn(
                     at / os.readlink(step)
                 ):
                     return True
@@ -1022,7 +1011,6 @@ def load_hosts(
         read = _Table("hosts", name, table, files)
         read.check(_HOST_KEYS)
         env = table.get("env") or {}
-        _check_hub_address(name, env, (ws_path, user if user is not None else user_file()))
         python_file = files.get("python")
         found[name] = HostTable(
             name=name,
@@ -1049,32 +1037,6 @@ def load_hosts(
             ),
         )
     return found
-
-
-def _check_hub_address(host: str, env: dict[str, Any], paths: tuple[Path | None, ...]) -> None:
-    """Refuse a host's ``HF_ENDPOINT`` that is no address, in wfpy's words:
-    the hub's library would fail on it at its first question. ``paths``: the
-    files that may have set it, the one in force first."""
-    for name, value in env.items():
-        if str(name).upper() != "HF_ENDPOINT":
-            continue
-        try:
-            at = urllib.parse.urlsplit(str(value))
-            whole = at.scheme in ("http", "https") and bool(at.hostname)
-        except ValueError:
-            whole = False
-        if whole:
-            continue
-        given = ((path, _read_kind(path, "hosts").get(host, {}).get("env")) for path in paths)
-        file = next((p for p, e in given if isinstance(e, dict) and name in e), paths[-1])
-        from wfpy._secret_pairs import head, shown
-
-        raise Told(
-            f"The host '{shown(host)}' has no address for Hugging Face: {name} is "
-            + ("empty." if not str(value).strip("/ ") else "not a web address."),
-            f"Give it a whole address, or remove it, in the table {head('hosts', host)} of {file}:"
-            f'\n  {name} = "{HUB}"',
-        )
 
 
 def _host_python(read: _Table, workspace_path: Path | None) -> str | None:

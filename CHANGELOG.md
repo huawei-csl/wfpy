@@ -43,23 +43,27 @@ and Claude Code a turn as well.
   connectors file, kept outside the project, names its variable (`token_env`)
   and the engine for that model, and the engine is one you installed or named
   there.
-- **A token or a key of yours goes only where you paired it.** wfpy sends one
-  to a server only where your own connectors file, kept outside the project,
-  names the variable and the server for that model, or where the pair is
-  wfpy's own: `HF_TOKEN` for `https://huggingface.co`, `OPENAI_API_KEY` for
-  OpenAI's own address. This holds for a model or a LoRA of the Hugging Face
-  hub, the files an engine lists, `wfpy models inspect --token-env` and the
-  key of an `http-media` server. A project whose file names another variable
-  or another server, or whose host says where connections go or whom they
-  trust (`HF_ENDPOINT`, a proxy, a certificate file), gets none: wfpy asks
-  nothing of the server, and says which lines to add to your own file. What
-  is on your machine already runs. Where both files name a variable, yours is
-  sent. `wfpy models inspect --token-env` gives another variable than
-  `HF_TOKEN` in lines for your own file (`tokenTable`). An `HF_ENDPOINT` that
-  is empty or no web address is refused, with the line to write. This is what
-  wfpy itself sends. A project's own code (its workflow, its engines, the
-  `python` of its hosts and what else their `env` sets) runs with your whole
-  environment, and wfpy does not shut it in: use only a project you trust.
+- **A token or a key of yours goes only where you paired it, and only through
+  a host that the project did not change.** wfpy sends one to a server only
+  where your own connectors file, kept outside the project, names the variable
+  and the server for that model, or where the pair is wfpy's own: `HF_TOKEN`
+  for the Hugging Face hub, `OPENAI_API_KEY` for OpenAI's own address. This
+  holds for a model or a LoRA of the hub, the files an engine lists, `wfpy
+  models inspect --token-env` and the key of an `http-media` server. A project
+  whose file names another variable or another server gets none. Nor does one
+  that puts the model on another host than your file does (`default` where
+  yours says nothing), or that sets a `python` or anything in the `env` of that
+  host, unless your own file sets the same: wfpy asks nothing of the server,
+  and says what to write in your own file or to take out of the project's. A
+  host that a project changed still runs what needs no token, and what is on
+  your machine already runs. Where both files name a variable, yours is sent.
+  `wfpy models inspect --token-env` gives another variable than `HF_TOKEN` in
+  lines for your own file (`tokenTable`). An `HF_ENDPOINT` of yours that is
+  empty or no web address is refused where a token would go to it, with what
+  to do. This is what wfpy itself sends, by what the settings files say. A
+  project's own code (its workflow with an `endpoint=` in it, its engines, the
+  `python` and the `env` of its hosts) runs with your whole environment, and
+  wfpy does not shut it in: use only a project you trust.
 - Tools for whoever writes an engine. `wfpy engines list [--json]` says the
   engines a project can use: what each makes and from what, where it is, and
   which one it is used in place of. `wfpy engines new NAME [--kind
