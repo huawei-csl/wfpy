@@ -12,11 +12,11 @@ from __future__ import annotations
 
 import dataclasses
 from collections.abc import Callable, Collection, Iterator, Mapping
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, TypeGuard
 
 import libcst as cst
 
-from wfpy._sure_names import Reading, _targets, bound_in, locals_of
+from wfpy._sure_names import Reading, _targets, bound_in
 
 if TYPE_CHECKING:
     from wfpy.rewrite import RewriteEngine
@@ -31,24 +31,33 @@ _UNREAD: Held = frozenset({None})
 
 _BLOCKS = (cst.Module, cst.IndentedBlock, cst.SimpleStatementSuite, cst.SimpleStatementLine)
 _COMPREHENSIONS = (cst.ListComp, cst.SetComp, cst.DictComp, cst.GeneratorExp)
+_FUNCTIONS = (cst.FunctionDef, cst.Lambda)
+
+#: What may give anything the file, or its modules, have a name for.
+_ANYTHING = ("globals", "eval", "import_module", "__import__")
 
 
 @dataclasses.dataclass(frozen=True)
 class PortWord:
     """One place that writes the port's word on a node, or that may."""
 
+    #: The `x.Plain` or the `getattr(x, ...)`.
+    at: cst.CSTNode
     #: What an edit replaces; None where it is written in a way none follows.
     word: cst.Name | cst.SimpleString | None
     #: The node as it is written.
     node: str
     #: What computes the word (`getattr(x, port)`); None where it is written.
     computed: str | None
-    line: int
+    #: The strings of the file that are the word a computed one may be given.
+    given_at: tuple[cst.CSTNode, ...]
     #: The workflow, the function or the class it is in, empty for none.
     within: str
     #: Whether it is an end of a `connect()`.
     connected: bool
     held: Held
+    #: Whether the workflow has a node of the class by this name.
+    instance: bool
 
     @property
     def ours(self) -> bool:
@@ -61,21 +70,33 @@ class PortWord:
         return self.held == _OURS
 
 
-def port_words(
-    engine: RewriteEngine,
-    port: str,
-    of_class: Callable[[str], bool | None],
-    named: Mapping[str, Collection[str]],
-) -> list[PortWord]:
+@dataclasses.dataclass(frozen=True)
+class Known:
+    """What is known of the names of one file, for `port_words`."""
+
+    #: Whether the nodes of a type, by its text, have the port as the class's
+    #: own; None where the type is not read.
+    of_class: Callable[[str], bool | None]
+    #: By workflow, the nodes of the class an editor draws, which a run made,
+    #: and those that a reading of the workflow has.
+    drawn: Mapping[str, Collection[str]]
+    instances: Mapping[str, Collection[str]]
+    #: Whether a name of another file leads to a node of the class
+    #: (`ProjectIndex.leading`).
+    leads: Callable[[str], bool]
+    #: The functions, classes and lambdas of the module that a function which
+    #: may have a node calls or hands on: whether one of another file does.
+    given: Mapping[str, bool]
+
+
+def port_words(engine: RewriteEngine, port: str, known: Known) -> tuple[list[PortWord], set[int]]:
     """Each place of `engine`'s file that writes `port` on a node of the
-    class, or may, in the order written. `of_class` says of the text of a
-    type whether its nodes have the port as the class's own, None where the
-    type is not read; `named` are the nodes of the class an editor draws, by
-    their workflow."""
+    class, or may, in the order written, and the `id` of each place that is
+    read for sure: one that an edit follows, or one of another class."""
     text = engine.module.code if engine._updated else engine.source_text
     if port not in text and "getattr" not in text:
-        return []
-    return _Reader(engine, port, of_class, named).words()
+        return [], set()
+    return _Reader(engine, port, known).words()
 
 
 class _Tree(cst.CSTVisitor):
@@ -88,8 +109,10 @@ class _Tree(cst.CSTVisitor):
         self.children: dict[int, list[cst.CSTNode]] = {}
         self.attributes: list[cst.Attribute | cst.Call] = []
         self.names: dict[str, list[cst.Name]] = {}
-        self.functions: list[cst.FunctionDef] = []
-        self.classes: list[cst.ClassDef] = []
+        self.functions: dict[str, list[cst.FunctionDef]] = {}
+        self.classes: dict[str, list[cst.ClassDef]] = {}
+        self.assigns: list[cst.Assign | cst.AugAssign] = []
+        self.declared: list[cst.Global | cst.Nonlocal] = []
         self._path: list[cst.CSTNode] = []
 
     def on_visit(self, node: cst.CSTNode) -> bool:
@@ -102,9 +125,13 @@ class _Tree(cst.CSTVisitor):
         elif isinstance(node, cst.Name):
             self.names.setdefault(node.value, []).append(node)
         elif isinstance(node, cst.FunctionDef):
-            self.functions.append(node)
+            self.functions.setdefault(node.name.value, []).append(node)
         elif isinstance(node, cst.ClassDef):
-            self.classes.append(node)
+            self.classes.setdefault(node.name.value, []).append(node)
+        elif isinstance(node, (cst.Assign, cst.AugAssign)):
+            self.assigns.append(node)
+        elif isinstance(node, (cst.Global, cst.Nonlocal)):
+            self.declared.append(node)
         return True
 
     def on_leave(self, original_node: cst.CSTNode) -> None:
@@ -112,105 +139,207 @@ class _Tree(cst.CSTVisitor):
 
 
 class _Reader:
-    def __init__(
-        self,
-        engine: RewriteEngine,
-        port: str,
-        of_class: Callable[[str], bool | None],
-        named: Mapping[str, Collection[str]],
-    ) -> None:
+    """What is asked of one node of the module more than once is read once: a
+    body of many nodes is asked of each of them."""
+
+    def __init__(self, engine: RewriteEngine, port: str, known: Known) -> None:
         self._engine = engine
         self._port = port
-        self._of_class = of_class
-        self._named = named
+        self._known = known
         self._tree = _Tree()
         engine.module.visit(self._tree)
         self._readings: dict[str, Reading] = {}
-        #: The names being read, so that one given by itself ends.
-        self._within: set[int] = set()
         #: Says the names a line binds, and asks of no call what it makes.
         self._any = Reading(cst.IndentedBlock([]), (), (), engine._origins())
-        #: What is read of a node of the module once: `givers`, `_names_of`,
-        #: the lines in it that bind names, and what is put into a name.
         self._lines: dict[int, list[cst.CSTNode]] = {}
         self._names: dict[int, set[str]] = {}
-        self._binding: dict[int, list[tuple[cst.CSTNode, set[str]]]] = {}
-        self._put: dict[tuple[int, str], list[cst.CSTNode]] = {}
+        self._bound: dict[int, set[str]] = {}
+        self._binding: dict[int, dict[str, list[cst.CSTNode]]] = {}
+        self._blocks: dict[int, dict[str, list[tuple[int, list[cst.CSTNode]]]]] = {}
+        self._places: dict[int, int] = {}
+        self._callers: dict[int, tuple[list[cst.BaseExpression], bool]] = {}
+        self._put: dict[tuple[int, str], list[cst.CSTNode]] | None = None
+        self._getattrs: set[str] | None = None
+        #: The names a function takes from around it, and by such a name the
+        #: functions that do.
+        self._outer: dict[int, set[str]] = {}
+        self._outer_in: dict[tuple[type[cst.CSTNode], str], list[cst.FunctionDef]] = {}
+        for line in self._tree.declared:
+            fn = next((at for at in self._around(line) if isinstance(at, cst.FunctionDef)), None)
+            for one in line.names if fn is not None else ():
+                assert fn is not None
+                self._outer.setdefault(id(fn), set()).add(one.name.value)
+                self._outer_in.setdefault((type(line), one.name.value), []).append(fn)
+        #: What a name holds, once read; the names being read, so that one given
+        #: by itself ends; and those of them that what is read now depends on.
+        self._read: dict[int, Held] = {}
+        self._within: set[int] = set()
+        self._open: set[int] = set()
+        #: What may hold a node of the class, and what may not, once asked.
+        self._may: set[int] = set()
+        self._may_not: set[int] = set()
 
-    def words(self) -> list[PortWord]:
+    def words(self) -> tuple[list[PortWord], set[int]]:
         builds = self._functions_that_build()
         found: list[PortWord] = []
+        sure: set[int] = set()
         for at in self._tree.attributes:
-            read = self._word_at(at)
-            if read is None:
+            asked = self._asked(at)
+            if asked is None:
                 continue
-            word, node, computed, held = read
+            node, word, port = asked
+            try:
+                held = self._held_there(node)
+                given_at = tuple(self._strings_at(port, set())) if port is not None else ()
+            except RecursionError:  # a name given by hundreds of others in turn
+                self._within.clear()
+                self._open.clear()
+                held, given_at = _UNREAD, ()
+            if held == _OTHER or (True in held and word is not None):
+                sure.add(id(at))
             scopes = [s for s in self._scopes(at) if isinstance(s, (cst.FunctionDef, cst.ClassDef))]
             # A place that is not read is said where a graph is built only: `x.text`
             # of any other function names no port.
-            building = any(id(scope) in builds for scope in scopes)
-            if True not in held and not (building and None in held):
+            if True not in held and not (None in held and self._builds(at, builds)):
                 continue
+            within = scopes[0].name.value if scopes else ""
+            scope = self._scope_of(node) if isinstance(node, cst.Name) else None
             found.append(
                 PortWord(
+                    at,
                     word,
                     self._code(node),
-                    self._code(at) if computed else None,
-                    self._engine._line_of(at) or 0,
-                    scopes[0].name.value if scopes else "",
+                    self._code(at) if port is not None else None,
+                    given_at,
+                    within,
                     self._is_an_end(at),
                     held,
+                    isinstance(node, cst.Name)
+                    and isinstance(scope, cst.FunctionDef)
+                    and node.value in self._known.instances.get(scope.name.value, ()),
                 )
             )
-        return found
+        return found, sure
 
     # The places.
 
-    def _word_at(
+    def _asked(
         self, at: cst.Attribute | cst.Call
-    ) -> tuple[cst.Name | cst.SimpleString | None, cst.BaseExpression, bool, Held] | None:
-        """What `at` writes the port's word with, the node it writes it on,
-        whether the word is computed, and whether the node is one of the
-        class; None where `at` is no port's word."""
+    ) -> (
+        tuple[cst.BaseExpression, cst.Name | cst.SimpleString | None, cst.BaseExpression | None]
+        | None
+    ):
+        """The node that `at` writes the port's word on, the word where an edit
+        can replace it, and what computes it where it is not written; None
+        where `at` is no port's word."""
         from wfpy.rewrite import _string_constant, _string_value
 
-        word: cst.Name | cst.SimpleString | None = None
         if isinstance(at, cst.Attribute):
-            if at.attr.value != self._port:
+            return (at.value, at.attr, None) if at.attr.value == self._port else None
+        ends = self._got(at)
+        if ends is None:
+            return None
+        node, port = ends
+        text = _string_constant(port)
+        if text is None:
+            values = self._strings(port)
+            return None if values is not None and self._port not in values else (node, None, port)
+        if text != self._port:
+            return None
+        written = isinstance(port, cst.SimpleString) and _string_value(port) == text
+        return node, port if written and isinstance(port, cst.SimpleString) else None, None
+
+    def _got(self, call: cst.Call) -> tuple[cst.BaseExpression, cst.BaseExpression] | None:
+        """The object and the name of a `getattr(x, "Plain")`, by whatever name
+        the file calls it, or of an `attrgetter("Plain")(x)`."""
+        func, args = call.func, call.args
+        if isinstance(func, cst.Call):
+            if len(args) != 1 or len(func.args) != 1 or args[0].star or func.args[0].star:
                 return None
-            word, node = at.attr, at.value
+            if self._engine._origins().of(func.func) != "operator.attrgetter":
+                return None
+            return args[0].value, func.args[0].value
+        if len(args) < 2 or any(arg.star or arg.keyword for arg in args[:2]):
+            return None
+        if isinstance(func, cst.Name):
+            got = func.value == "getattr" or func.value in self._getters()
         else:
-            args = at.args
-            if not (isinstance(at.func, cst.Name) and at.func.value == "getattr"):
-                return None
-            if len(args) < 2 or any(arg.star or arg.keyword for arg in args[:2]):
-                return None
-            node, port = args[0].value, args[1].value
-            text = _string_constant(port)
-            if text is None:
-                # Its word is computed: said where the node is one of the class.
-                values = self._strings(port)
-                if values is not None and self._port not in values:
-                    return None
-                held = self._held(node)
-                return (None, node, True, held) if True in held or values is not None else None
-            if text != self._port:
-                return None
-            if isinstance(port, cst.SimpleString) and _string_value(port) == text:
-                word = port
+            got = (
+                isinstance(func, cst.Attribute)
+                and func.attr.value == "getattr"
+                and self._engine._origins().of(func) == "builtins.getattr"
+            )
+        return (args[0].value, args[1].value) if got else None
+
+    def _getters(self) -> set[str]:
+        """The names that one line alone gives, `get = getattr`."""
+        if self._getattrs is None:
+            given = {
+                target.target.value
+                for line in self._tree.assigns
+                if isinstance(line, cst.Assign)
+                and isinstance(line.value, cst.Name)
+                and line.value.value == "getattr"
+                for target in line.targets
+                if isinstance(target.target, cst.Name)
+            }
+            lines = list(self._every_line(self._engine.module)) if given else []
+            self._getattrs = {
+                name for name in given if sum(name in self._bound_by(line) for line in lines) == 1
+            }
+        return self._getattrs
+
+    def _every_line(self, node: cst.CSTNode) -> Iterator[cst.CSTNode]:
+        """`node` and what is in it, a function's lines included."""
+        waiting = [node]
+        while waiting:
+            at = waiting.pop()
+            yield at
+            waiting += self._tree.children.get(id(at), ())
+
+    def _held_there(self, node: cst.BaseExpression) -> Held:
+        """What `node`, on which a port's word is written, holds."""
         if isinstance(node, cst.Attribute) and node.attr.value == "Ports":
-            node = node.value
-            ref = self._type_text(node)
+            ref = self._type_text(node.value)
             if ref is not None:
-                return word, node, False, frozenset({self._of_class(ref)})
-        return word, node, False, self._held(node)
+                return frozenset({self._known.of_class(ref)})
+            node = node.value
+        return self._held(node)
 
     def _strings(self, port: cst.BaseExpression) -> set[str] | None:
         """The strings the name `port` may hold, None where that is not read."""
+        from wfpy.rewrite import _string_constant
+
         fn = next((s for s in self._scopes(port) if isinstance(s, cst.FunctionDef)), None)
         if fn is None or not isinstance(port, cst.Name):
             return None
-        return self._engine._string_values(fn, port.value)
+        name, engine = port.value, self._engine
+        values: set[str] | None = engine._once(
+            "strings", fn, name, lambda: engine._string_values(fn, name)
+        )
+        param = _param(fn, name)
+        if values is not None or param is None or self._giving(fn.body, name):
+            return values
+        given, every = self._given_by_callers(fn, param)
+        texts = {_string_constant(value) for value in given}
+        return {text for text in texts if text is not None} if every and None not in texts else None
+
+    def _strings_at(self, value: cst.CSTNode, seen: set[int]) -> Iterator[cst.CSTNode]:
+        """The strings of the file that are the port's word, in `value` or in
+        what a name in it is given."""
+        from wfpy.rewrite import _string_constant
+
+        if id(value) in seen:
+            return
+        seen.add(id(value))
+        if isinstance(value, cst.BaseExpression) and _string_constant(value) == self._port:
+            yield value
+            return
+        parts = self._tree.children.get(id(value), ())
+        if isinstance(value, cst.Name):
+            parts = self._sources_of(value)[0]
+        for part in parts:
+            yield from self._strings_at(part, seen)
 
     def _is_an_end(self, at: cst.CSTNode) -> bool:
         from wfpy.rewrite import _is_connect_call
@@ -222,28 +351,45 @@ class _Reader:
             node = self._parent(node)
         return False
 
+    def _builds(self, at: cst.CSTNode, builds: set[int]) -> bool:
+        """Whether `at` is where a part of a graph may be made: in a function of
+        `builds`, in an end of a `connect()`, or in what a function that may
+        have a node calls."""
+        around = self._around(at)
+        if any(id(scope) in builds for scope in around) or self._is_an_end(at):
+            return True
+        for one in around:
+            if isinstance(one, (cst.FunctionDef, cst.ClassDef)):
+                if one.name.value in self._known.given and self._of_module(one):
+                    return True
+            elif isinstance(one, cst.Assign) and self._bound_by(one) & set(self._known.given):
+                return True
+        return False
+
     def _functions_that_build(self) -> set[int]:
         """The `id` of each function of the file that may make a part of a
         graph: a workflow, a function that writes a `connect()`, and one that
         such a function calls by its name."""
         from wfpy.rewrite import _is_connect_call
 
-        building = [fn for fn in self._tree.functions if _is_workflow(fn)]
+        every = [fn for fns in self._tree.functions.values() for fn in fns]
+        building: list[cst.CSTNode] = [fn for fn in every if _is_workflow(fn)]
         for at in self._tree.attributes:
             if _is_connect_call(at):
                 building += [s for s in self._scopes(at) if isinstance(s, cst.FunctionDef)]
-        by_name = {fn.name.value: fn for fn in self._tree.functions if self._of_module(fn)}
+        reads: dict[int, list[cst.FunctionDef]] = {}
+        for name, fns in self._tree.functions.items():
+            called = [fn for fn in fns if self._of_module(fn)]
+            for read in self._tree.names.get(name, ()) if called else ():
+                for scope in self._around(read):
+                    if isinstance(scope, cst.FunctionDef):
+                        reads.setdefault(id(scope), []).extend(called)
         found: set[int] = set()
         while building:
             made = building.pop()
-            if id(made) in found:
-                continue
-            found.add(id(made))
-            for name, fn in by_name.items():
-                if id(fn) not in found and any(
-                    made in self._around(read) for read in self._tree.names.get(name, ())
-                ):
-                    building.append(fn)
+            if id(made) not in found:
+                found.add(id(made))
+                building += reads.get(id(made), ())
         return found
 
     # Where a line is.
@@ -260,17 +406,17 @@ class _Reader:
             at = self._parent(at)
         return found
 
-    def _of_module(self, fn: cst.FunctionDef) -> bool:
-        """Whether `fn` is a function of the module itself, in a block or not."""
+    def _of_module(self, node: cst.CSTNode) -> bool:
+        """Whether `node` is the module's own, in a block or not."""
         inside = (cst.FunctionDef, cst.ClassDef, cst.Lambda)
-        return not any(isinstance(around, inside) for around in self._around(fn))
+        return not any(isinstance(around, inside) for around in self._around(node))
 
     def _scopes(self, node: cst.CSTNode) -> Iterator[cst.CSTNode]:
         """What gives a name read at `node` its meaning, the innermost first:
         comprehensions, functions, and the class whose body `node` is in."""
         within, inner, through = False, node, node
         for around in self._around(node):
-            if isinstance(around, (cst.FunctionDef, cst.Lambda)):
+            if isinstance(around, _FUNCTIONS):
                 if inner is around.body:
                     yield around
                     within = True
@@ -292,10 +438,8 @@ class _Reader:
     def _type_text(self, node: cst.BaseExpression) -> str | None:
         """The text of `node`, a name of the module or of one it imports
         (`Take`, `tasks.Take`); None for anything else."""
-        head = node
-        while isinstance(head, cst.Attribute):
-            head = head.value
-        if not isinstance(head, cst.Name) or self._scope_of(head) is not None:
+        head = _head(node, cst.Attribute)
+        if head is None or self._scope_of(head) is not None:
             return None
         return self._engine._resolve_expr_code(node)
 
@@ -311,7 +455,11 @@ class _Reader:
         """What binds `name` where it is read, None for the module."""
         for scope in self._scopes(name):
             if id(scope) not in self._names:
-                self._names[id(scope)] = _names_of(scope)
+                if isinstance(scope, cst.FunctionDef):
+                    names = self._engine._locals_of(scope)
+                else:
+                    names = _names_of(scope)
+                self._names[id(scope)] = names - self._outer.get(id(scope), set())
             if name.value in self._names[id(scope)]:
                 return scope
         return None
@@ -328,24 +476,42 @@ class _Reader:
     def _giving(self, node: cst.CSTNode, name: str) -> list[cst.CSTNode]:
         """The lines of `node` that may give `name` a value."""
         if id(node) not in self._binding:
-            bound = ((line, self._bound_by(line)) for line in self._givers(node))
-            self._binding[id(node)] = [(line, names) for line, names in bound if names]
-        return [line for line, names in self._binding[id(node)] if name in names]
+            lines: dict[str, list[cst.CSTNode]] = {}
+            for line in self._givers(node):
+                for one in self._bound_by(line):
+                    lines.setdefault(one, []).append(line)
+            self._binding[id(node)] = lines
+        return self._binding[id(node)].get(name, [])
+
+    def _above(
+        self, block: cst.CSTNode, inner: cst.CSTNode, name: str
+    ) -> Iterator[tuple[cst.CSTNode, list[cst.CSTNode]]]:
+        """Each statement of `block` above `inner` that may give `name` a value,
+        the last first, with its lines that do."""
+        assert isinstance(block, _BLOCKS)
+        if id(block) not in self._blocks:
+            by_name = self._blocks[id(block)] = {}
+            for place, line in enumerate(block.body):
+                self._places[id(line)] = place
+                for one in self._givers(line):
+                    for bound in self._bound_by(one):
+                        at = by_name.setdefault(bound, [])
+                        if not at or at[-1][0] != place:
+                            at.append((place, []))
+                        at[-1][1].append(one)
+        for place, lines in reversed(self._blocks[id(block)].get(name, [])):
+            if place < self._places[id(inner)]:
+                yield block.body[place], lines
 
     def _bound_by(self, line: cst.CSTNode) -> set[str]:
         """The names `line` binds itself, whatever it gives them."""
-        names = set(self._any.given_by(line))
-        if isinstance(line, cst.Match):
-            for case in line.cases:
-                names.update(self._any.matched_by(line, case))
-        return names
-
-    def _put_into(self, scope: cst.FunctionDef, name: str) -> list[cst.CSTNode]:
-        """What the lines of `scope` put in what `name` holds: `xs.append(x)`,
-        `xs[0] = x`, `xs += [x]`."""
-        if (id(scope), name) not in self._put:
-            self._put[id(scope), name] = list(_put_into(self._givers(scope.body), name))
-        return self._put[id(scope), name]
+        if id(line) not in self._bound:
+            names = set(self._any.given_by(line))
+            if isinstance(line, cst.Match):
+                for case in line.cases:
+                    names.update(self._any.matched_by(line, case))
+            self._bound[id(line)] = names
+        return self._bound[id(line)]
 
     def _held(self, value: cst.BaseExpression) -> Held:
         """What the expression `value` gives."""
@@ -359,37 +525,45 @@ class _Reader:
         fn = next((s for s in self._scopes(value) if isinstance(s, cst.FunctionDef)), None)
         held: Held = frozenset()
         for made in self._engine._types_made(fn, value, ()):
-            ours = None if made is None else self._of_class(made)
+            ours = None if made is None else self._known.of_class(made)
             held |= self._not_read(value) if ours is None else {ours}
         return held
 
     def _held_by(self, name: cst.Name) -> Held:
         """What `name` holds where it is read."""
-        scope = self._scope_of(name)
-        if isinstance(scope, cst.ClassDef) or id(name) in self._within:
+        if id(name) in self._read:
+            return self._read[id(name)]
+        if id(name) in self._within:
+            self._open.add(id(name))
             return _OTHER
+        self._within.add(id(name))
+        held = self._read_name(name)
+        self._within.discard(id(name))
+        self._open.discard(id(name))
+        if not self._open:
+            self._read[id(name)] = held
+        return held
+
+    def _read_name(self, name: cst.Name) -> Held:
+        scope = self._scope_of(name)
         if isinstance(scope, cst.Lambda):
             return _UNREAD
-        if scope is not None and not isinstance(scope, cst.FunctionDef):
+        if scope is not None and not isinstance(scope, (cst.FunctionDef, cst.ClassDef)):
             return self._not_read(*(one.iter for one in _fors(scope)))
-        self._within.add(id(name))
+        lines, surely = self._lines_giving(scope, name)
         held: Held = frozenset()
-        lines, surely = self._lines_giving(scope, name) if scope is not None else ([], False)
-        lines = [*lines, *self._lines_reaching(scope, name.value)]
         for line in lines:
             held |= self._by_line(line, name.value)
         if scope is None:
             # A node made as the file is imported belongs to no graph.
-            self._within.discard(id(name))
             return held or self._not_read(name)
-        param = _param(scope, name.value)
-        if param is not None and not surely:
-            given = self._given_by_callers(scope, param)
-            for value in given or ():
+        param = _param(scope, name.value) if isinstance(scope, cst.FunctionDef) else None
+        if param is not None and not surely and isinstance(scope, cst.FunctionDef):
+            given, every = self._given_by_callers(scope, param)
+            for value in given:
                 held |= self._held(value)
-            held |= _UNREAD if given is None else frozenset()
-        self._within.discard(id(name))
-        if None in held and name.value in self._named.get(scope.name.value, ()):
+            held |= frozenset() if every else _UNREAD
+        if None in held and name.value in self._known.drawn.get(scope.name.value, ()):
             # An editor draws the node of the name, which a run made.
             return held | _OURS if len(lines) > 1 else _OURS
         return held or _OTHER
@@ -399,95 +573,121 @@ class _Reader:
         value and no node."""
         from wfpy.rewrite import _value_given
 
-        if self._reading(name).given_by(line).get(name) is False:
-            return frozenset()
         value = _value_given(line, name)
+        if self._reading(name).given_by(line).get(name) is False:
+            # A value and no node, but for what no name of the file says.
+            return self._held(value) - _OTHER if self._gives_anything(value) else frozenset()
         return self._held(value) if value is not None else self._not_read(*_sources(line, name))
+
+    def _gives_anything(self, value: cst.BaseExpression | None) -> TypeGuard[cst.BaseExpression]:
+        """Whether a call in `value` may give anything: `eval(text)`."""
+        from wfpy.rewrite import _dotted_name
+
+        return value is not None and any(
+            isinstance(node, (cst.Attribute, cst.Name))
+            and _dotted_name(node).rpartition(".")[2] in _ANYTHING
+            for node in self._givers(value)
+        )
 
     def _given_by_callers(
         self, fn: cst.FunctionDef, param: cst.Param
-    ) -> list[cst.BaseExpression] | None:
-        """What the calls of `fn` in the file give its parameter `param`, None
-        where they are not all read, or there is none."""
+    ) -> tuple[list[cst.BaseExpression], bool]:
+        """What the calls of `fn` in the file give its parameter `param`, and
+        whether that is all it is given: not where a call is not read, or
+        there is none, or it is called another way."""
         if _is_workflow(fn):
-            return []  # a value: a node of another graph is no end here
-        given: list[cst.BaseExpression] = []
-        for read in self._tree.names.get(fn.name.value, ()):
-            call = self._parent(read)
-            if read is fn.name or _is_a_label(read, call):
-                continue
-            if not (isinstance(call, cst.Call) and call.func is read and self._of_module(fn)):
-                return None
-            value = _argument(fn, param, call)
-            if value is None:
-                return None
-            given.append(value)
-        return given or None
+            return [], True  # a value: a node of another graph is no end here
+        if id(param) not in self._callers:
+            of_module = self._of_module(fn)
+            given: list[cst.BaseExpression] = []
+            every = of_module and not fn.decorators
+            every = every and not self._known.given.get(fn.name.value, False)
+            for read in self._tree.names.get(fn.name.value, ()):
+                call = self._parent(read)
+                if read is fn.name or _is_a_label(read, call):
+                    continue
+                value = None
+                if of_module and isinstance(call, cst.Call) and call.func is read:
+                    value = _argument(fn, param, call)
+                if value is None:
+                    every = False
+                else:
+                    given.append(value)
+            every = every and bool(given)
+            if not every and param.default is not None:
+                given.append(param.default)
+            self._callers[id(param)] = given, every
+        return self._callers[id(param)]
 
     def _reading(self, name: str) -> Reading:
         if name not in self._readings:
             self._readings[name] = self._engine._reading_of(name)
         return self._readings[name]
 
-    def _lines_reaching(self, scope: cst.FunctionDef | None, name: str) -> list[cst.CSTNode]:
-        """The lines of other functions that give `name` of `scope`, of the
-        module for None: under `global name`, or `nonlocal name`."""
-        reaching = cst.Global if scope is None else cst.Nonlocal
-        return [
-            line
-            for fn in self._tree.functions
-            if scope is None or scope in self._around(fn)
-            if any(
-                isinstance(at, reaching) and name in {one.name.value for one in at.names}
-                for at in self._givers(fn.body)
-            )
-            for line in self._giving(fn.body, name)
-        ]
-
     def _lines_giving(
-        self, scope: cst.FunctionDef, name: cst.Name
+        self, scope: cst.FunctionDef | cst.ClassDef | None, name: cst.Name
     ) -> tuple[list[cst.CSTNode], bool]:
-        """The lines of `scope` that may have given `name` what it holds where
-        it is read, and whether one of them did, whichever way a run came."""
-        reading = self._reading(name.value)
+        """The lines that may have given `name` of `scope`, None for the module,
+        what it holds where it is read, those of other functions included
+        (`global name`, `nonlocal name`), and whether one of `scope` did,
+        whichever way a run came."""
+        reaching = cst.Global if scope is None else cst.Nonlocal
+        others = [
+            line
+            for fn in self._outer_in.get((reaching, name.value), ())
+            if scope is None or scope in self._around(fn)
+            for line in self._giving(fn.body, name.value)
+        ]
+        if scope is None:
+            return others, False
+        lines, surely = self._lines_of(scope, name)
+        return [*lines, *others], surely and not others
 
-        def all_in(*nodes: cst.CSTNode) -> list[cst.CSTNode]:
-            return [line for node in nodes for line in self._giving(node, name.value)]
-
+    def _lines_of(
+        self, scope: cst.FunctionDef | cst.ClassDef, name: cst.Name
+    ) -> tuple[list[cst.CSTNode], bool]:
+        """The lines of `scope` itself, for `_lines_giving`."""
         around = self._around(name)
         if scope not in around:
-            return all_in(scope.body), False
+            return self._giving(scope.body, name.value), False
         around = around[: around.index(scope)]
-        if any(isinstance(node, (cst.FunctionDef, cst.Lambda)) for node in around):
-            return all_in(scope.body), False  # read in a function, whenever that runs
+        if any(isinstance(node, _FUNCTIONS) for node in around):
+            # Read in a function, whenever that runs.
+            return self._giving(scope.body, name.value), False
         found: list[cst.CSTNode] = []
         inner: cst.CSTNode = name
         for node in around:
             given: list[cst.CSTNode] = []
+            names = self._bound_by(node) if isinstance(node, cst.For) else ()
             if isinstance(node, _BLOCKS):
-                above = node.body[: [id(line) for line in node.body].index(id(inner))]
-                for line in reversed(above):
-                    given = all_in(line)
-                    if any(one is line or self._parent(one) is line for one in given) and (
+                for line, lines in self._above(node, inner, name.value):
+                    if any(one is line or self._parent(one) is line for one in lines) and (
                         isinstance(line, (cst.SimpleStatementLine, cst.BaseSmallStatement))
                     ):
-                        return [*found, *given], True
-                    found += given
-                given = []
+                        return [*found, *lines], True
+                    found += lines
             elif isinstance(node, cst.If):
-                given = all_in(node.test)  # the other branch does not run before
+                given = self._giving(node.test, name.value)  # the other branch is not run before
             elif isinstance(node, cst.With):
-                given = all_in(*node.items)
+                given = [line for item in node.items for line in self._giving(item, name.value)]
+                if inner is node.body and given and isinstance(given[-1], cst.WithItem):
+                    return [*found, given[-1]], True
             elif isinstance(node, cst.Match):
-                given = all_in(node.subject)
-                if isinstance(inner, cst.MatchCase) and name.value in reading.matched_by(
-                    node, inner
-                ):
-                    given.append(node)
+                given = list(self._giving(node.subject, name.value))
+                if isinstance(inner, cst.MatchCase) and name.value in self._reading(
+                    name.value
+                ).matched_by(node, inner):
+                    return [*found, node], True
+            elif isinstance(node, cst.For) and inner is node.body and name.value in names:
+                return [*found, node], True  # each turn gives it anew
             elif isinstance(node, (cst.For, cst.While, cst.Try, cst.TryStar)):
-                given = all_in(node)  # an earlier turn, or the lines above a fault
+                given = self._giving(node, name.value)  # an earlier turn, or above a fault
             elif isinstance(node, cst.BaseSmallStatement):
-                given = [line for line in all_in(node) if isinstance(line, cst.NamedExpr)]
+                given = [
+                    line
+                    for line in self._giving(node, name.value)
+                    if isinstance(line, cst.NamedExpr)
+                ]
             found += [line for line in given if line not in found]
             inner = node
         return found, False
@@ -496,98 +696,232 @@ class _Reader:
 
     def _not_read(self, *values: cst.CSTNode) -> Held:
         seen: set[int] = set()
-        return _UNREAD if any(self._may_hold(value, seen) for value in values) else _OTHER
+        if any(self._may_hold(value, seen) for value in values):
+            return _UNREAD
+        self._may_not |= seen
+        return _OTHER
 
     def _may_hold(self, value: cst.CSTNode, seen: set[int]) -> bool:
         """Whether a node of the class may be in what `value` gives, however
         deep: a call in it makes one, or a name in it was given one."""
+        if id(value) in self._may:
+            return True
+        if id(value) in seen or id(value) in self._may_not:
+            return False
+        seen.add(id(value))
         if isinstance(value, cst.Name):
-            return self._name_may_hold(value, seen)
-        if isinstance(value, (cst.Attribute, cst.Arg)):
-            return self._may_hold(value.value, seen)
-        if isinstance(value, cst.Call):
-            made = self._call_may_make(value, seen)
-            if made is not None:
-                return made
-        parts = self._tree.children.get(id(value), ())
-        if isinstance(value, cst.IfExp):
-            parts = [value.body, value.orelse]  # its test is no part of what it gives
-        return any(self._may_hold(part, seen) for part in parts)
+            may = self._name_may_hold(value, seen)
+        elif isinstance(value, cst.Param):
+            may = any(self._may_hold(one, seen) for one in self._put_into(value))
+        elif isinstance(value, cst.Attribute) and self._leads(value):
+            may = True
+        else:
+            made = self._call_may_make(value, seen) if isinstance(value, cst.Call) else None
+            parts = self._tree.children.get(id(value), ())
+            if isinstance(value, (cst.Attribute, cst.Arg, cst.Subscript)):
+                parts = [value.value]
+            elif isinstance(value, cst.IfExp):
+                parts = [value.body, value.orelse]  # its test is no part of what it gives
+            elif isinstance(value, cst.Lambda):
+                parts = [value.body]
+            may = any(self._may_hold(part, seen) for part in parts) if made is None else made
+        if may:
+            self._may.add(id(value))
+        return may
 
     def _call_may_make(self, call: cst.Call, seen: set[int]) -> bool | None:
         """Whether `call` may give a node of the class back; None where it can
         only give back what it is given."""
+        from wfpy.rewrite import _dotted_name
+
+        called = _dotted_name(call.func).rpartition(".")[2]
+        if called in _ANYTHING:
+            return True
+        if called in ("locals", "vars") and not call.args:
+            return self._names_may_hold(call, seen)
         ref = self._callee_text(call)
+        makes = self._engine._call_makes_node(ref)[0] if ref is not None else None
+        ours = self._known.of_class(ref) if ref is not None else None
+        if ours is True or (ours is False and makes is True):
+            return ours
         if isinstance(call.func, cst.Name):
-            if self._keeps_one(call.func, seen):
+            if self._may_hold(call.func, seen):
                 return True
-            for fn in self._tree.functions:
-                if fn.name.value != call.func.value or (ref is None) is self._of_module(fn):
-                    continue
-                if id(fn) in seen:
-                    return False
-                seen.add(id(fn))
-                gives = [
-                    at for at in self._givers(fn.body) if isinstance(at, (cst.Return, cst.Yield))
-                ]
-                return any(self._may_hold(at, seen) for at in gives)
+            if self._functions_named(call.func):
+                return False
             if ref is None:
                 return True  # a class, or a function, that a name of the body holds
         if ref is None:
             return None
-        ours = self._of_class(ref)
-        if ours is None and self._engine._call_makes_node(ref)[0] is not False:
-            return True
-        return ours
+        # A value, or an object of a class: it may hold what it is given.
+        return True if self._leads(call.func) or makes is not False else None
 
-    def _keeps_one(self, name: cst.Name, seen: set[int]) -> bool:
-        """Whether `name` is a class of the file that makes a node of the class
-        in one of its own lines: `self.x = Take()`."""
-        kept = [at for at in self._tree.classes if at.name.value == name.value]
-        kept = [at for at in kept if id(at) not in seen]
-        seen.update(id(at) for at in kept)
+    def _leads(self, node: cst.BaseExpression) -> bool:
+        """Whether `node`, a name or a dotted one, is what another file has that
+        leads to a node of the class, imported by the module or by a function."""
+        head = _head(node, cst.Attribute)
+        scope = self._scope_of(head) if head is not None else None
+        if head is None or (scope is not None and not isinstance(scope, cst.FunctionDef)):
+            return False
+        if scope is not None and not any(
+            isinstance(line, (cst.Import, cst.ImportFrom))
+            for line in self._giving(scope.body, head.value)
+        ):
+            return False
+        return self._known.leads(self._engine._resolve_expr_code(node))
+
+    def _names_may_hold(self, call: cst.Call, seen: set[int]) -> bool:
+        """Whether a name of the function that `call`, a `locals()`, is in may
+        hold a node of the class."""
+        scope = next((s for s in self._scopes(call) if isinstance(s, cst.FunctionDef)), None)
+        if scope is None or (_params(scope) and not _is_workflow(scope)):
+            return True
+        self._giving(scope.body, "")
+        given = self._binding[id(scope.body)].items()
+        put = self._puts().items()
         return any(
-            isinstance(call, cst.Call)
-            and self._type_text(call.func) is not None
-            and self._call_may_make(call, seen) is True
-            for call in (self._tree.attributes if kept else ())
-            if any(at in self._around(call) for at in kept)
+            self._may_hold(source, seen)
+            for source in (
+                *(one for name, lines in given for line in lines for one in _sources(line, name)),
+                *(one for (within, _name), ones in put if within == id(scope) for one in ones),
+            )
         )
 
+    def _functions_named(self, name: cst.Name) -> list[cst.FunctionDef]:
+        """The functions of the file that `name` may be: the module's, or those
+        of a function where it is a name of one."""
+        of_module = self._scope_of(name) is None
+        functions = self._tree.functions.get(name.value, ())
+        return [fn for fn in functions if self._of_module(fn) is of_module]
+
     def _name_may_hold(self, name: cst.Name, seen: set[int]) -> bool:
-        scope = self._scope_of(name)
-        if isinstance(scope, cst.ClassDef) or id(name) in seen:
-            return False
-        seen.add(id(name))
-        if self._keeps_one(name, seen):
+        ref = self._type_text(name)
+        if self._leads(name):
             return True
-        if scope is None:
-            # The class itself, given to what makes one of it, or an object of
-            # the module that holds it, or that a function puts one in.
-            given = [
-                source
-                for line in self._giving(self._engine.module, name.value)
-                for source in _sources(line, name.value)
-            ]
-            for fn in self._tree.functions:
-                given += self._put_into(fn, name.value)
-            return self._of_class(name.value) is True or any(
-                self._may_hold(node, seen) for node in given
-            )
-        if isinstance(scope, cst.Lambda):
-            return True
-        if not isinstance(scope, cst.FunctionDef):
-            return any(self._may_hold(one.iter, seen) for one in _fors(scope))
-        lines, surely = self._lines_giving(scope, name)
-        given = [source for line in lines for source in _sources(line, name.value)]
-        given += self._put_into(scope, name.value)
-        param = _param(scope, name.value)
-        if param is not None and not surely:
-            values = self._given_by_callers(scope, param)
-            if values is None:
+        if ref is not None:
+            # The class itself, given to what makes one of it.
+            ours = self._known.of_class(ref)
+            if ours is True:
                 return True
-            given += values
-        return any(self._may_hold(source, seen) for source in given)
+            if ours is False and self._engine._call_makes_node(ref)[0] is True:
+                return False
+        if any(self._keeps_one(cls, seen) for cls in self._tree.classes.get(name.value, ())):
+            return True
+        for fn in self._functions_named(name):
+            # What it gives, or what stands in its place.
+            gives = [at for at in self._givers(fn.body) if isinstance(at, (cst.Return, cst.Yield))]
+            if any(
+                self._may_hold(at, seen) for at in (*gives, *(d.decorator for d in fn.decorators))
+            ):
+                return True
+        sources, every = self._sources_of(name)
+        return not every or any(self._may_hold(source, seen) for source in sources)
+
+    def _keeps_one(self, cls: cst.ClassDef, seen: set[int]) -> bool:
+        """Whether a line of `cls`, a class of the file, or of one it extends,
+        may make a node of the class: `self.x = Take()`, `kind = Take`."""
+        if id(cls) in seen:
+            return False
+        seen.add(id(cls))
+        for part in (*cls.bases, cls.body):
+            for node in self._every_line(part):
+                if isinstance(node, cst.Attribute):
+                    ref = self._type_text(node)
+                    if ref is not None and self._known.of_class(ref) is True:
+                        return True
+                elif isinstance(node, cst.Name) and not _is_a_label(node, self._parent(node)):
+                    if self._scope_of(node) is None and self._may_hold(node, seen):
+                        return True
+        return False
+
+    def _sources_of(self, name: cst.Name) -> tuple[list[cst.CSTNode], bool]:
+        """What `name` may have been given where it is read, and what may have
+        been put in what it holds; whether that is all of it."""
+        scope = self._scope_of(name)
+        put = self._puts().get((id(scope) if scope is not None else 0, name.value), [])
+        if isinstance(scope, cst.Lambda):
+            return put, False
+        if scope is not None and not isinstance(scope, (cst.FunctionDef, cst.ClassDef)):
+            return [*(one.iter for one in _fors(scope)), *put], True
+        lines, surely = self._lines_giving(scope, name)
+        if scope is None:
+            lines = [*self._giving(self._engine.module, name.value), *lines]
+        given = [source for line in lines for source in _sources(line, name.value)]
+        param = _param(scope, name.value) if isinstance(scope, cst.FunctionDef) else None
+        if param is None or surely or not isinstance(scope, cst.FunctionDef):
+            return [*given, *put], True
+        values, every = self._given_by_callers(scope, param)
+        return [*given, *put, *values], every
+
+    def _put_into(self, param: cst.Param) -> list[cst.CSTNode]:
+        """What the function of `param` puts in what it is given for it."""
+        fn = next(at for at in self._around(param) if isinstance(at, _FUNCTIONS))
+        return self._puts().get((id(fn), param.name.value), [])
+
+    def _puts(self) -> dict[tuple[int, str], list[cst.CSTNode]]:
+        """What the lines of the file put in what each name holds, by the `id`
+        of the name's scope: `xs.append(x)`, `xs[0] = x`, `xs += [x]`,
+        `setattr(xs, "a", x)`, what a call that is given `xs` may, and what is
+        put in it by a second name, `ys = xs`."""
+        if self._put is not None:
+            return self._put
+        found: dict[tuple[int, str], list[cst.CSTNode]] = {}
+        self._put = found
+
+        def put(holder: cst.BaseExpression, *sources: cst.CSTNode) -> None:
+            name = _head(holder, cst.Attribute, cst.Subscript)
+            if name is None:
+                return
+            scope = self._scope_of(name)
+            if scope is None and any(
+                isinstance(line, cst.Import)
+                for line in self._giving(self._engine.module, name.value)
+            ):
+                return  # `np.array(x)`: a module holds nothing
+            found.setdefault((id(scope) if scope is not None else 0, name.value), []).extend(
+                sources
+            )
+
+        for line in self._tree.assigns:
+            if isinstance(line, cst.AugAssign):
+                put(line.target, line.value)
+                continue
+            for target in line.targets:
+                if isinstance(target.target, (cst.Attribute, cst.Subscript)):
+                    put(target.target, line.value)
+                elif isinstance(target.target, cst.Name) and isinstance(line.value, cst.Name):
+                    put(line.value, target.target)
+        for call in self._tree.attributes:
+            if not isinstance(call, cst.Call):
+                continue
+            values = [arg.value for arg in call.args]
+            if isinstance(call.func, cst.Attribute):
+                put(call.func, *values)
+            for arg in call.args:
+                if isinstance(arg.value, cst.Name):
+                    put(arg.value, *self._put_by(call, arg))
+        return found
+
+    def _put_by(self, call: cst.Call, arg: cst.Arg) -> list[cst.CSTNode]:
+        """What `call` may put in what its argument `arg` holds."""
+        from wfpy.rewrite import _is_connect_call
+
+        func = call.func
+        others = [one.value for one in call.args if one is not arg]
+        if isinstance(func, cst.Name):
+            functions = self._functions_named(func)
+            params = [_param_given(fn, call, arg) for fn in functions]
+            if functions and None not in params:
+                return [param for param in params if param is not None]
+            if not functions and func.value != "setattr" and self._is_a_builtin(func):
+                return []
+        return [] if _is_connect_call(call) else [*others, func]
+
+    def _is_a_builtin(self, name: cst.Name) -> bool:
+        import builtins
+
+        given = self._giving(self._engine.module, name.value)
+        return hasattr(builtins, name.value) and self._scope_of(name) is None and not given
 
 
 def _is_workflow(fn: cst.FunctionDef) -> bool:
@@ -603,10 +937,15 @@ def _is_a_label(name: cst.Name, around: cst.CSTNode | None) -> bool:
     return isinstance(around, cst.Arg) and around.keyword is name
 
 
+def _head(node: cst.CSTNode, *through: type[cst.CSTNode]) -> cst.Name | None:
+    """The name `x` of `x.a` and, `through` a subscript too, of `x["a"].b`."""
+    while isinstance(node, through) and isinstance(node, (cst.Attribute, cst.Subscript)):
+        node = node.value
+    return node if isinstance(node, cst.Name) else None
+
+
 def _names_of(scope: cst.CSTNode) -> set[str]:
-    """The names `scope`, one of `_scopes`, binds."""
-    if isinstance(scope, cst.FunctionDef):
-        return locals_of(scope)
+    """The names `scope`, one of `_scopes` and no function, binds."""
     if isinstance(scope, cst.Lambda):
         return {param.name.value for param in _params(scope)}
     if isinstance(scope, cst.ClassDef):
@@ -644,6 +983,18 @@ def _argument(fn: cst.FunctionDef, param: cst.Param, call: cst.Call) -> cst.Base
     return given[place] if place < len(given) else param.default
 
 
+def _param_given(fn: cst.FunctionDef, call: cst.Call, arg: cst.Arg) -> cst.Param | None:
+    """The parameter of `fn` that `call` gives `arg`; None where that is not
+    read."""
+    if any(one.star for one in call.args):
+        return None
+    if arg.keyword is not None:
+        return _param(fn, arg.keyword.value)
+    places = [*fn.params.posonly_params, *fn.params.params]
+    place = [one for one in call.args if one.keyword is None].index(arg)
+    return places[place] if place < len(places) else None
+
+
 def _fors(comprehension: cst.CSTNode) -> list[cst.CompFor]:
     """The `for`s of a comprehension, in order."""
     found: list[cst.CompFor] = []
@@ -666,24 +1017,3 @@ def _sources(line: cst.CSTNode, name: str) -> list[cst.CSTNode]:
     if isinstance(line, cst.WithItem):
         return [line.item]
     return [line.subject] if isinstance(line, cst.Match) else []
-
-
-def _put_into(lines: list[cst.CSTNode], name: str) -> Iterator[cst.CSTNode]:
-    """What `lines` put in what `name` holds."""
-
-    def of_name(node: cst.CSTNode) -> bool:
-        while isinstance(node, (cst.Attribute, cst.Subscript)):
-            node = node.value
-        return isinstance(node, cst.Name) and node.value == name
-
-    for line in lines:
-        if isinstance(line, cst.Call):
-            if isinstance(line.func, cst.Attribute) and of_name(line.func):
-                yield from (arg.value for arg in line.args)
-        elif isinstance(line, cst.AugAssign) and of_name(line.target):
-            yield line.value
-        elif isinstance(line, cst.Assign) and any(
-            isinstance(one.target, (cst.Attribute, cst.Subscript)) and of_name(one.target)
-            for one in line.targets
-        ):
-            yield line.value
