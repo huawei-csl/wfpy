@@ -438,11 +438,11 @@ def test_a_port_of_another_class_is_left(tmp_path: Path, form: str, op: str) -> 
     assert _edges(path) == edges
 
 
-def _said_and_left(path: Path, op: str) -> None:
+def _said_and_left(path: Path, op: str, **args: Any) -> None:
     """The word is not changed, and is said with its line."""
     edges = _edges(path)
 
-    answer = _edit(path, op)
+    answer = _edit(path, op, **args)
 
     assert answer["status"] == "ok", answer
     (said,) = answer["warnings"]
@@ -485,7 +485,24 @@ def test_a_class_that_another_takes_the_place_of_is_not_read(tmp_path: Path) -> 
             f"port 'Plain' of 'x' is connected in 'flow' (line {_connecting(path)} of flow.py): "
             "delete its connections first"
         )
-        _said_and_left(path, "renamePort")
+        # An editor is told no node of the class, and none is renamed by its answer.
+        assert _named_by(path) == []
+        _said_and_left(path, "renamePort", usedIn=[])
+
+
+def test_a_class_that_another_takes_the_place_of_is_not_read_elsewhere(tmp_path: Path) -> None:
+    path = _two_files(tmp_path, "x = Take()\n" + C)
+    tasks = tmp_path / "tasks.py"
+    tasks.write_text(HEAD + "\n\nif YES:\n    Take = Other\n", encoding="utf-8")
+    before = path.read_text(encoding="utf-8")
+    uses = _named_by(tasks)
+    assert uses == [{"file": str(path), "workflow": "", "instances": []}]
+
+    answer = _edit(tasks, "renamePort", usedIn=uses)
+
+    (said,) = answer["warnings"]
+    assert (said["file"], said["line"]) == (str(path), _connecting_in(path))
+    assert path.read_text(encoding="utf-8") == before
 
 
 @pytest.mark.parametrize(
@@ -728,6 +745,21 @@ def test_a_node_the_editor_draws_is_followed(tmp_path: Path, form: str) -> None:
     assert _edges(path) == ["New"]
 
 
+@pytest.mark.parametrize(("made", "said"), [("Take()", 0), ("mixed()[1]", 1), ("Other()", 0)])
+def test_a_workflow_written_as_a_class_is_read(tmp_path: Path, made: str, said: int) -> None:
+    top = (
+        "def mixed():\n    return [Other(), Take()]\n\n\n@workflow\nclass wired_here:\n"
+        f"    m = Make()\n    x = {made}\n    connections = [(m.A, x.Plain)]\n"
+    )
+    path = _write(tmp_path, "c = 0\n", top=top)
+
+    answer = _edit(path, "renamePort")
+
+    line = _line_of(path, "connections = ")
+    assert (answer["status"], [w["line"] for w in answer["warnings"]]) == ("ok", [line] * said)
+    assert ("(m.A, x.New)" in path.read_text(encoding="utf-8")) is (made == "Take()")
+
+
 def test_a_node_the_editor_draws_by_one_of_two_lines_is_followed_and_said(tmp_path: Path) -> None:
     """The run that drew it made it by one of them; another may be otherwise."""
     path = _write(tmp_path, "x = Other()\nif YES:\n    x, z = pair()\n" + C)
@@ -739,6 +771,106 @@ def test_a_node_the_editor_draws_by_one_of_two_lines_is_followed_and_said(tmp_pa
     (said,) = answer["warnings"]
     assert said["message"].startswith(f"Line {line} now names 'New' of 'x', which may be a node ")
     assert _edges(path) == ["New"]
+
+
+MIXED = "def mixed():\n    return [Other(), Take()]\n"
+
+
+def _named_by(path: Path) -> list[dict[str, Any]]:
+    """What `portUses` answers of the class `Take` of `path`: what an editor
+    sends back with each edit."""
+    answer = _handle_request({"file": str(path), "op": "portUses", "args": {"entity": "Take"}})
+    assert answer.status == "ok" and answer.diagnostic is not None, answer
+    uses: list[dict[str, Any]] = answer.diagnostic["usedIn"]
+    return uses
+
+
+@pytest.mark.parametrize(
+    "again",
+    [
+        "x = mixed()[0]\n" + C,
+        "for x in mixed():\n    " + C,
+        "for kind in (Other, Take):\n    x = kind()\n    " + C,
+        "x, z = mixed()\n" + C,
+    ],
+    ids=["an item", "a for", "a class of a list", "a tuple"],
+)
+def test_a_name_that_portuses_gives_is_the_class_s_by_its_own_line(
+    tmp_path: Path, again: str
+) -> None:
+    """`portUses` names `x` for the line `x = Take()`; what another line gives
+    it is said."""
+    path = _write(tmp_path, "x = Take()\n" + C + again, top=MIXED)
+    uses = _named_by(path)
+    assert uses == [{"file": str(path), "workflow": "flow", "instances": ["x"]}]
+
+    answer = _edit(path, "renamePort", usedIn=uses)
+
+    (said,) = answer["warnings"]
+    line = _line_of(path, "connect(m.A")
+    assert line > _line_of(path, "x = Take()") + 1
+    assert said["message"] == (
+        f"Line {line} now names 'New' of 'x', which may be a node of another class. "
+        "If so, write 'Plain' there."
+    )
+
+
+@pytest.mark.parametrize(
+    "flow",
+    [
+        "def inner():\n    m = Make()\n    for i in range(2):\n        x = mixed()[i]\n        ",
+        "def inner():\n    m, i = Make(), 0\n    while i < 2:\n        x = mixed()[i]\n"
+        "        i += 1\n        ",
+        "def inner():\n    m = Make()\n    for x in mixed():\n        ",
+        "def inner(number=1):\n    m = Make()\n    x = mixed()[number]\n    ",
+        "def inner():\n    m = Make()\n    if YES:\n        x = mixed()[1]\n"
+        "    else:\n        x = mixed()[0]\n    ",
+    ],
+    ids=["a for", "a while", "the name of a for", "a parameter", "two lines"],
+)
+def test_a_node_that_a_run_drew_may_be_another_class_s_the_next_time(
+    tmp_path: Path, flow: str
+) -> None:
+    top = f"{MIXED}\n\n@workflow(inputs={{}}, outputs={{}})\n{flow}{C}"
+    path = _write(tmp_path, "c = 0\n", top=top)
+    drawn = [{"file": str(path), "workflow": "inner", "instances": ["x"]}]
+
+    answer = _edit(path, "renamePort", usedIn=drawn)
+
+    (said,) = answer["warnings"]
+    line = _line_of(path, "connect(m.A")
+    assert said["message"].startswith(f"Line {line} now names 'New' of 'x', which may be a node ")
+
+
+@pytest.mark.parametrize(("first", "said"), [("Take()", 1), ("mixed()[1]", 2)])
+def test_a_node_that_a_run_drew_in_one_of_two_workflows_of_a_name(
+    tmp_path: Path, first: str, said: int
+) -> None:
+    build = (
+        "def build_{0}():\n    @workflow(inputs={{}}, outputs={{}})\n    def inner():\n"
+        "        m, x = Make(), {1}\n        connect(m.A, x.Plain)\n\n    return inner\n"
+    )
+    top = "\n\n".join([MIXED, build.format(0, first), build.format(1, "mixed()[0]")])
+    path = _write(tmp_path, "c = 0\n", top=top)
+    drawn = [{"file": str(path), "workflow": "inner", "instances": ["x"]}]
+
+    answer = _edit(path, "renamePort", usedIn=drawn)
+
+    assert len(answer["warnings"]) == said, answer
+    assert all(" now names 'New' of 'x', which may " in w["message"] for w in answer["warnings"])
+
+
+def test_a_class_that_the_workflow_imports_is_followed_in_a_loop(tmp_path: Path) -> None:
+    """Its line is the one that `portUses` reads, whatever the turn."""
+    body = "for _ in range(2):\n    from tasks import Take\n\n    x = Take()\n    " + C
+    path = _two_files(tmp_path, body, "from tasks import Make")
+    uses = _uses(tmp_path)
+    assert uses == [{"file": str(path), "workflow": "flow", "instances": ["x"]}]
+
+    answer = _edit(tmp_path / "tasks.py", "renamePort", usedIn=uses)
+
+    assert (answer["status"], answer["warnings"]) == ("ok", []), answer
+    assert "x.New" in path.read_text(encoding="utf-8")
 
 
 def test_a_class_that_may_have_the_port_is_no_other_class(tmp_path: Path) -> None:
@@ -803,6 +935,94 @@ def test_a_node_in_another_file_is_followed(
     assert (answer["status"], answer["warnings"]) == ("ok", []), answer
     after = path.read_text(encoding="utf-8")
     assert ".Plain" not in after and ".New)" in after
+
+
+@pytest.mark.parametrize(
+    ("imports", "made"),
+    [
+        ("from . import tasks", "tasks.Take()"),
+        ("from top.pkg import tasks", "tasks.Take()"),
+        ("from . import tasks as kinds", "kinds.Take()"),
+        ("if True:\n    from top.pkg import tasks", "tasks.Take()"),
+        ("from .. import pkg", "pkg.tasks.Take()"),
+    ],
+    ids=["from .", "from the package", "as", "in an if", "the package"],
+)
+def test_a_class_of_a_module_that_a_package_gives_is_followed(
+    tmp_path: Path, imports: str, made: str
+) -> None:
+    (tmp_path / "pyproject.toml").write_text("[project]\nname = 'top'\n", encoding="utf-8")
+    package = tmp_path / "top" / "pkg"
+    package.mkdir(parents=True)
+    for folder in (package.parent, package):
+        (folder / "__init__.py").write_text("", encoding="utf-8")
+    path = _two_files(package, f"x = {made}\n" + C, f"{imports}\nfrom .tasks import Make")
+    text = path.read_text(encoding="utf-8").replace("import tasks\n", "", 1)
+    path.write_text(text, encoding="utf-8")
+    uses = _uses(package)
+    assert uses == [{"file": str(path), "workflow": "flow", "instances": ["x"]}]
+
+    deleted = _edit(package / "tasks.py", "deleteEntityPort", usedIn=uses)
+    renamed = _edit(package / "tasks.py", "renamePort", usedIn=uses)
+
+    assert (deleted["status"], deleted["code"]) == ("error", "port_in_use"), deleted
+    assert (renamed["status"], renamed["warnings"]) == ("ok", []), renamed
+    assert "x.New" in path.read_text(encoding="utf-8")
+
+
+#: A file that is given the node, and how many entries the edit has for it.
+OF_LIBRARIES = {
+    "an annotation": (
+        "from drawing import Plain\n\n\ndef told(x: Plain.Plain, y: Plain.Plain) -> Plain.Plain:\n"
+        "    return Plain.new('RGB', x)\n",
+        0,
+    ),
+    "an optional library": (
+        "try:\n    from drawing import Plain\nexcept ImportError:\n    Plain = None\n\n\n"
+        "def told(x):\n    return Plain.new(x), Plain.Plain\n",
+        0,
+    ),
+    "imported by the function": (
+        "def told(x):\n    from drawing import Plain\n\n    Plain.new(x)\n"
+        "    return Plain.open('a').Plain\n",
+        0,
+    ),
+    "the node, twice in a line": ("def told(x):\n    return x.Plain, x.Plain\n", 1),
+    "what a library keeps of the file": (
+        "from drawing import kept\n\n\ndef told(x):\n    kept.x = x\n    return kept.x.Plain\n",
+        1,
+    ),
+    "a name of another file": (
+        "from last import KEPT as kept\n\n\ndef told(x):\n    kept.append(x)\n"
+        "    return kept[0].Plain\n",
+        1,
+    ),
+    "a name of another file, imported by the function": (
+        "def told(x):\n    from last import KEPT\n\n    KEPT.append(x)\n    return KEPT[0].Plain\n",
+        1,
+    ),
+    "a name of the function's own": (
+        "from drawing import kept\n\n\ndef told(x):\n    kept = []\n    kept.append(x)\n"
+        "    return kept[0].Plain\n",
+        1,
+    ),
+}
+
+
+@pytest.mark.parametrize("form", OF_LIBRARIES)
+def test_a_name_of_a_library_is_no_node(tmp_path: Path, form: str) -> None:
+    """`Image.Image` of `from PIL import Image`, for a port named `Image`."""
+    text, count = OF_LIBRARIES[form]
+    imports = "from tasks import Make, Take\nfrom others import told"
+    _two_files(tmp_path, "x = Take()\ntold(x)\n", imports)
+    (tmp_path / "others.py").write_text(text, encoding="utf-8")
+    (tmp_path / "last.py").write_text("KEPT = []\n", encoding="utf-8")
+    uses = _uses(tmp_path)
+    assert {Path(use["file"]).name for use in uses} == {"flow.py", "others.py"}
+
+    answer = _edit(tmp_path / "tasks.py", "renamePort", usedIn=uses)
+
+    assert answer["status"] == "ok" and len(answer["warnings"]) == count, answer
 
 
 def test_a_word_left_in_another_file_is_said_with_the_file(tmp_path: Path) -> None:
@@ -1189,7 +1409,9 @@ def test_a_class_imported_from_one_of_two_places(tmp_path: Path, second: str, sa
     )
     path = _two_files(tmp_path, "x, z = Take(), 1\n" + C, imports)
     (tmp_path / "others.py").write_text(HEAD, encoding="utf-8")
-    uses = [{"file": str(path), "workflow": "", "instances": []}]
+    uses = _uses(tmp_path)
+    named = {"workflow": "", "instances": []} if said else {"workflow": "flow", "instances": ["x"]}
+    assert uses == [{"file": str(path), **named}]
 
     answer = _edit(tmp_path / "tasks.py", "renamePort", usedIn=uses)
 

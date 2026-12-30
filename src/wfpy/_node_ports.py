@@ -83,15 +83,21 @@ class Known:
     #: Whether the nodes of a type, by its text, have the port as the class's
     #: own; None where the type is not read.
     of_class: Callable[[str], bool | None]
-    #: By workflow, the nodes of the class an editor draws, which a run made,
-    #: and those that a reading of the workflow has.
+    #: By workflow, the nodes of the class that the editor names, some of them by
+    #: the run that drew them, and those that a reading of the workflow has.
     drawn: Mapping[str, Collection[str]]
     instances: Mapping[str, Collection[str]]
+    #: The names of a workflow that a line of it makes a node of the class, as
+    #: `portUses` reads it (`ProjectIndex.instances_of`).
+    made: Callable[[str], Collection[str]]
     #: Whether a name of another file leads to a node of the class
     #: (`ProjectIndex.leading`).
     leads: Callable[[str], bool]
     #: The modules of the project that the file imports whole, by their text.
     modules: Collection[str]
+    #: Whether an import takes a name from another file of the project, and not
+    #: from a library (`ProjectIndex.imports_own`).
+    of_project: Callable[[str], bool]
     #: The functions, classes and lambdas of the module that a function which
     #: may have a node calls or hands on: whether one of another file does.
     given: Mapping[str, bool]
@@ -379,12 +385,14 @@ class _Reader:
 
     def _functions_that_build(self) -> set[int]:
         """The `id` of each function of the file that may make a part of a
-        graph: a workflow, a function that writes a `connect()`, and one that
-        such a function calls by its name."""
+        graph: a workflow, one written as a class too, a function that writes a
+        `connect()`, and one that such a function calls by its name."""
         from wfpy.rewrite import _is_connect_call
 
         every = [fn for fns in self._tree.functions.values() for fn in fns]
         building: list[cst.CSTNode] = [fn for fn in every if _is_workflow(fn)]
+        for classes in self._tree.classes.values():
+            building += [cls for cls in classes if _is_workflow(cls)]
         for at in self._tree.attributes:
             if _is_connect_call(at):
                 building += [s for s in self._scopes(at) if isinstance(s, cst.FunctionDef)]
@@ -581,9 +589,26 @@ class _Reader:
                 held |= self._held(value)
             held |= frozenset() if every else _UNREAD
         if None in held and name.value in self._known.drawn.get(scope.name.value, ()):
-            # An editor draws the node of the name, which a run made.
-            return held | _OURS if len(lines) > 1 else _OURS
+            return _OURS if self._drawn_by(lines, name.value, scope) else held | _OURS
         return held or _OTHER
+
+    def _drawn_by(
+        self, lines: list[cst.CSTNode], name: str, scope: cst.FunctionDef | cst.ClassDef
+    ) -> bool:
+        """Whether what `lines` give `name` of the workflow `scope` is always the
+        node that the editor names: one line does, and no other of the workflow.
+        A run that drew the node says neither the turn of a loop that made it,
+        nor what it gave a parameter, nor which workflow of that name it ran."""
+        if len(lines) != 1 or self._giving(scope.body, name) != lines:
+            return False
+        workflow = scope.name.value
+        if name in self._known.made(workflow):
+            return True
+        given = _params(scope) if isinstance(scope, cst.FunctionDef) else []
+        loops = [
+            at for at in (*lines, *self._around(lines[0])) if isinstance(at, (cst.For, cst.While))
+        ]
+        return len(self._tree.functions.get(workflow, ())) == 1 and not given and not loops
 
     def _by_line(self, line: cst.CSTNode, name: str) -> Held:
         """What the one line `line` gives `name`, nothing where that is a
@@ -926,7 +951,7 @@ class _Reader:
             if not isinstance(call, cst.Call):
                 continue
             values = [arg.value for arg in call.args]
-            if isinstance(call.func, cst.Attribute):
+            if isinstance(call.func, cst.Attribute) and not self._of_a_library(call.func):
                 put(call.func, *values)
             for arg in call.args:
                 if isinstance(arg.value, cst.Name):
@@ -948,6 +973,16 @@ class _Reader:
                 return []
         return [] if _is_connect_call(call) else [*others, func]
 
+    def _of_a_library(self, func: cst.Attribute) -> bool:
+        """Whether `func` is of a name that the file imports from a library,
+        which keeps no node it is given: `Image.new`."""
+        name = _head(func, cst.Attribute)
+        if name is None or self._known.of_project(name.value):
+            return False
+        scope = self._scope_of(name)
+        within = scope.body if isinstance(scope, cst.FunctionDef) else self._engine.module
+        return any(isinstance(line, cst.ImportFrom) for line in self._giving(within, name.value))
+
     def _is_a_builtin(self, name: cst.Name) -> bool:
         import builtins
 
@@ -955,7 +990,7 @@ class _Reader:
         return hasattr(builtins, name.value) and self._scope_of(name) is None and not given
 
 
-def _is_workflow(fn: cst.FunctionDef) -> bool:
+def _is_workflow(fn: cst.FunctionDef | cst.ClassDef) -> bool:
     from wfpy.rewrite import _decorator_name
 
     return any(_decorator_name(dec) == "workflow" for dec in fn.decorators)

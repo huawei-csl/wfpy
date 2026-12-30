@@ -10910,12 +10910,20 @@ class RewriteEngine:
                     return of.file != file and of in lead
                 return modules.get(ref) in homes
 
+            @functools.cache
+            def made(workflow: str) -> list[str]:
+                named = [fn for fn in index.workflows(file) if fn.name == workflow]
+                of = Definition(here, entity)
+                return index.instances_of(file, named[0], of) if len(named) == 1 else []
+
             return Known(
                 of_class=has,
                 drawn=drawn,
                 instances=instances.get(id(engine), {}),
+                made=made,
                 leads=leads,
                 modules=modules,
+                of_project=functools.cache(functools.partial(index.imports_own, file)),
                 given={of.name: other for of, other in given.items() if of.file == file},
             )
 
@@ -10975,6 +10983,7 @@ class RewriteEngine:
         where the file writes it, if it does: there is what to change."""
         said: list[dict[str, Any]] = []
         written: set[int] = set()
+        texts: set[tuple[int, str]] = set()
         for engine, word in sorted(words, key=lambda one: one[0] is not self):
             changed = new is not None and word.ours and word.word is not None
             if changed and word.sure:
@@ -11024,7 +11033,9 @@ class RewriteEngine:
                     "message": text,
                 }
                 for place, text in messages or [(line, message)]
+                if (id(engine), text) not in texts
             ]
+            texts.update((id(engine), text) for _place, text in messages or [(line, message)])
         return said
 
     def _refuse_strings_naming(

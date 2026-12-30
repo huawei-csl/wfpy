@@ -339,6 +339,27 @@ class ProjectIndex:
                         found[alias.asname or alias.name] = at
         return self._modules[file]
 
+    def packaged(self, file: Path, dotted: str) -> Path | None:
+        """The file of the project that ``dotted`` is where the module ``file``
+        writes ``from pkg import dotted``."""
+        tree, found = self.tree(file), None
+        for stmt in _module_statements(tree.body if tree is not None else []):
+            if isinstance(stmt, ast.ImportFrom):
+                found = self.by_import(file, stmt, f"{dotted}.*") or found
+        return found[0] if found is not None else None
+
+    def imports_own(self, file: Path, name: str) -> bool:
+        """Whether a ``from ... import`` of ``file`` takes ``name`` from a file of
+        the project, and not from a library."""
+        tree = self.tree(file)
+        statements = _module_statements(tree.body if tree is not None else [])
+        return any(
+            self._import_source(file, stmt)[0] is not None
+            for stmt in (*statements, *self._inner_imports(file))
+            if isinstance(stmt, ast.ImportFrom)
+            and any((alias.asname or alias.name) == name for alias in stmt.names)
+        )
+
     def _inner_imports(self, file: Path) -> list[ast.Import | ast.ImportFrom]:
         """The imports that the functions and the classes of ``file`` write."""
         file = self._whole(file)
@@ -549,7 +570,10 @@ class ProjectIndex:
                     head = head.value
                 if not isinstance(head, ast.Name) or head.id in local_classes:
                     continue
-                if self._is(path, func, target, imports):
+                if self._is(path, func, target, imports) and not (
+                    # Another line gives the name, or the class's own, something else.
+                    self.given_two(path, head.id) or self.given_two(target.file, target.name)
+                ):
                     yield name, func
 
     def _is(
@@ -1324,10 +1348,12 @@ def control_kind(index: ProjectIndex, file: str | Path, ref: str) -> str | None:
 
 
 def _dotted_module(index: ProjectIndex, file: Path, dotted: str) -> Path | None:
-    """The project file ``dotted`` names in ``file`` after ``import pkg.mod``
-    or ``import pkg.mod as dotted``."""
+    """The project file ``dotted`` names in ``file`` after ``import pkg.mod``,
+    ``import pkg.mod as dotted`` or ``from pkg import dotted``."""
     head = dotted.split(".")[0]
     bound = index.binding(file, head)
+    if bound is None:
+        return index.packaged(file, dotted)
     if not isinstance(bound, External) or bound.name:
         return None
     for candidate in (dotted, bound.module + dotted[len(head) :], bound.module):
