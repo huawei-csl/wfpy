@@ -292,15 +292,40 @@ of another file of the project. `line(locals())` is read too, with
 `location` is the helper's own `connect()`.
 
 A call that is not known is not guessed. Its connections are left out, and
-the graph says so with the warning `block_not_read` at the line of the body's
-call ("The connections written in the `wire(...)` at line 20 are not read
-without running the file: this drawing may lack them."), and on the nodes it
-is given. So it is for a call with a spread (`wire(*pair)`), for one written
-in a list or in a condition, for a helper that calls itself, has a decorator
-or is defined twice in the branches of an `if` or a `try`, for one of another
-file that makes a node, for a node the helper takes from a list or gives a
-name in a block, and for what a helper writes below an `if` that may have
-returned.
+the graph says so with one warning, `block_not_read`, at the line of the
+body's call ("This drawing may lack the connections of `wire(...)` at line 20:
+they are not read without running the file."), and so do the nodes it is given
+("This node may lack connections: those of `wire(...)` at line 20 are not read
+without running the file."). So it is for:
+
+- a call with a spread (`wire(*pair)`), and one written in a list or in a
+  condition;
+- a helper that calls itself, has a decorator, is a context manager
+  (`with wiring(a, b):`) or is defined twice in the branches of an `if` or a
+  `try`;
+- a helper of another file that makes a node;
+- a lambda, a class whose `__init__` connects (`Pair(a, b)`), `super().wire(...)`,
+  a function imported in the body, `connect` by another name
+  (`from wfpy import connect as link`), and a function that is given a helper
+  to call (`partial(wire, a)`, `map(wire, ...)`);
+- a function or a method that the file may put another in the place of
+  (`kit.wire = other`, `setattr(...)`, `patch.object(...)`);
+- a node the helper takes from a list or gives a name in a block, and what a
+  helper writes below an `if` that may have returned, or in a
+  `with suppress(...)`;
+- a helper past the 1,000th that one workflow's body calls, through the
+  helpers it calls.
+
+A helper that may give `None` or the node it makes (`if n < 1: return None`,
+then `return Dst()`) is drawn with that node, and a decorated one with the
+node its own code makes; where several `return`s make one, it is the last.
+Where a name of the body holds what only a run says, a run may call one of
+the nodes by that name: the node says so (`name_not_sure`). A warning of a
+line in another file names the file ("at line 7 of kit.py").
+
+Three forms are left out with no warning, since the file's text shows no call
+of a function that connects: a property that connects (`kit.wired`), an
+operator (`a >> b`, by a class's `__rshift__`), and a name that `exec` makes.
 
 An end on what an object holds (`n.first.In`, `nodes[0].In`) is read only for
 such a `SimpleNamespace`, `dict(...)` or `locals()` that nothing changes.
@@ -357,7 +382,8 @@ bases or one from another package, or one that another line changes; and nothing
 of an action whose keys are written by a name.
 
 The codes of a graph's warnings: `port_without_direction`, `second_producer`,
-`duplicate_connection`, `nothing_carried`, `name_withheld`, `block_not_read`,
+`duplicate_connection`, `nothing_carried`, `name_withheld`, `name_not_sure`,
+`block_not_read`,
 `type_not_read`, `end_not_read`, `action_key`, and, for a class whose `action`
 wfpy infers, `inferred_action_without_output` (what it returns goes nowhere) and
 `inferred_action_reads_less` (it has fewer parameters than the class has inputs,

@@ -1526,8 +1526,15 @@ and Claude Code a turn as well.
   keyword, by default, through another helper, a method, or a function of
   another file of the project.
   - A call the sidecar cannot read (`wire(*pair)`, a helper that calls
-    itself, a decorated one) draws nothing, and the graph says so at the line
-    of the call.
+    itself, a decorated one, a context manager, a lambda, a constructor that
+    connects, a function imported in the body) draws no edge, and the graph
+    says so at the line of the call: "This drawing may lack the connections
+    of `wire(...)` at line 20".
+  - A name bound again by the statement that gives it to the helper
+    (`cur = then(cur)`) gives the helper the node it held before.
+  - A helper that may return early (`if n < 1: return None`) or that has a
+    decorator still has the node it makes in the drawing, with its type.
+  - A warning of a line in another file names that file.
   - Two producers of one port, or a pair connected twice, through a helper
     are said at the line of the body's call, in the run's words.
   - `connect` refuses a pair that a helper joins already

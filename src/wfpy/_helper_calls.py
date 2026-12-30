@@ -30,12 +30,14 @@ from wfpy._unread_blocks import _decorator_word
 
 @dataclass(frozen=True)
 class Helper:
-    """The function a call runs: the file and the line of its ``def``, and
-    whether its first parameter is the object or the class it is called on."""
+    """The function a call runs: the file and the line of its ``def``,
+    whether its first parameter is the object or the class it is called on,
+    and whether it returns anything."""
 
     file: Path
     line: int
     on_first: bool
+    gives: bool = True
 
 
 def _binds(stmt: ast.stmt, name: str) -> bool:
@@ -66,6 +68,57 @@ def _in_force(body: list[ast.stmt], name: str) -> ast.stmt | None:
     return binding[-1] if binding else None
 
 
+def _word(expr: ast.expr) -> str:
+    """The last name of `a.b.c`, of a call of it, or of a subscript of it."""
+    while isinstance(expr, (ast.Call, ast.Subscript)):
+        expr = expr.func if isinstance(expr, ast.Call) else expr.value
+    return expr.attr if isinstance(expr, ast.Attribute) else getattr(expr, "id", "")
+
+
+def _written_over(tree: ast.Module, name: str, *, method: bool) -> bool:
+    """Whether a file may give ``name``, a function of a module or a
+    ``method``, another value than its ``def`` where no name says so:
+    ``kit.wire = other``, ``setattr(kit, "wire", other)``,
+    ``patch.object(kit, "wire")``, ``globals()["wire"] = other``."""
+    modules = {
+        alias.asname or alias.name.partition(".")[0]
+        for part in ast.walk(tree)
+        if isinstance(part, (ast.Import, ast.ImportFrom))
+        for alias in part.names
+    }
+
+    def said(value: ast.AST) -> bool:
+        """``value`` is the name as a string (`"wire"`, `"kit.wire"`,
+        `__name__ + ".wire"`), or, for a method, what only a run says."""
+        texts = [part.value for part in ast.walk(value) if isinstance(part, ast.Constant)]
+        if any(isinstance(text, str) and text.rpartition(".")[2] == name for text in texts):
+            return True
+        return method and not isinstance(value, ast.Constant)
+
+    for part in ast.walk(tree):
+        if isinstance(part, ast.Attribute) and not isinstance(part.ctx, ast.Load):
+            of = part.value.id if isinstance(part.value, ast.Name) else ""
+            if part.attr == name and (method or of in modules):
+                return True
+        elif isinstance(part, ast.Subscript) and not isinstance(part.ctx, ast.Load):
+            if _word(part.value) in ("globals", "vars", "__dict__") and said(part.slice):
+                return True
+        elif isinstance(part, ast.Call):
+            word = _word(part.func)
+            if word in ("setattr", "delattr", "object") and len(part.args) > 1:
+                if said(part.args[1]):
+                    return True
+            elif word in ("setattr", "patch") and part.args:
+                if said(part.args[0]):
+                    return True
+            elif word == "update" and isinstance(part.func, ast.Attribute):
+                if _word(part.func.value) in ("globals", "vars", "__dict__"):
+                    names = {keyword.arg for keyword in part.keywords}
+                    if name in names or part.args or None in names:
+                        return True
+    return False
+
+
 def _runs_when_called(function: ast.stmt) -> bool:
     """Whether a call of ``function`` runs its body: no generator's does."""
     if not isinstance(function, ast.FunctionDef):
@@ -88,6 +141,8 @@ class Helpers:
         self.index = index
         # Each name is looked up once: a drawing asks of a call many times.
         self._found: dict[tuple[str, str | None], Helper | None] = {}
+        # The calls whose function the files may put another in the place of.
+        self.replaced: set[tuple[str, str | None]] = set()
 
     def of(self, callee: str, made_by: str | None = None) -> Helper | None:
         """The function that a call of ``callee`` runs, or None where it is
@@ -96,7 +151,10 @@ class Helpers:
         ``callee`` begins with, a method of which it is, or its ``__call__``."""
         key = (callee, made_by)
         if key not in self._found:
+            self._put_over = False
             self._found[key] = self._look_up(callee, made_by)
+            if self._put_over:
+                self.replaced.add(key)
         return self._found[key]
 
     def _look_up(self, callee: str, made_by: str | None) -> Helper | None:
@@ -113,9 +171,37 @@ class Helpers:
             if isinstance(function, ast.ClassDef) or not self._plain(function):
                 return None
             assert isinstance(function, ast.FunctionDef)
+            if self._over(found.file, found.name, method=False):
+                return None
             return Helper(found.file, function.lineno, False)
         owner, dot, method = callee.rpartition(".")
         return self._method(owner, method, on_class=True) if dot else None
+
+    def written(self, callee: str) -> Helper | None:
+        """The function of the project that ``callee`` names, also one that a
+        decorator may turn into another."""
+        here = self.index.tree(self.file)
+        if here is None or _bindings(here.body, callee.partition(".")[0]) is None:
+            return None
+        found, called = _ref_binding(self.index, self.file, callee)
+        tree = self.index.tree(found.file) if isinstance(found, Definition) else None
+        if tree is None or called or not isinstance(found, Definition):
+            return None
+        function = _in_force(tree.body, found.name)
+        if not isinstance(function, ast.FunctionDef) or not _runs_when_called(function):
+            return None
+        gives = any(
+            isinstance(part, ast.Return) and not isinstance(part.value, (ast.Constant, type(None)))
+            for part in ast.walk(function)
+        )
+        return Helper(found.file, function.lineno, False, gives)
+
+    def _over(self, file: Path, name: str, *, method: bool) -> bool:
+        trees = [self.index.tree(place) for place in dict.fromkeys((self.file, file))]
+        self._put_over = any(
+            tree is not None and _written_over(tree, name, method=method) for tree in trees
+        )
+        return self._put_over
 
     @staticmethod
     def _plain(function: ast.stmt | None) -> bool:
@@ -138,6 +224,13 @@ class Helpers:
                 return None
             if any(_decorator_word(decorator) != "dataclass" for decorator in klass.decorator_list):
                 return None
+            # What an attribute of the object is may be its class's to say.
+            if any(
+                _binds(stmt, own)
+                for own in ("__new__", "__getattribute__")
+                for stmt in _module_statements(klass.body, True)
+            ):
+                return None
             if any(_binds(stmt, name) for stmt in _module_statements(klass.body, True)):
                 break
             # One base at a time: of several, which one has it is not read.
@@ -151,6 +244,8 @@ class Helpers:
             return None
         kinds = [ast.unparse(decorator) for decorator in method.decorator_list]
         if kinds not in ([], ["staticmethod"], ["classmethod"]):
+            return None
+        if self._over(found.file, name, method=True):
             return None
         # `Wiring.wire(w, a, b)`: a plain method called on its class takes
         # the object as any other argument.

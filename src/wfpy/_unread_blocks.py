@@ -38,7 +38,7 @@ from __future__ import annotations
 import ast
 import builtins
 import sys
-from collections.abc import Iterator
+from collections.abc import Collection, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -55,6 +55,10 @@ NODE_NOT_PORT = "node_not_port"
 NOT_A_PORT = "not_a_port"
 # What a call may write when what it is bound to is not known.
 _UNKNOWN = "unknown"
+# With "nodes": the call is of a node's type itself, not of what makes one.
+_TYPE = "type"
+# Nodes that making an object makes (`Pair(b)`), which is no node itself.
+_INSIDE = "nodes of an object"
 
 # The decorators of wfpy whose class or function is a node's type.
 _NODE_DECORATORS = frozenset(
@@ -70,6 +74,8 @@ _GRAPH_CALLS = {
     "loop": "if_ or loop constructs",
 }
 _ORDER = ("connections", "nodes", "if_ or loop constructs")
+# What making an object of a class runs.
+_CONSTRUCTORS = ("__init__", "__post_init__", "__new__")
 _STDLIB = frozenset(getattr(sys, "stdlib_module_names", ()))
 
 
@@ -198,12 +204,13 @@ class Reader:
             # A call whose type is not known is drawn as a node outside a
             # block (`makes_node`): inside one, it is one the drawing may lack.
             writes.add("nodes")
-        return [word for word in _ORDER if word in writes], found.names
+        return in_order(writes), found.names
 
     def called(self, dotted: str, made_by: str | None = None) -> list[str]:
-        """What a call of `dotted` in the workflow's body is known to write of
-        the graph (the words of `block`); `made_by` is the call that makes
-        the object, where it is a method of one the body holds."""
+        """What the function, or the class's constructor, that a call of
+        `dotted` in the workflow's body runs is known to write of the graph
+        (the words of `block`), none for a node's type; `made_by` is the call
+        that makes the object, where it is a method of one the body holds."""
         head, _, method = dotted.partition(".")
         if made_by is not None:
             dotted = f"{made_by}.{method or '__call__'}"
@@ -212,7 +219,43 @@ class Reader:
         for name in self._given(head) if made_by is not None and not method else ():
             # `join = partial(wire)`: a call of it calls `wire`.
             writes |= reader._writes(self.file, name, frozenset())
-        return [word for word in _ORDER if word in writes]
+        return [] if _TYPE in writes else in_order(writes)
+
+    def called_as_imported(
+        self, written: ast.Import | ast.ImportFrom, name: str, rest: str = ""
+    ) -> list[str]:
+        """The same of a call of `name`, or of `rest` behind its dot, that a
+        body imports itself by the statement `written`."""
+        for alias in written.names:
+            if (alias.asname or alias.name.partition(".")[0]) != name:
+                continue
+            bound: Definition | External | None
+            if isinstance(written, ast.Import):
+                bound = External(alias.name if alias.asname else name, "")
+            else:
+                source, module = self.index._import_source(self.file, written)
+                bound = External(module, alias.name)
+                if source is not None:
+                    found = self.index.binding(source, alias.name, runtime=True)
+                    bound = found or External(f"{module}.{alias.name}", "")
+            writes = self._as_it_runs()._bound_writes(bound, rest, frozenset())
+            return [] if _TYPE in writes else in_order(writes)
+        return []
+
+    def methods_named(self, name: str) -> list[str]:
+        """The same of a call of a method `name` of a class of the file that
+        is not known (`super().wire(a, b)`)."""
+        writes: set[str] = set()
+        tree = self.index.tree(self.file)
+        for klass in ast.walk(tree) if tree is not None else ():
+            for method in klass.body if isinstance(klass, ast.ClassDef) else ():
+                if isinstance(method, ast.FunctionDef) and method.name == name:
+                    writes |= self._as_it_runs()._definition_writes(self.file, method, frozenset())
+        return in_order(writes)
+
+    def is_a_type(self, dotted: str) -> bool:
+        """Whether `dotted` is a node's type, not a function that makes one."""
+        return _TYPE in self._writes(self.file, dotted, frozenset(), here=True)
 
     def made_by(self, name: str) -> str | None:
         """What the module calls to make the object it keeps as `name`
@@ -248,7 +291,7 @@ class Reader:
         for part in ast.walk(tree) if tree is not None and lines else ():
             if isinstance(part, ast.FunctionDef) and part.lineno in lines:
                 writes |= self._as_it_runs()._definition_writes(self.file, part, frozenset())
-        return [word for word in _ORDER if word in writes]
+        return in_order(writes)
 
     def _as_it_runs(self) -> Reader:
         """The reader of what a call itself writes: what a function written
@@ -432,6 +475,8 @@ class Reader:
             top = dotted.split(".")[0]
             if any(dotted.startswith(f"{m}.") for m in _WFPY_NODE_MODULES):
                 return self._wfpy_writes(dotted, seen)
+            if top == "wfpy" and dotted.rpartition(".")[2] == "connect":
+                return frozenset({"connections"})  # `connect as link`
             if top == "wfpy" or top in _STDLIB:
                 return frozenset()
             # A module of the project imported whole (`import pkg.mod`).
@@ -462,12 +507,25 @@ class Reader:
             return self._read[key]
         node = self.index.definition_node(bound)
         if node is None:
-            # An assignment of the module that is no alias: not known.
-            writes = frozenset({_UNKNOWN})
+            # An assignment of the module that is no alias: not known, but
+            # for the connections a `lambda` writes.
+            writes = frozenset({_UNKNOWN}) | self._lambda_writes(bound, seen | {key})
         else:
             writes = self._definition_writes(bound.file, node, seen | {key})
         self._read[key] = writes
         return writes
+
+    def _lambda_writes(self, bound: Definition, seen: frozenset[tuple[str, str]]) -> frozenset[str]:
+        tree = self.index.tree(bound.file)
+        writes: set[str] = set()
+        for stmt in tree.body if tree is not None else ():
+            if isinstance(stmt, ast.Assign) and isinstance(stmt.value, ast.Lambda):
+                if any(isinstance(t, ast.Name) and t.id == bound.name for t in stmt.targets):
+                    for part in ast.walk(stmt.value.body):
+                        dotted = _ast_dotted(part.func) if isinstance(part, ast.Call) else None
+                        if dotted is not None:
+                            writes |= self._writes(bound.file, dotted, seen)
+        return frozenset(writes & {"connections"})
 
     def _method_writes(
         self, of: Definition, klass: ast.ClassDef, name: str, seen: frozenset[tuple[str, str]]
@@ -521,7 +579,7 @@ class Reader:
     ) -> frozenset[str]:
         decorators = getattr(node, "decorator_list", [])
         if any(self._node_decorator(file, d) for d in decorators):
-            return frozenset({"nodes"})
+            return frozenset({"nodes", _TYPE})
         if isinstance(node, ast.ClassDef):
             found: set[str] = set()
             for base in node.bases:
@@ -530,8 +588,13 @@ class Reader:
                     continue
                 based = self._writes(file, dotted, seen)
                 if "nodes" in based:
-                    return frozenset({"nodes"})
-                found |= based & {_UNKNOWN}
+                    return frozenset({"nodes", _TYPE})
+                found |= based & {_UNKNOWN, "connections", _INSIDE}
+            for method in node.body:
+                if isinstance(method, ast.FunctionDef) and method.name in _CONSTRUCTORS:
+                    made = self._definition_writes(file, method, seen)
+                    found |= made & {"connections", _INSIDE}
+                    found |= {_INSIDE} if "nodes" in made else set()
             return frozenset(found)
         writes: set[str] = set()
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -540,7 +603,7 @@ class Reader:
                 if isinstance(inner, ast.Call):
                     dotted = _ast_dotted(inner.func)
                     if dotted is not None:
-                        writes |= self._writes(file, dotted, seen)
+                        writes |= self._writes(file, dotted, seen) - {_TYPE}
         return frozenset(writes)
 
 
@@ -666,21 +729,52 @@ def _function_at(tree: ast.Module, line: int) -> ast.AST | None:
     return found
 
 
+def in_order(writes: Collection[str]) -> list[str]:
+    """The words of a warning for what a call writes."""
+    written = {"nodes" if word == _INSIDE else word for word in writes}
+    return [word for word in _ORDER if word in written]
+
+
 def _joined(words: list[str]) -> str:
     return words[0] if len(words) == 1 else ", ".join(words[:-1]) + " and " + words[-1]
 
 
-def graph_message(kind: str, line: int, writes: list[str]) -> str:
+def said_line(line: int, file: str, drawn: str) -> str:
+    """A line as a warning says it, with the name of its file where that is
+    not the file that is drawn."""
+    return str(line) if Path(file) == Path(drawn) else f"{line} of {Path(file).name}"
+
+
+def graph_message(kind: str, line: int | str, writes: list[str]) -> str:
     return (
         f"The {_joined(writes)} written in the `{kind}` at line {line} are not read without "
         f"running the file: this drawing may lack them."
     )
 
 
-def node_message(kind: str, line: int, writes: list[str]) -> str:
+def node_message(kind: str, line: int | str, writes: list[str]) -> str:
     return (
         f"This node is used in the `{kind}` at line {line}, whose {_joined(writes)} are not "
         f"read without running the file: this drawing may lack some of its connections."
+    )
+
+
+def _call_said(called: str) -> str:
+    return f"{called if len(called) <= 40 else called[:37] + '...'}(...)"
+
+
+def call_message(called: str, line: int, writes: list[str]) -> str:
+    """The warning of the graph for a helper's call that is not read."""
+    return (
+        f"This drawing may lack the {_joined(writes)} of `{_call_said(called)}` at line {line}: "
+        f"they are not read without running the file."
+    )
+
+
+def node_call_message(called: str, line: int) -> str:
+    return (
+        f"This node may lack connections: those of `{_call_said(called)}` at line {line} are not "
+        f"read without running the file."
     )
 
 
@@ -690,16 +784,19 @@ def _which_port(texts: list[str]) -> str:
     return f"{_joined([f'`{text}`' for text in shown])} {says} which port only when the file runs."
 
 
-def end_message(texts: list[str], line: int | None) -> str:
+def end_message(texts: list[str], line: int | str | None) -> str:
     """The warning of a node a connection not drawn is one of, `texts` the
     ends of it that only a run can say."""
     at = f" at line {line}" if line else ""
     return f"The connection of this node{at} is not drawn: {_which_port(texts)}"
 
 
-def end_entry(file_path: str, texts: list[str], line: int | None) -> dict[str, Any]:
-    """The same warning of the graph (in its `errors`, as a warning)."""
-    at = f" at line {line}" if line else ""
+def end_entry(
+    file_path: str, texts: list[str], line: int | None, said: str | None = None
+) -> dict[str, Any]:
+    """The same warning of the graph (in its `errors`, as a warning), its
+    line in words where they are `said_line`'s."""
+    at = f" at line {said or line}" if line else ""
     return {
         "severity": "warning",
         "code": END_NOT_READ,
@@ -718,11 +815,22 @@ def refused_entry(file_path: str, code: str, message: str, line: int | None) -> 
     }
 
 
-def graph_entry(file_path: str, kind: str, line: int, writes: list[str]) -> dict[str, Any]:
+def call_entry(file_path: str, called: str, line: int, writes: list[str]) -> dict[str, Any]:
+    return {
+        "severity": "warning",
+        "code": CODE,
+        "message": call_message(called, line, writes) if writes else "",
+        "location": {"file": file_path, "line": line},
+    }
+
+
+def graph_entry(
+    file_path: str, kind: str, line: int, writes: list[str], said: str | None = None
+) -> dict[str, Any]:
     """The warning of the graph (in its `errors`, as a warning)."""
     return {
         "severity": "warning",
         "code": CODE,
-        "message": graph_message(kind, line, writes),
+        "message": graph_message(kind, said or line, writes),
         "location": {"file": file_path, "line": line},
     }

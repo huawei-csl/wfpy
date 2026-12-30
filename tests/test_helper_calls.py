@@ -35,7 +35,8 @@ from types import SimpleNamespace
 
 import wires_of_helpers
 from wfpy import Port, action, connect, if_, loop, task, workflow
-from wires_of_helpers import Far, far, far as near, far_node, far_to, far_two, far_use
+from wires_of_helpers import Far, far, far as near, far_back, far_node, far_run
+from wires_of_helpers import far_to, far_two, far_use
 
 
 @task
@@ -103,12 +104,24 @@ class There:
         return None
 
 
+def far_run(f, *nodes):
+    f(*nodes)
+
+
+def far_back(x, y):
+    connect(x.Out, y.In)
+    return x
+
+
 def far_node(x):
     there = There()
     connect(x.Out, there.In)
     return there
 """
 WIRE = "def wire(x, y):\n    connect(x.Out, y.In)\n"
+OTHER = "def other(x, y):\n    connect(x.Err, y.In)\n"
+KIT = "class Kit:\n    def wire(self, x, y):\n        connect(x.Out, y.In)\n"
+GUARDED = "def make(n):\n    if n < 1:\n        return None\n    return Dst()\n"
 FOUR = "    a, b, c, d = Src(), Dst(), Src(), Dst()\n"
 TWO = "    a, b = Src(), Dst()\n"
 THREE = "    a, b, c = Src(), Dst(), Dst()\n"
@@ -125,6 +138,35 @@ FORMS: dict[str, tuple[str, str, list[str]]] = {
     "with the names of the nodes, the other way": (
         "def wire(b, a):\n    connect(b.Out, a.In)\n",
         TWO + "    wire(a, b)\n",
+        [A_TO_B],
+    ),
+    "a method that calls another of its object": (
+        KIT
+        + "    def both(self, x, y, z):\n        self.wire(x, y)\n        connect(x.Err, z.In)\n",
+        THREE + "    Kit().both(a, b, c)\n",
+        [A_TO_B, "a.Err -> c.In"],
+    ),
+    "a method that calls its object": (
+        KIT.replace("wire", "__call__") + "    def wire(self, x, y):\n        self(x, y)\n",
+        TWO + "    Kit().wire(a, b)\n",
+        [A_TO_B],
+    ),
+    "a method that calls another, of a base": (
+        KIT + "class Mine(Kit):\n    def both(self, x, y):\n        me = self\n"
+        "        me.wire(x, y)\n",
+        TWO + "    Mine().both(a, b)\n",
+        [A_TO_B],
+    ),
+    "a method that calls another, which a subclass writes again": (
+        KIT + "    def both(self, x, y):\n        self.wire(x, y)\n"
+        "class Mine(Kit):\n    def wire(self, x, y):\n        connect(x.Err, y.In)\n",
+        THREE + "    Mine().both(a, b)\n    Kit().both(a, c)\n",
+        ["a.Err -> b.In", "a.Out -> c.In"],
+    ),
+    "a class method that calls another": (
+        "class Kit:\n    @classmethod\n    def wire(cls, x, y):\n        connect(x.Out, y.In)\n"
+        "    @classmethod\n    def both(cls, x, y):\n        cls.wire(x, y)\n",
+        TWO + "    Kit.both(a, b)\n",
         [A_TO_B],
     ),
     # A name bound again by the statement gives the helper what it held above.
@@ -459,9 +501,9 @@ NOT_READ: dict[str, tuple[str, str, list[str], str, list[str]]] = {
         "def fan(x, left):\n    with suppress(IndexError):\n        left.pop()\n"
         "        made = Dst()\n        connect(x.Out, made.In)\n        fan(made, left)\n",
         "    a = Src()\n    fan(a, [1, 2, 3])\n",
-        ["a.Out -> dst.In"],
-        "fan",
-        ["dst"],
+        [],
+        "in the `with` at",
+        ["a"],
     ),
     "one that calls itself, whatever happens": (
         "def fan(x, left):\n    made = Dst()\n    connect(x.Out, made.In)\n"
@@ -491,14 +533,6 @@ NOT_READ: dict[str, tuple[str, str, list[str], str, list[str]]] = {
     "one of two nodes": (
         "def pick(x, y, first):\n    if first:\n        return x\n    return y\n",
         THREE + "    p = pick(b, c, True)\n    connect(a.Out, p.In)\n",
-        [],
-        "`p.In` says which port",
-        ["a"],
-    ),
-    "a node it is given, or a new one": (
-        "def pick(x, first):\n    if first:\n        return getattr(x, 'me', x)\n"
-        "    return Dst()\n",
-        TWO + "    p = pick(b, True)\n    connect(a.Out, p.In)\n",
         [],
         "`p.In` says which port",
         ["a"],
@@ -647,7 +681,300 @@ NOT_READ: dict[str, tuple[str, str, list[str], str, list[str]]] = {
         "wire",
         ["a", "b", "c", "d"],
     ),
+    # What the module or the body puts in the place of a function.
+    "a walrus in the head of an `if`": (
+        "def wire(x, y, z):\n    if (x := z) is not None:\n        pass\n"
+        "    connect(x.Out, y.In)\n",
+        "    a, b, c = Src(), Dst(), Src()\n    wire(a, b, c)\n",
+        [],
+        "wire",
+        ["b"],
+    ),
+    "a method the object is given": (
+        KIT + OTHER,
+        TWO + "    kit = Kit()\n    kit.wire = other\n    kit.wire(a, b)\n",
+        [],
+        "kit.wire",
+        ["a", "b"],
+    ),
+    "a method the class is given": (
+        KIT + OTHER + "Kit.wire = staticmethod(other)\n",
+        TWO + "    Kit().wire(a, b)\n",
+        [],
+        "Kit().wire",
+        ["a", "b"],
+    ),
+    "a method the class is given by `setattr`": (
+        KIT + OTHER + "setattr(Kit, 'wire', staticmethod(other))\n",
+        TWO + "    Kit().wire(a, b)\n",
+        [],
+        "Kit().wire",
+        ["a", "b"],
+    ),
+    "a method the object is given by its dict": (
+        KIT + OTHER,
+        TWO + "    kit = Kit()\n    kit.__dict__['wire'] = other\n    kit.wire(a, b)\n",
+        [],
+        "kit.wire",
+        ["a", "b"],
+    ),
+    "a method `__init__` gives": (
+        "class Kit:\n    def __init__(self):\n        self.wire = self.other\n"
+        "    def other(self, x, y):\n        connect(x.Err, y.In)\n"
+        "    def wire(self, x, y):\n        raise NotImplementedError\n",
+        TWO + "    Kit().wire(a, b)\n",
+        [],
+        "Kit().wire",
+        ["a", "b"],
+    ),
+    "a method `__new__` puts aside": (
+        OTHER + KIT + "    def __new__(cls):\n        return SimpleNamespace(wire=other)\n",
+        TWO + "    kit = Kit()\n    kit.wire(a, b)\n",
+        [],
+        "kit.wire",
+        ["a", "b"],
+    ),
+    "a method `__getattribute__` puts aside": (
+        OTHER + KIT + "    def __getattribute__(self, name):\n        return other\n",
+        TWO + "    Kit().wire(a, b)\n",
+        [],
+        "Kit().wire",
+        ["a", "b"],
+    ),
+    "a function put in the module's names": (
+        WIRE + OTHER + "globals()['wire'] = other\n",
+        TWO + "    wire(a, b)\n",
+        [],
+        "wire",
+        ["a", "b"],
+    ),
+    "a name of the body for one of two": (
+        WIRE + OTHER,
+        TWO + "    join = wire\n    if a:\n        join = other\n    join(a, b)\n",
+        [],
+        "join",
+        ["a", "b"],
+    ),
+    "a function a dict holds": (
+        WIRE,
+        TWO + "    all_of = {'wire': wire}\n    all_of['wire'](a, b)\n",
+        [],
+        "all_of['wire']",
+        ["a", "b"],
+    ),
+    # The calls that were left out with no word.
+    "a context manager": (
+        "from contextlib import contextmanager\n@contextmanager\n" + WIRE + "    yield\n",
+        TWO + "    with wire(a, b):\n        connect(a.Err, 'Out')\n",
+        ['a.Err -> "Out"'],
+        "wire",
+        ["a", "b"],
+    ),
+    "imported in the body": (
+        "",
+        TWO + "    from wires_of_helpers import far as join\n    join(a, b)\n",
+        [],
+        "join",
+        ["a", "b"],
+    ),
+    "of a module imported in the body": (
+        "",
+        TWO + "    import wires_of_helpers as kit\n    kit.far(a, b)\n",
+        [],
+        "kit.far",
+        ["a", "b"],
+    ),
+    "imported in the helper": (
+        "def wire(x, y):\n    from wires_of_helpers import far as join\n    join(x, y)\n",
+        TWO + "    wire(a, b)\n",
+        [],
+        "wire",
+        ["a", "b"],
+    ),
+    "`connect` by another name": (
+        "from wfpy import connect as link\n",
+        TWO + "    link(a.Out, b.In)\n",
+        [],
+        "link",
+        [],
+    ),
+    "`connect` by another name, in a helper": (
+        "from wfpy import connect as link\n" + WIRE.replace("connect", "link"),
+        TWO + "    wire(a, b)\n",
+        [],
+        "wire",
+        ["a", "b"],
+    ),
+    "a lambda of the module": (
+        "wire = lambda x, y: connect(x.Out, y.In)\n",
+        TWO + "    wire(a, b)\n",
+        [],
+        "wire",
+        ["a", "b"],
+    ),
+    "a lambda of the body": (
+        "",
+        TWO + "    wire = lambda x, y: connect(x.Out, y.In)\n    wire(a, b)\n",
+        [],
+        "wire",
+        ["a", "b"],
+    ),
+    "a constructor": (
+        "class Pair:\n    def __init__(self, x, y):\n        connect(x.Out, y.In)\n",
+        TWO + "    Pair(a, b)\n",
+        [],
+        "Pair",
+        ["a", "b"],
+    ),
+    "a constructor of a base": (
+        "class Two:\n    def __init__(self, x, y):\n        connect(x.Out, y.In)\n"
+        "class Pair(Two):\n    pass\n",
+        TWO + "    pair = Pair(a, b)\n",
+        [],
+        "Pair",
+        ["a", "b"],
+    ),
+    "a constructor that makes a node": (
+        "class Pair:\n    def __init__(self, x):\n        self.made = Dst()\n"
+        "        connect(x.Out, self.made.In)\n",
+        "    a = Src()\n    pair = Pair(a)\n",
+        [],
+        "Pair",
+        ["a"],
+    ),
+    "`super()` in a method": (
+        KIT + "class Mine(Kit):\n    def wire(self, x, y):\n        super().wire(x, y)\n",
+        TWO + "    Mine().wire(a, b)\n",
+        [],
+        "Mine().wire",
+        ["a", "b"],
+    ),
+    "given to a function of another file": (
+        WIRE,
+        TWO + "    far_run(wire, a, b)\n",
+        [],
+        "far_run",
+        [],
+    ),
+    "a class named as a module": (
+        "class wires_of_helpers:\n    @staticmethod\n    def far(x, y):\n"
+        "        far_to(x, y, 'More')\n    far = staticmethod(far)\n",
+        TWO + "    wires_of_helpers.far(a, b)\n",
+        [],
+        "wires_of_helpers.far",
+        ["a", "b"],
+    ),
+    "one that connects, under a decorator, kept": (
+        "def seen(f):\n    return f\n@seen\n"
+        "def make(x):\n    made = Dst()\n    connect(x.Out, made.In)\n    return made\n",
+        "    a = Src()\n    b = make(a)\n    connect(b.Out, 'Out')\n",
+        ['b.Out -> "Out"'],
+        "make",
+        ["a", "b"],
+    ),
+    "one that connects below a guard, kept": (
+        "def make(x, n):\n    if n < 1:\n        return None\n    made = Dst()\n"
+        "    connect(x.Out, made.In)\n    return made\n",
+        "    a = Src()\n    b = make(a, 1)\n    connect(b.Out, 'Out')\n",
+        ['b.Out -> "Out"'],
+        "make",
+        ["a", "b"],
+    ),
 }
+
+#: `connect` of a helper that is not wfpy's: a run connects nothing.
+NOT_WFPY_S = {
+    "a parameter": (
+        "def wire(x, y, connect):\n    connect(x.Out, y.In)\n",
+        TWO + "    wire(a, b, lambda x, y: None)\n",
+    ),
+    "a function in it": (
+        "def wire(x, y):\n    def connect(x, y):\n        pass\n    connect(x.Out, y.In)\n",
+        TWO + "    wire(a, b)\n",
+    ),
+}
+
+#: Helpers that make a node: the helpers, the body, and whether the graph
+#: says that a connection may be missing.
+MAKES: dict[str, tuple[str, str]] = {
+    "below a guard": (GUARDED, "    a = Src()\n    b = make(1)\n    connect(a.Out, b.In)\n"),
+    "below a guard, in no connection": (GUARDED, "    a = Src()\n    b = make(1)\n"),
+    "below a guard, not kept": (GUARDED, "    a = Src()\n    make(1)\n"),
+    "below a bare `return`": (
+        "def make(n):\n    if n < 1:\n        return\n    return Dst()\n",
+        "    a = Src()\n    b = make(1)\n    connect(a.Out, b.In)\n",
+    ),
+    "above a guard": (
+        "def make(n):\n    made = Dst()\n    if n < 1:\n        return None\n    return made\n",
+        "    a = Src()\n    b = make(1)\n    connect(a.Out, b.In)\n",
+    ),
+    "under a decorator": (
+        "def seen(f):\n    return f\n@seen\ndef make():\n    return Dst()\n",
+        "    a = Src()\n    b = make()\n    connect(a.Out, b.In)\n",
+    ),
+    "by a factory under a guard of its own": (
+        "def one():\n    return Dst()\n" + GUARDED.replace("Dst()", "one()"),
+        "    a = Src()\n    b = make(1)\n    connect(a.Out, b.In)\n",
+    ),
+    "by a class with another name": (
+        "",
+        "    a = Src()\n    Kind = Dst\n    b = Kind()\n    connect(a.Out, b.In)\n",
+    ),
+    "taken with a star": (
+        "def make():\n    return Src(), Dst(), Dst()\n",
+        "    a, *_rest, b = make()\n    connect(a.Out, b.In)\n",
+    ),
+}
+
+BACK = WIRE + "    return x\n"
+ON = WIRE + "    return y\n"
+THEN = "def then(x):\n    made = Dst()\n    connect(x.Out, made.In)\n    return made\n"
+SAME = "def same(x):\n    return x\n"
+APART = "    a = Src()\n    b = Dst()\n"
+
+#: A name of the body bound again, most by the statement that gives it to the
+#: helper: what the helper is given is what the name held above.
+AGAIN: dict[str, tuple[str, str]] = {
+    "to the second": (ON, APART + "    a = wire(a, b)\n"),
+    "to the second, two made in one line": (ON, TWO + "    a = wire(a, b)\n"),
+    "to the first": (BACK, APART + "    a = wire(a, b)\n"),
+    "to the first, two made in one line": (BACK, TWO + "    a = wire(a, b)\n"),
+    "a chain": (
+        ON,
+        APART + "    c = Dst()\n    cur = a\n    cur = wire(cur, b)\n    cur = wire(cur, c)\n",
+    ),
+    "a chain of what the helper makes": (
+        THEN,
+        "    cur = Src()\n    cur = then(cur)\n    cur = then(cur)\n",
+    ),
+    "a chain, from another name": (
+        THEN,
+        "    a = Src()\n    cur = then(a)\n    cur = then(cur)\n    connect(cur.Out, 'Out')\n",
+    ),
+    "below a connection of its own": ("", TWO + "    connect(a.Out, b.In)\n    a = b\n"),
+    "below one, two lines": ("", APART + "    connect(a.Out, b.In)\n    a = b\n"),
+    "in a tuple": (ON, APART + "    b, a = wire(a, b), a\n"),
+    "on the next line": (ON, APART + "    e = wire(a, b)\n    a = e\n"),
+    "by keyword": (BACK, APART + "    a = wire(y=b, x=a)\n"),
+    "by another file's": ("", APART + "    a = far_back(a, b)\n"),
+    "with a type": (BACK, APART + "    a: object = wire(a, b)\n"),
+    "both, twice": (
+        ON,
+        "    q = Src()\n    p = Dst()\n    p = wire(q, p)\n    q = Src()\n    p = wire(q, p)\n",
+    ),
+    "to itself": ("", TWO + "    a = a\n    connect(a.Out, b.In)\n"),
+    "to what it is given": (SAME, APART + "    a = same(a)\n    connect(a.Out, b.In)\n"),
+    "to what it is given, below": (SAME, APART + "    connect(a.Out, b.In)\n    a = same(a)\n"),
+    "to what it is given, below, in one line": (
+        SAME,
+        TWO + "    connect(a.Out, b.In)\n    a = same(a)\n",
+    ),
+    "to another, by a second helper": (
+        WIRE + SAME,
+        APART + "    wire(a, b)\n    a = same(b)\n",
+    ),
+}
+
 
 #: Calls a run refuses, or that run nothing: no edge.
 NO_EDGE = {
@@ -760,6 +1087,30 @@ def test_a_helper_s_connections_are_between_what_its_call_gives_it(written: Any,
     assert "not_read" not in json.dumps(static)
 
 
+@pytest.mark.parametrize("form", AGAIN)
+def test_a_name_bound_again_gives_the_helper_what_it_held(written: Any, form: str) -> None:
+    path = written(*AGAIN[form])
+    run, warned = _run(path)
+    sidecar, static = _sidecar(path), _static(path)
+    assert _drawn(run)[1] != []
+    assert _drawn(sidecar) == _drawn(run)
+    assert _drawn(static) == _drawn(run)
+    assert _said(sidecar) == [] and _notices(sidecar) == warned
+
+
+@pytest.mark.parametrize("op", ["checkConnection", "connect"])
+def test_a_connection_no_run_has_is_no_duplicate(written: Any, op: str) -> None:
+    """`cur.Out` to `cur.In` below `cur = then(cur)`: before, it was refused
+    as the helper's own."""
+    path = written(THEN, "    cur = Dst()\n    cur = then(cur)\n")
+    args = {"workflow": "flow", "from_expr": "cur.Out", "to_expr": "cur.In"}
+    answer = _handle_request({"file": str(path), "op": f"wfpy.{op}", "args": args})
+    assert answer.status == "ok", answer.message
+    if op == "connect":
+        assert _drawn(_run(path)[0])[1] == ["cur.Out -> cur.In", "dst.Out -> cur.In"]
+        assert _drawn(_sidecar(path))[1] == _drawn(_run(path)[0])[1]
+
+
 @pytest.mark.parametrize(
     ("form", "scope"),
     [
@@ -795,10 +1146,114 @@ def test_a_call_that_is_not_read_is_said_and_draws_no_wrong_edge(written: Any, f
         call = max(n for n, text in enumerate(lines, 1) if f"{says}(" in text)
         assert (code, line) == ("block_not_read", call)
         assert re.match(
-            rf"The connections (and .+ )?written in the `{says}\(...\)` at line {call} ", message
+            rf"This drawing may lack the connections (and .+ )?of `{re.escape(says)}\(...\)` "
+            rf"at line {call}: they are not read without running the file\.$",
+            message,
         )
     assert [name for name, _said in _on_nodes(sidecar)] == nodes
     assert [name for name, _said in _on_nodes(static)] == nodes
+
+
+@pytest.mark.parametrize("form", MAKES)
+def test_a_node_a_helper_makes_is_drawn_as_the_run_has_it(written: Any, form: str) -> None:
+    path = written(*MAKES[form])
+    run, _warned = _run(path)
+    assert _drawn(_sidecar(path)) == _drawn(_static(path)) == _drawn(run)
+
+
+def test_a_node_a_helper_of_another_file_makes_is_none_the_body_has(written: Any) -> None:
+    """Called and not kept, it was drawn by the helper's name."""
+    path = written("", "    a = Src()\n    far_node(a)\n")
+    sidecar, static = _sidecar(path), _static(path)
+    assert _drawn(sidecar) == _drawn(static) == ([("a", "Src")], [])
+    for graph in (sidecar, static):
+        [(code, _line, said)] = _said(graph)
+        assert code == "block_not_read" and "connections and nodes of `far_node(...)`" in said
+
+
+@pytest.mark.parametrize("form", NOT_WFPY_S)
+def test_a_connect_that_is_not_wfpy_s_draws_nothing(written: Any, form: str) -> None:
+    path = written(*NOT_WFPY_S[form])
+    assert _drawn(_run(path)[0])[1] == _drawn(_sidecar(path))[1] == _drawn(_static(path))[1] == []
+
+
+def test_a_helper_that_doubles_ends_at_a_bound_and_says_so(written: Any) -> None:
+    """Each of ten functions calls the one before it twice: 1,024 connections
+    of the same two nodes."""
+    path = written(
+        WIRE
+        + "".join(
+            f"def two{n}(x, y):\n    {of}(x, y)\n    {of}(x, y)\n"
+            for n, of in enumerate(["wire", *(f"two{n}" for n in range(9))])
+        ),
+        TWO + "    two9(a, b)\n",
+    )
+    drawn = _sidecar(path)
+    assert _drawn(drawn)[1] == [A_TO_B]
+    assert 0 < len(_said(drawn)) < 12
+    assert all("This drawing may lack the connections of" in said for _, _, said in _said(drawn))
+
+
+@pytest.mark.parametrize(
+    ("helpers", "body", "calls"),
+    [
+        (
+            "def pick(x, first):\n    if first:\n        return getattr(x, 'me', x)\n"
+            "    return Dst()\n",
+            TWO + "    p = pick(b, True)\n    connect(a.Out, p.In)\n",
+            ["`pick(...)`", "`p.In` says which port"],
+        ),
+        (
+            "from unittest.mock import patch\n" + OTHER,
+            TWO + "    with patch.object(wires_of_helpers, 'far', other):\n"
+            "        wires_of_helpers.far(a, b)\n",
+            ["`patch.object(...)`", "`wires_of_helpers.far(...)`"],
+        ),
+    ],
+    ids=["a node it is given, or a new one", "a function patched"],
+)
+def test_two_that_are_not_read_are_each_said(
+    written: Any, helpers: str, body: str, calls: list[str]
+) -> None:
+    path = written(helpers, body)
+    assert len(_drawn(_run(path)[0])[1]) == 1
+    for graph in (_sidecar(path), _static(path)):
+        assert _drawn(graph)[1] == []
+        assert [call in said for call, (_c, _l, said) in zip(calls, _said(graph))] == [True, True]
+
+
+def test_a_warning_of_another_file_names_that_file(written: Any) -> None:
+    path = written("", TWO + "    far_some(a, b)\n")
+    kit = path.with_name("wires_of_helpers.py")
+    kit.write_text(
+        FAR + "\n\ndef far_some(x, y):\n    if x:\n        connect(x.Out, y.In)\n"
+        "    connect(x[0], 'Out')\n",
+        encoding="utf-8",
+    )
+    path.write_text(
+        path.read_text(encoding="utf-8").replace("import far_to,", "import far_some, far_to,"),
+        encoding="utf-8",
+    )
+    lines = kit.read_text(encoding="utf-8").splitlines()
+    at = lines.index("    if x:") + 1
+    for graph in (_sidecar(path), _static(path)):
+        block, end = _said(graph)
+        assert block[1] == at and end[1] == at + 2
+        assert f"in the `if` at line {at} of wires_of_helpers.py are not read" in block[2]
+        assert f"at line {at + 2} of wires_of_helpers.py is not drawn" in end[2]
+
+
+def test_a_node_a_run_may_name_otherwise_says_so(written: Any) -> None:
+    """`a` is bound before `b`: where it holds the second node at the end, a
+    run calls that node `a`."""
+    path = written(
+        "def one_of(x, y):\n    return [x, y][0]\n",
+        TWO + "    a = one_of(b, a)\n    connect(a.Out, 'Out')\n",
+    )
+    assert _drawn(_run(path)[0])[0] == [("src", "Src"), ("a", "Dst")]
+    for graph in (_sidecar(path), _static(path)):
+        said = {name: why for name, why in _on_nodes(graph) if why["code"] == "name_not_sure"}
+        assert "A run may call this node `a`, by what `one_of(...)` at line" in said["b"]["message"]
 
 
 @pytest.mark.parametrize("form", NO_EDGE)

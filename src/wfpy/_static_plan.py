@@ -49,6 +49,7 @@ _SCOPE_KINDS = {"then": "if-then", "else": "if-else", "body": "loop-body"}
 # The codes of a node's diagnostics the static reading gives, copied into its meta.
 _NODE_CODES = (
     "name_withheld",
+    "name_not_sure",
     "block_not_read",
     "type_not_read",
     "end_not_read",
