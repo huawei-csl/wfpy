@@ -3149,18 +3149,21 @@ def _refuse_what_is_held_back(
 ) -> None:
     """Refuse a firing whose model or LoRA is not here and whose token may
     not be sent, before its host is started: what a run's check refuses
-    before the run. One whose cache has something of it is its host's to
-    look at, which is given no token. `_not_cached` and `_lora_not_cached`
-    say why, for this as for what the host answers."""
+    before the run. Asked only of what wfpy itself would fetch: the hub's,
+    and the files an engine lists. One whose cache has something of it is its
+    host's to look at, which is given no token. `_not_cached` and
+    `_lora_not_cached` say why, for this as for what the host answers."""
     from wfpy._model_host_client import ModelHostError
 
-    if token_held_back(table, host) is not None:
-        found = on_disk(table, host) if listed_files(table) else None
-        missing = found is not None and found["state"] == "not-cached"
-        if table.runs_on is None:
-            missing = bool(_never_fetched({"model": _model_id(table)}, host))
-        if missing:
-            raise ModelHostError("not-cached", "")
+    if table.runs_on is not None:
+        if listed_files(table) and token_held_back(table, host) is not None:
+            found = on_disk(table, host)
+            if found is not None and found["state"] == "not-cached":
+                raise ModelHostError("not-cached", "")
+        return
+    held = token_held_back(table, host)
+    if held is not None and _never_fetched({"model": _model_id(table)}, host):
+        raise ModelHostError("not-cached", "")
     for lora, _ in loras:
         held = token_held_back(lora, host, within=table)
         if held is not None and _never_fetched({"model": _lora_id(lora)}, host):

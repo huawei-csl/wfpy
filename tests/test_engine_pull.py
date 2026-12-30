@@ -48,7 +48,7 @@ from test_listed_files import (
 from test_listed_files import new_server as new_server
 from test_listed_files import server as server
 from test_listed_files import status as answers
-from wfpy import _engines, _stdio_runtime, connectors
+from wfpy import _engine_samples, _engines, _stdio_runtime, connectors
 from wfpy import _generation_runtime as gen
 from wfpy import _listed_files as lf
 from wfpy import _model_host as host_program
@@ -1456,6 +1456,56 @@ def test_no_token_goes_where_a_projects_engine_says(
     gated.tables(*(line.strip() for line in fault[2:]), file=gated.user)
     assert _run(gated.folder, tmp_path / "runs", allow_model_download=True)["Sound"]
     assert gated.server.tokens() == [f"Bearer {SECRET}"] * 2
+
+
+def test_a_folder_that_is_not_there_is_not_refused_for_its_token(
+    gated: Project, tmp_path: Path
+) -> None:
+    """A model given as a folder is loaded where it is, and no token would
+    bring it: what is wrong with it is its engine's to say, which here says
+    nothing, and is given no token."""
+    data = f"{DATA}[options]\nsteps = {{}}\nseconds = {{}}\n[table.token_env]\n"
+    _engine(gated.engine, CODE, data)
+    missing = tmp_path / "not-there"
+    gated.tables(f"token_env = {json.dumps(VARIABLE)}", f"model = {json.dumps(str(missing))}")
+    assert _run(gated.folder, tmp_path / "runs", allow_missing_models=True)["Sound"]
+    (load,) = [entry["request"] for entry in _log(gated.engine) if entry["what"] == "load"]
+    assert (load["model"], load["token"]) == (str(missing), None)
+    assert SECRET not in json.dumps(load)
+
+
+def test_a_lora_an_engine_finds_itself_is_not_refused_for_its_token(
+    gated: Project, tmp_path: Path
+) -> None:
+    """wfpy fetches a LoRA for its own engine alone. Another is given the
+    LoRA's name, and no token."""
+    picture = tmp_path / "a.png"
+    _engine_samples.write_picture(str(picture), "reference")
+    code = CODE.replace(
+        "job.write_sound(output, [0.5, -0.5] * 4000, 8000)",
+        f"open(output['path'], 'wb').write(open({str(picture)!r}, 'rb').read())",
+    )
+    data = DATA.replace("audio", "image").replace(".wav", ".png") + "[options]\nloras = {}\n"
+    _engine(gated.engine, code, data)
+    gated.tables("[loras.ink]", 'model = "org/ink"', f"token_env = {json.dumps(VARIABLE)}")
+
+    @wfpy.agent(transport="local", model="hum", options={"loras": {"ink": 1.0}})
+    class Draw:
+        class Ports:
+            Text = wfpy.Port[str](direction="in")
+            Image = wfpy.Port[wfpy.File](direction="out", ext=".png")
+
+    @wfpy.workflow(inputs={"Text": str}, outputs={"Image": wfpy.File})
+    def flow() -> None:
+        draw = Draw()
+        wfpy.connect("Text", draw.Text)
+        wfpy.connect(draw.Image, "Image")
+
+    source = str(gated.folder / "flow.py")
+    more = {"source_path": source, "allow_missing_models": True}
+    assert wfpy.run(flow, {"Text": ["a fox"]}, out_dir=str(tmp_path / "runs"), **more)["Image"]
+    load, asked = [entry["request"] for entry in _log(gated.engine) if "request" in entry]
+    assert asked["loras"][0]["name"] == "ink" and SECRET not in json.dumps([load, asked])
 
 
 @pytest.fixture
