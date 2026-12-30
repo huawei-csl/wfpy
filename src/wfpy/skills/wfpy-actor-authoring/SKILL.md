@@ -70,8 +70,8 @@ called, a plain object) is said. The run prints one `[wfpy][task]` line the firs
 action of a node does one of these (`d.split returned a tuple of 3 values for its 2 output
 ports ('A', 'B'), handed out by position, so the value past them went nowhere. ...`).
 
-Use **frozen dataclasses as tokens**, not dicts. Non-resource ports pass values through
-untouched, so a dataclass arrives as itself; a dict invites the rule above.
+Use **frozen dataclasses as tokens**, not dicts. A dataclass arrives as a dataclass equal
+to the one sent; a dict invites the rule above.
 
 ### A method named `action` needs its return type
 
@@ -137,6 +137,18 @@ class Ports:
   still sets, names only the run started last when two runs are at once in one process.
 - An output port **broadcasts**: wiring it to three consumers gives each its own copy of
   the token. An input port does **not** fan in; see `wfpy-graph-composition`.
+- **A token is a value of its own.** It is copied as it is sent and again for each task
+  that reads it, so changing a list after it was sent, or the list an action was given,
+  changes nothing another node reads. A number, text, `bytes`, a path, a date and a tuple of
+  these go as they are. A class is copied by `copy.deepcopy`'s rules; one whose `__deepcopy__`
+  returns `self` says its values never change, and is not copied (a large value that is
+  only read). A copy is not the same object: mark the end of a stream with `None`, an enum
+  member or a bare `object()`. An instance of a class is not found by `is`, nor by `==`
+  unless the class has an `__eq__` (a dataclass has one).
+- **A value that cannot be copied stops the run**: a generator (send a list of its items),
+  an open file (send its path), a picture opened from a file of several frames, as an
+  animated GIF (send its path), a lock, a socket, a database connection, or an object that
+  holds one (make it in the node that uses it).
 - One firing emits exactly **one** token per output port. The count in `produces` does not
   change that: with `produces={"Out": 2}`, a returned list is one token, and wfpy warns of
   such a count where the class is made.
@@ -267,6 +279,7 @@ them: `@guard(lambda self, outcome: outcome.ok)`.
 **Keep it pure.** A guard is called to *test* the action, not to fire it, and it is called
 again on every pass of the scheduler while the token waits (measured: three calls for one
 token). One that mutates state corrupts the run. Count in the action, on the way round.
+The value it is given is a copy: what it does to that, no action and no other node reads.
 
 **A guard returns `True` or `False`.** Anything else is read as Python reads a condition
 (`None`, a guard with no `return`, as false; the text `"no"` as true), and the run prints

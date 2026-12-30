@@ -53,6 +53,7 @@ import wfpy._model_host_client as _model_host_client
 import wfpy._models_needed as _models_needed
 import wfpy._run_folder as _run_folder
 import wfpy._stop_runtime as _stop_runtime
+import wfpy._tokens as _tokens
 import wfpy._viewer_files as _viewer_files
 from wfpy._file_names import output_file
 from wfpy._stdio_runtime import say
@@ -527,7 +528,12 @@ class _atomic_firing:
 
 
 class Queue:
-    """Unbounded FIFO token queue on one connection edge.  Thread-safe."""
+    """Unbounded FIFO token queue on one connection edge.  Thread-safe.
+
+    It holds tokens, not values: what is put on it is a copy no task's code
+    has (`_tokens.send`), shared by the queues of the other consumers, and what
+    is taken off is copied before a task's code is given it (`_tokens.sealed`).
+    So neither ``enqueue`` nor ``dequeue`` copies."""
 
     __slots__ = (
         "id",
@@ -745,6 +751,10 @@ class RuntimeActor:
         # (`_action_runtime._say_dict_without_its_port`). Not checkpointed: a
         # resumed run is another run, and says it again.
         self.said_dicts_without_port: set[str] = set()
+
+        # By action, the tokens its guard refused last and the copy it looks
+        # at (`_tokens.Asked`). Not checkpointed: made again.
+        self.guard_copies: dict[str, _tokens.Asked] = {}
 
         # Conversation history used for UI/debug overlays; only stateful agents
         # feed it back into subsequent requests.
@@ -1705,7 +1715,9 @@ def execute_plan(
         values: list[Any] = []
         for q in queues:
             if q.size() > 0:
-                values.extend(list(q.items))
+                # The caller's own: another output may hold the same token.
+                said = f"be the workflow's output {port_name!r}"
+                values.extend(_tokens.sealed(token, said) for token in list(q.items))
         outputs[port_name] = values if values else None
 
     return outputs
@@ -1744,9 +1756,9 @@ def _seed_inputs(plan: FifoPlan, inputs: dict[str, Any]) -> None:
                 plan.wf_input_resource_paths.add(str(Path(locator).resolve()))
             except OSError:
                 plan.wf_input_resource_paths.add(locator)
-        for q in queues:
-            q.enqueue(value)
-            _record_edge_token(plan, q, value)
+        if not isinstance(inputs, _tokens.SealedInputs):
+            value = _tokens.sealed(value, f"be the workflow's input {port_name!r}")
+        _tokens.hand_on(plan, queues, value)
 
 
 def _report_leftover_tokens(plan: FifoPlan) -> None:
@@ -2181,6 +2193,9 @@ def _step_control_if(
         if actor.control.condition is None or used:
             return False
         cond_value = actor.control.condition
+        if actor.out_queues.get("out"):
+            said = _tokens.port_said(plan, actor.name, "out")
+            cond_value = _tokens.sealed(cond_value, said)
         cond_truthy = _truth(actor, plan, cond_value)
         actor._control_condition_used = True  # type: ignore[attr-defined]
 
@@ -2229,9 +2244,7 @@ def _finish_control(
 
     if actor.kind == "control-if":
         # Emit a token on out to signal completion (pass through cond)
-        for q in actor.out_queues.get("out", []):
-            q.enqueue(pending["emit"])
-            _record_edge_token(plan, q, pending["emit"])
+        _tokens.hand_on(plan, actor.out_queues.get("out", []), pending["emit"])
 
     actor.pending = None
     actor.fire_count += 1
@@ -2256,7 +2269,10 @@ def _step_control_loop(
         sent = iter_queues[0] if iter_queues and iter_queues[0].size() >= 1 else None
         iterable_value: Any | None = None
         if sent is not None:
-            iterable_value = sent.peek()[0]
+            # A copy, since going through a value may change it (an iterator).
+            iterable_value = _tokens.sealed(
+                sent.peek()[0], _tokens.port_said(plan, actor.name, "iter")
+            )
         elif record.iterable is None or getattr(actor, "_control_iter_used", False):
             return False
         else:
@@ -2303,9 +2319,7 @@ def _step_control_loop(
         item = next(loop_iter)
     except StopIteration:
         # Loop finished; emit completion token
-        for q in actor.out_queues.get("out", []):
-            q.enqueue(None)
-            _record_edge_token(plan, q, None)
+        _tokens.send(plan, actor, "out", None)
         actor._control_initialized = False
         for attr in ("_loop_iter", "_loop_source", "_loop_index"):
             if hasattr(actor, attr):
@@ -2315,9 +2329,7 @@ def _step_control_loop(
     actor._loop_index = getattr(actor, "_loop_index", 0) + 1  # type: ignore[attr-defined]
 
     # Enqueue item to loop.item port
-    for q in actor.out_queues.get("item", []):
-        q.enqueue(item)
-        _record_edge_token(plan, q, item)
+    _tokens.send(plan, actor, "item", item)
 
     # Execute loop body subgraph to quiescence (root remains active)
     body_scope = record.scopes.get("body")
@@ -3422,9 +3434,7 @@ def _step_agent(
         output_val = materialized.get(port_name)
         if output_val is None:
             continue
-        for q in actor.out_queues.get(port_name, []):
-            q.enqueue(output_val)
-            _record_edge_token(plan, q, output_val)
+        _tokens.send(plan, actor, port_name, output_val)
 
     # ── Agent debug: write request/response artifacts ─────────────────
     if _agent_debug_enabled(plan.options):
@@ -3627,10 +3637,7 @@ def _feed_sub_plan(actor: RuntimeActor, sub_plan: FifoPlan) -> None:
                 sub_plan.wf_input_resource_paths.add(str(Path(locator).resolve()))
             except OSError:
                 sub_plan.wf_input_resource_paths.add(locator)
-        sub_queues = sub_plan.wf_input_queues.get(port_name, [])
-        for sq in sub_queues:
-            sq.enqueue(token)
-            _record_edge_token(sub_plan, sq, token)
+        _tokens.hand_on(sub_plan, sub_plan.wf_input_queues.get(port_name, []), token)
 
 
 def _nested_options(parent_options: dict[str, Any]) -> dict[str, Any]:
@@ -4117,6 +4124,12 @@ def run(
     # An input the workflow does not have is refused before anything is made.
     if inputs:
         _val_runtime.check_input_names(wf_def.name or "", plan.wf_input_queues, inputs)
+        # Copies from here on: the caller's own are on no queue. One that
+        # cannot be copied is refused before anything is made too.
+        try:
+            inputs = _tokens.sealed_inputs(wf_def.name or "", inputs)
+        except _tokens.TokenNotCopied as exc:
+            raise _val_runtime.refused(exc)
 
     # Set source_path on the plan for CWD resolution
     if source_path:

@@ -499,6 +499,8 @@ def told_to_the_person(exc: BaseException) -> str | None:
     - an input that a generation cannot be given, a file that is not there or
       is no text (``_generation_runtime.InputRefused``);
     - a file a token names, gone when wfpy copies it (`FileGone`);
+    - a value sent on a port that cannot be copied (`_tokens.TokenNotCopied`):
+      the task that made it has returned, and the traceback shows only wfpy.
     - what an ``if_`` or a ``loop`` is given, or a ``loop`` is sent, that it
       cannot use (``graph.ControlRefused``), and one with a value and a
       connection (``graph.TwoSources``).
@@ -512,6 +514,7 @@ def told_to_the_person(exc: BaseException) -> str | None:
         ModelHostStartError,
         ModelHostTimeout,
     )
+    from wfpy._tokens import TokenNotCopied
     from wfpy.connectors import SettingRefused
     from wfpy.graph import ControlRefused, TwoSources
 
@@ -529,6 +532,7 @@ def told_to_the_person(exc: BaseException) -> str | None:
         Failure,
         InputRefused,
         FileGone,
+        TokenNotCopied,
         ControlRefused,
         TwoSources,
     )
