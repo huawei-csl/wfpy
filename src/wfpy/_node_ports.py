@@ -769,8 +769,6 @@ class _Reader:
                 return True
             if self._functions_named(call.func):
                 return False
-            if ref is None:
-                return True  # a class, or a function, that a name of the body holds
         if ref is None:
             return None
         # A value, or an object of a class: it may hold what it is given.
@@ -880,6 +878,10 @@ class _Reader:
         param = _param(scope, name.value) if isinstance(scope, cst.FunctionDef) else None
         if param is None or surely or not isinstance(scope, cst.FunctionDef):
             return [*given, *put], True
+        if _is_workflow(scope):
+            # A class, which the workflow makes a node of, may be given to it.
+            values = [param.default] if param.default is not None else []
+            return [*given, *put, *values], _is_of_a_value(param)
         values, every = self._given_by_callers(scope, param)
         return [*given, *put, *values], every
 
@@ -997,6 +999,15 @@ def _params(fn: cst.FunctionDef | cst.Lambda) -> list[cst.Param]:
 
 def _param(fn: cst.FunctionDef, name: str) -> cst.Param | None:
     return next((param for param in _params(fn) if param.name.value == name), None)
+
+
+def _is_of_a_value(param: cst.Param) -> bool:
+    """Whether `param` says that it is given a value, and no class: `n: int`,
+    `n=3`."""
+    of = param.annotation.annotation if param.annotation is not None else None
+    if isinstance(of, cst.Name) and of.value in ("int", "float", "str", "bool", "Path"):
+        return True
+    return isinstance(param.default, (cst.BaseNumber, cst.BaseString))
 
 
 def _argument(fn: cst.FunctionDef, param: cst.Param, call: cst.Call) -> cst.BaseExpression | None:

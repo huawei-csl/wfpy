@@ -645,8 +645,8 @@ class ProjectIndex:
     ) -> tuple[set[Path], set[str]]:
         """Those of ``files`` but its own where a function may have a node of
         ``target`` that `instances_of` does not name, and each name that leads
-        to one (`_leading`). A file that has a port's word and whose function,
-        or whose class, such a file calls or hands on is one too:
+        to one (`_leading`). A file whose function, or whose class, such a file
+        calls or hands on is one too where its lines have a port's word:
         ``wire(m, x)`` connects the node it is given, and so may
         ``Kit(x).join(m)`` and ``partial(wire, m)``."""
         _lead, words, may, used = self._leading(target, files)
@@ -656,9 +656,13 @@ class ProjectIndex:
             for word in (port["attr"], *cast("list[str]", port.get("aliases") or []))
         }
         written = re.compile(rf"""\bgetattr\b|\battrgetter\b|[."'](?:{"|".join(ports)})\b""")
-        for of in self._called_by(may | used) if ports else ():
-            if written.search(self.text(of.file) or ""):
-                may.add(of.file)
+        for of in self._called_by(may, used) if ports else ():
+            if of.file in may or not written.search(self.text(of.file) or ""):
+                continue
+            lines = (self.text(of.file) or "").splitlines()
+            for part in self._parts_of(of):
+                if written.search("\n".join(lines[part.lineno - 1 : part.end_lineno])):
+                    may.add(of.file)
         return may - {target.file}, words
 
     def leading(self, target: Definition) -> tuple[set[Definition], dict[Definition, bool]]:
@@ -666,13 +670,23 @@ class ProjectIndex:
         leads to a node of it (`_leading`), and what the functions that may have
         one call or hand on, which it may be given to (`_called_by`)."""
         lead, _words, may, used = self._leading(target, [path.resolve() for path in self.files()])
-        return lead, self._called_by(may | used)
+        return lead, self._called_by(may, used)
 
-    def _called_by(self, files: Iterable[Path]) -> dict[Definition, bool]:
+    def _called_by(self, may: set[Path], used: set[Path]) -> dict[Definition, bool]:
         """Each function of the project that is no workflow, each class that is
-        no node's and each lambda with a name, that a line of ``files`` calls
-        with an argument or hands on, and what those do in turn: whether a line
-        of another file than its own does."""
+        no node's and each lambda with a name, that a line of a file of ``may``
+        or ``used`` (`_leading`) calls with an argument or hands on, and what
+        those do in turn: whether a line of another file than its own does. A
+        function that makes a workflow connects no node it is given, and the
+        class is given to one by a file of ``may``."""
+        found = self._called_from(may, True)
+        for of, by_another in self._called_from(used - may, False).items():
+            found[of] = found.get(of, False) or by_another
+        return found
+
+    def _called_from(self, files: Iterable[Path], makers: bool) -> dict[Definition, bool]:
+        """`_called_by` of the lines of ``files``, the functions that make a
+        workflow (``makers``) among them or not."""
         found: dict[Definition, bool] = {}
         calling = [(path, cast("ast.AST | None", self.tree(path))) for path in files]
         asked: set[tuple[Path, str]] = set()
@@ -691,6 +705,8 @@ class ProjectIndex:
                     continue
                 of = self.defined(path, ref)
                 parts = self._parts_of(of) if isinstance(of, Definition) else []
+                if not makers and any(factory_workflow(part) is not None for part in parts):
+                    parts = []
                 if id(node) in bare and any(isinstance(part, ast.FunctionDef) for part in parts):
                     continue
                 asked.add((path, ref))
@@ -701,14 +717,12 @@ class ProjectIndex:
                 found[of] = found.get(of, False) or path != of.file
         return found
 
-    def _parts_of(self, of: Definition) -> list[ast.AST]:
-        """What runs where a node is given to ``of``: a function that is no
-        workflow, a class that is no node's, or what a name of the module is
-        given (``wire = lambda a, x: connect(a.Out, x.In)``)."""
+    def _parts_of(self, of: Definition) -> list[ast.stmt | ast.expr]:
+        """What runs where a node is given to ``of``: a function or a class that
+        is no node's and no workflow's, or what a name of the module is given
+        (``wire = lambda a, x: connect(a.Out, x.In)``)."""
         node = self.definition_node(of)
-        if isinstance(node, ast.FunctionDef):
-            return [] if is_workflow_function(node) else [node]
-        if isinstance(node, ast.ClassDef):
+        if isinstance(node, (ast.FunctionDef, ast.ClassDef)):
             return [] if declared_as(self, of.file, of.name) is not None else [node]
         tree = self.tree(of.file) if node is None else None
         return [

@@ -228,6 +228,7 @@ SAID = {
     "an or": "x = None or Take()\n" + C,
     "the first of a sorted list": "x = sorted([Take()], key=id)[0]\n" + C,
     "getattr of one": "x, z = pair()\nconnect(m.A, getattr(x, 'Plain'))\n",
+    "a class the body names again, in a tuple": "Other = Take\nx, z = Other(), 1\n" + C,
     "every name of the body": "x = Take()\nwire_all_of(locals())\n",
     "every name of the body, by vars": "x = Take()\nwire_all_of(vars())\n",
     "a dataclass": "n = Pair(m, Take())\nconnect(m.A, n.take.Plain)\n",
@@ -274,6 +275,8 @@ OF_ANOTHER = {
         "w = Take()\nfor p in ('Second',):\n    connect(m.A, getattr(w, p))\n"
     ),
     "a dataclass that has none": "y, n = Take(), Pair(m, Other())\nconnect(m.A, n.take.Plain)\n",
+    "a class the body names again": "Take = Other\nx, z = Take(), 1\n" + C,
+    "a class with another name": "y, kind = Take(), Other\nx = kind()\n" + C,
     "a list that a function reads": "y, xs = Take(), [Other()]\nprint(xs, y)\n"
     "connect(m.A, xs[0].Plain)\n",
     "a name that had one": HAD + "x = Other()\n" + C,
@@ -435,18 +438,6 @@ def test_a_port_of_another_class_is_left(tmp_path: Path, form: str, op: str) -> 
     assert _edges(path) == edges
 
 
-@pytest.mark.parametrize("op", ["renamePort", "deleteEntityPort"])
-def test_a_class_the_body_names_again_is_said_and_left(tmp_path: Path, op: str) -> None:
-    path = _write(tmp_path, "Take = Other\nx, z = Take(), 1\n" + C)
-    edges = _edges(path)
-
-    answer = _edit(path, op)
-
-    assert answer["status"] == "ok", answer
-    assert [w["line"] for w in answer["warnings"]] == [_line_of(path, "connect(m.A")]
-    assert _edges(path) == edges
-
-
 def _said_and_left(path: Path, op: str) -> None:
     """The word is not changed, and is said with its line."""
     edges = _edges(path)
@@ -495,6 +486,28 @@ def test_a_class_that_another_takes_the_place_of_is_not_read(tmp_path: Path) -> 
             "delete its connections first"
         )
         _said_and_left(path, "renamePort")
+
+
+@pytest.mark.parametrize(
+    ("params", "make", "said"),
+    [
+        ("kind", "x = kind()", True),
+        ("kind=Take", "own = kind\n    x = own()", True),
+        ("kinds: dict", "x = kinds['t']()", True),
+        ("count: int", "x = [Other() for _ in range(count)][0]", False),
+        ("count=1", "x = [Other()][count - 1]", False),
+    ],
+)
+def test_a_workflow_may_be_given_the_class_but_not_as_a_number(
+    tmp_path: Path, params: str, make: str, said: bool
+) -> None:
+    top = f"@workflow(inputs={{}}, outputs={{}})\ndef inner({params}):\n    m = Make()\n"
+    path = _write(tmp_path, "c = 0\n", top=f"{top}    {make}\n    connect(m.A, x.Plain)\n")
+
+    answer = _edit(path, "renamePort")
+
+    lines = [_line_of(path, "x.Plain")] if said else []
+    assert (answer["status"], [w["line"] for w in answer["warnings"]]) == ("ok", lines), answer
 
 
 def test_the_last_line_that_names_a_class_says_which(tmp_path: Path) -> None:
@@ -1101,6 +1114,31 @@ def test_a_file_that_imports_another_module_by_its_text_is_not_named(tmp_path: P
     _two_files(tmp_path, body, imports)
 
     assert _uses(tmp_path) == []
+
+
+def test_a_file_is_named_where_a_function_may_connect_the_node(tmp_path: Path) -> None:
+    """Not for a word elsewhere in it, nor for a function that makes a workflow,
+    which connects its own nodes, but where it is given the class."""
+    imports = "from tasks import Make, Take\nfrom helpers import flow_of, made, shown\n"
+    imports += "from others import told\n\nKINDS = {'t': Take}"
+    body = "x = Take()\nshown(x)\ntold(x)\nmade(3)()\n" + C
+    path = _two_files(tmp_path, body, imports)
+    flow = "    @workflow(inputs={}, outputs={})\n    def inner():\n        m = Make()\n"
+    flow += "        x = kind()\n        connect(m.A, x.Plain)\n\n    return inner\n"
+    head = "from tasks import Make, Other\nfrom wfpy import connect, workflow\n\n\n"
+    text = head + "def shown(x):\n    print(x)\n\n\ndef flow_of(kind):\n" + flow
+    text += "\n\ndef made(count):\n    kind = Other\n\n" + flow
+    (tmp_path / "helpers.py").write_text(text, encoding="utf-8")
+    (tmp_path / "others.py").write_text("def told(x):\n    x.Plain\n", encoding="utf-8")
+    assert {Path(use["file"]).name for use in _uses(tmp_path)} == {"flow.py", "others.py"}
+
+    path.write_text(path.read_text(encoding="utf-8") + "    flow_of(Take)()\n", encoding="utf-8")
+
+    uses = _uses(tmp_path)
+    assert {Path(use["file"]).name for use in uses} == {"flow.py", "helpers.py", "others.py"}
+    answer = _edit(tmp_path / "tasks.py", "renamePort", usedIn=uses)
+    said = {(Path(w["file"]).name, w["line"]) for w in answer["warnings"]}
+    assert said == {("others.py", 2), ("helpers.py", _connecting_in(tmp_path / "helpers.py"))}
 
 
 def test_a_class_of_the_name_in_another_file_is_another(tmp_path: Path) -> None:
