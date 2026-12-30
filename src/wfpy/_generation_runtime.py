@@ -2204,6 +2204,7 @@ def invoke_generation(
     revision: Any = None
     progress: Progress | None = None
     loras: list[tuple[LoraTable, float]] = []
+    to_get_it: list[str] = []
     try:
         payload = json.loads(payload_text)
         instance = str(plan_options.get("_wf_instance_path") or payload.get("instance") or "")
@@ -2259,7 +2260,8 @@ def invoke_generation(
             options=options,
         )
 
-        from wfpy._model_host_client import REGISTRY, generate
+        from wfpy._engine_look import found_missing
+        from wfpy._model_host_client import REGISTRY, ModelHostError, generate
 
         generations = plan_options.get("_wf_generations")
         progress = stages = Progress(
@@ -2410,6 +2412,9 @@ def invoke_generation(
                 on_load_event=on_load_event,
                 on_released=on_released,
             )
+        except ModelHostError as exc:
+            to_get_it = found_missing(exc, resolved, load, [lora for lora, _ in loras])
+            raise
         finally:
             said.close()
         # The lines of what it made take the place of the line of its steps.
@@ -2525,7 +2530,7 @@ def invoke_generation(
         source = plan_options.get("source_path")
         fetch_to = resolved.host if ours else None
         error = _with_context(
-            exc, instance, table, revision, loras, host_name, source, fetch_to, name
+            exc, instance, table, revision, loras, host_name, source, fetch_to, name, to_get_it
         )
         return "", [], error, debug_meta
     except BaseException:
@@ -2755,12 +2760,14 @@ def _with_context(
     source: Any = None,
     fetch_to: Any = None,
     name: str = "",
+    to_get_it: list[str] | None = None,
 ) -> Exception:
     """The same error, in the words a person reads and in the fields an
     editor reads: both of one `FailedGeneration`, which the error keeps as
     ``failure``. ``fetch_to``: the host whose cache a model or a LoRA that is
     not on this machine goes into, where it is wfpy's to fetch: the ways to
-    have it fetched are said. ``name`` is the agent's ``model=``."""
+    have it fetched are said. ``to_get_it``: what to do where it is its engine's.
+    ``name`` is the agent's ``model=``."""
     from wfpy._model_host_client import (
         ModelHostDied,
         ModelHostError,
@@ -2784,7 +2791,10 @@ def _with_context(
             ids = {lora.name: _lora_id(lora) for lora, _ in loras}
             lora = {"name": exc.lora, "id": ids.get(exc.lora, exc.lora)}
             failure = dataclasses.replace(failure, lora=lora)
-        if fetch_to is not None and exc.code == "not-cached":
+        if to_get_it:
+            why = {"reason": f"{str(failure.said).removesuffix('.')}.", "fix": "\n".join(to_get_it)}
+            failure = dataclasses.replace(failure, said=in_parts([why]))
+        elif fetch_to is not None and exc.code == "not-cached":
             said, more = (
                 _lora_not_cached(exc, exc.lora, fetch_to, source, table)
                 if exc.lora
@@ -3538,6 +3548,7 @@ def pull_model(
         return {"cached": True, "engine": table.engine, "files": 0, "bytes": 0,
                 "downloaded": False, "nothingToPull": True}  # fmt: skip
     ours: dict[str, Any] | None = None
+    look: Look | None = None
     listed, late, fault = False, None, token_fault(table, resolved.host)
     if looks(table) and not Path(_model_id(table)).is_absolute():
         assert table.runs_on is not None
@@ -3589,6 +3600,7 @@ def pull_model(
             said(event)
 
     generations = Generations()
+    reply: dict[str, Any] = {}
     REGISTRY.run_started()
     try:
         host, _ = REGISTRY.host_for(resolved.host, generations)
@@ -3607,6 +3619,8 @@ def pull_model(
         )
     finally:
         REGISTRY.run_finished()
+        if look is not None and not discard and not reply.get("cached"):
+            look.not_here()  # what a note says of it is of before
     if ours is not None and not discard:
         _pulled(f"model '{name}'", reply, fault)
     return {
@@ -3733,12 +3747,15 @@ def pull_lora(
     if look is not None:
         request = look.pull(download, discard)
     generations = Generations()
+    reply: dict[str, Any] = {}
     REGISTRY.run_started()
     try:
         started, _ = REGISTRY.host_for(spec, generations)
         reply = pull(started, request, on_event=on_event, generations=generations, late=late)
     finally:
         REGISTRY.run_finished()
+        if look is not None and not discard and not reply.get("cached"):
+            look.not_here()
     if look is not None:
         if not discard:
             _pulled(f"LoRA '{name}'", reply, look.fix)

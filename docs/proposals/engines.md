@@ -1206,10 +1206,15 @@ It answers one of three things:
 
 A check before a run and a load ask the same look, hold its answer to this shape
 and say it in the same words. An answer of another shape is a fault of the
-engine: a `folder` or a `file` that is no path, `files` that are not whole paths,
-an `unfinished` without its two whole numbers, a refusal about an agent that was
-not asked. The model's process is then ended, as after a load that raised. A
-refusal keeps it, warm for the load.
+engine, never a yes: a key that is none of these, two of the three answers in
+one, a `why` or an `unknown` that says nothing, a `folder` or a `file` that is no
+path, `files` that are not whole paths, an `unfinished` without its two whole
+numbers, a `to_fetch` or a `partials` of another form, any of these three without
+its `why`, a refusal about an agent that was not asked. The model's process is
+then ended, as after a load that raised. A refusal keeps it, warm for the load.
+
+`files` may be long: they go to wfpy in events before the reply (`looked`), so
+that no line of the protocol is too long for them.
 
 Beside any of them, `refusals`: what a load would refuse of the `asks`, in the
 form `wfpy models needed --json` has today.
@@ -1237,22 +1242,37 @@ wfpy's. When a look says yes, wfpy writes in its own cache folder
 (`~/.cache/wfpy/ready/`):
 
 - what was asked: the engine's folder and the times of its files (but
-  any `__pycache__`), the table without `token_env`, the
+  any `__pycache__`), the model and its `kind`, the table without `token_env`, the
   host's Python, the variables of `cache_env`;
-- the size of each path in `files`, where it links to, the hash of those up to
-  64 KB and the time of the larger ones;
-- apart from these, which asks were answered with no refusal: of each its
-  `kind`, its inputs and the options of `look_reads`, and nothing else of it.
+- the size, times and inode of each path in `files`. One that changed since is
+  noticed, its rights changed or its old time put back included. The number of the
+  disk is not in a note, since it changes from one machine to another and at each
+  mount;
+- apart from these, which asks were answered with no refusal: of each its inputs
+  and the options of `look_reads`, and nothing else of it.
 
-The folder follows `XDG_CACHE_HOME`. What was asked is kept as a hash, since a
-table and an environment may hold what is nobody's to read. Nothing is noted, and
-the look is asked each time, where wfpy could not hold the note to the disk:
+A note holds for the question that was asked and by the files that its look named.
+A picture and a video of one model are two questions with a note each, and so is
+`list --check`, which asks for no agent where the engine makes more than one kind.
+
+The folder follows `XDG_CACHE_HOME` of wfpy's own environment. Where neither that nor `HOME` is a whole path,
+nobody says which folder is the person's: no note is kept, rather than one in the
+project. What was asked is kept as a hash, since a table and an environment may
+hold what is nobody's to read. Nothing is noted, and the look is asked each time,
+where wfpy could not hold the note to the disk:
 
 - the look named no `files`, or one that is no file;
 - one of them changed after the look began;
-- the engine's folder or the model has more than 5,000 files.
+- the engine's folder or the model has more than 5,000 files. The commands then
+  say how many the look named.
 
 A note that cannot be read or written costs one more look and is no error.
+
+**A note goes where the model is found not to be here**, whoever finds it: a look
+of a check, the look of a load, what it refuses there included, and a `load` or a
+`generate` that says `not-cached`. All the notes of the model go, of each kind. So
+where a file is gone that the look read and did not name, one run fails at that
+agent, and the next is refused before it starts.
 
 Later, wfpy holds the note to the disk with the standard library. Two questions
 are kept apart:
@@ -1260,7 +1280,8 @@ are kept apart:
 - **Is the model here?** Yes, if the first two hold.
 - **Does it suit these agents?** Yes, if each ask was answered before. If one is
   new, a host is started and the look is given the noted `folder`: it answers
-  the refusals and looks for nothing.
+  the refusals of the new asks and names its files again. The note then rests on
+  the files of both answers. One that names none is not noted.
 
 A refusal is never noted. What an edit of an agent costs at the next run:
 

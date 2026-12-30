@@ -56,17 +56,23 @@ _TWO = [{"agent": "a", "inputs": ["text"], "options": {}}, {"agent": "b", "input
 @pytest.mark.parametrize(
     ("answer", "says"),
     [
-        ("{}", {"restsOn": []}),
-        ("None", {"restsOn": []}),
+        ("{}", {}),
+        ("{'folder': None, 'files': [], 'unfinished': None, 'refusals': []}", {}),
         (
             "{'folder': '/m', 'files': ['/m/a', '/m/b']}",
             {"path": "/m", "files": 2, "restsOn": ["/m/a", "/m/b"]},
         ),
-        ("{'folder': 'm'}", {"path": os.path.abspath("m"), "restsOn": []}),
-        # More than a note holds: said to be here, and asked again each time.
-        ("{'files': ['/m'] * 5_001}", {"files": 5_001, "restsOn": []}),
+        ("{'folder': 'm'}", {"path": os.path.abspath("m")}),
+        # As many as a note holds, of names that no line of the protocol has room
+        # for; one more is said to be here, and asked again each time.
         (
-            "{'why': 'not in\\x1b[31m the cache', 'unfinished': {'bytes': 3, 'of': 9, 'x': 1}}",
+            "{'files': ['/' + 'é' * 200 + str(n) for n in range(5_000)]}",
+            {"files": 5_000, "restsOn": [f"/{'é' * 200}{n}" for n in range(5_000)]},
+        ),
+        ("{'files': ['/' + 'd/' * 2_047] * 3}", {"files": 3, "restsOn": ["/" + "d/" * 2_047] * 3}),
+        ("{'files': ['/m'] * 5_001}", {"files": 5_001}),
+        (
+            "{'why': 'not in\\x1b[31m the cache', 'unfinished': {'bytes': 3, 'of': 9}}",
             {
                 "cached": False,
                 "reason": "not in\\x1b[31m the cache",
@@ -76,11 +82,9 @@ _TWO = [{"agent": "a", "inputs": ["text"], "options": {}}, {"agent": "b", "input
         ("{'unknown': 'the hub is away'}", {"cached": False, "unknown": "the hub is away"}),
         (
             "{'folder': '/m', 'refusals': [{'kind': 'size', 'agent': 'b', 'reason': 'Too big.',"
-            " 'fix': 'Cut\\nit.', 'code': 'bad-options', 'facts': {'side': 32, 'of': job},"
-            " 'mine': 1}, {}]}",
+            " 'fix': 'Cut\\nit.', 'code': 'bad-options', 'facts': {'side': 32, 'of': job}}, {}]}",
             {
                 "path": "/m",
-                "restsOn": [],
                 "refusals": [
                     {
                         "kind": "size",
@@ -90,7 +94,10 @@ _TWO = [{"agent": "a", "inputs": ["text"], "options": {}}, {"agent": "b", "input
                         "code": "bad-options",
                         "facts": {"side": 32},
                     },
-                    {"reason": "the engine 'tones' does not take this model, and does not say why"},
+                    {
+                        "reason": "The engine 'tones' does not take this model, and does not say "
+                        "why."
+                    },
                 ],
             },
         ),
@@ -143,12 +150,40 @@ def test_a_loras_file_is_said(tmp_path: Path, host: ModelHost) -> None:
         ("{'files': '/m/a'}", "Its files must be a list of whole paths."),
         ("{'files': ['m/a']}", "Its files must be a list of whole paths."),
         ("{'files': [3]}", "Its files must be a list of whole paths."),
+        ("{'files': ['/m', '']}", "Its files must be a list of whole paths."),
+        ("{'files': ['/' + 'm' * 4_096]}", "Its files must be a list of whole paths."),
         ("{'file': 3}", "Its file must be a path."),
+        ("{'folder': ''}", "Its folder must be a path."),
+        ("{'folder': '/m' * 25_000_000}", "Its folder must be a path."),
+        # Each of these was once "it is here".
+        ("None", "It must return a dict."),
+        ("{'whyy': 'the weights are gone'}", "An answer of look has no 'whyy': it has folder, fi"),
+        ("{'here': True}", "An answer of look has no 'here': it has folder, file, files, why, un"),
+        ("{None: 1}", "An answer of look has no 'None': it has"),
+        ("{'why': ''}", "Its why must be a text that says what is missing."),
+        ("{'why': ' \\n'}", "Its why must be a text that says what is missing."),
+        ("{'why': None}", "Its why must be a text that says what is missing."),
+        ("{'why': False, 'folder': '/m'}", "It must say one thing: the model is here (folder, f"),
+        ("{'unknown': ''}", "Its unknown must be a text that says why look cannot tell."),
+        ("{'why': 'no', 'files': ['/m']}", "It must say one thing: the model is here"),
+        ("{'why': 'no', 'unknown': 'no'}", "It must say one thing: the model is here"),
+        ("{'unfinished': {'bytes': 1, 'of': 2}}", "An answer with unfinished must say why too."),
+        ("{'why': 'no', 'unfinished': {'bytes': 1, 'of': 2, 'x': 1}}", "Its unfinished has no 'x'"),
         ("{'why': 'no', 'unfinished': 7}", "Its unfinished must be a dict with bytes and of,"),
         ("{'why': 'no', 'unfinished': {'bytes': 1}}", "Its unfinished must be a dict with bytes"),
+        ("{'to_fetch': {'files': 1}}", "An answer with to_fetch must say why too."),
+        ("{'why': 'no', 'to_fetch': 7}", "Its to_fetch must be a dict with files and bytes,"),
+        ("{'why': 'no', 'to_fetch': {'files': -1}}", "Its to_fetch must be a dict with files"),
+        ("{'why': 'no', 'to_fetch': {'size': 1}}", "Its to_fetch has no 'size': it has files,"),
+        ("{'partials': {'folder': '/m'}}", "An answer with partials must say why too."),
+        ("{'why': 'no', 'partials': '/m'}", "Its partials must be a dict."),
+        ("{'why': 'no', 'partials': {'removes': '*.a'}}", "Its partials has no 'removes': it has"),
+        ("{'files': ['/m'], 'partials': {}}", "It must say one thing: the model is here"),
         ("{'refusals': [{'agent': 'c'}]}", "A refusal of it is about the agent 'c', which was"),
         ("{'refusals': [{'facts': [1]}]}", "The facts of a refusal must be a dict."),
-        ("['here']", "It must return a dict, and its refusals must be a list of dicts."),
+        ("{'refusals': [{'reasn': 'No.'}]}", "A refusal has no 'reasn': it has kind, agent, reas"),
+        ("{'refusals': 'no'}", "Its refusals must be a list of dicts."),
+        ("['here']", "It must return a dict."),
     ],
 )
 def test_an_answer_of_another_shape_is_said_by_a_check_and_a_load(
@@ -160,8 +195,10 @@ def test_an_answer_of_another_shape_is_said_by_a_check_and_a_load(
         with pytest.raises(ModelHostError) as err:
             host.request(message, timeout=30)
         said.append(str(err.value))
-    assert said[0] == said[1]
-    assert said[0].startswith("the engine 'tones' failed: look returned ") and takes in said[0]
+    assert said[0] == said[1] and len(said[0]) < 500
+    # What is wrong first, then what it was.
+    start = "the engine 'tones' failed: wfpy cannot use what its look returned. "
+    assert said[0].startswith(start + takes) and "\n  Detail: look returned " in said[0]
     assert not _log(folder, "load")
 
 
@@ -209,6 +246,21 @@ def test_a_refusal_at_a_load_is_in_a_line_and_in_fields(
     with pytest.raises(ModelHostError) as err:
         host.request(_load(folder), timeout=30)
     assert (str(err.value), err.value.code, err.value.parts) == (line, "bad-options", parts)
+    assert err.value.looked
+
+
+def test_a_load_says_that_its_look_said_it(tmp_path: Path, host: ModelHost) -> None:
+    """And of an error of another function of the engine's it does not."""
+    code = (
+        f"{CODE}\ndef look(request, job):\n"
+        "    return {'why': 'gone'} if request['name'] == 'gone' else {}\n\n"
+        "def load(request, job):\n    raise job.error('not-cached', 'half of it is gone')\n"
+    )
+    folder = _engine(tmp_path / "e", code, _LOOKS)
+    for name, looked in (("gone", True), ("other", False)):
+        with pytest.raises(ModelHostError) as err:
+            host.request({**_load(folder), "name": name}, timeout=30)
+        assert (err.value.code, err.value.looked) == ("not-cached", looked)
 
 
 def test_a_check_of_files_the_engine_lists_runs_none_of_its_code(

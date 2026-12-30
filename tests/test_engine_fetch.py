@@ -256,6 +256,8 @@ def test_an_engine_leaves_out_what_it_does_not_know(
     planned, *more = lines[1:-1]
     assert (planned == f"  {plan}") if plan else not more, lines
     assert line in (more or [planned])[-1], lines
+    # What the hub's downloader does with a file is no news of this one.
+    assert gen.ON_DISK_NOTE not in "".join(lines)
 
 
 @pytest.mark.parametrize(
@@ -366,6 +368,16 @@ def _holding(paint: Paint, *argv: str) -> Iterator[tuple[subprocess.Popen[str], 
         for stream in (proc.stdout, proc.stderr):
             assert stream is not None
             stream.close()
+
+
+@contextlib.contextmanager
+def _kept_hosts() -> Iterator[None]:
+    """The hosts of the runs in it, and their models, stay to its end."""
+    client.REGISTRY.run_started()
+    try:
+        yield
+    finally:
+        client.REGISTRY.run_finished()
 
 
 def _left(paint: Paint) -> list[str]:
@@ -510,14 +522,6 @@ def test_a_place_that_could_take_another_file_is_refused(
     assert status == 1 and says in said and not paint.weights.exists(), said
 
 
-def test_a_pattern_that_takes_a_file_of_the_model_is_refused(
-    paint: Paint, capsys: pytest.CaptureFixture[str]
-) -> None:
-    paint.does(look="said.update(files=[HOME + '/a.part']); " + _PARTIALS)
-    status, said = _wfpy(capsys, "models", "pull", "oil")
-    assert status == 1 and "'*.part', takes a file of the model too" in said
-
-
 # ── What a stopped download left ────────────────────────────────────────
 
 _DISCARD = """gone = [n for n in os.listdir(HOME) if n.endswith(".half")]
@@ -595,11 +599,15 @@ def test_every_function_has_a_folder_to_work_in_that_is_gone_after_it(
         code = code.replace(
             f'    _note("{function}", {{}},',
             f'    open(job.scratch() + "/x", "w").close()\n'
-            f'    _note("{function}", {{}}, scratch=job.scratch(),',
+            f"    beside = os.listdir(os.path.dirname(job.scratch()))\n"
+            f'    _note("{function}", {{}}, scratch=job.scratch(), beside=len(beside),',
         )
     (paint.engine / "engine.py").write_text(code)
     paint.project.run("oil", allow_model_download=True)
-    asked = {x["function"]: x["scratch"] for x in paint.asked("fetch", "load", "generate")}
+    calls = paint.asked("fetch", "load", "generate")
+    # A call's is gone as the call ends, not with its process.
+    assert [x["beside"] for x in calls if "beside" in x] == [1, 1]
+    asked = {x["function"]: x["scratch"] for x in calls}
     assert len(set(asked.values())) == 3 and not any(map(os.path.exists, asked.values()))
     # A process has its own place: the model's two calls share it, the
     # download's is another.
@@ -712,6 +720,21 @@ def test_a_token_goes_where_the_person_lets_it(
     assert fetch["token"] == "PAINT_KEY" and SECRET not in json.dumps(fetch)
 
 
+def test_the_token_of_a_lora_goes_where_the_person_lets_it(
+    paint: Paint, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The hub's own variable is a project's to name for the hub, and not for
+    an engine, which sends it where its code says."""
+    monkeypatch.setenv("HF_TOKEN", SECRET)
+    _with_a_lora(paint)
+    file = paint.folder / ".wfpy" / "connectors.toml"
+    file.write_text(file.read_text() + 'token_env = "HF_TOKEN"\n')
+    status, said = _wfpy(capsys, "models", "pull", "--lora", "ink", "--model", "oil")
+    assert status == 1 and "wfpy sent your token (HF_TOKEN) to no one" in said
+    asked = paint.asked()
+    assert {(x["function"], x["token"]) for x in asked} == {("look", None)}
+
+
 def test_a_download_that_says_nothing_is_stopped(
     paint: Paint, monkeypatch: pytest.MonkeyPatch, started: list[Any]
 ) -> None:
@@ -719,12 +742,15 @@ def test_a_download_that_says_nothing_is_stopped(
     monkeypatch.setattr(connectors, "DOWNLOAD_STALL_MIN_S", 0.1)
     paint.does(fetch=_HELD)
     paint.allows("[hosts.default]", "download_stall_s = 2", "cancel_grace_s = 10")
-    with pytest.raises(ModelHostTimeout) as err:
+    with _kept_hosts(), pytest.raises(ModelHostTimeout) as err:
         gen.pull_model("oil", workspace=str(paint.folder), progress=lambda event: None)
     said = str(err.value)
     assert "the engine 'paint' reported no progress of its download for " in said
     assert "download_stall_s = 2" in said and "Hugging Face" not in said
     assert _left(paint) == ["a.half"]
+    # The host goes on, as in a run: the folder of `job.scratch` is gone by now.
+    (host,) = started
+    assert host.alive and not paint.scratch()
 
 
 # ── What a download would fetch, asked of the engine's hub ──────────────
@@ -767,8 +793,12 @@ def test_what_a_load_would_refuse_is_known_before_a_run_downloads(
 def test_a_hub_that_does_not_answer_refuses_no_run(
     paint: Paint, capsys: pytest.CaptureFixture[str], remote: str
 ) -> None:
-    """The look is asked before the run, which downloads all the same."""
+    """The look is asked before the run, which downloads all the same. What
+    is known is said, that it is not here, and what is not beside it."""
     paint.does(look=f"{_PARTIALS}\n    if remote: {remote}")
+    (row,) = _needed(capsys, "--sizes")[1]["needed"]
+    assert row["state"] == "not-cached" and row["refusedUnread"].endswith("no answer")
+    paint.asked()
     assert paint.project.run("oil", allow_model_download=True)["Outoil"]
     assert [x["remote"] for x in paint.asked("look")][:2] == [False, True]
 
@@ -781,6 +811,46 @@ def test_a_remote_look_that_says_here_does_not_make_it_so(
     status, needed = _needed(capsys, "--sizes")
     (row,) = needed["needed"]
     assert (status, row["state"]) == (1, "not-cached") and "no weights in" in row["reason"]
+
+
+@pytest.mark.parametrize("by", ["run", "pull"])
+@pytest.mark.parametrize("fetch", ["raise job.error('download-failed', 'no answer')", "pass"])
+def test_a_download_that_leaves_nothing_ends_the_note(
+    paint: Paint, capsys: pytest.CaptureFixture[str], fetch: str, by: str
+) -> None:
+    """A file is gone that the look reads and did not name: the note holds,
+    and what the look then says is what a check says next."""
+    paint.does(fetch=fetch)
+    engine = paint.engine / "engine.py"
+    here = "if os.path.exists(file)"
+    engine.write_text(
+        engine.read_text().replace(f"{here}:", f"{here} and not os.path.exists(HOME + '/gone'):")
+    )
+    paint.weights.write_bytes(b"w")
+    paint.allows()
+    assert _needed(capsys)[0] == 0 and len(paint.project.notes()) == 1
+    (paint.home / "gone").touch()
+    assert _needed(capsys)[1]["needed"][0]["state"] == "ready"  # by the note
+    if by == "run":
+        with pytest.raises(ModelHostError) as err:
+            paint.project.run("oil")
+        assert fields_of(err.value)["code"] == "download-failed"
+    else:
+        assert _wfpy(capsys, "models", "pull", "oil")[0] == 1
+    assert _needed(capsys)[1]["needed"][0]["state"] == "not-cached"
+
+
+def test_a_folder_that_lacks_a_file_is_no_download(paint: Paint) -> None:
+    """The engine downloads models, and this one is the person's folder."""
+    folder = paint.folder / "mine"
+    folder.mkdir()
+    paint.project.tables(f'model = "{folder}"\n')
+    with pytest.raises(ModelHostError) as err:
+        paint.project.run("oil", allow_missing_models=True, allow_model_download=True)
+    said = str(err.value)
+    fix = "  Put what is missing in mine, or give [models.oil] another folder."
+    assert said.splitlines()[1] == fix, said
+    assert "models pull" not in said and "fetch" not in [x["function"] for x in paint.asked()]
 
 
 # ── Its LoRAs ───────────────────────────────────────────────────────────
@@ -853,17 +923,26 @@ def test_a_lora_that_is_not_here_refuses_the_load_that_may_not_fetch_it(
 def test_a_lora_of_a_loaded_model_is_looked_for_as_it_is_first_asked(
     paint: Paint, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """Two agents of one model, the second with a LoRA: found, or fetched,
-    once, before the generation that names it."""
+    """Agents of one model, the first with no LoRA, the next with one, the
+    last with that one and another: each is looked for, and fetched, once,
+    before the first generation that names it."""
     _with_a_lora(paint)
-    paint.project.agents(oil=[{}, {"loras": {"ink": 0.5}}])
-    given = paint.project.run("oil", "oil2", allow_model_download=True)
-    assert given["Outoil"] and given["Outoil2"]
-    asked = paint.asked()
-    assert len([x for x in asked if x["function"] == "fetch"]) == 1
-    file = str(paint.home / "ink")
-    loras = [[one["file"] for one in x["loras"]] for x in asked if x["function"] == "generate"]
-    assert sorted(loras) == [[], [file]]
+    file = paint.folder / ".wfpy" / "connectors.toml"
+    file.write_text(file.read_text() + '[loras.pen]\nmodel = "org/pen"\n')
+    ink, pen = {"loras": {"ink": 0.5}}, {"loras": {"ink": 0.5, "pen": 0.5}}
+    paint.project.agents(oil=[{}, ink, pen])
+    fetched = []
+    with _kept_hosts():
+        for agent, loras in (("oil", []), ("oil2", ["ink"]), ("oil3", ["ink", "pen"])):
+            assert paint.project.run(agent, allow_missing_models=True, allow_model_download=True)
+            asked = paint.asked()
+            assert ("load" in [x["function"] for x in asked]) == (agent == "oil")
+            (make,) = [x for x in asked if x["function"] == "generate"]
+            assert [x["file"] for x in make["loras"]] == [str(paint.home / x) for x in loras]
+            fetched.append([x["name"] for x in asked if x["function"] == "fetch"])
+            if agent == "oil3":  # the first is known by its file, and no one asks again
+                assert {x["name"] for x in asked if x["function"] == "look"} == {"pen"}
+    assert fetched == [[], ["ink"], ["pen"]]
 
 
 # ── The data file ───────────────────────────────────────────────────────

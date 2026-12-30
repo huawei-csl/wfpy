@@ -333,7 +333,9 @@ class HostError(Exception):
     ``released``. ``lora`` names the LoRA an error is of, ``where`` the line
     of an engine's code that failed (`_place_in`), and ``engine_code`` the
     code an engine gave that wfpy does not have. The reply's error carries
-    them (`in_reply`), and the message repeats none. ``parts`` are the fields
+    them (`in_reply`), and the message repeats none. ``looked``: it is the
+    answer of an engine's own ``look`` at a load, that the model is not here or
+    what it refuses, which a note of wfpy's says no more. ``parts`` are the fields
     of a message made of parts (`InParts`): an error made again of another
     one, or of a reply (`_error_of`), passes them on."""
 
@@ -347,6 +349,7 @@ class HostError(Exception):
         where: dict[str, Any] | None = None,
         engine_code: str | None = None,
         parts: dict[str, Any] | None = None,
+        looked: bool = False,
     ) -> None:
         super().__init__(str(message))
         self.code = code
@@ -355,6 +358,7 @@ class HostError(Exception):
         self.lora = lora
         self.where = where
         self.engine_code = engine_code
+        self.looked = looked
         self.parts = message.fields() if isinstance(message, InParts) else parts
         self.released = False
 
@@ -364,7 +368,7 @@ class HostError(Exception):
         parts = {k: _cut(v) if isinstance(v, str) else v for k, v in (self.parts or {}).items()}
         more = {
             "lora": self.lora, "where": self.where, "engineCode": self.engine_code,
-            "parts": parts or None,
+            "parts": parts or None, "looked": self.looked or None,
         }  # fmt: skip
         return {
             "code": self.code,
@@ -386,6 +390,7 @@ def _error_of(error: dict[str, Any], before: str = "") -> HostError:
         where=error.get("where"),
         engine_code=error.get("engineCode"),
         parts=parts if isinstance(parts, dict) else None,
+        looked=bool(error.get("looked")),
     )
 
 
@@ -783,13 +788,12 @@ def partial_files(where: tuple[str, str] | str) -> tuple[str, str]:
     return folder, pattern[1:]
 
 
-def _held_partials(folder: Any, remove: Any, keep: Any, files: list[str]) -> dict[str, str]:
+def _held_partials(folder: Any, remove: Any, keep: Any) -> dict[str, str]:
     """Where an engine's unfinished files are, as its ``look`` or its
     ``fetch`` says it: the ``folder``, and the patterns of those to ``remove``
     when a download is ended and of those to ``keep``. A ``ValueError`` says
-    what is wrong with it, for whoever wrote the engine. A wrong pattern could
-    take a file another process reads: none is taken that matches one of
-    ``files``, the model's own."""
+    what is wrong with it, for whoever wrote the engine: a wrong pattern could
+    take a file that another process reads."""
     if not isinstance(folder, (str, os.PathLike)) or not os.path.isabs(folder):
         raise ValueError("The folder of its partials must be a whole path.")
     where = {"folder": os.fspath(folder)}
@@ -801,10 +805,6 @@ def _held_partials(folder: Any, remove: Any, keep: Any, files: list[str]) -> dic
             raise ValueError(
                 f"The {name} of its partials is {_start_of(_shown(repr(pattern)), 80)}, and it "
                 "must be '*.' and an ending that no model file has, as '*.part'."
-            )
-        if name == "remove" and any(file.endswith(ending) for file in files):
-            raise ValueError(
-                f"The remove of its partials, {pattern!r}, takes a file of the model too."
             )
         where[name] = pattern
     if len(where) == 1:
@@ -3826,6 +3826,7 @@ class WorkerEngine(Engine):
             answer = _in_the_host(self.folder or self.name).checked_here(request, host, label)
             if answer is not None:
                 return answer
+        what = "look" if self.folder else "pull"
         if key and not request.get("download") and not request.get("discard"):
             # Else the library's look, in the model's own worker, which
             # stays, empty and warm, for its load.
@@ -3838,7 +3839,7 @@ class WorkerEngine(Engine):
                     on_ask=lambda ask: host.answer_ask(ask, job, owned, None),
                     cancel=job.cancel,
                     kill_after=host.kill_after_cancel(LOAD_CANCEL_KILL_S),
-                    what="look" if self.folder else "pull",
+                    what=what,
                 )
             except HostError as exc:
                 if exc.untrusted:
@@ -3858,7 +3859,7 @@ class WorkerEngine(Engine):
                 on_ask=lambda ask: host.answer_ask(ask, job, worker, None),
                 cancel=job.cancel,
                 kill_after=host.kill_after_cancel(LOAD_CANCEL_KILL_S),
-                what="pull",
+                what=what,
             )
         finally:
             host.end_worker(worker, "")
@@ -4188,7 +4189,7 @@ class _EngineJob:
                     break  # another call works in it
 
     def partials(self, folder: Any, remove: Any = None, keep: Any = None) -> None:
-        self._of_a_fetch("partials").partials(_held_partials(folder, remove, keep, []))
+        self._of_a_fetch("partials").partials(_held_partials(folder, remove, keep))
 
     def progress(
         self,
@@ -4349,11 +4350,34 @@ def _sound_of_numbers(samples: Any, port: Any) -> _Sound:
     return sound
 
 
-#: The most files of a look that are said to wfpy, which notes no more
-#: (``_ready_notes.MOST_FILES``).
+#: The most files a look may rest on and be noted by wfpy
+#: (``_ready_notes.MOST_FILES``). They are said in `looked` events, as many as
+#: their names need; past it, their number alone.
 MOST_LOOKED_FILES = 5_000
+#: The longest path a look may name: none of Linux or macOS is longer.
+MOST_PATH_CHARS = 4096
+#: What a ``look`` answers, by which of three it says.
+_LOOKED = {"folder": "here", "file": "here", "files": "here", "why": "not here",
+           "unfinished": "not here", "to_fetch": "not here", "partials": "not here",
+           "unknown": "not known"}  # fmt: skip
+#: Its two texts, and what each says. One that says nothing would read as a yes.
+_SAYS_WHY = {"why": "what is missing", "unknown": "why look cannot tell"}
 #: What a refusal of a ``look`` says, beside its ``facts``, each a text.
 _REFUSAL = ("kind", "agent", "reason", "fix", "command", "check", "detail", "message", "code")
+
+
+def _say_files(job: Job, files: list[str]) -> None:
+    """The files a look named, in as many events as a line's bound needs."""
+    piece: list[str] = []
+    size = 0
+    for file in files:
+        piece.append(file)
+        size += len(json.dumps(file)) + 2
+        if size > MAX_LINE_BYTES // 2:
+            job.send("looked", restsOn=piece)
+            piece, size = [], 0
+    if piece:
+        job.send("looked", restsOn=piece)
 
 
 class FolderEngine(Engine):
@@ -4534,10 +4558,12 @@ class FolderEngine(Engine):
 
     def _answered(self, function: str, answer: Any, takes: str) -> HostError:
         """An answer of one of its functions that is not of the shape the
-        contract has for it."""
-        said = _shown(_text_of(answer))
-        said = _start_of(said, 100)
-        return self._fault(f"{function} returned {said}, of type {type(answer).__name__}. {takes}")
+        contract has for it: what is wrong, then what it was."""
+        said = _start_of(_shown(_text_of(answer)), 100)
+        return self._fault(
+            f"wfpy cannot use what its {function} returned. {takes}\n"
+            f"Detail: {function} returned {said}, of type {type(answer).__name__}"
+        )
 
     def _advice(self, name: str) -> str:
         """What makes a model fit, of what this engine takes."""
@@ -4643,13 +4669,18 @@ class FolderEngine(Engine):
         raised, before a byte is fetched for it."""
         lora = asked["name"] if what == "lora" else None
         found = self._refused(self._looked(asked, door, what), lora)
-        if found["why"] and may_fetch and self._answers("fetch"):
-            self._fetch(asked, job, what, found)
+        if found["why"] and may_fetch and self._fetches(asked):
+            try:
+                self._fetch(asked, job, what, found)
+            except HostError as exc:
+                exc.looked = True  # its look has said that it is not here
+                raise
             found = self._refused(self._looked(asked, door, what), lora)
             if found["why"]:
-                raise HostError("download-failed", self._not_fetched(found["why"]), lora=lora)
+                said = self._not_fetched(found["why"])
+                raise HostError("download-failed", said, lora=lora, looked=True)
         if found["why"]:
-            raise HostError("not-cached", found["why"], lora=lora)
+            raise HostError("not-cached", found["why"], lora=lora, looked=True)
         return found
 
     def _refused(self, found: dict[str, Any], lora: str | None) -> dict[str, Any]:
@@ -4663,8 +4694,13 @@ class FolderEngine(Engine):
                 code if code in ERROR_CODES else "bad-options",
                 refusal.get("message") or InParts(*pieces),
                 lora=lora,
+                looked=True,
             )
         return found
+
+    def _fetches(self, asked: dict[str, Any]) -> bool:
+        """Whether it can download this: never what is a folder of the person's."""
+        return self._answers("fetch") and not os.path.isabs(asked["model"])
 
     def _not_fetched(self, why: str) -> str:
         """Its ``fetch`` returned, and its ``look`` finds nothing."""
@@ -4708,77 +4744,99 @@ class FolderEngine(Engine):
             if not holds:
                 raise self._answered("look", answer, takes)
 
-        given: dict[str, Any] = answer if isinstance(answer, dict) else {}
-        refusals = given.get("refusals") or []
+        def keys(given: dict[Any, Any], takes: Any, of: str) -> None:
+            for key in given:
+                has = f"has no {_start_of(_shown(key), 40)!r}: it has {', '.join(takes)}."
+                must(key in takes, f"{of} {has}")
+
+        def path(given: Any, takes: str) -> str:
+            try:
+                said = os.fsdecode(given)
+            except Exception:  # noqa: BLE001 - no path, or one of a class of its own
+                said = ""
+            must(0 < len(said) <= MOST_PATH_CHARS, takes)
+            return said
+
+        must(isinstance(answer, dict), "It must return a dict.")
+        given: dict[str, Any] = {k: v for k, v in answer.items() if v is not None or k in _SAYS_WHY}
+        keys(given, (*_LOOKED, "refusals"), "An answer of look")
+        says = {_LOOKED[key] for key in given if key != "refusals"}
         must(
-            (answer is None or isinstance(answer, dict))
-            and isinstance(refusals, (list, tuple))
-            and all(isinstance(refusal, dict) for refusal in refusals),
-            "It must return a dict, and its refusals must be a list of dicts.",
+            len(says) < 2,
+            "It must say one thing: the model is here (folder, file, files), it is not (why), or "
+            "look cannot tell (unknown).",
         )
-        found: dict[str, Any] = {}
-        for key in ("folder", "file"):
-            path = given.get(key) or None
-            must(path is None or isinstance(path, (str, os.PathLike)), f"Its {key} must be a path.")
-            found[key] = None if path is None else os.fspath(path)
-        files = given.get("files") or []
+        found: dict[str, Any] = {
+            key: path(given[key], f"Its {key} must be a path.") if key in given else None
+            for key in ("folder", "file")
+        }
+        files, whole = given.get("files", []), "Its files must be a list of whole paths."
+        must(isinstance(files, (list, tuple)), whole)
+        found["files"] = [path(file, whole) for file in files]
+        must(all(map(os.path.isabs, found["files"])), whole)
+        for key, says_what in _SAYS_WHY.items():
+            said = given.get(key, "")
+            must(
+                key not in given or isinstance(said, str) and bool(said.strip()),
+                f"Its {key} must be a text that says {says_what}.",
+            )
+            found[key] = _cut(_shown(said, lines=True))
+        unfinished = given.get("unfinished")
+        counts = "Its unfinished must be a dict with bytes and of, two whole numbers."
+        for key in ("unfinished", "to_fetch", "partials"):
+            must(key not in given or "why" in given, f"An answer with {key} must say why too.")
+        must(unfinished is None or isinstance(unfinished, dict), counts)
+        if unfinished is not None:
+            must(all(type(unfinished.get(key)) is int for key in ("bytes", "of")), counts)
+            keys(unfinished, ("bytes", "of"), "Its unfinished")
+        found["unfinished"] = unfinished
+        refusals = given.get("refusals", [])
         must(
-            isinstance(files, (list, tuple))
-            and all(isinstance(f, (str, os.PathLike)) and os.path.isabs(f) for f in files),
-            "Its files must be a list of whole paths.",
+            isinstance(refusals, (list, tuple)) and all(isinstance(no, dict) for no in refusals),
+            "Its refusals must be a list of dicts.",
         )
-        found["files"] = [os.fspath(file) for file in files]
-        for key in ("why", "unknown"):
-            found[key] = _cut(_shown(given[key], lines=True)) if given.get(key) else ""
-        unfinished = given.get("unfinished") or None
-        must(
-            unfinished is None
-            or (
-                isinstance(unfinished, dict)
-                and all(type(unfinished.get(key)) is int for key in ("bytes", "of"))
-            ),
-            "Its unfinished must be a dict with bytes and of, two whole numbers.",
-        )
-        found["unfinished"] = unfinished and {key: unfinished[key] for key in ("bytes", "of")}
-        size = given.get("to_fetch") or None
+        size = given.get("to_fetch")
         must(
             size is None
             or (
                 isinstance(size, dict)
-                and set(size) <= {"files", "bytes"}
                 and all(n is None or (type(n) is int and n >= 0) for n in size.values())
             ),
             "Its to_fetch must be a dict with files and bytes, two whole numbers.",
         )
+        keys(size or {}, ("files", "bytes"), "Its to_fetch")
         found["to_fetch"] = {k: n for k, n in (size or {}).items() if n is not None}
-        where = given.get("partials") or None
+        where = given.get("partials")
         must(where is None or isinstance(where, dict), "Its partials must be a dict.")
+        keys(where or {}, ("folder", "remove", "keep"), "Its partials")
         try:
             found["partials"] = where and _held_partials(
-                where.get("folder"), where.get("remove"), where.get("keep"), found["files"]
+                where.get("folder"), where.get("remove"), where.get("keep")
             )
         except ValueError as exc:
             raise self._answered("look", where, str(exc)) from None
         agents = [ask.get("agent") for ask in asked["asks"]]
         found["refusals"] = []
         for refusal in refusals:
+            keys(refusal, (*_REFUSAL, "facts"), "A refusal")
             agent = refusal.get("agent")
             must(
                 agent is None or agent in agents,
-                f"A refusal of it is about the agent {agent!r}, which was not asked.",
+                f"A refusal of it is about the agent {_start_of(_shown(agent), 40)!r}, "
+                "which was not asked.",
             )
             facts = refusal.get("facts") or {}
             must(isinstance(facts, dict), "The facts of a refusal must be a dict.")
-            said: dict[str, Any] = {
+            what_it_says: dict[str, Any] = {
                 key: _cut(_shown(refusal[key], lines=True)) for key in _REFUSAL if refusal.get(key)
             }
-            if not {"message", "reason", "fix"} & said.keys():
-                said["reason"] = (
-                    f"the engine '{self.name}' does not take this model, and does not say why"
+            if not {"message", "reason", "fix"} & what_it_says.keys():
+                what_it_says["reason"] = (
+                    f"The engine '{self.name}' does not take this model, and does not say why."
                 )
             if facts:
-                said["facts"] = job._read({str(name): value for name, value in facts.items()})
-            found["refusals"].append(said)
+                what_it_says["facts"] = job._read({str(name): fact for name, fact in facts.items()})
+            found["refusals"].append(what_it_says)
         return found
 
     def load(self, request: dict[str, Any], job: Job) -> Any:
@@ -4867,7 +4925,7 @@ class FolderEngine(Engine):
         elif what == "model":
             self._find_folder(asked, door)
         found = self._looked(asked, door, what)
-        if not self._answers("fetch"):
+        if not self._fetches(asked):
             pass
         elif request.get("download") and (found["why"] or found["unknown"]):
             self._fetch(asked, job, what, found)
@@ -4888,11 +4946,9 @@ class FolderEngine(Engine):
             more = {"unfinished": more} if more else {}
             return {**reply, "cached": False, "reason": found["why"], **more}
         path = found["file"] if what == "lora" else found["folder"] or asked["folder"]
-        rests_on = found["files"] if len(found["files"]) <= MOST_LOOKED_FILES else []
-        return {
-            **reply, "path": path and os.path.abspath(path),
-            "files": len(found["files"]), "restsOn": rests_on,
-        }  # fmt: skip
+        if len(found["files"]) <= MOST_LOOKED_FILES:
+            _say_files(job, found["files"])
+        return {**reply, "path": path and os.path.abspath(path), "files": len(found["files"])}
 
     def _asked_its_hub(
         self, asked: dict[str, Any], job: Job, what: str, found: dict[str, Any]

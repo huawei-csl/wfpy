@@ -14,12 +14,13 @@ from typing import Any, Callable
 import pytest
 
 from wfpy import _ready_notes
-from wfpy._ready_notes import HASHED_BYTES, Noted, Question
+from wfpy._ready_notes import Noted, Question
 
-#: What an agent asks, as `wfpy._engines.Ask.said` says it, with its kind.
+#: The bytes of a large file.
+BIG = 70_000
+#: What an agent asks, as `wfpy._engines.Ask.said` says it.
 ASK: dict[str, Any] = {
     "agent": "painter",
-    "kind": "image",
     "inputs": ["text"],
     "options": {"size": "1024x1024", "steps": 20},
 }
@@ -41,21 +42,22 @@ class Place:
         self.ref = base / "hub" / "main"
         self.ref.write_text("c1")
         self.blob = base / "hub" / "b1"
-        self.blob.write_bytes(b"w" * (HASHED_BYTES + 1))
+        self.blob.write_bytes(b"w" * (BIG + 1))
         self.weights = self.model / "weights.safetensors"
         self.weights.symlink_to(self.blob)
         self.plain = self.model / "plain.bin"
-        self.plain.write_bytes(b"p" * (HASHED_BYTES + 5))
+        self.plain.write_bytes(b"p" * (BIG + 5))
         self.environ = {"HOME": str(base / "home"), "HF_HOME": str(base / "hub"), "SECRET": "x"}
         self.table: dict[str, Any] = {"dtype": "float16", "token_env": "HF_TOKEN"}
         self.python = str(base / "python")
         self.revision: str | None = None
+        self.kind = "image"
 
     def asked(self) -> Question:
         return _ready_notes.question(
             engine_folder=str(self.engine),
             what="model",
-            model={"model": "org/m", "revision": self.revision},
+            model={"model": "org/m", "kind": self.kind, "revision": self.revision},
             table=self.table,
             python=self.python,
             cache_env=["HF_HOME"],
@@ -76,7 +78,7 @@ class Place:
         return _ready_notes.read(self.asked(), self.environ)
 
     def note(self) -> Path:
-        [note] = Path(_ready_notes.notes_folder(self.environ)).iterdir()
+        [note] = Path(str(_ready_notes.notes_folder(self.environ))).iterdir()
         return note
 
 
@@ -96,15 +98,31 @@ def test_a_note_says_what_the_look_said_until_something_changes(place: Place) ->
     assert place.write(ASK)
     noted = place.read()
     assert noted is not None
-    size = 2 + (HASHED_BYTES + 1) + (HASHED_BYTES + 5)
+    size = 2 + (BIG + 1) + (BIG + 5)
     assert (noted.folder, noted.file) == (str(place.model), None)
     assert (noted.files, noted.bytes) == (3, size)
     assert noted.new([ASK], READS) == []
 
 
 def _rewritten(place: Place) -> None:
-    place.plain.write_bytes(b"q" * (HASHED_BYTES + 5))
+    place.plain.write_bytes(b"q" * (BIG + 5))
     _later(place.plain)
+
+
+def _damaged(place: Place, path: Path) -> None:
+    """Written in its place, and its time put back."""
+    was = path.stat()
+    path.write_bytes(b"\0" * was.st_size)
+    os.utime(path, ns=(was.st_atime_ns, was.st_mtime_ns))
+
+
+def _another_of_its_time(place: Place) -> None:
+    """Another file of the same size and time, as ``cp -p`` and ``rsync -t`` leave
+    one."""
+    other = place.plain.with_name("other")
+    other.write_bytes(b"q" * (BIG + 5))
+    shutil.copystat(place.plain, other)
+    other.replace(place.plain)
 
 
 def _relinked(place: Place) -> None:
@@ -124,6 +142,10 @@ def _another_python(place: Place) -> None:
     [
         pytest.param(lambda p: p.ref.write_text("c2"), id="the version, of the same size"),
         pytest.param(_rewritten, id="a large file, of the same size"),
+        pytest.param(lambda p: _damaged(p, p.plain), id="a large file, its time put back"),
+        pytest.param(lambda p: _damaged(p, p.ref), id="a small file, its time put back"),
+        pytest.param(lambda p: _damaged(p, p.blob), id="behind a link, its time put back"),
+        pytest.param(_another_of_its_time, id="another file of its size and time"),
         pytest.param(_relinked, id="where a file links to"),
         pytest.param(lambda p: p.blob.unlink(), id="the weights are gone"),
         pytest.param(lambda p: p.plain.write_bytes(b""), id="a file is cut"),
@@ -132,6 +154,7 @@ def _another_python(place: Place) -> None:
         pytest.param(lambda p: (p.engine / "new.py").write_text(""), id="a file more in it"),
         pytest.param(lambda p: p.table.update(dtype="bfloat16"), id="the table"),
         pytest.param(lambda p: setattr(p, "revision", "v2"), id="the revision"),
+        pytest.param(lambda p: setattr(p, "kind", "video"), id="what it is to make"),
         pytest.param(lambda p: p.environ.update(HF_HOME="/other"), id="the cache's variable"),
         pytest.param(lambda p: setattr(p, "python", "/other/python"), id="the host's Python"),
         pytest.param(_another_python, id="the interpreter behind its path"),
@@ -179,7 +202,6 @@ def test_a_note_holds_to_nothing_else(place: Place, change: Callable[[Place], An
         ({"options": {"size": "512x512"}}, True),
         ({"options": {}}, True),
         ({"inputs": ["text", "reference"]}, True),
-        ({"kind": "video"}, True),
         ({"options": {"size": {1, 2}}}, True),
     ],
 )
@@ -194,20 +216,48 @@ def test_an_agents_edit_is_asked_where_the_look_reads_it(
 
 
 def test_the_asks_of_later_looks_are_added_while_the_note_holds(place: Place) -> None:
-    video, sound = ({**ASK, "kind": kind} for kind in ("video", "audio"))
-    assert place.write(ASK) and place.write(video)
+    large, small = ({**ASK, "options": {"size": size}} for size in ("2048x2048", "64x64"))
+    assert place.write(ASK) and place.write(large)
     noted = place.read()
-    assert noted is not None and noted.new([ASK, video, sound], READS) == [sound]
+    assert noted is not None and noted.new([ASK, large, small], READS) == [small]
     # What an engine that was edited said before is not its answer any more.
     _later(place.engine / "engine.py")
-    assert place.write(sound)
+    assert place.write(small)
     noted = place.read()
-    assert noted is not None and noted.new([ASK, video, sound], READS) == [ASK, video]
+    assert noted is not None and noted.new([ASK, large, small], READS) == [ASK, large]
     # Nor is what was said of other files of the model.
     place.ref.write_text("c2")
-    assert place.write(video)
+    assert place.write(large)
     noted = place.read()
-    assert noted is not None and noted.new([ASK, video, sound], READS) == [ASK, sound]
+    assert noted is not None and noted.new([ASK, large, small], READS) == [ASK, small]
+    # Nor of another folder of it.
+    assert place.write(ASK, folder=str(place.model.parent))
+    noted = place.read()
+    assert noted is not None and noted.new([ASK, large], READS) == [large]
+
+
+def test_a_note_rests_on_the_files_of_each_look_it_has_the_answer_of(place: Place) -> None:
+    """A larger picture may need one file more: neither look's answer takes the
+    other's place, and each file holds the note."""
+    large = {**ASK, "options": {"size": "2048x2048"}}
+    more = place.model / "refiner"
+    more.write_text("r")
+    assert place.write(ASK) and place.write(large, files=[str(place.ref), str(more)])
+    noted = place.read()
+    assert noted is not None and noted.files == 4 and noted.new([ASK, large], READS) == []
+    place.plain.unlink()
+    assert place.read() is None
+
+
+def test_what_it_is_to_make_is_a_question_of_its_own(place: Place) -> None:
+    assert place.write(ASK, files=[str(place.ref), str(place.plain)])
+    place.kind = "video"
+    assert place.read() is None and place.write(ASK)
+    # A file that the video alone rests on.
+    place.blob.unlink()
+    assert place.read() is None
+    place.kind = "image"
+    assert place.read() is not None
 
 
 @pytest.mark.parametrize("count", [_ready_notes.MOST_ASKS + 5])
@@ -248,6 +298,22 @@ def test_what_cannot_be_held_to_the_disk_is_not_noted(
     assert place.read() is None
 
 
+def test_a_note_of_no_more_files_than_wfpy_keeps(
+    place: Place, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(_ready_notes, "MOST_FILES", 3)
+    extra = place.model / "extra"
+    extra.write_text("e")
+    four = [*place.answer()["files"], str(extra)]
+    assert not place.write(ASK, files=four) and place.read() is None
+    assert place.write(ASK)
+    # A look whose files do not fit beside those of the note takes its place.
+    large = {**ASK, "options": {"size": "2048x2048"}}
+    assert place.write(large, files=[str(extra)])
+    noted = place.read()
+    assert noted is not None and (noted.files, noted.new([ASK, large], READS)) == (1, [ASK])
+
+
 def test_a_file_that_changed_while_the_look_read_it_is_not_noted(place: Place) -> None:
     before = place.ref.stat().st_ctime
     asked, answer = place.asked(), place.answer()
@@ -280,8 +346,8 @@ def test_links_from_the_engines_folder_into_itself_are_read_once(place: Place) -
         {"files": []},
         {"files": "all"},
         {"files": [["/a", 1]]},
-        {"files": [["/a", "1", None, None, None]]},
-        {"files": [[1, 1, None, None, None]]},
+        {"files": [["/a", "1", 1, 1, 1]]},
+        {"files": [[1, 1, 1, 1, 1]]},
         {"asks": None},
         {"folder": 3},
         {"file": ["x"]},
@@ -297,6 +363,30 @@ def test_a_note_that_does_not_read_as_one_is_none(place: Place, edit: dict[str, 
     assert place.read() is None
     # And the next look's is written in its place.
     assert place.write(ASK) and place.read() is not None
+
+
+def test_a_pipe_in_the_place_of_a_note_is_none(place: Place) -> None:
+    """Opening one would wait for whoever writes in it."""
+    assert place.write(ASK)
+    note = place.note()
+    note.unlink()
+    os.mkfifo(note)
+    assert place.read() is None
+    assert place.write(ASK) and place.read() is not None
+
+
+def test_an_interrupt_while_a_note_is_written_leaves_nothing_of_it(
+    place: Place, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def interrupted(*_: Any) -> None:
+        raise KeyboardInterrupt
+
+    assert place.write(ASK)
+    before = place.note().read_bytes()
+    monkeypatch.setattr(_ready_notes.os, "replace", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        place.write({**ASK, "inputs": []})
+    assert place.note().read_bytes() == before  # the one file there
 
 
 def test_a_note_says_nothing_of_the_table_or_the_environment(place: Place) -> None:
@@ -315,3 +405,19 @@ def test_notes_are_in_the_persons_cache() -> None:
     assert folder({"HOME": "/home/me"}) == "/home/me/.cache/wfpy/ready"
     assert folder({"HOME": "/home/me", "XDG_CACHE_HOME": "/big"}) == "/big/wfpy/ready"
     assert folder({"HOME": "/home/me", "XDG_CACHE_HOME": "here"}) == "/home/me/.cache/wfpy/ready"
+    assert folder({"HOME": "here", "XDG_CACHE_HOME": "/big"}) == "/big/wfpy/ready"
+
+
+@pytest.mark.parametrize("home", [{}, {"HOME": ""}, {"HOME": "here"}, {"HOME": "~"}])
+def test_with_no_cache_folder_of_the_persons_there_is_no_note(
+    place: Place, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, home: dict[str, str]
+) -> None:
+    """Never one in the folder wfpy runs in, which is a project's."""
+    (tmp_path / "project").mkdir()
+    monkeypatch.chdir(tmp_path / "project")
+    del place.environ["HOME"]
+    place.environ.update(home)
+    assert _ready_notes.notes_folder(place.environ) is None
+    assert not place.write(ASK) and place.read() is None
+    _ready_notes.drop(place.asked(), place.environ)
+    assert not list((tmp_path / "project").iterdir())

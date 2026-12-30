@@ -411,7 +411,9 @@ at 0 and at 1 alike. A Ctrl-C ends the command as it ends `list --check`.
   none, and is left out. `list --check` says the same of the model's table.
 - A model whose engine finds its files itself (`answers` has `look`,
   docs/engines.md) has the state its engine's look gives:
-  - `ready`, with `path` where the look says a folder;
+  - `ready`, with `path` where the look says a folder. `reason` says how many files
+    the look named where they are more than the 5,000 wfpy keeps a note of, and
+    then the engine is asked before each run;
   - `not-cached`, with the look's words in `reason`. Where the engine has a
     `fetch`, `pull` and `mayDownload` are as for every other model, and with
     `--sizes` its look is asked again, and may ask its own hub: `filesTotal` and
@@ -421,16 +423,22 @@ at 0 and at 1 alike. A Ctrl-C ends the command as it ends `list --check`.
     `unfinished` has `bytesHave` and `bytesTotal` alone, where the look says
     them. A run is refused;
   - `unchecked`, which refuses nothing, where the look could not tell, raised,
-    answered in another shape than the contract's, or was not over within 180
-    seconds or the host's `load_timeout_s`, the shorter of the two. `reason`
-    says which. A run says it in one line and starts.
+    answered in another shape than the contract's (a key it does not have, a
+    `why` that says nothing), or was not over within 180 seconds or the host's
+    `load_timeout_s`, the shorter of the two. `reason` says which. A run says it
+    and starts.
 
   What the look refuses of an agent is in `refusals`, with a `kind` of the
   engine's own (`engine` where it gives none), and in `refusedAtLoad`: a run is
   refused by it. The look runs in the model's own process of its host, never in
   wfpy nor in the host, and only where wfpy's note of its last answer
-  (`~/.cache/wfpy/ready/`) does not hold, or an agent asks something new. A LoRA
-  of such an engine is said the same way.
+  (`~/.cache/wfpy/ready/`) does not hold, or an agent asks something new. The note
+  keeps the size, times and inode of each file the look named. One that changed
+  since is noticed, its rights changed or its old time put back included. The
+  number of the disk is not in a note, since it changes from one machine to
+  another and at each mount. A picture, a video and `list --check` have a note
+  each. A load that finds the model missing removes them, so the next check asks
+  the engine. A LoRA of such an engine is said the same way.
 - `fix`: what to do as a list of lines, where wfpy downloads nothing whatever
   allows it; `pull` is null then and `mayDownload` not allowed,
   `--allow-model-download` included. In one case the table names a token

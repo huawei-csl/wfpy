@@ -9,17 +9,19 @@ note"). Two questions are kept apart:
 
 - **Is the model here?** `read` gives the note where all of this holds: the
   question is the one that was asked (`question`: the engine's folder and the
-  times of its files, the model, its table, the host's Python, the variables of
-  the engine's ``cache_env``), and each file the look rested on is as it was
-  (its size, where it links to, the hash of a small one, the time of a large
-  one).
+  times of its files, the model and what it is to make, its table, the host's
+  Python, the variables of the engine's ``cache_env``), and each file the look
+  named is as it was: its size, times and inode. A look that named no file is not
+  noted.
 - **Does it suit these agents?** `Noted.new` gives the agents' asks that the
-  look has not answered yet. Of an ask the note keeps what it makes, its inputs
-  and the options of the engine's ``look_reads``: a new seed is no new ask.
+  look has not answered yet. Of an ask the note keeps its inputs and the options
+  of the engine's ``look_reads``: a new seed is no new ask.
 
-A refusal is never noted, and a note that cannot be read or written costs one
+A refusal is never noted. The note goes where a look, a load or a generation
+says that the model is not here. One that cannot be read or written costs one
 more look, never an error. The question is kept as a hash: a table and an
-environment may hold what is nobody's to read. The standard library only.
+environment may hold what is nobody's to read. The standard library only, and
+the host file, which is of it alone too.
 """
 
 from __future__ import annotations
@@ -33,32 +35,36 @@ import tempfile
 from collections.abc import Iterable, Mapping, Sequence
 from typing import Any
 
+from wfpy._model_host import MOST_LOOKED_FILES
+
 #: The shape of a note: one of another shape is none.
 VERSION = 1
-#: A file up to this size is held to its hash (a small one says which version
-#: of a model is wanted, and may change and keep its size).
-HASHED_BYTES = 64 * 1024
 #: The most files wfpy holds a note to, of the engine's folder and of the
 #: model. An engine or a model of more has no note, and is looked for each time.
-MOST_FILES = 5_000
+MOST_FILES = MOST_LOOKED_FILES
 #: The most asks a note keeps, the last ones.
 MOST_ASKS = 200
 
 
-def notes_folder(environ: Mapping[str, str]) -> str:
-    """Where wfpy keeps its notes: ``wfpy/ready`` in the person's cache."""
-    home = environ.get("HOME") or os.path.expanduser("~")
+def notes_folder(environ: Mapping[str, str]) -> str | None:
+    """Where wfpy keeps its notes: ``wfpy/ready`` in the person's cache folder.
+    None where nobody says which one that is (no ``HOME``, or one that is no
+    whole path): then there is no note, rather than one inside a project."""
     cache = environ.get("XDG_CACHE_HOME") or ""
-    return os.path.join(
-        cache if os.path.isabs(cache) else os.path.join(home, ".cache"), "wfpy", "ready"
-    )
+    if not os.path.isabs(cache):
+        home = environ.get("HOME") or (os.path.expanduser("~") if os.name == "nt" else "")
+        if not os.path.isabs(home):
+            return None
+        cache = os.path.join(home, ".cache")
+    return os.path.join(cache, "wfpy", "ready")
 
 
 @dataclasses.dataclass(frozen=True)
 class Question:
     """What a look is asked, but for the agents, as two hashes. One of an
     engine whose files change is asked again and its note replaced; another
-    model, table, Python or cache has a note of its own."""
+    model, another thing to make of it, another table, Python or cache has a
+    note of its own."""
 
     #: The engine's folder, the model, its table, the host's Python and cache.
     subject: str
@@ -78,7 +84,7 @@ def question(
     environ: Mapping[str, str],
 ) -> Question:
     """The question of a look: ``what`` (``model`` or ``lora``), ``model`` (its
-    name, revision, variant or file), its ``table``, asked of the ``python`` of
+    name, what it is to make, its revision or file), its ``table``, asked of the ``python`` of
     a host whose environment is ``environ``. Made before the look, so that an
     engine edited while it looks is asked again."""
     subject = [
@@ -110,19 +116,12 @@ class Noted:
     files: int
     bytes: int
     asks: tuple[str, ...]
-    #: Those files.
-    paths: tuple[str, ...] = ()
 
     def new(self, asks: Sequence[Mapping[str, Any]], look_reads: Iterable[str]) -> list[Any]:
         """Those of ``asks`` the look has not answered: its engine is to be
         asked them, of the noted folder."""
         reads = list(look_reads)
         return [ask for ask in asks if _ask(ask, reads) not in self.asks]
-
-    def made(self, kind: str) -> bool:
-        """Whether the look has answered an ask of this ``kind``: a model may
-        need more files for a video than for a picture."""
-        return any(str(ask).startswith(f"[{json.dumps(kind)}, ") for ask in self.asks)
 
 
 def read(asked: Question, environ: Mapping[str, str]) -> Noted | None:
@@ -139,8 +138,7 @@ def read(asked: Question, environ: Mapping[str, str]) -> Noted | None:
     folder = note["folder"]
     if folder is not None and not os.path.isdir(folder):
         return None
-    paths = tuple(entry[0] for entry in note["files"])
-    return Noted(folder, note["file"], len(paths), size, tuple(note["asks"]), paths)
+    return Noted(folder, note["file"], len(note["files"]), size, tuple(note["asks"]))
 
 
 def write(
@@ -156,11 +154,22 @@ def write(
     it refused nothing of. ``since`` is the time the look began: where a file
     changed after it, what the look read is not what is there now. An answer
     that names no file rests on nothing wfpy can hold it to, and is not noted.
-    Whether a note was written."""
+    A note that holds is added to: it then rests on the files of both looks, and
+    has the asks of both. Whether a note was written."""
     paths = [os.fspath(path) for path in answer.get("files") or []]
     folder, file = answer.get("folder"), answer.get("file")
-    if not asked.engine or not paths or len(paths) > MOST_FILES:
+    where = _path(asked, environ)
+    if where is None or not asked.engine or not paths or len(paths) > MOST_FILES:
         return False
+    before = _note(asked, environ) if read(asked, environ) is not None else None
+    if before is not None and (before["folder"], before["file"]) == (folder, file):
+        its = [entry[0] for entry in before["files"]]
+        if len({*its, *paths}) <= MOST_FILES:
+            paths = its + paths
+        else:
+            before = None
+    else:
+        before = None
     files = []
     for path in dict.fromkeys(paths):
         facts = _facts(path, since)
@@ -176,35 +185,39 @@ def write(
         "file": None if file is None else os.fspath(file),
         "files": files,
     }
-    before = _note(asked, environ)
-    if before is not None and all(before[key] == value for key, value in note.items()):
+    if before is not None:
         answered = [*before["asks"], *answered]
     note["asks"] = list(dict.fromkeys(answered))[-MOST_ASKS:]
-    return _written(_path(asked, environ), note)
+    return _written(where, note)
 
 
 def drop(asked: Question, environ: Mapping[str, str]) -> None:
-    """Remove the note of ``asked``: a look said that the model is not here."""
-    try:
-        os.remove(_path(asked, environ))
-    except OSError:
-        pass
+    """Remove the note of ``asked``: the model was found not to be here."""
+    where = _path(asked, environ)
+    if where is not None:
+        try:
+            os.remove(where)
+        except OSError:
+            pass
 
 
 # ── The file ──────────────────────────────────────────────────────────────
 
 
-def _path(asked: Question, environ: Mapping[str, str]) -> str:
-    return os.path.join(notes_folder(environ), f"{asked.subject[:32]}.json")
+def _path(asked: Question, environ: Mapping[str, str]) -> str | None:
+    folder = notes_folder(environ)
+    return None if folder is None else os.path.join(folder, f"{asked.subject[:32]}.json")
 
 
 def _note(asked: Question, environ: Mapping[str, str]) -> dict[str, Any] | None:
     """The note as it was written, of this engine as it is now; None for one
     that does not read as one."""
-    if not asked.engine:
+    where = _path(asked, environ)
+    # A regular file alone: opening a named pipe waits for whoever writes in it.
+    if where is None or not asked.engine or not os.path.isfile(where):
         return None
     try:
-        with open(_path(asked, environ), encoding="utf-8") as fp:
+        with open(where, encoding="utf-8") as fp:
             note = json.load(fp)
     except (OSError, ValueError, RecursionError):
         return None
@@ -236,13 +249,15 @@ def _written(path: str, note: dict[str, Any]) -> bool:
         with os.fdopen(fd, "w", encoding="utf-8") as fp:
             json.dump(note, fp)
         os.replace(part, path)
+        part = ""
     except (OSError, ValueError):
-        if part and os.path.lexists(part):
+        return False
+    finally:
+        if part:
             try:
                 os.remove(part)
             except OSError:
                 pass
-        return False
     return True
 
 
@@ -250,25 +265,21 @@ def _written(path: str, note: dict[str, Any]) -> bool:
 
 
 def _facts(path: str, since: float | None = None) -> list[Any] | None:
-    """What a file is known by: its size, where it links to, and the hash of a
-    small one or the time of a large one. None where it is no file, or changed
-    at ``since`` or later."""
+    """What a file is known by: its size, times and inode, as those of the
+    files an engine lists (`_listed_files`), behind any link. The number of its
+    disk is left out, since it changes at each mount. None where it is no file,
+    or changed at ``since`` or later."""
     try:
         if not os.path.isabs(path):
             return None
-        link = os.readlink(path) if os.path.islink(path) else None
-        found = os.stat(path)
-        if not stat.S_ISREG(found.st_mode):
+        at = os.stat(path)
+        if not stat.S_ISREG(at.st_mode):
             return None
-        if since is not None and max(found.st_ctime, os.lstat(path).st_ctime) >= since:
+        if since is not None and max(at.st_ctime, os.lstat(path).st_ctime) >= since:
             return None
-        if found.st_size > HASHED_BYTES:
-            return [found.st_size, link, None, found.st_mtime_ns]
-        with open(path, "rb") as fp:
-            held = fp.read(HASHED_BYTES + 1)
     except (OSError, ValueError):
         return None
-    return [len(held), link, hashlib.sha256(held).hexdigest(), None]
+    return [at.st_size, at.st_mtime_ns, at.st_ctime_ns, at.st_ino]
 
 
 def _engine_files(folder: str) -> list[Any] | None:
@@ -309,7 +320,6 @@ def _ask(ask: Mapping[str, Any], look_reads: list[str]) -> str | None:
     options = ask.get("options") or {}
     return _text(
         [
-            ask.get("kind"),
             sorted(ask.get("inputs") or []),
             {key: options[key] for key in look_reads if key in options},
         ]

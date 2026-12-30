@@ -1098,14 +1098,14 @@ def cmd_models(args: argparse.Namespace) -> None:
             said = _CHECK_SAID[row["state"]]
             reason = str(row["reason"]).replace("\n", "\n" + " " * 48)
             print(f"{'':<47} {said}" + (f": {reason}" if reason else ""))
-        for line in row.get("fix") or []:
-            print(f"{'':<47} {line}")
         from wfpy._models_needed import refusal_lines
 
         for line in refusal_lines(row.get("refusals") or []):
             print(f"{'':<45} {line}")
         if isinstance(row.get("unfinished"), dict):
             print(f"{'':<47} {_unfinished_said(row['name'], row['unfinished'])}")
+        for line in row.get("fix") or []:
+            print(f"{'':<47} {line}")
         print(f"{'':<47} {row['file']}")
     print(f"\n{'host':<16} {'device':<10} python / file")
     for row in tables["hosts"]:
@@ -1127,10 +1127,10 @@ def cmd_models(args: argparse.Namespace) -> None:
             local = Path(str(row["model"])).is_absolute()
             said = (_FOUND_SAID if local else _CHECK_SAID)[row["state"]]
             print(f"{'':<26} {said}" + (f": {row['reason']}" if row["reason"] else ""))
-        for line in row.get("fix") or []:
-            print(f"{'':<26} {line}")
         if isinstance(row.get("unfinished"), dict):
             print(f"{'':<26} {_unfinished_said(row['name'], row['unfinished'])}")
+        for line in row.get("fix") or []:
+            print(f"{'':<26} {line}")
         print(f"{'':<26} {row['file']}")
     # A table that defines nothing here: one line each, so that a grant left
     # behind is seen; it is not checked, and leaves the status alone.
@@ -1277,7 +1277,10 @@ def _needed_said(needed: Any) -> None:
         refuses = " (a run is refused)" if unread.get("refusesRun") else ""
         print(f"agent {unread['agent']}: model {unread['model']} not read{refuses}: "
               f"{unread['reason']}")  # fmt: skip
-    if needed.starts_run():
+    states = [_CHECK_SAID.get(str(entry.row.get("state")), "") for entry in needed.entries]
+    if needed.starts_run() and any(state.startswith("not checked") for state in states):
+        print("a run starts all the same: what was not checked may fail when it is used")
+    elif needed.starts_run():
         print("a run starts: nothing it needs is missing, or it may download what is")
     else:
         print("a run is refused before it starts: see above")

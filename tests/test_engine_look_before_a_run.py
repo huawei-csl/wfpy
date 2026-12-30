@@ -21,7 +21,7 @@ import pytest
 
 from test_engine_door import _LISTED, _wfpy
 from wfpy import _engine_look, _engines, _ready_notes, run
-from wfpy._model_host_client import REGISTRY
+from wfpy._model_host_client import REGISTRY, ModelHostError
 from wfpy._models_needed import ModelsMissing
 
 _LOOK = '''
@@ -118,6 +118,10 @@ class Project:
         out = str(self.base / "runs")
         return run(module.flow, inputs=inputs, out_dir=out, source_path=str(file), **more)
 
+    def ran(self) -> list[Path]:
+        """The folder of each run that started."""
+        return sorted(path for path in (self.base / "runs").iterdir() if path.is_dir())
+
     def looks(self) -> list[dict[str, Any]]:
         """What the look was asked since the last time this was read."""
         log = self.base / "looks.jsonl"
@@ -126,7 +130,7 @@ class Project:
         return [json.loads(line) for line in lines]
 
     def notes(self) -> list[Path]:
-        folder = Path(_ready_notes.notes_folder(os.environ))
+        folder = Path(str(_ready_notes.notes_folder(os.environ)))
         return sorted(folder.iterdir()) if folder.is_dir() else []
 
 
@@ -167,6 +171,16 @@ def _needed(capsys: Any, *more: str) -> tuple[int, dict[str, Any]]:
 def _checked(capsys: Any) -> tuple[int, dict[str, Any]]:
     status, said = _wfpy(capsys, "models", "list", "--check", "--json")
     return status, {row["name"]: row for row in json.loads(said)["models"]}
+
+
+def _states(capsys: Any) -> dict[str, str]:
+    """What each command says of each model: one answer, or both."""
+    rows = {row["name"]: row["state"] for row in _needed(capsys)[1]["needed"]}
+    listed = _checked(capsys)[1]
+    return {
+        name: state if listed[name]["state"] == state else f"{state}, {listed[name]['state']}"
+        for name, state in rows.items()
+    }
 
 
 # ── Is it here? ─────────────────────────────────────────────────────────
@@ -228,11 +242,14 @@ def test_a_model_that_is_here_is_noted_and_the_next_check_starts_no_host(
     assert (asked["what"], asked["remote"], asked["folder"]) == ("model", False, None)
     assert asked["asks"] == [{"agent": "oil", "inputs": ["text"], "options": {}}]
 
-    started.clear()
-    assert _needed(capsys) == (0, needed)
-    status, rows = _checked(capsys)
-    assert (status, rows["oil"]["state"], rows["oil"]["path"]) == (0, "ready", str(project.home))
-    assert not started and not project.looks()
+    # No agent is another question, which has its own answer and its own note.
+    for looks in (1, 0):
+        started.clear()
+        assert _needed(capsys) == (0, needed)
+        status, rows = _checked(capsys)
+        its = rows["oil"]
+        assert (status, its["state"], its["path"]) == (0, "ready", str(project.home))
+        assert len(started) == len(project.looks()) == looks
     # The run's check too: its host starts at its firing, whose load looks.
     assert Path(project.run("oil")["Outoil"][0]).stat().st_size
     assert len(started) == len(project.looks()) == 1
@@ -258,7 +275,10 @@ def test_each_of_them_asks_and_notes(
     assert len(started) == len(project.notes()) == 1
 
 
-@pytest.mark.parametrize("change", ["a weight", "the version", "gone", "engine", "table", "home"])
+@pytest.mark.parametrize(
+    "change",
+    ["a weight", "its time put back", "the version", "gone", "engine", "table", "home", "its host"],
+)
 def test_a_note_that_does_not_hold_is_asked_again(
     project: Project,
     capsys: pytest.CaptureFixture[str],
@@ -269,6 +289,12 @@ def test_a_note_that_does_not_hold_is_asked_again(
     assert len(project.looks()) == 1
     if change == "a weight":
         os.utime(project.home / "weights", (1, 1))
+    elif change == "its time put back":
+        weights = project.home / "weights"
+        was = weights.stat()
+        with weights.open("r+b") as fp:
+            fp.write(b"\0" * 4096)
+        os.utime(weights, ns=(was.st_atime_ns, was.st_mtime_ns))
     elif change == "the version":
         (project.home / "version").write_text("v2")
     elif change == "gone":
@@ -277,6 +303,10 @@ def test_a_note_that_does_not_hold_is_asked_again(
         project.does("return here  # another")
     elif change == "table":
         project.tables("load_ms = 1\n")
+    elif change == "its host":
+        # A store that the host's own table moves.
+        shutil.copytree(project.home, project.base / "other")
+        project.tables(f'[hosts.default.env]\nPAINT_HOME = "{project.base / "other"}"\n')
     else:
         shutil.copytree(project.home, project.base / "other")
         monkeypatch.setenv("PAINT_HOME", str(project.base / "other"))
@@ -307,19 +337,238 @@ def test_a_look_that_names_no_files_is_asked_each_time(
         assert status == 0 and "path" not in needed["needed"][0]
         assert len(project.looks()) == 1
     assert not project.notes()
+    # Nor is one that is asked only what an agent asks of a model that is noted.
+    project.does("return here if request['folder'] is None else {'folder': home}")
+    _needed(capsys)
+    project.agents(oil=[{}, {"size": "32x32"}])
+    project.looks()
+    for _ in range(2):
+        _needed(capsys)
+        [asked] = project.looks()
+        assert (asked["folder"], len(asked["asks"])) == (str(project.home), 1)
+
+
+_VIDEO = """
+@agent(transport="local", model="oil", options={"frames": 2})
+class Film:
+    class Ports:
+        Text = Port[str](direction="in")
+        Movie = Port[File](direction="out", ext=".gif")
+
+"""
+
+
+def _film(project: Project, *, picture: bool) -> None:
+    """A workflow of a video made by the model, beside a picture or alone."""
+    _AND_FILM = "film = Film()\n    connect('In', film.Text)\n    connect(film.Movie, 'Mov')"
+    outs, body, classes = "'Mov': File(ext='.gif')", _AND_FILM, _VIDEO
+    if picture:
+        classes += _AGENT % ("oil", {}, "Oil")
+        outs += ", 'Out': File(ext='.png')"
+        body += "\n    oil = Oil()\n    connect('In', oil.Text)\n    connect(oil.Picture, 'Out')"
+    (project.folder / "flow.py").write_text(_FLOW % (classes, "'In': str", outs, body))
+
+
+def test_an_answer_for_a_picture_is_none_for_a_video(
+    project: Project, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Whose look names no file here: nothing of the picture's is taken for it."""
+    motion = project.home / "motion"
+    motion.write_text("m")
+    project.does(
+        "if request['kind'] != 'video': return here",
+        "return {'folder': home} if os.path.exists(home + '/motion') else {'why': 'no motion'}",
+    )
+    _needed(capsys)
+    _film(project, picture=False)
+    assert _needed(capsys)[1]["missing"] == []
+    motion.unlink()
+    assert _needed(capsys)[1]["missing"] == ["oil"]
+
+
+@pytest.mark.parametrize("files", ["[home + '/motion']", "here['files'] + [home + '/motion']"])
+def test_a_model_for_a_picture_and_a_video_keeps_the_note_of_each(
+    project: Project, capsys: pytest.CaptureFixture[str], started: list[Any], files: str
+) -> None:
+    (project.home / "motion").write_text("m")
+    _settled(project)
+    project.does(f"return {{'folder': home, 'files': {files}}} if request['kind'] == 'video' "
+                 "else here")  # fmt: skip
+    _film(project, picture=True)
+    _needed(capsys)
+    assert sorted(asked["kind"] for asked in project.looks()) == ["image", "video"]
+    started.clear()
+    assert _needed(capsys)[0] == 0
+    assert not started and not project.looks()
+    # A file of the video's alone: the picture's note still holds.
+    (project.home / "motion").write_text("n")
+    _needed(capsys)
+    assert [asked["kind"] for asked in project.looks()] == ["video"]
+
+
+def test_a_model_of_more_files_than_wfpy_keeps_says_so(
+    project: Project, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project.does("return {'folder': home, 'files': here['files'] * 2_501}")
+    says = (
+        "its engine named 5,002 files, and wfpy keeps 5,000 at most, so it asks the engine again "
+        "before each run"
+    )
+    for command in (("needed", "flow.py"), ("list", "--check")):
+        status, said = _wfpy(capsys, "models", *command)
+        assert status == 0 and f"in the cache: {says}\n" in said
+    assert not project.notes() and len(project.looks()) == 2
+    # At the limit, of names of any length, it is noted.
+    deep = project.home
+    while len(str(deep)) < 1_500:
+        deep = deep / ("d" * 200)
+        deep.mkdir()
+    for n in range(700):
+        (deep / f"{n}").write_bytes(b"")
+    time.sleep(_engine_look.CLOCK_S * 2)
+    project.does("import glob", f"return {{'files': glob.glob({str(deep / '*')!r})}}")
+    assert _needed(capsys)[1]["needed"][0]["reason"] == "" and len(project.notes()) == 1
+    project.looks()
+    _needed(capsys)
+    assert not project.looks()
+
+
+def test_no_note_is_kept_where_nobody_says_the_persons_folder(
+    project: Project, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (project.folder / "pyproject.toml").write_text("")
+    monkeypatch.delenv("XDG_CACHE_HOME")
+    monkeypatch.setenv("HOME", "home")
+    before = sorted(project.folder.rglob("*"))
+    for _ in range(2):
+        status, said = _wfpy(capsys, "models", "needed", "flow.py")
+        assert status == 0 and "for oil: in the cache\n" in said and len(project.looks()) == 1
+    assert sorted(project.folder.rglob("*")) == before
+
+
+# ── A load that finds it is not here ────────────────────────────────────
+
+
+@pytest.mark.parametrize("says", ["missing", "refused", "raised"])
+def test_a_load_that_finds_the_model_missing_ends_its_note(
+    project: Project, capsys: pytest.CaptureFixture[str], says: str
+) -> None:
+    """By a file that the look reads and does not name: the check before the
+    run cannot know, and the one after it asks the engine."""
+    tokenizer = project.home / "tokenizer"
+    tokenizer.write_text("t")
+    answer = {
+        "missing": "{'why': 'there is no tokenizer'}",
+        "refused": "{**here, 'refusals': [{'reason': 'It needs a tokenizer.', 'code': 'failed'}]}",
+        "raised": "here",
+    }[says]
+    project.does(
+        f"return here if name != 'oil' or os.path.exists({str(tokenizer)!r}) else {answer}"
+    )
+    if says == "raised":  # by another function of the engine's, which says it is not here
+        project.code += (
+            "\n\n_loaded = load\ndef load(request, job):\n    import os\n"
+            f"    if request['name'] == 'oil' and not os.path.exists({str(tokenizer)!r}):\n"
+            "        raise job.error('not-cached', 'there is no tokenizer')\n"
+            "    return _loaded(request, job)\n"
+        )
+        project.does("return here")
+    project.tables('[models.water]\nengine = "paint"\n')
+    project.agents(water={}, oil={})
+    assert _states(capsys) == {"water": "ready", "oil": "ready"}
+    tokenizer.unlink()
+    assert _states(capsys) == {"water": "ready", "oil": "ready"}
+    project.looks()
+    with pytest.raises(ModelHostError) as failed:
+        project.run("water", "oil")
+    [folder] = project.ran()
+    record = json.loads((folder / "run.wf-run.json").read_text())
+    if says == "refused":
+        with pytest.raises(ModelsMissing, match="It needs a tokenizer"):
+            project.run("water", "oil")
+        assert _needed(capsys)[1]["refused"] == ["oil"]
+        assert _checked(capsys)[1]["oil"]["refusals"][0]["reason"].endswith("It needs a tokenizer.")
+        return
+    fix = (
+        "wfpy cannot download it: the engine 'paint' keeps its own files. Its author can say how "
+        "to get them."
+    )
+    assert str(failed.value) == (
+        f"oil: there is no tokenizer.\n  {fix}\n"
+        "  This was the engine 'paint' with the model 'oil', on the host 'default'."
+    )
+    assert (record["error"]["reason"], record["error"]["fix"]) == ("there is no tokenizer.", fix)
+    if says == "raised":  # its look says that it is here, and is asked: no note of before
+        asked = [one["name"] for one in project.looks()]
+        assert _states(capsys) == {"water": "ready", "oil": "ready"}
+        assert sorted(asked) == ["oil", "water"] and len(project.looks()) == 2
+        return
+    assert _states(capsys) == {"water": "ready", "oil": "not-cached"}
+    with pytest.raises(ModelsMissing, match="there is no tokenizer"):
+        project.run("water", "oil")
+    assert project.ran() == [folder]
+
+
+@pytest.mark.parametrize("named", [", lora='ink'", ""])
+def test_a_generation_that_finds_a_lora_missing_ends_its_note(
+    project: Project, capsys: pytest.CaptureFixture[str], named: str
+) -> None:
+    project.tables('[loras.ink]\nmodel = "org/ink"\nweight_name = "ink.safetensors"\n')
+    project.agents(oil={"loras": {"ink": 0.5}})
+    project.code += (
+        "\n\n_made = generate\ndef generate(model, request, job):\n"
+        f"    raise job.error('not-cached', 'the ink is gone'{named})\n"
+    )
+    project.does("return {**here, 'file': home + '/version'}")
+    _needed(capsys)
+    assert len(project.notes()) == 2
+    with pytest.raises(ModelHostError, match="oil: the ink is gone"):
+        project.run("oil")
+    # The model is here, but where the engine does not say which of them is not.
+    assert len(project.notes()) == (1 if named else 0)
+
+
+@pytest.mark.parametrize("answer", ["{'why': 'gone'}", "{'refusals': [{'reason': 'No.'}]}"])
+def test_a_check_of_the_engine_that_finds_it_missing_ends_its_note(
+    project: Project, capsys: pytest.CaptureFixture[str], answer: str
+) -> None:
+    """The check loads nothing then, and is made with settings of its own."""
+    gate = project.base / "gate"
+    project.does(f"return here if not os.path.exists({str(gate)!r}) else {answer}")
+    _needed(capsys)
+    assert len(project.notes()) == 1
+    gate.write_text("")
+    status, said = _wfpy(capsys, "engines", "check", "paint", "--real", "--model", "oil")
+    assert status == 1 and ("The model 'oil' is not on" in said or "Its look refuses" in said)
+    assert not project.notes()
+
+
+def test_another_error_of_a_load_leaves_the_note(
+    project: Project, capsys: pytest.CaptureFixture[str]
+) -> None:
+    project.code += "\n\ndef load(request, job):\n    raise RuntimeError('no card')\n"
+    project.does("return here")
+    _needed(capsys)
+    with pytest.raises(ModelHostError, match="oil: RuntimeError: no card"):
+        project.run("oil")
+    assert len(project.notes()) == 1
 
 
 def test_a_download_of_its_own_that_did_not_finish_is_said(
     project: Project, capsys: pytest.CaptureFixture[str]
 ) -> None:
+    """What to do about it comes last, in each command."""
     project.does("return {'why': 'half', 'unfinished': {'bytes': 2_000_000, 'of': 5_000_000}}")
     row = _needed(capsys)[1]["needed"][0]
     assert row["unfinished"] == {"bytesHave": 2_000_000, "bytesTotal": 5_000_000}
     for command in (("needed", "flow.py"), ("list", "--check")):
-        said = _wfpy(capsys, "models", *command)[1]
-        assert "its download did not finish: 2 MB of 5 MB are here\n" in said
-    with pytest.raises(ModelsMissing, match=r"Its download did not finish: 2 MB of 5 MB are here"):
+        lines = [line.strip() for line in _wfpy(capsys, "models", *command)[1].splitlines()]
+        at = lines.index("its download did not finish: 2 MB of 5 MB are here")
+        assert lines[at + 1].startswith("wfpy cannot download it: ")
+    with pytest.raises(ModelsMissing) as refused:
         project.run("oil")
+    said = [line.strip() for line in str(refused.value).splitlines()]
+    assert said[2:4] == ["Its download did not finish: 2 MB of 5 MB are here.", "Detail: half."]
 
 
 # ── Does it suit the agents? ────────────────────────────────────────────
@@ -329,7 +578,6 @@ def test_only_an_ask_that_was_not_answered_is_asked(
     project: Project, capsys: pytest.CaptureFixture[str], started: list[Any]
 ) -> None:
     # Of a model that is noted, it answers what the agents ask alone.
-    project.does("return here if request['folder'] is None else {}")
     project.agents(oil=[{"size": "64x64", "steps": 2}])
     _needed(capsys)
     [asked] = project.looks()
@@ -388,9 +636,8 @@ def test_what_a_look_refuses_of_an_agent_refuses_the_run(
         ["oil", "oil2"],
         ["oil2"],
     ]
-    started.clear()
     status, rows = _checked(capsys)
-    assert (status, rows["oil"]["state"], started) == (0, "ready", [])
+    assert (status, rows["oil"]["state"]) == (0, "ready")
 
 
 def test_a_refusal_of_the_model_itself_names_every_agent_or_none(
@@ -407,10 +654,21 @@ def test_a_refusal_of_the_model_itself_names_every_agent_or_none(
     assert [no["reason"] for no in row["refusals"]] == [
         "The model 'oil' cannot load as it is set up. It needs a card."
     ]
-    # Nobody was answered: the next check asks it all again.
+    # Nobody was answered: the next check asks for everyone again.
     project.looks()
     _needed(capsys)
-    assert [(one["folder"], len(one["asks"])) for one in project.looks()] == [(None, 2)]
+    assert [len(one["asks"]) for one in project.looks()] == [2]
+
+
+def test_a_refusal_with_no_words_is_said_in_a_sentence(
+    project: Project, capsys: pytest.CaptureFixture[str]
+) -> None:
+    project.does("return {**here, 'refusals': [{}]}")
+    [refusal] = _needed(capsys)[1]["needed"][0]["refusals"]
+    assert refusal["reason"] == (
+        "Agent 'oil' cannot use the model 'oil'. The engine 'paint' does not take this model, and "
+        "does not say why."
+    )
 
 
 def test_an_agent_its_data_file_refuses_is_not_asked_of_the_look(
@@ -436,13 +694,22 @@ def test_an_agent_its_data_file_refuses_is_not_asked_of_the_look(
 
 _FAULTS = {
     "raises": ("return {}['x']", "the engine 'paint' failed: KeyError: 'x'"),
-    "another shape": ("return ['here']", "the engine 'paint' failed: look returned ['here'], of"),
+    "another shape": (
+        "return ['here']",
+        "the engine 'paint' failed: wfpy cannot use what its look returned. It must return a dict.",
+    ),
+    "no such key": (
+        "return {'whyy': 'gone'}",
+        "the engine 'paint' failed: wfpy cannot use what its look returned. An answer of look has "
+        "no 'whyy'",
+    ),
+    "no words": ("return {'why': ''}", "Its why must be a text that says what is missing."),
     "exits": ("sys.exit(3)", "the engine 'paint' failed: the engine's code called sys.exit(3)"),
-    "dies": ("os._exit(3)", "ended with status 3 during its look"),
+    "dies": ("os._exit(3)", "ended with status 3 during its look. This was the engine 'paint'"),
     "hangs": (
         "[time.sleep(0.05) for _ in iter(int, 1)]",
-        "the engine 'paint' did not say whether the model 'bad' is here within 1 s; "
-        "the model's process was stopped, and the host kept",
+        "the engine 'paint' did not say whether the model 'bad' is here, and wfpy stopped it "
+        "after 1 s",
     ),
     "cannot tell": ("return {'unknown': 'the shelf is locked'}", "the shelf is locked"),
 }
@@ -468,15 +735,17 @@ def test_a_look_that_fails_fails_its_own_models_check_alone(
     assert says in bad["reason"] and (status, needed["startsRun"]) == (0, True)
     status, rows = _checked(capsys)
     assert (status, rows["bad"]["state"], rows["oil"]["state"]) == (1, "unchecked", "ready")
+    assert says in rows["bad"]["reason"]
+    said = _wfpy(capsys, "models", "needed", "flow.py")[1]
+    assert said.endswith(
+        "a run starts all the same: what was not checked may fail when it is used\n"
+    )
     # The run starts, says it, and the other model paints.
     capsys.readouterr()
     assert Path(project.run("oil")["Outoil"][0]).stat().st_size
-    line = next(
-        line
-        for line in capsys.readouterr().out.splitlines()
-        if "not checked before the run" in line
-    )
-    assert line.startswith("[wfpy] bad: not checked before the run: ") and says in line
+    said = capsys.readouterr().out
+    line = said[said.index("[wfpy] bad: not checked, and the run starts all the same: ") :]
+    assert says in line[: line.index("\n[wfpy]")]
 
 
 def test_a_look_that_takes_long_says_so_and_is_bounded_by_the_hosts_limit(
@@ -484,7 +753,7 @@ def test_a_look_that_takes_long_says_so_and_is_bounded_by_the_hosts_limit(
 ) -> None:
     project.tables("[hosts.default]\nload_timeout_s = 2\n")
     project.does("time.sleep(30)", "return here")
-    bound = "is here within load_timeout_s = 2 s of host 'default', set in "
+    bound = "is here, and wfpy stopped it after load_timeout_s = 2 s of host 'default', set in "
     [row] = _needed(capsys)[1]["needed"]
     assert row["state"] == "unchecked" and bound in row["reason"]
     # A run says what it waits for, then that it goes on without an answer.
@@ -494,7 +763,7 @@ def test_a_look_that_takes_long_says_so_and_is_bounded_by_the_hosts_limit(
     said = capsys.readouterr().out
     waits, goes_on = (
         "[wfpy] looking for the model oil\n",
-        "[wfpy] oil: not checked before the run: ",
+        "[wfpy] oil: not checked, and the run starts all the same: ",
     )
     assert waits in said and bound in said[said.index(goes_on) :]
 

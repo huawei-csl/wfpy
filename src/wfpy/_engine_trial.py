@@ -275,8 +275,8 @@ class Trial:
         else:  # Of its own look: wfpy finds a listed file missing itself.
             yield failed(
                 "missing",
-                f"{what}: with {listed(moved)} at an empty folder, look said that nothing is "
-                "missing, and the model was loaded. Name in cache_env every variable that says "
+                f"{what}: with {listed(moved)} at an empty folder, look did not say that the model "
+                "is missing, and it was loaded. Name in cache_env every variable that says "
                 "where your library keeps its files, and have look read there.",
             )
 
@@ -313,15 +313,15 @@ class Trial:
         """Its own look, asked as a check before a run asks it, whose note then
         spares the next run the question; None for an engine that has none, or
         that lists the files of this model."""
-        from wfpy import _engine_look
+        from wfpy import _engine_look, _ready_notes
         from wfpy._generation_runtime import Resolved
 
         if not _engine_look.looks(self.table):
             return None
         self.kind = next(iter(self.engine.data["makes"]))
         load = self._load_request()
+        asked = _engine_look.of_model(Resolved(model=self.table, host=self.spec), load).request
         look = _engine_look.of_model(Resolved(model=self.table, host=self.theirs), load)
-        asked = look.request
         limit = min(_engine_look.LOOK_S, self.spec.load_timeout_s)
         began = time.monotonic()
         reply = self._asked({**asked, "asks": load["asks"]}, limit, "look")
@@ -329,21 +329,29 @@ class Trial:
         if "code" in reply and reply["code"] != "not-cached":
             return failed("look", f"Its look: {reply['said']}")
         if reply.get("refusals"):
+            look.not_here()  # what a note says of it is of before
             no = reply["refusals"][0]
             said = " ".join(no[key] for key in ("reason", "fix") if key in no)
             return failed("look", f"Its look refuses what this check asks: {said}")
         if reply.get("unknown"):
-            said = f"Its look could not say whether the model '{name}' is here."
-            why = sentence(reply["unknown"]).removesuffix(".")
-            return unchecked("look", f"{said} {why}.")
+            why = str(reply["unknown"]).removesuffix(".")
+            said = f"Its look cannot tell whether the model '{name}' is here"
+            return unchecked("look", f"{said}: {why}.")
         if not reply.get("cached"):
+            look.not_here()
             why = str(reply.get("said") or reply.get("reason")).removesuffix(".")
             lines = [f"The model '{name}' is not on this computer: {why}."]
             if look.fetches:
                 lines += look.fix or self._how_to_fetch()
             return failed("look", "\n".join(lines))
         said = f"Its look says that the model '{name}' is here, in {took:.1f} s"
-        files = reply["restsOn"]
+        files, most = reply.get("restsOn") or [], _ready_notes.MOST_FILES
+        if reply["files"] > most:
+            return passed(
+                "look",
+                f"{said}. It names {reply['files']:,} files, and wfpy keeps {most:,} at most, so "
+                "wfpy asks it before every run.",
+            )
         no_file = next((file for file in files if not os.path.isfile(file)), None)
         if no_file is not None:
             return failed(
