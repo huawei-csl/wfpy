@@ -170,7 +170,7 @@ src/wfpy/
 │                              module attribute held in a context variable, so
 │                              two graphs built at once on two threads keep apart
 ├── _file_names.py             A port's name as one part of a file's name
-├── _tokens.py                What goes on a queue is a value of its own: the copy
+├── _tokens.py                 What goes on a queue is a value of its own: the copy
 │                              at the send (`send`, `sealed`), the copy for each read
 │                              by a task's code, wfpy's own hand-over with none
 │                              (`hand_on`), and the refusal of a value that cannot be
