@@ -124,8 +124,10 @@ _PACKAGES = frozenset({"site-packages", "dist-packages"})
 
 def _port_name(port: Any, frame: Any, body: Any) -> str:
     """``port`` as the code at ``frame`` calls it, or the code that called that,
-    up to the workflow's body (``body``, its code)."""
-    from wfpy.graph import _endpoint_text, _IfContext, _LoopContext
+    up to the workflow's body (``body``, its code). The name a comprehension
+    gives its node is said only where the body has none, as every error names a
+    node (`graph._name_said`)."""
+    from wfpy.graph import _FRAMES_OF_THEIR_OWN, _endpoint_text, _IfContext, _LoopContext
 
     owner = getattr(port, "actor_instance", None)
     if owner is not None:
@@ -141,15 +143,19 @@ def _port_name(port: Any, frame: Any, body: Any) -> str:
             and value._record.node_id == port.control_node_id
         )
 
+    of_a_comprehension = ""
     while frame is not None:
         names = [name for name, value in frame.f_locals.items() if is_owner(value)]
         if names:
             # As a node is named: by a name of no underscore first.
-            return f"{min(names, key=lambda name: name.startswith('_'))}.{attribute}"
+            said = f"{min(names, key=lambda name: name.startswith('_'))}.{attribute}"
+            if frame.f_code.co_name not in _FRAMES_OF_THEIR_OWN:
+                return said
+            of_a_comprehension = of_a_comprehension or said
         if frame.f_code is body:
             break
         frame = frame.f_back
-    return _endpoint_text(port)
+    return of_a_comprehension or _endpoint_text(port)
 
 
 def _refuse(port: Any, use: str) -> None:
@@ -357,13 +363,12 @@ class _Names:
     of it, which its tree keeps: a drawing asks of each name of each expression."""
 
     def __init__(self, function: ast.AST) -> None:
-        from wfpy._unread_blocks import _own_parts, bound_names
+        from wfpy._connect_calls import own_parts, times_bound
 
-        times = bound_names(function)
         #: What each name bound once, by a plain assignment, is bound to
         #: (`p = P()`, `p, q = P(), Q()`).
         self.once: dict[str, ast.expr] = {}
-        for part in _own_parts(function):
+        for part in own_parts(function):
             if isinstance(part, ast.Assign):
                 pairs = [(target, part.value) for target in part.targets]
             elif isinstance(part, ast.AnnAssign) and part.value is not None:
@@ -372,7 +377,7 @@ class _Names:
                 continue
             for target, value in pairs:
                 for name, given in _each_given(target, value):
-                    if times[name] == 1:
+                    if times_bound(function, name) == 1:
                         self.once.setdefault(name, given)
         #: The names of what is handed on whole (`fill(p)`, `[p, q]`), so that
         #: code which is not read may write its attributes.

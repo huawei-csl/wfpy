@@ -167,7 +167,7 @@ class Adder:
         build    = Port[Resource(kind="folder")](direction="out")
         trace    = Port[Resource(kind="file")](direction="out", ext=".jsonl")
 
-@workflow(inputs={"bitstream": str}, outputs={"trace": str})
+@workflow(inputs={"bitstream": Resource(kind="file")}, outputs={"trace": str})
 def run_adder() -> None:
     adder = Adder()
     connect("bitstream", adder.stimulus)

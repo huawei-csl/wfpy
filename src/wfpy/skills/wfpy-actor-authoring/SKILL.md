@@ -107,6 +107,9 @@ class Ports:
   A port named `Verdict` with no direction is an input. **Always state the direction.**
   A port without `direction="in"` or `direction="out"` is deprecated: wfpy warns of it
   at the line that declares it (a `FutureWarning`), and wfpy 2.0 will refuse it.
+- **Declare the type a port really gives or takes.** wfpy compares the two types of every
+  connection, and a workflow that connects a `Port[str]` into a `Port[int]` does not start.
+  See `wfpy-graph-composition` for what goes with what.
 - **Declare `ext=` on every `File` port, and return a path that ends in it.**
   `Port[File(ext=".md")]` says the same as `Port[File](ext=".md")`; give it once, since
   two that differ are refused when the class is made. The copy
@@ -136,7 +139,9 @@ class Ports:
   `run_out_dir()`, not `os.environ["WF_RUN_OUT_DIR"]`: the process's variable, which `run()`
   still sets, names only the run started last when two runs are at once in one process.
 - An output port **broadcasts**: wiring it to three consumers gives each its own copy of
-  the token. An input port does **not** fan in; see `wfpy-graph-composition`.
+  the token. An input port takes **one** connection: a second one is an error, and the
+  workflow does not start. For two producers, give the node an input port for each; see
+  `wfpy-graph-composition`.
 - One firing emits exactly **one** token per output port. The count in `produces` does not
   change that: with `produces={"Out": 2}`, a returned list is one token, and wfpy warns of
   such a count where the class is made.

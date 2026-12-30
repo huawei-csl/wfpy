@@ -128,7 +128,19 @@ file that does not import. It is one a reader can draw:
   port (`connect("In", 3)`), is refused by a run. Where the source shows that
   every run refuses it, the graph says so in the run's words, as an error of
   code `node_not_port` or `not_a_port` at that line, on the node too, and is
-  `partial`.
+  `partial`. So it does of a `connect()` not given a source and a target
+  (`connect(a.Out, to=b.In)`), code `wrong_arguments`, on each node it names.
+- A connection is drawn, and edited, by whatever name the file has for wfpy's
+  `connect` (`wfpy.connect(...)`, `from wfpy import connect as link`, `link =
+  connect`, an import in the body), and wherever a statement makes it: `c =
+  connect(...)`, `return connect(...)`, two of a tuple, a comprehension over a
+  list written out. Where only a run says whether, or how often, a statement
+  makes it (`many and connect(...)`, a comprehension over a name, a helper of
+  another file), or whether the name is wfpy's, it is not drawn, and the graph
+  says so with a warning of code `block_not_read` at that line ("This drawing
+  may lack connections: only a run reads `wire(a, b)` at line 20.").
+  `deleteEdge` and `deleteNode` refuse to take out one of the connections that
+  one comprehension makes (code `edge_not_alone`).
 - Only the statements of the builder's own body are read (with a `with`
   scope's and those of a helper function of the same file it calls), never a
   Python `if`, `for`, `while` or `try` block: a node made or a `connect()`
@@ -200,33 +212,43 @@ tasks (`@task`, `@agent`, `@tool`, ...), whose ports the runtime reads by
 name; a workflow written as a class gets it from the runtime alone.
 
 For a connection such a port has the side its name gives, which is the side
-it is drawn on and the direction the warning says to write. `checkConnection`,
-`connect` and the edges of the graph take `Out = Port[str]()` as a source and
-refuse it as a target; a port named otherwise is the reverse. The runtime
-itself checks no direction of a connection, so one that goes against the
-names can still run where an action names the port; it is refused here until
-the direction is stated, but for an end given as a port, which `connect`
-writes with a warning. A port that states `direction="inout"` has the
-runtime's warning too, is drawn by its name, and is taken on either side.
+it is drawn on and the direction the warning says to write: `Out = Port[str]()`
+is a source and no target, and a port named otherwise is the reverse. A port
+that states `direction="inout"` has the runtime's warning too, is drawn by its
+name, and is taken on either side.
 
 A direction written by a name (`direction=OUT`) is stated, and this reading
 does not follow the name: the port is drawn by its name, no warning is given
 for it, and no connection is refused for it.
 
-Three wiring mistakes the runtime warns of when the graph is built are said on
-the node too, in the runtime's words and at the later `connect()`: a producer
-connected into an input port after another (code `second_producer`, on the
-node of the input, an `if_`'s `cond` and a `loop`'s `iter` included; not for a
-viewer, which reads every producer), and a
-`connect()` of two ports already connected (code `duplicate_connection`, on
-the node the connection goes into, or on its producer when it goes into an
-output of the workflow). The second of two such `connect()` calls is one edge
-with the first, here and at run time: the graph has one edge for the pair.
-A third is said in the same way: a `connect()` out of an input port of a class
-whose `action` wfpy infers (code `nothing_carried`, on that node), since the
-action gives its value to the output ports alone.
-Only what the source shows is said: nothing is said of a `connect()` inside
-a helper function, which the runtime warns of.
+A run refuses a workflow for a connection that breaks one of these rules, and
+the graph says it as an error, in the run's words and at the `connect()`:
+
+| Code | The connection |
+|---|---|
+| `invalid_source_direction` | comes from a port that only takes |
+| `invalid_target_direction` | goes into a port that only gives |
+| `port_not_declared` | names a port of the workflow by a string that is none of its `inputs=` (a source) or its `outputs=` (a target); a workflow that declares none of a side has those it connects |
+| `cross_scope_disallowed` | joins two nodes in different branches of an `if_` or in different loops |
+| `type_mismatch` | joins two types that do not go together, or two extensions of which the source's does not end in the target's (a `.tar.gz` file goes into a `.gz` port, a `.gz` file into no `.tar.gz` port) |
+| `second_producer` | goes into a port that has a connection: an input of a node of any kind, a viewer included, an `if_`'s `cond`, a `loop`'s `iter`, an output of the workflow |
+| `duplicate_connection` | joins two ports that are connected already |
+
+The graph is then `partial`. The error is in its `errors`, in
+`metadata.diagnostics` of the node the connection goes into (the output's own
+node for an output of the workflow) and of its edge, and both have
+`metadata.isErrored` and `metadata.errorMessage`. Every edge is still drawn, one
+for two ports connected twice: that edge is the marked one. A connection that
+breaks several of these rules is said once, by the first in the order a run
+asks: declared, direction, blocks, type, one producer.
+
+Only what the source shows is said: nothing of a `connect()` inside a helper
+function or in a block this reading does not read, nor of one below a `return`
+or a `raise`, which a run may not come to, and nothing of a port, a type or a
+direction the source does not wholly tell (a class of an installed package, an
+extension written by a name, `inputs=INPUTS`). The run says those. The document
+of a file that imports (`wfpy plan --format graph --best-effort`) is the run's
+own graph, and has them all.
 
 The body is read in the order it runs, and a name stands, at each statement,
 for the node it holds there: `q = p` makes `q` stand for `p`'s node, and a
@@ -317,19 +339,20 @@ tell: one with a decorator that is not wfpy's, with a metaclass, with several
 bases or one from another package, or one that another line changes; and nothing
 of an action whose keys are written by a name.
 
-The codes of a graph's warnings: `port_without_direction`, `second_producer`,
-`duplicate_connection`, `nothing_carried`, `name_withheld`, `block_not_read`,
-`type_not_read`, `end_not_read`, `action_key`, and, for a class whose `action`
-wfpy infers, `inferred_action_without_output` (what it returns goes nowhere) and
+The codes of a graph's warnings: `port_without_direction`,
+`name_withheld`, `block_not_read`, `type_not_read`, `end_not_read`,
+`action_key`, and, for a class whose `action` wfpy infers,
+`inferred_action_without_output` (what it returns goes nowhere) and
 `inferred_action_reads_less` (it has fewer parameters than the class has inputs,
 so it never reads some of them), `no_source` (an `if_` or a `loop` that
 nothing feeds), and `port_never_the_same` (a port asked whether it is True, False
 or another value or port, by the word "is": it runs, and has one answer whatever
-is sent; on the construct the statement makes, else on the port's node). The codes of its errors: `syntax_error`, `port_name_shared`,
-`node_not_port`, `not_a_port`, `not_iterable`, `two_sources` (a warning where
-the value written may be `None`) and `port_not_a_value` (a port compared, tested
-or computed with in a workflow's body; on the construct the statement makes,
-else on the port's node).
+is sent; on the construct the statement makes, else on the port's node). The
+codes of its errors: `syntax_error`, `port_name_shared`, `node_not_port`,
+`not_a_port`, `wrong_arguments`, `not_iterable`, `two_sources` (a warning where
+the value written may be `None`), `port_not_a_value` (a port compared, tested or
+computed with in a workflow's body; on the construct the statement makes, else
+on the port's node), and those of a refused connection above.
 
 A nested workflow's node says the `*args` and `**kwargs` its body ran with in
 `meta.variadicParameters` (`name`, `variadic`: `positional` or `keyword`,
@@ -393,12 +416,23 @@ it. Calls in other files are not read.
 A workflow written as a class (`@workflow class W`) is drawn from its `Ports`
 and the `connections` it writes as a list of name pairs.
 
-`connect` and `checkConnection` refuse a connection the workflow already
-writes, with code `duplicate_connection`, the line of that `connect()` in
-`details.line`, and a message an editor can show (`a.Out is already connected
-to b.In at line 20. One connection joins two ports: wfpy would keep the first
-and ignore a second.`). Where a node's name is bound more than once, only the
-block the new `connect()` goes in is read for it.
+`connect` and `checkConnection` refuse a connection a run would refuse, by the
+codes above, in every form of an end and with the file as it was. The message is
+the run's, but for the line of the `connect()` that was not written (`b.Out
+cannot go into n.In: a.Out is already connected to it. See line 20 of flow.py.
+Only one connection can go into a port. ...`). `details` has the `source` and
+the `target` asked for, and:
+
+- for a second producer, the `producer` that is connected already and the `line`
+  of its `connect()`. To move a connection to another producer, delete it first
+  (`deleteEdge`), then `connect`;
+- for a connection the workflow already writes, the `line` of that `connect()`.
+  Where a node's name is bound more than once, only the block the new
+  `connect()` goes in is read for it;
+- for a wrong side, the `endpoint`, the end that stands on it;
+- for two blocks, `sourceScope` and `targetScope`;
+- for two types, `sourceType` and `targetType`, and for two extensions
+  `sourceExt` and `targetExt` beside them.
 
 An op that is given a port writes the attribute that reaches it, whichever
 word it is given: `connect` with `{"type": "actor", "actor": "b", "port":
@@ -453,25 +487,11 @@ can be deleted. Ends that name no connection are `edge_not_found`, and so is an
 id that says a side its port does not have.
 
 An end given by an id is the port that has that id, whatever its name holds.
-An end of a port that is declared on the other side is refused in any form
-(`invalid_source_direction`, `invalid_target_direction`), with an id of an
-older drawing that says a side the port no longer has. A side that only the
-connections written so far tell of refuses nothing. A port declared
-`direction="inout"` is accepted on either side. These ends are written all the
-same when they are given as a port (`from_port`, `to_port`), the form an editor
-sends:
-
-- a port declared with no direction, on the side its name does not give. The
-  reply then has a warning of code `port_without_direction`, with the
-  declaration's `file` and `line` and what to write there. Given by an id or an
-  expression it is held to the side its name gives;
-- a port that an action of its class uses against its direction (`consumes` of
-  an output, `produces` of an input), or may, where the source does not say; and
-  a port of a nested workflow that its body joins so;
-- a port of the workflow itself, given as a port or as a string in an
-  expression (`"R"`). A run then makes a port of the other side with that name.
-  The reply has a warning of code `port_of_the_other_side`, with the workflow's
-  `file` and `line`.
+An end of a port that is declared on the other side is refused in every form of
+an end, the port form an editor sends included (`invalid_source_direction`,
+`invalid_target_direction`), and so is an id of an older drawing that says a
+side the port no longer has. A side that only the connections written so far
+tell of refuses nothing, and neither does a direction written by a name.
 
 `checkConnection` answers the same (see "Connect ports" below). Its
 `sourceExpr` and `targetExpr` are the two ends as `connect` would write them.

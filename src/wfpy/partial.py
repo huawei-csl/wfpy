@@ -2,9 +2,13 @@ from __future__ import annotations
 
 import ast
 from dataclasses import dataclass
+from pathlib import Path
+from types import ModuleType
 from typing import Any
 
+from wfpy._connect_calls import ConnectNames
 from wfpy._graph_export import port_id
+from wfpy._project_index import ProjectIndex
 from wfpy._static_plan import static_graph_document
 from wfpy._source_bytes import lenient_text
 from wfpy.graph import ActorRecord
@@ -12,7 +16,10 @@ from wfpy.graph import export_graph_json
 from wfpy._node_names import BodyNames
 from wfpy._port_value import CODE as PORT_NOT_A_VALUE
 from wfpy._port_value import PortIsNoValue
-from wfpy.graph import ControlRefused, TwoSources, WorkflowGraph, two_sources
+from wfpy.graph import (
+    ConnectionRefused, ControlRefused, TwoSources, WorkflowGraph, connect, refused_connections,
+    two_sources
+)
 
 
 @dataclass
@@ -57,7 +64,7 @@ def build_partial_graph(
     on the nodes it belongs to. Where that reading cannot be made either, a
     conservative AST-only stub keeps at least the node names.
     """
-    if isinstance(exc, TwoSources):
+    if isinstance(exc, (ConnectionRefused, TwoSources)):
         # The body ran to its end: the graph it made, the error on it.
         return _finalize_graph(exc.graph, [], partial=True)
     top_error = PartialError(message=_format_exc(exc), file=file_path)
@@ -181,9 +188,15 @@ def _build_from_real_module(
     try:
         with graph:
             for stmt in target_fn.body:
-                if _is_docstring(stmt) or isinstance(stmt, (ast.Return, ast.Pass)):
+                if _is_docstring(stmt) or isinstance(stmt, ast.Pass):
                     continue
-                endpoints = _connect_endpoints(stmt)
+                returns = isinstance(stmt, ast.Return)
+                if isinstance(stmt, ast.Return):
+                    if stmt.value is None:
+                        break
+                    # `return connect(...)`: what it returns is made as a line.
+                    stmt = ast.copy_location(ast.Expr(value=stmt.value), stmt)
+                endpoints = _connect_endpoints(stmt, ns)
                 before = len(errors)
                 _exec_stmt(stmt, ns, file_path, errors, graph)
                 if endpoints is not None and len(errors) > before:
@@ -193,6 +206,8 @@ def _build_from_real_module(
                         "line": getattr(stmt, "lineno", None),
                         "message": errors[-1].message,
                     })
+                if returns:
+                    break  # a run makes nothing below it
     finally:
         if depth_token is not None:
             try:
@@ -233,13 +248,34 @@ def _build_from_real_module(
 _End = tuple["str | None", "str | None"]
 
 
-def _connect_endpoints(stmt: ast.stmt) -> tuple[_End, _End] | None:
-    """The two ends, each ``(node, port)``, if ``stmt`` is a ``connect(a, b)``."""
-    if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call):
-        call = stmt.value
-        if _call_name(call.func) == "connect" and len(call.args) >= 2:
-            return _parse_endpoint(call.args[0]), _parse_endpoint(call.args[1])
+def _connect_endpoints(stmt: ast.stmt, ns: dict[str, Any]) -> tuple[_End, _End] | None:
+    """The two ends, each ``(node, port)``, if ``stmt`` is a ``connect(a, b)``,
+    by whatever name ``ns`` has it, its value kept or not (``c = connect(a, b)``)."""
+    call = stmt.value if isinstance(stmt, (ast.Expr, ast.Assign, ast.AnnAssign)) else None
+    if isinstance(call, ast.Call) and _held(call.func, ns) is connect:
+        if (ends := _connect_ends(call)) is not None:
+            return _parse_endpoint(ends[0]), _parse_endpoint(ends[1])
     return None
+
+
+def _held(name: ast.expr, ns: dict[str, Any]) -> Any:
+    """What a name of the body, or a module's by it (``wfpy.connect``), holds."""
+    if isinstance(name, ast.Name):
+        return ns.get(name.id)
+    if isinstance(name, ast.Attribute):
+        module = _held(name.value, ns)
+        return getattr(module, name.attr, None) if isinstance(module, ModuleType) else None
+    return None
+
+
+def _connect_ends(call: ast.Call) -> tuple[ast.expr, ast.expr] | None:
+    """The source and the target a ``connect()`` call is given, by their places
+    or by their names."""
+    given = dict(zip(("source", "target"), call.args))
+    given.update((keyword.arg, keyword.value) for keyword in call.keywords if keyword.arg)
+    if "source" not in given or "target" not in given:
+        return None
+    return given["source"], given["target"]
 
 
 def _exec_stmt(
@@ -299,9 +335,10 @@ def _build_from_ast_stub(
     errors: list[PartialError],
 ) -> WorkflowGraph:
     graph = WorkflowGraph(name=workflow_name or "workflow")
+    names = ConnectNames(Path(file_path).resolve(), ProjectIndex.for_file(file_path))
     with graph:
         for stmt in target_fn.body:
-            _collect_partial(stmt, graph, errors, file_path)
+            _collect_partial(stmt, graph, errors, file_path, names)
     return graph
 
 
@@ -322,7 +359,18 @@ def _collect_partial(
     graph: WorkflowGraph,
     errors: list[PartialError],
     file_path: str,
+    names: ConnectNames,
 ) -> None:
+    call = getattr(stmt, "value", None)
+    if isinstance(call, ast.Call) and names.is_connect(ast.unparse(call.func), stmt.lineno):
+        if (ends := _connect_ends(call)) is not None:
+            from_expr, to_expr = map(_expr_text, ends)
+            try:
+                connect(from_expr, to_expr)
+            except Exception as ex:
+                errors.append(PartialError(message=_format_exc(ex), file=file_path, line=stmt.lineno))
+        return
+
     if isinstance(stmt, ast.Assign) and stmt.targets:
         target = stmt.targets[0]
         if isinstance(target, ast.Name) and isinstance(stmt.value, ast.Call):
@@ -342,22 +390,9 @@ def _collect_partial(
                 errors.append(PartialError(message=_format_exc(ex), file=file_path, line=stmt.lineno))
         return
 
-    if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call):
-        call = stmt.value
-        func_name = _call_name(call.func)
-        if func_name == "connect" and len(call.args) >= 2:
-            from_expr = _expr_text(call.args[0])
-            to_expr = _expr_text(call.args[1])
-            try:
-                from wfpy.graph import connect
-                connect(from_expr, to_expr)
-            except Exception as ex:
-                errors.append(PartialError(message=_format_exc(ex), file=file_path, line=stmt.lineno))
-        return
-
     for child in ast.iter_child_nodes(stmt):
         if isinstance(child, ast.stmt):
-            _collect_partial(child, graph, errors, file_path)
+            _collect_partial(child, graph, errors, file_path, names)
 
 
 def _call_name(func: ast.AST) -> str | None:
@@ -724,6 +759,36 @@ def _mark_values_asked(
             meta.setdefault("errorMessage", message)
 
 
+def _mark_refused_connections(
+    data: dict[str, Any], graph: WorkflowGraph, errors: list[PartialError]
+) -> None:
+    """Say each connection that a run refuses (`graph.refused_connections`) on
+    the node it goes into, at its ``connect()``, mark its edge, and add it to
+    the graph's ``errors``, as the drawings of the source do: the export of
+    ``graph``, whose edges are its connections one for one. The later of two of
+    one pair of ports is none of them: the edge of the first is marked."""
+    exported = data["graph"]
+    nodes = {node["id"]: node for node in exported["nodes"]}
+    edges = {id(conn): edge for conn, edge in zip(graph.connections, exported["edges"])}
+    for refused in refused_connections(graph):
+        edge = edges[id(refused.edge)]
+        node = nodes[edge["toNode"]]
+        meta = node.setdefault("meta", {})
+        meta.setdefault("diagnostics", []).append(
+            {"severity": "error", "code": refused.code, "message": refused.message}
+        )
+        for flags in (meta, edge.setdefault("meta", {})):
+            flags["isErrored"] = True
+            flags.setdefault("errorMessage", refused.message)
+        place = refused.connection.called_at or refused.connection.source or {}
+        if isinstance(place.get("line"), int):
+            # For the Problems panel, as a failed connect's.
+            at = {"file": place["file"], "line": place["line"], "column": 1}
+            node.setdefault("location", at)
+        file, line = str(place.get("file", "")), place.get("line")
+        errors.append(PartialError(refused.message, file, line, 1))
+
+
 def _finalize_graph(
     graph: WorkflowGraph,
     errors: list[PartialError],
@@ -735,6 +800,7 @@ def _finalize_graph(
     if failed_connects:
         _apply_node_flags(data, failed_connects, errors, file_path)
     _mark_two_sources(data, graph, errors)
+    _mark_refused_connections(data, graph, errors)
     _mark_values_asked(data, graph, errors)
     data["partial"] = partial
     data["errors"] = [

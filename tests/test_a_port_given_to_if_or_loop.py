@@ -26,7 +26,7 @@ from wfpy._checkpoint_runtime import graph_fingerprint
 from wfpy._stop_runtime import RunStopped
 from wfpy._validation_runtime import told_to_the_person
 from wfpy.cli import _find_workflows, _load_module, _stopped_line
-from wfpy.graph import export_graph_json
+from wfpy.graph import ConnectionRefused, export_graph_json
 from wfpy.partial import build_partial_graph
 from wfpy.rewrite import RewriteEngine
 from wfpy.runner import _build_workflow_graph, build_plan
@@ -683,6 +683,48 @@ def test_an_edit_writes_no_construct_a_run_refuses(
     assert file.read_bytes() == before
 
 
+#: A port given that no `connect()` may join to the construct, and what an edit
+#: that would give it starts from.
+FORBIDDEN: dict[str, tuple[str, str, dict[str, Any], str]] = {
+    "an-input": (
+        'p = Send(values=[1])\nt = Tag(tag="t")\nc = if_(t.In)',
+        'p = Send(values=[1])\nt = Tag(tag="t")\nc = if_(True)',
+        {"entity": "c", "parameterName": "condition", "newValue": "t.In"},
+        "invalid_source_direction",
+    ),
+    "of-the-other-branch": (
+        "i = if_(True)\nwith i.then:\n    p = Send(values=[1])\nwith i.else_:\n    c = if_(p.Out)",
+        "i = if_(True)\nwith i.then:\n    p = Send(values=[1])\nwith i.else_:\n    pass",
+        {
+            "name": "c",
+            "condition_expr": "p.Out",
+            "scope_control": "i",
+            "scope_branch": "else",
+        },
+        "cross_scope_disallowed",
+    ),
+}
+
+
+@pytest.mark.parametrize("row", FORBIDDEN)
+def test_a_port_given_is_held_to_the_rules_of_a_connection(tmp_path: Path, row: str) -> None:
+    """A run, a drawing and an edit refuse it as they refuse the `connect()`."""
+    body, before, args, code = FORBIDDEN[row]
+    file = _file(tmp_path, body)
+    with pytest.raises(ConnectionRefused) as refused:
+        _runtime(file)
+    assert refused.value.code == code
+    [said] = [error for error in _sidecar(file)["errors"] if error["severity"] == "error"]
+    assert (said["code"], said["message"]) == (code, str(refused.value))
+
+    file = _file(tmp_path, before)
+    kept = file.read_bytes()
+    op = "createIf" if "name" in args else "updateNodeParameter"
+    reply = _edit(file, op, workflow="flow", **args)
+    assert (reply.status, (reply.diagnostic or {})["code"]) == ("error", code)
+    assert file.read_bytes() == kept
+
+
 GIVEN = (
     'p, s = Send(values=[0]), Send(values=[[1, 2]])\nc = if_(p.Out)  # by p\nconnect(c.out, "Seen")'
 )
@@ -904,7 +946,7 @@ def test_an_edit_gives_no_construct_a_second_source(tmp_path: Path, op: str, row
             "condition",
             "t.In",
             "invalid_source_direction",
-            "t.In is an input port: if_() reads",
+            "t.In cannot give a value: it is an input of t.",
         ),
     ],
 )
@@ -984,25 +1026,24 @@ def test_an_edit_of_a_construct_says_the_lines_of_a_port_that_is_not_read(
         )
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="an input port as a source is refused by the connection rules (pull request 202): "
-    "take this mark away when both are in",
-)
 @pytest.mark.parametrize("call", ["if_(t.In)", "loop(t.In)"])
 def test_an_input_port_given_to_a_construct_is_refused(tmp_path: Path, call: str) -> None:
     """The connection goes through `WorkflowGraph.connect`, as that of
     `connect(t.In, c.cond)`."""
     file = _file(tmp_path, SOURCES + f't = Tag(tag="t")\nc = {call}')
-    with pytest.raises((TypeError, ValueError)):
+    with pytest.raises(ConnectionRefused, match="t.In"):
         _ran(file, tmp_path)
 
 
 def test_a_body_that_sends_to_the_loop_s_out_is_no_second_source(tmp_path: Path) -> None:
     body = 'l = loop([1, 2])\nwith l:\n    k = Tag(tag="k")\n    connect(l.item, k.In)\n'
     file = _file(tmp_path, body + '    connect(k.Out, l.out)\nconnect(l.out, "Seen")')
-    _ran(file, tmp_path)
-    assert not _sidecar(file).get("errors")
+    # It is refused for what it is: a connection into an output, whose tokens
+    # nothing reads.
+    with pytest.raises(ConnectionRefused) as refused:
+        _runtime(file)
+    assert refused.value.code == "invalid_target_direction"
+    assert [error["code"] for error in _sidecar(file)["errors"]] == ["invalid_target_direction"]
 
 
 @pytest.mark.parametrize("call", ["if_()", "if_(None)", "loop()", "loop(None)"])

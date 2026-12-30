@@ -464,6 +464,13 @@ class Any:
         In = Port[object](direction="in")
 
 
+@viewer
+class Two:
+    class Ports:
+        One = Port[File](direction="in")
+        Same = Port[File](direction="in")
+
+
 @workflow(inputs={"Word": str})
 def top():
     give = Give()
@@ -471,14 +478,14 @@ def top():
     folder = Any()
     gone = Show()
     web = Any()
-    twice = Show()
+    twice = Two()
     connect("Word", give.Word)
     connect(give.Folder, folder.In)
     connect(give.Gone, remove.In)
     connect(give.Gone, gone.In)
     connect(give.Web, web.In)
-    connect(give.One, twice.In)
-    connect(give.Same, twice.In)
+    connect(give.One, twice.One)
+    connect(give.Same, twice.Same)
 """,
         "-i",
         "Word=fox",
@@ -642,6 +649,13 @@ def test_a_resumed_run_says_the_files_it_knows(ran: Callable[..., Ran]) -> None:
 
 
 TWO_PRODUCERS = """\
+@viewer
+class ShowBoth:
+    class Ports:
+        First = Port[File](direction="in")
+        Second = Port[File](direction="in")
+
+
 @task
 class Late:
     class Ports:
@@ -663,19 +677,19 @@ class Late:
 def top():
     first, second = Write(), Write()
     late = Late()
-    show_file = Show()
+    show_file = ShowBoth()
     connect("A", first.Word)
     connect("B", second.Word)
     connect(second.Made, late.In)
-    connect(first.Made, show_file.In)
-    connect(late.Out, show_file.In)
+    connect(first.Made, show_file.First)
+    connect(late.Out, show_file.Second)
 """
 
 
 def test_the_file_of_a_late_second_producer_is_said(ran: Callable[..., Ran]) -> None:
-    """The viewer has shown its first producer's file, and that producer has
-    no more, when the second's comes: in a run, one run again at a step and
-    one resumed."""
+    """A viewer of two producers has a port for each. It has shown the
+    first's file, and that producer has no more, when the second's comes: in
+    a run, one run again at a step and one resumed."""
 
     def said(done: Ran) -> list[str]:
         assert done.code == 0, done.err

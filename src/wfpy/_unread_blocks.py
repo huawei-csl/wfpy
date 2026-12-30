@@ -13,6 +13,10 @@ the body. Where such a block writes anything of the graph (a `connect()`, an
 one warning on the graph at the block's line, and one on each node the block
 names (code `block_not_read`). A block that writes nothing of the graph says
 nothing. Nothing is guessed: no node and no edge is drawn for such a block.
+The same is said of a call outside a block that may connect and is not read:
+another file's helper, a `connect()` a run may not come to.
+
+Which name of the file is wfpy's `connect` is asked of `_connect_calls`.
 
 Whether a call makes a node is read from what its name is bound to, without
 importing anything (`_project_index`), by `Reader.makes_node`, which the
@@ -36,14 +40,15 @@ from __future__ import annotations
 
 import ast
 import builtins
+import inspect
 import sys
-from collections import Counter
 from collections.abc import Callable, Iterator
 from pathlib import Path
-from typing import Any, cast
+from typing import Any
 
 import libcst as cst
 
+from wfpy._connect_calls import ConnectNames, own_parts, times_bound
 from wfpy._project_index import Definition, External, ProjectIndex, _past_aliases
 
 CODE = "block_not_read"
@@ -53,6 +58,8 @@ END_NOT_READ = "end_not_read"
 # (the first is the code of `partial`, which replays the body).
 NODE_NOT_PORT = "node_not_port"
 NOT_A_PORT = "not_a_port"
+# A `connect()` that is not given a source and a target, which a run refuses.
+WRONG_ARGUMENTS = "wrong_arguments"
 # A `loop()` given a value it cannot go through (`loop(5)`).
 NOT_ITERABLE = "not_iterable"
 # An `if_` or a `loop` with a value written in its call and a connection.
@@ -69,7 +76,6 @@ _WFPY_NODE_MODULES = ("wfpy.templates",)
 _WFPY_DIR = Path(__file__).resolve().parent
 # The calls that write the graph by their name, and what they write.
 _GRAPH_CALLS = {
-    "connect": "connections",
     "if_": "if_ or loop constructs",
     "loop": "if_ or loop constructs",
 }
@@ -133,8 +139,9 @@ class _Calls(cst.CSTVisitor):
     a `class` or a `lambda` inside it (unless the block is that `def` or
     `class`)."""
 
-    def __init__(self, root: cst.CSTNode) -> None:
+    def __init__(self, root: cst.CSTNode, lambdas: bool = False) -> None:
         self.root = root
+        self.lambdas = lambdas
         self.calls: list[cst.Call] = []
         self.names: list[str] = []
 
@@ -145,7 +152,7 @@ class _Calls(cst.CSTVisitor):
         return node is self.root
 
     def visit_Lambda(self, node: cst.Lambda) -> bool:
-        return False
+        return self.lambdas
 
     def visit_Call(self, node: cst.Call) -> None:
         self.calls.append(node)
@@ -165,6 +172,13 @@ class _Calls(cst.CSTVisitor):
             self.names.append(node.value)
 
 
+def names_read(part: cst.CSTNode) -> list[str]:
+    """The names a block, a statement or a call of the body reads."""
+    found = _Calls(part, lambdas=True)
+    part.visit(found)
+    return found.names
+
+
 class Reader:
     """What the blocks of one file write of the graph, read once a name."""
 
@@ -172,11 +186,32 @@ class Reader:
         self.file = Path(file_path).resolve()
         self.index = index
         self._read: dict[tuple[str, str], frozenset[str]] = {}
+        # Which names of each file are wfpy's `connect`.
+        self._names: dict[Path, ConnectNames] = {}
 
-    def block(self, stmt: cst.CSTNode) -> tuple[list[str], list[str]]:
-        """What `stmt` writes of the graph (`connections`, `nodes`, `if_ or
-        loop constructs`, in that order; none for a block that writes
-        nothing of it), and the names it reads."""
+    def is_connect(self, callee: cst.BaseExpression | str, line: int) -> bool:
+        """Whether `callee`, called at `line` of the file, is wfpy's
+        `connect` by whatever name (`_connect_calls`)."""
+        text = callee if isinstance(callee, str) else _cst_dotted(callee)
+        return text is not None and self._names_of(self.file).is_connect(text, line)
+
+    def line_of(self, function: str) -> int:
+        """The line of the first function of the file called `function`."""
+        tree = self.index.tree(self.file)
+        for part in ast.walk(tree) if tree is not None else ():
+            if isinstance(part, (ast.FunctionDef, ast.AsyncFunctionDef)) and part.name == function:
+                return part.lineno
+        return 0
+
+    def _names_of(self, file: Path) -> ConnectNames:
+        if file not in self._names:
+            self._names[file] = ConnectNames(file, self.index)
+        return self._names[file]
+
+    def block(self, stmt: cst.CSTNode, line: int) -> list[str]:
+        """What `stmt`, at `line`, writes of the graph (`connections`,
+        `nodes`, `if_ or loop constructs`, in that order; none for a block
+        that writes nothing of it)."""
         found = _Calls(stmt)
         stmt.visit(found)
         calls = found.calls
@@ -192,12 +227,33 @@ class Reader:
         for call in calls:
             dotted = _cst_dotted(call.func)
             if dotted is not None:
-                writes |= self._writes(self.file, dotted, frozenset(), here=True)
+                writes |= self._writes(self.file, dotted, frozenset(), here=line)
         if _UNKNOWN in writes:
             # A call whose type is not known is drawn as a node outside a
             # block (`makes_node`): inside one, it is one the drawing may lack.
             writes.add("nodes")
-        return [word for word in _ORDER if word in writes], found.names
+        return [word for word in _ORDER if word in writes]
+
+    def may_connect(self, callee: cst.BaseExpression, line: int) -> bool | None:
+        """Whether a call of `callee` at `line`, which is not drawn, makes
+        connections (a helper of another file): True, False, or None where
+        what it is bound to is not known."""
+        dotted = _cst_dotted(callee)
+        if dotted is None:
+            # `Path("x").write_text(...)`: a method of a value.
+            return False if isinstance(callee, cst.Attribute) else None
+        writes = self._writes(self.file, dotted, frozenset(), here=line)
+        if "connections" in writes:
+            return True
+        return None if _UNKNOWN in writes else False
+
+    def only_connects(self, callee: cst.BaseExpression, line: int) -> bool:
+        """Whether a call of `callee` at `line`, a helper of the file, makes
+        connections and nothing else of the graph."""
+        dotted = _cst_dotted(callee)
+        return dotted is not None and self._writes(
+            self.file, dotted, frozenset(), here=line
+        ) == {"connections"}
 
     def makes_node(self, callee: cst.BaseExpression) -> tuple[bool | None, str | None]:
         """Whether a call of `callee`, written in the workflow's body, makes
@@ -208,7 +264,7 @@ class Reader:
             # workflow it defines, as a block's reading counts the factory).
             inner = _cst_dotted(callee.func)
             if inner is not None and "nodes" in self._writes(
-                self.file, inner, frozenset(), here=True
+                self.file, inner, frozenset(), here=0
             ):
                 return True, None
         dotted = _cst_dotted(callee)
@@ -220,13 +276,55 @@ class Reader:
                 "The call's callee is not a name this reading follows: whether this is a node, "
                 "and its kind and ports, are not known without running the file."
             )
-        writes = self._writes(self.file, dotted, frozenset(), here=True)
+        writes = self._writes(self.file, dotted, frozenset(), here=0)
         if "nodes" in writes or "if_ or loop constructs" in writes:
             # An `if_` or a `loop` is a construct of the graph, drawn as one.
             return True, None
         if _UNKNOWN in writes:
             return None, self._why_unknown(dotted)
         return False, None
+
+    def _frames_of_a_connect(
+        self, lines: list[int], callee: str, bound_at: int
+    ) -> list[ast.AST] | None:
+        """The functions at `lines`, the one with the call of `callee` first,
+        where every run comes to it and it is wfpy's `connect`, by what its
+        name is bound to at `bound_at`: the file may have one of its own,
+        that takes nodes. None where that is not so."""
+        tree = self.index.tree(self.file)
+        if tree is None or not self._names_of(self.file).is_surely_connect(callee, bound_at):
+            return None
+        frames = [function for line in lines if (function := _function_at(tree, line)) is not None]
+        if not frames or len(frames) != len(lines):
+            return None
+        if not all(_every_run_comes_to(frame, line) for frame, line in zip(frames, lines)):
+            return None
+        return frames
+
+    def refused_arguments(
+        self, callee: str, by_place: int, names: list[str], lines: list[int], bound_at: int
+    ) -> str | None:
+        """What a run says of a call of `callee`, wfpy's `connect` under the
+        name the file gives it, given `by_place` values and those of `names`,
+        where they are no source and target (`connect(a.Out, to=b.In)`). None
+        where they are, where the file does not show that it is wfpy's, and
+        where not every run comes to it. `lines` and `bound_at` are
+        `refused_end`'s."""
+        from wfpy.graph import connect
+
+        given: tuple[list[Any], dict[str, Any]] = ([None] * by_place, dict.fromkeys(names))
+        try:
+            inspect.signature(connect).bind(*given[0], **given[1])
+            return None
+        except TypeError:
+            pass
+        if self._frames_of_a_connect(lines, callee, bound_at) is None:
+            return None
+        try:
+            connect(*given[0], **given[1])  # Python's own words: its body is not reached
+        except TypeError as refused:
+            return str(refused)
+        return None
 
     def refused_end(
         self,
@@ -236,6 +334,8 @@ class Reader:
         held_by: set[str],
         current: set[str],
         lines: list[int],
+        callee: str,
+        bound_at: int,
     ) -> tuple[str, str] | None:
         """The code and the words of a run's refusal of an end of a
         `connect()`, its `source` or its `target`, that is no port whatever
@@ -244,23 +344,13 @@ class Reader:
         `text` is the end as written; `ref` what makes the node it holds,
         `held_by` every name that has held that node and `current` those that
         do; `lines` a line of each function whose names they are, the one
-        with the `connect()` first."""
-        from wfpy._agent_source import wfpy_name
-
+        with the `connect()` first; `callee` the name it is called by, and
+        `bound_at` a line of the function whose name that is."""
+        frames = self._frames_of_a_connect(lines, callee, bound_at)
+        if frames is None:
+            return None
         tree = self.index.tree(self.file)
-        if tree is None:
-            return None
-        functions = [_function_at(tree, line) for line in lines]
-        if not functions or None in functions:
-            return None
-        frames = [function for function in functions if function is not None]
-        if not all(_every_run_comes_to(frame, line) for frame, line in zip(frames, lines)):
-            return None
-        # `connect` is wfpy's: the file may have one that takes nodes.
-        if wfpy_name(tree, ast.Name("connect", ast.Load())) != "connect" or any(
-            _times_bound(frame, "connect") for frame in frames
-        ):
-            return None
+        assert tree is not None  # the frames are of it
         written_out = _no_port_written_out(role, text)
         if written_out is not None:
             return NOT_A_PORT, written_out
@@ -313,15 +403,14 @@ class Reader:
     def every_run_comes_to(self, workflow: int | None, lines: list[int]) -> bool:
         """Whether every run of the function whose `def` is at line
         ``workflow`` comes to each of ``lines``, which are lines of its own and
-        no other function's, with a `connect` that is wfpy's."""
+        no other function's, in a file that puts no other `connect` in the
+        place of wfpy's."""
         tree = self.index.tree(self.file)
-        bound = self.index.binding(self.file, "connect")
         function = _function_at(tree, workflow) if tree is not None and workflow else None
         return (
             tree is not None
             and function is not None
-            and (bound is None or (isinstance(bound, External) and "wfpy" in bound.module))
-            and not _times_bound(function, "connect")
+            and not ConnectNames.may_be_another(tree)
             and all(
                 _function_at(tree, line) is function and _every_run_comes_to(function, line)
                 for line in lines
@@ -356,13 +445,13 @@ class Reader:
         a_type = ref is None and text.isidentifier()
         ref = text if a_type else ref
         if ref is None or any(
-            _times_bound(frame, name) > (0 if a_type else 1)
+            times_bound(frame, name) > (0 if a_type else 1)
             for frame in frames
             for name in held_by | current
         ):
             return None
         made_of = ref.split("(")[0].split(".")[0].strip()
-        if any(_times_bound(frame, made_of) for frame in frames):
+        if any(times_bound(frame, made_of) for frame in frames):
             return None
         control = control_kind(self.index, self.file, ref)
         if control is not None or ref in ("loop", "if_"):
@@ -413,6 +502,21 @@ class Reader:
             return NODE_NOT_PORT, words(name, ports)
         return NODE_NOT_PORT, node_not_port_message(role, name, ports)
 
+    def connects(self, line: int | None) -> range:
+        """The lines of the function defined at `line` (its `def`) that a run
+        of it comes to and whose drawn connections are wfpy's `connect()`s:
+        none of them where the file may put another in the place of it, and
+        those down to the first `return`, or the first `raise` that no `if`
+        holds."""
+        tree = self.index.tree(self.file)
+        function = _function_at(tree, line) if tree is not None and line is not None else None
+        if tree is None or function is None or ConnectNames.may_be_another(tree):
+            return range(0)
+        assert isinstance(function, (ast.FunctionDef, ast.AsyncFunctionDef))
+        last = function.end_lineno or function.lineno
+        returned = [part.lineno for part in own_parts(function) if isinstance(part, ast.Return)]
+        return range(function.lineno, min([last, *returned, *_raises(function.body)]) + 1)
+
     def _why_unknown(self, dotted: str) -> str:
         head = dotted.partition(".")[0]
         bound = _past_aliases(self.index, self.index.binding(self.file, head, runtime=True))
@@ -434,14 +538,24 @@ class Reader:
         )
 
     def _writes(
-        self, file: Path, dotted: str, seen: frozenset[tuple[str, str]], *, here: bool = False
+        self,
+        file: Path,
+        dotted: str,
+        seen: frozenset[tuple[str, str]],
+        *,
+        here: int | None = None,
+        line: int = 0,
     ) -> frozenset[str]:
         """What a call of `dotted`, written in `file`, may write of the graph:
-        `connect`, `if_` and `loop` by their names; a node's type a node; a
-        helper of the project what it writes itself."""
+        `connect` by any name, `if_` and `loop` by their own; a node's type a
+        node; a helper of the project what it writes itself. `line` is the
+        call's, 0 for one of the file's top level; `here` that of a call of
+        the workflow's body."""
         last = dotted.rsplit(".", 1)[-1]
         if last in _GRAPH_CALLS:
             return frozenset({_GRAPH_CALLS[last]})
+        if self._names_of(file).is_connect(dotted, here or line):
+            return frozenset({"connections"})
         head, _, rest = dotted.partition(".")
         bound = self.index.binding(file, head, runtime=True)
         if bound is None:
@@ -449,8 +563,12 @@ class Reader:
                 return frozenset()
             # A name of the body (a parameter, a local): called by itself it
             # may be a node's type it holds; a method of a value makes none.
-            return frozenset({_UNKNOWN}) if here and not rest else frozenset()
-        return self._bound_writes(bound, rest, seen)
+            writes = frozenset({_UNKNOWN}) if here is not None and not rest else frozenset()
+        else:
+            writes = self._bound_writes(bound, rest, seen)
+        if last == "connect" and _UNKNOWN in writes:
+            return frozenset({"connections"})  # by its word: it may be one
+        return writes
 
     def _bound_writes(
         self, bound: Definition | External | None, rest: str, seen: frozenset[tuple[str, str]]
@@ -465,6 +583,8 @@ class Reader:
             if top == "wfpy" and (last := dotted.rsplit(".", 1)[-1]) in _GRAPH_CALLS:
                 # `branch(...)` of `from wfpy import if_ as branch`.
                 return frozenset({_GRAPH_CALLS[last]})
+            if top == "wfpy" and dotted.endswith(".connect"):
+                return frozenset({"connections"})  # but `ConnectNames` does not say so
             if top == "wfpy" or top in _STDLIB:
                 return frozenset()
             # A module of the project imported whole (`import pkg.mod`).
@@ -547,47 +667,8 @@ class Reader:
                 if isinstance(inner, ast.Call):
                     dotted = _ast_dotted(inner.func)
                     if dotted is not None:
-                        writes |= self._writes(file, dotted, seen)
+                        writes |= self._writes(file, dotted, seen, line=inner.lineno)
         return frozenset(writes)
-
-
-def _times_bound(function: ast.AST, name: str) -> int:
-    """How often ``function`` binds ``name``, in any block of it and in any
-    function in it: a value it is given, a parameter, an import, a `del`."""
-    return bound_names(function)[name]
-
-
-def bound_names(function: ast.AST) -> Counter[str]:
-    """Each name ``function`` binds and how often (`_times_bound`), read in one
-    walk of it, which its tree keeps: an edit reads its file anew."""
-    kept = function.__dict__
-    if "_wfpy_bound_names" not in kept:
-        times: Counter[str] = Counter()
-        for part in ast.walk(function):
-            if part is not function or not isinstance(part, _DEFINITIONS):
-                times.update(_names_bound_by(part))
-        kept["_wfpy_bound_names"] = times
-    return cast("Counter[str]", kept["_wfpy_bound_names"])
-
-
-_DEFINITIONS = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
-
-
-def _names_bound_by(part: ast.AST) -> set[str]:
-    if isinstance(part, ast.Name):
-        return set() if isinstance(part.ctx, ast.Load) else {part.id}
-    if isinstance(part, ast.arg):
-        return {part.arg}
-    if isinstance(part, ast.alias):
-        return {part.asname or part.name.partition(".")[0]}
-    if isinstance(part, (ast.Global, ast.Nonlocal)):
-        return set(part.names)
-    # `except E as name`, `case Up() as name`, `case {**name}`, a definition.
-    return {
-        name
-        for name in (getattr(part, "name", None), getattr(part, "rest", None))
-        if isinstance(name, str)
-    }
 
 
 def _first_place(function: ast.AST, name: str) -> tuple[int, int]:
@@ -601,14 +682,13 @@ def _first_place(function: ast.AST, name: str) -> tuple[int, int]:
     return min(places, default=(0, 0))
 
 
-def _own_parts(function: ast.AST) -> Iterator[ast.AST]:
-    """The parts of ``function``, without those of a function in it."""
-    todo = list(ast.iter_child_nodes(function))
-    while todo:
-        part = todo.pop()
-        yield part
-        if not isinstance(part, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
-            todo.extend(ast.iter_child_nodes(part))
+def _raises(body: list[ast.stmt]) -> Iterator[int]:
+    """The lines of the `raise` statements of ``body`` and of its `with`s."""
+    for statement in body:
+        if isinstance(statement, ast.Raise):
+            yield statement.lineno
+        elif isinstance(statement, (ast.With, ast.AsyncWith)):
+            yield from _raises(statement.body)
 
 
 def _every_run_comes_to(function: ast.AST, line: int) -> bool:
@@ -622,11 +702,11 @@ def _every_run_comes_to(function: ast.AST, line: int) -> bool:
             isinstance(part, ast.Assign)
             and _makes_construct(part.value)
             and any(isinstance(target, ast.Name) and target.id == name for target in part.targets)
-            for part in _own_parts(function)
+            for part in own_parts(function)
         )
-        return makes and _times_bound(function, name) == 1
+        return makes and times_bound(function, name) == 1
 
-    for part in _own_parts(function):
+    for part in own_parts(function):
         if isinstance(part, ast.Return) and part.lineno < line:
             return False
         if isinstance(part, (ast.With, ast.AsyncWith)) and (
@@ -728,12 +808,8 @@ def end_message(texts: list[str], line: int | None) -> str:
 def end_entry(file_path: str, texts: list[str], line: int | None) -> dict[str, Any]:
     """The same warning of the graph (in its `errors`, as a warning)."""
     at = f" at line {line}" if line else ""
-    return {
-        "severity": "warning",
-        "code": END_NOT_READ,
-        "message": f"The connection{at} is not drawn: {_which_port(texts)}",
-        "location": {"file": file_path, "line": line},
-    }
+    message = f"The connection{at} is not drawn: {_which_port(texts)}"
+    return warning_entry(file_path, END_NOT_READ, message, line)
 
 
 def refused_entry(file_path: str, code: str, message: str, line: int | None) -> dict[str, Any]:
@@ -746,11 +822,20 @@ def refused_entry(file_path: str, code: str, message: str, line: int | None) -> 
     }
 
 
-def graph_entry(file_path: str, kind: str, line: int, writes: list[str]) -> dict[str, Any]:
-    """The warning of the graph (in its `errors`, as a warning)."""
+def call_message(text: str, line: int, *, node: bool) -> str:
+    """The warning of a call, `text`, that makes connections, or may, and is
+    not read: of the graph, or of a `node` the call names."""
+    shown = f"`{text if len(text) <= 60 else text[:57] + '...'}` at line {line}"
+    if node:
+        return f"This drawing may lack connections of this node: only a run reads {shown}."
+    return f"This drawing may lack connections: only a run reads {shown}."
+
+
+def warning_entry(file_path: str, code: str, message: str, line: int | None) -> dict[str, Any]:
+    """A warning of the graph (in its `errors`)."""
     return {
         "severity": "warning",
-        "code": CODE,
-        "message": graph_message(kind, line, writes),
+        "code": code,
+        "message": message,
         "location": {"file": file_path, "line": line},
     }

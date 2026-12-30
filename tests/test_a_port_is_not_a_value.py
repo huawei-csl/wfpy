@@ -375,6 +375,9 @@ UNREAD = {
     "a-helper": ("wired(p.Out)", "p.Out", "tested", None),
     "a-function-of-python": ("operator.eq(p.Out, 3)", "p.Out", "compared", 1),
     "a-comprehension": ("[n for n in (1, 2) if p.Out]", "p.Out", "tested", 1),
+    # The body's name for the node, on each Python.
+    "a-name-of-a-comprehension": ("[x.Out == 3 for x in [p]]", "p.Out", "compared", 1),
+    "a-name-of-a-generator": ("list(x.Out == 3 for x in [p])", "p.Out", "compared", 1),
     "a-block": ("if True:\n    p.Out == 3", "p.Out", "compared", 2),
     "a-name-bound-twice": ("p = Send(given=1)\np.Out == 3", "p.Out", "compared", 2),
     "an-underscore": ("_n = Send(given=1)\n_n.Out == 3", "_n.Out", "compared", 2),

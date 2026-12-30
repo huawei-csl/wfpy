@@ -96,8 +96,8 @@ class Boxed:
     class Ports:
         Given = Port[File](direction="in", ext=".txt")
         Typed = Port[File(ext=".md")](direction="in")
-        Out = Port[File](direction="out", ext=".png")
-        TypedOut = Port[File(ext=".csv")](direction="out")
+        Out = Port[File](direction="out", ext=".txt")
+        TypedOut = Port[File(ext=".md")](direction="out")
 
     connections = [("Given", "Out"), ("Typed", "TypedOut")]
 """
@@ -119,7 +119,7 @@ def test_a_class_workflow_s_ports_say_their_extension_in_every_reading(
     path.write_text(CLASS_WORKFLOW, encoding="utf-8")
     broken = tmp_path / "boxed_broken.py"
     broken.write_text("import not_a_module_of_this_test\n" + CLASS_WORKFLOW, encoding="utf-8")
-    want = {"Given": ".txt", "Typed": ".md", "Out": ".png", "TypedOut": ".csv"}
+    want = {"Given": ".txt", "Typed": ".md", "Out": ".txt", "TypedOut": ".md"}
 
     def exts(graph: dict[str, Any]) -> dict[str, Any]:
         return {n["label"]: n["ports"][0].get("ext") for n in graph["nodes"]}

@@ -318,9 +318,22 @@ Behaviours that are easy to trip over, all verified against the current version.
   if str(port) not in [str(one) for one in seen]:
       seen.append(port)
   ```
-- **Inputs do not fan in.** An input port reads from a single source; a second
-  edge into the same port is silently ignored. To merge streams, give the actor
-  one input port per source (a join) — see 03 and 06.
+- **A port takes one connection.** An output port can be connected to any
+  number of input ports, and each gets its own copy of every token. An input
+  port has exactly one connection into it, and so has an output of the workflow
+  itself. A second one is an error: the workflow does not start, and the message
+  names the port, the two that go into it and their lines. This holds for every
+  kind of node, a `@viewer` too. To join streams, give the actor one input port
+  for each source — see 03 and 06.
+- **A connection joins two ports that go together, or the workflow does not
+  start.** It goes from an output to an input, and a workflow's own port must be
+  one its `inputs=` or `outputs=` declares, where it declares any. The two types
+  must go together (`str` into `int` does not, `int` into `float` does). Where
+  both ports say an extension, the name of the file that comes must end in the one
+  the input says: `.report.json` goes into `.json`, and `.png` does not. A node in
+  one branch of an `if_` is not connected to one in the other, nor one `loop`'s to
+  another's. The same
+  connection is written once. Say `Port[object]` for a port that takes any value.
 - **No backpressure.** Queues are unbounded, so a feedback loop must
   *self-terminate* (a guard eventually stops production). An endless generator
   runs forever.
