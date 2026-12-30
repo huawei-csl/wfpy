@@ -16,7 +16,9 @@ from typing import Any
 import pytest
 
 from wfpy._graph_export import export_graph_json
+from wfpy._project_index import Definition, External, ProjectIndex
 from wfpy.cli import _find_workflows, _load_module, main
+from wfpy.rewrite import RewriteEngine, load_module
 from wfpy.runner import _build_workflow_graph
 from wfpy.sidecar import _handle_request
 
@@ -126,6 +128,9 @@ FOLLOWED = {
     "getattr": "w = Take()\nx = w\nconnect(m.A, getattr(x, 'Plain'))\n",
     "the port in a name": "w = Take()\nx = w\np = x.Plain\nconnect(m.A, p)\n",
     "a function in the body": "x = Take()\n\ndef join():\n    connect(m.A, x.Plain)\n\njoin()\n",
+    "a function in the body with its own": (
+        "x = Take()\n\ndef other():\n    x = Other()\n    return x\n\n" + C
+    ),
     "a lambda": "w = Take()\nx = w\n(lambda: connect(m.A, x.Plain))()\n",
     "a branch": "with if_('Go').then:\n    w = Take()\n    x = w\n    connect(m.A, x.Plain)\n",
     "a name of the module": "global SHARED\nSHARED = Take()\nconnect(m.A, SHARED.Plain)\n",
@@ -141,6 +146,9 @@ FOLLOWED = {
     "the port in a list": "x = one()\nends = [x.Plain]\nconnect(m.A, ends[0])\n",
     "the class's own Ports": "x = Take()\nconnect(m.A, x.Second)\nkept = Alias.Ports.Plain\n",
 }
+
+#: Those of them that the workflow's own reading has, which names no line.
+DRAWN = ("a name of the module", "a while", "a function in the body with its own")
 
 #: What the file does not say: the word is left, and said with its line.
 SAID = {
@@ -270,7 +278,7 @@ def test_a_deletion_is_refused_for_a_node_the_file_reads(tmp_path: Path, form: s
     answer = _edit(path, "deleteEntityPort")
 
     assert (answer["status"], answer.get("code")) == ("error", "port_in_use"), answer
-    if form in ("a name of the module", "a while"):  # drawn: said of the workflow
+    if form in DRAWN:
         assert "is connected in workflow 'flow'" in answer["message"]
     else:
         line = _connecting(path)
@@ -457,6 +465,9 @@ def test_a_node_the_editor_draws_is_followed(tmp_path: Path, form: str) -> None:
     assert _edges(path) == ["New"]
 
 
+IMPORTS = "from tasks import Make, Take\nfrom helpers import join"
+
+
 def _two_files(folder: Path, body: str, imports: str = "from tasks import Make, Take") -> Path:
     (folder / "tasks.py").write_text(HEAD, encoding="utf-8")
     path = _write(folder, body)
@@ -527,6 +538,12 @@ THROUGH = {
     "a subclass here": (
         "x = Sub()\n" + C,
         "from tasks import Make, Take\n\n\nclass Sub(Take):\n    pass\n\n",
+        "",
+        "flow.py",
+    ),
+    "a function here that makes it by its module": (
+        "x = made()\n" + C,
+        "from tasks import Make\n\n\ndef made():\n    return tasks.Take()\n",
         "",
         "flow.py",
     ),
@@ -618,6 +635,78 @@ def test_a_node_given_on_through_two_files_is_said(
     answer = _edit(tmp_path / "tasks.py", "renamePort", usedIn=uses)
 
     assert [(w["file"], w["line"]) for w in answer["warnings"]] == [(str(tmp_path / "last.py"), 5)]
+
+
+@pytest.mark.parametrize("helper", [False, True], ids=["the workflow", "a helper"])
+def test_a_word_in_two_parts_is_said_in_another_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, helper: bool
+) -> None:
+    """The file has the word nowhere as the edit is given it."""
+    monkeypatch.syspath_prepend(str(tmp_path))
+    end = "connect(m.A, getattr(x, 'Pla' 'in'))\n"
+    body = "join(m)\n" if helper else f"w = Take()\nx = w\n{end}"
+    path = _two_files(tmp_path, body, IMPORTS)
+    text = "from tasks import Take\nfrom wfpy import connect\n\n\ndef join(m):\n"
+    text += f"    x = Take()\n    {end}"
+    (tmp_path / "helpers.py").write_text(text if helper else "join = None\n", encoding="utf-8")
+    path = tmp_path / "helpers.py" if helper else path
+
+    answer = _edit(tmp_path / "tasks.py", "renamePort", usedIn=_uses(tmp_path))
+
+    line = _line_of(path, "getattr")
+    assert [(w["file"], w["line"]) for w in answer["warnings"]] == [(str(path), line)]
+
+
+@pytest.mark.parametrize(
+    "flow",
+    [
+        "@workflow(inputs={}, outputs={})\ndef made():\n    m, x = Make(), [Take()][0]\n",
+        "def made():\n    @workflow(inputs={}, outputs={})\n    def inner():\n"
+        "        m = Make()\n        x = Take()\n",
+        "def made():\n    @workflow(inputs={}, outputs={})\n    def inner():\n"
+        "        m = Make()\n        x = tasks.Take()\n",
+    ],
+    ids=["a workflow", "a factory", "a factory, by the module"],
+)
+def test_a_file_that_runs_a_workflow_with_the_node_is_not_named(tmp_path: Path, flow: str) -> None:
+    """The node is the inner workflow's: no line of the outer one has it."""
+    imports = "import tasks\nfrom tasks import Make, Take\nfrom wfpy import workflow\n\n\n"
+    (tmp_path / "tasks.py").write_text(HEAD, encoding="utf-8")
+    (tmp_path / "inner.py").write_text(f"{imports}{flow}", encoding="utf-8")
+    outer = "from inner import made\n\n\ndef start(connect):\n    return made()\n"
+    (tmp_path / "outer.py").write_text(outer, encoding="utf-8")
+
+    assert {Path(use["file"]).name for use in _uses(tmp_path)} == {"inner.py"}
+
+
+def test_one_engine_edits_twice(tmp_path: Path) -> None:
+    """The second edit reads the file as the first one left it."""
+    path = _write(tmp_path, "x = Take()\n" + C + "y, z = Take(), Other()\nconnect(m.A, y.Plain)\n")
+    drawn = [{"file": str(path), "workflow": "flow", "instances": ["x"]}]
+    module, text, _revision = load_module(str(path))
+    engine = RewriteEngine(str(path), module, text)
+
+    for old, new in (("Plain", "New"), ("New", "Newer")):
+        engine.rename_port(entity="Take", portName=old, newValue=new, usedIn=drawn)
+    (flow,) = engine._workflow_defs_in_file()
+    assert engine.module.code_for_node(flow).count(".Newer") == 2
+    engine.save()
+
+    assert engine.warnings == []
+    after = path.read_text(encoding="utf-8")
+    assert "connect(m.A, x.Newer)" in after and "connect(m.A, y.Newer)" in after
+    assert _edges(path) == ["Newer", "Newer"]
+
+
+def test_an_index_reads_a_name_again_in_a_new_text(tmp_path: Path) -> None:
+    path = tmp_path / "kit.py"
+    index = ProjectIndex(tmp_path)
+    index.use_text(path, "from wfpy import task as made\n")
+    assert index.binding(path, "made") == External("wfpy", "task")
+
+    index.use_text(path, "def made():\n    pass\n")
+
+    assert index.binding(path, "made") == Definition(path.resolve(), "made")
 
 
 def test_an_attribute_that_is_no_port_is_left_in_another_file(
