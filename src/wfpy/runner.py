@@ -87,7 +87,10 @@ from wfpy.graph import (
     ControlPortInstance,
     ScopeRecord,
     WorkflowGraph,
-    not_iterable_message,
+    ControlRefused,
+    refuse_two_sources,
+    not_a_list_message,
+    sent_no_list_message,
     warn_wiring_mistakes,
 )
 from wfpy.types import File, PortDescriptor, PortInstance, Resource, infer_resource_kind
@@ -1286,6 +1289,7 @@ def _build_workflow_graph(
     # nothing of the run is said, not left to the queue trace alone.
     definition = wf_def.builder_fn or wf_def.cls
     warn_wiring_mistakes(graph, getattr(definition, "__module__", None))
+    refuse_two_sources(graph)
     return graph
 
 
@@ -2258,12 +2262,23 @@ def _step_control_loop(
         except TypeError as exc:
             # Nothing to go through: the run stops, the token on its queue.
             if sent is None:
-                said = not_iterable_message(f"{actor.name} is given", iterable_value)
+                refused = ControlRefused(not_a_list_message(iterable_value, record.source))
             else:
-                sender = ".".join(part for part in (sent.from_actor, sent.from_port) if part)
-                said = not_iterable_message(f"{actor.name}.iter was sent", iterable_value)
-                said += f" (from {sender})"
-            refused = TypeError(said)
+                sender = f"{sent.from_actor}.{sent.from_port}" if sent.from_actor else (
+                    f'"{sent.from_port}"'
+                )
+                said = sent_no_list_message(iterable_value, sender, actor.name, record.fed_at)
+                # A class of the person's may be given an `__iter__`; no
+                # change of theirs makes a number a list.
+                never = type(iterable_value).__module__ == "builtins"
+                refused = ControlRefused(
+                    said,
+                    f"what {sender} sent to the loop {actor.name} is no list, and it is still "
+                    "on the loop's queue, so the run would stop there again"
+                    if never
+                    else None,
+                    (tuple(plan.overlay_path_prefix), sent.id, sent.size()) if never else None,
+                )
             _note_failed_firing(refused, plan, actor)
             raise refused from exc
         if sent is not None:
@@ -4452,6 +4467,8 @@ def run(
         elif last_active_entries and not a_stop:
             error_info["entityInstanceName"] = last_active_entries[-1].entity_instance_name
         cause = exc.__cause__ if isinstance(exc, KeyboardInterrupt) else None
+        # A loop sent what is no list: it stops there again, whatever resumes it.
+        refused = next((e for e in (exc, cause) if isinstance(e, ControlRefused)), None)
         if getattr(cause, "_wfpy_outcome", _stop_runtime.FAILED) != _stop_runtime.FAILED:
             # A firing the stop cancelled or cut is no cause: the failure the
             # stop met, if any, is the first firing that failed.
@@ -4519,6 +4536,7 @@ def run(
                     source_path=plan.source_path,
                     run_id=rid,
                     error=error_info,
+                    stays=refused.stays if refused is not None else None,
                 )
             except Exception as exc:
                 # Said, not raised: the record says how the run is resumed
@@ -4540,6 +4558,11 @@ def run(
         # at a step is taken.
         control.resume_by = _journal_runtime.resume_by(run_out_dir, resumed_from_checkpoint)
         if _journal_runtime.said_at_a_step(run_out_dir, control.resume_by):
+            if checkpoint and refused is not None and refused.waits_on and control.resumable_at:
+                # A step after the value was sent stops at it again.
+                control.resumable_at = _journal_runtime.step_before_sent(
+                    run_out_dir, control.resumable_at, *refused.waits_on
+                )
             error_info["resumableAtStep"] = control.resumable_at
             # The firings that ended past that step, whole in the journal (in
             # a composite whose own firing has no step): the continuation

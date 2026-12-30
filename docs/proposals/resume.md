@@ -359,7 +359,11 @@ there fires again (`error.firingsEndedPastTheStep`: each `instance`,
 from that checkpoint, restored first, and its own journal. A run that
 finished is not continued, and a run whose checkpoint is written but not
 resumable is not either (its journal could not replay the state that
-stopped the checkpoint).
+stopped the checkpoint). Nor is a run stopped by a number or `None` sent to a
+`loop`: the value waits on the loop's queue and would stop it again. Its
+checkpoint is not resumable and says why (`stopsAgain`), its record says
+`resumeBy: "none"`, and `resumableAtStep` is the last step before the value was
+sent.
 
 Like a checkpoint, a continuation keeps what ended: a node edited after the
 stop runs as edited only in the firings the stop cut, and the wiring cannot

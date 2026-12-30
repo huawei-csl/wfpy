@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
+from pathlib import Path
 from typing import Any
 
 import inspect
@@ -158,7 +159,8 @@ def warn_wiring_mistakes(graph: WorkflowGraph, module: str | None = None) -> Non
     of each ``connect()`` of two ports already joined, at the line of the
     later ``connect()``. Neither changes the run: a node reads the first
     producer, and the other's tokens stay in their queue (the queue trace's
-    ``leftovers``); a pair joined twice is one edge (`add_connection`).
+    ``leftovers``); a pair joined twice is one edge (`add_connection`). And of
+    each ``if_()`` and ``loop()`` with nothing to read, which does nothing.
     Called once the builder has returned, when the nodes have the names the
     workflow's locals give them.
 
@@ -197,6 +199,16 @@ def warn_wiring_mistakes(graph: WorkflowGraph, module: str | None = None) -> Non
             first_line if isinstance(first_line, int) else None,
         )
         warn(message, again.called_at or again.source)
+
+    fed = {
+        conn.to_port.control_node_id
+        for conn in graph.connections
+        if isinstance(conn.to_port, ControlPortInstance)
+    }
+    for node_id, made in graph.control_nodes.items():
+        if made.empty and node_id not in fed:
+            name = graph.control_local_names.get(node_id, made.name)
+            warn(no_source_notice(made.kind, name), made.source)
 
     kinds: dict[int, str] = {}
     for record in graph.actors.values():
@@ -286,6 +298,12 @@ class ControlNodeRecord:
     iterable: Any | None = None
     scopes: dict[str, str] = dataclasses.field(default_factory=dict)
     made_at: tuple[int, int | None] | None = None
+    #: The line of its `if_()` or `loop()` call, and that of the connection
+    #: into it, for the words of a refusal.
+    source: dict[str, Any] | None = None
+    fed_at: dict[str, Any] | None = None
+    #: Whether its call gives it nothing at all (``if_()``; ``if_(None)`` does).
+    empty: bool = False
 
 
 class WorkflowGraph:
@@ -1130,20 +1148,150 @@ class _LoopContext:
 _ITERATED_BY = ("__iter__", "__getitem__")
 
 
-def not_iterable_message(what: str, value: Any) -> str:
-    """A loop given, or sent, a value it cannot go through."""
-    shown = repr(value)
-    shown = shown if len(shown) <= 60 else f"{shown[:57]}..."
-    return f"{what} {type(value).__name__}, not a list or another iterable: {shown}"
+class ControlRefused(TypeError):
+    """What an `if_()` or a `loop()` is given, or a `loop` is sent, that it
+    cannot use: wfpy's message to the person about their workflow
+    (``_validation_runtime.told_to_the_person``). ``stays`` is why a run it
+    stopped is not continued: the value waits on the loop's queue, and no
+    change of the workflow's code makes it a list; ``waits_on`` is that queue:
+    the instance path of its plan, its id, and how many tokens are on it."""
+
+    def __init__(
+        self,
+        message: str,
+        stays: str | None = None,
+        waits_on: tuple[tuple[str, ...], str, int] | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.stays = stays
+        self.waits_on = waits_on
 
 
-def given_node_message(call: str, node: str, ports: list[str]) -> str:
+def seen_at(*places: dict[str, Any] | None) -> str:
+    """`` See line 12 of flow.py.`` of the lines a refusal is about, those of
+    another file than the last one's left out; nothing where none is known."""
+    known = [place for place in places if place and isinstance(place.get("line"), int)]
+    if not known:
+        return ""
+    file = known[-1].get("file")
+    lines = list(dict.fromkeys(p["line"] for p in known if p.get("file") == file))
+    where = f"line {lines[0]}" if len(lines) == 1 else f"lines {lines[0]} and {lines[-1]}"
+    return f" See {where}{f' of {Path(file).name}' if file else ''}."
+
+
+def _shown(value: Any) -> str:
+    text = repr(value)
+    return text if len(text) <= 60 else f"{text[:57]}..."
+
+
+def not_a_list_message(value: Any, at: dict[str, Any] | None = None) -> str:
+    """`loop()` given a value it cannot go through, at the line ``at``."""
+    return f"loop() needs a list, and it was given {_shown(value)}.{seen_at(at)}"
+
+
+def sent_no_list_message(
+    value: Any, sender: str, loop: str, at: dict[str, Any] | None = None
+) -> str:
+    """The loop ``loop`` sent a value it cannot go through by ``sender``
+    (``s.Out``, or a boundary input as ``"Items"``), connected at ``at``."""
+    return f"{sender} sent {_shown(value)} to the loop {loop}, which needs a list.{seen_at(at)}"
+
+
+def given_node_message(
+    call: str, node: str, ports: list[str], at: dict[str, Any] | None = None
+) -> str:
     """`if_()` or `loop()` (``call``) given the node ``node`` for one of its
     output ports ``ports``. A static reading says the same words."""
     if not ports:
-        return f"{call} is given the node {node!r}, which has no output port to read"
+        return f"{call} is given the node {node!r}, which has no output port to read.{seen_at(at)}"
     names = ", ".join(f"{node}.{name}" for name in ports)
-    return f"{call} is given the node {node!r}, not one of its ports: give an output port ({names})"
+    return (
+        f"{call} is given the node {node!r}, not one of its ports: give an output port "
+        f"({names}).{seen_at(at)}"
+    )
+
+
+def two_sources_message(
+    kind: str,
+    name: str,
+    producer: str,
+    given_at: dict[str, Any] | None = None,
+    connected_at: dict[str, Any] | None = None,
+) -> str:
+    """An `if_` or a `loop` (``kind``: `if`, `loop`) named ``name`` with a value
+    written in its call and a connection from ``producer`` (``p.Out``, or a
+    boundary input as ``"Go"``) beside it. A run, a drawing and the sidecar's
+    ``connect`` say this one text."""
+    call, port, value = ("if_", "cond", "condition") if kind == "if" else ("loop", "iter", "list")
+    return (
+        f"{producer} cannot go into {name}.{port}: {name} already has the {value} written in "
+        f"{call}(...).{seen_at(given_at, connected_at)} It can have one or the other. Write "
+        f"{call}() to use what {producer} sends, or take the connection out."
+    )
+
+
+class TwoSources(ValueError):
+    """A workflow refused as it is built: an `if_` or a `loop` has a value
+    written in its call and a connection beside it. ``file`` and ``line`` are
+    the ``connect()``'s, and ``graph`` is the graph as the body made it, which a
+    drawing shows with the error on it (``partial.build_partial_graph``)."""
+
+    def __init__(self, message: str, graph: WorkflowGraph, connection: Connection) -> None:
+        super().__init__(message)
+        self.graph = graph
+        place = connection.called_at or connection.source or {}
+        self.file: str | None = place.get("file")
+        self.line: int | None = place.get("line")
+
+
+def two_sources(graph: WorkflowGraph) -> list[tuple[ControlNodeRecord, Connection, str]]:
+    """Each `if_` and `loop` of *graph* with a value written in its call and a
+    connection into it, with that connection and what wfpy says of it. The two
+    would both be used, the value at a moment no order of the graph gives:
+    the construct takes it at whichever of its firings finds the queue empty.
+    ``if_(None)`` writes nothing."""
+    found: list[tuple[ControlNodeRecord, Connection, str]] = []
+    seen: set[str] = set()
+    for conn in graph.connections:
+        into = conn.to_port
+        if not isinstance(into, ControlPortInstance) or into.control_node_id in seen:
+            continue
+        record = graph.control_nodes.get(into.control_node_id)
+        if record is None or (record.condition is None and record.iterable is None):
+            continue
+        seen.add(into.control_node_id)
+        name = graph.control_local_names.get(into.control_node_id, record.name)
+        said = two_sources_message(
+            record.kind,
+            name,
+            _endpoint_text(conn.from_port, graph.control_local_names),
+            record.source,
+            conn.called_at or conn.source,
+        )
+        found.append((record, conn, said))
+    return found
+
+
+def refuse_two_sources(graph: WorkflowGraph) -> None:
+    """Refuse a workflow with an `if_` or a `loop` that has two sources
+    (`two_sources`). Called once the builder has returned, as
+    `warn_wiring_mistakes` is, for the names it says."""
+    for conn in graph.connections:
+        if isinstance(conn.to_port, ControlPortInstance):
+            record = graph.control_nodes.get(conn.to_port.control_node_id)
+            if record is not None and record.fed_at is None:
+                record.fed_at = conn.called_at or conn.source
+    for _record, conn, said in two_sources(graph):
+        raise TwoSources(said, graph, conn)
+
+
+def no_source_notice(kind: str, name: str) -> str:
+    """An `if_()` or a `loop()` given nothing, with nothing connected into it."""
+    call, port = ("if_", "cond") if kind == "if" else ("loop", "iter")
+    return (
+        f"{call}() has nothing to read, so it does nothing: connect a port to {name}.{port}, "
+        f"or give it one ({call}(p.Out))."
+    )
 
 
 def _given_a_port(graph: WorkflowGraph, call: str, given: Any, caller: Any | None) -> bool:
@@ -1167,10 +1315,29 @@ def _given_a_port(graph: WorkflowGraph, call: str, given: Any, caller: Any | Non
         else:
             ports = [pd.attr_name for pd in definition.output_ports.values()]
             name = type(given).__name__
-    raise TypeError(given_node_message(call, _local_name(given, caller) or name, ports))
+    raise ControlRefused(
+        given_node_message(call, _local_name(given, caller) or name, ports, _place_of(caller))
+    )
 
 
-def if_(condition: Any = None) -> _IfContext:
+def _place_of(frame: Any | None) -> dict[str, Any] | None:
+    """The file and the line ``frame`` is at."""
+    if frame is None:
+        return None
+    return {"file": frame.f_code.co_filename, "line": frame.f_lineno}
+
+
+class _Nothing:
+    """What `if_()` and `loop()` are given where the call gives nothing."""
+
+    def __repr__(self) -> str:
+        return "None"
+
+
+_NOTHING: Any = _Nothing()
+
+
+def if_(condition: Any = _NOTHING) -> _IfContext:
     """Create a control-flow if node in the current workflow graph.
 
     ``condition`` is what the branch is chosen by: a port (``p.Out``), each
@@ -1186,9 +1353,12 @@ def if_(condition: Any = None) -> _IfContext:
             "(no active WorkflowGraph context)"
         )
     caller = _caller_frame()
+    empty = condition is _NOTHING
+    condition = None if empty else condition
     port = _given_a_port(graph, "if_()", condition, caller)
 
     record = graph.register_control_node("if", condition=None if port else condition)
+    record.source, record.empty = _place_of(caller), empty
     then_scope = graph.register_scope(
         "if-then", parent_id=record.parent_scope_id, control_node_id=record.node_id
     )
@@ -1202,7 +1372,7 @@ def if_(condition: Any = None) -> _IfContext:
     return made
 
 
-def loop(iterable: Any = None) -> _LoopContext:
+def loop(iterable: Any = _NOTHING) -> _LoopContext:
     """Create a control-flow loop node in the current workflow graph.
 
     ``iterable`` is what the loop goes through: a port (``s.Out``), each
@@ -1218,12 +1388,15 @@ def loop(iterable: Any = None) -> _LoopContext:
             "(no active WorkflowGraph context)"
         )
     caller = _caller_frame()
+    empty = iterable is _NOTHING
+    iterable = None if empty else iterable
     port = _given_a_port(graph, "loop()", iterable, caller)
     if not port and iterable is not None:
         if not any(hasattr(type(iterable), name) for name in _ITERATED_BY):
-            raise TypeError(not_iterable_message("loop() is given", iterable))
+            raise ControlRefused(not_a_list_message(iterable, _place_of(caller)))
 
     record = graph.register_control_node("loop", iterable=None if port else iterable)
+    record.source, record.empty = _place_of(caller), empty
     body_scope = graph.register_scope(
         "loop-body", parent_id=record.parent_scope_id, control_node_id=record.node_id
     )

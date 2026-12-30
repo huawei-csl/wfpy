@@ -519,10 +519,13 @@ def write_checkpoint(
     source_path: str | None,
     run_id: str,
     error: dict[str, Any],
+    stays: str | None = None,
 ) -> Path | None:
     """Write ``run.wf-checkpoint.json`` for a run that stopped: whole or not
     at all (`_run_artifacts._write_text_atomic`). None when a stop at once
-    gave up on the writes into the run's folder (`cut_writes`)."""
+    gave up on the writes into the run's folder (`cut_writes`). ``stays`` is
+    why a resume from it would stop at once in the same place
+    (``graph.ControlRefused``): it is then not resumable, and says so."""
     problems: list[str] = []
     state = capture(plan, problems)
     context = {
@@ -540,8 +543,9 @@ def write_checkpoint(
         "sourcePath": source_path,
         "graph": graph_fingerprint(plan),
         "failed": error,
-        "resumable": not problems,
+        "resumable": not problems and stays is None,
         **({"notResumable": problems} if problems else {}),
+        **({"stopsAgain": stays} if stays is not None else {}),
         "plan": state,
         "context": context,
     }
@@ -677,7 +681,8 @@ def restore_checkpoint(
             f"{checkpoint_path} is a run of {checkpoint.get('workflowName')!r}, "
             f"not {workflow_name!r}"
         )
-    if not checkpoint.get("resumable", False):
+    stays = checkpoint.get("stopsAgain")
+    if checkpoint.get("notResumable") or not (stays or checkpoint.get("resumable", False)):
         reasons = "; ".join(checkpoint.get("notResumable") or ["no reason recorded"])
         raise ValueError(
             f"{checkpoint_path} cannot be resumed: {reasons}. Its run cannot be continued "
@@ -689,6 +694,12 @@ def restore_checkpoint(
             graph_changed(
                 checkpoint_path, checkpoint.get("wfpyVersion"), checkpoint.get("graphScheme")
             )
+        )
+    if stays:
+        raise ValueError(
+            f"{checkpoint_path} cannot be resumed: {stays}. Change what sends it, then run the "
+            "workflow again from its start, or at a step before it was sent (--at-step; the "
+            "record's resumableAtStep is the last one)"
         )
     context = checkpoint.get("context") or {}
     try:

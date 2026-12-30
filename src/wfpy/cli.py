@@ -954,7 +954,9 @@ def _stopped_line(exc: RunStopped, args: argparse.Namespace) -> str:
     # where its journal holds its inputs (the record's `resumableAtStep`).
     why = _not_continued_why(run_dir)
     if _journal_runtime.has_inputs(run_dir):
-        step = _journal_runtime.resumable_step(run_dir)
+        step = _step_said(run_dir)
+        if step is None:
+            step = _journal_runtime.resumable_step(run_dir)
         command.append(_option_word("--resume-from", run_dir.resolve()))
         command.append(_option_word("--at-step", step))
         return (
@@ -962,6 +964,20 @@ def _stopped_line(exc: RunStopped, args: argparse.Namespace) -> str:
             f"{step}, every firing after it run again: {shlex.join(command)}"
         )
     return f"{stopped}, and it cannot be continued ({why}): {run_dir}"
+
+
+def _step_said(run_dir: Path) -> int | None:
+    """The step a run's record says it is run again at (`resumableAtStep`),
+    which may be before the last one: a value sent to a `loop` that is no list
+    stops every step after it was sent. None where the record says none."""
+    import json as _json
+
+    try:
+        record = _json.loads((run_dir / "run.wf-run.json").read_text("utf-8"))
+        step = record["error"]["resumableAtStep"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    return step if isinstance(step, int) else None
 
 
 def _not_continued_why(run_dir: Path) -> str:
@@ -976,7 +992,8 @@ def _not_continued_why(run_dir: Path) -> str:
     reasons = checkpoint.get("notResumable") if isinstance(checkpoint, dict) else None
     if isinstance(reasons, list) and reasons:
         return "its checkpoint holds state that cannot be saved: " + "; ".join(map(str, reasons))
-    return "its checkpoint cannot be resumed"
+    stays = checkpoint.get("stopsAgain") if isinstance(checkpoint, dict) else None
+    return str(stays) if stays else "its checkpoint cannot be resumed"
 
 
 def _run_from_cli(

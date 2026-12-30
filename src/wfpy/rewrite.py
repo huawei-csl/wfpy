@@ -46,7 +46,9 @@ from wfpy.graph import (
     READS_EVERY_PRODUCER,
     duplicate_connection_notice,
     duplicate_connection_refusal,
+    no_source_notice,
     second_producer_notice,
+    two_sources_message,
 )
 from wfpy._action_keys import CODE as ACTION_KEY
 from wfpy._action_keys import port_of_key, rows_declared, static_key_faults
@@ -2281,6 +2283,32 @@ def _touches(edge: dict[str, Any], names: set[str]) -> bool:
     )
 
 
+def _drawn_end(end: dict[str, Any]) -> str:
+    """An end of a static graph's edge as a `connect()` writes it."""
+    if end.get("kind") == "workflow":
+        return f'"{end.get("port", "")}"'
+    return f"{end.get('nodeId', '')}.{end.get('port', '')}"
+
+
+#: The parameter of `if_` and of `loop`, by the kind of the construct.
+_GIVEN_AS = {"if": "condition", "loop": "iterable"}
+
+#: The expressions whose value is never `None`.
+_NEVER_NONE = (
+    ast.Compare,
+    ast.List,
+    ast.Tuple,
+    ast.Dict,
+    ast.Set,
+    ast.ListComp,
+    ast.SetComp,
+    ast.DictComp,
+    ast.GeneratorExp,
+    ast.JoinedStr,
+    ast.Lambda,
+)
+
+
 def _wiring_notices(
     node_id: str,
     edges: list[dict[str, Any]],
@@ -2302,11 +2330,6 @@ def _wiring_notices(
     is read with the helper's parameters: the runtime warns of those, this
     reading withholds them."""
 
-    def written(end: dict[str, Any]) -> str:
-        if end.get("kind") == "workflow":
-            return f'"{end.get("port", "")}"'
-        return f"{end.get('nodeId', '')}.{end.get('port', '')}"
-
     def placed(notice: dict[str, Any], edge: dict[str, Any]) -> dict[str, Any]:
         if isinstance(edge.get("location"), dict):
             notice["location"] = dict(edge["location"])
@@ -2321,7 +2344,7 @@ def _wiring_notices(
         if _touches(edge, unknown):
             continue
         source, target = edge.get("from") or {}, edge.get("to") or {}
-        pair = (written(source), written(target))
+        pair = (_drawn_end(source), _drawn_end(target))
         on_this = (target.get("kind") == "node" and target.get("nodeId") == node_id) or (
             target.get("kind") != "node"
             and source.get("kind") == "node"
@@ -4224,12 +4247,31 @@ class RewriteEngine:
 
     def _control_kind(self, callee: str) -> str | None:
         """`if` or `loop` for a call of wfpy's `if_` or `loop`, by whatever
-        name the file has it (`branch` of `import if_ as branch`)."""
+        name the file has it (`branch` of `import if_ as branch`). A `loop`
+        of the project's own, or of another package, is none, nor is a
+        method of that name (`kit.loop(...)`). A name nothing at the top of
+        the file binds is read as wfpy's (`from wfpy import *`, an import in
+        the workflow's body)."""
+        # Asked of every call of a body, at each drawing: read once a name.
+        cached = self.__dict__.get("_control_kinds")
+        if cached is None or cached[0] is not self.module:
+            cached = self.__dict__["_control_kinds"] = (self.module, {})
+        kinds: dict[str, str | None] = cached[1]
+        if callee not in kinds:
+            kinds[callee] = self._read_control_kind(callee)
+        return kinds[callee]
+
+    def _read_control_kind(self, callee: str) -> str | None:
         from wfpy._project_index import control_kind
 
-        return control_kind(
-            self._unread_reader().index, self.file_path, callee
-        ) or {"if_": "if", "loop": "loop"}.get(callee.rsplit(".", 1)[-1])
+        index = self._unread_reader().index
+        kind = control_kind(index, self.file_path, callee)
+        head, dot, last = callee.rpartition(".")
+        if kind is not None or (dot and head != "wfpy"):
+            return kind
+        if index.binding(Path(self.file_path), head or last) is not None:
+            return None
+        return {"if_": "if", "loop": "loop"}.get(last)
 
     def _given_ends(
         self, small: cst.BaseSmallStatement
@@ -4290,6 +4332,192 @@ class RewriteEngine:
 
         given.visit(_Ports())
         return found
+
+    def _note_written_value(
+        self,
+        node: dict[str, Any],
+        given: cst.BaseExpression | None,
+        bindings: dict[str, str] | None = None,
+    ) -> None:
+        """Keep, of the `if_` or the `loop` drawn as `node`, the value its
+        call writes: its text, and whether it can be `None`, which is
+        nothing written. `given` None is no value: a port, or what may be one."""
+        kept = self.__dict__.setdefault("_written_values", {})
+        text = _expr_to_code(given).strip() if given is not None else "None"
+        text = (bindings or {}).get(text, text)
+        if text == "None":
+            kept.pop(id(node), None)
+            return
+        try:
+            value = ast.parse(text, mode="eval").body
+        except (SyntaxError, ValueError):
+            return
+        sure = isinstance(value, (*_NEVER_NONE, ast.Constant)) or (
+            isinstance(value, ast.UnaryOp) and isinstance(value.op, ast.Not)
+        )
+        kept[id(node)] = (node, text, not sure)
+
+    def _written_value(self, node: dict[str, Any]) -> tuple[str, bool] | None:
+        """The value written in the call of the `if_` or the `loop` drawn as
+        `node` (`_note_written_value`), and whether it can be `None`."""
+        kept = self.__dict__.get("_written_values", {}).get(id(node))
+        return (kept[1], kept[2]) if kept is not None and kept[0] is node else None
+
+    def _two_sources_notice(
+        self,
+        fn: cst.FunctionDef,
+        node: dict[str, Any],
+        kind: str,
+        edges: list[dict[str, Any]],
+    ) -> dict[str, Any] | None:
+        """What a run refuses of the `if_` or the `loop` (`kind`) drawn as
+        `node`: a value written in its call, and a connection beside it
+        (`graph.two_sources`). An error where every run comes to both lines; a
+        warning where the value may be `None`, which only a run can say."""
+        from wfpy._unread_blocks import TWO_SOURCES
+
+        written = self._written_value(node)
+        if written is None:
+            return None
+        name, port = str(node.get("id", "")), "cond" if kind == "if" else "iter"
+        beside = next(
+            (
+                edge
+                for edge in edges
+                if (edge.get("to") or {}).get("nodeId") == name
+                and (edge.get("to") or {}).get("port") == port
+            ),
+            None,
+        )
+        made_at, at = (
+            dict(part.get("location") or {}) for part in (node, beside or {})
+        )
+        lines = [place.get("line") for place in (made_at, at)]
+        if beside is None or not self._unread_reader().every_run_comes_to(self._line_of(fn), lines):
+            return None
+        producer = _drawn_end(beside.get("from") or {})
+        message = two_sources_message(kind, name, producer, made_at, at)
+        text, may_be_none = written
+        if may_be_none:
+            message += f" Only where {text} is None is nothing written."
+        return {
+            "severity": "warning" if may_be_none else "error",
+            "code": TWO_SOURCES,
+            "message": message,
+            "location": at,
+        }
+
+    def _no_source_notice(
+        self,
+        fn: cst.FunctionDef,
+        node: dict[str, Any],
+        kind: str,
+        edges: list[dict[str, Any]],
+    ) -> dict[str, Any] | None:
+        """What a run warns of the `if_()` or the `loop()` (`kind`) drawn as
+        `node` that nothing feeds (`graph.no_source_notice`). Said where the
+        source shows it: nothing of the body is left unread, and the body does
+        no more with the construct than enter its blocks and read its outputs."""
+        call = self._call_of(node)
+        name = str(node.get("id", ""))
+        if call is None or call[0].args or self.__dict__.get("_unread_blocks"):
+            return None
+        if any((edge.get("to") or {}).get("nodeId") == name for edge in edges):
+            return None
+        try:
+            body = _ast_parse(cst.Module([fn]).code)
+        except (SyntaxError, ValueError):
+            return None
+        plain = {
+            id(part.value)
+            for part in ast.walk(body)
+            if isinstance(part, ast.Attribute) and part.attr in ("then", "else_", "out", "item")
+        }
+        for part in ast.walk(body):
+            if isinstance(part, ast.With):
+                plain |= {id(item.context_expr) for item in part.items}
+        for part in ast.walk(body):
+            if isinstance(part, ast.Name) and part.id == name:
+                if isinstance(part.ctx, ast.Load) and id(part) not in plain:
+                    return None
+        notice: dict[str, Any] = {
+            "severity": "warning",
+            "code": "no_source",
+            "message": no_source_notice(kind, name),
+        }
+        if isinstance(node.get("location"), dict):
+            notice["location"] = dict(node["location"])
+        return notice
+
+    def _refuse_a_second_source(
+        self, from_expr: str, to_expr: str, workflow: str | None
+    ) -> None:
+        """Refuse a connection into an `if_` or a `loop` whose call has a value
+        written in it, in the run's words (`graph.two_sources`): the run would
+        refuse the file."""
+        from wfpy._unread_blocks import TWO_SOURCES
+
+        owner, word = _node_and_port(plain_end_text(to_expr))
+        if word not in ("cond", "iter"):
+            return
+        try:
+            drawn = self._drawn_nodes(workflow)
+        except RewriteError:
+            return  # a workflow the drawing does not find: nothing is known
+        node = next((n for n in drawn if n.get("id") == owner), None)
+        written = self._written_value(node) if node is not None else None
+        if node is None or written is None:
+            return
+        made_at = node.get("location")
+        raise RewriteError(
+            message=two_sources_message(
+                "if" if word == "cond" else "loop", owner, plain_end_text(from_expr), made_at
+            ),
+            diagnostic={
+                "code": TWO_SOURCES,
+                "details": {
+                    "source": from_expr,
+                    "target": to_expr,
+                    "written": written[0],
+                    "line": (made_at or {}).get("line"),
+                },
+            },
+        )
+
+    def _refuse_a_value_beside(
+        self, kind: str, name: str, value: cst.BaseExpression, workflow: str | None
+    ) -> None:
+        """Refuse a value written in the call of the `if_` or the `loop`
+        (`kind`) that has a `connect()` into it, as `_refuse_a_second_source`
+        refuses the `connect()`."""
+        from wfpy._unread_blocks import TWO_SOURCES
+
+        if _expr_to_code(value).strip() == "None":
+            return
+        try:
+            graph = self.export_workflow_graph(workflow=workflow, include_nested=False)
+        except RewriteError:
+            return
+        node: dict[str, Any] = next((n for n in graph["nodes"] if n.get("id") == name), {})
+        port = "cond" if kind == "if" else "iter"
+        for edge in graph["edges"]:
+            to, at = edge.get("to") or {}, edge.get("location")
+            # A port it is given (`if_(p.Out)`) is joined at its own line, and
+            # the value takes its place.
+            if (to.get("nodeId"), to.get("port")) != (name, port) or at == node.get("location"):
+                continue
+            producer = _drawn_end(edge.get("from") or {})
+            raise RewriteError(
+                message=two_sources_message(kind, name, producer, None, at),
+                diagnostic={
+                    "code": TWO_SOURCES,
+                    "details": {
+                        "source": producer,
+                        "target": f"{name}.{port}",
+                        "line": (at or {}).get("line"),
+                    },
+                },
+            )
 
     def _note_refused_given(
         self,
@@ -4677,6 +4905,7 @@ class RewriteEngine:
             given = _given_to_control(call) if control is not None else None
             if control is None or given is None:
                 return
+            self._note_written_value(node, given, bindings)
             if bindings and isinstance(given, cst.Name) and given.value in bindings:
                 try:
                     given = cst.parse_expression(bindings[given.value])
@@ -4695,14 +4924,17 @@ class RewriteEngine:
                 callee = self._resolve_expr_code(maker.func, bindings)
                 if self._call_makes_node(callee)[0] is not False:
                     if self._port_of_type(callee, port) is not False:
+                        self._note_written_value(node, None)
                         _joined(_read_end(given, bindings, names, unread), into, at)
                     return
             elif isinstance(of, cst.Name) and (key := held(of.value)) is not None:
                 ref = str(current.made[key].get("ref", ""))
                 if self._port_of_type(ref, port) is not False:
+                    self._note_written_value(node, None)
                     _joined((key, port, of.value), into, at)
                     return
             elif self._may_be_a_port(given, held, names):
+                self._note_written_value(node, None)
                 self._note_unread_ends([(given, _expr_to_code(given))], [into], names, at)
                 return
             self._note_refused_given(control, given, held, names, at, made)
@@ -7036,6 +7268,16 @@ class RewriteEngine:
                     unknown=unknown,
                 )
             )
+            if control_node and name not in unknown:
+                control_kind = str(declared_by_ref[ref][0]["control"])
+                alone = self._no_source_notice(fn, node, control_kind, edges)
+                if alone is not None:
+                    notices.append(alone)
+                twice = self._two_sources_notice(fn, node, control_kind, edges)
+                if twice is not None:
+                    notices.append(twice)
+                    if twice["severity"] == "error":
+                        refusals.setdefault(twice["message"], copy.deepcopy(twice))
             node["ports"] = ports
             if notices:
                 # A warning is no fault of the graph: the node is not
@@ -7765,6 +8007,7 @@ class RewriteEngine:
         self._refuse_unknown_end(to_expr, workflow, by_port=to_by_port)
         from_expr = self.port_as_written(from_expr, "out", workflow, shown=from_by_port)
         to_expr = self.port_as_written(to_expr, "in", workflow, shown=to_by_port)
+        self._refuse_a_second_source(from_expr, to_expr, workflow)
         joined_at = self.connection_written(fn, target_block, from_expr, to_expr)
         if joined_at is not None:
             raise RewriteError(
@@ -8191,6 +8434,12 @@ class RewriteEngine:
             if isinstance(maker.func, cst.Name):
                 self._refuse_variadic(maker.func.value, str(parameterName), entity)
         positional = self._refuse_unwritable_argument(made, entity, parameterName)
+        if made is not None and isinstance(made.value, cst.Call):
+            kind = self._control_kind(_expr_to_code(made.value.func))
+            if kind is not None and parameterName == _GIVEN_AS[kind]:
+                self._refuse_a_value_beside(kind, entity, value, workflow)
+                if made.value.args and made.value.args[0].keyword is None:
+                    positional = 0  # `if_(flag)`: its one argument
 
         class _UpdateParam(_WorkflowBodyTransformer):
             def __init__(self) -> None:
@@ -11298,7 +11547,7 @@ class RewriteEngine:
         would refuse the line."""
         from wfpy._project_index import declared_ports
         from wfpy._unread_blocks import NODE_NOT_PORT, NOT_ITERABLE
-        from wfpy.graph import given_node_message, not_iterable_message
+        from wfpy.graph import given_node_message, not_a_list_message
 
         call = "if_()" if kind == "if" else "loop()"
         expr = self.port_as_written(expr, "out", workflow)
@@ -11334,7 +11583,7 @@ class RewriteEngine:
                 return expr
             if value is not None and not hasattr(type(value), "__iter__"):
                 raise RewriteError(
-                    message=not_iterable_message("loop() is given", value),
+                    message=not_a_list_message(value),
                     diagnostic={"code": NOT_ITERABLE},
                 )
         return expr

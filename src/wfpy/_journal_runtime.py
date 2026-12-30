@@ -553,6 +553,33 @@ def entries_at_step(
     return _held_at(steps, step, entries)
 
 
+def step_before_sent(
+    run_dir: Path, upto: int, plan_path: tuple[str, ...], queue_id: str, waiting: int
+) -> int:
+    """The last step at or before *upto* of *run_dir*'s run whose run again
+    (`entries_at_step`) replays no firing that sent the first of the *waiting*
+    tokens on the queue *queue_id* of the plan at *plan_path*. 0, the run's
+    start, where no line of the journal says who sent it: what an `if_` or a
+    `loop` sends, or the workflow's own input."""
+    try:
+        entries, steps = load_journal(run_dir)[1], _steps_of(run_dir)
+    except (OSError, ValueError):
+        return 0
+    here = "/".join(plan_path)
+    sent: list[int] = []
+    for entry in entries:
+        beside = str(entry["actor"]).rpartition("/")[0] == here
+        for name, values in entry.get("produced") or []:
+            if name == f"{here}:{queue_id}" or (beside and name == queue_id):
+                sent.extend([int(entry["seq"])] * len(values))
+    if len(sent) < waiting:
+        return 0
+    seq = sent[-waiting]
+    sender = [entry for entry in entries if int(entry["seq"]) == seq]
+    # What a step holds, the next ones hold too.
+    return bisect.bisect_left(range(1, upto + 1), 1, key=lambda n: len(_held_at(steps, n, sender)))
+
+
 def continuation(run_dir: Path, entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """The firings of *entries* a continuation of *run_dir*'s run from its
     journal replays: every one whose line is whole (`load_journal`), at any

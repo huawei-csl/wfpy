@@ -726,7 +726,16 @@ Refused, here and in the wraps below, with the file as it was: an input port
 (`node_not_port`), and a list that is a number, `True`, `False` or the like
 (`not_iterable`). A file that has one of the last two has the same code and
 the run's own words on the construct, and its graph is `partial`: a run stops
-there. A port held by another name (`o = p.Out`, then `if_(o)`) runs, but is
+there. A value written in the call and a connection beside it are an error of
+the run too, code `two_sources`, on the construct and in the graph's `errors`;
+where the value may be `None`, which only a run can say (`if_(flag)`), it is a
+warning on the construct. `connect` and `checkConnection` into an `if_` or a
+`loop` with a value written, and `updateNodeParameter` of the value beside a
+`connect()`, are refused with that code; `if_()`, `if_(None)`, `loop()` and
+`loop(None)` have none. One that nothing feeds has a warning (`no_source`). An
+expression on a port (`if_(p.Out == "PASS")`) is a constant, as it is in a
+run: a condition on a token's value is a node's work. A port held by another
+name (`o = p.Out`, then `if_(o)`) runs, but is
 not drawn: the graph has a warning of code `end_not_read`.
 
 The condition and the list follow the rule of a connection: written where what
