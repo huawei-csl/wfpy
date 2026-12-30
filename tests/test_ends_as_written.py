@@ -857,6 +857,161 @@ def test_a_node_of_a_nested_workflow_is_held_to_its_keys(tmp_path: Path) -> None
         _run(path, Go="x")
 
 
+PORTS = """    class Ports:
+        In = Port[str](direction="in")
+        Out = Port[str](direction="out")
+"""
+GO = """    @action(consumes={"In": 1}, produces={"Out": 1})
+    def go(self, x): return x
+"""
+OLD = """    @action(consumes={"Old": 1}, produces={"Out": 1})
+    def old(self, x): return x
+"""
+MADE = """
+@workflow(inputs={"In": str}, outputs={"Out": str})
+def flow():
+    n = T()
+    connect("In", n.In)
+    connect(n.Out, "Out")
+"""
+BASED = "@task\nclass B:\n" + PORTS + OLD
+EXTRA = 'Port[str](direction="in")'
+
+#: Forms of a class with an action `old` for a port `Old`, and whether the
+#: drawing says that it can never fire: a run does wherever the drawing does.
+FORMS = {
+    "its own": (f"@task\nclass T:\n{PORTS}{GO}{OLD}", True),
+    "of a base": (f"{BASED}@task\nclass T(B):\n{PORTS}{GO}", True),
+    "of a mixin": (f"class B:\n{OLD}@task\nclass T(B):\n{PORTS}{GO}", True),
+    "of a base of a base": (f"{BASED}class C(B): pass\n@task\nclass T(C):\n{GO}", True),
+    "a base's, None in the class": (f"{BASED}@task\nclass T(B):\n    old = None\n{GO}", True),
+    "a base's, a method in the class": (
+        f"{BASED}@task\nclass T(B):\n    def old(self): ...\n{GO}",
+        True,
+    ),
+    "wfpy by another name": (
+        f"import wfpy as w\n@w.task\nclass T:\n{PORTS}{GO}{OLD.replace('@action', '@w.action')}",
+        True,
+    ),
+    "an action by another name": (
+        "from wfpy import action as act\n"
+        f"@task\nclass T:\n{PORTS}{GO}{OLD.replace('@action', '@act')}",
+        True,
+    ),
+    "a guard above it": (
+        "from wfpy import guard\n"
+        f"@task\nclass T:\n{PORTS}{GO}    @guard(lambda self, x: True)\n{OLD}",
+        True,
+    ),
+    "made good by an action of another name": (
+        f"from wfpy import action as act\n{BASED}@task\nclass T(B):\n"
+        + GO.replace("@action", "@act").replace("go", "old"),
+        False,
+    ),
+    "a port a decorator adds": (
+        f"def more(c):\n    c.Ports.Old = {EXTRA}\n    return c\n"
+        f"@task\n@more\nclass T:\n{PORTS}{GO}{OLD}",
+        False,
+    ),
+    "a port a base's decorator adds": (
+        f"def more(c):\n    c.Ports.Old = {EXTRA}\n    return c\n"
+        f"@more\nclass B:\n{PORTS}{OLD}@task\nclass T(B):\n{GO}",
+        False,
+    ),
+    "a port a base class adds": (
+        f"class B:\n    def __init_subclass__(cls): cls.Ports.Old = {EXTRA}\n"
+        f"@task\nclass T(B):\n{PORTS}{GO}{OLD}",
+        False,
+    ),
+    "a port a metaclass adds": (
+        "class M(type):\n    def __init__(cls, *a, **k):\n"
+        f"        cls.Ports.Old = {EXTRA}\n@task\nclass T(metaclass=M):\n{PORTS}{GO}{OLD}",
+        False,
+    ),
+    "a port a line below its base adds": (
+        f"class B:\n{PORTS}{OLD}B.Ports.Old = {EXTRA}\n@task\nclass T(B):\n{GO}",
+        False,
+    ),
+    "a port setattr adds": (
+        f"class B:\n{PORTS}{OLD}setattr(B.Ports, 'Old', {EXTRA})\n@task\nclass T(B):\n{GO}",
+        False,
+    ),
+    "a port a decorator of Ports adds": (
+        f"def more(c):\n    c.Old = {EXTRA}\n    return c\n"
+        f"@task\nclass T:\n    @more\n{PORTS}{GO}{OLD}",
+        False,
+    ),
+    "del below it": (f"@task\nclass T:\n{PORTS}{OLD}    del old\n{GO}", False),
+    "del of a base's": (f"{BASED}del B.old\n@task\nclass T(B):\n{GO}", False),
+    "None below it": (f"@task\nclass T:\n{PORTS}{OLD}    old = None\n{GO}", False),
+    "a base's, another's in its place": (
+        f"{BASED}class C:\n{GO}@task\nclass T(B):\n    old = C.go\n",
+        False,
+    ),
+    "under a decorator of the file": (
+        f"def bare(f): return f.__wrapped__ if 0 else (lambda s, x: x)\n"
+        f"@task\nclass T:\n{PORTS}{GO}    @bare\n{OLD}",
+        False,
+    ),
+    "in an if of the class": (
+        f"@task\nclass T:\n{PORTS}{GO}    if 0:\n" + textwrap.indent(OLD, "    "),
+        False,
+    ),
+    "a class in place of it": (
+        f"@task\nclass T:\n{PORTS}{GO}{OLD}\nclass _U:\n{PORTS}{GO}T = task(_U)\n",
+        False,
+    ),
+    "two classes of the name": (
+        "try:\n    import nope_nope\nexcept ImportError:\n    @task\n    class T:\n"
+        + textwrap.indent(PORTS + GO, "    ")
+        + "else:\n    @task\n    class T:\n"
+        + textwrap.indent(PORTS + GO + OLD, "    "),
+        False,
+    ),
+    "a base outside the project": (
+        f"from abc import ABC\n@task\nclass T(ABC):\n{PORTS}{GO}{OLD}",
+        False,
+    ),
+    "one of two bases": (
+        f"class B:\n{OLD}class C: ...\n@task\nclass T(C, B):\n{PORTS}{GO}",
+        False,
+    ),
+    "an action that is not wfpy's": (
+        "def action(**_): return lambda f: f\n"
+        f"@task\nclass T:\n{PORTS}{OLD}    def action(self, x) -> str: return x\n",
+        False,
+    ),
+    "keys by a name": (
+        f'KEYS = {{"Old": 1}}\n@task\nclass T:\n{PORTS}{GO}{OLD}'.replace('{"Old": 1},', "KEYS,"),
+        False,
+    ),
+}
+
+
+@pytest.mark.parametrize("form", FORMS)
+def test_a_drawing_says_of_a_key_only_what_a_run_says(tmp_path: Path, form: str) -> None:
+    """Of a class the source does not wholly tell, nothing."""
+    body, says = FORMS[form]
+    path = _file(tmp_path, body + MADE)
+    with warnings.catch_warnings(record=True) as warned:
+        warnings.simplefilter("always")
+        _runtime(path)
+    ran = {(str(w.message), w.lineno) for w in warned if "never fire" in str(w.message)}
+    drawn = {(message, line) for _s, message, line in _said_of_keys(_sidecar(path), "metadata")}
+    assert drawn == {(m, line) for _s, m, line in _said_of_keys(_static(path), "meta")}
+    assert drawn <= ran
+    assert bool(drawn) == says, ran
+
+
+def test_a_drawing_says_nothing_of_a_class_the_workflow_binds(tmp_path: Path) -> None:
+    """`T` of the workflow's own body hides the module's."""
+    inner = textwrap.indent(f"@task\nclass T:\n{PORTS}{GO}", "    ")
+    body = f"@task\nclass T:\n{PORTS}{GO}{OLD}{MADE}".replace(
+        "def flow():\n", f"def flow():\n{inner}"
+    )
+    assert "action_key" not in str(_sidecar(_file(tmp_path, body)))
+
+
 def test_a_drawing_says_nothing_of_keys_it_cannot_read(tmp_path: Path) -> None:
     """What only a run knows: keys or a port's name written by a name, an
     action that a second one of its name or another decorator takes away."""
@@ -874,16 +1029,6 @@ def test_a_drawing_says_nothing_of_keys_it_cannot_read(tmp_path: Path) -> None:
         assert old in wrong
         path = _file(tmp_path, above + wrong.replace(old, new, 1))
         assert "action_key" not in str(_sidecar(path)), new
-
-
-def test_a_drawing_says_the_keys_of_an_own_action_whatever_its_bases_have(tmp_path: Path) -> None:
-    wrong = _keys(consumes='{"Nope": 1}')
-    for above, bases in (
-        ("import not_installed\n", "not_installed.Base"),
-        ("class One: ...\nclass Two: ...\n", "One, Two"),
-    ):
-        text = above + wrong.replace("class Shown:", f"class Shown({bases}):")
-        assert "action_key" in str(_sidecar(_file(tmp_path, text))), bases
 
 
 def test_a_node_that_runs_no_action_is_not_held_to_its_keys(tmp_path: Path) -> None:

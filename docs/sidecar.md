@@ -287,9 +287,10 @@ An action of a node may name a port its class does not have. With such a key in
 nowhere. A run warns of either and goes on, and the node says the run's words as
 a warning, code `action_key`, at the action. The graph is not `partial` for it.
 Only a node is held to this: a class with `@task` may name ports that its
-subclasses declare. The graph says nothing where the source does not tell: keys or
-a port written by a name, or an action of a base that is in another package or is
-one of several.
+subclasses declare. The graph says nothing of a class the source does not wholly
+tell: one with a decorator that is not wfpy's, with a metaclass, with several
+bases or one from another package, or one that another line changes; and nothing
+of an action whose keys are written by a name.
 
 The codes of a graph's warnings: `port_without_direction`, `second_producer`,
 `duplicate_connection`, `name_withheld`, `block_not_read`, `type_not_read`,

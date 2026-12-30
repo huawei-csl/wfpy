@@ -183,60 +183,135 @@ def static_key_faults(
 ) -> list[tuple[str, str, int]]:
     """What `check_node` says of a node of class ``definition`` of the
     project, with the file and the line of the action, read from the source
-    alone, ``ports`` as `_project_index.declared_ports` reads them all. Of an
-    action the source does not tell (one of a base that is not followed, or
-    of two bases, one under another decorator, keys that are no literals)
-    nothing is said."""
+    alone, ``ports`` as `_project_index.declared_ports` reads them all.
+    Nothing is said of a class the source does not wholly tell: one that is
+    not certain (`_told_whole`), an action under a decorator that is not
+    wfpy's, keys that are no literals."""
+    from wfpy._agent_source import wfpy_name
     from wfpy._project_index import Definition
 
     rows = rows_declared(ports)
-    chain: list[tuple[str, ast.ClassDef]] = []
+    chain: list[tuple[Any, ast.ClassDef]] = []
     at = definition
     while True:
         node = index.definition_node(at)
         if not isinstance(node, ast.ClassDef) or len(chain) > 8:
+            return []
+        chain.append((at.file, node))
+        bases = [b for b in node.bases if not (isinstance(b, ast.Name) and b.id == "object")]
+        if not bases:
             break
-        chain.append((str(at.file), node))
-        # A class's own actions stand whatever its bases have.
-        if len(node.bases) != 1 or not isinstance(node.bases[0], ast.Name):
-            break
-        at = index.binding(at.file, node.bases[0].id)
+        base = bases[0]
+        if len(bases) != 1 or not isinstance(base, ast.Name):
+            return []
+        at = index.binding(at.file, base.id)
         if not isinstance(at, Definition):
-            break
-    if not chain:
-        return []
+            return []
     owner = chain[0][1]
     if not _runs_its_actions(kind, _facade(owner)):
         return []
+    # Each action a run finds, by its name: where it is written, and the
+    # keywords of its `@action`. A class's own takes the place of its base's.
     actions: dict[str, tuple[str, str, int, dict[str, Any]]] = {}
     for file, klass in reversed(chain):
         own: dict[str, tuple[str, str, int, dict[str, Any]]] = {}
         for stmt in klass.body:
             if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 own.pop(stmt.name, None)
-                by_word = {_word(decorator): decorator for decorator in stmt.decorator_list}
-                if "action" in by_word:
-                    # Under a decorator that is not wfpy's, what it is is not known.
-                    told = (
-                        _keywords(by_word["action"]) if set(by_word) <= {"action", "guard"} else {}
-                    )
-                    own[stmt.name] = (klass.name, file, by_word["action"].lineno, told)
-            elif isinstance(stmt, ast.Assign):
-                for target in stmt.targets:
-                    if isinstance(target, ast.Name):
-                        own.pop(target.id, None)
+                by_word = {wfpy_name(index.tree(file), d): d for d in stmt.decorator_list}
+                if not set(by_word) <= {"action", "guard"}:
+                    actions.pop(stmt.name, None)  # what it is is not known
+                elif "action" in by_word:
+                    line = stmt.decorator_list[0].lineno  # as a function's first line is
+                    given = _keywords(by_word["action"])
+                    own[stmt.name] = (klass.name, str(file), line, given)
+            else:
+                for name in _names_bound(stmt):
+                    own.pop(name, None)
+                    if not isinstance(getattr(stmt, "value", None), ast.Constant):
+                        actions.pop(name, None)  # it may be an action
         actions.update(own)
     found: list[tuple[str, str, int]] = []
-    for name, (written_in, file, line, given) in actions.items():
+    for name, (written_in, path, line, given) in actions.items():
         for keyword, side in (("consumes", "in"), ("produces", "out")):
             keys = _literal_keys(given.get(keyword))
             if keys is not None:
                 named = keys_by_name(keys, side, rows)
                 where = f"{owner.name}.{name}"
                 found.extend(
-                    (f, file, line) for f in key_faults(where, keyword, named, rows, written_in)
+                    (fault, path, line)
+                    for fault in key_faults(where, keyword, named, rows, written_in)
                 )
-    return found
+    # Looked at last: only of a class there is something to say of.
+    if found and all(_told_whole(index.tree(file), klass) for file, klass in chain):
+        return found
+    return []
+
+
+def _names_bound(stmt: ast.stmt) -> list[str]:
+    """The names a statement of a class body binds by itself."""
+    if isinstance(stmt, ast.ClassDef):
+        return [stmt.name]
+    targets: list[ast.expr] = []
+    if isinstance(stmt, ast.Assign):
+        targets = stmt.targets
+    elif isinstance(stmt, ast.AnnAssign) and stmt.value is not None:
+        targets = [stmt.target]
+    return [target.id for target in targets if isinstance(target, ast.Name)]
+
+
+#: The calls that may put a name in a class body, or in a class.
+_WRITERS = frozenset({"locals", "vars", "exec", "eval", "setattr", "delattr", "globals"})
+
+
+def _told_whole(tree: ast.Module, klass: ast.ClassDef) -> bool:
+    """Whether the source tells every port and action of class ``klass`` of
+    module ``tree``: the one its name is bound to, under decorators of wfpy's
+    alone, of no metaclass, its body made of definitions and of values given
+    to names, and not written to from outside."""
+    from wfpy._agent_source import module_bindings, wfpy_name
+
+    if klass.keywords or len(module_bindings(tree, klass.name)) != 1:
+        return False
+    if any(wfpy_name(tree, decorator) is None for decorator in klass.decorator_list):
+        return False
+    blocks = [klass, *(s for s in klass.body if isinstance(s, ast.ClassDef) and s.name == "Ports")]
+    if len(blocks) > 2 or any(block.decorator_list or block.keywords for block in blocks[1:]):
+        return False
+    for block in blocks:
+        for stmt in block.body:
+            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                if stmt.name == "__init_subclass__":
+                    return False
+                continue
+            if isinstance(stmt, (ast.ClassDef, ast.Pass)):
+                continue
+            if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Constant):
+                continue
+            plain = isinstance(stmt, (ast.Assign, ast.AnnAssign)) and all(
+                isinstance(target, ast.Name)
+                for target in (stmt.targets if isinstance(stmt, ast.Assign) else [stmt.target])
+            )
+            if not plain or any(
+                isinstance(part, ast.NamedExpr)
+                or (isinstance(part, ast.Name) and part.id in _WRITERS)
+                for part in ast.walk(stmt)
+            ):
+                return False
+    return not any(_writes_to(part, klass.name) for part in ast.walk(tree))
+
+
+def _writes_to(part: ast.AST, name: str) -> bool:
+    """Whether ``part`` changes class ``name`` from outside: `T.go = None`,
+    `T.Ports.X = ...`, `del T.go`, `setattr(T, ...)`."""
+    at: ast.AST | None = None
+    if isinstance(part, ast.Attribute) and isinstance(part.ctx, (ast.Store, ast.Del)):
+        at = part.value
+    elif isinstance(part, ast.Call) and _word(part) in ("setattr", "delattr") and part.args:
+        at = part.args[0]
+    while isinstance(at, ast.Attribute):
+        at = at.value
+    return isinstance(at, ast.Name) and at.id == name
 
 
 def _word(decorator: ast.expr) -> str:

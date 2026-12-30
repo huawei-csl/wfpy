@@ -6590,6 +6590,8 @@ class RewriteEngine:
                 notices.append(notice)
             # A repaired text may lack the line a port is declared on.
             whole = by_its_name and not self.faults and not index.faults
+            # A name the workflow binds itself is not the module's class.
+            whole = whole and ref.split("(")[0].split(".")[0].strip() not in the_workflows
             if whole and reads_every_port(index, self.file_path, ref):
                 # A key of an action that names no port of the class: a run
                 # warns of it in these words (`_action_keys.check_node`).

@@ -1506,7 +1506,8 @@ and Claude Code a turn as well.
   - A key of `produces` that names no output port of the node's class is warned
     of. The action still fires, as before.
   - The sidecar's graph, and the drawing of a file that does not import, say
-    both as a warning on the node (`action_key`).
+    both as a warning on the node (`action_key`), of a class the source wholly
+    tells.
   - `deleteEntityPort` and `renamePort` find the port an action's key names by
     the same rule.
 - `deleteEdge` takes the ends of a connection as `connect` does: by the ids of
