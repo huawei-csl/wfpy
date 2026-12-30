@@ -1095,11 +1095,11 @@ def test_a_model_is_told_the_type_of_a_port_that_takes_no_text(port: Any, told: 
 
 
 def test_a_model_is_told_what_its_reply_was_and_asked_again(tmp_path: Path, replies: Any) -> None:
-    replies.texts = ["about 42", '{"outputs": {"Out": "42"}}', '{"outputs": {"Out": 42}}']
+    replies.texts = ["about 42", '{"outputs": {"Out": [42]}}', '{"outputs": {"Out": 42}}']
     assert run(_of_an_agent("http", int), {"In": "x"}, out_dir=tmp_path) == {"Out": [42]}
     first, second = replies.asked[1:]
     assert 'Output port "Out" takes int, and your reply gave it the text "about 42".' in first
-    assert 'Output port "Out" takes int, and your reply gave it the text "42".' in second
+    assert 'Output port "Out" takes int, and your reply gave it a list.' in second
     assert '{"outputs": {"Out": 0}}' in first, "an example of the port's type"
 
 
@@ -1108,9 +1108,13 @@ def test_a_model_is_told_what_its_reply_was_and_asked_again(tmp_path: Path, repl
     [
         (int, "about 42", 'int, and the agent gave it the text "about 42"'),
         (int, '{"outputs": {"Out": true}}', "int, and the agent gave it True"),
-        (str, '{"outputs": {"Out": 42}}', "str, and the agent gave it 42"),
+        (int, '{"outputs": {"Out": 4.2}}', "int, and the agent gave it 4.2"),
+        (
+            list,
+            '{"outputs": {"Out": "one, two"}}',
+            'list, and the agent gave it the text "one, two"',
+        ),
         (list[str], '{"outputs": {"Out": {"a": 1}}}', "list[str], and the agent gave it a dict"),
-        (wfpy.File, '{"outputs": {"Out": 42}}', "File, and the agent gave it 42"),
     ],
 )
 def test_a_firing_fails_once_the_model_has_been_asked_twice_more(
@@ -1145,11 +1149,6 @@ def test_a_reply_may_leave_a_port_with_nothing(tmp_path: Path, replies: Any) -> 
     replies.texts = ['{"outputs": {"Out": 1, "Note": null}}']
     assert run(_of_an_agent("http", int, Note=int), {"In": "x"}, out_dir=tmp_path) == {"Out": [1]}
     assert len(replies.asked) == 1
-
-
-class Article:
-    def __init__(self, title: str) -> None:
-        self.title = title
 
 
 def test_a_mock_s_value_is_held_to_its_port_at_once(
@@ -1299,6 +1298,22 @@ def test_a_method_a_source_or_a_viewer_never_calls_is_warned_of(tmp_path: Path) 
         + '        Out = Port[File](direction="out")\n\n'
         + "    def action(self):\n        return File('other.yuv')\n\n\n"
         + "@viewer\nclass Show:\n    class Ports:\n"
+        # what a plain text gives, given inside JSON, and in a block of Markdown
+        (int, '{"outputs": {"Out": "42"}}', 42),
+        (int, '{"outputs": {"Out": 42.0}}', 42),
+        (int, "```\n42\n```", 42),
+        (float, '{"Out": "0.5"}', 0.5),
+        (bool, '{"Out": 1}', True),
+        (list, "```json\n[1, 2]\n```", [1, 2]),
+        (list, "The list:\n\n```json\n[1, 2]\n```\nThat is all.", [1, 2]),
+        (list, '{"Out": "[1, 2]"}', [1, 2]),
+        (dict, '```json\n{"a": 1}\n```', {"a": 1}),
+        (dict, '{"outputs": {"a": 1}}', {"a": 1}),
+        (typing.Literal["yes", "no"], '"yes"', "yes"),
+        (typing.Literal["1", "2"], '{"Out": 1}', "1"),
+        # what a text's port is given of another kind is its JSON
+        (str, '{"outputs": {"Out": 42}}', "42"),
+        (str, '{"outputs": {"Out": {"à": [1]}}}', '{"à": [1]}'),
         + '        In = Port[File](direction="in", ext=".md")\n\n'
         + "    def action(self, In):\n        print(In)\n",
         encoding="utf-8",
@@ -1311,6 +1326,39 @@ def test_a_method_a_source_or_a_viewer_never_calls_is_warned_of(tmp_path: Path) 
         "Show.action is never called: a @viewer runs no action. wfpy takes the tokens "
         "it is sent, and the IDE opens what they name; code to run on each token goes "
         "in a @task.",
+@pytest.mark.parametrize(
+    ("ext", "text", "holds"),
+    [
+        (".json", '{"a": 1}', {"a": 1}),
+        (".json", '{"a": "x"}', {"a": "x"}),
+        (".json", '{"a": [1]}', [1]),
+        (".json", '{"answer": "{\\"a\\": 1}"}', {"a": 1}),
+        (".json", '{"Out": 5}', 5),
+        (".json", '{"Out": true}', True),
+        (".md", '{"Out": 5}', 5),
+    ],
+)
+def test_a_file_holds_the_json_a_reply_gives_it(
+    tmp_path: Path, replies: Any, ext: str, text: str, holds: Any
+) -> None:
+    @agent(prompt="Write it.", transport="http")
+    class Writer:
+        class Ports:
+            In = Port[str](direction="in")
+            Out = Port[wfpy.File](direction="out", ext=ext)
+
+    @workflow(inputs={"In": str}, outputs={"Out": wfpy.File})
+    def flow() -> None:
+        w = Writer()
+        connect("In", w.In)
+        connect(w.Out, "Out")
+
+    replies.texts = [text]
+    (made,) = run(flow, {"In": "x"}, out_dir=tmp_path)["Out"]
+    assert json.loads(Path(str(made)).read_text()) == holds
+    assert len(replies.asked) == 1
+
+
     ]
 
 

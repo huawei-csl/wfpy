@@ -777,26 +777,52 @@ class ReplyNotOfPort(ValueError):
 
 
 def _held_to_types(outputs: dict[str, Any], output_ports: dict[str, Any]) -> dict[str, Any]:
-    """``outputs``, the values of a reply by port, each of its port's type
-    (`_port_types.takes`): a list, all that JSON has, is a tuple for a port of
-    one, and a value to write to a file is a text or JSON. A null sends
-    nothing on its port."""
+    """``outputs``, the values of a reply by port, each as its port takes it
+    (`_as_taken`); one that it takes in no way is `ReplyNotOfPort`. A null
+    sends nothing on its port."""
     held = dict(outputs)
     for name, value in outputs.items():
         desc = output_ports.get(name)
         if desc is None or value is None:
             continue
-        if _is_resource_type(desc.port_type):
-            if not isinstance(value, (str, dict, list, os.PathLike)):
-                raise ReplyNotOfPort(name, desc, value)
-            continue
-        form = form_of(desc)
-        if _port_types.takes(form, value):
-            continue
-        if not isinstance(value, list) or not _port_types.takes(form, tuple(value)):
+        held[name] = _as_taken(value, name, desc)
+        if held[name] is _NOT_READ:
             raise ReplyNotOfPort(name, desc, value)
-        held[name] = tuple(value)
     return held
+
+
+#: No value was read.
+_NOT_READ: Any = object()
+
+
+def _as_taken(value: Any, port: str, desc: Any) -> Any:
+    """``value``, of a reply's JSON, as the port takes it: itself; else what
+    JSON has no other word for (a list for a tuple, ``42.0`` for an int); else
+    its JSON for a port of texts or a file; else what its text is read as for
+    the port (``"42"`` for an int, as a reply of a plain ``42`` is).
+    `_NOT_READ` where it is none of them."""
+    a_file = _is_resource_type(desc.port_type)
+    if a_file and isinstance(value, (str, dict, list, os.PathLike)):
+        return value
+    form = form_of(desc)
+    if not a_file:
+        if _port_types.takes(form, value):
+            return value
+        if isinstance(value, list) and _port_types.takes(form, tuple(value)):
+            return tuple(value)
+        if isinstance(value, float) and value.is_integer() and _port_types.takes(form, int(value)):
+            return int(value)
+    if isinstance(value, str):
+        return _read_plain_text(value, port, desc)
+    if not isinstance(value, (bool, int, float, list, dict)):
+        return _NOT_READ  # a mock's, which is Python's
+    try:
+        text = json.dumps(value, ensure_ascii=False)
+    except (TypeError, ValueError):
+        return _NOT_READ
+    if a_file or _port_types.takes(form, text):
+        return text
+    return _NOT_READ if isinstance(value, (list, dict)) else _read_plain_text(text, port, desc)
 
 
 def _outputs_of_values(
@@ -810,14 +836,10 @@ def _outputs_of_values(
     )
 
 
-#: No value was read.
-_NOT_READ: Any = object()
-
-
 def _read_plain_text(text: str, port: str, desc: Any) -> Any:
-    """The value that ``text``, a whole reply that is no JSON object, gives a
-    port of a type that takes no text: read as a workflow's input of that type
-    is (`_validation_runtime.read_input_text`)."""
+    """The value that ``text``, which is no JSON object, gives a port of a
+    type that takes no text: read as a workflow's input of that type is
+    (`_validation_runtime.read_input_text`), a JSON string as what it holds."""
     from wfpy._validation_runtime import read_input_text
 
     text = text.strip()
@@ -826,6 +848,11 @@ def _read_plain_text(text: str, port: str, desc: Any) -> Any:
     form = form_of(desc)
     if _port_types.takes(form, ""):
         return _NOT_READ  # a text's port: the reply as it is
+    if text.startswith('"'):
+        try:
+            text = str(json.loads(text)).strip()
+        except ValueError:
+            pass
     if _port_types.takes(form, text):
         return text  # one of the texts of a `Literal`
     try:
@@ -835,12 +862,31 @@ def _read_plain_text(text: str, port: str, desc: Any) -> Any:
     return value if value is None or _port_types.takes(form, value) else _NOT_READ
 
 
+#: A block of a Markdown text; its closing fence may have been taken off
+#: (`_normalize_agent_response_text`).
+_RE_FENCED = re.compile(r"^[ \t]*```[^\n`]*\n(.*?)(?:^[ \t]*```|\Z)", re.DOTALL | re.MULTILINE)
+
+
+def _unfenced(text: str) -> str:
+    """What the one fenced block of ``text`` holds; ``text`` where it has none,
+    or several."""
+    blocks = _RE_FENCED.findall(text)
+    return str(blocks[0]) if len(blocks) == 1 else text
+
+
 def _value_of_object(parsed: dict[str, Any], text: str, desc: Any) -> Any:
     """What a reply that is a JSON object naming no port gives the agent's one
     port: its one value, or the object, or the text of it, the first of them
-    that the port takes."""
+    that the port takes. For a ``.json`` file it is the file, but where its one
+    value is a file's whole JSON itself."""
     inner = next(iter(parsed.values())) if len(parsed) == 1 else parsed
     if _is_resource_type(desc.port_type):
+        if str(desc.ext or "").strip().lower() != ".json" or isinstance(inner, (dict, list)):
+            return inner
+        try:
+            json.loads(inner)
+        except (TypeError, ValueError):
+            return parsed
         return inner
     form = form_of(desc)
     return next(
@@ -981,7 +1027,7 @@ def _parse_agent_outputs(
     content_text = "" if normalized is None else str(normalized)
 
     if single and not content_text.lstrip().startswith("{"):
-        value = _read_plain_text(content_text, single, output_ports[single])
+        value = _read_plain_text(_unfenced(content_text), single, output_ports[single])
         if value is not _NOT_READ:
             return {single: value}
     try:
@@ -998,7 +1044,14 @@ def _parse_agent_outputs(
 
     outputs_val = parsed.get("outputs")
     if isinstance(outputs_val, dict):
-        out = _validate_agent_output_keys(outputs_val, output_ports, required_ports=required_ports)
+        named = any(name_in(key, output_ports) in declared_set for key in outputs_val)
+        if single and len(outputs_val) == 1 and not named:
+            text = json.dumps(outputs_val, ensure_ascii=False)
+            out = {single: _value_of_object(outputs_val, text, output_ports[single])}
+        else:
+            out = _validate_agent_output_keys(
+                outputs_val, output_ports, required_ports=required_ports
+            )
     elif single:
         if single in parsed:
             out = {single: parsed[single]}
