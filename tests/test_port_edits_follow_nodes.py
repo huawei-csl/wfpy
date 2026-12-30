@@ -1438,8 +1438,14 @@ SIZED = {
 }
 
 
-@pytest.mark.parametrize("op", ["renamePort", "deleteEntityPort"])
-@pytest.mark.parametrize("form", SIZED)
+@pytest.mark.parametrize(
+    ("form", "op"),
+    [
+        *((form, "renamePort") for form in SIZED),
+        # Not refused at the first word: the file is read again after the edit.
+        *((form, "deleteEntityPort") for form in ("items of a list", "words computed")),
+    ],
+)
 def test_the_work_of_an_edit_grows_with_the_body(tmp_path: Path, form: str, op: str) -> None:
     """Twice the nodes are twice the work, and not four times: a reading of the
     whole body for each word made a rename of 300 nodes take 29 seconds."""
