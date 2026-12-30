@@ -242,12 +242,16 @@ def test_a_token_for_the_files_a_data_file_lists_is_in_the_lines(
     line = f'token_env = "{variable}"\n'
     assert (line in found["table"]["lines"]) is (variable == "HF_TOKEN")
     if variable == "MINE":
+        path = json.dumps(str(project.engine))
         assert found["tokenTable"]["lines"] == (
             '[models.small]\nmodel = "small"\nengine = "tones"\n' + line
-        )
+            + f"[engines.tones]\npath = {path}\n"
+        )  # fmt: skip
         project.user.write_text(found["tokenTable"]["lines"])
     table = _writes(project, found)
-    assert table.token_env == variable and not project.hosts
+    host = connectors.HostTable(name="default")
+    assert table.token_env == variable and token_held_back(table, host) is None
+    assert not project.hosts
 
 
 def test_what_a_person_reads_of_a_listed_model(

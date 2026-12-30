@@ -15,7 +15,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from wfpy import _engines, connectors
+from wfpy import _engines, _secret_pairs, connectors
 from wfpy._engines import Engine
 from wfpy._hub_models import HubQuestionRefused
 
@@ -308,7 +308,12 @@ def _lines(
         }
     }
     if token_env and not paired:
-        said["tokenTable"] = hub._token_table(name, token_env, host, which)
+        said["tokenTable"] = own = hub._token_table(name, token_env, host, which)
+        # Whose code the engine is, where the project holds it.
+        users = connectors._users_file(workspace, None, None)
+        for turn in _secret_pairs._holder_turns(users, engine):
+            for kind, its_name, line in turn.lines:
+                own["lines"] += f"[{kind}.{its_name}]\n{line}\n"
     return said
 
 
