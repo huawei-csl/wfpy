@@ -30,7 +30,7 @@ import pytest
 
 import test_generation_diffusers as diffusers_tests
 from test_engine_door import _engine
-from test_engine_pull import NET, PART, Project
+from test_engine_pull import NET, PART, Project, _data
 from test_engine_pull import project as project
 from test_generation_diffusers import _child_env, _project, _publish
 from test_listed_files import new_server as new_server
@@ -201,6 +201,43 @@ def test_a_model_of_the_driver_loads_it_where_it_is_asked_and_nowhere_else(
     assert _loads(tmp_path, source, "models", "list", "--check") == {"host": 2}
     inspect = ["models", "inspect", "org/vega", "--json"]
     assert _loads(tmp_path, source, *inspect) == {"worker": 1, "download": 1}
+
+
+def test_a_token_held_back_loads_the_driver_in_wfpy_alone(tmp_path: Path, stub_python: str) -> None:
+    """A project names a variable of the person's for a model of the hub
+    (`wfpy._secret_pairs`): wfpy sees by itself that the cache has nothing of
+    it, or its index alone, and starts no host to refuse it."""
+    _publish(tmp_path, "org/vega")
+    source = _project(tmp_path, stub_python, '[models.m]\nmodel = "org/vega"\ntoken_env = "MINE"\n')
+    Path(source).write_text(FLOW.replace("MODEL", "m").replace("EXT", ".png"))
+    for argv in (
+        ["models", "needed", source],
+        ["models", "list", "--check"],
+        ["models", "pull", "m"],
+        [*_run_argv(source, tmp_path / "out"), "--allow-model-download"],
+    ):
+        assert _loads(tmp_path, source, *argv, status=1) == {"wfpy": 1}, argv
+    index = tmp_path / "hf" / "hub" / "models--org--vega" / "snapshots" / "abc" / "model_index.json"
+    index.parent.mkdir(parents=True)
+    index.write_text("{}")
+    assert _loads(tmp_path, source, "models", "pull", "m", status=1) == {"wfpy": 1}
+
+
+def test_a_token_held_back_of_listed_files_loads_the_driver_in_no_process(
+    tmp_path: Path, project: Project
+) -> None:
+    data = _data(project.server, f'token_origin = "{project.server.url()}"', "[table.token_env]")
+    _engine(project.engine, data=data)
+    project.tables('token_env = "MINE"')
+    source = str(project.folder / "flow.py")
+    for argv in (
+        ["models", "needed", source],
+        ["models", "list", "--check"],
+        ["models", "pull", "hum"],
+        ["run", source, "-i", "Text=a hum", "--out-dir", "out", "--allow-model-download"],
+    ):
+        assert _loads(tmp_path, source, *argv, status=1) == {}, argv
+    assert project.server.ranges_asked("/net") == []
 
 
 def test_the_drivers_names_of_the_host_are_the_hosts_own() -> None:
@@ -395,6 +432,51 @@ def test_a_download_of_listed_files_answers_why_too(tmp_path: Path) -> None:
     assert answer["message"].startswith(f"wfpy's file {copy / '_listed_files.py'} is not there.\n")
 
 
+def test_a_store_that_does_not_load_stops_only_the_models_that_need_it(
+    tmp_path: Path, project: Project, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A host and each process of its models load the store of listed files as
+    they start, before a second thread: a model whose engine lists no file
+    runs where it does not load, and the others are told why."""
+    python = _shut_in(tmp_path, Path(host_program.__file__).parent, sys.executable)
+    _engine(project.folder / "engines" / "plain")
+    project.tables("", "[engines.plain]", 'path = "engines/plain"', "[models.m]",
+                   'engine = "plain"', "[hosts.default]", f'python = "{python}"')  # fmt: skip
+    project.place()
+    flow = project.folder / "plain.py"
+    flow.write_text(FLOW.replace("MODEL", "m").replace("EXT", ".wav"))
+
+    def told(*argv: str) -> tuple[int, str]:
+        proc = project.start(*argv)
+        out, err = proc.communicate(timeout=120)
+        return proc.returncode, out + err
+
+    assert told(*_run_argv(str(flow), tmp_path / "plain"))[0] == 0
+    assert len(_made(tmp_path / "plain", ".wav")) == 1
+    alone = tmp_path / "alone"
+    why = f"wfpy's file {alone / '_listed_files.py'} is not there."
+    fix = "If this model host is shut in (a container, bwrap), let it see wfpy's whole folder, "
+    fix += f"{alone}, not _model_host.py alone. Otherwise, install wfpy again."
+    status, said = told("models", "pull", "hum")
+    assert status == 1 and f"Error: {why}\n  {fix}\n" in said
+    out = tmp_path / "out"
+    status, said = told("run", "flow.py", "-i", "Text=a low hum", "--out-dir", str(out))
+    assert status == 1 and f"Error: hum: {why}\n  {fix}\n" in said
+    [record] = out.glob("*/run.wf-run.json")
+    error = json.loads(record.read_text())["error"]
+    assert (error["code"], error["case"]) == ("engine-missing", "wfpy-file")
+    assert (error["reason"], error["fix"]) == (why, fix)
+    # Said anew to each that asks: one error of many threads would keep what
+    # each of them held.
+    monkeypatch.setattr(host_program, "LISTED_FILES", str(alone / "_listed_files.py"))
+    ours, seen = host_program._ListedFiles(), []
+    for asks in (lambda: ours.store, ours.partials, lambda: ours.of("tones", "small", {})):
+        with pytest.raises(host_program.HostError, match="is not there") as refused:
+            asks()
+        seen.append(refused.value)
+    assert len({id(each) for each in seen}) == 3 and ours.said() == {}
+
+
 def test_wfpy_asks_the_host_where_the_driver_does_not_load_in_its_own_process(
     monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]
 ) -> None:
@@ -442,7 +524,7 @@ def test_a_host_writes_no_file_into_wfpys_folder(tmp_path: Path, stub_python: st
 
 @pytest.mark.parametrize(
     ("file", "loads"),
-    [("engines/diffusers/driver.py", "_driver"), ("_listed_files.py", "_listed_files")],
+    [("engines/diffusers/driver.py", "_driver()"), ("_listed_files.py", "_ListedFiles().store")],
 )
 def test_the_code_that_runs_is_the_files(tmp_path: Path, file: str, loads: str) -> None:
     """An edit of the same size, within the same second as the last load: the
@@ -454,7 +536,7 @@ def test_the_code_that_runs_is_the_files(tmp_path: Path, file: str, loads: str) 
         "spec = importlib.util.spec_from_file_location('h', sys.argv[1])\n"
         "host = sys.modules['h'] = importlib.util.module_from_spec(spec)\n"
         "exec(compile(open(sys.argv[1]).read(), sys.argv[1], 'exec'), vars(host))\n"
-        "print(getattr(host, sys.argv[2])().__doc__[:3])\n"
+        "print(eval(sys.argv[2], vars(host)).__doc__[:3])\n"
     )
 
     def loaded() -> str:

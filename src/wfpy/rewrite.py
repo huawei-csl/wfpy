@@ -1074,6 +1074,13 @@ def _value_given(at: cst.CSTNode, name: str) -> cst.BaseExpression | None:
     return None
 
 
+def _one_of(value: cst.BaseExpression | None) -> list[cst.BaseExpression | None]:
+    """The expressions `value` gives one of: `a` and `b` of `a if c else b`."""
+    if isinstance(value, cst.IfExp):
+        return [*_one_of(value.body), *_one_of(value.orelse)]
+    return [value]
+
+
 def _end_text(end: cst.BaseExpression) -> str:
     """The text of the end `end`, `x.P` for either way to write one."""
     port = None if isinstance(end, cst.Attribute) else _port_of(end)
@@ -2729,6 +2736,20 @@ class _Makings:
     told: dict[str, tuple[str, cst.CSTNode]] = dataclasses.field(default_factory=dict)
     #: No line is found that makes the node.
     nowhere: bool = False
+
+
+class _PortNotRead(NamedTuple):
+    """What an edit warns of for the port of a new line, as it is read before
+    the edit (`RewriteEngine._port_not_read`)."""
+
+    read: _Makings
+    node: str
+    port: str
+    #: The end as the line says it.
+    written: str
+    #: The port was given by the word a diagram shows.
+    shown: bool
+    did: str
 
 
 def _comment_run(lines: Sequence[cst.EmptyLine]) -> list[cst.EmptyLine]:
@@ -5208,15 +5229,17 @@ class RewriteEngine:
                 bound = bound or any(one in names for names in given)
                 if all(names.get(one, False) is False for names in given):
                     continue
-                value = _value_given(at, one)
-                if isinstance(value, cst.Name):
-                    if value.value not in order:
-                        others[value.value] = at
-                        order.append(value.value)
-                elif isinstance(value, cst.Call):
-                    makings += [(ref, at) for ref in self._types_made(fn, value, within)]
-                else:
-                    makings.append((None, at))
+                for value in _one_of(_value_given(at, one)):
+                    if value is not None and reading.gives(value) is False:
+                        continue
+                    if isinstance(value, cst.Name):
+                        if value.value not in order:
+                            others[value.value] = at
+                            order.append(value.value)
+                    elif isinstance(value, cst.Call):
+                        makings += [(ref, at) for ref in self._types_made(fn, value, within)]
+                    else:
+                        makings.append((None, at))
             if not bound and one in others:
                 makings.append((None, others[one]))  # a parameter, or a name of the module
         return makings
@@ -5303,18 +5326,31 @@ class RewriteEngine:
 
     def _port_not_read(
         self, workflow: str | None, given: str, side: str, written: str, shown: bool, did: str
-    ) -> dict[str, Any] | None:
-        """The warning of the port `given` of a new line, that it is written
+    ) -> list[_PortNotRead]:
+        """What to warn of for the port `given` of a new line, that is written
         as `written` though the class of its node is not read, or two makings
-        of the node write it otherwise (`_words_by_makings`); None where the
-        line is right. A port not `shown` is the caller's own Python: it is
-        said for a class that is found and has no such port as far as the
-        source tells."""
+        of the node write it otherwise (`_words_by_makings`); nothing where
+        the line is right. A port not `shown` is the caller's own Python: it
+        is said for a class that is found and has no such port as far as the
+        source tells. Read before the edit, and said after it
+        (`_warn_not_read`)."""
         node, port = _node_and_port(given)
         if not node:
-            return None  # a port of the workflow itself, or an expression
+            return []  # a port of the workflow itself, or an expression
         fn, _body = self._get_workflow_body(workflow)
         read = self._words_by_makings(fn, node, port, side, shown)
+        if not (read.told or read.unread or (shown and (read.unmade or read.nowhere))):
+            return []
+        return [_PortNotRead(read, node, port, written, shown, did)]
+
+    def _warn_not_read(self, not_read: Iterable[_PortNotRead]) -> None:
+        """Say what `_port_not_read` found, once the edit is made: a line of
+        the message is one of the file as the edit leaves it."""
+        self.warnings += [self._said_not_read(*one) for one in not_read]
+
+    def _said_not_read(
+        self, read: _Makings, node: str, port: str, written: str, shown: bool, did: str
+    ) -> dict[str, Any]:
         line_says = (
             f"The line says '{written}'. If the class writes that port with another word, "
             "the line fails or connects another port: use that word."
@@ -5336,15 +5372,13 @@ class RewriteEngine:
             places = [*read.unmade, *read.unread.values()]
             at = f" ({self._at_lines(places)})" if places else ""
             message = f"but wfpy cannot read how '{node}' is made{at}. {line_says}"
-        elif read.unread:
+        else:
             places = list(read.unread.values())
             classes = " and ".join(f"'{ref}'" for ref in read.unread)
             message = (
                 f"but wfpy cannot read every port of '{node}', made by {classes} "
                 f"({self._at_lines(places)}). {line_says}"
             )
-        else:
-            return None
         line = min((found for at in places if (found := self._line_of(at))), default=None)
         return {
             "code": "port_not_read",
@@ -5353,14 +5387,14 @@ class RewriteEngine:
             **({"line": line} if line else {}),
         }
 
-    def _out_of(self, expr: str, workflow: str | None, did: str) -> str:
+    def _out_of(
+        self, expr: str, workflow: str | None, did: str
+    ) -> tuple[str, list[_PortNotRead]]:
         """`expr`, what a new `if_`, `loop` or wrap reads, as the source writes
-        it where it is a port (`port_as_written`), warned of where that is not
-        read (`_port_not_read`): an editor gives it as an expression alone."""
+        it where it is a port (`port_as_written`), and what to warn of where
+        that is not read: an editor gives it as an expression alone."""
         written = self.port_as_written(expr, "out", workflow)
-        said = self._port_not_read(workflow, expr, "out", written, True, did)
-        self.warnings.extend([said] if said is not None else [])
-        return written
+        return written, self._port_not_read(workflow, expr, "out", written, True, did)
 
     def _at_lines(self, places: list[cst.CSTNode]) -> str:
         """`line 3`, or `lines 3, 5 and 8`."""
@@ -7883,8 +7917,8 @@ class RewriteEngine:
         from_expr = self.port_as_written(source, "out", workflow, shown=from_by_port)
         to_expr = self.port_as_written(target, "in", workflow, shown=to_by_port)
         not_read = [
-            self._port_not_read(workflow, source, "out", from_expr, from_by_port, "Connected"),
-            self._port_not_read(workflow, target, "in", to_expr, to_by_port, "Connected"),
+            *self._port_not_read(workflow, source, "out", from_expr, from_by_port, "Connected"),
+            *self._port_not_read(workflow, target, "in", to_expr, to_by_port, "Connected"),
         ]
         joined_at = self.connection_written(fn, target_block, from_expr, to_expr)
         if joined_at is not None:
@@ -7918,7 +7952,7 @@ class RewriteEngine:
             # A file that says `wfpy.connect`, or connects nothing yet.
             self._set_module(self._ensure_import(self.module, "wfpy", ["connect"], plain=True))
         self._warn_in_doubt(workflow, stmt, ends, "Connected")
-        self.warnings += [warning for warning in not_read if warning is not None]
+        self._warn_not_read(not_read)
 
     def connection_written(
         self,
@@ -11913,7 +11947,7 @@ class RewriteEngine:
         scope_branch: str | None = None,
     ) -> None:
         self._ensure_identifier(name)
-        condition_expr = self._out_of(condition_expr, workflow, "Added")
+        condition_expr, not_read = self._out_of(condition_expr, workflow, "Added")
         fn, body = self._get_workflow_body(workflow)
         target_block = self._find_scope_block(body, scope_control, scope_branch)
         target_body = list(target_block.body)
@@ -11949,6 +11983,7 @@ class RewriteEngine:
         new_block = target_block.with_changes(body=new_stmt_body)
         self._update_scope_body(fn, scope_control, scope_branch, new_block)
         self._import_control(control)
+        self._warn_not_read(not_read)
         self._warn_in_doubt(workflow, stmt, [condition], "Added")
 
     def create_loop(
@@ -11961,7 +11996,7 @@ class RewriteEngine:
         scope_branch: str | None = None,
     ) -> None:
         self._ensure_identifier(name)
-        iterable_expr = self._out_of(iterable_expr, workflow, "Added")
+        iterable_expr, not_read = self._out_of(iterable_expr, workflow, "Added")
         fn, body = self._get_workflow_body(workflow)
         target_block = self._find_scope_block(body, scope_control, scope_branch)
         target_body = list(target_block.body)
@@ -11987,6 +12022,7 @@ class RewriteEngine:
         new_block = target_block.with_changes(body=new_stmt_body)
         self._update_scope_body(fn, scope_control, scope_branch, new_block)
         self._import_control(control)
+        self._warn_not_read(not_read)
         self._warn_in_doubt(workflow, stmt, [iterable], "Added")
 
     def wrap_in_if(self, *, workflow: str | None = None, node_names: list[str], condition_expr: str) -> None:
@@ -12070,7 +12106,7 @@ class RewriteEngine:
     def _wrap_in_control(self, kind: str, workflow: str | None, node_names: list[str], expr: str) -> None:
         if not node_names:
             raise RewriteError(message="node_names is required")
-        expr = self._out_of(expr, workflow, "Wrapped")
+        expr, not_read = self._out_of(expr, workflow, "Wrapped")
         fn, body = self._get_workflow_body(workflow)
         for name in node_names:
             self._refuse_no_node(fn, str(name), workflow)
@@ -12157,6 +12193,7 @@ class RewriteEngine:
                 self._set_module(module)
                 continue
             self._import_control(callee)
+            self._warn_not_read(not_read)
             self._warn_in_doubt(workflow, assign, [value], "Wrapped")
             return
         assert refused is not None

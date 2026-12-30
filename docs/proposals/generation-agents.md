@@ -1211,7 +1211,7 @@ that wfpy does not see (see Each model in a process of its own).
 | request (wfpy to host) | what the host does | reply |
 | --- | --- | --- |
 | `{"op": "hello", "protocol": 1, "host": ..., "device": ..., "maxConcurrent": ..., "threads": ..., "memoryMb": ..., "headroomMb": ..., "cancelGraceS": ...}` | checks the protocol version and records the device, the number of slots, PyTorch's CPU threads, the memory budget (see The pool in the host) and wfpy's grace after a cancel, half of which a model's process that does not stop at a cancel is given before the host kills it (see Each model in a process of its own) | `python`, `pid`, `protocol`, `executable` |
-| `{"op": "load", "key": ..., "engine": ..., "name": ..., "model": ..., "revision": ..., "variant": ..., "dtype": ..., "dtypeParts": {...}, "kind": "image"\|"video", "offload": ..., "vaeTiling": ..., "download": ..., "tokenEnv": ..., "loras": [{"name", "model", "revision", "weightName", "download", "tokenEnv"}], "residency": "auto"\|"firing"\|"run", "firing": ..., "forms": ["image-to-video"], "task": ...}` | loads the model (`task`, what the agent asks of its class, one of `HUB_TASKS`, not in the key: a class that does not do it is refused before any weight, `_check_class`; with `forms` naming `image-to-video`, an agent that gives a video model a reference, refuses `unsupported-pipeline` before any weight is read where the rule refuses it, from the folder's configs; `forms` is not in the key), unless the key is already loaded, under the key's load lock; the event `loading` when its load starts, or when it joins another request's load of the key that has started, and `waiting` for `room` (`holders` `same-model-load`) while that other load waits for room, so that wfpy's `load_timeout_s` counts a load's own time only; makes room by releasing idle models as its `residency` allows, or waits for room (`waiting`, `for` `room`, then `loading` again), or refuses with `no-memory` (see Residency); keeps the model for the generation of the same `firing`, 30 s at most; downloads it first when it is not in the cache and `download` is true (see Downloads); `name` is the table's, for messages; an engine of a folder is named by an object (`name`, `folder`, `contract`, `version`, `python`, `packages`, `answers`, `defaults`, `extensions`, `writesSound`, `takes`, `files`), and its request has `table` (its table's values in force) and `asks` (what each agent of the run asks: `agent`, `inputs`, `options`) in place of the keys from `revision` to `vaeTiling`, of `forms` and of `task`, and `tokenOrigin`, the one server its `tokenEnv` is for, where it lists files; then makes sure the file of each of `loras` is there, downloading it where its `download` allows (a load of a model that is loaded goes through the lock only for a LoRA that is not) | `loadMs` (0 if it was already loaded; the load's own time, a release made for its room in it, as before a process a model: not its wait for room, an empty process's end for it included, not its process's start, not the reading of the other processes for its room, and not the download of its files, which the run's `downloaded` line says), `engine`; from the diffusers engine, `pipeline` (its class), `weightsMb`, `device`, `dtype`, `dtypeParts`, `offload`, `packages` (torch's and diffusers' versions) and `notes`; `madeRoom` (for each model released for it: `name`, `weightsMb`, `callMb`, `idleS`, `residency`, `memoryNow`, what PyTorch in that model's process, which stays, holds once it is released), `endedEmpty` (for each empty model process ended for its room: `name`, `heldMb`, `idleS`, `pid`, `device`), `leftOut` (for each model process left out of the reading of the device for its room, having not answered within its bound: `name`, `pid`, `boundS`), `roomWaitMs` (its wait for room, an empty process's end for it included), and `reload` (`why`, `agoS`) for a model loaded again; for a load that loaded, `pid` (the model's process) and `startMs` when that process was started for it; from the diffusers engine on CUDA, `contextMb` and `contextFrom` (`nvml`, `setting` or `assumed`): the CUDA context of the model's process (on `mps`, 0 and `mps`: a Mac's process makes none) |
+| `{"op": "load", "key": ..., "engine": ..., "name": ..., "model": ..., "revision": ..., "variant": ..., "dtype": ..., "dtypeParts": {...}, "kind": "image"\|"video", "offload": ..., "vaeTiling": ..., "download": ..., "tokenEnv": ..., "loras": [{"name", "model", "revision", "weightName", "download", "tokenEnv"}], "residency": "auto"\|"firing"\|"run", "firing": ..., "forms": ["image-to-video"], "task": ...}` | loads the model (`task`, what the agent asks of its class, one of `HUB_TASKS`, not in the key: a class that does not do it is refused before any weight, `_check_class`; with `forms` naming `image-to-video`, an agent that gives a video model a reference, refuses `unsupported-pipeline` before any weight is read where the rule refuses it, from the folder's configs; `forms` is not in the key), unless the key is already loaded, under the key's load lock; the event `loading` when its load starts, or when it joins another request's load of the key that has started, and `waiting` for `room` (`holders` `same-model-load`) while that other load waits for room, so that wfpy's `load_timeout_s` counts a load's own time only; makes room by releasing idle models as its `residency` allows, or waits for room (`waiting`, `for` `room`, then `loading` again), or refuses with `no-memory` (see Residency); keeps the model for the generation of the same `firing`, 30 s at most; downloads it first when it is not in the cache and `download` is true (see Downloads); `name` is the table's, for messages; an engine of a folder is named by an object (`name`, `folder`, `contract`, `version`, `python`, `packages`, `answers`, `defaults`, `extensions`, `writesSound`, `takes`, `files`), and its request has `table` (its table's values in force) and `asks` (what each agent of the run asks: `agent`, `inputs`, `options`) in place of the keys from `revision` to `vaeTiling`, of `forms` and of `task`, and `tokenOrigin`, the one server its `tokenEnv` is for, where it lists files; then makes sure the file of each of `loras` is there, downloading it where its `download` allows (a load of a model that is loaded goes through the lock only for a LoRA that is not) | `loadMs` (0 if it was already loaded; the load's own time, a release made for its room in it, as before a process a model: not its wait for room, an empty process's end for it included, not its process's start, not the reading of the other processes for its room, and not the download of its files, which the run's `downloaded` line says), `engine`; from the diffusers engine, `pipeline` (its class), `weightsMb`, `device`, `dtype`, `dtypeParts`, `offload`, `packages` (torch's and diffusers' versions) and `notes`; `linksIn` (an engine of a folder: the temporary folder the links to the model's files are in, where no other place took them), `madeRoom` (for each model released for it: `name`, `weightsMb`, `callMb`, `idleS`, `residency`, `memoryNow`, what PyTorch in that model's process, which stays, holds once it is released), `endedEmpty` (for each empty model process ended for its room: `name`, `heldMb`, `idleS`, `pid`, `device`), `leftOut` (for each model process left out of the reading of the device for its room, having not answered within its bound: `name`, `pid`, `boundS`), `roomWaitMs` (its wait for room, an empty process's end for it included), and `reload` (`why`, `agoS`) for a model loaded again; for a load that loaded, `pid` (the model's process) and `startMs` when that process was started for it; from the diffusers engine on CUDA, `contextMb` and `contextFrom` (`nvml`, `setting` or `assumed`): the CUDA context of the model's process (on `mps`, 0 and `mps`: a Mac's process makes none) |
 | `{"op": "estimate", "models": [<load request>...]}` | loads nothing: for each model, its weights as the load's check estimates them (from its files, without a download), its largest generation and its load's time if it has run in this host, and whether the set fits the room (see Residency) | `models` (`key`, `name`, `offload`, `residency`, `loaded`, `weightsMb`, `callMb`, `loadMs`, and `why` where the weights are not known), `contextMb` (on CUDA, the context each model's process holds, counted in `needMb`), `capacityMb` (the room, less the weights of the host's models that the request does not name: another run's), `capacity` (the room in words), `needMb`, `fits` (`null` when not known), `device` (`null` for an engine that reads none, as the fake one), `maxConcurrent` |
 | `{"op": "generate", "key": ..., "label": ..., "prompt": ..., "negativePrompt": ..., "options": {...}, "inputs": {role: path}, "outputs": [{"port": ..., "path": ..., "ext": ..., "seed": ...}], "parameters": {...}, "loras": [{"name", "model", "revision", "weightName", "weight"}], "firing": ...}` | waits for the model's lock and a slot on the device, and, without its `firing`'s token, behind a load that waits for its model's room; loads each of `loras` the model does not hold yet into it, and turns them on at their weights for this call only (see LoRAs); generates every output (in one batch with a generator per seed, where the engine can; a video with one call for each output, the step events counted across them, and a cancel taken at the end of a step or between two outputs); writes each file; puts `parameters` into a PNG | `outputs` (port, path, width, height, frames, and for a video `fps`, `seed`, `framesMade` (the frames the pipeline made; `frames` is the file's, a GIF's read back), `fileFps` (a GIF's rate when its frame time does not give `fps`), `fpsFrom` (`agent`, `call`, `family` or `wfpy`) and `ms` (the port's own call and write)), for a video `vaeTiling` (whether its VAE tiled), `framesAsked` when the frames made are not `options.frames`, and `framesRule` where a rule holds for every count, and `notes`, `waitMs`, `inferenceMs` (the call, without the first load of a LoRA, which `adaptersLoaded` gives), `steps`; with `loras`, `loras` (name, weight) and `adaptersLoaded` (name, `loadMs`, `weightsMb`) for each it loaded; `pipeline`, `negativePromptUnused` (`pipeline`, `guidance`) when the call was given a negative prompt and ran without classifier-free guidance, and, on CUDA, `peakMb` from the diffusers engine: the model's weights on the device and what this generation allocated over what was allocated before it, in the model's own process, for a model without an offload; and `overBudget` when the generation took the host past `memory_mb` or `headroom_mb` (`setting`, `limitMb`, `overMb`, `peakMb` held, `allocatedMb`, `othersMb` (what the host's other model processes held, counted against `memory_mb`), `freeMb` for the headroom, `device`, `message`); `releasedAfter` (`name`, `weightsMb`, `idleS`, `residency`, and `callMb` and `memoryNow` where the engine gives them) for a model released after its firing (`residency = "firing"`) |
 | `{"op": "cancel", "target": <id>}` | marks request `target`; a generation stops at the end of its current step, a download at once, and a load before its download or the library's load | `ok` at once; request `target` ends with the error `cancelled` |
@@ -1241,7 +1241,13 @@ are those of `docs/model-downloads.md`, the contract an IDE reads, and A
 download's progress below. A download of the files an engine lists has
 `saving`, `waiting` and `bytesToCheck` too, and a check of files placed there
 by hand, which a load and a `pull` make whatever `download` says, sends the
-same events with `checkOnly`. `bytes` is what the repository's files hold on
+same events with `checkOnly`, and where the cache cannot be written with
+`notesIn`, the folder of the person's own that has the notes, or with `notKept`
+where none takes them. What a check found and could keep nowhere is in
+`unwritten`, of the `pull`'s reply
+and of a later `pull` of the same wfpy: each file's path, with its hash, size,
+times and inode. The host and its processes tell it one another by the same
+field. `bytes` is what the repository's files hold on
 disk: the hub's Xet downloader (`hf_xet` 1.8.2, measured with
 huggingface_hub 2.8.0) keeps a file in memory and writes it whole at its
 end, its partial file open at 0 bytes until then, so the figure stays low
@@ -1267,6 +1273,10 @@ of a folder has a `start` to run in it (the worker); and `building`, when the
 engine begins the load itself in that process. The first `loading` is the
 host's answer to the request. One that joins another request's load of the same
 model carries `joined`, true, and has no `building`.
+
+A `pull` that asks an engine's own look sends the files it named in `looked`
+events before its reply, each with a part of them, `restsOn`: names of 5,000 files
+have no room in one line. The reply has their number, `files`.
 
 wfpy publishes them on the run's event stream as agent events
 (`agent.generation.step` and so on), a load's `waiting` for room included
@@ -1298,6 +1308,7 @@ Beside the two, each only where it says something:
 | `where` | the line of an engine's own code that failed (engines.md), `{"file": "engine.py", "line": 12, "function": "load"}`, for whoever writes the engine. `file` is its path in the engine's folder, and a file Python cannot read has no `function`. The message does not repeat it |
 | `engineCode` | the code an engine gave that is none of the codes below, for whoever writes the engine: `code` is `failed` then. The message does not repeat it; the run's record has it (`error.engineCode`), and `wfpy run --verbose` and `wfpy engines check` say it. A model of an `estimate`'s reply has it beside its `why` |
 | `parts` | the message in fields: `reason`, `fix` and `detail`, and of an `engine-missing` its `case`, `packages`, `python` and `command`, of a download `page`, or `address` and `file`. The message is made of the same pieces (`_model_host.InParts`), and an error of a model's process or of a download passes them on. A message that has no parts is all reason. A run's record and events have them (`docs/model-downloads.md`, "A failed generation, in fields") |
+| `looked` | `true`: an engine's own look said it at a load, that the model is not here or what it refuses. wfpy then removes its note that the model is here (engines.md, "The note") |
 | `ended` | `true`, beside `cancelled`: the request did not stop by itself, so its model's process was ended. wfpy says so in place of "at the end of a step" |
 
 **A person reads the reason first.** An IDE shows the first 65 characters or so
@@ -1507,6 +1518,16 @@ inode of `/proc/self/ns/pid`) in `WFPY_MODEL_HOST_PID_NS`, and the host
 watches wfpy's pid only when its own namespace is the same, or when neither
 side has one. Otherwise it says once on its stderr that it does not watch it,
 and ends with its parent or the end of its stdin.
+
+wfpy gives the host the names of the folders its processes may make for links
+to the files an engine lists, where neither the cache nor the person's own
+folder takes them, in `WFPY_MODEL_HOST_LINKS` (separated as `PATH` is, one name
+of 16 random hex digits in each folder for temporary files): a worker makes the
+first that can be made, with rights for this person alone. The host removes it
+as it ends, once its workers have ended, on every path of its own end above.
+wfpy removes it too, once the host's group has ended (`ModelHost._finish`), for
+a host that was killed: it chose the name, so it need not ask or search. A
+folder stays only where wfpy and the host are both killed outright.
 
 The host is started in its own session (`start_new_session=True`), so the
 Ctrl-C that a terminal sends to wfpy does not reach the host in the middle of a
@@ -2250,7 +2271,7 @@ host = "default"
 | `host` | `default` | the `[hosts.*]` table it runs on |
 | `residency` | the host's | `auto`, `firing` or `run`, over the host's (see Residency) |
 | `download` | `false` | whether this machine allows a run to download it; read from the user's file only (see Downloads) |
-| `token_env` | none | the variable that holds a Hugging Face token, for a model that needs one; in a workspace's file, the hub's own (`HF_TOKEN`) only (see Trust and safety) |
+| `token_env` | none | the variable that holds a Hugging Face token, for a model that needs one; in a workspace's file, the hub's own (`HF_TOKEN`) only, for the hub, through a host that the file did not change (see Trust and safety) |
 | `endpoint`, `api`, `api_key_env` | none, `openai`, none | for `engine = "http"`: the server's base URL, its dialect, and the variable that holds its key (see The HTTP media transport) |
 
 A table of `engine = "http"` takes `engine`, `model`, `endpoint`, `api` and
@@ -2304,9 +2325,10 @@ weights are counted at each part's dtype (the load, the estimate, and
 force and the parts the pipeline takes one for.
 
 A host's `python` and `env` are trusted as a connector's `command` and `env`
-are: a project checked out with a `.wfpy/connectors.toml` names an executable
-that wfpy runs, with that environment, and its tables override the user's key
-by key. A `python` that is a bare name is looked up on the `PATH`. One that is
+are, but that a host the project gives either carries no secret (see Trust and
+safety): a project checked out with a `.wfpy/connectors.toml` names an
+executable that wfpy runs, with that environment, and its tables override the
+user's key by key. A `python` that is a bare name is looked up on the `PATH`. One that is
 a relative path (it has a slash) is the project's, resolved against the folder
 that holds `.wfpy`; the user's file has no such folder and refuses one. An
 interpreter that cannot be started fails the firing with a message that names
@@ -3308,30 +3330,83 @@ line that installs it.
   process that downloads has them too. The host passes `token=False` unless
   the model's table names `token_env`. A token found on the machine is never
   used by default.
-- **A project names the hub's own variable, for the hub's own address, and
-  no other** (`_generation_runtime.token_fault`). It is the rule of the
-  `http-media` transport, whose provider's own key goes to the provider's own
-  address and needs no table. For a model or a LoRA of the hub:
-  - `token_env = "HF_TOKEN"` (or `HUGGING_FACE_HUB_TOKEN`, the older name the
-    hub's library reads) counts in a workspace's file, for
-    `https://huggingface.co`;
-  - any other variable counts only where the user's own file names it: a
-    project could name any variable of the person's;
-  - another address (`HF_ENDPOINT` in a host's `env`) gets a token only where
-    the user's own file gives that host the same address. `HF_ENDPOINT` of the
-    shell wfpy runs in is the person's already. `wfpy models inspect
-    --token-env` is held to this too;
-  - where both files name a variable, the user's is the one sent.
+- **A secret goes only where the person paired it, and only through a host
+  the project did not change.** One rule on what the settings files say, for
+  every token and key that wfpy sends by them, in one function that each sender
+  asks before any request (`_secret_pairs.held_back`): a value of the person's
+  environment is sent only as a pair, a variable and a destination, that is
+  wfpy's own or the person's.
+  - *wfpy's own pairs*, which a project's file may name: the hub's variables
+    (`HF_TOKEN`, and `HUGGING_FACE_HUB_TOKEN`, the older name its library
+    reads) with the hub; a provider's variable with that provider's address.
+  - *The person's pairs*: the variable their own file names in the table of
+    that model or LoRA, with the destination their file and their shell give
+    it, the project's file not read. For a model of the hub that is the hub's
+    address on the host their table names (`HF_ENDPOINT`), for a server's model
+    the table's `endpoint`, for files an engine lists the engine's server
+    (engines.md, Trust and safety).
+  - *A project's file changes neither half*: with another variable or another
+    `endpoint`, nothing is sent.
+  - *The host is part of the pair.* It is the one the person's own file gives
+    the table, and `default` where that file says none, or where only the
+    project has the table. A LoRA has no host. One that the person's file has
+    goes by the host of the model it is loaded into. Where their file has not
+    that model, it goes by the one host of all their own models, so that a
+    mirror's token does not go to the hub with a new model of the project's; a
+    person whose models have two is asked, since the project would choose
+    between them. The hub's own variable goes by `default` too. A LoRA that only
+    the project has goes by `default` alone. A `--host` on the command line is
+    the person's word.
+  - *A host carries a secret only as the person's own settings make it.* A
+    project's file that gives it another `python`, or sets any variable of its
+    `env`, changed it, unless the person's own file sets that variable to the
+    same value (`UsersFile.changed`). What is compared is the whole table and no
+    list of variables.
 
-  The user's own file counts outside the project only, as for `download =
-  true`. Where a token may not go, wfpy asks the hub nothing and downloads
-  nothing, whatever allows the download, and says the lines for the user's own
-  file. A model that is in the cache already runs. The `token_env` of a model
-  whose files an engine lists is the user's file's alone to give (engines.md,
-  Trust and safety). What this does not hold: a project still names its hosts'
-  interpreter and the rest of their environment (a proxy and its certificate,
-  the hub's own test server), which a run uses as it does the project's code. A
-  project not trusted is not run.
+  Where both files name a variable, the person's is the one sent. Their own
+  file counts outside the folder that holds the project's `.wfpy`: a home
+  folder that is a git repository makes nothing of theirs the project's (their
+  `download = true` is refused there, by the rule below). So a folder used as the
+  home folder is the person's, with everything in it. Where it is a project's
+  own checkout (`docker run -e HOME=/work`) with no `.wfpy`, the
+  `.config/wfpy/connectors.toml` that the project brings is their file, and says
+  where their secrets go: from wfpy's side the two homes look alike. Such a
+  project writes that home's settings of git and pip too, so a project's folder
+  must not be made the home folder. A file that their
+  `XDG_CONFIG_HOME` names inside some other repository is theirs still: a
+  project cannot set that variable for wfpy. Where a secret may not go, wfpy
+  asks the server nothing and downloads nothing, whatever allows the download,
+  and says what to do: lines for the person's own file, enough as they are, or,
+  for a changed host, which keys to take out of the project's file, by name, with
+  the lines that keep them in the person's own, a place in them for each value. It
+  starts no host for it, but where the cache holds something of the model: a
+  host then looks, and is given no secret, so that a model that is here already
+  runs. A changed host runs whatever needs no secret, and nothing of a host is
+  judged before it is about to carry one (an `HF_ENDPOINT` of the person's that
+  is no address is said then). No text says the value of a variable of the
+  shell or of a project's `env`, but the address a secret would have gone to,
+  without its user name and password.
+
+  Why the pair, and not the variable or the address alone: the first rules held
+  one half each, and a review sent a made-up secret through the other half
+  three times (a proxy in a host's `env`, an `endpoint` with a variable of the
+  project's choosing, the hub's own address put back over the person's mirror).
+  Why any variable: the rule then had a list of those that turn a connection,
+  and a second review got past it with three that the C library reads at each
+  look-up of a name (`LOCALDOMAIN`, `RES_OPTIONS`, `HOSTALIASES`), and with
+  another host of the person's own, whose proxy was another.
+- **A project's code is not shut in.** The rule above is on what wfpy sends by
+  the settings files. A project's workflow file, its engines' folders, and the
+  `python` and the `env` of its `[hosts.*]` tables are the project's code. A
+  conversing agent's `endpoint=`, in the workflow, gets the key of its provider.
+  They run with the person's whole environment, at every command that starts a
+  host (`run`, `models pull`, `needed`, `list --check`, `inspect`, `search`,
+  `engines check`), and could read a secret and send it themselves. A project's
+  `env` acts on a process that is sent no secret too: where the person's own
+  proxy has a password in its address, one that turns the look-up of names has
+  `wfpy models search` give that password to a server of the project's. Version
+  1.5.0 has no sandbox for them. A project not trusted is not run, nor asked
+  about.
 - **No download unless allowed** (see Downloads), and a workspace's file
   cannot allow one, nor a user's file inside the project: the run's project
   root (the first folder up with a `pyproject.toml`, a `.git` or a `.wfpy`
@@ -3438,37 +3513,34 @@ class is made, and the transport's `kinds` in the sidecar's feature lists
   this transport are dropped (`_http_media_client._QUIET`), and the
   firing's own lines say what happened.
 - **Where a key goes.** The table's keys merge from the user's file and the
-  workspace's key by key, as every table's do, and the file that set
-  `endpoint` and the one that set `api_key_env` are kept. **A key that the
-  user's file names goes only to an endpoint that the user's file names**
-  (`_http_media_runtime.key_fault`):
+  workspace's key by key, as every table's do. **A key goes only where the
+  user's file names both the variable and the endpoint in that table, or where
+  the two are the provider's own** (`_http_media_runtime.key_held_back`, the one
+  rule of Trust and safety):
 
   | `api_key_env` set by | endpoint in force set by | the key |
   | --- | --- | --- |
   | the user's file | the user's file | sent |
-  | the user's file | the workspace's file | not sent |
-  | the user's file | the agent's `endpoint=` | not sent |
-  | the workspace's file | the workspace's file | sent |
-  | the workspace's file | the user's file | sent |
-  | the workspace's file | the agent's `endpoint=` | sent |
-  | either | the provider's default (`provider="openai"`, no endpoint set) | sent: the endpoint is wfpy's own |
+  | the user's file | the workspace's file, or the agent's `endpoint=` | not sent, unless the user's table gives the same one |
+  | the user's file | the provider's default (`provider="openai"`, no endpoint set) | not sent, unless the variable is the provider's own: the workflow chose the provider |
+  | the workspace's file | any of them | not sent, unless it names the provider's own variable for the provider's own address |
 
-  Not sent means no request at all: the firing fails before any request,
-  with one sentence that names the two files (or the file and the workflow
-  run) and says what to write, and for an endpoint the workspace's file
-  sets `wfpy models list --check` says `no-key` with the same sentence.
+  Not sent means no request at all: the firing fails before any request, and
+  says who asked for the key, where it would have gone, and the lines for the
+  user's own file; `wfpy models list --check` says `no-key` with the same
+  sentence, and has those lines in `fix`.
   `--check` reads the tables only: it cannot see an agent's `endpoint=`, so
   for a table with no endpoint it says "not checked: the table names no
   endpoint", and for a table with the user's endpoint it checks that one,
-  with the key; only the firing refuses `endpoint=`. This guards a user's table, with the user's key, silently pointed
-  at another server by a project that sets only its endpoint. It does not
-  guard against a project that names both: a workspace that wants a key at
-  its own endpoint names `api_key_env` itself, and a project is trusted as
-  its own code is, which can read the environment anyway, as for a table's
-  `token_env`. The agent's `endpoint=` counts as the project's, as the
-  workspace's file does, so the last row sends the key the project named. A
-  user's file inside the project is the project's to write, and the rule
-  guards nothing there.
+  with the key; only the firing refuses `endpoint=`. The first rule sent a key
+  the workspace's file named to an endpoint it named too, on the ground that a
+  project's code can read the environment anyway. That is reversed: `wfpy
+  models list --check` runs none of a project's workflows, and sent any
+  variable of the person's to any server, `AWS_SECRET_ACCESS_KEY` in the
+  review's proof, for two lines of a data file. The agent's `endpoint=` counts
+  as the project's, as the workspace's file does. A user's file inside the
+  folder that holds the project's `.wfpy` is the project's to write, and pairs
+  nothing.
 - **The start line** says where the request goes, the model, the dialect and
   the key's variable: `endpoint=http://127.0.0.1:8080/v1 ([models.vega]),
   model=segmind/Segmind-Vega, api=openai, key from WF_DEMO_MEDIA_KEY`.
@@ -4807,7 +4879,7 @@ the download parts, which need the network.
 | The NVML reading of a process's CUDA context (`nvmlDeviceGetComputeRunningProcesses_v3`, by ctypes) and the words of CUDA's out-of-memory error the engine reads are held by no drift check: the stand-ins answer neither, and a driver that changes them falls back to the assumed context, or to the error's own words | a check of the real driver's answers beside the drift check |
 | A partial file can be left by a download blocked in the kernel for more than `STOPPED_WAIT_S` (a slow or network file system), which opens a file after the host has read its files; on macOS, by the window of the next row; and on a system that is neither Linux nor macOS, by every download killed, since no process's open files are read there | removing the partial files by their name from the hub's folder, which needs the hub's naming kept in step |
 | On macOS, a host killed outright between its stop of a download and its kill leaves the download stopped. The window is the host's wait for the stop to take hold and its read of the download's files: about 1 ms for a download that sleeps (median 1.08 ms, largest 1.41 ms over 40 stops, measured in review on the emulation of macOS on Linux), and up to `STOPPED_WAIT_S` (0.5 s) more for a download in the kernel, which a stop takes hold of only as it leaves the kernel: at the end of a file, the emulation measured 0.21 s and 0.50 s (whether macOS's stop waits so is not probed). It is reached only when something outside wfpy kills the host: alone, or after wfpy, since a host whose wfpy is gone ends its downloads (in the emulation, at the end of a file, a kill of wfpy and then of the host 0.1 s later left the download stopped 5 times of 5; the two kills back to back, 0 times of 5). wfpy's own kills end the host's whole group, and its end of the group stops, reads and removes as the host does, while wfpy lives. What is left: the stopped download and its memory (the Xet downloader holds the file in memory), until the user logs out, and its partial file only if the stop came while a file was still being written; at the end of a file, where the window is widest, the partial file has already been renamed whole (three reproductions in review held none); a later pull is not blocked, since the hub gives each download a partial file of its own | the download in a process group of its own inside the host's session, which the kernel sends SIGHUP and SIGCONT when the host, the session's leader, dies, so that it runs its watch and ends; not done here, since it changes which group wfpy ends when it ends a host |
-| Where the home folder is itself the checkout and the project has no `.wfpy`, the user's connectors file is a file of the project, and its `download = true` counts | nothing wfpy can see: such a project is trusted as the user |
+| Where the home folder is itself the project's checkout and the project has no `.wfpy`, the user's connectors file is a file of the project, and what it says of where a secret goes counts (its `download = true` only for a run from a subfolder that is a project of its own) | nothing wfpy can see: such a project is trusted as the user |
 | A host is not shared across processes: a `wfpy run` child or a second terminal loads its own copy | a host reached over a socket, which is the wfpy 2.0 service direction |
 | No ControlNet, VAE swap, IP-Adapter or textual inversion; the `control` role is only a name | weight options in the key and in the options |
 | A LoRA is loaded into images only (no video LoRA, refused on a video agent by the decorator and by the host), is not fused into the model (each call pays the adapter's cost), takes one weight for the whole model (no weight per block or per part), and is not taken by `http-media` | `fuse_lora` for an agent that runs alone on its model; a weight per part in `set_adapters`'s dict form |
@@ -4845,7 +4917,7 @@ the download parts, which need the network.
 | OpenAI makes at most 10 images a request: an agent with more output ports on `api = "openai"` is refused by the server | one request for each 10 ports |
 | An edit sends one reference image; OpenAI takes up to 16 | several image inputs of the role `reference` |
 | Some spellings of the key are not replaced in what a firing says: base64, a server's own truncation of it, HTML escaping, double percent-encoding, a change of case | each spelling a server is seen to use |
-| The key rule guards a project that changes only the endpoint, not a hostile project: a workspace that sets only `model` spends the user's key on a model of its choice at the user's endpoint; the project's code choosing `provider="openai"` sends the key the user's table names to OpenAI's own address; a workspace can name the variable of the key itself | a project's settings that the user approves |
+| The key rule says where a key goes, not what is asked with it: a workspace that sets only `model` spends the user's key on a model of its choice at the user's endpoint. It holds what wfpy sends: a project's own code reads the environment it runs in | a project's settings that the user approves; a sandbox |
 | A failed fetch of a reply's URL is not retried: a connection the server closed just as the GET reused it loses a picture that was paid for (seen in 1 run of 9 of one case) | a fetch sent again on a connection closed before any reply |
 | A cancelled request may still be finished, and billed, by its server | nothing on the client's side |
 | ComfyUI is not a transport | a ComfyUI dialect, whose routes carry "No compatibility guarantee across releases" |

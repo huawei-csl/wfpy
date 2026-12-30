@@ -10,6 +10,7 @@ reply says so.
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 from typing import Any
 
@@ -204,6 +205,11 @@ READ = {
     "classes-that-write-it-alike": (
         "    if YES:\n        x = Make()\n    else:\n        x = Alike()\n"
     ),
+    "one-or-the-other": "    x = Make() if YES else Alike()\n",
+    "one-of-three": "    x = Make() if YES else (Alike() if NO else Make())\n",
+    "one-or-the-other-in-a-tuple": "    x, z = Make() if YES else Alike(), Take()\n",
+    "one-or-another-name": "    first = Make()\n    x = first if YES else Alike()\n",
+    "a-node-or-nothing": "    x = None if NO else Make()\n",
 }
 
 #: A node `x` whose class the source does not say in a way that is read: the
@@ -258,6 +264,11 @@ NOT_READ = {
         "        x, z = [*made, Take()]\n",
         "line {5}",
     ),
+    "one-or-one-that-is-not-read": (
+        "    z = Take()\n    x = Make() if YES else same(Unlike())\n",
+        "line {2}",
+    ),
+    "one-that-is-not-read-or-one": ("    x = same(Unlike()) if NO else Make()\n", "line {1}"),
     "with-as": ("    with nullcontext(Make()) as x:\n        pass\n", "line {1}"),
     "capture": ("    match Make():\n        case x:\n            pass\n", "line {1}"),
     "an-item": ("    made = [Make()]\n    x = made[0]\n", "line {2}"),
@@ -546,6 +557,17 @@ def test_two_classes_a_helper_makes_are_said_to_need_a_line_each(file: Path) -> 
     ]
 
 
+def test_one_or_the_other_class_is_said_with_both_words(file: Path) -> None:
+    text = HEAD + "    x = Make() if YES else Unlike()\n"
+    file.write_text(text, encoding="utf-8")
+    line = len(text.splitlines())
+    assert _said(_ask(file, "connect", **PORTS["port"])) == [
+        f"Connected, but 'X' is 'x.A' for Make (line {line}) and 'x.Z' for Unlike (line {line}), "
+        "and the line says 'x.X'. Make each node on a line of its own. Put one connection below "
+        "each of those lines instead, with its own word."
+    ]
+
+
 def test_a_node_a_function_of_the_body_makes_is_not_read(file: Path) -> None:
     body = "    x = None\n\n    def make():\n        nonlocal x\n        x = Make()\n\n    make()\n"
     file.write_text(HEAD + body, encoding="utf-8")
@@ -684,10 +706,52 @@ def test_a_construct_of_a_port_that_is_not_read_is_said(file: Path, op: str) -> 
     file.write_text(text, encoding="utf-8")
     reply = _ask(file, op, **CONTROLS[op])
     did = "Added" if op.startswith("create") else "Wrapped"
-    line = len(text.splitlines())
+    after = file.read_text(encoding="utf-8")
+    line = after.splitlines().index("    x, z = both()") + 1
     assert reply.status == "ok", reply.message
     assert _said(reply) == [f"{did}, but wfpy cannot read how 'x' is made (line {line}). " + USE]
-    assert "(x.X)\n" in file.read_text(encoding="utf-8")
+    assert "(x.X)\n" in after
+
+
+#: The head of a file that imports none of the names an edit adds, and the
+#: lines that make `x`, by what they are.
+HEADS = {
+    "its-own-import": ("import copy\n", "import copy\n\nimport wfpy\n"),
+    "a-docstring": ("import copy\n", '"""A file.\n\nOf mine."""\n\nimport copy\n\nimport wfpy\n'),
+    "many-lines": (
+        "from wfpy import Port, action, task, workflow\n",
+        "import wfpy\nfrom wfpy import (\n    Port,  # a port\n    action,\n"
+        "    task,\n    workflow,\n)\n",
+    ),
+}
+MADE_AT = {
+    "two-branches": "    if YES:\n        x = Make()\n    else:\n        x = Unlike()\n",
+    "an-item": "    made = [Make()]\n    x = made[0]\n",
+    "a-computed-word": "    for _ in range(1):\n        x = Computed()\n",
+}
+
+
+@pytest.mark.parametrize("op", ["connect", *CONTROLS])
+@pytest.mark.parametrize("made", MADE_AT)
+@pytest.mark.parametrize("head", HEADS)
+def test_a_line_that_is_said_is_one_of_the_file_as_the_edit_leaves_it(
+    file: Path, head: str, made: str, op: str
+) -> None:
+    """The edit adds an import above it, or moves a node from above it."""
+    text = HEAD.replace("action, connect, task", "action, task").replace(
+        "connect(", "wfpy.connect("
+    )
+    text = text.replace(*HEADS[head]) + MADE_AT[made] + "    last = Take()\n"
+    file.write_text(text, encoding="utf-8")
+    reply = _ask(file, op, **(PORTS["port"] if op == "connect" else CONTROLS[op]))
+    assert reply.status == "ok", reply.message
+    lines = file.read_text(encoding="utf-8").splitlines()
+    assert lines != text.splitlines()
+    warned = [w for w in reply.diagnostic["warnings"] if w["code"] == "port_not_read"]
+    assert len(warned) == 1
+    said = [int(n) for n in re.findall(r"line (\d+)", warned[0]["message"])]
+    makes = [n for n, line in enumerate(lines, 1) if re.match(r" +x = ", line)]
+    assert (said, warned[0]["line"]) == (makes, makes[0])
 
 
 def test_a_node_that_is_drawn_is_not_doubted(file: Path) -> None:

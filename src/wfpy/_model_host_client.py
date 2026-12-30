@@ -84,6 +84,7 @@ import logging
 import os
 import re
 import select
+import shutil
 import signal
 import subprocess
 import sys
@@ -186,7 +187,8 @@ class ModelHostError(RuntimeError):
     not have, a mistake for whoever writes the engine, which the message
     leaves out (`code_said`). ``parts``: the fields the host made of the
     pieces of its message (`_model_host.InParts`), which a firing's failure
-    says in ``failure`` (`_failure_fields`)."""
+    says in ``failure`` (`_failure_fields`). ``looked``: its engine's own look
+    said it at a load, that the model is not here or what it refuses."""
 
     def __init__(
         self,
@@ -198,6 +200,7 @@ class ModelHostError(RuntimeError):
         released: bool = False,
         engine_code: str | None = None,
         parts: dict[str, Any] | None = None,
+        looked: bool = False,
     ) -> None:
         super().__init__(message)
         self.code = code
@@ -206,6 +209,7 @@ class ModelHostError(RuntimeError):
         self.released = released
         self.engine_code = engine_code
         self.parts = parts or {}
+        self.looked = looked
 
     def code_said(self) -> str:
         return engine_code_said(self.engine_code)
@@ -471,6 +475,9 @@ class _Pending:
         self.sent = False
         self.reply: dict[str, Any] | None = None
         self.error: BaseException | None = None
+        #: The files an engine's look named, said before its reply (``restsOn``
+        #: of the `looked` events): they need more room than a line may have.
+        self.rests_on: list[str] = []
         #: A download of it is under way: a ``downloading`` event came, and
         #: no ``downloaded`` after it (a load can download its model, then
         #: each LoRA it names).
@@ -563,6 +570,8 @@ class ModelHost:
         #: named for a token, and the door each text of the host goes through:
         #: its log and its errors may quote a value of either.
         self._env: dict[str, str] = {}
+        #: The temporary folders its processes may make (``LINKS_ENV``).
+        self._links: list[str] = []
         self._token_names: frozenset[str] = frozenset()
         self._text = HostText()
         #: How many times the log's reader found nothing more to read.
@@ -579,6 +588,8 @@ class ModelHost:
     def start(self, generations: Generations | None = None) -> None:
         """Start the process and say hello. A run interrupted meanwhile
         (``generations``) stops the start at once and kills the process."""
+        from wfpy._listed_files import LINKS_ENV, temporary_folders
+
         env = dict(os.environ)
         env.update(dict(self.spec.env))
         # A Hugging Face token found on the machine is never sent by default.
@@ -594,6 +605,9 @@ class ModelHost:
         # when it can tell that this process id is one of its own namespace.
         env[PARENT_ENV] = str(os.getpid())
         env[PID_NS_ENV] = _pid_namespace() or ""
+        # Named here, so that wfpy finds it again after a kill of the host.
+        self._links = temporary_folders(env, f"wfpy-links-{os.urandom(8).hex()}")
+        env[LINKS_ENV] = os.pathsep.join(self._links)
         self._env = env
         self._hide_the_tokens_of({})
         kwargs: dict[str, Any] = {}
@@ -894,7 +908,13 @@ class ModelHost:
             if self._on_end is not None:
                 self._on_end(self)
         finally:
-            self._ended_event.set()
+            try:
+                # A host that was killed could not: none of its processes is
+                # left, and the folder holds links alone.
+                for folder in self._links:
+                    shutil.rmtree(folder, ignore_errors=True)
+            finally:
+                self._ended_event.set()
 
     # Writing ------------------------------------------------------------
 
@@ -1068,7 +1088,10 @@ class ModelHost:
                     self._text.masked(engine_code) if isinstance(engine_code, str) else None
                 ),
                 parts=parts_read(error.get("parts"), self._text.masked),
+                looked=error.get("looked") is True,
             )
+        if pending.rests_on:
+            reply["restsOn"] = pending.rests_on
         return reply
 
     def wait(self, rid: int, timeout: float) -> dict[str, Any]:
@@ -1296,6 +1319,8 @@ class ModelHost:
             pending = self._pending.get(rid) if isinstance(rid, int) else None
         if pending is not None:
             event = str(message.get("event"))
+            if event == "looked":
+                pending.rests_on += message.get("restsOn") or []
             progress = (
                 tuple(message.get(key) for key in _PROGRESS) if event == "downloading" else ()
             )
@@ -1760,6 +1785,10 @@ class HostRegistry:
     use them. A host that ends leaves it (``ModelHost._finish``)."""
 
     def __init__(self) -> None:
+        #: What its hosts found of files placed by hand and could write in no
+        #: folder: wfpy's own looks at them read it, and the next host is told
+        #: (`_generation_runtime._store_of`, `_listed_pull`).
+        self.unwritten: dict[str, Any] = {}
         self._guard = _Guard()
         #: One start at a time per table, each bounded by HELLO_TIMEOUT_S; not
         #: under the guard, which a host that ends takes to leave the registry.
@@ -1931,6 +1960,14 @@ class Generations:
         #: What the run's lines say once a run (an agent's video model that
         #: makes sound it does not keep), by what and whose.
         self.said_once: set[tuple[str, str]] = set()
+
+    def is_first(self, what: str, whose: str) -> bool:
+        """Whether the run says this now for the first time (``said_once``):
+        of two firings at once, one is told so."""
+        with self._guard:
+            first = (what, whose) not in self.said_once
+            self.said_once.add((what, whose))
+        return first
 
     def add_cancel(self, token: int, cancel: Callable[[], None]) -> None:
         """Count a request on no host: ``cancel`` ends it, from any thread,
@@ -2263,6 +2300,7 @@ def _loaded_or_past(
     ready: Callable[[_Pending], bool],
     left: float,
     stopping: list[bool],
+    late: str | None = None,
 ) -> tuple[_Pending, float]:
     """Request ``rid`` (a load or a pull) once ``ready`` holds of it or it is
     interrupted, and what is left of ``left``, its ``load_timeout_s``.
@@ -2293,7 +2331,7 @@ def _loaded_or_past(
         left -= time.monotonic() - began
         if not (ready(pending) or pending.interrupted or pending.downloading):
             stopping.append(True)
-            _past_load_timeout(host, rid)
+            _past_load_timeout(host, rid, late)
     return pending, left
 
 
@@ -2380,14 +2418,17 @@ def _stalled(host: ModelHost, rid: int) -> None:
     )
 
 
-def _past_load_timeout(host: ModelHost, rid: int) -> None:
-    """A load or a pull past ``load_timeout_s``, its downloads not counted:
-    it is cancelled, and the host kept if it answers within the grace. A
-    load in the library, which cannot be stopped, ends with the model's own
-    process, which the host kills, and nothing else."""
+def _past_load_timeout(host: ModelHost, rid: int, late: str | None = None) -> None:
+    """A load or a pull past ``load_timeout_s``, its downloads not counted, or
+    past the bound ``late`` says: it is cancelled, and the host kept if it
+    answers within the grace. A load in the library, which cannot be stopped,
+    ends with the model's own process, which the host kills, and nothing
+    else."""
     spec = host.spec
     limit = spec.limit("load_timeout_s")
     ended = _stop(host, rid, spec.cancel_grace_s, spec.limit("cancel_grace_s"))
+    if late is not None:
+        raise ModelHostTimeout(late)
     raise ModelHostTimeout(
         f"loading took longer than {limit}; "
         + (
@@ -2441,6 +2482,7 @@ def pull(
     *,
     on_event: Callable[[dict[str, Any]], None] | None = None,
     generations: Generations | None = None,
+    late: tuple[float, str] | None = None,
 ) -> dict[str, Any]:
     """Whether a model is in its host's cache, after a download when
     ``request["download"]`` (``wfpy models pull`` and ``list --check``).
@@ -2448,7 +2490,8 @@ def pull(
     spends downloading not counted, and its download by
     ``download_stall_s`` without progress (`_loaded_or_past`); an
     interrupt, from another thread (``generations``) or in this one, stops a
-    download as a run's does."""
+    download as a run's does. ``late``: the most an engine's own look may
+    take, in place of ``load_timeout_s``, and what is said past it."""
     spec = host.spec
     rid = host.register(on_event)
     stopping: list[bool] = []
@@ -2463,7 +2506,8 @@ def pull(
             timeout=spec.load_timeout_s,
             limit=spec.limit("load_timeout_s"),
         )
-        pending, _ = _loaded_or_past(host, rid, lambda p: p.done, spec.load_timeout_s, stopping)
+        most, said = late or (spec.load_timeout_s, None)
+        pending, _ = _loaded_or_past(host, rid, lambda p: p.done, most, stopping, said)
         if pending.interrupted and not pending.done:
             stopping.append(True)
             raise ModelHostInterrupted(_stop_load(host, rid, "the pull"))

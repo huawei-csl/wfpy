@@ -1124,7 +1124,7 @@ def test_a_model_of_listed_files_is_loaded_only_where_they_are(
     monkeypatch.setenv("WFPY_MODEL_CACHE", str(cache))
     started: list[Any] = []
     monkeypatch.setattr(REGISTRY, "on_start", [*REGISTRY.on_start, started.append])
-    missing = "1 of its 1 files is missing (w.bin), 1 KB"
+    missing = f"the folder {cache} is not there: 1 of its 1 files is missing (w.bin), 1 KB"
     with pytest.raises(ModelsMissing) as refused:
         _run(tones_project, tmp_path / "runs")
     said = str(refused.value)
@@ -1172,11 +1172,11 @@ def test_a_model_of_listed_files_is_loaded_only_where_they_are(
     assert (given / "w.bin").read_bytes() == b"abc"
 
 
-def test_an_engine_that_looks_for_its_files_itself_is_said_not_checked(
+def test_an_engine_that_names_a_look_it_has_not_is_said_not_checked(
     tones_project: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """wfpy runs none of its code before a run, so it never says that
-    nothing is missing; a check that was not made refuses nothing."""
+    """A check that could not be made never says that nothing is missing, and
+    refuses nothing (`tests/test_engine_look_before_a_run.py` has the rest)."""
     _engine(
         tones_project / "engines" / "tones",
         CODE,
@@ -1186,7 +1186,8 @@ def test_an_engine_that_looks_for_its_files_itself_is_said_not_checked(
     workflow.write_text(_FLOW)
     status, said = _wfpy(capsys, "models", "needed", str(workflow))
     assert status == 0
-    assert "for hum: not checked: only a run that loads the model looks for its files" in said
+    assert "for hum: not checked: its engine cannot be used" in said
+    assert "has no function look" in said
 
 
 @pytest.mark.parametrize(
@@ -1357,7 +1358,7 @@ def test_a_revision_reaches_the_engine_and_is_in_the_models_key(
     looks = """
 def look(request, job):
     log("look", request=request)
-    return {"ready": True}
+    return {}
 """
     data = 'answers = ["look"]\n' + DATA + "[table]\nrevision = {}\nvariant = {}\ntoken_env = {}\n"
     data += "[options]\nrevision = {}\nvariant = {}\n"

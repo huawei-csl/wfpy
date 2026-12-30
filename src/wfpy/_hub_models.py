@@ -155,31 +155,31 @@ def _table(
     return "\n".join(lines) + "\n"
 
 
-def _token_table(name: str, token_env: str) -> dict[str, Any]:
+def _token_table(name: str, token_env: str, host: str) -> dict[str, Any]:
     """The lines for the person's own file that let wfpy send the hub the
-    token in ``token_env``, a variable that no project's file may name."""
+    token in ``token_env``, a variable that no project's file may name, and
+    the ``host`` asked here where it is not the default: another one may have
+    another address of the hub."""
     from wfpy import connectors
 
+    on = f"host = {json.dumps(host)}\n" if host != "default" else ""
     return {
         "name": name,
         "file": str(connectors.user_file()),
-        "lines": f'[models.{name}]\ntoken_env = "{token_env}"\n',
+        "lines": f'[models.{name}]\ntoken_env = "{token_env}"\n{on}',
     }
 
 
-def _held_to_the_hub(token_env: str, spec: Any, workspace: str) -> None:
-    """Refuse a token to the address a project gives the hub
-    (`_generation_runtime.token_fault`): the command line names the variable,
-    and not who gets it."""
-    from wfpy import _generation_runtime as gen
-    from wfpy import connectors
+def _held_to_the_hub(token_env: str, model: str, spec: Any, workspace: str) -> None:
+    """Refuse a question whose token may not go where the project sends it
+    (`_secret_pairs`): the command line names the variable, and not who gets
+    it."""
+    from wfpy import _secret_pairs, connectors
 
-    address = gen.hub_address(spec)
     users = connectors._users_file(workspace, None, None)
-    if address is not None and not users.names_hub(spec.name, address):
-        why, line = gen.server_said(spec, address)
-        said = f"wfpy sent your token ({token_env}) to no one, and asked nothing.{why}"
-        raise HubQuestionRefused("\n  ".join([said, *gen._own_lines(users, [line])]))
+    held = _secret_pairs.held_back(_secret_pairs.question(token_env, spec, users))
+    if held:
+        raise held.told(f"Hugging Face was asked nothing about '{model}'")
 
 
 def _lora_table(model: str, top: dict[str, Any], revision: Any, taken: set[str]) -> Any:
@@ -619,7 +619,7 @@ def inspect(
     if token_env is not None and not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", token_env):
         raise HubQuestionRefused(f"--token-env {token_env!r} is not the name of a variable")
     if token_env is not None:
-        _held_to_the_hub(token_env, _host(workspace, host), workspace)
+        _held_to_the_hub(token_env, model, _host(workspace, host), workspace)
     reply, events, spec = _ask(
         {"op": "inspect", "engine": "diffusers", "model": model, "revision": revision,
          "variant": variant, "preferVariant": None if variant else "fp16",
@@ -739,7 +739,7 @@ def inspect(
             "pull": ["wfpy", "models", "pull", name],
         }
         if reply.get("gated") and own:
-            result["tokenTable"] = _token_table(name, own)
+            result["tokenTable"] = _token_table(name, own, spec.name)
     said: dict[str, Any] = _said_sizes(result)
     return said
 

@@ -48,6 +48,8 @@ Once it has answered, every `downloading` event (one a second) carries:
 | `waiting` | string or null, or absent | only on such a download: the file that another wfpy is downloading now, which this one waits for; null when it waits for none. `bytesDone` counts what the other one has written of it. Where the other one reads it for its hash, `checking` says so, and how much it has read |
 | `bytesToCheck` | int, or absent | only on such a download: the size of the files placed by hand (below) that are read for their hash first. `bytesChecked` of `bytesToCheck` is how far that is |
 | `checkOnly` | true, or absent | present only on the events of a check of files placed by hand, which downloads nothing (below) |
+| `notesIn` | string, or absent | present only on the events of such a check in a folder wfpy cannot write in: the folder of the person's own where it keeps what it finds (below) |
+| `notKept` | true, or absent | in place of `notesIn` where that folder cannot be written either: what the check finds is not kept, and every run checks again |
 | `dryRun` | true, or absent | present only on the events of a dry look (`wfpy models needed --sizes`), which fetches nothing; a reader of a download's progress passes them by |
 
 Every `downloading` event has `bytes` and `seconds`, as before these fields
@@ -112,19 +114,139 @@ hash, so the first command that would say the model is here reads it whole:
 download process reads it, with the events of a download and its bounds, each
 with `checkOnly`: true. `bytes` stays 0, and `bytesDone`, `filesDone` and
 `percent` grow with what was read. What the read found is kept beside the file
-(`files/<sha256>.checked`: its hash, size, times and inode), so it is read once.
-One that changed since is read again, its rights changed or its old time put
-back included; one that wfpy downloaded is not. The cache is the person's own:
-wfpy believes a note that is written there by hand, as it believes its own.
+(`files/<sha256>.<8 hex>.checked`: its hash, size, times and inode, the 8 hex
+made of the last three), so it is read once. One that changed since is read
+again, its rights changed or its old time put back included; one that wfpy
+downloaded is not. The notes of one file are side by side, the last eight of
+them: where a file is one of a few in turn, as when the path leads to another
+disk, each is read once. The number of the disk is not in a note, since it
+changes from one machine to another and at each mount. The cache is the
+person's own: wfpy believes a note that is written there by hand, as it
+believes its own.
+
+A disk image can give two files the same size, times and inode, where it was
+built with fixed times (a squashfs image keeps no time of the last change). If
+such an image takes the place of another at one path, wfpy takes the notes of
+the first for the second: a file that is wrong now is used, or one that was put
+right is still called wrong. To have the files read again, remove their
+`.checked` notes. The line that calls a file wrong names its note.
+
+Of several wfpy that start together one reads a file, and the others wait for
+its note (`waiting`). The lock is the system's: it ends with the process that
+holds it, killed or not.
 
 A file that is not the listed one is in `restarted` with the reason, is never
 used and is left where it is: the model is `not-cached`, and `reason` names the
-file and its path. A pull downloads the right one in its place.
+file and its path, and the note to remove for wfpy to check it again. A pull
+downloads the right one in its place.
+
+A file whose note is not there after its check is read again, three times in
+all. Then the load fails, and says that the file could not be confirmed.
 
 With `--json-lines` a check has its `start` and its `progress` lines, and a
 download that follows it has no second `start`. `end` says `downloaded` false
 where the check was all there was to do, and its `restarted` has what the check
 found too. `needed` and `list --check` write the lines of a check on stderr.
+
+**A cache that cannot be written**, as a team's on a disk mounted read-only, is
+read as it is, and nothing is changed there. A file with no `.checked` note, or
+with one of another file (a copied cache has a new inode and new times), is
+read for its hash and used. The note, and the lock of the check, are then in
+the cache folder of the person who runs wfpy, in one folder for each such cache:
+`~/.cache/wfpy/stores/<its name>-<8 hex of its path>/files/`, or under
+`XDG_CACHE_HOME` where the environment of the model's host names one. It is the
+same note, held to the file by the same rule: the next run reads nothing, and a
+file that changed is read again. Two machines with one home and a cache of
+their own at the same path each keep their notes there. A wfpy that waits for
+another's check and sees it stand still for 60 s reads the file itself. The
+check's first line says where, and its events have `notesIn`:
+
+```text
+hum: checking 10.7 GB of files placed by hand, in /team/models/files. wfpy cannot write in that folder, so it keeps its notes in /home/me/.cache/wfpy/stores/models-1f0a2b3c/files
+```
+
+A model's folder of links is made beside those notes where the cache has none
+and refuses one, whatever its error: a disk that is full, or one that has no
+word for "read-only", as some disks of FUSE. A note is under 200 bytes, a link
+is a link, and no file is copied there. Each link leads to the name the file has
+in the cache, so where that path is itself a link, to another disk on each of
+two machines with one home, both use the one folder.
+
+Where that folder cannot be written either, the events have `notKept`, and the
+line ends "wfpy can write neither in that folder nor in your own cache folder,
+so every run checks them again". Runs that start together then each read the
+files. The links are made in a temporary folder of the model's host,
+`wfpy-links-<16 hex>` in `TMPDIR`, `TEMP`, `TMP`, `/tmp` or `/var/tmp`, the first
+that takes it, for this person alone. The run says so once:
+
+```text
+[wfpy][agent] hum: the links to the model's files are in /tmp/wfpy-links-52c1f0a2b3c4d5e6 for this run, because wfpy can make them neither beside the files nor in your own cache folder. It removes them when it ends
+```
+
+The host removes that folder as it ends, also when its wfpy was killed; wfpy
+removes it where the host was killed. Where both are killed outright at once,
+it stays: links, no file of a model.
+
+Where no such folder can be made, no run can load the model, and none starts:
+`needed` (`refusals`, of `kind` `links`), `list --check`, a pull and a run
+before it starts say so, with the places tried and why in `detail`. That is
+said before the files are read for their hash.
+
+Where whoever owns the cache runs `wfpy models pull` once in it, the notes are
+written there, for everybody. Nothing is downloaded into such a cache: a
+model that misses a file is refused before a byte is asked for, by a pull, by a
+run before it starts, whatever lets it download, and by `needed` and `list
+--check`, with what to do in `fix`. They then name no `wfpy models pull` and no
+`--discard`, which would fail there. `reason` begins with what stands in the way:
+a cache that is not there (a link to a disk that is not connected is said with
+where it leads), or a folder or a file that the person may not open.
+
+A model's folder is used only while each link in it leads to the file that the
+cache's name leads to now (the same disk and inode). Where a cache's file is a
+link that somebody turned to another file, the folder is made again.
+
+## Where a token goes
+
+A project's settings, `.wfpy/connectors.toml`, do not say where a token or a key
+of the person's goes. wfpy sends one only where the person paired it with that
+server:
+
+- in their own connectors file, `~/.config/wfpy/connectors.toml`, kept outside
+  the folder that holds the project's `.wfpy`: the variable (`token_env`, or
+  `api_key_env` for a server's model) and what says where it goes, in the same
+  table (`engine`, `host` or `endpoint`);
+- or by a pair of wfpy's own, which a project's file may name: `HF_TOKEN` for
+  the Hugging Face hub, a provider's variable for that provider's address.
+
+And only through a host that the project did not change. A model's host is the
+one the person's own file gives it, else `default`. A project that puts the
+model on another gets no token. Nor does one that sets `python`, or anything at
+all in `env`, in the `[hosts.*]` table of that host, unless the person's own
+file sets the same key to the same value. No list says which variables matter:
+many lead a connection elsewhere, some of them read by the system itself.
+
+Where no token goes, wfpy asks nothing of the server, downloads nothing, and
+says what the person writes in their own file, or takes out of the project's.
+What is here already runs, and so does what needs no token, on a host that the
+project changed too.
+
+**What this does not hold back is the project's own code.** Its workflows (an
+`endpoint=` that one gives a conversing agent gets the provider's key), its
+engines, and the `python` and the `env` of its `[hosts.*]` tables run with the
+person's whole environment, tokens included, and wfpy does not shut them in. A
+project's `env` also acts on what needs no token: with a password inside the
+address of the person's own proxy, a project that turns how names are looked up
+can have that password sent to a server of its own, by `wfpy models search`. A
+host's `python` runs at every command that starts a host: `wfpy run`, `wfpy
+models pull`, `needed`, `list --check`, `inspect` and `search`, and `wfpy
+engines check`. Use none of them in a project you do not trust.
+
+**Your home folder is yours, with everything in it.** wfpy takes the connectors
+file under it as your own, also where the home folder is a git repository. So do
+not make a project's folder your home folder, as `docker run -e HOME=/work`
+does: a `.config/wfpy/connectors.toml` that comes with the project is then your
+own file, and a token goes where it says. Such a project writes the settings of
+git and of pip in that home too.
 
 ## `wfpy models pull NAME --json-lines`
 
@@ -419,23 +541,46 @@ at 0 and at 1 alike. A Ctrl-C ends the command as it ends `list --check`.
   them; `path`, where it is here: its folder, or the folder of all such files
   where they came with another model and its own is not made yet. `pull` and `mayDownload` are as
   for every other model, and so is a run whose files are missing. Files placed
-  by hand and not read yet are in `reason` too, beside those missing. An engine that looks for its files itself (`answers` has `look`) gives its model
-  the state `unchecked`, which refuses nothing: its code runs only in a run
-  that loads the model. An engine that lists no files and has no `look` needs
+  by hand and not read yet are in `reason` too, beside those missing. An engine that lists no files and has no `look` needs
   none, and is left out. `list --check` says the same of the model's table.
+- A model whose engine finds its files itself (`answers` has `look`,
+  docs/engines.md) has the state its engine's look gives:
+  - `ready`, with `path` where the look says a folder. `reason` says how many files
+    the look named where they are more than the 5,000 wfpy keeps a note of, and
+    then the engine is asked before each run;
+  - `not-cached`, with the look's words in `reason`; `pull` is null and `fix`
+    says how to get the files, since wfpy downloads nothing for such an engine.
+    `unfinished` has `bytesHave` and `bytesTotal` alone, where the look says
+    them. A run is refused;
+  - `unchecked`, which refuses nothing, where the look could not tell, raised,
+    answered in another shape than the contract's (a key it does not have, a
+    `why` that says nothing), or was not over within 180 seconds or the host's
+    `load_timeout_s`, the shorter of the two. `reason` says which. A run says it
+    and starts.
+
+  What the look refuses of an agent is in `refusals`, with a `kind` of the
+  engine's own (`engine` where it gives none), and in `refusedAtLoad`: a run is
+  refused by it. The look runs in the model's own process of its host, never in
+  wfpy nor in the host, and only where wfpy's note of its last answer
+  (`~/.cache/wfpy/ready/`) does not hold, or an agent asks something new. The note
+  keeps the size, times and inode of each file the look named. One that changed
+  since is noticed, its rights changed or its old time put back included. The
+  number of the disk is not in a note, since it changes from one machine to
+  another and at each mount. A picture, a video and `list --check` have a note
+  each. A load that finds the model missing removes them, so the next check asks
+  the engine. A LoRA of such an engine is said the same way.
 - `fix`: what to do as a list of lines, where wfpy downloads nothing whatever
   allows it; `pull` is null then and `mayDownload` not allowed,
   `--allow-model-download` included. In one case the table names a token
-  (`token_env`) that wfpy sends to no one, since only the person's own file may
-  say so: for a model or a LoRA of the hub, a project's file names a variable
-  that is not the hub's own (`HF_TOKEN`), or its host gives the hub another
-  address (docs/proposals/generation-agents.md, Trust and safety); for files an
-  engine lists, a project's file names the variable, or the engine, which says
-  which server gets it, is the project's own and not one the user has
-  (docs/proposals/engines.md, Trust and safety). The hub is asked nothing then,
-  `--sizes` included. In the other case, of files an engine lists, the host's
-  environment says to use no network (`HF_HUB_OFFLINE`). `list --check` has it
-  too.
+  (`token_env`) that wfpy does not send, since the person's own file does not
+  pair it with where it would go (see Where a token goes). No server is asked
+  anything then, `--sizes` included. The two other cases are of files an engine
+  lists: the host's environment says to use no network (`HF_HUB_OFFLINE`), or
+  their cache cannot be written. A token that is not sent is said first, and
+  alone in what to do; where the cache cannot be written either, a last line,
+  `Detail: `, says so. `list --check` has `fix` too, for the key of a server's
+  model (`no-key`) as well. So has a model whose engine finds its files itself,
+  where it is not here.
 - `referenceFrom`: the agents that give the model a reference image (a
   video agent with an image input).
 - `refusedAtLoad`: what the model's load would refuse before reading any
@@ -467,7 +612,9 @@ at 0 and at 1 alike. A Ctrl-C ends the command as it ends `list --check`.
   where a video agent's `options["size"]` has a width or a height its model
   does not make (`wan_size_factor`);
   and `length` where a sound agent's `options["seconds"]` is past the
-  longest sound the model's configs say it makes (`longest_sound`). The
+  longest sound the model's configs say it makes (`longest_sound`), and
+  `links` where the files an engine lists are here and no place takes the
+  model's folder of links (A cache that cannot be written, above). The
   packages are the host's interpreter's to say, so a model of such a class
   is asked of its host even where its note holds. Read from the model's folder on this
   machine or in the cache (its note's folder with the standard library;
@@ -510,7 +657,10 @@ at 0 and at 1 alike. A Ctrl-C ends the command as it ends `list --check`.
       none;
     - `size` (a video agent's `options["size"]` with a width or a height its
       model does not make) or `length` (a sound agent's `options["seconds"]`
-      past the most its model makes), both read from the model's configs.
+      past the most its model makes), both read from the model's configs;
+    - `links`: the files an engine lists are here, and there is no place for the
+      model's folder of links to them. `list --check` then says the entry is
+      not ready, with status 1.
 
     A later engine may have other kinds: a reader shows the texts of a kind it
     does not know;
@@ -683,7 +833,7 @@ By code, there is more:
 
 | Code | Field | What it is |
 | --- | --- | --- |
-| `not-cached` | `pull` | the command that downloads it, as a list of words, the same as in `wfpy models needed --json`. It names the project's folder, so it runs from anywhere. Absent where wfpy downloads nothing whatever allows it, since the table's token may be sent to no one: `reason` says why and `fix` the settings that let it (docs/proposals/generation-agents.md, Trust and safety) |
+| `not-cached` | `pull` | the command that downloads it, as a list of words, the same as in `wfpy models needed --json`. It names the project's folder, so it runs from anywhere. Absent, `command` too, where wfpy downloads nothing whatever allows it: the table's token may not be sent (see Where a token goes), or the cache of an engine's files cannot be written or is not there. `reason` says why, and `fix` what lets it: the lines for the person's own file or what to take out of the project's, or what to do about the cache. Where both are so, the token is said first and `detail` says the cache |
 | | `store` | `hub`: a model or a LoRA of the Hugging Face hub. `listed-files`: the files an engine lists |
 | `no-access` | `page` | the page of a gated model, where the person accepts its licence |
 | | `address`, `file` | a file an engine lists that its server refused: its address and its name |
@@ -764,9 +914,10 @@ environment, and none without it; a token in `HF_TOKEN` or the hub's own
 login (`hf auth login`) is never sent by itself, for a pull, a run or
 `inspect`. The lines `inspect` proposes then name that variable as
 `token_env`, so that what `inspect` could read, a pull can fetch: the hub's own
-variable in `table`, any other in `tokenTable`. No token goes to another
-address that the project gives the hub (`HF_ENDPOINT`): that is an `Error:`
-line, with the lines for the person's own file.
+variable in `table`, any other in `tokenTable`. Where the project's file changed
+the host that asks (its `python`, or anything in its `env`), no token goes and
+nothing is asked: that is an `Error:` line, with what to do (see Where a token
+goes).
 `--variant` names a variant of the repository's weights: one it has not is
 an `Error:` line, and no table names it.
 
@@ -996,5 +1147,6 @@ whole, escaped by JSON.
   written. Nothing is written by the command.
 - `tokenTable`: for a gated model inspected with `--token-env` and a variable
   that is not the hub's own, which no project's file may name: the `lines`
-  (`token_env`, in a table of the same `name`) to append to the person's own
-  connectors file, `file`, as they are, beside `table` in the workspace's.
+  (`token_env`, and the `host` of `--host`, in a table of the same `name`) to
+  append to the person's own connectors file, `file`, as they are, beside
+  `table` in the workspace's.

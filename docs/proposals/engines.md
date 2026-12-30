@@ -418,7 +418,7 @@ nothing from it:
 | Part | Comes with |
 | --- | --- |
 | `fetch`, with `job.partials`, `job.progress` and `job.scratch` | 6 |
-| `look` before a run (`needed`, `list --check`, `needed --sizes`). A run that loads the model asks it today | 6 |
+| `look` with `remote` (`needed --sizes`). `needed`, `list --check`, the check before a run and a load ask it with `remote` false | 6, with `fetch` |
 | `discard`, `search` and `inspect` of an engine | 6 |
 | the driver as an engine of a folder, and an installed package in its place | 5 to 8 |
 
@@ -725,7 +725,7 @@ for another agent.
 | `load` | `load_timeout_s` of the host's table, 900 s |
 | `generate` | the agent's `timeout_ms`, then `cancel_grace_s` |
 | `release` | 10 s. Past it, or where it raises, the model's process is ended |
-| `look` | the load's for a model; 10 s for a LoRA of a loaded model |
+| `look` | in a check, 180 s, or the host's `load_timeout_s` where that is less; at a load, the load's |
 | `fetch` | none, as long as bytes arrive: `download_stall_s` |
 | `search`, `inspect`, `discard` | 180 s |
 
@@ -1134,7 +1134,7 @@ They are kept in the host's `WFPY_MODEL_CACHE`, or `~/.cache/wfpy/models`:
 
 ```
 files/<sha256>                         the bytes, once for every model that lists them
-files/<sha256>.checked                 what reading that file for its hash found
+files/<sha256>.<8 hex>.checked         what reading that file for its hash found
 files/<sha256>.wfpy-partial            a download that did not finish: kept, and gone on with
 files/<sha256>.lock                    held by the process that fetches it
 files/<sha256>.<hex>.incomplete        the same download on a disk without locks: removed
@@ -1162,17 +1162,42 @@ kept once.
   held to the same rules by the same code when it is read.
 - **Whether they are here is said before a run**, from the disk: `wfpy run`
   refuses to start without them, and `models needed`, `list --check` and `pull`
-  say which are missing. An engine with a `look` of its own and no list is said
-  `not checked` there, never that nothing is missing.
+  say which are missing. An engine with a `look` of its own and no list is asked
+  it there (The commands).
 - **The code is `_listed_files.py`**, of the standard library alone: wfpy
-  imports it, and the host's processes load it by its path.
+  imports it, and the host's processes load it by its path. The host, each
+  worker and the download process have one object of it each
+  (`_model_host._ListedFiles`), made as the process starts: the module, and the
+  notes no folder takes. No module holds them, so two loads that start at once
+  cannot have one each.
 - **A file is held to its hash before it is used**, whoever put it there. A
   download does so as it ends. A file placed by hand is read whole the first
   time a command or a run would use it, in the download process, with the lines
   of a download. What was found is kept beside the file with its size, times and
-  inode, so it is read once, and again when it changed. A file that is not the
-  listed one is said and not used. A wfpy that waits while another reads a file
+  inode, so it is read once, and again when it changed. A note has a short hash
+  of those in its name, and the last eight of a file are kept: two files in turn
+  at one path are read once each. An image of a disk built with fixed times can
+  give another file the same size, times and inode: it is taken for the one that
+  was read, until its note is removed. A file that is not the
+  listed one is said and not used, with the note to remove to have it read
+  again. A file whose note is lost is read again, never called missing or
+  changed. A wfpy that waits while another reads a file
   shows how much that one has read, and waits as long as it reads.
+- **A model's folder leads to the files the cache has now**: each link to the
+  same disk and inode as the cache's name for the file, or the folder is made
+  again. On a disk with no links the folder says which of its files are copies.
+- **A cache that cannot be written is read as it is**: a team's, on a disk
+  mounted read-only. What the read of a file found is kept in the person's own
+  cache folder, `~/.cache/wfpy/stores/<name>-<hex>/` (`XDG_CACHE_HOME` is
+  honoured), one for each cache, and held to the file as a note beside it is: one
+  line says where, and the next run reads nothing. A model whose folder of links
+  is not in the cache has it there too: links only, never a copy. The lock of a
+  check is there as well, so that of the runs that start together one reads.
+  Where that folder cannot be written either, the run's processes keep what they
+  found and tell one another, every run reads the files again, and the links are
+  in a temporary folder of the model's host. Whatever the error of one place,
+  the next is tried, before a run as at the load. Where there is no place for that
+  one, no run starts. Nothing is fetched into such a cache.
 - **No other note is written** that such a model is here (The note is for a
   `look`). The look reads those small files and the disk's facts, and no
   weight.
@@ -1206,6 +1231,17 @@ It answers one of three things:
   An engine with a `fetch` says `partials` (The download).
 - **It cannot tell.** This refuses nothing, as today: the firing says the rest.
 
+A check before a run and a load ask the same look, hold its answer to this shape
+and say it in the same words. An answer of another shape is a fault of the
+engine, never a yes: a key that is none of these, two of the three answers in
+one, a `why` or an `unknown` that says nothing, a `folder` or a `file` that is no
+path, `files` that are not whole paths, an `unfinished` without its two whole
+numbers, a refusal about an agent that was not asked. The model's process is then
+ended, as after a load that raised. A refusal keeps it, warm for the load.
+
+`files` may be long: they go to wfpy in events before the reply (`looked`), so
+that no line of the protocol is too long for them.
+
 Beside any of them, `refusals`: what a load would refuse of the `asks`, in the
 form `wfpy models needed --json` has today.
 
@@ -1232,12 +1268,40 @@ wfpy's. When a look says yes, wfpy writes in its own cache folder
 (`~/.cache/wfpy/ready/`):
 
 - what was asked: the engine's folder and the times of its files (but
-  any `__pycache__`), the table without `token_env`, the
+  any `__pycache__`), the model and its `kind`, the table without `token_env`, the
   host's Python, the variables of `cache_env`;
-- the size of each path in `files`, where it links to, and the hash of those up
-  to 64 KB;
-- apart from these, which asks were answered with no refusal: of each its
-  `kind`, its inputs and the options of `look_reads`, and nothing else of it.
+- the size, times and inode of each path in `files`. One that changed since is
+  noticed, its rights changed or its old time put back included. The number of the
+  disk is not in a note, since it changes from one machine to another and at each
+  mount;
+- apart from these, which asks were answered with no refusal: of each its inputs
+  and the options of `look_reads`, and nothing else of it.
+
+A note holds for the question that was asked and by the files that its look named.
+A picture and a video of one model are two questions with a note each, and so is
+`list --check`, which asks for no agent where the engine makes more than one kind.
+
+The folder follows `XDG_CACHE_HOME` of wfpy's own environment. Where neither
+that nor `HOME` is a whole path, nobody says which folder is the person's: no
+note is kept, rather than one in the project. What was asked is kept as a hash,
+since a table and an environment may hold what is nobody's to read. Nothing is
+noted, and the look is asked each time, where wfpy could not hold the note to
+the disk:
+
+- the look named no `files`, or one that is no file;
+- one of them changed after the look began, or so little before it that a change
+  after it could have the same time (on a disk that keeps whole seconds, two
+  seconds);
+- the engine's folder or the model has more than 5,000 files. The commands then
+  say how many the look named.
+
+A note that cannot be read or written costs one more look and is no error.
+
+**A note goes where the model is found not to be here**, whoever finds it: a look
+of a check, the look of a load, what it refuses there included, and a `load` or a
+`generate` that says `not-cached`. All the notes of the model go, of each kind. So
+where a file is gone that the look read and did not name, one run fails at that
+agent, and the next is refused before it starts.
 
 Later, wfpy holds the note to the disk with the standard library. Two questions
 are kept apart:
@@ -1245,7 +1309,8 @@ are kept apart:
 - **Is the model here?** Yes, if the first two hold.
 - **Does it suit these agents?** Yes, if each ask was answered before. If one is
   new, a host is started and the look is given the noted `folder`: it answers
-  the refusals and looks for nothing.
+  the refusals of the new asks and names its files again. The note then rests on
+  the files of both answers. One that names none is not noted.
 
 A refusal is never noted. What an edit of an agent costs at the next run:
 
@@ -1390,7 +1455,7 @@ has its place:
 | `folder_refusals`, `refused_before_load`, `packages_refused`, `longest_sound` | `look`, with the standard library first |
 | the hub's configs for a model not here (`hubLook`) | `look` with `remote` |
 | `--sizes` (`dryRun`, a cache of its own) | the same, in the download process, its cache in `job.scratch()` |
-| `noted_ready`, `hub_cache_of` | wfpy's note, and `cache_env` |
+| `noted_ready`, `never_fetched`, `hub_cache_of` | wfpy's note, a look at the cache's folders, and `cache_env` |
 | `loras_missing`, `fetch_loras` | `look` (its `file`) and `fetch` with `what = "lora"`, called by wfpy |
 | a LoRA attached in a generation, its room, its figures | `job.room`, then `job.holds` |
 | `adaptersLoaded`, its line, its time | `job.note` and `job.record` |
@@ -1478,27 +1543,39 @@ What limits who runs what:
   that a note does not answer, which runs the engine's code on the host's
   Python.
 - `download = true` stays the user's to give.
-- **A token of listed files goes only where the user points, and the user says
-  which.** Two things have to hold, and wfpy sends nothing and downloads nothing
-  where one does not:
+- **A token of listed files goes only where the user paired it.** It is the one
+  rule of every secret wfpy sends (`wfpy._secret_pairs`; generation-agents.md,
+  Trust and safety). Five things have to hold, and wfpy sends nothing and
+  downloads nothing where one does not:
   - the user's own file names the variable (`token_env`). A project's file can
     name any variable of the person's, and even an installed engine's server is
     trusted with one of them and not with all. Where both files name one, the
     user's is the one sent;
+  - the user's table of that model names the engine (`engine`), which is what
+    says where the token goes: a project's table could name another;
+  - the model runs on the host that the user's table gives it, else on
+    `default`: another of the user's own hosts can have another proxy;
+  - the project's file did not change that host: no other `python`, and no
+    variable of its `env` that the user's file does not set to the same value
+    (`UsersFile.changed`). The download is a process of that host and obeys its
+    whole environment;
   - the server (`token_origin`) is that of an engine the user has: one of an
     installed package, or one whose folder the user's file names. That folder is
     what the path points at when it is read, each link followed. A path through
     a link that is in the project names nothing, since the project can turn it.
 
-  The user's own file counts only outside the project, as for `download = true`
-  and by the same rule. wfpy says what was named and by which file, and that it
-  sent nothing. The last thing said is what to do: `If you trust this, add these
-  two lines to ~/.config/wfpy/connectors.toml:`, and the lines. A server that
+  The user's own file counts only outside the folder that holds the project's
+  `.wfpy`. wfpy says that nothing was downloaded, what was named and by which
+  file. The last thing said is what to do: `If you trust this, add these two
+  lines to ~/.config/wfpy/connectors.toml:`, and the lines, which are enough. A
+  server that
   refuses a file that was asked for without a token is said too, with how to
-  name one. It is stricter than the rule of the `http-media` transport
-  (`key_fault`), which lets a project's file name a key for the project's own
-  endpoint, and than that of the hub's models, for which a project's file may
-  name the hub's own variable (generation-agents.md, Trust and safety).
+  name one. An engine whose server is the hub itself may be given the hub's own
+  variable by a project's file, as a model of the hub is: that pair is wfpy's.
+
+  This is what wfpy sends. An engine's code, and the `python` and the `env` of
+  a host that a project changed, run with the person's environment, and version
+  1.5.0 does not shut them in.
 - **A project's engine that stands in place of an installed one is said** in one
   line of the run (Finding an engine).
 
@@ -1568,7 +1645,7 @@ it:
 | Left | Today | Goes with |
 | --- | --- | --- |
 | LoRAs of an engine that is a folder | `needed` gives no command to fetch one (`pull` is null) | 6, with `fetch` |
-| engines with a `look` or a `fetch` of their own | `needed` and `list --check` say `not checked`, and `models pull` says that this wfpy cannot fetch for them yet | 6, with the asks |
+| engines with a `fetch` of their own | `needed`, `list --check` and a run ask their `look`, and `models pull` says that this wfpy cannot fetch for them yet | 6, with `fetch` |
 | `models search` and `inspect` of an engine | they say only that this wfpy cannot do it yet, or read its model's name as a hub's | 6 |
 | an agent that both the engine and the model's class refuse | a run says the engine's refusal alone, and `needed --sizes` says both: the class is the look's to know | 6 |
 | a real download by a run | tested with a server on this machine. `wfpy models pull` fetched MMAudio's seven files for real, stopped once and gone on with, by the same path | 7, in its check of the real model |
