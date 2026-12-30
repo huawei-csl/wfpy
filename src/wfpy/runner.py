@@ -2094,17 +2094,20 @@ def _step_internal(actor: RuntimeActor, out_dir: Path, plan: FifoPlan, verbose: 
 # ── Control nodes ─────────────────────────────────────────────────────────
 
 
-def _control_scopes(plan: FifoPlan, scope_id: str) -> set[str]:
-    """Return a set containing scope_id and all descendant scopes."""
-    scopes = {scope_id}
-    added = True
-    while added:
-        added = False
-        for scope in plan.scopes.values():
-            if scope.parent_id in scopes and scope.id not in scopes:
-                scopes.add(scope.id)
-                added = True
-    return scopes
+def _start_scope(plan: FifoPlan, scope_id: str) -> list[str]:
+    """A branch or a body about to run: the scopes that run with it.
+
+    Itself alone. An `if_` or a `loop` in it is one of its actors, and opens
+    its own branch or body when it fires: a scope opened from above it runs
+    with nobody asked, both branches of an `if_` for every item. Each of them
+    starts afresh, as the body does: a value written in the source
+    (`if_(FLAG)`, `loop([1, 2])`) is read each time the body runs.
+    """
+    for actor in plan.actors:
+        if actor.scope_id == scope_id and actor.kind.startswith("control-"):
+            actor._control_condition_used = False  # type: ignore[attr-defined]
+            actor._control_iter_used = False  # type: ignore[attr-defined]
+    return [scope_id]
 
 
 def _execute_scope_until_quiescence(
@@ -2175,7 +2178,7 @@ def _step_control_if(
 
     # Execute branch subgraph to quiescence (root remains active)
     actor.pending = {
-        "scopes": sorted(_control_scopes(plan, branch_scope)),
+        "scopes": _start_scope(plan, branch_scope),
         "emit": cond_value,
     }
     return _finish_control(actor, plan, out_dir, verbose, active_scopes)
@@ -2281,7 +2284,7 @@ def _step_control_loop(
     # Execute loop body subgraph to quiescence (root remains active)
     body_scope = record.scopes.get("body")
     if body_scope:
-        actor.pending = {"scopes": sorted(_control_scopes(plan, body_scope))}
+        actor.pending = {"scopes": _start_scope(plan, body_scope)}
         return _finish_control(actor, plan, out_dir, verbose, active_scopes)
 
     actor.fire_count += 1
@@ -3858,6 +3861,18 @@ def _continued_from_journal(source: Path) -> bool:
     return not isinstance(record, dict) or "error" in record
 
 
+def _journal_in_its_place(plan: FifoPlan, path: Path, checkpoint: dict[str, Any]) -> bool:
+    """Whether the run of the checkpoint at *path* is continued from the
+    journal beside it: an earlier wfpy made it, which ran a construct inside
+    another otherwise (`_checkpoint_runtime.runs_constructs_otherwise`)."""
+    return (
+        checkpoint["resumable"] is True
+        and checkpoint["graph"] == _checkpoint_runtime.graph_fingerprint(plan)
+        and _checkpoint_runtime.runs_constructs_otherwise(plan, checkpoint)
+        and _journal_runtime.continues(path.parent)
+    )
+
+
 def _continue_from_journal(
     plan: FifoPlan, workflow_name: str, run_dir: Path
 ) -> tuple[Any, tuple[Path, dict[str, Any]] | None]:
@@ -4291,6 +4306,15 @@ def run(
         continued = at_step is None and _continued_from_journal(Path(resume_from))
         started_from: tuple[Path, dict[str, Any]] | None = None
         try:
+            if at_step is None and not continued:
+                checkpoint_path, checkpoint = _checkpoint_runtime.load_checkpoint(resume_from)
+                started_from = (checkpoint_path, checkpoint)
+                if _journal_in_its_place(plan, checkpoint_path, checkpoint):
+                    continued = True
+                    logger.info(
+                        "An earlier wfpy made this run, and ran an if_ or a loop inside another "
+                        "otherwise: its journal, not its checkpoint, says what is left to do"
+                    )
             if at_step is not None:
                 inputs = _replay_from_step(plan, wf_def.name or "", Path(resume_from), at_step)
             elif continued:
@@ -4301,11 +4325,8 @@ def run(
                     plan, wf_def.name or "", _run_folder_of(Path(resume_from))
                 )
             else:
-                checkpoint_path, checkpoint = _checkpoint_runtime.load_checkpoint(resume_from)
-                _checkpoint_runtime.restore_checkpoint(
-                    plan, wf_def.name or "", checkpoint_path, checkpoint
-                )
-                started_from = (checkpoint_path, checkpoint)
+                assert started_from is not None
+                _checkpoint_runtime.restore_checkpoint(plan, wf_def.name or "", *started_from)
         except (ValueError, OSError) as exc:
             _drop_unstarted_run(run_out_dir, plan.journal, wdir)
             raise _val_runtime.refused(exc)
