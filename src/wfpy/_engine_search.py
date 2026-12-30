@@ -308,6 +308,10 @@ def _lines(
         }
     }
     if token_env and not paired:
+        # What the engine reads of the project's table, or its next pull would
+        # hold the token back.
+        read = _secret_pairs.texts_read(engine, table).items()
+        which += [f"{key} = {hub._toml(value)}" for key, value in read]
         said["tokenTable"] = own = hub._token_table(name, token_env, host, which)
         # Whose code the engine is, where the project holds it.
         users = connectors._users_file(workspace, None, None)

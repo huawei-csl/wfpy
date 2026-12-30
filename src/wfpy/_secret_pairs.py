@@ -420,17 +420,11 @@ def _read_by_its_engine(
     users: UsersFile, table: ModelTable, engine: Any, lora: Any
 ) -> list[_Line]:
     """What the project's file gives an engine that downloads its model itself,
-    and the person's own does not, or not the same: its code chooses the
-    server, by anything it is given. Any text, whatever its key: which of them
-    is an address, no list can say. A number, a yes or no and a word of the
-    engine's own list are none. Nothing of an engine whose files wfpy fetches."""
+    and the person's own does not, or not the same (`texts_read`)."""
     if engine.data["token_origin"]:
         return []
-    rules = {k: rule for k, rule in engine.data["table"].items() if k != "token_env"}
-    free = {k for k, rule in rules.items() if rule["type"] in ("str", "table")} | {"model"}
-    free -= {k for k, rule in rules.items() if rule.get("values")}
     given = {"model": table.model, **json.loads(table.values or "{}")}
-    found = [("models", table.name, {k: v for k, v in given.items() if k in free})]
+    found = [("models", table.name, texts_read(engine, given))]
     if lora is not None:
         its = {key: getattr(lora, key) for key in ("model", "revision", "weight_name")}
         found.append(("loras", lora.name, its))
@@ -440,6 +434,20 @@ def _read_by_its_engine(
         for key, value in said.items()
         if value and value != users.table(kind, name).get(key)
     ]
+
+
+def texts_read(engine: Engine, given: dict[str, Any]) -> dict[str, Any]:
+    """What of a model's table (``given``) an engine that downloads its model
+    itself can choose the server by: its code reads it, so any text, whatever
+    its key, since no list can say which of them is an address. A number, a
+    yes or no and a word of the engine's own list are none, and nothing is of
+    an engine whose files wfpy fetches."""
+    if engine.data["token_origin"]:
+        return {}
+    rules = {k: rule for k, rule in engine.data["table"].items() if k != "token_env"}
+    free = {k for k, rule in rules.items() if rule["type"] in ("str", "table")} | {"model"}
+    free -= {k for k, rule in rules.items() if rule.get("values")}
+    return {key: value for key, value in given.items() if key in free}
 
 
 def _tables_of(lines: list[_Line]) -> list[tuple[str, str]]:

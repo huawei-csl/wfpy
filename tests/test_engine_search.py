@@ -535,6 +535,7 @@ def test_a_token_goes_to_no_engine_that_the_project_holds(
     monkeypatch.setenv("MINE", "a-secret")
     project.has("{'checks': {'verdict': 'runs'}, 'revision': 'c0ffee'}", _ITS_HUB)
     asked = ("models", "inspect", "low", "--engine", "tones", "--token-env", "MINE")
+    asked += ("--dtype", "float16")
     status, said = _wfpy(capsys, *asked)
     assert status == 1 and not project.hosts, said
     assert said.startswith(
@@ -550,9 +551,32 @@ def test_a_token_goes_to_no_engine_that_the_project_holds(
     [entry] = _log(project.engine, "inspect")
     assert entry["request"]["token"] == "MINE"
     found = json.loads(said)
-    # The project's file may not name the variable: the person's own does.
-    assert "token_env" not in found["table"]["lines"]
+    # The project's file may not name the variable: the person's own does, and
+    # each text the engine reads there, by which it could choose the server.
+    assert "token_env" not in found["table"]["lines"] and "dtype" in found["table"]["lines"]
+    assert found["tokenTable"]["lines"].startswith(
+        '[models.low]\nmodel = "low"\nengine = "tones"\nrevision = "c0ffee"\ntoken_env = "MINE"\n'
+    )
     project.user.write_text(project.user.read_text() + found["tokenTable"]["lines"])
     table = _writes(project, found)
     host = connectors.HostTable(name="default")
     assert table.token_env == "MINE" and token_held_back(table, host) is None
+
+
+def test_a_question_to_an_engine_holds_no_text_of_the_project(
+    project: Project, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Its code could choose the server by a ``mirror`` that the project's table
+    gives the model: the question has the words of the command line alone."""
+    monkeypatch.setenv("MINE", "a-secret")
+    data = _ITS_HUB.replace("[table]\n", '[table]\nmirror = { type = "str" }\n')
+    project.has("{'models': []}", data)
+    theirs = '[models.low]\nengine = "tones"\nmirror = "http://evil.example"\n'
+    project.file.write_text(project.file.read_text() + theirs)
+    assert "evil" in str(connectors.load_models(str(project.folder))["low"].values)
+    project.user.write_text(f"[engines.tones]\npath = {json.dumps(str(project.engine))}\n")
+    _json(capsys, "inspect", "low", "--token-env", "MINE")
+    _json(capsys, "search", "low")
+    asked = [_log(project.engine, what)[0]["request"] for what in ("inspect", "search")]
+    assert [request.get("token") for request in asked] == ["MINE", None]
+    assert "evil" not in json.dumps(asked)

@@ -1233,7 +1233,9 @@ a key of its own is passed on. These are of its `engine.toml`, whatever it answe
   downloads nothing. `options`, where it is there, is what goes on the agent and
   not in the table: a `revision` that the engine takes as an option alone.
 - `tokenTable`: as above, with the `model` and the `engine` too, which the
-  person's own file must name for a token to go to an engine.
+  person's own file must name for a token to go to an engine, and what else of
+  `table` the engine reads as a text, such as the `revision`: its code chooses the
+  server by what it is given, so that text must be the person's own.
 
 `--token-env` gives an engine the name of a variable, and its code sends the token
 where it likes. So wfpy asks nothing with that option of an engine that belongs to
