@@ -1222,7 +1222,9 @@ class ModelHost:
                 if to_its_end:
                     self._log_idle += 1
                 if self._exited():
-                    return
+                    # What it wrote between the look that found nothing
+                    # and this one is still in the pipe: read below.
+                    break
         for _ in range(_LEFT_IN_THE_PIPE // _CHUNK if to_its_end else 0):
             try:
                 chunk = os.read(fd, _CHUNK)

@@ -3387,6 +3387,23 @@ def test_a_host_that_ends_at_once_says_its_last_lines(
         host.start()
 
 
+@pytest.mark.skipif(os.name != "posix", reason="a pipe that is polled")
+def test_a_host_gone_between_two_looks_of_its_log_has_its_last_lines_read() -> None:
+    """The log's reader looks, finds nothing, and then finds the host gone:
+    what the host wrote between the two is read before the reader ends."""
+    read, write = os.pipe()
+    host = ModelHost(HostSpec(name="default", python=sys.executable))
+
+    def exited() -> bool:
+        os.write(write, b"no such library\n")
+        os.close(write)
+        return True
+
+    host._exited = exited  # type: ignore[method-assign]
+    with os.fdopen(read, "rb", buffering=0) as log:
+        assert b"".join(host._chunks(log, True)) == b"no such library\n"
+
+
 @pytest.mark.skipif(os.name != "posix", reason="SIGSTOP")
 def test_a_write_to_a_host_that_reads_nothing_has_a_deadline() -> None:
     host = ModelHost(HostSpec(name="frozen-write", python=sys.executable, cancel_grace_s=1.0))

@@ -2952,7 +2952,10 @@ and Claude Code a turn as well.
   which say why (a library that is not installed, a path that is not
   there): about one start in twenty on a busy machine. wfpy now starts the
   thread that reads a host's log before the one that sees the host's end,
-  so that the end always finds the log's reader to wait for.
+  so that the end always finds the log's reader to wait for, and that
+  reader reads what is left in the log once it has seen the host gone
+  (it returned without a last read where the host wrote and ended
+  between two of its looks).
 
 ### Documentation
 - A task's folder for the files it makes: the run's, which
