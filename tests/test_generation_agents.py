@@ -602,7 +602,7 @@ def test_a_port_with_a_name_is_read_by_either_word(tmp_path: Path, words: tuple[
         class Ports:
             Subject = Port[str](direction="in", name="Topic")
             Avoid = Port[str](direction="in", name="Rain")
-            Image = Port[File](direction="out", ext=".png", name="A/Picture")
+            Image = Port[File](direction="out", ext=".png", name="../../A/Picture")
 
     @workflow(inputs={"A": str, "B": str}, outputs={"Image": File})
     def flow() -> None:
@@ -614,6 +614,8 @@ def test_a_port_with_a_name_is_read_by_either_word(tmp_path: Path, words: tuple[
     out = _run(flow, tmp_path, _project(tmp_path), inputs={"A": "a fox", "B": "fog"})
     facts = _png_facts(out["Image"][0])
     assert (facts["prompt"], facts["negativePrompt"]) == ("a fox, watercolor", "no fog")
+    # A name is no path: the picture is where every agent's is.
+    assert [made.parent.name for made in tmp_path.rglob("*__0__a0.png")] == ["generated"]
 
 
 @pytest.mark.parametrize("word", ["Rain", "Avoid"])

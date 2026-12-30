@@ -1543,6 +1543,16 @@ and Claude Code a turn as well.
   port's name or its attribute. An agent is told the name, and the files of its
   outputs in `work/` carry it. `TaskMeta.input_ports` and `output_ports` are
   keyed by the name.
+- A port's name is never read as a path. The file of a workflow's output named
+  `../x`, or `/tmp/x`, was written outside the run's folder, one named
+  `the/doc` in a folder `the` of it (and not at all for text, or from a nested
+  workflow: the run failed). Each file named after a port is now one file in
+  the folder the run made for it: a name that cannot be a file's name has `_`
+  for what it cannot hold and a mark after it, `the_doc-36c9f1cb.txt`. A name
+  that can be one is kept.
+- The tokens of two queues of a run whose port names differ only in letters
+  outside ASCII (`é`, `è`) are no longer written to one file, where the queue
+  trace showed the later one for both.
 - A file an action gives on a port with a name of its own (`Out =
   Port[File](direction="out", name="Named")`) is copied into the run's `work/`
   folder, as the file of any other port is. The next node was given the path

@@ -29,6 +29,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from wfpy._action_keys import name_in
+from wfpy._file_names import output_file
 from wfpy._generation_progress import PROGRESS_LINE_S, Progress
 from wfpy._stdio_runtime import remove_status_line, say, status_line
 from wfpy.connectors import HUB_ID, SettingRefused, Told
@@ -2175,7 +2176,8 @@ def invoke_generation(
             ext = _ext(pd)
             seed = firing_seed(base, instance, fire_count, attempt, port)
             seeds[port] = seed
-            path = (out_dir / f"{actor_name}__{port}__{fire_count}__a{attempt}{ext}").resolve()
+            file = output_file(out_dir, actor_name, port, fire_count, f"__a{attempt}{ext}")
+            path = file.resolve()
             outputs.append({"port": port, "path": str(path), "ext": ext, "seed": seed})
         revision = table.revision or options.get("revision")
         variant = table.variant or options.get("variant")

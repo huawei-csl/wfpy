@@ -13,6 +13,7 @@ from typing import Annotated, Any, ForwardRef, Union, get_args, get_origin
 
 from wfpy import _child_group, _run_folder
 from wfpy._action_keys import name_in
+from wfpy._file_names import name_part
 from wfpy.core import AgentOutputValidator, AgentSpec, LspServerConfig
 from wfpy.types import Resource
 
@@ -122,7 +123,7 @@ def validation_file_name(port_name: str, port: Any) -> str:
     one, and two checked ports never share a file.
     """
     ext = getattr(port, "ext", None) or ".txt"
-    return f"{port_name}{ext}"
+    return f"{name_part(port_name)}{ext}"
 
 
 def build_validator_command(

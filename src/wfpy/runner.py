@@ -54,6 +54,7 @@ import wfpy._models_needed as _models_needed
 import wfpy._run_folder as _run_folder
 import wfpy._stop_runtime as _stop_runtime
 import wfpy._viewer_files as _viewer_files
+from wfpy._file_names import output_file
 from wfpy._stdio_runtime import say
 from wfpy._generation_runtime import GENERATION_TRANSPORTS, LocalModels
 from wfpy._generation_runtime import parse_reply as parse_generation_reply
@@ -3339,9 +3340,8 @@ def _step_agent(
         for port_name, pd in meta.output_ports.items():
             if _is_resource_type(pd.port_type):
                 # All File outputs are now materialized into _agent_out_dir
-                out_file = (
-                    _agent_out_dir
-                    / f"{actor.name}__{port_name}__{actor.fire_count}{pd.ext or '.txt'}"
+                out_file = output_file(
+                    _agent_out_dir, actor.name, port_name, actor.fire_count, pd.ext or ".txt"
                 )
                 file_path = str(out_file)
                 if not out_file.exists():
