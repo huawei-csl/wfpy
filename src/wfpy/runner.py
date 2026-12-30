@@ -82,11 +82,11 @@ from wfpy.core import (
     declared_port_exts,
 )
 from wfpy.graph import (
-    READS_EVERY_PRODUCER,
     ControlNodeRecord,
     ControlPortInstance,
     ScopeRecord,
     WorkflowGraph,
+    refuse_second_producer,
     warn_wiring_mistakes,
 )
 from wfpy.types import File, PortDescriptor, PortInstance, Resource, infer_resource_kind
@@ -856,7 +856,6 @@ class FifoPlan:
         # edges had them: part of its graph (`_checkpoint_runtime._graph_shape`).
         self.outlets: list[_Outlet] = []
         self._streamed_output_counts: dict[str, int] = {}
-        self._streamed_output_lock = threading.Lock()
 
         # Shared context primitives
         self.context_store: dict[str, Any] = {}
@@ -1282,9 +1281,11 @@ def _build_workflow_graph(
                     elif len(graph.duplicate_connections) > again:
                         graph.duplicate_connections[-1][1].source = dict(where)
     # Once the nodes have their names: a mistake of wiring that changes
-    # nothing of the run is said, not left to the queue trace alone.
+    # nothing of the run is said, not left to the queue trace alone, and a
+    # second producer into one port refuses the workflow.
     definition = wf_def.builder_fn or wf_def.cls
     warn_wiring_mistakes(graph, getattr(definition, "__module__", None))
+    refuse_second_producer(graph)
     return graph
 
 
@@ -1325,13 +1326,10 @@ def _is_actor_maybe_ready(actor: RuntimeActor) -> bool:
                 if consumes == {}:
                     return True
 
-    # At least one input queue it reads has a token: a port has a queue for
-    # each producer connected into it, and all but the kinds that read every
-    # producer read the first alone. Of a viewer's, any may hold the token
-    # there is: the first producer may have sent its last, or send none.
-    every = actor.kind in READS_EVERY_PRODUCER
+    # At least one input queue has a token (a port has one producer, so one
+    # queue: `graph.refuse_second_producer`).
     for queues in actor.in_queues.values():
-        if any(queue.size() > 0 for queue in (queues if every else queues[:1])):
+        if queues and queues[0].size() > 0:
             return True
 
     return False
@@ -1383,10 +1381,10 @@ def _streamed_output_path(
 
     ext = port_desc.ext if port_desc and port_desc.ext else ""
     stem = _plan_outputs_runtime._output_stem(plan, port_name)
-    # Producers of one output fire in parallel: each token its own index.
-    with plan._streamed_output_lock:
-        index = plan._streamed_output_counts.get(port_name, 0)
-        plan._streamed_output_counts[port_name] = index + 1
+    # Each token its own index. A port has one producer, which fires once at a
+    # time (`graph.refuse_second_producer`): nothing else counts here.
+    index = plan._streamed_output_counts.get(port_name, 0)
+    plan._streamed_output_counts[port_name] = index + 1
     out_dir = Path(plan.streamed_out_dir or ".")
     if index == 0:
         dst = out_dir / f"{stem}{ext}"
@@ -3737,22 +3735,21 @@ def _step_workflow_instance(
 def _step_viewer(actor: RuntimeActor, plan: FifoPlan, verbose: bool) -> bool:
     """Consume tokens from viewer inputs (sink — no output).
 
-    A firing takes every token that waits, whichever producers sent them:
-    the ports in their order, each port's producers in the order they are
-    connected, each producer's tokens as it sent them. The order is read from
-    the graph and the queues alone, so a resume from a checkpoint, whose
-    queues hold what the stopped run's held, takes them alike. Which tokens
-    had come by a firing is the run's own (its producers fire in parallel):
-    the journal says each firing's queues, in the order taken, with how many
-    of each, and a replay takes those."""
+    A firing takes every token that waits, port by port, in the order the
+    ports are connected. The order is read from the graph and the queues
+    alone, so a resume from a checkpoint, whose queues hold what the stopped
+    run's held, takes them alike. Which tokens had come by a firing is the
+    run's own (the producers of its ports fire in parallel): the journal says
+    each firing's queues, in the order taken, with how many of each, and a
+    replay takes those."""
     fired = False
-    for queues in actor.in_queues.values():
-        for q in queues:
-            while q.size() > 0:
-                token = q.dequeue()
-                if verbose:
-                    logger.info("Viewer %s consumed: %s", actor.name, token)
-                fired = True
+    for port_name in actor.in_queues:
+        q = actor.in_queues[port_name][0]
+        while q.size() > 0:
+            token = q.dequeue()
+            if verbose:
+                logger.info("Viewer %s consumed: %s", actor.name, token)
+            fired = True
     if fired:
         actor.fire_count += 1
     return fired

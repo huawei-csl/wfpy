@@ -213,17 +213,25 @@ A direction written by a name (`direction=OUT`) is stated, and this reading
 does not follow the name: the port is drawn by its name, no warning is given
 for it, and no connection is refused for it.
 
-Two wiring mistakes the runtime warns of when the graph is built are said on
-the node too, in the runtime's words and at the later `connect()`: a producer
-connected into an input port after another (code `second_producer`, on the
-node of the input, an `if_`'s `cond` and a `loop`'s `iter` included; not for a
-viewer, which reads every producer), and a
-`connect()` of two ports already connected (code `duplicate_connection`, on
-the node the connection goes into, or on its producer when it goes into an
-output of the workflow). The second of two such `connect()` calls is one edge
-with the first, here and at run time: the graph has one edge for the pair.
-Only what the source shows is said: nothing is said of a `connect()` inside
-a helper function, which the runtime warns of.
+A port has one connection into it. A second producer into one port is an error
+(code `second_producer`), since a run refuses the workflow: an input port of a
+node of any kind, a viewer included, an `if_`'s `cond`, a `loop`'s `iter`, and
+an output of the workflow. The graph is `partial`, and says the run's words,
+with the line of the later `connect()`: in its `errors`, on the node the port
+is of (the output's own node for an output of the workflow), and on the later
+edge (`metadata.isErrored`, `metadata.errorMessage`). Every edge is still drawn.
+
+A `connect()` of two ports already connected is no second producer. It is said
+as a warning, in the runtime's words and at the later `connect()` (code
+`duplicate_connection`, on the node the connection goes into, or on its
+producer when it goes into an output of the workflow). The second of two such
+`connect()` calls is one edge with the first, here and at run time: the graph
+has one edge for the pair.
+
+Of both, only what the source shows is said: nothing of a `connect()` inside a
+helper function or in a block this reading does not read, nor a second producer
+of a `connect()` below a `return` or a `raise`, which a run may not come to. The
+run says those.
 
 The body is read in the order it runs, and a name stands, at each statement,
 for the node it holds there: `q = p` makes `q` stand for `p`'s node, and a
@@ -314,10 +322,10 @@ tell: one with a decorator that is not wfpy's, with a metaclass, with several
 bases or one from another package, or one that another line changes; and nothing
 of an action whose keys are written by a name.
 
-The codes of a graph's warnings: `port_without_direction`, `second_producer`,
+The codes of a graph's warnings: `port_without_direction`,
 `duplicate_connection`, `name_withheld`, `block_not_read`, `type_not_read`,
 `end_not_read`, `action_key`. The codes of its errors: `syntax_error`,
-`port_name_shared`, `node_not_port`, `not_a_port`.
+`port_name_shared`, `second_producer`, `node_not_port`, `not_a_port`.
 
 A nested workflow's node says the `*args` and `**kwargs` its body ran with in
 `meta.variadicParameters` (`name`, `variadic`: `positional` or `keyword`,
@@ -387,6 +395,14 @@ writes, with code `duplicate_connection`, the line of that `connect()` in
 to b.In at line 20. One connection joins two ports: wfpy would keep the first
 and ignore a second.`). Where a node's name is bound more than once, only the
 block the new `connect()` goes in is read for it.
+
+They refuse a second producer into a port that has one, in every form of an
+end, with code `second_producer` and the file as it was. `details` has the
+`source` and the `target` asked for, the `producer` that is connected already
+and the `line` of its `connect()`; the message is the run's (`b.Out cannot go
+into n.In: a.Out is already connected to it. See line 20 of flow.py. Only one
+connection can go into a port. ...`). To move a connection to another
+producer, delete it first (`deleteEdge`), then `connect`.
 
 An op that is given a port writes the attribute that reaches it, whichever
 word it is given: `connect` with `{"type": "actor", "actor": "b", "port":

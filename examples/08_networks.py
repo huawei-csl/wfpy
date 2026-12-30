@@ -24,9 +24,10 @@ is the sum of the ``Ones`` stream so far.
 
 Two limitations worth knowing (both by design):
 
-* **Inputs do not fan in.** An input port reads from a single source; pointing
-  two producers at one port silently ignores the second. To merge streams, use a
-  task with one input port per source (03, 06).
+* **A port takes one connection.** An output goes to any number of inputs, but
+  an input has exactly one connection into it. Connect a second and the workflow
+  does not start: the error names the port and the two lines. To merge streams,
+  use a task with one input port for each source (03, 06).
 * **No backpressure.** Queues are unbounded, so a feedback loop must
   *self-terminate* — here, because ``Ones`` stops. An endless generator would run
   forever.

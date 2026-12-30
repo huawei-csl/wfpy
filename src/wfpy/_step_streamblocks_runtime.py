@@ -73,11 +73,10 @@ def _hand_on_network(actor: Any, network: str, plan: Any) -> bool:
     meta: TaskMeta = actor.meta
     connected = [name for name in meta.input_ports if actor.in_queues.get(name)]
     if connected:
-        if any(q.size() == 0 for name in connected for q in actor.in_queues[name]):
+        if any(actor.in_queues[name][0].size() == 0 for name in connected):
             return False
         for name in connected:
-            for q in actor.in_queues[name]:
-                q.dequeue()
+            actor.in_queues[name][0].dequeue()
     elif actor.fire_count > 0:
         return False
 
@@ -121,13 +120,12 @@ def _step_streamblocks_instance(
     # Every input must have a token, as for any other actor.
     for port_name in meta.input_ports:
         queues = actor.in_queues.get(port_name) or []
-        if not queues or any(q.size() == 0 for q in queues):
+        if not queues or queues[0].size() == 0:
             return False
 
     input_values: dict[str, str] = {}
     for port_name in meta.input_ports:
-        for q in actor.in_queues.get(port_name, []):
-            input_values[port_name] = str(q.dequeue())
+        input_values[port_name] = str(actor.in_queues[port_name][0].dequeue())
 
     # One directory per firing for anything folder-shaped, so a rewritten design
     # keeps its earlier versions instead of overwriting them.

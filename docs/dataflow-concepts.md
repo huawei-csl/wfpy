@@ -272,9 +272,13 @@ Behaviours that are easy to trip over, all verified against the current version.
 - **A zero-input action needs `consumes={}` explicitly.** Omitting `consumes`
   means "infer from input ports"; such an action never fires on its own when the
   actor has any input port.
-- **Inputs do not fan in.** An input port reads from a single source; a second
-  edge into the same port is silently ignored. To merge streams, give the actor
-  one input port per source (a join) — see 03 and 06.
+- **A port takes one connection.** An output port can be connected to any
+  number of input ports, and each gets its own copy of every token. An input
+  port has exactly one connection into it, and so has an output of the workflow
+  itself. A second one is an error: the workflow does not start, and the message
+  names the port, the two that go into it and their lines. This holds for every
+  kind of node, a `@viewer` too. To join streams, give the actor one input port
+  for each source — see 03 and 06.
 - **No backpressure.** Queues are unbounded, so a feedback loop must
   *self-terminate* (a guard eventually stops production). An endless generator
   runs forever.

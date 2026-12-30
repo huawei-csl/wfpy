@@ -43,10 +43,9 @@ from wfpy._drawable_source import (
 from wfpy._source_bytes import SourceError, SourceFile, lenient_text, read_source
 from wfpy._source_repair import SourceFault
 from wfpy.graph import (
-    READS_EVERY_PRODUCER,
     duplicate_connection_notice,
     duplicate_connection_refusal,
-    second_producer_notice,
+    second_producer_refusal,
 )
 from wfpy._action_keys import CODE as ACTION_KEY
 from wfpy._action_keys import port_of_key, rows_declared, static_key_faults
@@ -2235,20 +2234,28 @@ def _touches(edge: dict[str, Any], names: set[str]) -> bool:
     )
 
 
+def _written_end(end: dict[str, Any]) -> str:
+    """An end of a static graph's edge as a `connect()` writes it."""
+    if end.get("kind") == "workflow":
+        return f'"{end.get("port", "")}"'
+    return f"{end.get('nodeId', '')}.{end.get('port', '')}"
+
+
+#: The code of a second producer into one port (`graph.SecondProducer`).
+SECOND_PRODUCER = "second_producer"
+
+
 def _wiring_notices(
     node_id: str,
     edges: list[dict[str, Any]],
     *,
-    second_producers: bool,
     unknown: set[str] = frozenset(),  # type: ignore[assignment]
 ) -> list[dict[str, Any]]:
     """The warnings of node ``node_id`` of a static graph, in the order the
     source writes its edges, in the runtime's words
     (`graph.warn_wiring_mistakes`), each at the later `connect()`: a
     `connect()` of two ports already joined, on the node it goes into (on its
-    producer when it goes into a boundary output), and, with
-    ``second_producers``, each producer connected into one of its input
-    ports after another.
+    producer when it goes into a boundary output).
 
     Only what the source shows is said. An edge on a name bound to more than
     one node (``unknown``) is left out, as a node the runtime knows by an
@@ -2256,18 +2263,7 @@ def _wiring_notices(
     is read with the helper's parameters: the runtime warns of those, this
     reading withholds them."""
 
-    def written(end: dict[str, Any]) -> str:
-        if end.get("kind") == "workflow":
-            return f'"{end.get("port", "")}"'
-        return f"{end.get('nodeId', '')}.{end.get('port', '')}"
-
-    def placed(notice: dict[str, Any], edge: dict[str, Any]) -> dict[str, Any]:
-        if isinstance(edge.get("location"), dict):
-            notice["location"] = dict(edge["location"])
-        return notice
-
     joined: dict[tuple[str, str], dict[str, Any]] = {}
-    first: dict[str, str] = {}
     notices: list[dict[str, Any]] = []
     if node_id in unknown:
         return []
@@ -2275,37 +2271,114 @@ def _wiring_notices(
         if _touches(edge, unknown):
             continue
         source, target = edge.get("from") or {}, edge.get("to") or {}
-        pair = (written(source), written(target))
+        pair = (_written_end(source), _written_end(target))
         on_this = (target.get("kind") == "node" and target.get("nodeId") == node_id) or (
             target.get("kind") != "node"
             and source.get("kind") == "node"
             and source.get("nodeId") == node_id
         )
         earlier_edge = joined.setdefault(pair, edge)
-        if earlier_edge is not edge:
-            if on_this:
-                line = (earlier_edge.get("location") or {}).get("line")
-                message = duplicate_connection_notice(
-                    pair[1], pair[0], line if isinstance(line, int) else None
-                )
-                notices.append(
-                    placed(
-                        {"severity": "warning", "code": "duplicate_connection", "message": message},
-                        edge,
-                    )
-                )
+        if earlier_edge is edge or not on_this:
             continue
-        if not second_producers or target.get("kind") != "node" or target.get("nodeId") != node_id:
-            continue
-        port_name = str(target.get("port", ""))
-        earlier = first.setdefault(port_name, pair[0])
-        if earlier == pair[0]:
-            continue
-        message = second_producer_notice(f"{node_id}.{port_name}", earlier, pair[0])
-        notices.append(
-            placed({"severity": "warning", "code": "second_producer", "message": message}, edge)
+        line = (earlier_edge.get("location") or {}).get("line")
+        message = duplicate_connection_notice(
+            pair[1], pair[0], line if isinstance(line, int) else None
         )
+        notice: dict[str, Any] = {
+            "severity": "warning",
+            "code": "duplicate_connection",
+            "message": message,
+        }
+        if isinstance(edge.get("location"), dict):
+            notice["location"] = dict(edge["location"])
+        notices.append(notice)
     return notices
+
+
+def _is_port_of(end: dict[str, Any], node: dict[str, Any]) -> str:
+    """What the port an edge goes into is of (`graph.second_producer_refusal`):
+    the workflow, a control construct, or a node."""
+    if end.get("kind") == "workflow":
+        return "output"
+    ports = node.get("ports") or [{}]
+    return "control" if all(port.get("role") == "control" for port in ports) else "node"
+
+
+def _known_edges(
+    nodes: list[dict[str, Any]],
+    edges: list[dict[str, Any]],
+    comes_to: Callable[[int], bool],
+) -> list[dict[str, Any]]:
+    """The edges of a static graph that every run makes between the two ports
+    drawn: none on a name this reading does not know the node of
+    (`_bound_more_than_once`, `_named_unknown`), none a helper's body writes,
+    whose ends are the helper's names, and none at a line a run may not come
+    to (``comes_to``)."""
+    unknown = _bound_more_than_once(nodes) | _named_unknown(nodes)
+    drawn = {str(node.get("id", "")) for node in nodes}
+    return [
+        edge
+        for edge in edges
+        if isinstance((edge.get("location") or {}).get("line"), int)
+        and not _touches(edge, unknown)
+        and all(
+            end.get("kind") == "workflow" or end.get("nodeId") in drawn
+            for end in (edge.get("from") or {}, edge.get("to") or {})
+        )
+        and comes_to(edge["location"]["line"])
+    ]
+
+
+def _say_second_producers(
+    nodes: list[dict[str, Any]],
+    edges: list[dict[str, Any]],
+    comes_to: Callable[[int], bool],
+) -> list[dict[str, Any]]:
+    """Say each edge of a static graph into a port that has one already, as a
+    run refuses it (`graph.refuse_second_producer`), in its words and at the
+    later `connect()`: an error on the node of the port (an output of the
+    workflow is a node of the drawing too), the edge marked, and the errors
+    given back for the graph.
+
+    Only what the source shows is said (`_known_edges`)."""
+    drawn = {str(node.get("id", "")): node for node in nodes}
+    first: dict[str, dict[str, Any]] = {}
+    errors: list[dict[str, Any]] = []
+    for edge in _known_edges(nodes, edges, comes_to):
+        source, target, location = edge["from"], edge["to"], edge["location"]
+        port = _written_end(target)
+        earlier = first.setdefault(port, edge)
+        if _written_end(earlier["from"]) == _written_end(source):
+            continue  # the pair again is one edge (`_wiring_notices`)
+        node = drawn.get(
+            f"wf:output:{target['port']}" if target["kind"] == "workflow" else target["nodeId"]
+        )
+        if node is None:
+            continue  # no output of a workflow written as a class
+        message = second_producer_refusal(
+            port,
+            _written_end(earlier["from"]),
+            _written_end(source),
+            _is_port_of(target, node),
+            lines=(earlier["location"]["line"], location["line"]),
+            file=location["file"],
+        )
+        error = {
+            "severity": "error",
+            "code": SECOND_PRODUCER,
+            "message": message,
+            "location": dict(location),
+        }
+        for marked in (node, edge):
+            noted = marked.get("metadata")
+            if not isinstance(noted, dict):
+                noted = marked["metadata"] = {}
+            if marked is node:
+                noted.setdefault("diagnostics", []).append(error)
+            noted["isErrored"] = True
+            noted.setdefault("errorMessage", message)
+        errors.append(copy.deepcopy(error))
+    return errors
 
 
 def load_module(file_path: str) -> tuple[cst.Module, str, str]:
@@ -4965,13 +5038,17 @@ class RewriteEngine:
             for edge in graph["edges"]
         )
 
-    def _drawn_nodes(self, workflow: str | None) -> list[dict[str, Any]]:
-        """The nodes of the graph this engine draws of `workflow`."""
+    def _drawn_graph(self, workflow: str | None) -> dict[str, Any]:
+        """The graph this engine draws of `workflow`, without its children's."""
         cached = getattr(self, "_drawn_cache", None)
         if cached is None or cached[0] is not self.module or cached[1] != workflow:
             graph = self.export_workflow_graph(workflow=workflow, include_nested=False)
-            cached = self._drawn_cache = (self.module, workflow, graph["nodes"])
-        return cast("list[dict[str, Any]]", cached[2])
+            cached = self._drawn_cache = (self.module, workflow, graph)
+        return cast("dict[str, Any]", cached[2])
+
+    def _drawn_nodes(self, workflow: str | None) -> list[dict[str, Any]]:
+        """The nodes of the graph this engine draws of `workflow`."""
+        return cast("list[dict[str, Any]]", self._drawn_graph(workflow)["nodes"])
 
     def port_as_written(
         self, expr: str, side: str, workflow: str | None = None, *, shown: bool = False
@@ -6408,6 +6485,7 @@ class RewriteEngine:
         # ports an edge ends on, and the workflow's own inputs and outputs.
         elsewhere = [*self._add_static_ports(fn, nodes, edges), *refused]
         _say_sides(nodes, edges)
+        elsewhere.extend(_say_second_producers(nodes, edges, self._comes_to(fn)))
         # A pair of ports connected twice is one edge, as at run time
         # (`graph.WorkflowGraph.add_connection`): no two edges of one
         # `edgeId`. The later `connect()` is said on the node above.
@@ -6520,6 +6598,12 @@ class RewriteEngine:
         _say_sides(payload["nodes"], payload["edges"])
         payload["file"] = self.file_path
         return payload
+
+    def _comes_to(self, fn: cst.FunctionDef) -> Callable[[int], bool]:
+        """Whether a run of the workflow ``fn`` comes to a line of its body
+        that has a `connect()` of wfpy's (`_unread_blocks.Reader.connects`)."""
+        lines = self._unread_reader().connects(self._line_of(fn))
+        return lambda line: line in lines
 
     def _names_the_workflow_binds(
         self, fn: cst.FunctionDef, tree: ast.Module | None = None
@@ -6800,22 +6884,11 @@ class RewriteEngine:
                             },
                         }
                     )
-            # The runtime warns of a producer connected into an input port
-            # after another, and of two ports joined twice
-            # (`graph.warn_wiring_mistakes`), when the graph is built; nothing
-            # is run here, so the graph says it on the node, in the runtime's
-            # words and at the later `connect()`. A second producer only of a
-            # node whose kind is known: a viewer reads them all.
-            control_node = any(entry.get("control") for entry in declared_by_ref[ref])
-            notices.extend(
-                _wiring_notices(
-                    name,
-                    edges,
-                    second_producers=control_node
-                    or (defined[ref] is not None and defined[ref][0] not in READS_EVERY_PRODUCER),
-                    unknown=unknown,
-                )
-            )
+            # The runtime warns of two ports joined twice when the graph is
+            # built (`graph.warn_wiring_mistakes`); nothing is run here, so
+            # the graph says it on the node, in the runtime's words and at
+            # the later `connect()`.
+            notices.extend(_wiring_notices(name, edges, unknown=unknown))
             node["ports"] = ports
             if notices:
                 # A warning is no fault of the graph: the node is not
@@ -7567,6 +7640,7 @@ class RewriteEngine:
         block, at = place
         if block is not target_block:
             scope_control = scope_branch = None
+        before = self.module, self._drawn_graph(workflow)
         call = cst.Call(func=cst.Name("connect"), args=[cst.Arg(value=end) for end in ends])
         stmt = cst.SimpleStatementLine([cst.Expr(call)])
         new_stmt_body = self._strip_placeholder_pass([*block.body[:at], stmt, *block.body[at:]])
@@ -7576,7 +7650,72 @@ class RewriteEngine:
         if not self._binds("connect", fn):
             # A file that says `wfpy.connect`, or connects nothing yet.
             self._set_module(self._ensure_import(self.module, "wfpy", ["connect"], plain=True))
+        self._refuse_second_producer(workflow, stmt, from_expr, to_expr, *before)
         self._warn_in_doubt(workflow, stmt, ends, "Connected")
+
+    def _refuse_second_producer(
+        self,
+        workflow: str | None,
+        stmt: cst.CSTNode,
+        from_expr: str,
+        to_expr: str,
+        module: cst.Module,
+        drawn: dict[str, Any],
+    ) -> None:
+        """Refuse the `connect()` this op wrote at `stmt`, and put `module`
+        back, where the port it goes into has a producer: the workflow would
+        not start (`graph.refuse_second_producer`). Read from the graph the
+        edit leaves, so that whatever name an end is written by it is the
+        port of the node it names there; `drawn` is the graph before it,
+        which has the line of the other `connect()` as the file has it."""
+        fn, _body = self._get_workflow_body(workflow)
+        left = self._drawn_graph(workflow)
+        edges = _known_edges(left["nodes"], left["edges"], self._comes_to(fn))
+        line = self._line_of(stmt)
+        written = next((edge for edge in edges if edge["location"]["line"] == line), None)
+        if written is None:
+            return
+        port, producer = _written_end(written["to"]), _written_end(written["from"])
+        other = next(
+            (
+                edge
+                for edge in edges
+                if _written_end(edge["to"]) == port and _written_end(edge["from"]) != producer
+            ),
+            None,
+        )
+        if other is None:
+            return
+        nodes = {str(node["id"]): node for node in left["nodes"]}
+        first = _written_end(other["from"])
+        joined_at = next(
+            (
+                edge["location"]["line"]
+                for edge in drawn["edges"]
+                if edge.get("edgeId") == other.get("edgeId") and edge.get("location")
+            ),
+            None,
+        )
+        self._set_module(module)
+        raise RewriteError(
+            message=second_producer_refusal(
+                port,
+                first,
+                producer,
+                _is_port_of(written["to"], nodes.get(str(written["to"].get("nodeId")), {})),
+                lines=(joined_at,),
+                file=self.file_path,
+            ),
+            diagnostic={
+                "code": SECOND_PRODUCER,
+                "details": {
+                    "source": from_expr,
+                    "target": to_expr,
+                    "producer": first,
+                    "line": joined_at,
+                },
+            },
+        )
 
     def connection_written(
         self,

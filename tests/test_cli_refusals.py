@@ -42,6 +42,18 @@ def flow():
     connect(e.Out, "Out")
 """
 
+#: Two producers into one port.
+_TWICE = _FLOW + """
+
+@workflow(inputs={"In": str})
+def twice():
+    a, b, e = Echo(), Echo(), Echo()
+    connect("In", a.In)
+    connect("In", b.In)
+    connect(a.Out, e.In)
+    connect(b.Out, e.In)
+"""
+
 
 def _wfpy(cwd: Path, *argv: str) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
@@ -59,6 +71,7 @@ def project(tmp_path: Path) -> Path:
     done = _wfpy(tmp_path, "run", "flow.py", "-i", "In=x", "--out-dir", "out", "--run-id", "ok")
     assert done.returncode == 0, done.stderr
     (tmp_path / "a-file").write_text("")
+    (tmp_path / "twice.py").write_text(_TWICE)
     for folder, text in _NOT_CHECKPOINTS.items():
         (tmp_path / folder).mkdir()
         (tmp_path / folder / "run.wf-checkpoint.json").write_text(text)
@@ -141,6 +154,12 @@ _CASES = {
         ["-i", "In=x", "--resume-context-from", "{tmp}/nowhere.json"],
         "Error: --resume-context-from: no file {tmp}/nowhere.json",
     ),
+    "two producers into one port": (
+        ["{tmp}/twice.py", "--workflow", "twice", "-i", "In=x"],
+        "Error: b.Out cannot go into e.In: a.Out is already connected to it. See lines 30 and "
+        "31 of twice.py. Only one connection can go into a port. Give e an input port for "
+        "each, or put a node that merges them in front of it.",
+    ),
 }
 
 
@@ -154,8 +173,10 @@ def test_a_refused_command_line_is_one_line_and_leaves_no_run(
     argv = [word.replace("{tmp}", tmp) for word in argv]
     if "--out-dir" not in argv:
         argv += ["--out-dir", "out"]
+    if not argv[0].endswith(".py"):
+        argv.insert(0, "flow.py")
     before = _folders(project / "out")
-    done = _wfpy(project, "run", "flow.py", *argv, *(["--verbose"] if verbose else []))
+    done = _wfpy(project, "run", *argv, *(["--verbose"] if verbose else []))
     assert done.returncode == 1, done.stderr
     lines = [line for line in done.stderr.splitlines() if line.strip()]
     assert lines[-1] == said.replace("{tmp}", tmp), done.stderr
@@ -270,6 +291,7 @@ def _told() -> dict[str, tuple[BaseException, bool]]:
     from wfpy._models_needed import ModelsMissing
     from wfpy._validation_runtime import FileGone, refused
     from wfpy.connectors import Refusal, SettingRefused
+    from wfpy.graph import Connection, SecondProducer, WorkflowGraph
 
     rows: dict[str, tuple[BaseException, bool]] = {
         "refused by run()": (refused(ValueError("no such input")), True),
@@ -299,6 +321,10 @@ def _told() -> dict[str, tuple[BaseException, bool]]:
         "an http-media failure": (Failure("the server said 500"), True),
         "a generation's input with no file": (InputRefused("the file does not exist"), True),
         "a file a token names, gone": (FileGone("output 'Out' of k names ..."), True),
+        "two producers into one port": (
+            SecondProducer("b.Out cannot ...", WorkflowGraph("flow"), Connection("A", "Out")),
+            True,
+        ),
         "wfpy's own request to its host": (client.ModelHostError("bad-request", "?"), False),
         "a ValueError of a task": (ValueError("a task's own"), False),
         "a RuntimeError of wfpy": (RuntimeError("a bug"), False),
@@ -323,6 +349,7 @@ _TOLD_ROWS = [
     "an http-media failure",
     "a generation's input with no file",
     "a file a token names, gone",
+    "two producers into one port",
     "wfpy's own request to its host",
     "a ValueError of a task",
     "a RuntimeError of wfpy",

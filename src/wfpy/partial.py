@@ -10,7 +10,7 @@ from wfpy._source_bytes import lenient_text
 from wfpy.graph import ActorRecord
 from wfpy.graph import export_graph_json
 from wfpy._node_names import BodyNames
-from wfpy.graph import WorkflowGraph
+from wfpy.graph import SecondProducer, WorkflowGraph, second_producers
 
 
 @dataclass
@@ -53,6 +53,9 @@ def build_partial_graph(
     on the nodes it belongs to. Where that reading cannot be made either, a
     conservative AST-only stub keeps at least the node names.
     """
+    if isinstance(exc, SecondProducer):
+        # The body ran to its end: the graph it made, the error on it.
+        return _finalize_graph(exc.graph, [], partial=True)
     top_error = PartialError(message=_format_exc(exc), file=file_path)
     errors: list[PartialError] = [top_error]
 
@@ -650,6 +653,31 @@ def _apply_node_flags(
                     break
 
 
+def _mark_second_producers(data: dict[str, Any], graph: WorkflowGraph) -> None:
+    """Say each connection into a port that has one already
+    (`graph.second_producers`) on the node of the port, at the later
+    ``connect()``, and mark its edge: the export of ``graph``, whose edges
+    are its connections one for one."""
+    exported = data["graph"]
+    nodes = {node["id"]: node for node in exported["nodes"]}
+    edges = {id(conn): edge for conn, edge in zip(graph.connections, exported["edges"])}
+    for conn, message in second_producers(graph):
+        edge = edges[id(conn)]
+        node = nodes[edge["toNode"]]
+        meta = node.setdefault("meta", {})
+        meta.setdefault("diagnostics", []).append(
+            {"severity": "error", "code": "second_producer", "message": message}
+        )
+        for flags in (meta, edge.setdefault("meta", {})):
+            flags["isErrored"] = True
+            flags.setdefault("errorMessage", message)
+        place = conn.called_at or conn.source or {}
+        if isinstance(place.get("line"), int):
+            # For the Problems panel, as a failed connect's.
+            at = {"file": place["file"], "line": place["line"], "column": 1}
+            node.setdefault("location", at)
+
+
 def _finalize_graph(
     graph: WorkflowGraph,
     errors: list[PartialError],
@@ -660,6 +688,7 @@ def _finalize_graph(
     data = export_graph_json(graph)
     if failed_connects:
         _apply_node_flags(data, failed_connects, errors, file_path)
+    _mark_second_producers(data, graph)
     data["partial"] = partial
     data["errors"] = [
         {"message": e.message, "file": e.file, "line": e.line, "column": e.column}

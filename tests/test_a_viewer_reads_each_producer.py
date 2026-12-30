@@ -1,12 +1,11 @@
-"""A viewer shows what each producer of its port sends, whichever of them
-sends, and in whatever order.
+"""A viewer shows what each of its producers sends, whichever of them sends,
+and in whatever order.
 
-A port has a queue for each producer connected into it. The scheduler asked
-whether the first of them held a token, for every kind of node: a viewer
-whose first producer had sent its last, or sent nothing, was not fired for
-the others' tokens, which stayed on their queues at the run's end
-(``leftovers``) and were never shown. Only a producer whose token came while
-the first's still waited was read.
+An input port has one producer (`tests/test_a_port_has_one_producer.py`), so
+a viewer of several has a port for each. It takes whatever waits on any of
+them, so it is fired for a token on one of its ports while the others have
+none: a producer that has sent its last, or sends nothing, holds back no
+other's token, in a run, in one again at a step, and in one resumed.
 
 No row goes by a time: a producer sends once the viewer has fired as many
 times as its *turn* says, which its guard reads in the run's journal, and the
@@ -25,20 +24,7 @@ from typing import Any
 import pytest
 
 import wfpy
-from wfpy import (
-    Port,
-    action,
-    agent,
-    connect,
-    guard,
-    run,
-    streamblocks,
-    task,
-    tool,
-    viewer,
-    workflow,
-)
-from wfpy.runner import _build_workflow_graph, _is_actor_maybe_ready, build_plan
+from wfpy import Port, action, connect, guard, run, streamblocks, task, viewer, workflow
 
 
 def _shown(folder: Path) -> list[list[str]]:
@@ -83,20 +69,23 @@ class Send:
 @viewer
 class Show:
     class Ports:
-        In = Port[str](direction="in")
+        P = Port[str](direction="in")
+        Q = Port[str](direction="in")
+        R = Port[str](direction="in")
 
 
 def _three(order: str) -> Any:
-    """Three producers of one viewer's port, connected ``p``, ``q``, ``r``;
-    those of *order* send, each once the one before it was shown."""
+    """Three producers of one viewer, a port for each, connected ``p``,
+    ``q``, ``r``; those of *order* send, each once the one before it was
+    shown."""
 
     @workflow(outputs={})
     def flow() -> None:
         p, q, r = (Send(turn=order.find(name)) for name in "pqr")
         show = Show()
-        connect(p.Out, show.In)
-        connect(q.Out, show.In)
-        connect(r.Out, show.In)
+        connect(p.Out, show.P)
+        connect(q.Out, show.Q)
+        connect(r.Out, show.R)
 
     return flow
 
@@ -122,9 +111,9 @@ def test_a_firing_takes_what_waits_in_the_order_of_the_connections(tmp_path: Pat
     def flow() -> None:
         p, q, r = Send(turn=0), Send(turn=0), Send(turn=0)
         show = Show()
-        connect(r.Out, show.In)
-        connect(p.Out, show.In)
-        connect(q.Out, show.In)
+        connect(r.Out, show.R)
+        connect(p.Out, show.P)
+        connect(q.Out, show.Q)
 
     run(flow, out_dir=tmp_path, run_id="r", max_workers=1)
     assert _shown(tmp_path / "r") == [["r", "p", "q"]]
@@ -183,9 +172,9 @@ def test_a_resumed_run_shows_what_waited(
         p, q, r = (Send(turn=0 if name in sends else -1) for name in "pqr")
         fail = Fail()  # with one worker: after the producers, before the viewer
         show = Show()
-        connect(p.Out, show.In)
-        connect(q.Out, show.In)
-        connect(r.Out, show.In)
+        connect(p.Out, show.P)
+        connect(q.Out, show.Q)
+        connect(r.Out, show.R)
         connect(fail.Out, "Out")
 
     with pytest.raises(RuntimeError, match="on purpose"):
@@ -193,7 +182,7 @@ def test_a_resumed_run_shows_what_waited(
     failed = tmp_path / "failed"
     assert _shown(failed) == []
     assert [left["queueId"] for left in _leftovers(failed)] == [
-        f"{name}.Out-->show.In" for name in sends
+        f"{name}.Out-->show.{name.upper()}" for name in sends
     ]
     if by == "journal":
         (failed / "run.wf-checkpoint.json").unlink()
@@ -239,8 +228,8 @@ def test_the_outputs_of_two_nested_workflows_are_shown(tmp_path: Path) -> None:
     def flow() -> None:
         first, second = child(1), child(0)
         show = Show()
-        connect(first.Out, show.In)
-        connect(second.Out, show.In)
+        connect(first.Out, show.P)
+        connect(second.Out, show.Q)
 
     run(flow, out_dir=tmp_path, run_id="r")
     assert _shown(tmp_path / "r") == [["second"], ["first"]]
@@ -249,81 +238,30 @@ def test_the_outputs_of_two_nested_workflows_are_shown(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize("order", ["pq", "qp", "p", "q"])
 def test_a_streamblocks_instance_waits_for_one_token_of_each(tmp_path: Path, order: str) -> None:
-    """The other kind that reads every producer fires on one token of each,
-    whichever comes last, as it did. The viewer reads the first to send
-    alone: its firing is the other's turn."""
+    """A `streamblocks` node fires on one token of each of its ports,
+    whichever comes last. The viewer reads the first to send alone: its
+    firing is the other's turn."""
 
     @streamblocks(facade="instance", network="net.py", run=False)
     class Design:
         class Ports:
             stimulus = Port[str](direction="in")
+            weights = Port[str](direction="in")
             out = Port[str](direction="out")
 
     @workflow(outputs={"Out": str})
     def flow() -> None:
         p, q = (Send(turn=order.find(name)) for name in "pq")
         show, design = Show(), Design()
-        connect((p if order[0] == "p" else q).Out, show.In)
+        connect((p if order[0] == "p" else q).Out, show.P)
         connect(p.Out, design.stimulus)
-        connect(q.Out, design.stimulus)
+        connect(q.Out, design.weights)
         connect(design.out, "Out")
 
     out = run(flow, out_dir=tmp_path, run_id="r")
     both = len(order) == 2
     assert [Path(value).name for value in out["Out"] or []] == ["net.py"] * both
+    into = "stimulus" if order == "p" else "weights"
     assert [left["queueId"] for left in _leftovers(tmp_path / "r")] == (
-        [] if both else [f"{order}.Out-->design.stimulus"]
+        [] if both else [f"{order}.Out-->design.{into}"]
     )
-
-
-@task
-class ATask:
-    class Ports:
-        In = Port[str](direction="in")
-
-    @action(consumes={"In": 1})
-    def take(self, text: str) -> None:
-        return None
-
-
-@tool(cmd="true")
-class ATool:
-    class Ports:
-        In = Port[str](direction="in")
-
-
-@agent(prompt="say", transport="mock")
-class AnAgent:
-    class Ports:
-        In = Port[str](direction="in")
-        Out = Port[str](direction="out")
-
-
-@workflow(inputs={"In": str})
-def a_child() -> None:
-    show = Show()
-    connect("In", show.In)
-
-
-@pytest.mark.parametrize(
-    "node, every",
-    [(Show, True), (ATask, False), (ATool, False), (AnAgent, False), (a_child, False)],
-)
-def test_which_producers_the_scheduler_looks_at(node: Any, every: bool) -> None:
-    """Each kind's first producer, and a viewer's others."""
-
-    @workflow(outputs={})
-    def flow() -> None:
-        p, q = Send(turn=0), Send(turn=0)
-        n = node()
-        connect(p.Out, n.In)
-        connect(q.Out, n.In)
-
-    plan = build_plan(_build_workflow_graph(flow._wfpy_workflow))
-    actor = next(a for a in plan.actors if a.name == "n")
-    first, second = actor.in_queues["In"]
-    assert not _is_actor_maybe_ready(actor)
-    second.enqueue("token")
-    assert _is_actor_maybe_ready(actor) is every
-    first.enqueue("token")
-    assert _is_actor_maybe_ready(actor)

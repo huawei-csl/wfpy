@@ -449,6 +449,8 @@ def test_a_name_that_is_another_ports_attribute(tmp_path: Path) -> None:
     assert _edit(path, "connect", from_port=p, to_port=_end("b", "A")) == ['connect("P", b.B)']
     assert _edit(path, "connect", sourceId="wf:Q", targetId="n:b:p:A") == ['connect("Q", b.A)']
     assert _run(path, P="p", Q="q") == {"R": ["A=p B=q"]}
+    # `Q` into both: `P` goes first, since a port takes one connection.
+    _edit(path, "deleteEdge", from_expr='"P"', to_expr="b.B")
     _edit(path, "connect", from_port=q, to_port=_end("b", "A"))
     # `Q` to `b.A` is one connection as a diagram shows it, another in Python.
     before = Path(path).read_text(encoding="utf-8")

@@ -319,6 +319,27 @@ class Reader:
             role, named[0] if named else made_of, ports
         )
 
+    def connects(self, line: int | None) -> range:
+        """The lines of the function defined at `line` (its `def`) that a run
+        of it comes to and whose `connect()` is wfpy's: none of them where
+        the file has a `connect` of its own, and those down to the first
+        `return`, or the first `raise` that no `if` holds."""
+        from wfpy._agent_source import wfpy_name
+
+        tree = self.index.tree(self.file)
+        function = _function_at(tree, line) if tree is not None and line is not None else None
+        if (
+            tree is None
+            or function is None
+            or wfpy_name(tree, ast.Name("connect", ast.Load())) != "connect"
+            or _times_bound(function, "connect")
+        ):
+            return range(0)
+        assert isinstance(function, (ast.FunctionDef, ast.AsyncFunctionDef))
+        last = function.end_lineno or function.lineno
+        returned = [part.lineno for part in _own_parts(function) if isinstance(part, ast.Return)]
+        return range(function.lineno, min([last, *returned, *_raises(function.body)]) + 1)
+
     def _why_unknown(self, dotted: str) -> str:
         head = dotted.partition(".")[0]
         bound = _past_aliases(self.index, self.index.binding(self.file, head, runtime=True))
@@ -494,6 +515,15 @@ def _own_parts(function: ast.AST) -> Iterator[ast.AST]:
         yield part
         if not isinstance(part, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
             todo.extend(ast.iter_child_nodes(part))
+
+
+def _raises(body: list[ast.stmt]) -> Iterator[int]:
+    """The lines of the `raise` statements of ``body`` and of its `with`s."""
+    for statement in body:
+        if isinstance(statement, ast.Raise):
+            yield statement.lineno
+        elif isinstance(statement, (ast.With, ast.AsyncWith)):
+            yield from _raises(statement.body)
 
 
 def _every_run_comes_to(function: ast.AST, line: int) -> bool:

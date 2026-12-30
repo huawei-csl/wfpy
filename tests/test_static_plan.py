@@ -587,13 +587,13 @@ def flow() -> None:
     "a node made in a connect()": "from wfpy import Port, action, connect, task, workflow\n"
     + UP
     + """
-@workflow(inputs={"data": str}, outputs={"res": str})
+@workflow(inputs={"data": str}, outputs={"res": str, "other": str})
 def flow() -> None:
     a = Up()
     connect("data", a.In)
     connect("data", Up().In)
     connect(Up().Out, "res")
-    connect(a.Out, "res")
+    connect(a.Out, "other")
 """,
     # `q = p` names no node: the node is `p`, and `q.In` its port.
     "a node reached by another name": "from wfpy import Port, action, connect, task, workflow\n"
