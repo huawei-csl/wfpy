@@ -35,7 +35,7 @@ from types import SimpleNamespace
 
 import wires_of_helpers
 from wfpy import Port, action, connect, if_, loop, task, workflow
-from wires_of_helpers import Far, far, far as near, far_node, far_two
+from wires_of_helpers import Far, far, far as near, far_node, far_to, far_two, far_use
 
 
 @task
@@ -67,6 +67,19 @@ FAR = """from wfpy import Port, action, connect, task
 
 def far(x, y):
     connect(x.Out, y.In)
+
+
+def far_to(x, y, port="In"):
+    connect(x.Out, getattr(y, port))
+
+
+class Kit:
+    def wire(self, x, y):
+        connect(y.Out, "Out")
+
+
+def far_use(kit, x, y):
+    kit.wire(x, y)
 
 
 def far_two(first, second, third):
@@ -243,6 +256,11 @@ FORMS: dict[str, tuple[str, str, list[str]]] = {
         THREE + "    far_two(a, b, c)\n",
         [A_TO_B, "b.Out -> c.In"],
     ),
+    "in another file, given a port's name": (
+        "",
+        THREE + "    far_to(a, b)\n    far_to(a, c, 'More')\n",
+        [A_TO_B, "a.Out -> c.Other"],
+    ),
     "in another file, a method": ("", TWO + "    Far.wire(a, b)\n", [A_TO_B]),
     "a static method": (
         "class Kit:\n    @staticmethod\n    def wire(x, y):\n        connect(x.Out, y.In)\n",
@@ -337,6 +355,13 @@ FORMS: dict[str, tuple[str, str, list[str]]] = {
 NOT_READ: dict[str, tuple[str, str, list[str], str, list[str]]] = {
     "a spread": (WIRE, TWO + "    two = (a, b)\n    wire(*two)\n", [], "wire", []),
     "a spread after one": (WIRE, TWO + "    of = (b,)\n    wire(a, *of)\n", [], "wire", ["a"]),
+    "a spread before one": (
+        "def wire(x, y):\n    connect(x.Out, y.In)\n    connect(x.Err, 'Out')\n",
+        "    a, b, c = Src(), Dst(), Src()\n    of = (a,)\n    wire(*of, b)\n",
+        [],
+        "wire",
+        [],
+    ),
     "a mapping": (WIRE, TWO + "    how = {'y': b}\n    wire(a, **how)\n", [], "wire", ["a"]),
     "a default a mapping may change": (
         "def wire(x, y, port='In'):\n    connect(x.Out, getattr(y, port))\n",
@@ -411,6 +436,15 @@ NOT_READ: dict[str, tuple[str, str, list[str], str, list[str]]] = {
         "fan",
         ["a"],
     ),
+    "one that calls itself until it has no more": (
+        "from contextlib import suppress\n"
+        "def fan(x, left):\n    with suppress(IndexError):\n        left.pop()\n"
+        "        made = Dst()\n        connect(x.Out, made.In)\n        fan(made, left)\n",
+        "    a = Src()\n    fan(a, [1, 2, 3])\n",
+        ["a.Out -> dst.In"],
+        "fan",
+        ["dst"],
+    ),
     "one that calls itself, whatever happens": (
         "def fan(x, left):\n    made = Dst()\n    connect(x.Out, made.In)\n"
         "    left and fan(made, left - 1)\n    fan(made, left - 1) if left else None\n",
@@ -439,6 +473,14 @@ NOT_READ: dict[str, tuple[str, str, list[str], str, list[str]]] = {
     "one of two nodes": (
         "def pick(x, y, first):\n    if first:\n        return x\n    return y\n",
         THREE + "    p = pick(b, c, True)\n    connect(a.Out, p.In)\n",
+        [],
+        "`p.In` says which port",
+        ["a"],
+    ),
+    "a node it is given, or a new one": (
+        "def pick(x, first):\n    if first:\n        return getattr(x, 'me', x)\n"
+        "    return Dst()\n",
+        TWO + "    p = pick(b, True)\n    connect(a.Out, p.In)\n",
         [],
         "`p.In` says which port",
         ["a"],
@@ -528,10 +570,33 @@ NOT_READ: dict[str, tuple[str, str, list[str], str, list[str]]] = {
         ["b"],
     ),
     "a method of one of two bases": (
-        "class One:\n    pass\n"
-        "class Two:\n    def wire(self, x, y):\n        connect(x.Out, y.In)\n"
+        "class Base:\n    def wire(self, x, y):\n        connect(y.Out, 'Out')\n"
+        "class One(Base):\n    pass\n"
+        "class Two(Base):\n    def wire(self, x, y):\n        connect(x.Out, y.In)\n"
         "class Kit(One, Two):\n    pass\n",
         TWO + "    kit = Kit()\n    kit.wire(a, b)\n",
+        [],
+        "kit.wire",
+        ["a", "b"],
+    ),
+    "a method of an object another file is given": (
+        "class Kit:\n    def wire(self, x, y):\n        connect(x.Out, y.In)\n",
+        TWO + "    kit = Kit()\n    far_use(kit, a, b)\n",
+        [],
+        "far_use",
+        ["a", "b"],
+    ),
+    "a method of what an object holds": (
+        "class Kit:\n    def wire(self, x, y):\n        connect(x.Out, y.In)\n",
+        TWO + "    n = SimpleNamespace(kit=Kit())\n    n.kit.wire(a, b)\n",
+        [],
+        "n.kit.wire",
+        ["a", "b"],
+    ),
+    "a method of what a helper gives": (
+        "class Kit:\n    def wire(self, x, y):\n        connect(x.Out, y.In)\n"
+        "def kits():\n    return [Kit()][0]\n",
+        TWO + "    kit = kits()\n    kit.wire(a, b)\n",
         [],
         "kit.wire",
         ["a", "b"],
@@ -569,6 +634,10 @@ NOT_READ: dict[str, tuple[str, str, list[str], str, list[str]]] = {
 #: Calls a run refuses, or that run nothing: no edge.
 NO_EDGE = {
     "a call without an argument": (WIRE, TWO + "    wire(a)\n"),
+    "a call without one that is not used": (
+        "def wire(x, y):\n    connect(x.Out, 'Out')\n",
+        TWO + "    wire(a)\n",
+    ),
     "a call with one too many": (WIRE, TWO + "    wire(a, b, a)\n"),
     "a name of the caller": ("def wire(y):\n    connect(a.Out, y.In)\n", TWO + "    wire(b)\n"),
     "a generator": (WIRE + "    yield x\n", TWO + "    wire(a, b)\n"),
@@ -673,6 +742,21 @@ def test_a_helper_s_connections_are_between_what_its_call_gives_it(written: Any,
     assert "not_read" not in json.dumps(static)
 
 
+@pytest.mark.parametrize(
+    ("form", "scope"),
+    [
+        ("in a construct", "scope:when:then"),
+        ("makes a construct", "scope:chosen:then"),
+        ("is given a construct", "scope:chosen:then"),
+        ("is given a loop", "scope:each:body"),
+    ],
+)
+def test_a_connection_of_a_helper_is_in_its_construct(written: Any, form: str, scope: str) -> None:
+    """By the name the workflow's body has for the construct."""
+    helpers, body, _edges = FORMS[form]
+    assert [edge["scope"] for edge in _sidecar(written(helpers, body))["edges"]] == [scope]
+
+
 @pytest.mark.parametrize("form", NOT_READ)
 def test_a_call_that_is_not_read_is_said_and_draws_no_wrong_edge(written: Any, form: str) -> None:
     helpers, body, edges, says, nodes = NOT_READ[form]
@@ -718,6 +802,7 @@ CHANGES = {
         "over(n, c)",
     ),
     "set by a function in it": ("", "def turn():\n        n.b = c\n\n    turn()"),
+    "set by a lambda": ("", "turn = lambda: setattr(n, 'b', c)\n    turn()"),
     "set by a builtin": ("", "setattr(n, 'b', c)"),
     "set by a call of a call": ("", "vars(n).update(b=c)"),
     "set in its dict": ("", "n.__dict__['b'] = c"),
@@ -752,6 +837,27 @@ def test_the_names_of_the_body_that_may_have_changed_are_not_read(
     drawn = _sidecar(path)
     assert _drawn(drawn)[1] == []
     assert [code for code, _line, _message in _said(drawn)] == ["block_not_read"]
+
+
+def test_an_object_the_module_makes_twice_is_not_read(written: Any) -> None:
+    path = written(
+        "class Kit:\n    def wire(self, x, y):\n        connect(x.Out, y.In)\n"
+        "class Other:\n    def wire(self, x, y):\n        connect(y.Out, 'Out')\n"
+        "kit = Kit()\nkit = Other()\n",
+        TWO + "    kit.wire(a, b)\n",
+    )
+    assert _drawn(_run(path)[0])[1] == ['b.Out -> "Out"']
+    assert _drawn(_sidecar(path))[1] == []
+
+
+def test_a_factory_s_own_workflow_is_not_said_for_the_call(written: Any) -> None:
+    path = written(
+        'def make():\n    @workflow(inputs={"In": str}, outputs={})\n    def child():\n'
+        '        d = Dst()\n        connect("In", d.In)\n\n    return child\n',
+        "    a = Src()\n    inner = make()()\n    kinds = [make()]\n    connect(a.Out, inner.In)\n",
+    )
+    assert _drawn(_run(path)[0])[1] == _drawn(_sidecar(path))[1] == ["a.Out -> inner.In"]
+    assert _said(_sidecar(path)) == []
 
 
 def test_a_namespace_of_the_file_is_not_python_s(written: Any) -> None:

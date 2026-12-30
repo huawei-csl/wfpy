@@ -4355,6 +4355,16 @@ class RewriteEngine:
             writes = reader.called(*named)
         elif isinstance(call.func, cst.Name):
             writes = reader.called_here(into.defined_here(call.func.value, self))
+        keys = [
+            key
+            for arg in call.args
+            for name in _names_read(arg.value)
+            if (key := flow.lookup(name)) is not None
+        ]
+        if named is None and keys and isinstance(call.func, cst.Attribute):
+            # A method of an object that only a run says, given a node.
+            if set(_names_read(call.func)) & (flow.lost | set(flow.parts)):
+                writes = ["connections"]
         # What is given a helper may call it: `partial(wire, a)`.
         given = [self._function_name(arg.value, into) for arg in call.args]
         for function in given if "connections" not in writes else ():
@@ -4363,12 +4373,6 @@ class RewriteEngine:
         if "connections" not in writes:
             return
         callee = _expr_to_code(call.func)
-        keys = [
-            key
-            for arg in call.args
-            for name in _names_read(arg.value)
-            if (key := flow.lookup(name)) is not None
-        ]
         self._say_helper_not_read(
             flow, flow.call_site or into.place(call), flow.called or callee, writes, keys, into.file
         )
