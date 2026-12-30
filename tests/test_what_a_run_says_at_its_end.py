@@ -641,6 +641,66 @@ def test_a_resumed_run_says_the_files_it_knows(ran: Callable[..., Ran]) -> None:
     assert said(continued) == [VIEWERS, "fox1.txt", "fox2.txt", "fox3.txt"]
 
 
+TWO_PRODUCERS = """\
+@task
+class Late:
+    class Ports:
+        In = Port[File](direction="in")
+        Out = Port[File](direction="out")
+
+    @action(consumes={"In": 1}, produces={"Out": 1})
+    def pass_on(self, In):
+        import os
+
+        if "SHOWN" not in os.environ:  # by the run this one resumes
+            once_shown()
+        if "FAILS" in os.environ:
+            raise RuntimeError("the second")
+        return In
+
+
+@workflow(inputs={"A": str, "B": str})
+def top():
+    first, second = Write(), Write()
+    late = Late()
+    show_file = Show()
+    connect("A", first.Word)
+    connect("B", second.Word)
+    connect(second.Made, late.In)
+    connect(first.Made, show_file.In)
+    connect(late.Out, show_file.In)
+"""
+
+
+def test_the_file_of_a_late_second_producer_is_said(ran: Callable[..., Ran]) -> None:
+    """The viewer has shown its first producer's file, and that producer has
+    no more, when the second's comes: in a run, one run again at a step and
+    one resumed."""
+
+    def said(done: Ran) -> list[str]:
+        assert done.code == 0, done.err
+        assert json.loads((done.folder / "run.wf-queues.json").read_text())["leftovers"] == []
+        heading, *lines = done.end().splitlines()
+        return [heading, *(Path(line).name for line in lines)]
+
+    words = ("-i", "A=fox", "-i", "B=owl")
+    whole = ran(TWO_PRODUCERS, *words, run_id="whole")
+    assert said(whole) == [VIEWERS, "fox.txt", "owl.txt"]
+    for step in (0, 3, 5):
+        again = ran(
+            TWO_PRODUCERS, "--resume-from", str(whole.folder), f"--at-step={step}", run_id=f"{step}"
+        )
+        assert said(again) == [VIEWERS, "fox.txt", "owl.txt"], step
+    failed = ran(TWO_PRODUCERS, *words, env={"FAILS": "1"}, run_id="failed")
+    assert failed.code == 1
+    from_it = ("--resume-from", str(failed.folder))
+    resumed = ran(TWO_PRODUCERS, *from_it, env={"SHOWN": "1"}, run_id="resumed")
+    assert said(resumed) == [SINCE, "owl.txt"]
+    (failed.folder / "run.wf-checkpoint.json").unlink()
+    continued = ran(TWO_PRODUCERS, *from_it, run_id="continued")
+    assert said(continued) == [VIEWERS, "fox.txt", "owl.txt"]
+
+
 VIEWED_NAME = """\
 @workflow(inputs={"Name": str})
 def top():

@@ -2940,6 +2940,13 @@ and Claude Code a turn as well.
     request with no end at all, for a file `connect` may not write and for an
     `expectedRevision` that is no longer the file's. It answers what `connect`
     answers to the same request.
+- A viewer with several producers on one port shows what each of them sends. A
+  picture or a file whose producer finished after the one connected first had
+  sent its last was never shown, and stayed in the run's `leftovers`; with a
+  first producer that sent nothing, the viewer showed none at all. A firing of
+  a viewer takes what waits, the producers in the order they are connected.
+  Nothing changes for the nodes that read the producer connected first. It was
+  so since the first release.
 
 ### Documentation
 - A task's folder for the files it makes: the run's, which
