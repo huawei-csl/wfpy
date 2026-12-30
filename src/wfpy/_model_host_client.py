@@ -185,7 +185,8 @@ class ModelHostError(RuntimeError):
     not have, a mistake for whoever writes the engine, which the message
     leaves out (`code_said`). ``parts``: the fields the host made of the
     pieces of its message (`_model_host.InParts`), which a firing's failure
-    says in ``failure`` (`_failure_fields`)."""
+    says in ``failure`` (`_failure_fields`). ``looked``: its engine's own look
+    said it at a load, that the model is not here or what it refuses."""
 
     def __init__(
         self,
@@ -197,6 +198,7 @@ class ModelHostError(RuntimeError):
         released: bool = False,
         engine_code: str | None = None,
         parts: dict[str, Any] | None = None,
+        looked: bool = False,
     ) -> None:
         super().__init__(message)
         self.code = code
@@ -205,6 +207,7 @@ class ModelHostError(RuntimeError):
         self.released = released
         self.engine_code = engine_code
         self.parts = parts or {}
+        self.looked = looked
 
     def code_said(self) -> str:
         return engine_code_said(self.engine_code)
@@ -470,6 +473,9 @@ class _Pending:
         self.sent = False
         self.reply: dict[str, Any] | None = None
         self.error: BaseException | None = None
+        #: The files an engine's look named, said before its reply (``restsOn``
+        #: of the `looked` events): they need more room than a line may have.
+        self.rests_on: list[str] = []
         #: A download of it is under way: a ``downloading`` event came, and
         #: no ``downloaded`` after it (a load can download its model, then
         #: each LoRA it names).
@@ -1063,7 +1069,10 @@ class ModelHost:
                     self._text.masked(engine_code) if isinstance(engine_code, str) else None
                 ),
                 parts=parts_read(error.get("parts"), self._text.masked),
+                looked=error.get("looked") is True,
             )
+        if pending.rests_on:
+            reply["restsOn"] = pending.rests_on
         return reply
 
     def wait(self, rid: int, timeout: float) -> dict[str, Any]:
@@ -1289,6 +1298,8 @@ class ModelHost:
             pending = self._pending.get(rid) if isinstance(rid, int) else None
         if pending is not None:
             event = str(message.get("event"))
+            if event == "looked":
+                pending.rests_on += message.get("restsOn") or []
             progress = (
                 tuple(message.get(key) for key in _PROGRESS) if event == "downloading" else ()
             )
@@ -2347,8 +2358,10 @@ def _past_load_timeout(host: ModelHost, rid: int, late: str | None = None) -> No
     spec = host.spec
     limit = spec.limit("load_timeout_s")
     ended = _stop(host, rid, spec.cancel_grace_s, spec.limit("cancel_grace_s"))
+    if late is not None:
+        raise ModelHostTimeout(late)
     raise ModelHostTimeout(
-        f"{late or f'loading took longer than {limit}'}; "
+        f"loading took longer than {limit}; "
         + (
             "the model's process was stopped, and the host kept"
             if ended is not None

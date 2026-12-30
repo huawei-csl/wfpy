@@ -1115,7 +1115,7 @@ def look(request, job):
         (LOOK, 'cache_env = ["MY_CACHE"]\n', "passed",
          'and loads nothing. "The weights are not here."'),
         ("def look(request, job):\n    return {}\n", 'cache_env = ["MY_CACHE"]\n', "failed",
-         "with MY_CACHE at an empty folder, look said that nothing is missing, and the model was "
+         "with MY_CACHE at an empty folder, look did not say that the model is missing, and it was "
          "loaded. Name in cache_env every variable"),
         (LOOK, "", "not checked", 'cache_env = ["HF_HOME"]'),
     ],
@@ -1152,8 +1152,10 @@ def test_a_model_that_is_not_there_is_asked_for(
         ("return {'refusals': [{'reason': 'It makes no picture.', 'fix': 'Ask less.'}]}", "failed",
          "Its look refuses what this check asks: It makes no picture. Ask less."),
         ("return {'unknown': 'the shelf is locked'}", "not checked",
-         "Its look could not say whether the model 'm' is here. The shelf is locked."),
-        ("return 7", "failed", "Its look: the engine 'mine' failed: look returned 7"),
+         "Its look cannot tell whether the model 'm' is here: the shelf is locked."),
+        ("return 7", "failed", "Its look: the engine 'mine' failed: wfpy cannot use what its look"),
+        ("return {'folder': home, 'files': [home + '/w'] * 5_001}", "passed",
+         "It names 5,001 files, and wfpy keeps 5,000 at most, so wfpy asks it before every run."),
     ],
 )  # fmt: skip
 def test_its_look_is_tried(

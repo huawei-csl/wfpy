@@ -503,14 +503,17 @@ It returns one of three answers:
 | `{"why": "..."}` | it is not here, and what is missing. A run then does not start. `"unfinished": {"bytes": 2000000, "of": 5000000}` beside it says how much of a download is here |
 | `{"unknown": "..."}` | you cannot tell, and why. A run starts all the same |
 
+Return one of the three, and no other key: `{"why": ""}` or a key written wrong
+is a mistake that wfpy says, not a yes. Leave `why` out where nothing is missing.
+
 `refusals`, beside any of them, is what the model cannot do for an agent. Each has
 a `reason`, a `fix` and the `agent`; without an `agent` it is about every one. The
 run is then refused before it starts, with your words.
 
 - **Return `files`.** wfpy keeps a note of them. While none of them changes, it
   does not ask again, and a run whose models are all noted starts no process for
-  its check. Without `files` it asks before every run. It keeps no note of more
-  than 5,000 files.
+  its check. Without `files` it asks before every run, and with more than 5,000
+  too: it then says how many you named.
 - **Name in `look_reads` the options that you read** from `asks`. When an agent
   changes one, wfpy asks again. It asks again for a new input too.
 - **Name in `cache_env` the variables that move the store**, so that another
@@ -519,12 +522,17 @@ run is then refused before it starts, with your words.
   `load_timeout_s` of the host where that is less. Past it, or where `look` raises,
   the run goes on, wfpy says that the model was not checked, and the model's
   process is ended. `start` was not called yet: import no large library here.
-- `request["asks"]` has every agent of the run that uses the model. For `wfpy
+- `request["asks"]` has the agents of the run that use the model: all of them, or
+  those with something new where wfpy has a note of the others. For `wfpy
   models list --check`, which has no agents, it has one whose `agent` is `None`,
   with no inputs and no options, and `request["kind"]` is `""` where your engine
   makes more than one kind.
 - Where `request["folder"]` is set, the model is known to be there: look at the
-  `asks` alone.
+  `asks` alone, and name the `files` again, or wfpy asks the same before every
+  run.
+- **Name each file that you read,** the small ones too. Where one that you did not
+  name is gone, wfpy does not know before the run, and the run fails at that agent.
+  It asks you again before the next one.
 - For a LoRA, `request["what"]` is `"lora"`, and `name`, `model`, `revision` and
   `weight_name` are the LoRA's. Return its `file` in place of a folder. For a
   model `what` is `"model"`.

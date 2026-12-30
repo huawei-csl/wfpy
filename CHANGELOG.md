@@ -49,9 +49,10 @@ and Claude Code a turn as well.
   A model that is not here, or that cannot do what an agent asks, refuses the
   run in the engine's words. The look runs in the model's own process, for 180
   seconds at most in a check. One that fails, or cannot tell, refuses nothing,
-  and the run says so in one line. wfpy keeps a note of an answer that names its
+  and the run says so. wfpy keeps a note of an answer that names its
   files, in `~/.cache/wfpy/ready`, so a run whose models are noted starts no
-  process for its check. `wfpy engines check NAME --real` tries the look.
+  process for its check. A file that changed ends the note, and so does a load
+  that finds the model missing. `wfpy engines check NAME --real` tries the look.
 - **A project can no longer choose which of your variables is sent to the
   Hugging Face hub, nor who gets it.** `token_env = "HF_TOKEN"` works in a
   project's file as before, for `https://huggingface.co`. A project that named

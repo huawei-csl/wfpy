@@ -1267,6 +1267,10 @@ engine begins the load itself in that process. The first `loading` is the
 host's answer to the request. One that joins another request's load of the same
 model carries `joined`, true, and has no `building`.
 
+A `pull` that asks an engine's own look sends the files it named in `looked`
+events before its reply, each with a part of them, `restsOn`: names of 5,000 files
+have no room in one line. The reply has their number, `files`.
+
 wfpy publishes them on the run's event stream as agent events
 (`agent.generation.step` and so on), a load's `waiting` for room included
 (`agent.generation.waiting`, as a generation's), and a load's stages as
@@ -1297,6 +1301,7 @@ Beside the two, each only where it says something:
 | `where` | the line of an engine's own code that failed (engines.md), `{"file": "engine.py", "line": 12, "function": "load"}`, for whoever writes the engine. `file` is its path in the engine's folder, and a file Python cannot read has no `function`. The message does not repeat it |
 | `engineCode` | the code an engine gave that is none of the codes below, for whoever writes the engine: `code` is `failed` then. The message does not repeat it; the run's record has it (`error.engineCode`), and `wfpy run --verbose` and `wfpy engines check` say it. A model of an `estimate`'s reply has it beside its `why` |
 | `parts` | the message in fields: `reason`, `fix` and `detail`, and of an `engine-missing` its `case`, `packages`, `python` and `command`, of a download `page`, or `address` and `file`. The message is made of the same pieces (`_model_host.InParts`), and an error of a model's process or of a download passes them on. A message that has no parts is all reason. A run's record and events have them (`docs/model-downloads.md`, "A failed generation, in fields") |
+| `looked` | `true`: an engine's own look said it at a load, that the model is not here or what it refuses. wfpy then removes its note that the model is here (engines.md, "The note") |
 | `ended` | `true`, beside `cancelled`: the request did not stop by itself, so its model's process was ended. wfpy says so in place of "at the end of a step" |
 
 **A person reads the reason first.** An IDE shows the first 65 characters or so

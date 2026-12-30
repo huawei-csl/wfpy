@@ -888,7 +888,9 @@ def refusal(needed: Needed, source: str) -> str:
                 f"    Its download did not finish: {_size(unfinished.get('bytesHave'))} of "
                 f"{_size(unfinished.get('bytesTotal'))} are here."
             )
-        else:
+        if entry.look is not None:  # in its engine's words, a download or not
+            lines.append(f"    Detail: {str(row['reason']).removesuffix('.')}.")
+        elif not isinstance(unfinished, dict):
             lines.append(f"    Detail: {_size_said(entry).removesuffix('.')}.")
         lines += [f"    {line}" for line in row.get("fix") or []]
         if row["pull"]:
@@ -1290,7 +1292,7 @@ def check_before_run(
     for entry in left:
         if entry.look is not None and entry.row["state"] == "unchecked":
             name, reason = entry.row["name"], entry.row["reason"]
-            say(f"[wfpy] {name}: not checked before the run: {reason}")
+            say(f"[wfpy] {name}: not checked, and the run starts all the same: {reason}")
     if needed.missing() or needed.refused():
         hold.give_back()
         raise ModelsMissing(refusal(needed, source or ""))
