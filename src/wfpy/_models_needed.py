@@ -191,6 +191,15 @@ def _workspace_flag(source: str) -> list[str]:
     return ["--workspace", str(connectors.workspace_root(folder) or folder)]
 
 
+def _hosts_of_the_hub(source: str) -> set[str]:
+    """The hosts the diffusers models of the settings of ``source`` run on:
+    with one, a LoRA's pull goes there and names none (`lora_host`)."""
+    from wfpy import connectors
+
+    models = connectors.load_models(source or ".").values()
+    return {table.host for table in models if table.engine == connectors.DEFAULT_ENGINE}
+
+
 def pull_argv(
     source: str, *, model: Any = None, revision: Any = None, lora: str = "", host: str = "default"
 ) -> list[str]:
@@ -202,7 +211,7 @@ def pull_argv(
         pull = ["wfpy", "models", "pull", "--lora", lora]
         if model is not None:
             pull += ["--model", model.name]
-        elif host != "default":
+        elif host != "default" or _hosts_of_the_hub(source) - {host}:
             pull += ["--host", host]
     else:
         pull = ["wfpy", "models", "pull", model.name]

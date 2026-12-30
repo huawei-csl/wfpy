@@ -794,7 +794,7 @@ of the three engines need it, or if the driver could not be moved without it.
 | `job.host` | `name`, `device`, `threads`, `memory_mb`, `headroom_mb` of the host's table |
 | `job.scratch()` | a folder to work in. One for each call of a function, the same one at each ask of that call; it is removed when the function has returned. Where the process ended first, the host removes it, and wfpy where the host was killed. It is left only where wfpy and the host are both killed outright, in the temporary folder as `wfpy-scratch-*` |
 | `job.partials(folder, remove=, keep=)` | `fetch` only, for an engine whose `look` could not say it: where its unfinished files are (The download). It returns when the host knows |
-| `job.progress(files=, files_done=, bytes_total=, bytes_done=)` | `fetch` only: how far it is; any of them may be left out |
+| `job.progress(files=, files_done=, files_here=, bytes_total=, bytes_done=, bytes_here=)` | `fetch` only: how far it is; any of them may be left out. `files_here` and `bytes_here` are what was here before it began, which the other two count too |
 
 ### Errors, without a shared class
 
@@ -1353,15 +1353,30 @@ another process is reading:
 
 - a pattern is `*.` and a plain ending, and nothing else;
 - one that matches a file of the look's `files`, or a listed one, is refused;
-- a file is removed only under the folder named, only while the path names the
-  same file, and only where the download process held it open.
+- a file is removed only under the folder named, only where the download process
+  opened it to write, only while the path names the same file, and only where no
+  other process has it open.
+
+The process says each such file before it opens it (an audit hook of Python's, on
+`open`), so that the host can remove one that was closed by the error that ended
+the download, or that a crash left. That is for every end the host sees, and for
+the download's own watch where the host is gone. Where wfpy kills a host that
+does not answer, it removes what the processes hold open then. A file that a
+program or a library in C wrote is not known: where a download fails, those of
+the pattern, written since it began and that no process has open, are said once,
+each with its path, and stay. So is one that could not be removed. `discard` is
+never called by a download that failed: it removes what is kept too.
 
 A `fetch` that knows the place only as it runs says it with `job.partials`,
 which returns once the host has it and has told wfpy (the event `partials`).
 Until then it opens no such file.
 
-What ends a download ends its process and removes what that process held open. A
-program that a `fetch` started goes on until the host ends, with its files.
+What ends a download ends its process. A program that a `fetch` started goes on
+until the host ends, with its files. A host whose wfpy is gone ends what is left
+of its process group, and a download whose host is gone too ends what it started
+itself, each with the unfinished files that it has open. (A host whose `python`
+is a script that starts Python as its child, and not by `exec`, does not lead its
+group and ends none of it.)
 
 A `look` with `remote` true runs in the same process, so that an engine's hub is
 asked where a download is, and never in the model's own. It is asked where the
@@ -1592,10 +1607,14 @@ What limits who runs what:
   variable by a project's file, as a model of the hub is: that pair is wfpy's.
   An engine with a `fetch` names no server, and sends the token where its code
   says. So no such pair is wfpy's, `HF_TOKEN` included, and the user's file
-  names the variable, the engine and, for a project's, its folder. A LoRA goes
-  by the engine and the host of the model it is for. Where one of the five does
-  not hold, `fetch` is not called, and the look is given no token and does not
-  ask its hub (`remote`).
+  names the variable, the engine and, for a project's, its folder. Its code
+  chooses the server by what it is given, so the user's file also gives each text
+  of the project's that reaches it: a key of its `[table]`, the `model`, and of a
+  LoRA the `model`, the `revision` and the `weight_name`. Any key: which of them
+  holds an address, no list can say. A number, a yes or no and a key with `values`
+  hold none. A LoRA goes by the engine and the host of the model it is for.
+  Where one of these does not hold, `fetch` is not called, and the look is given
+  no token and does not ask its hub (`remote`).
 
   This is what wfpy sends. An engine's code, and the `python` and the `env` of
   a host that a project changed, run with the person's environment, and version

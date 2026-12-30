@@ -142,7 +142,7 @@ class Look:
         ``sizes`` (``wfpy models needed --sizes``) what its download would
         fetch is asked too. The caller holds a count of runs."""
         from wfpy import _models_needed
-        from wfpy._model_host_client import REGISTRY, ModelHostError, pull
+        from wfpy._model_host_client import REGISTRY, ModelHostError, ModelHostTimeout, pull
 
         question = self._question()
         noted = _ready_notes.read(question, os.environ)
@@ -154,14 +154,28 @@ class Look:
         if (self.remote or sizes) and self.fetches and not self.fix:
             request["hubLook"] = True
         reply: dict[str, Any] = {}
+        not_here: list[str] = []
         began = 0.0
+
+        def on_event(event: dict[str, Any]) -> None:
+            if event.get("event") == "looked" and event.get("why"):
+                not_here.append(event["why"])
 
         def pulled() -> dict[str, Any]:
             nonlocal began
             host, _ = REGISTRY.host_for(self.host, generations)
             began = time.time() - CLOCK_S
             try:
-                reply.update(pull(host, request, generations=generations, late=self._late()))
+                said, late = generations, self.late()
+                reply.update(pull(host, request, on_event=on_event, generations=said, late=late))
+            except ModelHostTimeout:
+                if not not_here:
+                    raise
+                # Its look on this machine had answered. Its hub did not.
+                reply.update(cached=False, reason=not_here[0], refusedUnread=(
+                    f"the engine '{self.engine.name}' had no answer from its hub about the "
+                    f"{self._named}, and wfpy stopped it after {self._most()[1]}"
+                ))  # fmt: skip
             except ModelHostError as exc:
                 if exc.code != "not-cached":
                     raise
@@ -215,15 +229,18 @@ class Look:
             return []
         return noted.new(self.asks, self.engine.data["look_reads"])
 
-    def _late(self) -> tuple[float, str]:
-        """The most the look may take, and what is said past it."""
-        most, limit = LOOK_S, f"{LOOK_S:g} s"
-        if self.host.load_timeout_s < most:
-            most, limit = self.host.load_timeout_s, self.host.limit("load_timeout_s")
+    def late(self) -> tuple[float, str]:
+        """The most a look may take, and what is said past it."""
+        most, limit = self._most()
         return most, (
             f"the engine '{self.engine.name}' did not say whether the {self._named} is here, and "
             f"wfpy stopped it after {limit}"
         )
+
+    def _most(self) -> tuple[float, str]:
+        if self.host.load_timeout_s < LOOK_S:
+            return self.host.load_timeout_s, self.host.limit("load_timeout_s")
+        return LOOK_S, f"{LOOK_S:g} s"
 
     @property
     def _named(self) -> str:

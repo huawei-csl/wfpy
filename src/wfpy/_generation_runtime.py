@@ -2901,9 +2901,9 @@ def _engines_progress_said(event: dict[str, Any]) -> str:
     elif done:
         said.append(_size(done))
     if files is not None:
-        said.append(f"{event.get('filesDone')} of {files} files")
+        said.append(f"{event.get('filesDone')} of {files} file{'' if files == 1 else 's'}")
     elif event.get("filesDone"):
-        said.append(f"{event['filesDone']} files")
+        said.append(f"{event['filesDone']} file{'' if event['filesDone'] == 1 else 's'}")
     if event.get("bytesPerSecond"):
         said.append(_speed(event["bytesPerSecond"]))
     if event.get("secondsLeft") is not None:
@@ -3407,9 +3407,10 @@ def _lora_not_cached(
         if table is not None
         else f"a [loras.{key}] table with download = true in {file}"
     )
-    command = shlex.join(pull_argv("", lora=name, **whose))
-    said = InParts(("reason", str(exc)), *_ways(command, source, allow), command=command)
     pull = pull_argv(str(source or ""), lora=name, **whose)
+    short = pull[: pull.index("--workspace")] if "--workspace" in pull else pull
+    command = shlex.join(short)
+    said = InParts(("reason", str(exc)), *_ways(command, source, allow), command=command)
     return said, {**store, "pull": pull}
 
 
@@ -3663,9 +3664,8 @@ def pull_model(
             raise ValueError(
                 f"the engine '{table.engine}' takes no revision: run the command without --revision"
             )
-        if discard:
-            late = DISCARD_S, _can_discard(table.runs_on)
         look = of_table(name, workspace, revision)
+        late = (DISCARD_S, _can_discard(table.runs_on)) if discard else look.late()
         ours = look.pull(download, discard)
     elif table.runs_on is not None and not Path(_model_id(table)).is_absolute():
         listed = True
@@ -3776,14 +3776,24 @@ def _pulled(
     raise ValueError("\n  ".join([why, *fix]))
 
 
-def lora_host(workspace: str, host: str | None = None) -> connectors.HostTable:
-    """The host whose cache ``wfpy models pull --lora`` fills: ``host``, or
-    the one host the diffusers models of the ``[models.*]`` tables run on
-    (``default`` when they name none). A LoRA has no host of its own: it is
-    loaded into a model, on the model's host."""
+def lora_host(
+    workspace: str, host: str | None = None, model: str | None = None
+) -> connectors.HostTable:
+    """The host whose cache ``wfpy models pull --lora`` fills: that of the
+    ``model`` it is for, ``host``, or the one host the diffusers models of the
+    ``[models.*]`` tables run on (``default`` when they name none). A LoRA has
+    no host of its own: it is loaded into a model, on the model's host."""
     from wfpy import connectors
 
     hosts = connectors.load_hosts(workspace)
+    if model is not None:
+        of = connectors.load_models(workspace).get(model)
+        its = of.host if of is not None else "default"
+        if host not in (None, its):
+            raise ValueError(
+                f"the model '{model}' runs on the host '{its}': run the command without --host"
+            )
+        host = its
     if host is None:
         # A server's model (engine = "http") runs on no host of wfpy's.
         named = sorted(
@@ -3824,8 +3834,8 @@ def pull_lora(
     """``wfpy models pull --lora``: the LoRA ``options["loras"]`` would name
     by ``name``, put in the cache of its host (``lora_host``), or with
     ``download`` false whether it is there. A folder or a file is not
-    pulled: it is loaded where it is. ``model`` is the one it is for, whose
-    engine fetches it where that finds its LoRAs itself."""
+    pulled: it is loaded where it is. ``model`` is the one it is for: its
+    host's cache, and its engine where that finds its LoRAs itself."""
     from wfpy._engine_look import DISCARD_S
     from wfpy._model_host_client import REGISTRY, Generations, pull
 
@@ -3838,16 +3848,16 @@ def pull_lora(
             f"LoRA {name!r} is {lora_id}, which a run loads where it is: a folder or a file is "
             "not pulled"
         )
-    look, late = _look_for_a_lora(model, table, workspace, revision) if model else None, None
+    spec = _host_spec(lora_host(workspace, host, model))
+    look, late, of = None, None, dict[str, Any](chosen=host is not None)
+    if model is not None:
+        its, look = _look_for_a_lora(model, table, workspace, revision)
+        of["within"] = its
     if look is not None:
-        if host not in (None, look.host.name):
-            raise ValueError(f"the model '{model}' runs on the host '{look.host.name}'")
-        if discard:
-            late = DISCARD_S, _can_discard(look.engine)
-        spec, held = look.host, look.held
+        late = (DISCARD_S, _can_discard(look.engine)) if discard else look.late()
+        held = look.held
     else:
-        spec = _host_spec(lora_host(workspace, host))
-        held = token_held_back(table, spec, chosen=host is not None)
+        held = token_held_back(table, spec, **of)
     lines = _DownloadLines("", table, spec.name, lora=True, say_line=say)
     on_event = _pull_events(progress or lines.event, writer, watch)
     request = {
@@ -3858,7 +3868,7 @@ def pull_lora(
         "model": lora_id,
         "revision": revision or table.revision,
         "weightName": table.weight_name,
-        **_download_said(table, spec, download and not discard, chosen=host is not None),
+        **_download_said(table, spec, download and not discard, **of),
         # ``--discard``: what an unfinished download kept removed
         **({"discard": True} if discard else {}),
     }
@@ -3887,16 +3897,20 @@ def pull_lora(
 
 def _look_for_a_lora(
     model: str, lora: LoraTable, workspace: str, revision: str | None
-) -> Look | None:
-    """The look of the engine of ``model`` for a LoRA, which may fetch it;
-    None for a model whose LoRAs are the hub's."""
+) -> tuple[ModelTable, Look | None]:
+    """The table of ``model``, and the look of its engine for a LoRA, which may
+    fetch it; None for a model whose LoRAs are the hub's."""
     import types
 
     from wfpy._engine_look import looks, of_lora
 
     resolved = resolve(types.SimpleNamespace(model=model), {"source_path": workspace})
+    if resolved.model.engine == "http":
+        raise ValueError(
+            f"the model '{model}' is a server's (engine = \"http\"), which keeps its own LoRAs"
+        )
     if resolved.model.runs_on is None:
-        return None
+        return resolved.model, None
     load = load_request(resolved, "", None, None, False)
     look = None
     if looks(resolved.model):
@@ -3904,7 +3918,7 @@ def _look_for_a_lora(
         look = of_lora(resolved, load, table)
     if look is None or not look.fetches:
         raise ValueError(f"the engine '{resolved.model.engine}' of '{model}' downloads no LoRA")
-    return look
+    return resolved.model, look
 
 
 def model_tables(workspace: str) -> dict[str, Any]:

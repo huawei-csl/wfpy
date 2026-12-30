@@ -16,6 +16,7 @@ import re
 import signal
 import subprocess
 import threading
+import time
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -191,9 +192,9 @@ def test_a_pull_says_what_the_engine_says_of_how_far_it_is(
     paint: Paint, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The figures of the contract's events, from what the engine gives: what
-    was here as it began is not what it fetched."""
+    was here before it began is not what it fetched."""
     paint.does(
-        fetch="""job.progress(files=3, files_done=1, bytes_total=4 << 20, bytes_done=1 << 20)
+        fetch="""job.progress(files=3, files_here=1, bytes_total=4 << 20, bytes_here=1 << 20)
     for done in range(1 << 20, 4 << 20, 100_000):
         job.progress(bytes_done=done)
     job.progress(files_done=3, bytes_done=4 << 20)"""
@@ -202,11 +203,13 @@ def test_a_pull_says_what_the_engine_says_of_how_far_it_is(
     lines = _lines(said)
     assert status == 0 and [lines[0]["event"], lines[-1]["event"]] == ["start", "end"]
     assert lines[-1]["outcome"] == "done", lines[-1]
+    assert lines[-1]["bytes"] == 3 << 20 and {line["engine"] for line in lines} == {"paint"}
     last = [line for line in lines if line["event"] == "progress"][-1]
     figures = {key: last[key] for key in ("filesTotal", "filesDone", "bytesTotal", "bytesDone")}
     assert figures == {
         "filesTotal": 3, "filesDone": 3, "bytesTotal": 4 << 20, "bytesDone": 4 << 20,
     }  # fmt: skip
+    assert (last["filesCached"], last["bytesCached"]) == (1, 1 << 20)
     paint.weights.unlink()
     status, said = _wfpy(capsys, "models", "pull", "oil")
     assert _timeless(said) == [
@@ -221,16 +224,23 @@ def test_a_pull_says_what_the_engine_says_of_how_far_it_is(
     "gives, plan, line, event",
     [
         ("", None, "and the engine has not said how far it is", {}),
-        ("bytes_done=3 << 20", "the engine does not say how much; 3 MB here already", "3 MB",
-         {"filesTotal": None, "filesDone": None, "percent": None, "bytesDone": 3 << 20}),
+        # Its first figure may be of a file that it has fetched by then.
+        ("bytes_done=3 << 20", "the engine does not say how much", "3 MB",
+         {"filesTotal": None, "filesDone": None, "percent": None, "bytesDone": 3 << 20,
+          "bytesCached": 0}),
+        ("bytes_done=3 << 20, bytes_here=2 << 20",
+         "the engine does not say how much; 2 MB here already", "3 MB", {"bytesCached": 2 << 20}),
         ("bytes_total=4 << 20, bytes_done=0", "4 MB", "0 MB of 4 MB (0.0%)",
          {"filesTotal": None, "percent": 0.0, "bytesTotal": 4 << 20}),
         ("files=3, files_done=1", "3 files", "1 of 3 files",
-         {"filesTotal": 3, "filesCached": 1, "filesDone": 1, "percent": None}),
+         {"filesTotal": 3, "filesCached": 0, "filesDone": 1, "percent": None}),
         ("files_done=2", "the engine does not say how much", "2 files",
          {"filesTotal": None, "filesDone": 2}),
+        ("files_done=1", "the engine does not say how much", "1 file",
+         {"filesTotal": None, "filesDone": 1}),
+        ("files=1, files_done=0", "1 file", "0 of 1 file", {"filesTotal": 1, "filesDone": 0}),
     ],
-    ids=["nothing", "bytes", "of-bytes", "files", "files-done"],
+    ids=["nothing", "bytes", "here", "of-bytes", "files", "files-done", "one-done", "one-file"],
 )  # fmt: skip
 def test_an_engine_leaves_out_what_it_does_not_know(
     paint: Paint, monkeypatch: pytest.MonkeyPatch, gives: str, plan: str, line: str, event: Any
@@ -255,7 +265,7 @@ def test_an_engine_leaves_out_what_it_does_not_know(
     assert last["engine"] == "paint" and {key: last.get(key) for key in event} == event
     planned, *more = lines[1:-1]
     assert (planned == f"  {plan}") if plan else not more, lines
-    assert line in (more or [planned])[-1], lines
+    assert re.search(rf"{re.escape(line)}(,|$)", (more or [planned])[-1]), lines
     # What the hub's downloader does with a file is no news of this one.
     assert gen.ON_DISK_NOTE not in "".join(lines)
 
@@ -334,13 +344,18 @@ def test_a_figure_that_is_none_is_said_with_its_line(paint: Paint, gives: str, t
     [
         ("raise job.error('no-access', 'Its page asks you to accept its terms.')", "no-access",
          "Its page asks you to accept its terms."),
+        # A load says that code of what nothing lets it download: this may.
+        ("raise job.error('not-cached', 'Its page is empty.')", "download-failed",
+         "Its page is empty."),
         ("raise OSError('no route')", "failed", "OSError: no route"),
         ("sys.exit(3)", "failed", "3"),
-        ("os._exit(3)", "download-failed", "ended"),
-        ("return", "download-failed", "said that its download is done, and does not find what it "
-         "downloaded: no weights in"),
+        ("os._exit(3)", "download-failed", "the engine 'paint' ended in the middle of its "
+         "download (status 3), and gave no reason"),
+        ("os.kill(os.getpid(), 9)", "download-failed", "of its download (signal 9), and gave"),
+        ("return", "download-failed", "the model 'oil' is not here after its download: no "
+         "weights in"),
     ],
-    ids=["refused", "raised", "sys-exit", "died", "nothing"],
+    ids=["refused", "not-cached", "raised", "sys-exit", "died", "killed", "nothing"],
 )  # fmt: skip
 def test_a_download_that_fails_says_why(
     paint: Paint, capsys: pytest.CaptureFixture[str], fetch: str, code: str, says: str
@@ -352,6 +367,9 @@ def test_a_download_that_fails_says_why(
     assert says in end["message"], end
     status, said = _wfpy(capsys, "models", "pull", "oil")
     assert status == 1 and says in said and "Traceback" not in said
+    with pytest.raises(ModelHostError) as err:
+        paint.project.run("oil", allow_model_download=True)
+    assert says in str(err.value) and "allow-model-download" not in str(err.value)
 
 
 def test_an_engine_that_cannot_tell_is_asked_to_download_and_says_so_after(
@@ -508,6 +526,136 @@ def test_the_end_of_a_hosts_group_by_wfpy_removes_what_the_engine_says(
     assert _left(paint) == ["a.half", "another.part"]
 
 
+#: How a download of an engine's fails, by itself.
+_FAILS = {
+    "raised": "raise OSError('no route')",
+    "refused": "raise job.error('download-failed', 'no route')",
+    "sys-exit": "sys.exit(3)",
+    "exit": "os._exit(3)",
+    "crash": "os.kill(os.getpid(), signal.SIGSEGV)",
+}
+#: Its unfinished files, by the four ways that Python opens one to write it.
+_OPENS = """import signal, tempfile
+    from pathlib import Path
+    half = open(HOME + "/a.half", "wb"); half.write(b"h" * 4096); half.flush()
+    with open(HOME + "/a.part", "wb") as part:
+        part.write(b"p" * 100)
+    os.close(os.open(HOME + "/b.part", os.O_CREAT | os.O_RDWR))
+    os.close(tempfile.mkstemp(suffix=".part", dir=HOME)[0])
+    os.makedirs(HOME + "/sub", exist_ok=True)
+    Path(HOME, "sub", "c.part").write_bytes(b"c"); still = open(HOME + "/d.part", "ab")
+    """
+
+
+@_LINUX
+@pytest.mark.parametrize("fails", _FAILS)
+@pytest.mark.parametrize("by_fetch", [False, True], ids=["by-the-look", "by-the-fetch"])
+@pytest.mark.parametrize("by", ["pull", "run"])
+def test_a_download_that_fails_leaves_what_the_engine_keeps_alone(
+    paint: Paint, capsys: pytest.CaptureFixture[str], fails: str, by_fetch: bool, by: str
+) -> None:
+    """Whether it had closed them or not, and whatever is left of its process.
+    What it did not open is not its to remove, whatever its name."""
+    (paint.home / "another.part").write_bytes(b"x")
+    says = "job.partials(HOME, remove='*.part', keep='*.half')\n    " if by_fetch else ""
+    paint.does("pass" if by_fetch else _PARTIALS, says + _OPENS + _FAILS[fails])
+    for _ in range(2):
+        if by == "pull":
+            status, said = _wfpy(capsys, "models", "pull", "oil")
+            assert status == 1
+        else:
+            with pytest.raises(ModelHostError) as err:
+                paint.project.run("oil", allow_model_download=True)
+            said = str(err.value)
+        assert _left(paint) == ["a.half", "another.part"] and not any(paint.home.glob("sub/*"))
+        assert "unfinished file" not in said, said
+
+
+@_LINUX
+def test_an_unfinished_file_that_another_download_has_open_stays(
+    paint: Paint, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Two downloads of one model write a file of one name: the one that fails
+    leaves it to the one that goes on."""
+    paint.does(fetch=_OPENS + _FAILS["raised"])
+    with open(paint.home / "a.part", "wb"):
+        status, said = _wfpy(capsys, "models", "pull", "oil")
+        assert status == 1 and _left(paint) == ["a.half", "a.part"]
+    assert "unfinished file" not in said
+
+
+@_LINUX
+@pytest.mark.parametrize("by", ["pull", "run"])
+def test_an_unfinished_file_that_wfpy_cannot_remove_is_said_once(
+    paint: Paint, capsys: pytest.CaptureFixture[str], by: str
+) -> None:
+    """One in a folder that takes no change, and one that a program wrote."""
+    locked = paint.home / "locked"
+    fetch = f"""import subprocess
+    os.mkdir({str(locked)!r}); open({str(locked / "a.part")!r}, "w").close()
+    os.chmod({str(locked)!r}, 0o500)
+    subprocess.run(["sh", "-c", "echo x > b.part"], cwd=HOME)
+    raise job.error("download-failed", "The server went away.")"""
+    paint.does(fetch=fetch)
+    (paint.home / "another.part").write_bytes(b"x")
+    until(lambda: time.time() - (paint.home / "another.part").stat().st_ctime > 0.05)
+    left = f"{paint.home / 'b.part'}, {locked / 'a.part'}"
+    line = f"The download left unfinished files that wfpy did not remove: {left}"
+    try:
+        if by == "pull":
+            status, said = _wfpy(capsys, "models", "pull", "oil")
+            assert status == 1
+        else:
+            with pytest.raises(ModelHostError) as err:
+                paint.project.run("oil", allow_model_download=True)
+            fields = fields_of(err.value)
+            assert (fields["reason"], fields["detail"]) == ("The server went away.", line)
+            said = str(err.value)
+        assert said.count(line) == said.count("b.part") == 1, said
+    finally:
+        locked.chmod(0o700)
+
+
+_PROGRAM = """import subprocess
+    held = open(HOME + "/p.part", "wb"); held.write(b"p"); held.flush()
+    program = subprocess.Popen(["sleep", "600"], stdout=held, start_new_session=%s)
+    held.close()
+    with open(HOME + "/program", "w") as fp: fp.write(str(program.pid))
+    """
+
+
+@_LINUX
+@pytest.mark.parametrize("session", [False, True], ids=["in-the-group", "in-its-own"])
+@pytest.mark.parametrize("killed", ["wfpy", "wfpy-and-host", "stopped"])
+def test_a_program_that_a_fetch_started_ends_with_the_host(
+    paint: Paint, killed: str, session: bool
+) -> None:
+    """With the unfinished file that it holds, whoever is there to end it: the
+    host, which knows its group, or the download, which knows its own."""
+    if session and killed != "wfpy-and-host":
+        pytest.skip("a program that left the group is no more the host's to end")
+    paint.does(fetch=_PROGRAM % session + _HELD)
+    program = 0
+    try:
+        with _holding(paint, "models", "pull", "oil") as (proc, host, _):
+            program = int((paint.home / "program").read_text())
+            assert _alive(program)
+            if killed == "wfpy-and-host":
+                os.kill(host, signal.SIGSTOP)
+            if killed == "stopped":
+                proc.send_signal(signal.SIGINT)
+            else:
+                proc.kill()
+            proc.wait(60)
+            if killed == "wfpy-and-host":
+                os.kill(host, signal.SIGKILL)
+            until(lambda: not _alive(program))
+        assert _left(paint) == ["a.half", "another.part"]
+    finally:
+        if program and _alive(program):
+            os.kill(program, signal.SIGKILL)
+
+
 def test_a_fetch_that_says_a_place_waits_for_the_host() -> None:
     """It may open such a file once the host knows, and not before; with the
     host gone it goes no further."""
@@ -588,6 +736,7 @@ def test_a_discard_is_the_engines(paint: Paint, capsys: pytest.CaptureFixture[st
     assert (status, end["outcome"], end["partialsKept"], end["bytesKept"]) == (
         0, "discarded", 2, 1000 << 10,
     )  # fmt: skip
+    assert end["engine"] == "paint"
     (asked,) = paint.asked()
     assert (asked["function"], asked["what"], asked["name"]) == ("discard", "model", "oil")
     (paint.home / "a.half").write_bytes(b"h" * (500 << 10))
@@ -624,6 +773,58 @@ def test_a_discard_has_a_limit(
     monkeypatch.setattr(_engine_look, "DISCARD_S", 0.5)
     status, said = _wfpy(capsys, "models", "pull", "oil", "--discard")
     assert status == 1 and "the engine 'paint' took longer than 180 s to remove what" in said
+
+
+def test_a_discard_that_ends_its_process_is_said_as_one(
+    paint: Paint, capsys: pytest.CaptureFixture[str]
+) -> None:
+    paint.does(discard="os._exit(3)")
+    status, said = _wfpy(capsys, "models", "pull", "oil", "--discard")
+    assert status == 1 and "discard" in said and "look" not in said, said
+
+
+@pytest.mark.parametrize("when", ["before", "after"])
+@pytest.mark.parametrize("lora", [False, True], ids=["model", "lora"])
+def test_a_look_of_a_pull_has_the_limit_of_a_look(
+    paint: Paint,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    when: str,
+    lora: bool,
+) -> None:
+    """Named as one, before the download and after it, and not as a load."""
+    from wfpy import _engine_look
+
+    if lora:
+        _with_a_lora(paint)
+    hangs = "" if when == "before" else "if os.path.exists(HOME + '/fetched'): "
+    paint.does(f"{hangs}_wait('never')", "open(HOME + '/fetched', 'w').close(); return")
+    monkeypatch.setattr(_engine_look, "LOOK_S", 1.0)
+    pull = ("--lora", "ink", "--model", "oil") if lora else ("oil",)
+    status, said = _wfpy(capsys, "models", "pull", *pull)
+    what = "LoRA 'ink'" if lora else "model 'oil'"
+    says = f"the engine 'paint' did not say whether the {what} is here, and wfpy stopped it after"
+    assert status == 1 and f"{says} 1 s" in said and "load_timeout_s" not in said, said
+    assert (paint.home / "fetched").exists() == (when == "after")
+
+
+@_LINUX
+def test_a_ctrl_c_in_the_look_after_a_download_says_that_it_had_ended(paint: Paint) -> None:
+    hangs = "if os.path.exists(HOME + '/holding'): open(HOME + '/looks', 'w').close(); "
+    paint.does(f"{hangs}_wait('never')", "open(HOME + '/holding', 'w').close(); return")
+    proc = paint.start("models", "pull", "oil")
+    try:
+        until(lambda: proc.poll() is not None or (paint.home / "looks").exists())
+        proc.send_signal(signal.SIGINT)
+        _, err = proc.communicate(timeout=60)
+    finally:
+        proc.kill()
+        proc.wait(60)
+    assert proc.returncode == -signal.SIGINT
+    assert err == (
+        "interrupted: the check after the download was stopped. The download itself had ended, "
+        "and a later pull checks it again\n"
+    )
 
 
 # ── What the job gives, and to whom ─────────────────────────────────────
@@ -778,6 +979,9 @@ def test_the_size_of_a_download_is_asked_of_the_engine(
     assert host_program.DOWNLOAD_ARG in remote["argv"] and here["pid"] != remote["pid"]
     status, said = _wfpy(capsys, "models", "needed", "flow.py", "--sizes")
     assert "    the whole: 2 files, 5 MB" in said.splitlines(), said
+    paint.does(look=_REMOTE.replace("'files': 2", "'files': 1"))
+    said = _wfpy(capsys, "models", "needed", "flow.py", "--sizes")[1]
+    assert "    the whole: 1 file, 5 MB" in said.splitlines(), said
 
 
 def test_what_a_load_would_refuse_is_known_before_a_run_downloads(
@@ -806,6 +1010,26 @@ def test_a_hub_that_does_not_answer_refuses_no_run(
     paint.asked()
     assert paint.project.run("oil", allow_model_download=True)["Outoil"]
     assert [x["remote"] for x in paint.asked("look")][:2] == [False, True]
+
+
+def test_a_hub_that_hangs_leaves_what_is_known(
+    paint: Paint, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The model is not here, by the look on this machine: a run is refused as
+    it is with no question to the hub, and that question had no answer."""
+    from wfpy import _engine_look
+
+    paint.does(look=f"{_PARTIALS}\n    if remote: _wait('never')")
+    monkeypatch.setattr(_engine_look, "LOOK_S", 1.0)
+    status, needed = _needed(capsys, "--sizes")
+    (row,) = needed["needed"]
+    assert (status, row["state"], needed["missing"]) == (1, "not-cached", ["oil"])
+    assert row["reason"] == f"no weights in {paint.home}"
+    assert row["refusedUnread"] == (
+        "the engine 'paint' had no answer from its hub about the model 'oil', and wfpy stopped "
+        "it after 1 s"
+    )
+    assert [x["remote"] for x in paint.asked()] == [False, True]
 
 
 def test_a_remote_look_that_says_here_does_not_make_it_so(
@@ -912,6 +1136,29 @@ def test_a_lora_is_pulled_by_the_engine_of_the_model_it_is_for(
     assert status == 2 and "--model goes with a LoRA" in said
 
 
+@pytest.mark.parametrize("more", [(), ("--json-lines",), ("--discard",)], ids=str)
+def test_the_pull_that_is_printed_for_a_lora_runs_as_printed(
+    paint: Paint, capsys: pytest.CaptureFixture[str], more: tuple[str, ...]
+) -> None:
+    """Whatever hosts the project's other models run on."""
+    _with_a_lora(paint)
+    paint.does(discard=_DISCARD)
+    paint.project.tables(
+        'host = "easel"\n[loras.ink]\nmodel = "org/ink"\n[hosts.easel]\nthreads = 1\n'
+        '[models.vega]\nmodel = "org/vega"\nhost = "a"\n'
+        '[models.wan]\nmodel = "org/wan"\nhost = "b"\n[hosts.a]\n[hosts.b]\n'
+    )
+    (row,) = [row for row in _needed(capsys)[1]["needed"] if row["name"] == "ink"]
+    status, said = _wfpy(capsys, *row["pull"][1:], *more)
+    assert status == 0, said
+    if more == ("--json-lines",):
+        lines = _lines(said)
+        assert [line["event"] for line in lines][:1] == ["start"]
+        assert (lines[0]["host"], lines[-1]["outcome"]) == ("easel", "done")
+    status, said = _wfpy(capsys, "models", "pull", "--lora", "ink", "--model", "oil", "--host", "a")
+    assert status == 1 and "the model 'oil' runs on the host 'easel'" in said
+
+
 def test_a_pull_of_a_lora_that_leaves_nothing_ends_its_note(
     paint: Paint, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -965,6 +1212,45 @@ def test_a_lora_of_a_loaded_model_is_looked_for_as_it_is_first_asked(
     assert fetched == [[], ["ink"], ["pen"]]
 
 
+@pytest.mark.parametrize("beside", [False, True], ids=["alone", "beside-a-generation"])
+def test_a_process_whose_look_for_a_lora_raised_is_not_used_again(
+    paint: Paint, beside: bool
+) -> None:
+    """As after a load that raised; but a generation of another agent that
+    runs in it ends first, and well."""
+    _with_a_lora(paint)
+    paint.does(look="if request['what'] == 'lora': raise OSError('the disk is gone')")
+    paint.project.agents(oil=[{}, {"loras": {"ink": 0.5}}])
+    code = paint.engine / "engine.py"
+    code.write_text(
+        code.read_text().replace(
+            "    return _makes(model, request, job)",
+            '    open(HOME + "/makes", "w").close()\n    _wait("failed")\n'
+            "    return _makes(model, request, job)",
+        )
+    )
+    more: dict[str, Any] = {"allow_missing_models": True}
+    if not beside:
+        (paint.home / "failed").touch()
+    made: list[Any] = []
+    other = threading.Thread(target=lambda: made.append(paint.project.run("oil", **more)))
+    with _kept_hosts():
+        other.start()
+        until(lambda: made or (beside and (paint.home / "makes").exists()))
+        try:
+            with pytest.raises(ModelHostError, match="the disk is gone"):
+                paint.project.run("oil2", **more)
+        finally:
+            (paint.home / "failed").touch()
+            other.join(60)
+        assert made[0]["Outoil"]
+        assert paint.project.run("oil", **more)["Outoil"]
+    asked = paint.asked("load", "generate")
+    assert [x["function"] for x in asked] == ["load", "generate"] * 2
+    first, second = asked[0]["pid"], asked[2]["pid"]
+    assert first != second and [x["pid"] for x in asked] == [first, first, second, second]
+
+
 # ── The data file ───────────────────────────────────────────────────────
 
 
@@ -979,6 +1265,19 @@ def test_the_functions_of_a_download_go_together(paint: Paint, answers: str, say
     paint.answers(answers)
     with pytest.raises(EngineRefused, match=re.escape(says)):
         read("paint", paint.engine)
+
+
+def test_an_editor_is_told_which_engine_downloads(
+    paint: Paint, capsys: pytest.CaptureFixture[str]
+) -> None:
+    line = "  wfpy can download its models: wfpy models pull NAME."
+    for functions, downloads in (('["look", "fetch"]', True), ('["look"]', False)):
+        paint.answers(functions)
+        listed = json.loads(_wfpy(capsys, "engines", "list", "--json")[1])["engines"]
+        said = {name: engine["downloads"] for name, engine in listed.items()}
+        assert said == {"diffusers": True, "fake": False, "paint": downloads}
+        lines = _wfpy(capsys, "engines", "list")[1].splitlines()
+        assert lines.count(line) == 1 + downloads, lines
 
 
 def test_a_listed_model_of_the_check_says_the_command(
