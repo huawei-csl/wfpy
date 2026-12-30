@@ -252,9 +252,10 @@ returns.
   that its values never change, and wfpy hands them on as they are: use it for a
   value that is large and only read. An exception is copied with its text, its
   attributes and its traceback, whatever its constructor takes.
-- **A copy is equal, not the same object.** To mark a token (the end of a stream),
-  send `None`, an enum member or a bare `object()`, which are still found by `is`
-  on the other side; an instance of your own class is not.
+- **A copy is not the same object.** To mark a token (the end of a stream), send
+  `None`, an enum member or a bare `object()`, which are still found by `is` on the
+  other side. An instance of your own class is not, nor by `==`, unless the class
+  has an `__eq__` (a dataclass has one).
 - **A value that cannot be copied stops the run**: a generator, an open file, a
   lock, a socket, a database connection, or an object that holds one. The error
   names the node, the port and what to send instead: *A generator cannot go on a

@@ -143,7 +143,8 @@ class Ports:
   go as they are. A class is copied by `copy.deepcopy`'s rules; one whose `__deepcopy__`
   returns `self` says its values never change, and is not copied (a large value that is
   only read). A copy is not the same object: mark the end of a stream with `None`, an enum
-  member or a bare `object()`, not with an instance found by `is`.
+  member or a bare `object()`. An instance of a class is not found by `is`, nor by `==`
+  unless the class has an `__eq__` (a dataclass has one).
 - **A value that cannot be copied stops the run**: a generator (send a list of its items),
   an open file (send its path), a lock, a socket, a database connection, or an object that
   holds one (make it in the node that uses it).

@@ -9,6 +9,7 @@ skill is wrong now: change the skill in the commit that changes the behaviour.
 from __future__ import annotations
 
 import json
+import operator
 import os
 import re
 import shlex
@@ -1096,7 +1097,18 @@ class TestATokenIsAValueOfItsOwn:
 
         assert self._is_the_marker(tmp_path, End()) is False
 
-    def _is_the_marker(self, tmp_path: Path, marker: object) -> bool:
+    def test_a_marker_of_a_class_is_equal_only_by_the_class_s_own_eq(self, tmp_path):
+        class End:
+            pass
+
+        @dataclass(frozen=True)
+        class Last:
+            number: int
+
+        assert self._is_the_marker(tmp_path / "plain", End(), operator.eq) is False
+        assert self._is_the_marker(tmp_path / "dataclass", Last(3), operator.eq) is True
+
+    def _is_the_marker(self, tmp_path: Path, marker: object, found=operator.is_) -> bool:
         @task
         class Finds:
             class Ports:
@@ -1105,7 +1117,7 @@ class TestATokenIsAValueOfItsOwn:
 
             @action(consumes={"In": 1}, produces={"Out": 1})
             def go(self, value: object) -> bool:
-                return value is marker
+                return found(value, marker)
 
         @workflow(inputs={"In": object}, outputs={"Out": bool})
         def flow() -> None:
