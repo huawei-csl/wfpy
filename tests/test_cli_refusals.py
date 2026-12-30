@@ -403,8 +403,10 @@ def test_a_refused_setting_of_the_connectors_file_is_one_line(tmp_path: Path) ->
                 "(HF_TOKEN) goes.",
                 "    Take RES_OPTIONS out of the table [hosts.default] of this project's settings, "
                 "{file}.",
-                "    If you want it, set it instead in the table [hosts.default] of your own "
-                "settings, {own}, with any path in full: there it holds for every project.",
+                "    If you want it for every project, add these two lines to {own}, with your "
+                "own value (any path in full):",
+                "      [hosts.default]",
+                '      env = {{ RES_OPTIONS = "<your value>" }}',
                 "  Then start the run again.",
             ],
         ),

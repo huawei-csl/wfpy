@@ -241,6 +241,13 @@ host's `python` runs at every command that starts a host: `wfpy run`, `wfpy
 models pull`, `needed`, `list --check`, `inspect` and `search`, and `wfpy
 engines check`. Use none of them in a project you do not trust.
 
+**Your home folder is yours, with everything in it.** wfpy takes the connectors
+file under it as your own, also where the home folder is a git repository. So do
+not make a project's folder your home folder, as `docker run -e HOME=/work`
+does: a `.config/wfpy/connectors.toml` that comes with the project is then your
+own file, and a token goes where it says. Such a project writes the settings of
+git and of pip in that home too.
+
 ## `wfpy models pull NAME --json-lines`
 
 Every line on stdout is one JSON object; nothing else is written there.

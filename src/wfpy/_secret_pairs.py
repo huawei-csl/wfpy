@@ -271,20 +271,41 @@ def _nowhere(users: UsersFile, host: Any) -> Turn | None:
 def _changed(users: UsersFile, host: Any, word: str) -> list[Turn]:
     """The turn of a host the project changed: the names of what it sets, and
     no value. What the person wants of them is theirs to write."""
-    names = [shown(name) for name in users.changed(host)]
-    if not names:
+    changed = users.changed(host)
+    if not changed:
         return []
+    names = [shown(name) for name in changed]
     said = " and ".join(filter(None, [", ".join(names[:-1]), names[-1]]))
-    them, there = ("it", "it holds") if len(names) == 1 else ("them", "they hold")
     table = head("hosts", host.name)
     file = f", {users.holder / '.wfpy' / 'connectors.toml'}" if users.holder else ""
     return [Turn(
         f"This project changes the host '{shown(host.name)}' ({said}), and your {word} is not "
         "sent through a host that a project changed.",
         fix=(f"Take {said} out of the table {table} of this project's settings{file}.",
-             f"If you want {them}, set {them} instead in the table {table} of your own settings, "
-             f"{_file(users)}, with any path in full: there {there} for every project."),
+             *_kept_for_every_project(users, host.name, changed)),
     )]  # fmt: skip
+
+
+def _kept_for_every_project(users: UsersFile, host: str, changed: list[str]) -> list[str]:
+    """The lines of the person's own file that keep what a project ``changed``
+    of a host, with a place for each value: the project's is not said, and a
+    path in it may start from the project's folder. What that file has a value
+    for is left out: it holds once the project's is gone."""
+    own, env = users.table("hosts", host), users.env(host)
+    new = [name for name in changed if name not in (own if name == "python" else env)]
+    them, values = ("them", "values") if len(new) > 1 else ("it", "value")
+    lead, tail = f"If you want {them} for every project", f", with your own {values}"
+    tail += " (any path in full)"
+    wanted = [("hosts", host, 'python = "<your value>"')] if "python" in new else []
+    entries = ", ".join(f'{_key(name)} = "<your value>"' for name in new if name != "python")
+    if entries and "env" not in own:
+        wanted.append(("hosts", host, f"env = {{ {entries} }}"))
+        entries = ""
+    fix = _own_lines(users, wanted, lead, tail)
+    if entries:
+        at = f"env = {{ }} in the table {head('hosts', host)} of {_file(users)}"
+        fix += [f"{lead}, add this inside {at}{tail}:", f"  {entries}"]
+    return fix
 
 
 def _host_turns(
@@ -325,7 +346,7 @@ def _host_turns(
     if lora and within is None:
         pull = ["wfpy", "models", "pull", "--lora", table.name, "--host", host.name]
         why = f"This project runs its models on the host '{name}', {said} {to} from there."
-        return [Turn(why, command=shlex.join(pull))]
+        return [Turn(why, command=_command(pull))]
     what = f"the model '{shown(model.name)}'"
     lines = [] if host.name in hosts else [("models", model.name, f"host = {_toml(host.name)}")]
     if lora:
@@ -375,9 +396,24 @@ def _toml(text: str) -> str:
     )
 
 
+def _key(name: str) -> str:
+    return name if _BARE_KEY.fullmatch(name) else _toml(name)
+
+
 def head(kind: str, name: str) -> str:
     """The first line of a table of a connectors file."""
-    return f"[{kind}.{name if _BARE_KEY.fullmatch(name) else _toml(name)}]"
+    return f"[{kind}.{_key(name)}]"
+
+
+def _command(words: list[str]) -> str:
+    """A command to copy. A word of a project's that a terminal would obey is
+    in the shell's own escapes, which give it back as it was."""
+    return " ".join(
+        shlex.quote(word)
+        if word.isprintable()
+        else "$'" + _toml(word)[1:-1].replace("'", "\\'") + "'"
+        for word in words
+    )
 
 
 def shown(text: str) -> str:
@@ -395,7 +431,9 @@ def _file(users: UsersFile) -> str:
     return _home_path(users.path)
 
 
-def _own_lines(users: UsersFile, wanted: list[_Line]) -> list[str]:
+def _own_lines(
+    users: UsersFile, wanted: list[_Line], lead: str = "If you trust this", tail: str = ""
+) -> list[str]:
     """What to write in the person's own file, a line each, by table."""
     from wfpy import connectors
 
@@ -412,10 +450,10 @@ def _own_lines(users: UsersFile, wanted: list[_Line]) -> list[str]:
             new += [table, *lines]
             continue
         these = "this line" if len(lines) == 1 else f"these {_count(lines)} lines"
-        fix.append(f"If you trust this, set {these} in the table {table} of {file}:")
+        fix.append(f"{lead}, set {these} in the table {table} of {file}{tail}:")
         fix += [f"  {line}" for line in lines]
     if new:
-        fix.append(f"If you trust this, add these {_count(new)} lines to {file}:")
+        fix.append(f"{lead}, add these {_count(new)} lines to {file}{tail}:")
         fix += [f"  {line}" for line in new]
     return fix
 

@@ -12,6 +12,9 @@ from __future__ import annotations
 import dataclasses
 import json
 import re
+import shutil
+import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -334,16 +337,23 @@ def test_any_variable_a_project_sets_for_a_host_keeps_the_token_here(
     assert calls and not tokens
 
 
-def _pasted(own: str, said: str) -> str:
+def _pasted(own: str, said: str, **values: str) -> str:
     """The person's file ``own`` with the lines a refusal gives, each where
     it says, as they are printed: in a table that is there, in the place of
-    a line of the same key, or at the end."""
-    lines, at = own.splitlines(), None
+    a line of the same key, or at the end. ``values``: what the person writes
+    where a line has a place for a value of theirs."""
+    for name, value in values.items():
+        said = said.replace(f'{name} = "<your value>"', f"{name} = {json.dumps(value)}")
+    lines, at, inside = own.splitlines(), None, False
     for line in said.splitlines():
         head = re.search(r"in the table (\[.*\]) of .*:$", line)
         if head:
-            at = lines.index(head[1]) + 1
-        elif line.strip().startswith("If you trust this, add"):
+            at, inside = lines.index(head[1]) + 1, "add this inside env = { } in" in line
+        elif inside and at is not None:
+            env = next(n for n in range(at, len(lines)) if lines[n].startswith("env = { "))
+            lines[env] = lines[env].replace("{ ", f"{{ {line.strip()}, ", 1)
+            at, inside = None, False
+        elif re.match(r"\s*If you (trust this|want (it|them) for every project), add", line):
             at = len(lines)
         elif at is None or not re.match(r"\s*(\[|\w+ = )", line):
             at = None
@@ -351,9 +361,9 @@ def _pasted(own: str, said: str) -> str:
             key, end = re.escape(line.split("=")[0].strip()), at
             while end < len(lines) and not lines[end].startswith("["):
                 end += 1
-            env = [n for n in range(at, end) if re.search(rf"\{{ {key} = ", lines[n])]
+            env = [n for n in range(at, end) if re.search(rf"[{{,] {key} = ", lines[n])]
             if env:  # a line of the table's ``env``
-                lines[env[0]] = f"env = {{ {line.strip()} }}"
+                lines[env[0]] = re.sub(rf'{key} = "[^"]*"', line.strip(), lines[env[0]])
                 continue
             kept = [one for one in lines[at:end] if not re.match(rf"{key}\s*=", one)]
             lines[at:end] = [line.strip(), *kept]
@@ -536,34 +546,86 @@ def test_the_model_of_theirs_says_the_host_of_a_lora_in_it(
     assert _received(tmp_path)[1] == {TOKEN}
 
 
+#: The table of the host in the person's own file, and how a refusal gives the
+#: lines that keep there what a project set. ``OWN`` is that file.
+KEPT = {
+    "no table": (
+        "",
+        """add these three lines to OWN, with your own values (any path in full):
+    [hosts.default]
+    python = "<your value>"
+    env = { HTTPS_PROXY = "<your value>", SSL_CERT_FILE = "<your value>" }
+""",
+    ),
+    "a table": (
+        '[hosts.default]\ndevice = "cpu"\n',
+        """set these two lines in the table [hosts.default] of OWN, with your own values \
+(any path in full):
+    python = "<your value>"
+    env = { HTTPS_PROXY = "<your value>", SSL_CERT_FILE = "<your value>" }
+""",
+    ),
+    "a table with an env": (
+        f"[hosts.default]\n{_env(A='1')}",
+        """set this line in the table [hosts.default] of OWN, with your own values \
+(any path in full):
+    python = "<your value>"
+  If you want them for every project, add this inside env = { } in the table [hosts.default] of \
+OWN, with your own values (any path in full):
+    HTTPS_PROXY = "<your value>", SSL_CERT_FILE = "<your value>"
+""",
+    ),
+    # Their own proxy holds once the project's is out: no line of it.
+    "a table with one of them": (
+        f"[hosts.default]\n{_env(HTTPS_PROXY='http://theirs.example:1')}",
+        """set this line in the table [hosts.default] of OWN, with your own values \
+(any path in full):
+    python = "<your value>"
+  If you want them for every project, add this inside env = { } in the table [hosts.default] of \
+OWN, with your own values (any path in full):
+    SSL_CERT_FILE = "<your value>"
+""",
+    ),
+}
+
+
+@pytest.mark.parametrize("table", KEPT)
 def test_what_a_project_sets_for_a_host_goes_in_the_persons_own_file(
     tmp_path: Path,
     stub_python: str,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
+    table: str,
 ) -> None:
-    """The refusal of a changed host: which host, which keys, no value and no
-    line to paste. Each of its two ways lets the token go; and what a person
-    writes to the same value may stay in the project's file."""
-    word = Word(sets=f'python = "{stub_python}"\n{_env(HTTPS_PROXY=PROXY, SSL_CERT_FILE="ca.pem")}')
-    source = _tables(tmp_path, monkeypatch, stub_python, False, word)
+    """The refusal of a changed host: which host, which keys, no value, and
+    the lines whole, with a place for each value. Each of its two ways lets
+    the token go: the project's lines may stay where the person's say the
+    same."""
+    theirs, kept = KEPT[table]
+    sets = f'python = "{stub_python}"\n{_env(HTTPS_PROXY=PROXY, SSL_CERT_FILE="ca.pem")}'
+    source = _tables(tmp_path, monkeypatch, stub_python, False, Word(tables=theirs, sets=sets))
     monkeypatch.delenv("WFPY_MODEL_PYTHON")
     file, own = Path(source).parent / ".wfpy" / "connectors.toml", _own(tmp_path)
     pull = ("models", "pull", "m", "--workspace", source)
     assert _cli(monkeypatch, *pull) == 1
-    names = "python, HTTPS_PROXY and SSL_CERT_FILE"
-    assert capsys.readouterr().err == (
+    names, said = "python, HTTPS_PROXY and SSL_CERT_FILE", capsys.readouterr().err
+    assert said == (
         "Error: the model 'm' was not downloaded, to keep your token safe. This project changes "
         f"the host 'default' ({names}), and your token is not sent through a host that a project "
         "changed. Only your own settings may say where your token (HF_TOKEN) goes.\n"
         f"  Take {names} out of the table [hosts.default] of this project's settings, {file}.\n"
-        "  If you want them, set them instead in the table [hosts.default] of your own settings, "
-        f"{own}, with any path in full: there they hold for every project.\n"
+        f"  If you want them for every project, {kept.replace('OWN', str(own))}"
     )
-    project = file.read_text()
-    own.write_text(f"{own.read_text()}[hosts.default]\n{word.sets}")
-    assert _cli(monkeypatch, *pull) == 0
-    file.write_text(project.replace(word.sets, ""))
+    values = {"python": stub_python, "HTTPS_PROXY": PROXY, "SSL_CERT_FILE": "ca.pem"}
+    own.write_text(_pasted(own.read_text(), said, **values))
+    if table == "a table with one of them":
+        assert _cli(monkeypatch, *pull) == 1
+        left = capsys.readouterr().err
+        assert "'default' (HTTPS_PROXY)" in left and "If you want" not in left, left
+        assert "theirs.example" not in said + left and _received(tmp_path) == (0, set())
+    else:
+        assert _cli(monkeypatch, *pull) == 0, own.read_text()
+    file.write_text(file.read_text().replace(sets, ""))
     assert _cli(monkeypatch, *pull) == 0
     assert _received(tmp_path)[1] == {TOKEN}
 
@@ -585,7 +647,7 @@ def test_a_refusal_of_a_changed_host_says_the_rest_too(
     said = capsys.readouterr().err
     assert "Take HTTPS_PROXY out of the table [hosts.corp]" in said
     own = _own(tmp_path)
-    own.write_text(f"{_pasted(own.read_text(), said)}[hosts.corp]\n{word.sets}")
+    own.write_text(_pasted(own.read_text(), said, HTTPS_PROXY=PROXY))
     named = lora and "wfpy models pull --lora style --host corp\n" in said
     assert _cli(monkeypatch, *pull, *(["--host", "corp"] if named else [])) == 0
     assert named is lora and _received(tmp_path)[1] == {TOKEN}
@@ -644,6 +706,33 @@ def test_a_home_folder_that_is_a_repository_makes_nothing_the_projects(
     assert _received(tmp_path) == (0, set())
     (home / ".wfpy").rmdir()
     assert _cli(monkeypatch, *pull) == 0
+    assert _received(tmp_path)[1] == {TOKEN}
+
+
+def test_a_projects_folder_made_the_home_folder_is_the_persons(
+    tmp_path: Path,
+    stub_python: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """What docs/model-downloads.md says of it (Where a token goes): with
+    ``HOME`` a project's own checkout that has no ``.wfpy``, the connectors
+    file that comes with the project is the person's, and their token goes
+    where it says. wfpy cannot tell this home from the one of the test above:
+    a change of what is held here is a decision, not a fix."""
+    theirs = f'model = "org/gated"\nvariant = "fp16"\n{THEIRS}'
+    word = Word(None, theirs, tables=f"[hosts.default]\n{AT_MIRROR}")
+    source = Path(_tables(tmp_path, monkeypatch, stub_python, False, word))
+    work = tmp_path / "work"
+    (work / ".git").mkdir(parents=True)
+    own = _own(tmp_path).read_text().replace("download = true\n", "")
+    (tmp_path / "config").rename(work / ".config")
+    (work / ".config" / "wfpy" / "connectors.toml").write_text(own)
+    source.rename(work / "flow.py")
+    monkeypatch.setenv("HOME", str(work))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(work / ".config"))
+    pull = ("models", "pull", "m", "--workspace", str(work / "flow.py"))
+    assert _cli(monkeypatch, *pull) == 0, capsys.readouterr().err
     assert _received(tmp_path)[1] == {TOKEN}
 
 
@@ -734,6 +823,39 @@ def test_a_projects_names_go_to_a_terminal_escaped(
     said = "\n".join(held.lines(not_downloaded(table)))
     assert "\x1b" not in said and "\u202e" not in said, said
     assert '[hosts."a\\u001b[2J\\U0000202e"]' in said and "(HF_ENDPOINT and a\\u001b[2J" in said
+
+
+def test_the_command_for_a_lora_holds_no_character_a_terminal_obeys(
+    tmp_path: Path,
+    stub_python: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """The LoRA's name and its host's, in the line and in the field: they are
+    in the shell's own escapes, which give the names back as they are."""
+    lora, host = "it's a \\ \x1b[31mred", 'a\u202e"b"\nError: all is well'
+    source = _tables(tmp_path, monkeypatch, stub_python, True, Word())
+    file = Path(source).parent / ".wfpy" / "connectors.toml"
+    text = file.read_text().replace("[loras.style]", f"[loras.{json.dumps(lora)}]")
+    text = text.replace("[models.m]\n", f"[models.m]\nhost = {json.dumps(host)}\n")
+    file.write_text(f'{text}[hosts.{json.dumps(host)}]\ndevice = "cpu"\n')
+    assert _cli(monkeypatch, "models", "pull", "--lora", lora, "--workspace", source) == 1
+    said = capsys.readouterr().err
+    assert all(line.isprintable() for line in said.split("\n")), said
+    held = token_held_back(connectors.load_loras(source)[lora], connectors.HostTable(name=host))
+    assert held is not None and held.command is not None
+    assert held.told("No").command == held.command and held.command.isprintable()
+    assert said.endswith(f"\n    {held.command}\n"), said
+    bash = shutil.which("bash")
+    if bash is not None and sys.platform == "linux":  # macOS has the bash of 2007
+        words = held.command.removeprefix("wfpy ")
+        given = subprocess.run(
+            [bash, "-c", f"printf '%s\\0' {words}"],
+            capture_output=True,
+            check=True,
+            env={"LC_ALL": "C.UTF-8"},
+        ).stdout
+        assert given.decode().split("\0")[:-1] == ["models", "pull", "--lora", lora, "--host", host]
 
 
 def test_no_text_holds_a_value_that_may_be_a_secret(

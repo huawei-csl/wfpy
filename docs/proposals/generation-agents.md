@@ -3361,12 +3361,19 @@ line that installs it.
   Where both files name a variable, the person's is the one sent. Their own
   file counts outside the folder that holds the project's `.wfpy`: a home
   folder that is a git repository makes nothing of theirs the project's (their
-  `download = true` is refused there, by the rule below). A file that their
+  `download = true` is refused there, by the rule below). So a folder used as the
+  home folder is the person's, with everything in it. Where it is a project's
+  own checkout (`docker run -e HOME=/work`) with no `.wfpy`, the
+  `.config/wfpy/connectors.toml` that the project brings is their file, and says
+  where their secrets go: from wfpy's side the two homes look alike. Such a
+  project writes that home's settings of git and pip too, so a project's folder
+  must not be made the home folder. A file that their
   `XDG_CONFIG_HOME` names inside some other repository is theirs still: a
   project cannot set that variable for wfpy. Where a secret may not go, wfpy
   asks the server nothing and downloads nothing, whatever allows the download,
   and says what to do: lines for the person's own file, enough as they are, or,
-  for a changed host, which keys to take out of the project's file, by name. It
+  for a changed host, which keys to take out of the project's file, by name, with
+  the lines that keep them in the person's own, a place in them for each value. It
   starts no host for it, but where the cache holds something of the model: a
   host then looks, and is given no secret, so that a model that is here already
   runs. A changed host runs whatever needs no secret, and nothing of a host is
@@ -4867,7 +4874,7 @@ the download parts, which need the network.
 | The NVML reading of a process's CUDA context (`nvmlDeviceGetComputeRunningProcesses_v3`, by ctypes) and the words of CUDA's out-of-memory error the engine reads are held by no drift check: the stand-ins answer neither, and a driver that changes them falls back to the assumed context, or to the error's own words | a check of the real driver's answers beside the drift check |
 | A partial file can be left by a download blocked in the kernel for more than `STOPPED_WAIT_S` (a slow or network file system), which opens a file after the host has read its files; on macOS, by the window of the next row; and on a system that is neither Linux nor macOS, by every download killed, since no process's open files are read there | removing the partial files by their name from the hub's folder, which needs the hub's naming kept in step |
 | On macOS, a host killed outright between its stop of a download and its kill leaves the download stopped. The window is the host's wait for the stop to take hold and its read of the download's files: about 1 ms for a download that sleeps (median 1.08 ms, largest 1.41 ms over 40 stops, measured in review on the emulation of macOS on Linux), and up to `STOPPED_WAIT_S` (0.5 s) more for a download in the kernel, which a stop takes hold of only as it leaves the kernel: at the end of a file, the emulation measured 0.21 s and 0.50 s (whether macOS's stop waits so is not probed). It is reached only when something outside wfpy kills the host: alone, or after wfpy, since a host whose wfpy is gone ends its downloads (in the emulation, at the end of a file, a kill of wfpy and then of the host 0.1 s later left the download stopped 5 times of 5; the two kills back to back, 0 times of 5). wfpy's own kills end the host's whole group, and its end of the group stops, reads and removes as the host does, while wfpy lives. What is left: the stopped download and its memory (the Xet downloader holds the file in memory), until the user logs out, and its partial file only if the stop came while a file was still being written; at the end of a file, where the window is widest, the partial file has already been renamed whole (three reproductions in review held none); a later pull is not blocked, since the hub gives each download a partial file of its own | the download in a process group of its own inside the host's session, which the kernel sends SIGHUP and SIGCONT when the host, the session's leader, dies, so that it runs its watch and ends; not done here, since it changes which group wfpy ends when it ends a host |
-| Where the home folder is itself the checkout and the project has no `.wfpy`, the user's connectors file is a file of the project, and its `download = true` counts | nothing wfpy can see: such a project is trusted as the user |
+| Where the home folder is itself the project's checkout and the project has no `.wfpy`, the user's connectors file is a file of the project, and what it says of where a secret goes counts (its `download = true` only for a run from a subfolder that is a project of its own) | nothing wfpy can see: such a project is trusted as the user |
 | A host is not shared across processes: a `wfpy run` child or a second terminal loads its own copy | a host reached over a socket, which is the wfpy 2.0 service direction |
 | No ControlNet, VAE swap, IP-Adapter or textual inversion; the `control` role is only a name | weight options in the key and in the options |
 | A LoRA is loaded into images only (no video LoRA, refused on a video agent by the decorator and by the host), is not fused into the model (each call pays the adapter's cost), takes one weight for the whole model (no weight per block or per part), and is not taken by `http-media` | `fuse_lora` for an agent that runs alone on its model; a weight per part in `set_adapters`'s dict form |
