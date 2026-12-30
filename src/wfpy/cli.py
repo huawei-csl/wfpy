@@ -37,7 +37,7 @@ from wfpy._source_bytes import lenient_text
 from wfpy._stdio_runtime import (
     LINE_WAIT_S,
     LineWriter,
-    end_status_line,
+    erase_status_line,
     flush_stderr,
     flush_stdout,
     keep_the_streams,
@@ -701,7 +701,7 @@ def _say_unread(writer: LineWriter, sent: list[bool], what: str, by: float) -> N
             f"wfpy: nothing reads the lines of this pull. {what} wfpy waits {more} for a "
             "reader, then ends without sending the rest. Press Ctrl-C again to end it now."
         )
-        say(line, file=sys.stderr, flush=True)
+        print(line, file=sys.stderr, flush=True)
         return
 
 
@@ -1188,18 +1188,32 @@ def _models_list(args: argparse.Namespace) -> None:
         print(f"Error: {exc}", file=sys.stderr)
         sys.exit(1)
     if args.check:
-        for row in tables["models"]:
-            row.update(_model_check(row, args.workspace))
-            # The host's facts become the refusals' plain words.
-            parts = row.pop("refusedAtLoadParts", None)
-            if row.get("refusedAtLoad"):
-                from wfpy._models_needed import refusals_of
+        from wfpy._generation_progress import Looking
 
-                row["refusals"] = refusals_of(
-                    {**row, "refusedAtLoadParts": parts or {}}, by_agent=False
-                )
-        for row in tables["loras"]:
-            row.update(_lora_check(row, args.workspace))
+        # Its hosts start, and their libraries are imported: a check of
+        # seconds says on a terminal what it looks for, on stderr alone.
+        keep_the_streams()
+        looking = Looking(sys.stderr)
+        try:
+            for row in tables["models"]:
+                looking.at("model", str(row["name"]))
+                row.update(_model_check(row, args.workspace, looking))
+                # The host's facts become the refusals' plain words.
+                parts = row.pop("refusedAtLoadParts", None)
+                if row.get("refusedAtLoad"):
+                    from wfpy._models_needed import refusals_of
+
+                    row["refusals"] = refusals_of(
+                        {**row, "refusedAtLoadParts": parts or {}}, by_agent=False
+                    )
+            for row in tables["loras"]:
+                looking.at("lora", str(row["name"]))
+                row.update(_lora_check(row, args.workspace))
+        finally:
+            # Set here too: an interrupt as `close` is entered leaves no
+            # thread that goes on saying it.
+            looking.closed = True
+            looking.close()
     # With --check, a model or a LoRA that would not load fails the command.
     checked = tables["models"] + tables["loras"]
     status = 1 if args.check and not all(row["ready"] for row in checked) else 0
@@ -1288,6 +1302,7 @@ def _models_needed(args: argparse.Namespace) -> None:
     import json as _json
 
     from wfpy import _models_needed
+    from wfpy._generation_progress import Looking
     from wfpy._model_host_client import REGISTRY
 
     def no_plan(message: str) -> NoReturn:
@@ -1328,16 +1343,31 @@ def _models_needed(args: argparse.Namespace) -> None:
         _models_needed._look_on_the_hub(needed, asked=False)
     # A folder on the disk, and a model whose note of the library's
     # verdict holds, are said without a host.
-    left = _models_needed.look_here(needed, only_held_back=False)
-    if left:
-        # One count of runs for the rest: its hosts are started once, and
-        # end with it, before any wait for a reader of the check's lines
-        # (`_models_interrupted` closes them after a Ctrl-C).
-        with _lines_beside() as lines:
-            REGISTRY.run_started()
-            say_line = functools.partial(_on_stderr, lines)
-            _models_needed.ask_hosts(needed, left, sizes=args.sizes, say_line=say_line)
-            REGISTRY.run_finished()
+    # What it looks for is said on a terminal, as a run's check says it,
+    # on stderr alone: stdout is the answer.
+    keep_the_streams()
+    with _lines_beside() as lines:
+        looking = Looking(sys.stderr)
+        try:
+            left = _models_needed.look_here(needed, only_held_back=False, on_entry=looking.entry)
+            if left:
+                # One count of runs for the rest: its hosts are started once,
+                # and end with it, before any wait for a reader of the check's
+                # lines (`_models_interrupted` closes them after a Ctrl-C).
+                REGISTRY.run_started()
+                _models_needed.ask_hosts(
+                    needed,
+                    left,
+                    sizes=args.sizes,
+                    say_line=functools.partial(_on_stderr, lines),
+                    on_entry=looking.entry,
+                )
+                REGISTRY.run_finished()
+        finally:
+            # Set here too: an interrupt as `close` is entered leaves no
+            # thread that goes on saying it.
+            looking.closed = True
+            looking.close()
     if not args.sizes:
         _models_needed.hub_not_asked(needed)
     status = 0 if needed.starts_run() else 1
@@ -1592,7 +1622,7 @@ def _pull(args: argparse.Namespace, writer: LineWriter) -> None:
             )
 
     def say_failed(code: str, message: str) -> None:
-        end_status_line()
+        erase_status_line()
         if lines is not None:
             lines.failed(code, message)
         else:
@@ -1611,8 +1641,10 @@ def _pull(args: argparse.Namespace, writer: LineWriter) -> None:
 
     try:
         lora = bool(args.lora) or _is_lora(args.name, args.workspace)
+        # Its progress is on the terminal's line; a reader of `--json-lines`
+        # that goes stops the pull (`_PullJson.line`).
+        keep_the_streams()
         if args.json_lines:
-            keep_the_streams()  # a reader gone stops the pull (`_PullJson.line`)
             lines = _PullJson(args.name, "lora" if lora else "model")
         try:
             if args.host and not lora:
@@ -1629,7 +1661,7 @@ def _pull(args: argparse.Namespace, writer: LineWriter) -> None:
         writer.make(functools.partial(_pull_ended_said, args, reply, lines))
     except KeyboardInterrupt:
         if lines is None:
-            _models_interrupted(lambda: writer.make(end_status_line), say_stopped)
+            _models_interrupted(lambda: writer.make(erase_status_line), say_stopped)
         said = lines
         said.stopping = True
         sent: list[bool] = []
@@ -1829,11 +1861,12 @@ def _placed_checked(table: Any, workspace: str) -> dict[str, Any]:
             REGISTRY.run_finished()
 
 
-def _model_check(row: dict[str, Any], workspace: str) -> dict[str, Any]:
+def _model_check(row: dict[str, Any], workspace: str, looking: Any) -> dict[str, Any]:
     """Whether a model of `wfpy models list --check` would load: its host
     looks into its cache and runs the check a load runs on what it finds
     (safetensors only, no code of the model's own). ``state`` is a key of
-    ``_CHECK_SAID``; ``ready`` whether a run would load it."""
+    ``_CHECK_SAID``; ``ready`` whether a run would load it. ``looking`` says
+    which model it is at, but for a check that says its own lines."""
     from wfpy._generation_runtime import pull_model
     from wfpy._models_needed import asked
 
@@ -1855,6 +1888,7 @@ def _model_check(row: dict[str, Any], workspace: str) -> dict[str, Any]:
         host = connectors.load_hosts(workspace).get(str(row["host"]))
         found = on_disk(table, host.env if host is not None else ())
         if found is not None and found.pop("placed", 0):
+            looking.entry(None)
             found.update(_placed_checked(table, workspace))
         return found or said("ready", str(nothing_to_pull(table)), True)
     from wfpy._model_host import folder_refusals

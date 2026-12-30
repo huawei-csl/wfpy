@@ -68,10 +68,10 @@ _FILLER = b"."
 #: The command, with its terminal its own where it has one, and what a row
 #: waits for before it goes on written to a file: each rewrite of the status
 #: line as it begins and returns, the main thread's wait for the last line
-#: of a pull, its write of what stdout holds, and each Ctrl-C as a handler
+#: of a pull, each write of the command's own to a stream, and each Ctrl-C as a handler
 #: has it, wfpy's or Python's own.
 _COMMAND = """
-import faulthandler, fcntl, os, signal, sys, termios, time
+import faulthandler, fcntl, itertools, os, signal, sys, termios, time
 signal.signal(signal.SIGINT, signal.default_int_handler)
 faulthandler.dump_traceback_later(120, exit=True, file=open(sys.argv[1] + "/stacks", "w"))
 if os.isatty(0):
@@ -103,19 +103,26 @@ for bound in ("_UNREAD_S", "_LAST_WRITES_S"):
         setattr(cli, bound, float(os.environ["TEST" + bound]))
 
 def marked(name, call):
-    def _marked(*args):
+    def _marked(*args, **how):
         with open(f"{marks}/{name}", "a") as fp:
             fp.write("(")
-        given = call(*args)
+        given = call(*args, **how)
         with open(f"{marks}/{name}", "a") as fp:
             fp.write(")")
         return given
     return _marked
 
-_generation_runtime.status_line = marked("rewrites", _generation_runtime.status_line)
+status_line, rewrites = _generation_runtime.status_line, itertools.count()
+
+def rewritten(text, *args, **how):
+    # Another text each time: one that is there already is not written again.
+    return status_line(f"{text} {next(rewrites)}", *args, **how)
+
+_generation_runtime.status_line = marked("rewrites", rewritten)
+cli.print = marked("answer", print)
 if "LineWriter" in vars(_stdio_runtime):
     _stdio_runtime.LineWriter.make = marked("make", _stdio_runtime.LineWriter.make)
-    cli.flush_stdout = marked("flush", cli.flush_stdout)
+    cli.flush_stdout = marked("answer", cli.flush_stdout)
 if os.environ.get("SLOW_TO_FINISH"):
     finish = ModelHost._finish
 
@@ -545,7 +552,7 @@ def test_a_ctrl_c_ends_a_list_nobody_reads(
     """The check has ended, and the main thread writes the list itself."""
     source = _project(tmp_path, stub_python, '[models.sketch]\nengine = "fake"\n')
     command = _Command(tmp_path, source, *argv, of=of, stalled=("stdout",))
-    command.until_held("flush")
+    command.until_held("answer")
     command.ctrl_c()
     command.ended_by_sigint(cli._LAST_WRITES_S + _LOADED_S)
     assert command.err.whole() == f"interrupted: the {stopped} was stopped\n"
@@ -597,7 +604,9 @@ def test_a_ctrl_c_typed_on_a_terminal_held_by_ctrl_s_shows_the_stop(
         os.write(ours, b"\x03")
         said = _terminal_until(ours, "goes on from them")
         command.ended_by_sigint(cli._LAST_WRITES_S + _HOST_END_S + _LOADED_S)
-        assert "\r\ninterrupted: the download was stopped" in said, said
+        # In the place of the line that said how far it was, and none after.
+        assert "\x1b[Kinterrupted: the download was stopped" in said, said
+        assert said.rstrip().endswith("goes on from them"), said
     finally:
         os.close(ours)
         os.close(theirs)

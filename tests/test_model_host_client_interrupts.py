@@ -40,6 +40,7 @@ import pytest
 
 from wfpy import _generation_runtime as gen
 from wfpy import _model_host_client as client
+from wfpy._generation_progress import Looking, Progress
 
 #: The longest a check may take: each is microseconds when nothing is held,
 #: and for ever when something is.
@@ -663,7 +664,69 @@ class _LastLine(_Case):
         return "" if self.made[-1] == "the stop's" else f"no line of the stop: {self.made}"
 
 
+class _LineOfAStage(_Case):
+    """The line of a run's check of its models, whose stages, first of which
+    its thread begins, and whose end are the main thread's
+    (`_generation_progress.Looking`)."""
+
+    def setup(self) -> None:
+        self.looking: Looking | Progress = Looking()
+        self.wakers = self.looking._wakers
+
+    def run(self) -> None:
+        assert isinstance(self.looking, Looking)
+        try:
+            self.looking.at("model", "m")
+            self.looking.at("lora", "n")
+        finally:
+            self.looking.closed = True
+            self.looking.close()
+
+    def check(self) -> str:
+        if not _in_thread(self.looking.close):
+            return "close() is blocked"
+        deadline = time.monotonic() + BOUND_S
+        while any(_is_of(frame, self.looking) for frame in sys._current_frames().values()):
+            if time.monotonic() > deadline:
+                return "the thread of the line goes on"
+            time.sleep(0.001)
+        return ""
+
+
+class _LineOfAFiring(_LineOfAStage):
+    """The lines of a firing's stages (`_generation_progress.Progress`), where
+    the firing is on the main thread: `execute_plan` called without `run()`."""
+
+    def setup(self) -> None:
+        self.looking = Progress("a", "m", None)
+        self.wakers = self.looking._wakers
+
+    def run(self) -> None:
+        progress = self.looking
+        assert isinstance(progress, Progress)
+        try:
+            progress.starting("host")
+            progress.quiet()
+            progress.load_event({"event": "building"})
+            progress.loaded({"loadMs": 1})
+            progress.event({"event": "started"})
+            progress.event({"event": "step", "step": 1, "steps": 1})
+        finally:
+            progress.closed = True
+            progress.close()
+
+
+def _is_of(frame: types.FrameType | None, looking: Looking | Progress) -> bool:
+    while frame is not None:
+        if frame.f_code is Looking._run.__code__ and frame.f_locals.get("self") is looking:
+            return True
+        frame = frame.f_back
+    return False
+
+
 CASES: dict[str, Callable[[], _Case]] = {
+    "line of a stage": _LineOfAStage,
+    "line of a firing": _LineOfAFiring,
     "wait_until": _WaitUntil,
     "wait_ended": _WaitEnded,
     "start lock": _StartLock,
@@ -700,7 +763,10 @@ def test_an_interrupt_at_any_point_of_a_wait_leaves_nothing_held(
         return f"{waiting} waiter(s) left listed" if waiting else ""
 
     make = CASES[name]
-    # Two passes with no interrupt: the points of one pass.
+    # Two passes with no interrupt: the points of one pass, the shorter one's.
+    # A pass that waits for a thread goes round its wait for as long as the
+    # thread is not run: more often on a loaded machine.
+    passes = []
     for _ in range(2):
         case = make()
         case.setup()
@@ -708,7 +774,8 @@ def test_an_interrupt_at_any_point_of_a_wait_leaves_nothing_held(
         assert case.ended(raised), raised
         assert _check(case) == ""
         assert left() == ""
-    points = getattr(_interrupt_at, "points", 0)
+        passes.append(getattr(_interrupt_at, "points", 0))
+    points = min(passes)
     assert points > 0
     n = 0
     while True:

@@ -24,14 +24,15 @@ from __future__ import annotations
 import ast
 import dataclasses
 import os
+import warnings
 from pathlib import Path
-from typing import Iterator
+from typing import Iterator, Mapping, cast
 
 from wfpy._source_bytes import SourceError
 from wfpy._source_bytes import source_text as read_source_text
 from wfpy._source_repair import SourceFault, repair_source
 from wfpy._source_text import signature_parameters
-from wfpy.types import resource_names, type_ext, type_text
+from wfpy.types import resource_names, shared_name_refusal, type_ext, type_text
 
 # Folders that hold no project source: environments, caches, build output.
 _SKIP_DIRS = {
@@ -145,6 +146,9 @@ class ProjectIndex:
         # from a repaired copy of its text (`_source_repair`). An op that
         # edits leaves this off, so it never acts on what a repair left out.
         self.repair_unparsed = False
+        # For an edit: the warnings Python gives as it reads a file (an
+        # unknown escape) are not the edit's to say.
+        self.quiet = False
         # The faults of each file read from a repaired text (`repair_unparsed`).
         self.faults: dict[Path, tuple[SourceFault, ...]] = {}
 
@@ -188,8 +192,14 @@ class ProjectIndex:
             tree: ast.Module | None = None
             if text is not None:
                 try:
-                    tree = ast.parse(text, filename=str(path))
-                except SyntaxError as exc:
+                    if self.quiet:
+                        with warnings.catch_warnings():
+                            warnings.simplefilter("ignore")
+                            tree = ast.parse(text, filename=str(path))
+                    else:
+                        tree = ast.parse(text, filename=str(path))
+                except (SyntaxError, ValueError) as exc:
+                    # Before 3.12 a NUL character is a `ValueError`.
                     self.errors[path] = f"{type(exc).__name__}: {exc}"
                     if self.repair_unparsed:
                         tree = self._repaired_tree(path, text)
@@ -669,7 +679,11 @@ def declared_ports(
     ``type`` as written, a ``role``, the ``file`` and ``line`` it is
     declared at, and the ``ext`` it writes (``extText`` when written by a
     name). A control construct's say which one it is (``control``:
-    ``if`` or ``loop``) and no place: wfpy declares them.
+    ``if`` or ``loop``) and no place: wfpy declares them. A class's say the
+    other attributes that hold the port (``aliases``: ``Input = In``),
+    whether its ``name=`` is written in a way this does not follow
+    (``nameUnread``), and, on the later of two ports of one side and one
+    name, what the runtime refuses the class with (``sharesName``).
 
     ``None`` when ``ref`` is not followed to a definition the project holds:
     a class of an installed package, a call that builds no node. That is not
@@ -883,40 +897,164 @@ def _class_ports(
     text = index.text(definition.file) or ""
     tree = index.tree(definition.file)
     ports = inherited
+    own: list[dict[str, object]] = []
     for stmt in block.body:
-        entry = _port_entry(text, definition.file, stmt)
+        attrs, value = _port_targets(stmt)
+        if not attrs:
+            continue
+        held = next(
+            (p for p in own if isinstance(value, ast.Name) and value.id in _attributes(p)), None
+        )
+        entry = held if held is not None else _port_entry(text, definition.file, stmt)
         if entry is None:
             continue
-        from wfpy._agent_source import port_is_file
+        made: list[dict[str, object]] = []
+        if held is None:
+            from wfpy._agent_source import port_is_file
 
-        # Whether the decorator reads it as a File port, from its type; None
-        # when that type is not read without running the file.
-        entry["isFile"] = port_is_file(text, tree, stmt)
-        # The class whose `Ports` writes it, which a subclass's node shares.
-        entry["owner"] = node.name
-        ports = [port for port in ports if port["attr"] != entry["attr"]]
-        ports.append(entry)
+            # Whether the decorator reads it as a File port, from its type; None
+            # when that type is not read without running the file.
+            entry["isFile"] = port_is_file(text, tree, stmt)
+            # The class whose `Ports` writes it, which a subclass's node shares.
+            entry["owner"] = node.name
+            made.append(entry)
+            attrs = attrs[1:]
+        if entry["bare"]:
+            # `Input = In` of a `Port[T]` not called: a port of each name.
+            made.extend({**entry, "attr": a, "name": a, "line": stmt.lineno} for a in attrs)
+        else:
+            # A second attribute of one port.
+            entry["aliases"] = [*cast("list[str]", entry["aliases"]), *attrs]
+        taken = {*attrs, *(port["attr"] for port in made)}
+        ports = [port for port in ports if port["attr"] not in taken]
+        own = [port for port in own if port["attr"] not in taken]
+        ports.extend(made)
+        own.extend(made)
+    _note_shared_name(ports, own)
     return ports
 
 
-def _port_entry(text: str, file: Path, stmt: ast.stmt) -> dict[str, object] | None:
-    """``Name = Port[T](...)`` (or the bare ``Port[T]``) as a port; ``None`` for
-    any other statement of a ``Ports`` block, and for a private name, which the
-    runtime does not take as a port either (`types.extract_ports`)."""
-    value: ast.expr | None
-    if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1:
-        target, value = stmt.targets[0], stmt.value
+def _attributes(port: Mapping[str, object]) -> list[str]:
+    """What a connection may write after the dot for a port of `declared_ports`."""
+    return [str(port["attr"]), *cast("list[str]", port.get("aliases") or [])]
+
+
+def _note_shared_name(ports: list[dict[str, object]], own: list[dict[str, object]]) -> None:
+    """Say on the later one that two ports of one side have one name
+    (``sharesName``), the class the runtime refuses, in its words and of the
+    pair it names (`types.extract_ports`). A name or a direction written in a
+    way this reading does not follow is not compared."""
+    named: dict[tuple[str, str], dict[str, object]] = {}
+    inherited = [port for port in ports if not any(port is mine for mine in own)]
+    for port in ports:
+        port.pop("sharesName", None)
+    for port in [*sorted(inherited, key=lambda entry: str(entry["attr"])), *own]:
+        if port["nameUnread"] or not port["declared"]:
+            continue
+        side, name = str(port["direction"]), str(port["name"])
+        first = named.setdefault((side, name), port)
+        if first is not port:
+            port["sharesName"] = shared_name_refusal(
+                f"{first['owner']}.Ports.{first['attr']}",
+                f"{port['owner']}.Ports.{port['attr']}",
+                side,
+                name,
+                cast(int, port["line"]),
+            )
+            return
+
+
+def reads_every_port(index: ProjectIndex, file: str | Path, ref: str) -> bool:
+    """Whether `declared_ports` has every port of the class ``ref`` names:
+    each statement of its ``Ports``, and of those it takes ports from, is
+    one it reads. False for what is not followed to a class of the project."""
+    bound, called = _ref_binding(index, file, ref)
+    if called or not isinstance(bound, Definition):
+        return False
+    named = all(not port["nameUnread"] for port in declared_ports(index, file, ref) or [])
+    return named and _read_whole(index, bound, 0)
+
+
+def _read_whole(index: ProjectIndex, definition: Definition, depth: int) -> bool:
+    node = index.definition_node(definition)
+    if not isinstance(node, ast.ClassDef) or depth > 8:
+        return False
+    block = next(
+        (stmt for stmt in node.body if isinstance(stmt, ast.ClassDef) and stmt.name == "Ports"),
+        None,
+    )
+    read = True
+    if block is None:
+        # `Ports = Shared`: ports, by a name that is not followed.
+        read = not any(
+            isinstance(target, ast.Name) and target.id == "Ports"
+            for stmt in node.body
+            if isinstance(stmt, ast.Assign)
+            for target in stmt.targets
+        )
+    known: set[str] = set()
+    for stmt in block.body if block is not None else []:
+        attrs, value = _port_targets(stmt)
+        if isinstance(stmt, ast.Pass) or (
+            isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Constant)
+        ):
+            continue
+        aliased = isinstance(value, ast.Name) and value.id in known
+        if not attrs or value is None or not (aliased or _port_call(value) is not None):
+            return False
+        known.update(attrs)
+    for base in (block or node).bases:
+        if block is not None:
+            if not (isinstance(base, ast.Attribute) and base.attr == "Ports"):
+                return False
+            base = base.value
+        if not isinstance(base, ast.Name):
+            return False
+        if base.id == "object":
+            continue
+        bound = index.binding(definition.file, base.id)
+        if not isinstance(bound, Definition) or not _read_whole(index, bound, depth + 1):
+            return False
+    return read
+
+
+def _port_targets(stmt: ast.stmt) -> tuple[list[str], ast.expr | None]:
+    """The attributes a statement of a ``Ports`` block binds and what it
+    binds them to: none where one is no plain name, or a private one, which
+    the runtime does not take as a port (`types.extract_ports`)."""
+    targets: list[ast.expr] = []
+    value: ast.expr | None = None
+    if isinstance(stmt, ast.Assign):
+        targets, value = stmt.targets, stmt.value
     elif isinstance(stmt, ast.AnnAssign):
-        target, value = stmt.target, stmt.value
-    else:
-        return None
-    if not isinstance(target, ast.Name) or target.id.startswith("_") or value is None:
-        return None
+        targets, value = [stmt.target], stmt.value
+    names = [target.id for target in targets if isinstance(target, ast.Name)]
+    if value is None or len(names) != len(targets) or any(n.startswith("_") for n in names):
+        return [], None
+    return names, value
+
+
+def _port_call(value: ast.expr) -> tuple[ast.Subscript, ast.Call | None] | None:
+    """The ``Port[T]`` of a declaration, and its call where it has one."""
     call = value if isinstance(value, ast.Call) else None
     factory = call.func if call is not None else value
-    if not isinstance(factory, ast.Subscript) or _decorator_name(factory.value) != "Port":
+    if isinstance(factory, ast.Subscript) and _decorator_name(factory.value) == "Port":
+        return factory, call
+    return None
+
+
+def _port_entry(text: str, file: Path, stmt: ast.stmt) -> dict[str, object] | None:
+    """``Name = Port[T](...)`` (or the bare ``Port[T]``) as a port, of its
+    first attribute; ``None`` for any other statement of a ``Ports`` block."""
+    attrs, value = _port_targets(stmt)
+    if not attrs or value is None:
         return None
-    name = target.id
+    written = _port_call(value)
+    if written is None:
+        return None
+    factory, call = written
+    name = attrs[0]
+    name_unread = False
     direction = "inout"
     unread = False
     ext: str | None = None
@@ -925,11 +1063,15 @@ def _port_entry(text: str, file: Path, stmt: ast.stmt) -> dict[str, object] | No
         first = call.args[0] if call.args else None
         if isinstance(first, ast.Constant) and isinstance(first.value, str):
             name = first.value
+        elif first is not None:
+            name_unread = not isinstance(first, ast.Constant)
         for keyword in call.keywords:
             given = keyword.value
             if not isinstance(given, ast.Constant) or not isinstance(given.value, str):
                 # `direction=OUT`: stated, by a name this reading does not follow.
                 unread = unread or keyword.arg == "direction"
+                if keyword.arg in ("name", None):
+                    name_unread = not isinstance(given, ast.Constant)
                 if keyword.arg == "ext":
                     ext_text = _segment(text, given) or "..."
                 continue
@@ -946,8 +1088,13 @@ def _port_entry(text: str, file: Path, stmt: ast.stmt) -> dict[str, object] | No
     if direction not in ("in", "out"):
         direction = "out" if name.lower() in _OUTPUT_PORT_NAMES else "in"
     entry: dict[str, object] = {
-        "attr": target.id,
+        "attr": attrs[0],
+        # Its other attributes (`Input = In`, `A = B = Port[T]()`).
+        "aliases": [],
+        "bare": call is None,
         "name": name,
+        # `name=NAME`: not followed, and `name` is then the attribute.
+        "nameUnread": name_unread,
         "direction": direction,
         "declared": declared,
         "type": type_text(_segment(text, factory.slice) or "any", resource_names(text)),

@@ -28,13 +28,15 @@ from typing import Any
 import pytest
 
 import wfpy
+from test_agent_firing_events import events as events
 from test_engine_door import _FLOW, CODE, DATA, _engine, _log, _run, _wfpy
 from test_engine_door import _no_connectors_of_this_machine as _no_connectors_of_this_machine
+from test_generation_progress import _of, _on_a_screen, _stages
 from test_listed_files import SECRET, Server, _plain_environment, redirect, sha, stalls_after, until
 from test_listed_files import new_server as new_server
 from test_listed_files import server as server
 from test_listed_files import status as answers
-from wfpy import _engines, connectors
+from wfpy import _engines, _stdio_runtime, connectors
 from wfpy import _generation_runtime as gen
 from wfpy import _listed_files as lf
 from wfpy import _model_host as host_program
@@ -1150,6 +1152,88 @@ def test_a_run_that_may_download_fetches_before_it_loads(
     assert _run(project.folder, tmp_path / "runs")["Sound"]
     assert len(project.server.asked) == asked == 2
     assert "downloading" not in capfd.readouterr().out
+
+
+@pytest.mark.parametrize("does", ["fetches", "checks"])
+def test_a_run_says_where_its_listed_files_are_as_it_says_a_hubs(
+    project: Project,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    events: list[dict[str, Any]],
+    does: str,
+) -> None:
+    """The stages an editor reads and the line of a terminal
+    (docs/generation-progress.md), while the server sends no more or another
+    wfpy reads the same file. The line goes with its download, and no time of
+    it is the load's."""
+    (project.engine / "engine.py").write_text(CODE + "\ndef start(job):\n    pass\n" + ENVIRON)
+    of: dict[str, Any] = {"allow_model_download": True}
+    if does == "fetches":
+        rest = project.server.answers["/net"][0]
+        project.server.answers["/net"] = [stalls_after(PART), rest]
+        let_go, line = project.server.release.set, "downloading hum: 1 MB of 3 MB (45.8%), "
+    else:
+        project.place()
+        lock = lf._Lock(str(project.cache / "files" / f"{sha(NET)}.lock"))
+        assert lock.take()
+        lock.beat(PART)
+        let_go, line = lock.release, "1 MB of 3 MB checked (45.8%); another wfpy is checking"
+        of = {"allow_missing_models": True}
+    screen = _on_a_screen(monkeypatch)
+    ended: list[Any] = []
+    going = threading.Thread(
+        target=lambda: ended.append(_run(project.folder, tmp_path / "runs", **of)), daemon=True
+    )
+    going.start()
+    try:
+        until(lambda: ended or screen.line().startswith(f"[wfpy][agent] hum: {line}"))
+        assert not ended, screen.getvalue()
+        assert _stages(events, "hum")[-1] == "downloading"
+        said = _of(events, "downloading")[-1]
+        assert (said["percent"], said.get("checkOnly")) == (45.8, does == "checks" or None)
+        time.sleep(1.2)
+    finally:
+        let_go()
+        going.join(LONG)
+    assert ended and ended[0]["Sound"]
+    stages = [s for n, s in enumerate(_stages(events, "hum")) if s != "downloading" or not n]
+    assert stages[:7] == [
+        "start", "starting", "starting", "downloaded", "loading", "starting", "loading",
+    ]  # fmt: skip
+    assert _of(events, "loading")[-1]["seconds"] < 1.0
+    assert not [shown for shown in screen.lines() if "1 MB of" in shown], screen.lines()
+    end = "hum: downloaded hum: 3 MB in" if does == "fetches" else "hum: checked 3 MB in"
+    assert "1 MB of" not in screen.getvalue().partition(end)[2]
+    assert not _stdio_runtime._saying
+
+
+def test_a_check_of_placed_files_takes_the_line_of_what_a_run_looks_for(
+    project: Project, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Before a run starts: one line, which says how far it has read."""
+    from wfpy import _generation_progress
+
+    monkeypatch.setattr(_generation_progress, "SAID_AFTER_S", 0.0)
+    project.place()
+    lock = lf._Lock(str(project.cache / "files" / f"{sha(NET)}.lock"))
+    assert lock.take()
+    lock.beat(PART)
+    screen = _on_a_screen(monkeypatch)
+    going = threading.Thread(target=_run, args=(project.folder, tmp_path / "runs"), daemon=True)
+    going.start()
+    try:
+        until(lambda: not going.is_alive() or "[wfpy] hum: 1 MB of 3 MB checked" in screen.line())
+        before = len(screen.getvalue())
+        # Longer than a turn of another that has something to say.
+        time.sleep(_stdio_runtime.TURN_S + 1.0)
+        lock._beat = 0.0  # it says it once a second
+        lock.beat(2 * PART)
+        until(lambda: " checked (91.6%)" in screen.line())
+        assert "looking for" not in screen.getvalue()[before:]
+    finally:
+        lock.release()
+        going.join(LONG)
+    assert not going.is_alive() and not _stdio_runtime._saying
 
 
 @_LINUX
