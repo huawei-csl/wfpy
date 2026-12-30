@@ -1257,6 +1257,9 @@ class _FindDecorator(_DefinitionTransformer):
 #: Whether a part of a workflow's body is a call of wfpy's `connect`
 #: (`RewriteEngine._connects`).
 _IsConnect = Callable[[cst.CSTNode], bool]
+#: Whether names of a workflow's body are names nothing in it reads
+#: (`RewriteEngine._unread_names`).
+_Unread = Callable[[list[str]], bool]
 
 
 def _block_statements(body: Sequence[cst.BaseStatement]) -> Iterable[cst.BaseStatement]:
@@ -1552,7 +1555,7 @@ def _say_refusal(node: dict[str, Any], code: str, message: str) -> None:
 
 
 def _only_connects(
-    stmt: cst.CSTNode, connects: _IsConnect, unread: frozenset[str]
+    stmt: cst.CSTNode, connects: _IsConnect, unread: _Unread
 ) -> list[cst.BaseExpression] | None:
     """What each statement of a line gives, where the line makes connections
     and nothing else (`connect(...)`, two of them in a tuple, `c =
@@ -1572,7 +1575,7 @@ def _only_connects(
     for small in stmt.body:
         targets = _alone_bound(small)
         value = small.value if isinstance(small, (cst.Expr, cst.Assign, cst.AnnAssign)) else None
-        if value is None or not connecting(value) or not unread.issuperset(targets):
+        if value is None or not connecting(value) or not unread(targets):
             return None
         values.append(value)
     return values
@@ -1589,7 +1592,7 @@ def _alone_bound(small: cst.BaseSmallStatement) -> list[str]:
 
 
 def _without_calls(
-    line: cst.SimpleStatementLine, gone: Collection[cst.Call], unread: frozenset[str], last: bool
+    line: cst.SimpleStatementLine, gone: Collection[cst.Call], unread: _Unread, last: bool
 ) -> cst.SimpleStatementLine | cst.RemovalSentinel:
     """`line` without the `connect()` calls `gone` of it: without a statement
     that was one, or that only gave its value to names nobody reads
@@ -1624,7 +1627,7 @@ def _without_calls(
                 continue
         if emptied(value) and (
             isinstance(small, cst.Expr)
-            or (isinstance(small, (cst.Assign, cst.AnnAssign)) and unread.issuperset(_alone_bound(small)))
+            or (isinstance(small, (cst.Assign, cst.AnnAssign)) and unread(_alone_bound(small)))
             or (isinstance(small, cst.Return) and last)
         ):
             places.append(place)
@@ -3670,11 +3673,23 @@ class RewriteEngine:
         whatever name the file has for it: asked by every edit that reads a
         connection, as the drawing asks it (`_callee`)."""
         reader = self._unread_reader()
-        line = self._line_of(fn.name) or reader.line_of(fn.name.value)
+        line = reader.line_of(fn.name.value) or self._line_of(fn.name) or 0
         return lambda part: isinstance(part, cst.Call) and reader.is_connect(part.func, line)
 
-    def _unread_names(self, fn: cst.FunctionDef) -> frozenset[str]:
-        """The names workflow `fn` binds and no part of it reads."""
+    def _unread_names(self, fn: cst.FunctionDef) -> _Unread:
+        """Whether names are some that workflow `fn` binds and no part of it
+        reads: the body is read for it where a line keeps a connection."""
+        found: list[frozenset[str]] = []
+
+        def unread(names: list[str]) -> bool:
+            if names and not found:
+                found.append(self._names_nobody_reads(fn))
+            return not names or found[0].issuperset(names)
+
+        return unread
+
+    @staticmethod
+    def _names_nobody_reads(fn: cst.FunctionDef) -> frozenset[str]:
         read: set[str] = set()
 
         class _Reads(cst.CSTVisitor):
@@ -9272,7 +9287,10 @@ class RewriteEngine:
 
         without: cst.FunctionDef | None = None
         for readings in meant:
-            for texts in readings:
+            # The readings of a port with one word say the same: read it once.
+            for place, texts in enumerate(readings):
+                if texts in readings[:place]:
+                    continue
                 transformer = _RemoveEdge(fn, texts)
                 updated = fn.visit(transformer)
                 if transformer.removed and isinstance(updated, cst.FunctionDef):

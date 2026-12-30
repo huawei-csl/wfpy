@@ -138,7 +138,9 @@ file that does not import. It is one a reader can draw:
   makes it (`many and connect(...)`, a comprehension over a name, a helper of
   another file), or whether the name is wfpy's, it is not drawn, and the graph
   says so with a warning of code `block_not_read` at that line ("This drawing
-  may lack connections: only a run reads `wire(a, b)` at line 20.").
+  may lack connections: only a run reads `wire(a, b)` at line 20."). The
+  connections of a workflow that the called function defines (`stage(3)()`) are
+  of that workflow's own graph, and are no reason to say it.
   `deleteEdge` and `deleteNode` refuse to take out one of the connections that
   one comprehension makes (code `edge_not_alone`).
 - Only the statements of the builder's own body are read (with a `with`

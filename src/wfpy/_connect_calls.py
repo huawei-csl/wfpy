@@ -22,7 +22,7 @@ from __future__ import annotations
 
 import ast
 from collections import Counter
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -37,6 +37,16 @@ _KEPT_AT = frozenset({_CONNECT, "wfpy.graph.connect"})
 #: The most items of a comprehension read one by one.
 _MOST_ITEMS = 100
 _FUNCTIONS = (ast.FunctionDef, ast.AsyncFunctionDef)
+#: What has names of its own inside a function.
+_SCOPES = (
+    *_FUNCTIONS,
+    ast.ClassDef,
+    ast.Lambda,
+    ast.ListComp,
+    ast.SetComp,
+    ast.DictComp,
+    ast.GeneratorExp,
+)
 
 
 class ConnectNames:
@@ -72,10 +82,10 @@ class ConnectNames:
             return False
         head = callee.partition(".")[0]
         for function in self._scopes(line):
-            if times_bound(function, head):
-                above = _on_the_way(function.body, line)
-                return any(head in _bound_by(stmt) for stmt in above)
-        return True
+            if _facts_of(function).own[head]:
+                above = [s for s in _on_the_way(function.body, line) if head in _bound_by(s)]
+                return bool(above) and not any(_is_none(stmt, head) for stmt in above)
+        return not any(_is_none(b.stmt, head) for b in module_bindings(tree, head))
 
     # ── What a name stands for ────────────────────────────────────────
 
@@ -98,13 +108,14 @@ class ConnectNames:
         if not isinstance(expr, ast.Name):
             return None
         for place, function in enumerate(scopes):
-            times = times_bound(function, expr.id)
-            if not times:
+            facts = _facts_of(function)
+            if not (times := facts.own[expr.id]):
                 continue
-            given = _facts_of(function).given.get(expr.id, [])
+            given = facts.given.get(expr.id, [])
             if len(given) != times:
                 return None  # a parameter, a loop's target, a `del`, ...
-            origins = {self._given(stmt, expr.id, scopes[place:], None, depth) for stmt in given}
+            values = [stmt for stmt in given if not _is_none(stmt, expr.id)]
+            origins = {self._given(stmt, expr.id, scopes[place:], None, depth) for stmt in values}
             return origins.pop() if len(origins) == 1 else None
         return self._at_top(expr.id, depth)
 
@@ -129,10 +140,8 @@ class ConnectNames:
         tree = self.index.tree(self.file)
         if tree is None or depth > 16 or name in _declared_global(tree):
             return None
-        origins = {
-            self._given(binding.stmt, name, [], binding.stmt.lineno, depth)
-            for binding in module_bindings(tree, name)
-        }
+        bound = [b.stmt for b in module_bindings(tree, name) if not _is_none(b.stmt, name)]
+        origins = {self._given(stmt, name, [], stmt.lineno, depth) for stmt in bound}
         for star in _star_imports(tree):
             source, _dotted = self.index._import_source(self.file, star)
             if (
@@ -141,7 +150,7 @@ class ConnectNames:
                 and self.index.binding(source, name, runtime=True) is not None
             ):
                 origins.add(self._elsewhere(source, name, depth))
-        if not origins and name in _wfpy_names():
+        if not origins and name in _wfpy_names() and not module_bindings(tree, name):
             return f"wfpy.{name}"
         return origins.pop() if len(origins) == 1 else None
 
@@ -187,12 +196,15 @@ class ConnectNames:
 
     def _scopes(self, line: int) -> list[ast.FunctionDef | ast.AsyncFunctionDef]:
         """The functions `line` is in, the innermost first."""
+        found = [f for f in self.functions() if f.lineno <= line <= (f.end_lineno or f.lineno)]
+        return found[::-1]  # `ast.walk` comes to an outer one first
+
+    def functions(self) -> list[ast.FunctionDef | ast.AsyncFunctionDef]:
         if self._functions is None:
             tree = self.index.tree(self.file)
             parts = ast.walk(tree) if tree is not None else ()
             self._functions = [part for part in parts if isinstance(part, _FUNCTIONS)]
-        found = [f for f in self._functions if f.lineno <= line <= (f.end_lineno or f.lineno)]
-        return found[::-1]  # `ast.walk` comes to an outer one first
+        return self._functions
 
     # ── Another in the place of wfpy's ────────────────────────────────
 
@@ -228,7 +240,7 @@ def _expression(text: str) -> ast.expr | None:
 
 def _bound_by(stmt: ast.AST) -> list[str]:
     """The names a statement binds by an import or by an assignment to each,
-    one entry for each time `times_bound` counts."""
+    one entry for each time `_names_given_by` counts."""
     if isinstance(stmt, (ast.Import, ast.ImportFrom)):
         return [alias.asname or alias.name.partition(".")[0] for alias in stmt.names]
     if isinstance(stmt, ast.Assign):
@@ -236,6 +248,14 @@ def _bound_by(stmt: ast.AST) -> list[str]:
     if isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
         return [stmt.target.id]
     return []
+
+
+def _is_none(stmt: ast.stmt, name: str) -> bool:
+    """Whether `stmt` is `name = None` (`except ImportError: connect = None`):
+    a run that calls `name` has another value of it."""
+    if not isinstance(stmt, (ast.Assign, ast.AnnAssign)) or name not in _bound_by(stmt):
+        return False
+    return isinstance(stmt.value, ast.Constant) and stmt.value.value is None
 
 
 def _on_the_way(body: list[ast.stmt], line: int) -> Iterator[ast.stmt]:
@@ -288,29 +308,57 @@ class _Bound:
     """The names a function binds, read of it once (`_facts_of`)."""
 
     def __init__(self, function: ast.AST) -> None:
+        #: How often it does, in any block of it and in any function in it.
         self.times: Counter[str] = Counter()
-        #: The imports and the assignments that bind each, in its own blocks.
-        self.given: dict[str, list[ast.stmt]] = {}
         for part in ast.walk(function):
-            if isinstance(part, ast.Name):
-                if not isinstance(part.ctx, ast.Load):
-                    self.times[part.id] += 1
-            elif isinstance(part, ast.arg):
-                self.times[part.arg] += 1
-            elif isinstance(part, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-                self.times[part.name] += part is not function
-            elif isinstance(part, ast.alias):
-                self.times[part.asname or part.name.partition(".")[0]] += 1
-            elif isinstance(part, (ast.Global, ast.Nonlocal)):
-                self.times.update(part.names)
-            else:
-                # `except E as name`, `case Up() as name`, `case {**name}`.
-                names = {getattr(part, "name", None), getattr(part, "rest", None)}
-                self.times.update(name for name in names if isinstance(name, str))
-        for part in own_parts(function):
+            self.times.update(_names_given_by(part, function))
+        #: How often it does in its own scope, which its calls read.
+        self.own: Counter[str] = Counter()
+        #: The imports and the assignments that bind each there.
+        self.given: dict[str, list[ast.stmt]] = {}
+        for part in _scope_parts(function):
+            self.own.update(_names_given_by(part, function))
             if isinstance(part, ast.stmt):
                 for name in _bound_by(part):
                     self.given.setdefault(name, []).append(part)
+
+
+def _names_given_by(part: ast.AST, function: ast.AST) -> list[str]:
+    """The names `part`, one of `function`'s, gives a value or takes it from,
+    by itself."""
+    if isinstance(part, ast.Name):
+        return [] if isinstance(part.ctx, ast.Load) else [part.id]
+    if isinstance(part, ast.arg):
+        return [part.arg]
+    if isinstance(part, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+        return [] if part is function else [part.name]
+    if isinstance(part, ast.alias):
+        return [part.asname or part.name.partition(".")[0]]
+    if isinstance(part, (ast.Global, ast.Nonlocal)):
+        return part.names
+    # `except E as name`, `case Up() as name`, `case {**name}`.
+    names = (getattr(part, "name", None), getattr(part, "rest", None))
+    return [name for name in names if isinstance(name, str)]
+
+
+def _scope_parts(function: ast.AST) -> Iterator[ast.AST]:
+    """The parts of ``function`` that bind names in its own scope: not a
+    parameter of a function in it, a method, or a comprehension's name; but
+    what a function in it declares `nonlocal`, and a `:=` anywhere."""
+    todo = list(ast.iter_child_nodes(function))
+    while todo:
+        part = todo.pop()
+        if isinstance(part, _SCOPES):
+            for inner in ast.walk(part):
+                if isinstance(inner, ast.Nonlocal):
+                    yield inner
+                elif isinstance(inner, ast.NamedExpr):
+                    yield inner.target
+            if isinstance(part, ast.stmt):
+                yield part  # the name of a function or a class
+        else:
+            yield part
+            todo.extend(ast.iter_child_nodes(part))
 
 
 def _facts_of(function: ast.AST) -> _Bound:
@@ -373,7 +421,7 @@ def _calls(
         held = "and" if isinstance(node.operator, cst.And) else "or"
         parts = [(node.left, None), (node.right, held)]
     else:
-        parts = [(child, None) for child in node.children]
+        parts = [(child, None) for child in _children(node)]
     for part, word in parts:
         yield from _calls(part, items, held_by or word)
     if isinstance(node, cst.Call):
@@ -382,6 +430,24 @@ def _calls(
         ]
         call = node.with_changes(func=_put(node.func, items), args=args) if items else node
         yield Called(call, node, held_by)
+
+
+def _children(node: cst.CSTNode) -> Sequence[cst.CSTNode]:
+    """`node.children`, which goes through a visitor of libcst's: the parts of
+    the kinds a body is made of are given without it, and no whitespace."""
+    if isinstance(
+        node, (cst.Name, cst.SimpleString, cst.Integer, cst.BaseParenthesizableWhitespace)
+    ):
+        return ()
+    if isinstance(node, cst.SimpleStatementLine):
+        return node.body
+    if isinstance(node, cst.Assign):
+        return [*(assigned.target for assigned in node.targets), node.value]
+    if isinstance(node, (cst.Expr, cst.Attribute, cst.Arg)):
+        return (node.value,)
+    if isinstance(node, cst.Call):
+        return [node.func, *(arg.value for arg in node.args)]
+    return node.children
 
 
 def _calls_of_comprehension(
@@ -522,5 +588,39 @@ def _uses(
     elif isinstance(node, cst.NamedExpr):
         yield from _uses(node.value, within)
     else:
-        for child in node.children:
-            yield from _uses(child, within)
+        own = _names_of_its_own(node)
+        for child in _children(node):
+            for name, call in _uses(child, within):
+                if not own or _head(name) not in own:
+                    yield name, call
+
+
+def _names_of_its_own(node: cst.CSTNode) -> set[str]:
+    """The parameters of a lambda, the names of a comprehension."""
+    given: list[cst.BaseExpression] = []
+    if isinstance(node, cst.Lambda):
+        params = node.params
+        every = [*params.posonly_params, *params.params, *params.kwonly_params]
+        every += [
+            star for star in (params.star_arg, params.star_kwarg) if isinstance(star, cst.Param)
+        ]
+        given = [param.name for param in every]
+    elif isinstance(node, (cst.ListComp, cst.SetComp, cst.DictComp, cst.GeneratorExp)):
+        comp: cst.CompFor | None = node.for_in
+        while comp is not None:
+            given.append(comp.target)
+            comp = comp.inner_for_in
+    names: set[str] = set()
+    while given:
+        part = given.pop()
+        if isinstance(part, cst.Name):
+            names.add(part.value)
+        elif isinstance(part, (cst.Tuple, cst.List)):
+            given.extend(element.value for element in part.elements)
+    return names
+
+
+def _head(name: cst.BaseExpression) -> str | None:
+    while isinstance(name, cst.Attribute):
+        name = name.value
+    return name.value if isinstance(name, cst.Name) else None
