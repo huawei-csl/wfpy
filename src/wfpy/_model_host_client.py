@@ -84,6 +84,7 @@ import logging
 import os
 import re
 import select
+import shutil
 import signal
 import subprocess
 import sys
@@ -569,6 +570,8 @@ class ModelHost:
         #: named for a token, and the door each text of the host goes through:
         #: its log and its errors may quote a value of either.
         self._env: dict[str, str] = {}
+        #: The temporary folders its processes may make (``LINKS_ENV``).
+        self._links: list[str] = []
         self._token_names: frozenset[str] = frozenset()
         self._text = HostText()
         #: How many times the log's reader found nothing more to read.
@@ -585,6 +588,8 @@ class ModelHost:
     def start(self, generations: Generations | None = None) -> None:
         """Start the process and say hello. A run interrupted meanwhile
         (``generations``) stops the start at once and kills the process."""
+        from wfpy._listed_files import LINKS_ENV, temporary_folders
+
         env = dict(os.environ)
         env.update(dict(self.spec.env))
         # A Hugging Face token found on the machine is never sent by default.
@@ -600,6 +605,9 @@ class ModelHost:
         # when it can tell that this process id is one of its own namespace.
         env[PARENT_ENV] = str(os.getpid())
         env[PID_NS_ENV] = _pid_namespace() or ""
+        # Named here, so that wfpy finds it again after a kill of the host.
+        self._links = temporary_folders(env, f"wfpy-links-{os.urandom(8).hex()}")
+        env[LINKS_ENV] = os.pathsep.join(self._links)
         self._env = env
         self._hide_the_tokens_of({})
         kwargs: dict[str, Any] = {}
@@ -631,9 +639,11 @@ class ModelHost:
             # Writes wait on poll() with a limit: a host that stops reading
             # cannot hold a firing, or close(), for longer than that.
             os.set_blocking(self._proc.stdin.fileno(), False)
+        # The log's first: the other ends a host that is gone already, and says
+        # its last lines (`_ended`).
         for stream, on_line, limit, kind in (
-            (self._proc.stdout, self._on_stdout, STDOUT_LINE_BYTES, "stdout"),
             (self._proc.stderr, self._on_stderr, STDERR_LINE_BYTES, "stderr"),
+            (self._proc.stdout, self._on_stdout, STDOUT_LINE_BYTES, "stdout"),
         ):
             assert stream is not None
             reader = threading.Thread(
@@ -898,7 +908,13 @@ class ModelHost:
             if self._on_end is not None:
                 self._on_end(self)
         finally:
-            self._ended_event.set()
+            try:
+                # A host that was killed could not: none of its processes is
+                # left, and the folder holds links alone.
+                for folder in self._links:
+                    shutil.rmtree(folder, ignore_errors=True)
+            finally:
+                self._ended_event.set()
 
     # Writing ------------------------------------------------------------
 
@@ -1232,7 +1248,9 @@ class ModelHost:
                 if to_its_end:
                     self._log_idle += 1
                 if self._exited():
-                    return
+                    # What it wrote between the look that found nothing
+                    # and this one is still in the pipe: read below.
+                    break
         for _ in range(_LEFT_IN_THE_PIPE // _CHUNK if to_its_end else 0):
             try:
                 chunk = os.read(fd, _CHUNK)
@@ -1335,7 +1353,7 @@ class ModelHost:
         idle, until = self._log_idle, time.monotonic() + LOG_READ_S
         # Twice: the first may have begun before the answer came.
         while self._log_idle < idle + 2 and time.monotonic() < until:
-            if not any(reader.is_alive() for reader in self._readers[1:]):
+            if not any(reader.is_alive() for reader in self._readers[:1]):
                 break
             time.sleep(READ_POLL_S / 10)
         with self._guard:
@@ -1355,7 +1373,7 @@ class ModelHost:
         status = self._status() if exited else None
         # The stderr reader may be behind: give it the time to read the last
         # lines, which say why the host died.
-        for reader in self._readers[1:]:
+        for reader in self._readers[:1]:
             reader.join(timeout=2.0)
         how = (
             "is still running"
@@ -1767,6 +1785,10 @@ class HostRegistry:
     use them. A host that ends leaves it (``ModelHost._finish``)."""
 
     def __init__(self) -> None:
+        #: What its hosts found of files placed by hand and could write in no
+        #: folder: wfpy's own looks at them read it, and the next host is told
+        #: (`_generation_runtime._store_of`, `_listed_pull`).
+        self.unwritten: dict[str, Any] = {}
         self._guard = _Guard()
         #: One start at a time per table, each bounded by HELLO_TIMEOUT_S; not
         #: under the guard, which a host that ends takes to leave the registry.
@@ -1938,6 +1960,14 @@ class Generations:
         #: What the run's lines say once a run (an agent's video model that
         #: makes sound it does not keep), by what and whose.
         self.said_once: set[tuple[str, str]] = set()
+
+    def is_first(self, what: str, whose: str) -> bool:
+        """Whether the run says this now for the first time (``said_once``):
+        of two firings at once, one is told so."""
+        with self._guard:
+            first = (what, whose) not in self.said_once
+            self.said_once.add((what, whose))
+        return first
 
     def add_cancel(self, token: int, cancel: Callable[[], None]) -> None:
         """Count a request on no host: ``cancel`` ends it, from any thread,

@@ -38,7 +38,12 @@ and Claude Code a turn as well.
   there yourself too: wfpy reads that one whole, once, and says how far it is.
   A server that sends a web page in place of a file, to ask for a login or a
   licence, is said with the address to open. With `HF_HUB_OFFLINE=1` nothing is
-  downloaded.
+  downloaded. A cache that cannot be written, as a team's on a disk mounted
+  read-only, is used as it is, and nothing is downloaded into it: what a check of
+  its files found is kept in your own cache folder (`~/.cache/wfpy/stores`), so
+  that they are read once. Where that folder cannot be written either, as in a
+  container with a read-only root, every run checks the files again and keeps
+  its links to them in a temporary folder.
   A token goes to the one server the engine names, and only where your own
   connectors file, kept outside the project, names its variable (`token_env`)
   and the engine is one you installed or named there: a project can neither
@@ -2992,6 +2997,15 @@ and Claude Code a turn as well.
   a viewer takes what waits, the producers in the order they are connected.
   Nothing changes for the nodes that read the producer connected first. It was
   so since the first release.
+- A model host that ended as it started could lose the reason it gave. The
+  error said `exited with status 3` and nothing of the host's last lines,
+  which say why (a library that is not installed, a path that is not
+  there): about one start in twenty on a busy machine. wfpy now starts the
+  thread that reads a host's log before the one that sees the host's end,
+  so that the end always finds the log's reader to wait for, and that
+  reader reads what is left in the log once it has seen the host gone
+  (it returned without a last read where the host wrote and ended
+  between two of its looks).
 
 ### Documentation
 - A task's folder for the files it makes: the run's, which
