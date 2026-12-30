@@ -174,6 +174,7 @@ SAID = {
     "in the case of a match": "match Take():\n    case x:\n        connect(m.A, x.Plain)\n",
     "a parameter of a lambda": "(lambda x: connect(m.A, x.Plain))(Take())\n",
     "a function that gives the port of one": "x, z = pair()\nconnect(m.A, port_of(x))\n",
+    "an item of a list of such a class": "h = [Held][0]()\nconnect(m.A, h.x.Plain)\n",
     "a call of such a class in a call": "h = partial(Held)()\nconnect(m.A, h.x.Plain)\n",
     "a function given a list for its default": "ends = (m, Take())\nwire_may(*ends)\n",
     "one of two": "x = Take() if YES else Other()\n" + C,
