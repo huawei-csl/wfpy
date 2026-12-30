@@ -495,8 +495,11 @@ def told_to_the_person(exc: BaseException) -> str | None:
       passed a bound or was interrupted; an ``http-media`` request's
       ``Failure``: the firing's line said it whole, and the traceback shows
       only wfpy's wait for the answer;
+    - an input that a generation cannot be given, a file that is not there or
+      is no text (``_generation_runtime.InputRefused``);
     - a file a token names, gone when wfpy copies it (`FileGone`).
     """
+    from wfpy._generation_runtime import InputRefused
     from wfpy._http_media_runtime import Failure
     from wfpy._model_host_client import (
         ModelHostDied,
@@ -519,6 +522,7 @@ def told_to_the_person(exc: BaseException) -> str | None:
         ModelHostStartError,
         ModelHostInterrupted,
         Failure,
+        InputRefused,
         FileGone,
     )
     return str(exc) if isinstance(exc, told) else None

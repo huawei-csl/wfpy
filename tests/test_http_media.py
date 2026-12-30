@@ -47,6 +47,8 @@ from wfpy import File, Port, action, agent, connect, guard, run, task, workflow 
 from wfpy import _generation_runtime as gen  # noqa: E402
 from wfpy import _http_media_client as client  # noqa: E402
 from wfpy import _http_media_runtime as media  # noqa: E402
+from wfpy._failure_fields import FailedGeneration, fields_of  # noqa: E402
+from wfpy._generation_runtime import InputRefused  # noqa: E402
 from wfpy._model_host_client import Generations  # noqa: E402
 from wfpy._run_event_stream import RunEventStream  # noqa: E402
 
@@ -1789,6 +1791,65 @@ def test_a_whole_run_with_its_debug_holds_the_key_nowhere(
             assert not path.is_file() or secret.encode() not in path.read_bytes(), path
 
 
+def _failed_in_fields(tmp_path: Path, said: Exception) -> dict[str, Any]:
+    """The fields of the run's error, which the record has beside its line."""
+    fields = fields_of(said)
+    record = json.loads((tmp_path / "out" / "r" / "run.wf-run.json").read_text(encoding="utf-8"))
+    (firing,) = record["error"]["firingsFailedOrStopped"]
+    for each in (record["error"], firing):
+        assert fields == {name: each[name] for name in fields}
+    assert record["error"]["message"] == str(said)
+    return fields
+
+
+def test_a_failed_request_says_itself_in_fields_with_no_part_of_the_key(
+    tmp_path: Path, stand_ins: Callable[..., StandIn]
+) -> None:
+    stand_in = stand_ins("openai")
+    source = _project(tmp_path, stand_in)
+    stand_in.script = [_echoing(400)]
+    with pytest.raises(media.Failure) as err:
+        _run(_flow(_agent()), tmp_path, source)
+    fields = _failed_in_fields(tmp_path, err.value)
+    model = {"name": "m", "id": stand_in.model, "revision": None}
+    assert (fields.pop("engine"), fields.pop("model")) == ("http", model)
+    # No host runs it, and a server's refusal has no code of wfpy's.
+    assert list(fields) == ["reason"] and fields["reason"].startswith("the openai server at ")
+    assert "slow down Bearer [key]" in fields["reason"]
+    assert str(err.value) == (
+        f"d: {fields['reason']}. This was the engine 'http' with the model 'm', on the image "
+        f"server {stand_in.endpoint}."
+    )
+    _no_key_in(tmp_path / "out", str(err.value), json.dumps(fields))
+
+
+def test_an_input_that_is_not_there_is_said_as_a_models_on_this_machine(
+    tmp_path: Path, stand_ins: Callable[..., StandIn]
+) -> None:
+    stand_in = stand_ins("openai")
+    source, gone = _project(tmp_path, stand_in), tmp_path / "nowhere.png"
+    flow = _flow(_agent(images=("Photo",)), images=("Photo",))
+    with pytest.raises(InputRefused) as err:
+        _run(flow, tmp_path, source, inputs={"Photo": str(gone)})
+    fields = _failed_in_fields(tmp_path, err.value)
+    reason = f"the file of the image input 'Photo' does not exist: {gone}"
+    assert str(err.value) == f"d: {reason}"
+    assert (fields["code"], fields["engine"], fields["reason"]) == ("bad-input", "http", reason)
+    assert not stand_in.requests
+
+
+def test_an_error_said_again_keeps_its_fields_without_the_key() -> None:
+    said = media._Said()
+    said.key(KEY)
+    failure = FailedGeneration("d", f"it sent {KEY}", "http", {"name": "m", "id": f"x/{KEY}"})
+    error = media.Failure(failure.line())
+    error.failure = failure  # type: ignore[attr-defined]
+    again = said.error(error)
+    assert again is not None and KEY not in str(again)
+    fields = fields_of(again)
+    assert (fields["reason"], fields["model"]["id"]) == ("it sent [key]", "x/[key]")
+
+
 @pytest.mark.parametrize("verbose", [False, True], ids=["plain", "verbose"])
 def test_wfpy_run_ends_a_failed_request_with_its_message_and_no_traceback(
     tmp_path: Path, stand_ins: Callable[..., StandIn], verbose: bool
@@ -1823,7 +1884,10 @@ def test_wfpy_run_ends_a_failed_request_with_its_message_and_no_traceback(
     assert done.returncode == 1, done.stdout + done.stderr
     assert len(stand_in.posts()) == 1
     last = done.stderr.splitlines()[-1]
-    assert last.startswith("Error: d: model 'm' on transport='http-media': "), done.stderr
+    assert last.startswith("Error: d: the openai server at http://127.0.0.1:"), done.stderr
+    assert last.endswith(
+        f"This was the engine 'http' with the model 'm', on the image server {stand_in.endpoint}."
+    ), last
     assert "500" in last, last
     assert ("Traceback" in done.stderr) is verbose, done.stderr
 
@@ -2365,7 +2429,7 @@ def test_a_run_of_a_server_table_that_only_grants_is_told_in_one_line(tmp_path: 
     assert done.returncode == 1, done.stderr
     assert "Traceback" not in done.stderr, done.stderr
     (said,) = [line for line in done.stderr.splitlines() if line.startswith("Error: ")]
-    assert said.startswith("Error: s: model 'served' on transport='http-media': model 'served' ")
+    assert said.startswith("Error: s: model 'served' names no server: ")
     assert said.endswith(
         "it counts only for a model of that name that a table of the project defines"
     )
