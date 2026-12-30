@@ -682,6 +682,17 @@ def test_a_computed_word_is_said_where_it_is_given(
         assert _edges(path).count("New") >= 1 and len(_edges(path)) == count
 
 
+def test_a_word_given_to_two_nodes_is_said_once(tmp_path: Path) -> None:
+    body = "w = Take()\nx = y = w\nfor p in ('Plain',):\n"
+    body += "    connect(m.A, getattr(x, p))\n    connect(m.A, getattr(y, p))\n"
+    path = _write(tmp_path, body)
+
+    answer = _edit(path, "renamePort")
+
+    (said,) = answer["warnings"]
+    assert said["line"] == _line_of(path, "for p in")
+
+
 @pytest.mark.parametrize(
     ("op", "cure"),
     [
@@ -1106,6 +1117,21 @@ def test_what_a_module_has_beside_the_class_is_another(tmp_path: Path) -> None:
     assert (answer["status"], answer["warnings"]) == ("ok", []), answer
     after = path.read_text(encoding="utf-8")
     assert "x.New" in after and "y.Plain" in after and "z.enter_result.Plain" in after
+
+
+def test_a_file_that_never_names_the_class_is_named(tmp_path: Path) -> None:
+    imports = "from tasks import Make\nfrom helpers import KIND, made"
+    path = _two_files(tmp_path, "x = made(KIND)\n" + C, imports)
+    text = "import tasks\n\nKIND = 'Ta' + 'ke'\n\n\n"
+    text += "def made(kind):\n    return getattr(tasks, kind)()\n"
+    (tmp_path / "helpers.py").write_text(text, encoding="utf-8")
+    uses = _uses(tmp_path)
+    assert {Path(use["file"]).name for use in uses} >= {"flow.py"}
+
+    answer = _edit(tmp_path / "tasks.py", "renamePort", usedIn=uses)
+
+    said = [(w["file"], w["line"]) for w in answer["warnings"]]
+    assert said == [(str(path), _connecting_in(path))], answer
 
 
 def test_a_file_that_imports_another_module_by_its_text_is_not_named(tmp_path: Path) -> None:
