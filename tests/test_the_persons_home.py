@@ -1,11 +1,11 @@
 """A session of the tests writes nothing in the home of whoever runs it.
 
-wfpy keeps the files of a model it fetched in ``.cache/wfpy`` and reads its
-person's settings in ``.config/wfpy``, and a model host's hub keeps the models
-it downloads in ``.cache/huggingface``: the tests' own go to a home of theirs
-(``conftest.nothing_in_the_persons_home``). A session is run here with a home
-this file made, of tests that write in each of those places in each way a test
-can, and that home is as it was after it."""
+wfpy keeps the files of a model it fetched and its notes of the models that are
+here in ``.cache/wfpy``, and reads its person's settings in ``.config/wfpy``; a
+model host's hub keeps the models it downloads in ``.cache/huggingface``. The
+tests' own go to a home of theirs (``conftest.nothing_in_the_persons_home``). A
+session is run here with a home this file made, of tests that write in each of
+those places in each way a test can, and that home is as it was after it."""
 
 from __future__ import annotations
 
@@ -34,7 +34,7 @@ import pytest
 WRITE = '''
 import os, sys
 from pathlib import Path
-from wfpy import _listed_files, connectors
+from wfpy import _listed_files, _ready_notes, connectors
 sys.path.insert(0, os.environ["STUBS"])
 from huggingface_hub import constants
 
@@ -42,6 +42,7 @@ places = [
     Path(constants.HF_HUB_CACHE),
     Path(_listed_files.cache_root(os.environ)),
     Path(_listed_files.own_root(os.environ)),
+    Path(_ready_notes.notes_folder(os.environ)),
     connectors.user_file().parent,
 ]
 for place in places:
@@ -132,8 +133,8 @@ def test_a_session_of_the_tests_leaves_the_persons_home_as_it_was(
     )  # fmt: skip
     assert done.returncode == 0, done.stdout + done.stderr
     assert "7 passed" in done.stdout, done.stdout
-    # They did write, seven times in each of the four places.
-    assert len(list(own.rglob("*.written"))) == 7 * 4, _listing(own)
+    # They did write, seven times in each of the five places.
+    assert len(list(own.rglob("*.written"))) == 7 * 5, _listing(own)
     assert _listing(home) == before
 
 
