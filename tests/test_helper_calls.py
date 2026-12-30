@@ -25,6 +25,7 @@ import pytest
 from wfpy._graph_export import export_graph_json
 from wfpy._static_plan import static_graph_document
 from wfpy.cli import _find_workflows, _load_module
+from wfpy.graph import ControlRefused
 from wfpy.runner import _build_workflow_graph
 from wfpy.sidecar import _handle_request
 
@@ -394,23 +395,54 @@ FORMS: dict[str, tuple[str, str, list[str]]] = {
         WIRE,
         "    a = Src()\n    when = if_(a.Out)\n    with when.then:\n        b = Dst()\n"
         "        wire(a, b)\n",
-        ["a.Out -> b.In"],
+        ["a.Out -> b.In", "a.Out -> when.cond"],
     ),
     "makes a construct": (
         "def of(x):\n    when = if_(x.Out)\n    with when.then:\n        b = Dst()\n"
         "        connect(x.Err, b.In)\n    return when\n",
         "    a = Src()\n    chosen = of(a)\n",
-        ["a.Err -> dst.In"],
+        ["a.Err -> dst.In", "a.Out -> chosen.cond"],
     ),
     "is given a loop": (
         "def fill(each, y):\n    with each:\n        connect(each.item, y.In)\n",
         TWO + "    each = loop(a.Out)\n    fill(each, b)\n",
-        ["each.item -> b.In"],
+        ["a.Out -> each.iter", "each.item -> b.In"],
     ),
     "is given a construct": (
         "def fill(when, x, y):\n    with when.then:\n        connect(x.Err, y.In)\n",
         TWO + "    chosen = if_(a.Out)\n    fill(chosen, a, b)\n",
-        ["a.Err -> b.In"],
+        ["a.Err -> b.In", "a.Out -> chosen.cond"],
+    ),
+    # A port given to an `if_` or a `loop` that the helper makes.
+    "gives a port to its `if_`": (
+        "def choose(x):\n    return if_(x)\n",
+        "    a, c = Src(), Src()\n    when = choose(a.Out)\n    then = choose(x=c.Err)\n",
+        ["a.Out -> when.cond", "c.Err -> then.cond"],
+    ),
+    "gives its `if_` a port of a node, by the name of another": (
+        "def choose(c):\n    when = if_(condition=c.Out)\n    return when\n",
+        "    a, c = Src(), Src()\n    first = choose(a)\n",
+        ["a.Out -> first.cond"],
+    ),
+    "keeps its `loop` to itself": (
+        "def fill(x, y):\n    each = loop(x.Out)\n    connect(each.item, y.In)\n",
+        TWO + "    fill(a, b)\n",
+        ["a.Out -> loop.iter", "loop.item -> b.In"],
+    ),
+    "makes the node its `if_` is given": (
+        "def choose():\n    return if_(Src().Out)\n",
+        "    when = choose()\n",
+        ["src.Out -> when.cond"],
+    ),
+    "gives its port to another's `if_`": (
+        "def inner(x):\n    return if_(x)\ndef choose(y):\n    return inner(y.Out)\n",
+        "    a = Src()\n    a = choose(a)\n",
+        ["src.Out -> a.cond"],
+    ),
+    "gives its `if_` a value": (
+        "def choose(x, y='Go'):\n    connect(x.Out, 'Out')\n    return if_(y)\n",
+        "    a = Src()\n    when = choose(a)\n",
+        ['a.Out -> "Out"'],
     ),
 }
 
@@ -657,6 +689,41 @@ NOT_READ: dict[str, tuple[str, str, list[str], str, list[str]]] = {
         [],
         "kit.wire",
         ["a", "b"],
+    ),
+    "an `if_` given a port that a name holds": (
+        "def choose(x):\n    return if_(x)\n",
+        "    a = Src()\n    port = a.Out\n    when = choose(port)\n",
+        [],
+        "choose",
+        ["when"],
+    ),
+    "an `if_` given a port that a name of the helper holds": (
+        "def choose(x):\n    port = x\n    return if_(port)\n",
+        "    a = Src()\n    when = choose(a.Out)\n",
+        [],
+        "choose",
+        ["when"],
+    ),
+    "an `if_` given one of two ports": (
+        "def choose(x, y):\n    return if_(x if x else y)\n",
+        "    a, c = Src(), Src()\n    when = choose(a.Out, c.Out)\n",
+        [],
+        "choose",
+        ["when"],
+    ),
+    "an `if_` below a return": (
+        "def choose(x, n=1):\n    if n < 1:\n        return None\n    return if_(x.Out)\n",
+        "    a = Src()\n    when = choose(a)\n",
+        [],
+        "choose",
+        ["a", "when"],
+    ),
+    "an `if_` of a decorated helper": (
+        "def plain(f):\n    return f\n@plain\ndef choose(x):\n    return if_(x.Out)\n",
+        "    a = Src()\n    when = choose(a)\n",
+        [],
+        "choose",
+        ["a", "when"],
     ),
     "one of another file that makes a node": (
         "",
@@ -1149,7 +1216,29 @@ def test_a_connection_no_run_has_is_no_duplicate(written: Any, op: str) -> None:
 def test_a_connection_of_a_helper_is_in_its_construct(written: Any, form: str, scope: str) -> None:
     """By the name the workflow's body has for the construct."""
     helpers, body, _edges = FORMS[form]
-    assert [edge["scope"] for edge in _sidecar(written(helpers, body))["edges"]] == [scope]
+    scopes = {
+        edge["to"]["port"]: edge["scope"] for edge in _sidecar(written(helpers, body))["edges"]
+    }
+    fed = scopes.pop("cond", None) or scopes.pop("iter")
+    assert (fed, scopes) == ("scope:root", {"In": scope})
+
+
+@pytest.mark.parametrize(
+    ("makes", "gives", "code"), [("loop", "5", "not_iterable"), ("if_", "a", "node_not_port")]
+)
+def test_what_a_run_refuses_of_a_value_given_to_a_helper_is_said(
+    written: Any, makes: str, gives: str, code: str
+) -> None:
+    """The value is the one the call gives, not the helper's own name."""
+    helper = f"def of(x):\n    return {makes}(x)\n"
+    path = written(helper, f"    a = Src()\n    made = of({gives})\n")
+    with pytest.raises(ControlRefused) as refused:
+        _run(path)
+    [said] = _sidecar(path)["errors"]
+    assert (said["code"], said["severity"]) == (code, "error")
+    assert said["message"] == str(refused.value)
+    # The first of a document's errors is that the file does not import.
+    assert [e["message"] for e in _static(path)["errors"][1:]] == [str(refused.value)]
 
 
 @pytest.mark.parametrize("form", NOT_READ)
@@ -1520,8 +1609,9 @@ GIVE = WIRE + "def give(x, name='Out'):\n    connect(x.Out, name)\n"
             "a.Out",
             "b.In",
         ),
+        ("def of(x):\n    return if_(x)\n", "when = of(a.Out)", "a.Out", "when.cond"),
     ],
-    ids=["a helper", "the workflow's own port", "another file's", "a node it makes"],
+    ids=["a helper", "the workflow's own port", "another file's", "a node it makes", "its `if_`"],
 )
 def test_an_edit_does_not_write_or_delete_what_a_helper_writes(
     written: Any, helpers: str, called: str, source: str, target: str, form: str

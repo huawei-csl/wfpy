@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
+from pathlib import Path
 from typing import Any
 
 import inspect
@@ -162,7 +163,8 @@ def warn_wiring_mistakes(graph: WorkflowGraph, module: str | None = None) -> Non
     it comes from an input port of a node whose action wfpy infers. None
     changes the run: a node reads the first producer, and the other's tokens
     stay in their queue (the queue trace's ``leftovers``); a pair joined twice
-    is one edge (`add_connection`).
+    is one edge (`add_connection`). And of each ``if_()`` and ``loop()`` with
+    nothing to read, which does nothing.
     Called once the builder has returned, when the nodes have the names the
     workflow's locals give them.
 
@@ -201,6 +203,12 @@ def warn_wiring_mistakes(graph: WorkflowGraph, module: str | None = None) -> Non
             first_line if isinstance(first_line, int) else None,
         )
         warn(message, again.called_at or again.source)
+
+    fed = {_construct_fed(conn) for conn in graph.connections}
+    for node_id, made in graph.control_nodes.items():
+        if made.empty and node_id not in fed:
+            name = graph.control_local_names.get(node_id, made.name)
+            warn(no_source_notice(made.kind, name), made.source)
 
     kinds: dict[int, str] = {}
     inferred: dict[int, tuple[TaskMeta, Any]] = {}
@@ -304,6 +312,12 @@ class ControlNodeRecord:
     iterable: Any | None = None
     scopes: dict[str, str] = dataclasses.field(default_factory=dict)
     made_at: tuple[int, int | None] | None = None
+    #: The line of its `if_()` or `loop()` call, and that of the connection
+    #: into it, for the words of a refusal.
+    source: dict[str, Any] | None = None
+    fed_at: dict[str, Any] | None = None
+    #: Whether its call gives it nothing at all (``if_()``; ``if_(None)`` does).
+    empty: bool = False
 
 
 class WorkflowGraph:
@@ -628,6 +642,32 @@ class WorkflowGraph:
 
     # ── Connection recording ─────────────────────────────────────────────
 
+    def refuse_foreign_port(
+        self, endpoint: Any, caller_frame: Any | None, call: str = "connect()"
+    ) -> None:
+        """Refuse a port that is not of this graph, given to ``call``. A
+        connection joins ports of the graph being built: the graph of the
+        workflow whose body runs, an `if_`'s or a `loop`'s body included (a
+        scope of that graph, not a graph of its own)."""
+        if isinstance(endpoint, PortInstance):
+            inst = endpoint.actor_instance
+            owner = _owner_of(inst)
+            if owner is None or owner.graph() is not self:
+                raise TypeError(
+                    _foreign_node_message(
+                        inst, owner, self, endpoint.port_name, caller_frame, call
+                    )
+                )
+        elif isinstance(endpoint, ControlPortInstance):
+            if endpoint.control_node_id not in self.control_nodes:
+                raise TypeError(
+                    f"{_written_at(caller_frame, call)}{endpoint.control_name}."
+                    f"{endpoint.port_name} is a port of a control construct of "
+                    f"another workflow's graph, not of {self.name or 'this workflow'}'s, "
+                    f"which this {call} builds. An if_ or a loop belongs to the body "
+                    "that makes it: make it in this workflow's body."
+                )
+
     def connect(
         self,
         source: PortInstance | ControlPortInstance | str,
@@ -645,28 +685,8 @@ class WorkflowGraph:
         for role, endpoint in (("source", source), ("target", target)):
             if not isinstance(endpoint, (PortInstance, ControlPortInstance, str)):
                 raise TypeError(_endpoint_error(role, endpoint, caller_frame))
-        # A connection joins ports of the graph being built: the graph of the
-        # workflow whose body runs, an `if_`'s or a `loop`'s body included
-        # (a scope of that graph, not a graph of its own).
         for endpoint in (source, target):
-            if isinstance(endpoint, PortInstance):
-                inst = endpoint.actor_instance
-                owner = _owner_of(inst)
-                if owner is None or owner.graph() is not self:
-                    raise TypeError(
-                        _foreign_node_message(
-                            inst, owner, self, endpoint.port_name, caller_frame
-                        )
-                    )
-            elif isinstance(endpoint, ControlPortInstance):
-                if endpoint.control_node_id not in self.control_nodes:
-                    raise TypeError(
-                        f"{_written_at(caller_frame)}{endpoint.control_name}."
-                        f"{endpoint.port_name} is a port of a control construct of "
-                        f"another workflow's graph, not of {self.name or 'this workflow'}'s, "
-                        "which this connect() builds. An if_ or a loop belongs to the body "
-                        "that makes it: make it in this workflow's body."
-                    )
+            self.refuse_foreign_port(endpoint, caller_frame)
 
         # Auto-register actors that haven't been registered yet
         frame = inspect.currentframe()
@@ -919,16 +939,21 @@ def warn_held_without_a_graph(graph: WorkflowGraph, held: dict[str, Any], body: 
             warnings.warn_explicit(text, UserWarning, where[0], where[1])
 
 
-def _written_at(frame: Any | None) -> str:
+def _written_at(frame: Any | None, call: str = "connect()") -> str:
     try:
         info = inspect.getframeinfo(frame) if frame is not None else None
     except Exception:
         info = None
-    return f"connect() at {info.filename}:{info.lineno}: " if info else ""
+    return f"{call} at {info.filename}:{info.lineno}: " if info else ""
 
 
 def _foreign_node_message(
-    inst: Any, owner: _GraphOwner | None, graph: WorkflowGraph, port: str | None, frame: Any
+    inst: Any,
+    owner: _GraphOwner | None,
+    graph: WorkflowGraph,
+    port: str | None,
+    frame: Any,
+    call: str = "connect()",
 ) -> str:
     """Why a node of another graph (or of none) is refused in ``graph``."""
     definition = node_definition(inst)
@@ -942,7 +967,7 @@ def _foreign_node_message(
     here = graph.name or "this workflow"
     if owner is None:
         return (
-            f"{_written_at(frame)}{node} is a port of a {kind} node made outside any "
+            f"{_written_at(frame, call)}{node} is a port of a {kind} node made outside any "
             f"workflow's body (at import, in a function called outside one, or on a thread "
             f"the body started, which has not its context), so it belongs to no graph. A "
             f"node belongs to the graph of the workflow body that makes it: make it in the "
@@ -953,8 +978,8 @@ def _foreign_node_message(
         )
     built = "" if owner.graph() is not None else ", built before"
     return (
-        f"{_written_at(frame)}{node} is a port of a node of {owner.name}'s graph{built}, "
-        f"not of {here}'s, which this connect() builds. A node belongs to the graph of "
+        f"{_written_at(frame, call)}{node} is a port of a node of {owner.name}'s graph{built}, "
+        f"not of {here}'s, which this {call} builds. A node belongs to the graph of "
         f"the workflow body that made it, and a sub-workflow's graph is its own. To take "
         f"a value across, give {here} an input port (@workflow(inputs={{...}})) and, in "
         f"{owner.name}, connect the node's port to it: c = {here}(); "
@@ -1026,13 +1051,17 @@ def connect(
             "connect() can only be called inside a @workflow function body "
             "(no active WorkflowGraph context)"
         )
-    caller = None
+    _graph_context._current_graph.connect(source, target, caller_frame=_caller_frame())
+
+
+def _caller_frame() -> Any | None:
+    """The frame of the line that called the wfpy function that asks."""
     try:
         frame = inspect.currentframe()
-        caller = frame.f_back if frame is not None else None
+        asks = frame.f_back if frame is not None else None
+        return asks.f_back if asks is not None else None
     except Exception:
-        caller = None
-    _graph_context._current_graph.connect(source, target, caller_frame=caller)
+        return None
 
 
 def _in_its_graph(graph: WorkflowGraph) -> None:
@@ -1129,39 +1158,275 @@ class _LoopContext:
         self._graph.pop_scope()
 
 
-def if_(condition: Any) -> _IfContext:
-    """Create a control-flow if node in the current workflow graph."""
-    if _graph_context._current_graph is None:
+#: The type a value given to `loop()` must be of: what `iter()` takes.
+_ITERATED_BY = ("__iter__", "__getitem__")
+
+
+class ControlRefused(TypeError):
+    """What an `if_()` or a `loop()` is given, or a `loop` is sent, that it
+    cannot use: wfpy's message to the person about their workflow
+    (``_validation_runtime.told_to_the_person``). ``stays`` is why a run it
+    stopped is not continued: the value waits on the loop's queue, and no
+    change of the workflow's code makes it a list; ``waits_on`` is that queue:
+    the instance path of its plan, its id, and how many tokens are on it."""
+
+    def __init__(
+        self,
+        message: str,
+        stays: str | None = None,
+        waits_on: tuple[tuple[str, ...], str, int] | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.stays = stays
+        self.waits_on = waits_on
+
+
+def seen_at(*places: dict[str, Any] | None) -> str:
+    """`` See line 12 of flow.py.`` of the lines a refusal is about, those of
+    another file than the last one's left out; nothing where none is known."""
+    known = [place for place in places if place and isinstance(place.get("line"), int)]
+    if not known:
+        return ""
+    file = known[-1].get("file")
+    lines = list(dict.fromkeys(p["line"] for p in known if p.get("file") == file))
+    where = f"line {lines[0]}" if len(lines) == 1 else f"lines {lines[0]} and {lines[-1]}"
+    return f" See {where}{f' of {Path(file).name}' if file else ''}."
+
+
+def _shown(value: Any) -> str:
+    text = repr(value)
+    return text if len(text) <= 60 else f"{text[:57]}..."
+
+
+def not_a_list_message(value: Any, at: dict[str, Any] | None = None) -> str:
+    """`loop()` given a value it cannot go through, at the line ``at``."""
+    return f"loop() needs a list, and it was given {_shown(value)}.{seen_at(at)}"
+
+
+def sent_no_list_message(
+    value: Any, sender: str, loop: str, at: dict[str, Any] | None = None
+) -> str:
+    """The loop ``loop`` sent a value it cannot go through by ``sender``
+    (``s.Out``, or a boundary input as ``"Items"``), connected at ``at``."""
+    return f"{sender} sent {_shown(value)} to the loop {loop}, which needs a list.{seen_at(at)}"
+
+
+def given_node_message(
+    call: str, node: str, ports: list[str], at: dict[str, Any] | None = None
+) -> str:
+    """`if_()` or `loop()` (``call``) given the node ``node`` for one of its
+    output ports ``ports``. A static reading says the same words."""
+    if not ports:
+        return f"{call} is given the node {node!r}, which has no output port to read.{seen_at(at)}"
+    names = ", ".join(f"{node}.{name}" for name in ports)
+    return (
+        f"{call} is given the node {node!r}, not one of its ports: give an output port "
+        f"({names}).{seen_at(at)}"
+    )
+
+
+def two_sources_message(
+    kind: str,
+    name: str,
+    producer: str,
+    given_at: dict[str, Any] | None = None,
+    connected_at: dict[str, Any] | None = None,
+) -> str:
+    """An `if_` or a `loop` (``kind``: `if`, `loop`) named ``name`` with a value
+    written in its call and a connection from ``producer`` (``p.Out``, or a
+    boundary input as ``"Go"``) beside it. A run, a drawing and the sidecar's
+    ``connect`` say this one text."""
+    call, port, value = ("if_", "cond", "condition") if kind == "if" else ("loop", "iter", "list")
+    return (
+        f"{producer} cannot go into {name}.{port}: {name} already has the {value} written in "
+        f"{call}(...).{seen_at(given_at, connected_at)} It can have one or the other. Write "
+        f"{call}() to use what {producer} sends, or take the connection out."
+    )
+
+
+class TwoSources(ValueError):
+    """A workflow refused as it is built: an `if_` or a `loop` has a value
+    written in its call and a connection beside it. ``file`` and ``line`` are
+    the ``connect()``'s, and ``graph`` is the graph as the body made it, which a
+    drawing shows with the error on it (``partial.build_partial_graph``)."""
+
+    def __init__(self, message: str, graph: WorkflowGraph, connection: Connection) -> None:
+        super().__init__(message)
+        self.graph = graph
+        place = connection.called_at or connection.source or {}
+        self.file: str | None = place.get("file")
+        self.line: int | None = place.get("line")
+
+
+def _construct_fed(conn: Connection) -> str | None:
+    """The `if_` or the `loop` that reads what ``conn`` sends, by its ``cond``
+    or its ``iter``; none for its ``out``, which a body may send to."""
+    into = conn.to_port
+    if isinstance(into, ControlPortInstance) and into.port_name in ("cond", "iter"):
+        return into.control_node_id
+    return None
+
+
+def two_sources(graph: WorkflowGraph) -> list[tuple[ControlNodeRecord, Connection, str]]:
+    """Each `if_` and `loop` of *graph* with a value written in its call and a
+    connection into it, with that connection and what wfpy says of it. The two
+    would both be used, the value at a moment no order of the graph gives:
+    the construct takes it at whichever of its firings finds the queue empty.
+    ``if_(None)`` writes nothing."""
+    found: list[tuple[ControlNodeRecord, Connection, str]] = []
+    seen: set[str] = set()
+    for conn in graph.connections:
+        fed = _construct_fed(conn)
+        if fed is None or fed in seen:
+            continue
+        record = graph.control_nodes.get(fed)
+        if record is None or (record.condition is None and record.iterable is None):
+            continue
+        seen.add(fed)
+        name = graph.control_local_names.get(fed, record.name)
+        said = two_sources_message(
+            record.kind,
+            name,
+            _endpoint_text(conn.from_port, graph.control_local_names),
+            record.source,
+            conn.called_at or conn.source,
+        )
+        found.append((record, conn, said))
+    return found
+
+
+def refuse_two_sources(graph: WorkflowGraph) -> None:
+    """Refuse a workflow with an `if_` or a `loop` that has two sources
+    (`two_sources`). Called once the builder has returned, as
+    `warn_wiring_mistakes` is, for the names it says."""
+    for conn in graph.connections:
+        record = graph.control_nodes.get(_construct_fed(conn) or "")
+        if record is not None and record.fed_at is None:
+            record.fed_at = conn.called_at or conn.source
+    for _record, conn, said in two_sources(graph):
+        raise TwoSources(said, graph, conn)
+
+
+def no_source_notice(kind: str, name: str) -> str:
+    """An `if_()` or a `loop()` given nothing, with nothing connected into it."""
+    call, port = ("if_", "cond") if kind == "if" else ("loop", "iter")
+    return (
+        f"{call}() has nothing to read, so it does nothing: connect a port to {name}.{port}, "
+        f"or give it one ({call}(p.Out))."
+    )
+
+
+def _given_a_port(graph: WorkflowGraph, call: str, given: Any, caller: Any | None) -> bool:
+    """Whether what `if_()` or `loop()` (``call``) is given is a port, whose
+    tokens it then reads: ``c = if_(p.Out)`` is ``c = if_()`` and
+    ``connect(p.Out, c.cond)``. Refused before the construct is made: a port
+    of another graph, as `connect()` refuses it, and a node given for one of
+    its ports, which is no value either."""
+    if isinstance(given, (PortInstance, ControlPortInstance)):
+        graph.refuse_foreign_port(given, caller, call)
+        return True
+    if isinstance(given, (_IfContext, _LoopContext)):
+        ports = ["item", "out"] if isinstance(given, _LoopContext) else ["out"]
+        name = "loop" if isinstance(given, _LoopContext) else "if_"
+    else:
+        definition = node_definition(given)
+        if definition is None:
+            return False
+        if isinstance(definition, WorkflowDef):
+            ports, name = list(definition.output_names), str(definition.name)
+        else:
+            ports = [pd.attr_name for pd in definition.output_ports.values()]
+            name = type(given).__name__
+    raise ControlRefused(
+        given_node_message(call, _local_name(given, caller) or name, ports, _place_of(caller))
+    )
+
+
+def _place_of(frame: Any | None) -> dict[str, Any] | None:
+    """The file and the line ``frame`` is at."""
+    if frame is None:
+        return None
+    return {"file": frame.f_code.co_filename, "line": frame.f_lineno}
+
+
+class _Nothing:
+    """What `if_()` and `loop()` are given where the call gives nothing."""
+
+    def __repr__(self) -> str:
+        return "None"
+
+
+_NOTHING: Any = _Nothing()
+
+
+def if_(condition: Any = _NOTHING) -> _IfContext:
+    """Create a control-flow if node in the current workflow graph.
+
+    ``condition`` is what the branch is chosen by: a port (``p.Out``), each
+    token of which is read, as with ``connect(p.Out, c.cond)``, or any other
+    value, read once. With none, the condition is what a ``connect()``
+    sends to ``cond``. A string is a value: a workflow's own input is
+    connected, ``connect("Go", c.cond)``.
+    """
+    graph = _graph_context._current_graph
+    if graph is None:
         raise RuntimeError(
             "if_() can only be called inside a @workflow function body "
             "(no active WorkflowGraph context)"
         )
+    caller = _caller_frame()
+    empty = condition is _NOTHING
+    condition = None if empty else condition
+    port = _given_a_port(graph, "if_()", condition, caller)
 
-    record = _graph_context._current_graph.register_control_node("if", condition=condition)
-    then_scope = _graph_context._current_graph.register_scope(
+    record = graph.register_control_node("if", condition=None if port else condition)
+    record.source, record.empty = _place_of(caller), empty
+    then_scope = graph.register_scope(
         "if-then", parent_id=record.parent_scope_id, control_node_id=record.node_id
     )
-    else_scope = _graph_context._current_graph.register_scope(
+    else_scope = graph.register_scope(
         "if-else", parent_id=record.parent_scope_id, control_node_id=record.node_id
     )
     record.scopes = {"then": then_scope, "else": else_scope}
-    return _IfContext(_graph_context._current_graph, record, then_scope, else_scope)
+    made = _IfContext(graph, record, then_scope, else_scope)
+    if port:
+        graph.connect(condition, made.cond, caller_frame=caller)
+    return made
 
 
-def loop(iterable: Any) -> _LoopContext:
-    """Create a control-flow loop node in the current workflow graph."""
-    if _graph_context._current_graph is None:
+def loop(iterable: Any = _NOTHING) -> _LoopContext:
+    """Create a control-flow loop node in the current workflow graph.
+
+    ``iterable`` is what the loop goes through: a port (``s.Out``), each
+    token of which is a list it goes through, as with ``connect(s.Out,
+    l.iter)``, or a list or another iterable, gone through once. With none,
+    it goes through what a ``connect()`` sends to ``iter``. A string is a
+    value: a workflow's own input is connected, ``connect("Items", l.iter)``.
+    """
+    graph = _graph_context._current_graph
+    if graph is None:
         raise RuntimeError(
             "loop() can only be called inside a @workflow function body "
             "(no active WorkflowGraph context)"
         )
+    caller = _caller_frame()
+    empty = iterable is _NOTHING
+    iterable = None if empty else iterable
+    port = _given_a_port(graph, "loop()", iterable, caller)
+    if not port and iterable is not None:
+        if not any(hasattr(type(iterable), name) for name in _ITERATED_BY):
+            raise ControlRefused(not_a_list_message(iterable, _place_of(caller)))
 
-    record = _graph_context._current_graph.register_control_node("loop", iterable=iterable)
-    body_scope = _graph_context._current_graph.register_scope(
+    record = graph.register_control_node("loop", iterable=None if port else iterable)
+    record.source, record.empty = _place_of(caller), empty
+    body_scope = graph.register_scope(
         "loop-body", parent_id=record.parent_scope_id, control_node_id=record.node_id
     )
     record.scopes = {"body": body_scope}
-    return _LoopContext(_graph_context._current_graph, record, body_scope)
+    made = _LoopContext(graph, record, body_scope)
+    if port:
+        graph.connect(iterable, made.iter, caller_frame=caller)
+    return made
 
 
 from wfpy._graph_export import export_graph_json
