@@ -1324,7 +1324,7 @@ class _PullJson:
             return  # a dry look fetches nothing: no line
         kind = event.get("event")
         fields = {k: v for k, v in event.items() if k not in ("id", "event", "lora")}
-        if kind == "downloading" and event.get("cache") is not None:
+        if kind == "downloading" and "cache" in event:
             if self.checked is not None:
                 return  # begun by its check
             if event.get("checkOnly"):
@@ -1445,7 +1445,10 @@ def _models_pull(args: argparse.Namespace) -> None:
     where: dict[str, Any] = {}
 
     def watch(event: dict[str, Any]) -> None:
-        if event.get("event") == "downloading" and event.get("cache") is not None:
+        if event.get("event") in ("downloading", "partials") and event.get("keep"):
+            # An engine that downloads itself says what a stop keeps.
+            where.setdefault("keeps", set()).add((str(event["cache"]), str(event["keep"])))
+        if event.get("event") == "downloading" and "cache" in event:
             where.update(
                 cache=event.get("cache"),
                 model=event.get("model"),
@@ -1453,6 +1456,7 @@ def _models_pull(args: argparse.Namespace) -> None:
                 weightName=event.get("weightName"),
                 look=event.get("look"),
                 check=event.get("checkOnly"),
+                engine=event.get("engine"),
             )
 
     def failed(code: str, message: str, status: int, **facts: Any) -> NoReturn:
@@ -1471,6 +1475,8 @@ def _models_pull(args: argparse.Namespace) -> None:
                 "host its [models.*] table names",
                 2,
             )
+        if args.model and not lora:
+            failed("refused", "--model goes with a LoRA: it names the model the LoRA is for", 2)
         if lora:
             if lines is not None:
                 from wfpy._generation_runtime import lora_host
@@ -1484,6 +1490,7 @@ def _models_pull(args: argparse.Namespace) -> None:
                     host=args.host,
                     download=False,
                     discard=True,
+                    model=args.model,
                 )
                 _discarded_said(args.name, reply, lines)
                 return
@@ -1492,6 +1499,7 @@ def _models_pull(args: argparse.Namespace) -> None:
                 workspace=args.workspace,
                 revision=args.revision,
                 host=args.host,
+                model=args.model,
                 progress=progress,
                 watch=watch,
             )
@@ -1520,6 +1528,14 @@ def _models_pull(args: argparse.Namespace) -> None:
         kept = _kept_on_disk(where)
         if lines is not None:
             lines.stopped(kept)
+        elif where.get("engine"):
+            from wfpy._generation_runtime import _size
+
+            again = "A later pull starts again, or goes on from what the engine kept"
+            if kept is not None and kept[0]:
+                of_files = f"{kept[1]} file{'s' if kept[1] != 1 else ''}"
+                again = f"{_size(kept[0])} of {of_files} is kept, and a later pull goes on from it"
+            print(f"interrupted: the download was stopped. {again}", file=sys.stderr)
         elif where.get("check"):
             print("interrupted: the check was stopped. A file it read to its end is not read again",
                   file=sys.stderr)  # fmt: skip
@@ -1553,6 +1569,10 @@ def _models_pull(args: argparse.Namespace) -> None:
     if reply.get("nothingToPull"):
         print(f"{args.name}: the {reply['engine']} engine downloads nothing")
         return
+    if reply.get("byItsEngine"):
+        what = "downloaded" if reply.get("downloaded") else "on this machine already"
+        print(f"{args.name}: {what}" + (f", in {reply['path']}" if reply.get("path") else ""))
+        return
     what = "pulled" if reply.get("downloaded") else "in the cache already"
     if reply.get("listed"):
         from wfpy._generation_runtime import _size
@@ -1573,9 +1593,13 @@ def _kept_on_disk(where: dict[str, Any]) -> tuple[int, int] | None:
     """The bytes wfpy's partial files of a stopped download hold, and their
     count, read from its note in the cache once the download has ended (a
     stop waits for its end), or, of files an engine lists, from their store
-    (``look``); None where no download began or no note says."""
+    (``look``), or, of an engine that downloads itself, by the names it gave
+    (``keeps``); None where no download began or no note says."""
     from wfpy._models_needed import driver_here
 
+    if where.get("engine"):
+        found = [_kept_in(folder, pattern) for folder, pattern in sorted(where.get("keeps") or ())]
+        return (sum(size for size, _ in found), sum(n for _, n in found)) if found else None
     if not where.get("cache") or not where.get("model"):
         return None
     if where.get("look") is not None:
@@ -1591,6 +1615,21 @@ def _kept_on_disk(where: dict[str, Any]) -> tuple[int, int] | None:
     return sum(sizes), sum(1 for n in sizes if n)
 
 
+def _kept_in(folder: str, pattern: str) -> tuple[int, int]:
+    """The bytes and the count of the files of ``pattern`` (``*.`` and an
+    ending) in ``folder`` and below it, no link followed."""
+    size = count = 0
+    for root, _, names in os.walk(folder):
+        for name in names:
+            path = os.path.join(root, name)
+            if name.endswith(pattern[1:]) and not os.path.islink(path):
+                try:
+                    size, count = size + os.path.getsize(path), count + 1
+                except OSError:
+                    pass  # it went meanwhile
+    return size, count
+
+
 def _discarded_said(name: str, reply: dict[str, Any], lines: _PullJson | None) -> None:
     """``wfpy models pull --discard``: what was removed, or that nothing was."""
     from wfpy._generation_runtime import _size
@@ -1602,9 +1641,14 @@ def _discarded_said(name: str, reply: dict[str, Any], lines: _PullJson | None) -
         return
     unchecked = (
         " (whether a pull of it was in flight is not checked on Windows)"
-        if os.name == "nt" and not reply.get("listed")
+        if os.name == "nt" and not reply.get("listed") and not reply.get("byItsEngine")
         else ""
     )
+    if reply.get("byItsEngine"):
+        in_files = f"{partials} file{'s' if partials != 1 else ''}"
+        said = f"removed what a stopped download left: {_size(size)} in {in_files}"
+        print(f"{name}: {said if gone else 'no stopped download left anything: nothing to remove'}")
+        return
     if not gone:
         print(f"{name}: no download of wfpy's that did not finish: nothing to remove{unchecked}")
         return
@@ -2507,6 +2551,12 @@ def main() -> None:
     )
     models_pull.add_argument(
         "--host", default=None, help="The host whose cache a LoRA goes in (a LoRA only)"
+    )
+    models_pull.add_argument(
+        "--model",
+        default=None,
+        help="The model a LoRA is for (a LoRA only), where that model's engine downloads its "
+        "LoRAs itself",
     )
     models_pull.add_argument("--revision", default=None, help="The revision (default: the table's)")
     models_pull.add_argument(

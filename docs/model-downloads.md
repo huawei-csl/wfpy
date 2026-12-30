@@ -126,6 +126,37 @@ download that follows it has no second `start`. `end` says `downloaded` false
 where the check was all there was to do, and its `restarted` has what the check
 found too. `needed` and `list --check` write the lines of a check on stderr.
 
+### The files an engine downloads itself
+
+An engine with a `fetch` (docs/engines.md) downloads its models and their LoRAs
+itself. A pull, a run and their lines are the same to a reader, and the figures
+are what the engine says:
+
+- Every event has `engine`, its name.
+- `cache`, of the first event, is the folder of its unfinished files, or null
+  where only the download itself will say it. `partials` is the pattern of those
+  a stop removes, null where there is none, and `keep`, where it is there, of
+  those a stop leaves for the next download.
+- The host's event `partials`, at any time of the download, says such a folder
+  with its two patterns, in the same three fields: a place more, not in place of
+  the first. It is wfpy's own to read, and is in no line of `--json-lines` and in
+  no run's events.
+- `bytes` is what the engine says it has fetched since it began. The fields of the
+  table are there once it has said something, and absent for an engine that says
+  nothing. `filesTotal`, `filesCached` and `filesDone` are null where it does not
+  say its files. `sizesUnknown` is not 0 where it does not say the whole size, and
+  `bytesTotal` says nothing then. `bytesCached` is what it says was there as it
+  began. `bytesKept`, `restarted`, `largestLeft` and what is read for a hash have
+  nothing in them.
+- A download is stopped where the engine says no more than before for
+  `download_stall_s`.
+- `bytesKept` of a stopped pull's `end` is read from the disk, by `keep`.
+
+A LoRA of such an engine is pulled with the model it is for: `wfpy models pull
+--lora ink --model oil`, the `pull` that `models needed` gives. Without `--model`
+it is the hub's. `--discard` has the engine remove what stopped downloads left,
+and says so where it cannot.
+
 ## `wfpy models pull NAME --json-lines`
 
 Every line on stdout is one JSON object; nothing else is written there.
@@ -381,8 +412,12 @@ at 0 and at 1 alike. A Ctrl-C ends the command as it ends `list --check`.
 - A model whose engine finds its files itself (`answers` has `look`,
   docs/engines.md) has the state its engine's look gives:
   - `ready`, with `path` where the look says a folder;
-  - `not-cached`, with the look's words in `reason`; `pull` is null and `fix`
-    says how to get the files, since wfpy downloads nothing for such an engine.
+  - `not-cached`, with the look's words in `reason`. Where the engine has a
+    `fetch`, `pull` and `mayDownload` are as for every other model, and with
+    `--sizes` its look is asked again, and may ask its own hub: `filesTotal` and
+    `bytesTotal`, where it says them, and `refusals` that a load would give. A
+    run that may download asks it so too. Where it has none, `pull` is null and
+    `fix` says how to get the files.
     `unfinished` has `bytesHave` and `bytesTotal` alone, where the look says
     them. A run is refused;
   - `unchecked`, which refuses nothing, where the look could not tell, raised,
@@ -403,12 +438,13 @@ at 0 and at 1 alike. A Ctrl-C ends the command as it ends `list --check`.
   say so: for a model or a LoRA of the hub, a project's file names a variable
   that is not the hub's own (`HF_TOKEN`), or its host gives the hub another
   address (docs/proposals/generation-agents.md, Trust and safety); for files an
-  engine lists, a project's file names the variable, or the engine, which says
+  engine lists or downloads, a project's file names the variable, or the engine, which says
   which server gets it, is the project's own and not one the user has
   (docs/proposals/engines.md, Trust and safety). The hub is asked nothing then,
   `--sizes` included. In the other case, of files an engine lists, the host's
   environment says to use no network (`HF_HUB_OFFLINE`). `list --check` has it
-  too. So has a model whose engine finds its files itself, where it is not here.
+  too. So has a model whose engine finds its files itself and does not download
+  them, where it is not here.
 - `referenceFrom`: the agents that give the model a reference image (a
   video agent with an image input).
 - `refusedAtLoad`: what the model's load would refuse before reading any
@@ -657,7 +693,7 @@ By code, there is more:
 | Code | Field | What it is |
 | --- | --- | --- |
 | `not-cached` | `pull` | the command that downloads it, as a list of words, the same as in `wfpy models needed --json`. It names the project's folder, so it runs from anywhere. Absent where wfpy downloads nothing whatever allows it, since the table's token may be sent to no one: `reason` says why and `fix` the settings that let it (docs/proposals/generation-agents.md, Trust and safety) |
-| | `store` | `hub`: a model or a LoRA of the Hugging Face hub. `listed-files`: the files an engine lists |
+| | `store` | `hub`: a model or a LoRA of the Hugging Face hub. `listed-files`: the files an engine lists. `engine`: what an engine downloads itself |
 | `no-access` | `page` | the page of a gated model, where the person accepts its licence |
 | | `address`, `file` | a file an engine lists that its server refused: its address and its name |
 | `download-failed` | `address`, `file` | the same, where the server sent a web page in place of the file |

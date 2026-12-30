@@ -59,7 +59,7 @@ INPUTS = ("text", "reference", "mask", "video", "sound")
 ANSWERS = ("look", "fetch", "discard", "search", "inspect")
 #: Those of them that this wfpy calls. A data file may name the others: a later
 #: wfpy calls them.
-CALLED = ("look",)
+CALLED = ("look", "fetch", "discard")
 
 _TOP = (
     "contract", "version", "about", "python", "answers", "look_reads", "cache_env", "tasks",
@@ -745,6 +745,9 @@ def _content(found: dict[str, Any], name: str, notes: _Notes) -> dict[str, Any]:
     answers = _texts(found.get("answers", []), "answers", notes, "answers", among=ANSWERS)
     if "fetch" in answers and "look" not in answers:
         its = "answers has 'fetch' and no 'look': only a look says a model is not here."
+        notes.add(its, "answers")
+    if "discard" in answers and "fetch" not in answers:
+        its = "answers has 'discard' and no 'fetch': only a download leaves something to remove."
         notes.add(its, "answers")
     if "fetch" in answers and models:
         its = "answers has 'fetch', and wfpy fetches the files of [models]. Keep one."

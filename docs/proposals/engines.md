@@ -378,7 +378,7 @@ other than a line break or a tab is refused: a terminal would run it.
 | `version` | yes | the engine's own version, a text. It is in the run's record |
 | `about` | no | one sentence for a person |
 | `python` | no | the Python the host needs, `">=3.11"` |
-| `answers` | no | which of `look`, `fetch`, `discard`, `search`, `inspect` `engine.py` has, so that wfpy knows what it may ask without running it. wfpy calls the ones of `_engines.CALLED`: `look` alone until pull request 6, and `engines check` says so of the others |
+| `answers` | no | which of `look`, `fetch`, `discard`, `search`, `inspect` `engine.py` has, so that wfpy knows what it may ask without running it. wfpy calls the ones of `_engines.CALLED`, and `engines check` says so of the others |
 | `look_reads` | no | the options a look reads of an agent, such as `["size", "seconds"]`. An edit of any other option asks nothing anew. The inputs and the table always count |
 | `cache_env` | no | the environment variables that say where the engine's cache is. A note holds only while they are the same |
 | `tasks` | no | the words `wfpy models search --task` takes for this engine; any, where it is left out |
@@ -417,9 +417,7 @@ nothing from it:
 
 | Part | Comes with |
 | --- | --- |
-| `fetch`, with `job.partials`, `job.progress` and `job.scratch` | 6 |
-| `look` with `remote` (`needed --sizes`). `needed`, `list --check`, the check before a run and a load ask it with `remote` false | 6, with `fetch` |
-| `discard`, `search` and `inspect` of an engine | 6 |
+| `search` and `inspect` of an engine | 6 |
 | the driver as an engine of a folder, and an installed package in its place | 5 to 8 |
 
 ### The fake engine's
@@ -794,7 +792,7 @@ of the three engines need it, or if the driver could not be moved without it.
 | `job.note(text, once=False)` | one line under the agent's name in the run's log: a line break in it becomes a space, a control character is shown and not run, and past 2,000 characters it is cut; with `once`, one time a run for each agent |
 | `job.record(**facts)` | facts for the run's record: `pipeline`, `dtype`. A name by which a run reads a chat model's reply (`usage`, its tokens) is kept as `engineUsage`. One name has a meaning: the `loadMs` of each of `adaptersLoaded` is taken off the generation's time |
 | `job.host` | `name`, `device`, `threads`, `memory_mb`, `headroom_mb` of the host's table |
-| `job.scratch()` | a folder to work in. The host removes it, however the process ends. Not built yet: it comes with pull request 6, as the two below do |
+| `job.scratch()` | a folder to work in. One for each call of a function, the same one at each ask of that call; it is removed when the function has returned. Where the process ended first, the host removes it, and wfpy where the host was killed. It is left only where wfpy and the host are both killed outright, in the temporary folder as `wfpy-scratch-*` |
 | `job.partials(folder, remove=, keep=)` | `fetch` only, for an engine whose `look` could not say it: where its unfinished files are (The download). It returns when the host knows |
 | `job.progress(files=, files_done=, bytes_total=, bytes_done=)` | `fetch` only: how far it is; any of them may be left out |
 
@@ -1309,8 +1307,26 @@ another process is reading:
 - a file is removed only under the folder named, only while the path names the
   same file, and only where the download process held it open.
 
+A `fetch` that knows the place only as it runs says it with `job.partials`,
+which returns once the host has it and has told wfpy (the event `partials`).
+Until then it opens no such file.
+
+What ends a download ends its process and removes what that process held open. A
+program that a `fetch` started goes on until the host ends, with its files.
+
+A `look` with `remote` true runs in the same process, so that an engine's hub is
+asked where a download is, and never in the model's own. It is asked where the
+look before it said "not here", for `models needed --sizes` and for a run that
+may download. What it answers of a model here is not used: it is not here.
+Where it fails, or cannot tell, nothing is refused by it (`refusedUnread`).
+
+A LoRA is looked for, and fetched, in the load of its model, or before the first
+generation that names it where the model is loaded already. `load` and `generate`
+are given its `file`. The LoRA's own table says whether it may be downloaded.
+
 The host today refuses a download where `HF_HUB_OFFLINE` is set. That becomes
-the driver's own refusal, in the same words.
+the driver's own refusal, in the same words, and wfpy does not say it of an
+engine's `fetch`.
 
 ### The commands
 
@@ -1320,7 +1336,8 @@ the driver's own refusal, in the same words.
 | `models needed --sizes` | from the list, no network | `look` with `remote` |
 | `models list --check` | from the disk | the note, else `look` |
 | `models pull` | wfpy's fetch | `fetch`, then `look` |
-| `models pull --discard` | wfpy removes the partial files | `discard` |
+| `models pull --discard` | wfpy removes the partial files | `discard`, in 180 s at most |
+| `models pull --lora ink --model oil` | wfpy looks for no LoRA of such an engine | the same, with `what` `lora`. Without `--model` a LoRA is the hub's |
 | `models search --engine mmaudio` | the models of the data file | `search` |
 | `models inspect large_44k_v2 --engine mmaudio` | kinds, inputs, options, files, sizes, the table's lines | `inspect` |
 
@@ -1584,8 +1601,6 @@ it:
 
 | Left | Today | Goes with |
 | --- | --- | --- |
-| LoRAs of an engine that is a folder | `needed` gives no command to fetch one (`pull` is null) | 6, with `fetch` |
-| engines with a `fetch` of their own | `needed`, `list --check` and a run ask their `look`, and `models pull` says that this wfpy cannot fetch for them yet | 6, with `fetch` |
 | `models search` and `inspect` of an engine | they say only that this wfpy cannot do it yet, or read its model's name as a hub's | 6 |
 | an agent that both the engine and the model's class refuse | a run says the engine's refusal alone, and `needed --sizes` says both: the class is the look's to know | 6 |
 | a real download by a run | tested with a server on this machine. `wfpy models pull` fetched MMAudio's seven files for real, stopped once and gone on with, by the same path | 7, in its check of the real model |

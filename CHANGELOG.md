@@ -52,6 +52,18 @@ and Claude Code a turn as well.
   and the run says so in one line. wfpy keeps a note of an answer that names its
   files, in `~/.cache/wfpy/ready`, so a run whose models are noted starts no
   process for its check. `wfpy engines check NAME --real` tries the look.
+- **An engine can download its models itself**, with a `fetch` of its own.
+  `wfpy models pull` calls it, and so does a run that may download. The look is
+  asked again after it. It runs in the host's download process, as the hub's
+  downloads do: a stop ends it, with the model still loaded. It says how far it
+  is (`job.progress`), and which unfinished files a stop removes and which it
+  keeps (`partials` of its look, or `job.partials`). wfpy removes the first
+  however the download ended. `wfpy models pull --discard` calls its `discard`. LoRAs are
+  found and fetched the same way, and `load` and `generate` are given the file
+  of each: `wfpy models pull --lora NAME --model MODEL`. Before a run downloads,
+  and in `wfpy models needed --sizes`, its look may ask its own hub, so what the
+  model cannot do is said before the download. `job.scratch()` gives any
+  function a folder to work in that is gone afterwards.
 - **A project can no longer choose which of your variables is sent to the
   Hugging Face hub, nor who gets it.** `token_env = "HF_TOKEN"` works in a
   project's file as before, for `https://huggingface.co`. A project that named

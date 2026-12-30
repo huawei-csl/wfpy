@@ -84,6 +84,7 @@ import logging
 import os
 import re
 import select
+import shutil
 import signal
 import subprocess
 import sys
@@ -485,6 +486,8 @@ class _Pending:
         #: and ``another-checks`` where another wfpy reads the file. Whether it
         #: is such a check is last.
         self.held_up: tuple[str, str, bool] | None = None
+        #: The engine that makes the download itself, by the same event.
+        self.engine = ""
 
     def mark(
         self,
@@ -495,10 +498,11 @@ class _Pending:
         progress: tuple[Any, ...] = (),
         held_up: tuple[str, str, bool] | None = None,
         dry: bool = False,
+        engine: str = "",
     ) -> None:
         with self.lock:
             if event == "downloading" and not dry:
-                self.held_up = held_up
+                self.held_up, self.engine = held_up, engine
                 if not self.downloading or _moved(self.progress, progress):
                     self.moved_at = time.monotonic()
                 self.progress = progress
@@ -530,6 +534,9 @@ class ModelHost:
     #: Replaced, never changed in place, so that the end reads it without a
     #: lock.
     _download_caches: frozenset[tuple[str, str]] = frozenset()
+    #: The folder its engines work in, as its ``hello`` says it: removed once
+    #: the host has ended, which it does itself unless it was killed.
+    _scratch = ""
 
     def __init__(self, spec: HostSpec, on_end: Callable[[ModelHost], None] | None = None) -> None:
         self.spec = spec
@@ -647,6 +654,7 @@ class ModelHost:
             self.kill()
             raise
         self.python_version = str(hello.get("python") or "")
+        self._scratch = str(hello.get("scratch") or "")
 
     def _hide_the_tokens_of(self, request: dict[str, Any]) -> None:
         """Have what the host says from now on hold no value of the variables
@@ -872,6 +880,7 @@ class ModelHost:
                         proc.wait(timeout=CLOSE_WAIT_S)
                     except subprocess.TimeoutExpired:  # pragma: no cover - a kill ignored
                         pass
+            _remove_scratch(self._scratch)
             self._stopping.set()
             for reader in self._readers:
                 if reader is not threading.current_thread():
@@ -1281,9 +1290,11 @@ class ModelHost:
 
     def _event(self, rid: Any, message: dict[str, Any]) -> None:
         cache, partials = message.get("cache"), message.get("partials")
-        if message.get("event") == "downloading" and cache and partials:
+        if message.get("event") in ("downloading", "partials") and cache and partials:
             # Sent before the host starts the download's process, which
-            # opens its first partial file after its imports.
+            # opens its first partial file after its imports; or, where an
+            # engine's own fetch says it (``job.partials``), before the host
+            # answers it, and it opens none until then.
             self._download_caches = self._download_caches | {(str(cache), str(partials))}
         with self._guard:
             pending = self._pending.get(rid) if isinstance(rid, int) else None
@@ -1300,7 +1311,8 @@ class ModelHost:
             # A dry look (``models needed --sizes``) fetches nothing: no
             # download state, its request bounded as a check.
             pending.mark(event=event, progress=progress, held_up=held_up,
-                         dry=bool(message.get("dryRun")))  # fmt: skip
+                         dry=bool(message.get("dryRun")),
+                         engine=str(message.get("engine") or ""))  # fmt: skip
             if pending.on_event is not None:
                 try:
                     pending.on_event(message)
@@ -1416,6 +1428,17 @@ def _exit_status(info: Any) -> int | None:
     if info.si_code == os.CLD_EXITED:
         return int(info.si_status)
     return None
+
+
+def _remove_scratch(folder: str) -> None:
+    """Remove the folder a host that was killed worked in (``job.scratch``):
+    one that has the name a host gives it, and is no link."""
+    from wfpy._model_host import SCRATCH_NAME
+
+    if not os.path.basename(folder).startswith(SCRATCH_NAME) or not os.path.isabs(folder):
+        return
+    if os.path.isdir(folder) and not os.path.islink(folder):
+        shutil.rmtree(folder, ignore_errors=True)
 
 
 def _kill(group: int) -> None:
@@ -2325,6 +2348,12 @@ def _stalled(host: ModelHost, rid: int) -> None:
         }.get(what, f"another wfpy is fetching {name!r}, and nothing of it arrived for {limit}")
     ended = _stop(host, rid, spec.cancel_grace_s, spec.limit("cancel_grace_s"))
     stopped = "" if ended is not None else ", and the host with it"
+    if pending is not None and pending.engine:
+        raise ModelHostTimeout(
+            f"the engine '{pending.engine}' reported no progress of its download for {limit}; "
+            f"it was stopped{stopped}. Pull the model again (wfpy models pull): how much of it is "
+            "kept is the engine's to say"
+        )
     if held_up is not None and held_up[2]:
         look = "look at that disk" if held_up[0] == "checking" else "let the other finish"
         raise ModelHostTimeout(

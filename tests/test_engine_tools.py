@@ -15,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import types
 from pathlib import Path
 from typing import Any, Iterator
 
@@ -1173,6 +1174,32 @@ def test_its_look_is_tried(
     assert tried["outcome"] == outcome and says in tried["said"], tried
 
 
+def test_its_download_is_left_for_the_person_to_try(
+    project: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The check calls no ``fetch``: it says the command that does, and where
+    the model is not here, that it is the way to have it."""
+    monkeypatch.setenv("MY_HOME", str(project))
+    code = """
+import os
+def look(request, job):
+    return {} if os.path.exists(os.environ["MY_HOME"] + "/w") else {"why": "No weights."}
+def fetch(request, job):
+    raise AssertionError("the check downloads nothing")
+"""
+    _engine(project, CODE + code, f'answers = ["look", "fetch"]\n{DATA}')
+    pull = "wfpy models pull m"
+    said = {one["name"]: one for one in _checks(capsys, "--real")["checks"]}
+    assert said["fetch"]["outcome"] == "not checked"
+    assert "this check downloads nothing" in said["fetch"]["said"], said["fetch"]
+    assert said["fetch"]["said"].endswith(pull), said["fetch"]
+    assert said["look"]["outcome"] == "failed" and "No weights." in said["look"]["said"]
+    assert pull in said["look"]["said"].splitlines()[-1], said["look"]
+    (project / "w").write_text("w")
+    said = {one["name"]: one for one in _checks(capsys, "--real")["checks"]}
+    assert (said["fetch"]["outcome"], said["look"]["outcome"]) == ("not checked", "passed")
+
+
 def test_an_engine_without_a_look_is_not_asked_one(
     project: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -1196,6 +1223,41 @@ def test_the_guides_look_answers_as_the_guide_says(
     said = scope["look"](request, None)
     assert (said["folder"], said["files"]) == (str(weights.parent), [str(weights)])
     assert [no["agent"] for no in said["refusals"]] == ["b"]
+
+
+def test_the_guides_download_does_what_the_guide_says(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    code = next(b for b in _blocks(GUIDE, "python") if b.startswith("def fetch("))
+    scope: dict[str, Any] = {}
+    exec(code, scope)
+    gives: dict[str, Any] = {}
+    store: Any = types.ModuleType("their_store")
+    store.TermsNotAccepted = type("TermsNotAccepted", (Exception,), {})
+    store.folder, store.size = lambda model: tmp_path, lambda model: 6
+
+    def download(model: str, **more: Any) -> Iterator[bytes]:
+        gives.update(more, model=model)
+        if gives.get("refuses"):
+            raise store.TermsNotAccepted
+        yield from (b"abc", b"def")
+
+    store.download = download
+    monkeypatch.setitem(sys.modules, "their_store", store)
+    monkeypatch.setenv("THEIR_TOKEN", "secret")
+    figures: list[dict[str, int]] = []
+
+    class Job:
+        progress = staticmethod(lambda **said: figures.append(said))
+        error = staticmethod(lambda code, message: ValueError(f"{code}: {message}"))
+
+    scope["fetch"]({"model": "small", "token": "THEIR_TOKEN"}, Job())
+    assert (tmp_path / "weights.safetensors").read_bytes() == b"abcdef"
+    assert [f["bytes_done"] for f in figures] == [3, 6] and gives["token"] == "secret"
+    gives["refuses"] = True
+    with pytest.raises(ValueError, match="^no-access: Accept the model's terms"):
+        scope["fetch"]({"model": "small", "token": None}, Job())
+    assert gives["token"] is None
 
 
 def _lists_a_file(project: Path, server: Server, cache: Path) -> Path:
@@ -1467,6 +1529,10 @@ def _table(heading: str) -> set[str]:
     return {name for first in firsts for name in re.findall(r"`(?:job\.)?([\w.-]+)", first)}
 
 
+#: The heading of the table of what all but `generate` are given.
+GIVEN = "`load`, `weights_mb`, `look`, `fetch` and `discard` are given:"
+
+
 def test_the_guide_names_what_this_wfpy_calls_and_gives() -> None:
     """Each function wfpy calls, each member of the job, each key it gives,
     each key of the data file, and each code: none left out, none promised."""
@@ -1517,7 +1583,7 @@ def generate(model, request, job):
     said = next(one["said"] for one in found["checks"] if one["name"] == "make")
     seen = json.loads(said.partition(": ")[2])
     text = GUIDE.read_text(encoding="utf-8")
-    assert set(seen["load"]) == _table("`load`, `weights_mb` and `look` are given:")
+    assert set(seen["load"]) == _table(GIVEN)
     assert seen["asks"] == [{"agent": "check", "inputs": ["text"], "options": {"steps": 4}}]
     assert {"prompt", "outputs", "inputs", "agent", "fire", "attempt"} < set(seen["generate"])
     assert seen["output"] == ["ext", "path", "port", "seed"]
