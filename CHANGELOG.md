@@ -1524,9 +1524,10 @@ and Claude Code a turn as well.
   id (`invalid_source_direction`, `invalid_target_direction`). `connect` wrote
   such a connection, which carried nothing. One that an action uses all the
   same, by a key of `consumes` that is the name of an output or one of
-  `produces` that is the name of an input, is still written. A string that names
-  an output of the workflow as the source, or an input as the target, is refused
-  too.
+  `produces` that is the name of an input, is still written, and so is one that a
+  nested workflow joins so. A string that names an output of the workflow as the
+  source, or an input as the target, is written as before, and the reply warns of
+  it (`port_of_the_other_side`).
   - A port declared `direction="inout"` is accepted on either side in every
     form. By an id or an expression it was held to the side its name gives.
   - A port declared with no direction is written on either side when it is given

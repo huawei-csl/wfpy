@@ -1572,12 +1572,9 @@ def _own(name: str) -> dict[str, str]:
     [
         ({"from_port": _actor("a", "In"), "to_port": _own("R")}, "invalid_source_direction"),
         ({"from_port": _own("Go"), "to_port": _actor("a", "Out")}, "invalid_target_direction"),
-        ({"from_port": _own("R"), "to_port": _actor("a", "In")}, "invalid_source_direction"),
-        ({"from_port": _actor("a", "Out"), "to_port": _own("Go")}, "invalid_target_direction"),
-        ({"from_port": _actor("a", "Out"), "to_port": _own("in:Text")}, "invalid_target_direction"),
-        ({"from_expr": '"R"', "to_expr": "a.In"}, "invalid_source_direction"),
         ({"from_expr": 'getattr(a, "In")', "to_expr": '"R"'}, "invalid_source_direction"),
-        ({"from_expr": "a.Out", "to_port": _own("Go")}, "invalid_target_direction"),
+        ({"sourceId": "wf:R", "targetId": "n:a:p:In"}, "invalid_source_direction"),
+        ({"from_expr": "a.Out", "to_expr": "wf:in:in:Text"}, "invalid_target_direction"),
     ],
 )
 def test_a_port_given_on_the_wrong_side_is_refused(
@@ -1611,6 +1608,134 @@ def test_a_port_given_on_its_side_is_connected(
     answer = _ask(path, "connect", **ends)
     assert answer.status == "ok", answer.message
     assert f"    {line}\n" in Path(path).read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize(
+    ("ends", "line", "says", "gives"),
+    [
+        (
+            {"from_port": _own("R"), "to_port": _actor("a", "In")},
+            'connect("R", a.In)',
+            "'R' is an output of flow, and this connection uses it as an input. "
+            "If you mean that, add it to inputs= too.",
+            ("R", "New"),
+        ),
+        (
+            {"from_expr": '"R"', "to_expr": "a.In"},
+            'connect("R", a.In)',
+            "'R' is an output of flow, and this connection uses it as an input. "
+            "If you mean that, add it to inputs= too.",
+            ("R", "New"),
+        ),
+        (
+            {"from_port": _actor("a", "Out"), "to_port": _own("in:Text")},
+            'connect(a.Out, "in:Text")',
+            "'in:Text' is an input of flow, and this connection uses it as an output. "
+            "If you mean that, add it to outputs= too.",
+            ("New", "in:Text"),
+        ),
+        (
+            {"from_expr": "a.Out", "to_port": _own("Go")},
+            'connect(a.Out, "Go")',
+            "'Go' is an input of flow, and this connection uses it as an output. "
+            "If you mean that, add it to outputs= too.",
+            ("New", "Go"),
+        ),
+    ],
+)
+def test_a_port_of_the_workflow_given_on_its_other_side_is_connected_with_a_warning(
+    tmp_path: Path, ends: dict[str, Any], line: str, says: str, gives: tuple[str, str]
+) -> None:
+    """A run makes the port of that side too, and carries what it is given."""
+    path = _file(tmp_path, NAMED + SIDES)
+    warned = {
+        "code": "port_of_the_other_side",
+        "message": says,
+        "file": path,
+        "line": _line_of(path, '@workflow(inputs={"Go"') + 1,
+    }
+    assert _ask(path, "checkConnection", **ends).diagnostic["warnings"] == [warned]
+    answer = _ask(path, "connect", **ends)
+    assert (answer.status, answer.diagnostic) == ("ok", {"warnings": [warned]}), answer.message
+    assert f"    {line}\n" in Path(path).read_text(encoding="utf-8")
+    into, out = gives
+    other = 'connect(a.Out, "New")' if out == "New" else 'connect("New", a.In)'
+    Path(path).write_text(Path(path).read_text(encoding="utf-8") + f"    {other}\n")
+    assert _run(path, **{into: "hi"})[out] == ["HI"]
+
+
+CHILD = """
+@workflow(inputs={"X": str}, outputs={"Y": str})
+def child():
+    k = Up()
+    connect(TAKES, k.In)
+    connect(k.Out, GIVES)
+
+
+@workflow(inputs={"Go": str}, outputs={"R": str})
+def flow():
+    a = Up()
+    c = child()
+    LINE
+"""
+
+
+@pytest.mark.parametrize(
+    ("takes", "gives", "line", "ends", "written"),
+    [
+        (
+            '"Y"',
+            '"X"',
+            'connect(c.X, "R")',
+            {"from_port": _own("Go"), "to_port": _actor("c", "Y")},
+            'connect("Go", c.Y)',
+        ),
+        (
+            '"Y"',
+            '"X"',
+            'connect("Go", c.Y)',
+            {"from_port": _actor("c", "X"), "to_port": _own("R")},
+            'connect(c.X, "R")',
+        ),
+        # A line of the child that is not read may do it too.
+        (
+            '"Y"',
+            "[*'X'][0]",
+            'connect("Go", c.Y)',
+            {"from_port": _actor("c", "X"), "to_port": _own("R")},
+            'connect(c.X, "R")',
+        ),
+        (
+            '"X"',
+            '"Y"',
+            'connect(c.Y, "R")',
+            {"from_port": _own("Go"), "to_port": _actor("c", "Y")},
+            None,
+        ),
+        (
+            '"X"',
+            '"Y"',
+            'connect("Go", c.X)',
+            {"from_port": _actor("c", "X"), "to_port": _own("R")},
+            None,
+        ),
+    ],
+)
+def test_a_port_a_nested_workflow_uses_against_its_declaration_is_connected(
+    tmp_path: Path, takes: str, gives: str, line: str, ends: dict[str, Any], written: str | None
+) -> None:
+    """One that would carry nothing is refused, as a task's is."""
+    text = CHILD.replace("TAKES", takes).replace("GIVES", gives).replace("LINE", line)
+    path = _file(tmp_path, NAMED + text)
+    assert _ask(path, "checkConnection", **ends).status == ("error" if written is None else "ok")
+    answer = _ask(path, "connect", **ends)
+    if written is None:
+        assert answer.status == "error"
+        assert answer.diagnostic["code"].endswith("_direction")
+        return
+    assert answer.status == "ok", answer.message
+    assert f"    {written}\n" in Path(path).read_text(encoding="utf-8")
+    assert _run(path, Go="hi") == {"R": ["HI"]}
 
 
 EITHER = """

@@ -4861,13 +4861,16 @@ class RewriteEngine:
                 return text, True
         if said is not None and said != side:
             return text, False
-        return text, self._stands_on(owner, word, side, workflow)
+        # A string of the source, as a run reads it, is as a port given.
+        as_port = of_id is None and not owner
+        return text, self._stands_on(owner, word, side, workflow, as_port=as_port)
 
     def port_given(self, spec: Any, side: str, workflow: str | None = None) -> tuple[str, bool]:
         """`end_given` for an end given as a port (`from_port`, `to_port`),
-        whose word is the name a diagram shows. A port with no direction may
-        stand on either side here, with a warning in the reply, and so may
-        one that an action of its class uses against its direction."""
+        whose word is the name a diagram shows. A port with no direction, and
+        one of the workflow itself, may stand on either side here, with a
+        warning in the reply, and so may one that its class or its workflow
+        uses against its direction."""
         text = self.port_as_written(self._port_expr_from_spec(spec), side, workflow, shown=True)
         name = own_port_name(text)
         owner, word = _node_and_port(text) if name is None else ("", name)
@@ -4889,7 +4892,25 @@ class RewriteEngine:
         # only by the connections written so far, which say nothing more.
         if not owner:
             names = self._workflow_port_names(fn)
-            return word not in (*names["inputs"], *names["outputs"])
+            if word not in (*names["inputs"], *names["outputs"]):
+                return True
+            if as_port:
+                # A run makes the port of the other side too.
+                is_one, used, where = (
+                    ("an output", "an input", "inputs")
+                    if side == "out"
+                    else ("an input", "an output", "outputs")
+                )
+                self.warnings.append(
+                    {
+                        "code": "port_of_the_other_side",
+                        "message": f"{word!r} is {is_one} of {fn.name.value}, and this connection "
+                        f"uses it as {used}. If you mean that, add it to {where}= too.",
+                        "file": self.file_path,
+                        "line": self._line_of(fn),
+                    }
+                )
+            return as_port
         from wfpy._action_keys import static_may_use
         from wfpy._project_index import declared_as, declared_ports
 
@@ -4902,8 +4923,10 @@ class RewriteEngine:
         if not declared or (declared == "inout" and found.get("stated")):
             return True
         of = declared_as(index, self.file_path, ref)
-        if not as_port or of is None or of[0] == "workflow":
+        if not as_port or of is None:
             return False
+        if of[0] == "workflow":
+            return self._may_join(of[1].file, of[1].name, word, side)
         if declared in ("in", "out"):
             return static_may_use(index, of[1], of[0], ports, word, side)
         where = f"{found['owner']}.Ports.{word}"
@@ -4918,6 +4941,24 @@ class RewriteEngine:
             }
         )
         return True
+
+    @staticmethod
+    def _may_join(file: Path, workflow: str, word: str, side: str) -> bool:
+        """Whether `workflow` of `file` may take from its own port `word`
+        (`side` `in`) or give to it (`out`), whatever it declares: a run then
+        carries what a parent connects there. So it may where a line of it is
+        not read."""
+        try:
+            module, source, faults = load_drawable_module(str(file))
+            engine = RewriteEngine(str(file), module, source, faults)
+            graph = engine.export_workflow_graph(workflow=workflow, include_nested=False)
+        except (RewriteError, cst.ParserSyntaxError, OSError):
+            return True
+        end = "from" if side == "in" else "to"
+        return bool(graph.get("errors")) or any(
+            edge[end]["kind"] == "workflow" and edge[end]["port"] == word
+            for edge in graph["edges"]
+        )
 
     def _drawn_nodes(self, workflow: str | None) -> list[dict[str, Any]]:
         """The nodes of the graph this engine draws of `workflow`."""

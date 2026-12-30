@@ -404,15 +404,21 @@ An end of a port that is declared on the other side is refused in any form
 (`invalid_source_direction`, `invalid_target_direction`), with an id of an
 older drawing that says a side the port no longer has. A side that only the
 connections written so far tell of refuses nothing. A port declared
-`direction="inout"` is accepted on either side. Two ends are written when they
-are given as a port (`from_port`, `to_port`), the form an editor sends:
+`direction="inout"` is accepted on either side. These ends are written all the
+same when they are given as a port (`from_port`, `to_port`), the form an editor
+sends:
 
 - a port declared with no direction, on the side its name does not give. The
   reply then has a warning of code `port_without_direction`, with the
   declaration's `file` and `line` and what to write there. Given by an id or an
   expression it is held to the side its name gives;
 - a port that an action of its class uses against its direction (`consumes` of
-  an output, `produces` of an input), or may, where the source does not say.
+  an output, `produces` of an input), or may, where the source does not say; and
+  a port of a nested workflow that its body joins so;
+- a port of the workflow itself, given as a port or as a string in an
+  expression (`"R"`). A run then makes a port of the other side with that name.
+  The reply has a warning of code `port_of_the_other_side`, with the workflow's
+  `file` and `line`.
 
 `checkConnection` answers the same (see "Connect ports" below). Its
 `sourceExpr` and `targetExpr` are the two ends as `connect` would write them.
@@ -668,11 +674,12 @@ characters or so.
 `checkConnection` takes the same forms and gives the answer `connect` would to
 the same request, with nothing written: its refusals, an `expectedRevision`
 that is no longer the file's and a file `connect` may not write
-(`nonUtf8Writes`) included. Its warnings begin "Can be connected, but". It
-also refuses a request that leaves an end out. In both, an end in any form is
-held to its port's declared side. The type and scope of the ports are checked
-only where both ends come as expressions or ids, and only an end that comes so
-is refused for a name known to hold no node (`size = len(text)`).
+(`nonUtf8Writes`) included. Its warnings of code `node_not_sure` begin "Can be
+connected, but". It also refuses a request that leaves an end out. In both, an
+end in any form is held to the side its port may stand on, as said above. The
+type and scope of the ports are checked only where both ends come as
+expressions or ids, and only an end that comes so is refused for a name known
+to hold no node (`size = len(text)`).
 
 ### Control nodes
 
