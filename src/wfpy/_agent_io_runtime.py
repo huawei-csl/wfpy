@@ -11,8 +11,10 @@ from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import Any
 
+from wfpy._action_keys import name_in
 from wfpy._agent_tools_runtime import _resolve_api_key
 from wfpy._agent_validation_runtime import _is_resource_type
+from wfpy._file_names import name_part, output_file
 from wfpy._stdio_runtime import say
 
 logger = logging.getLogger("wfpy")
@@ -818,6 +820,11 @@ def _validate_agent_output_keys(
     declared = list(output_ports.keys())
     declared_set = set(declared)
     single = declared[0] if len(declared) == 1 else None
+    # A prompt may ask for a port by its attribute; its name has it first.
+    for key in [key for key in outputs if key not in declared_set]:
+        name = name_in(key, output_ports)
+        if name not in outputs:
+            outputs = {name if k == key else k: value for k, value in outputs.items()}
 
     for key in list(outputs.keys()):
         if key not in declared_set:
@@ -1235,7 +1242,7 @@ def _materialize_agent_file_outputs(
             continue
 
         if is_file and isinstance(value, (dict, list)):
-            out_file = out_dir / f"{actor_name}__{port_name}__{fire_count}{ext}"
+            out_file = output_file(out_dir, actor_name, port_name, fire_count, ext)
             out_file.write_text(json.dumps(value, indent=2, default=str))
             _stamp_agent_file_output_provenance(
                 out_file, response_debug_meta, agent_spec
@@ -1247,19 +1254,19 @@ def _materialize_agent_file_outputs(
             if ext in [".cpp", ".c", ".h", ".hpp"] and not _looks_like_code(value, ext):
                 # Response is a summary, search for actual kernel file in work directory
                 kernel_file = _find_kernel_in_work_dir(
-                    out_dir, ext, first=f"{port_name}{ext}"
+                    out_dir, ext, first=f"{name_part(port_name)}{ext}"
                 )
                 if kernel_file:
                     actual_content = kernel_file.read_text()
             
-            out_file = out_dir / f"{actor_name}__{port_name}__{fire_count}{ext}"
+            out_file = output_file(out_dir, actor_name, port_name, fire_count, ext)
             out_file.write_text(actual_content)
             _stamp_agent_file_output_provenance(
                 out_file, response_debug_meta, agent_spec
             )
             materialized[port_name] = str(out_file)
         elif is_file and isinstance(value, str):
-            out_file = out_dir / f"{actor_name}__{port_name}__{fire_count}{ext}"
+            out_file = output_file(out_dir, actor_name, port_name, fire_count, ext)
             shutil.copy2(value, out_file)
             _stamp_agent_file_output_provenance(
                 out_file, response_debug_meta, agent_spec

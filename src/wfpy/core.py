@@ -14,11 +14,13 @@ import sys as _sys
 from pathlib import Path as _Path
 from typing import Any, Callable
 
+from wfpy._action_keys import keys_by_name, rows_of
 from wfpy.types import (
     PortDescriptor,
     PortInstance,
     Resource,
     extract_ports,
+    port_side_by_name,
 )
 
 __all__ = [
@@ -499,23 +501,32 @@ def context(
 def _infer_direction(
     ports: dict[str, PortDescriptor],
 ) -> tuple[dict[str, PortDescriptor], dict[str, PortDescriptor]]:
-    """Split ports into inputs/outputs. 'inout' ports are classified by name heuristics."""
+    """Split ports into inputs/outputs. 'inout' ports are classified by name heuristics.
+
+    Each is under its name, the word its queues, a payload and a reply have
+    for it; ``ports`` is keyed by the attribute, another word where the class
+    gives ``name=``. A word a person writes for a port may be either
+    (`_action_keys.name_in`)."""
     inputs: dict[str, PortDescriptor] = {}
     outputs: dict[str, PortDescriptor] = {}
     for attr, pd in ports.items():
-        d = pd.direction
-        if d == "in":
-            inputs[attr] = pd
-        elif d == "out":
-            outputs[attr] = pd
-        else:
-            # Heuristic: common output names
-            name_lower = (pd.name or attr).lower()
-            if name_lower in ("out", "output", "result", "report", "summary"):
-                outputs[attr] = pd
-            else:
-                inputs[attr] = pd
+        name = pd.name or attr
+        side = pd.direction if pd.direction in ("in", "out") else port_side_by_name(name)
+        (inputs if side == "in" else outputs).setdefault(name, pd)
     return inputs, outputs
+
+
+def _name_the_ports(adef: ActionDef, ports: dict[str, PortDescriptor]) -> None:
+    """Make each key of the action's ``consumes`` and ``produces`` the name
+    of its port, which its queues have (`_action_keys.keys_by_name`). A key
+    that names no port of this class is kept: a subclass may declare it, and
+    it is a node of the class that is held to its keys
+    (`_action_keys.check_node`)."""
+    rows = rows_of(ports)
+    if isinstance(adef.consumes, dict):
+        adef.consumes = keys_by_name(adef.consumes, "in", rows)
+    if isinstance(adef.produces, dict):
+        adef.produces = keys_by_name(adef.produces, "out", rows)
 
 
 def _collect_actions(cls: type, ports: dict[str, PortDescriptor]) -> list[ActionDef]:
@@ -547,6 +558,8 @@ def _collect_actions(cls: type, ports: dict[str, PortDescriptor]) -> list[Action
                 order += 1
 
     if actions:
+        for adef in actions:
+            _name_the_ports(adef, ports)
         return actions
 
     # Check for a single method named "action"
@@ -848,8 +861,13 @@ def _task(cls: type) -> type:
                 from wfpy.graph import note_made_without_a_graph
 
                 note_made_without_a_graph(self)
-        except Exception:
-            pass
+        except Exception as exc:
+            from wfpy._validation_runtime import refusal
+
+            # What the graph refuses of the class, or warns of where a
+            # warning is an error, is the person's to read.
+            if refusal(exc) is not None or isinstance(exc, Warning):
+                raise
 
         _try_capture_instance_name(self)
 
@@ -1522,7 +1540,7 @@ def streamblocks(
             viewer_annotation["inputs"] = list(inputs)
         elif facade == "design":
             # Fall back to the outputs, since a design's target is what it made.
-            viewer_annotation["inputs"] = list(meta.output_ports.keys())
+            viewer_annotation["inputs"] = [pd.attr_name for pd in meta.output_ports.values()]
         meta.annotations["viewer"] = viewer_annotation
         return klass
 
@@ -1588,8 +1606,7 @@ def source(
                 f"port, found {len(outputs)}. A source emits one resource, so "
                 'declare one — Out = Port[File](direction="out").'
             )
-        out_attr = next(iter(outputs))
-        out_port = outputs[out_attr].name or out_attr
+        out_port = next(iter(outputs))
 
         # Only when the class writes none of its own: a source that needs to do
         # something more than hand over its path is an ordinary task, and this

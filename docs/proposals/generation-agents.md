@@ -347,7 +347,8 @@ agent is therefore a template. Its placeholders are those of a tool's
 arguments (`_step_external_runtime._substitute_tool_placeholders`, whose
 `_PLACEHOLDER_RE` is `\{(in|out|param)(?:\.(\w+))?\}`):
 
-- `{in.Port}` is the text of the input port `Port`.
+- `{in.Port}` is the text of the input port `Port`: its name, or the
+  attribute that declares it.
 - `{in}` is the text of the only text input. It is refused when there are
   several text inputs.
 - `{param.name}` is the agent's parameter `name`: an annotated field with no

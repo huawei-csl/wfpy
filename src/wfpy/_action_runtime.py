@@ -16,6 +16,7 @@ from wfpy._context_runtime import (
     _build_context_view,
 )
 from wfpy._dropped_values import say_of_a_guard, say_of_a_result
+from wfpy._file_names import output_file
 from wfpy._run_artifacts import _record_edge_token
 from wfpy._stdio_runtime import say
 from wfpy.core import ActionDef, _active_wf_config, _WorkflowEnvConfig
@@ -56,6 +57,23 @@ def _ordered_internal_actions(actor: Any) -> list[ActionDef]:
     return sorted(actions, key=_priority_key)
 
 
+def _by_port_names(meta: Any, produces: dict[str, int], result: dict[Any, Any]) -> dict[Any, Any]:
+    """``result``, a dict an action returned for its ports, keyed by their
+    names: a value may be given by the port's attribute too, as a key of
+    ``produces`` may (`_action_keys.port_of_key`)."""
+    names = {
+        attr: pd.name or pd.attr_name
+        for attr, pd in getattr(meta, "ports", {}).items()
+        if pd.direction != "in"
+    }
+    return {
+        names[key]
+        if key not in produces and names.get(key) in produces and names[key] not in result
+        else key: value
+        for key, value in result.items()
+    }
+
+
 def _say_dict_without_its_port(
     actor: Any, action: str, port: str, result: dict[Any, Any], plan: Any
 ) -> None:
@@ -74,10 +92,7 @@ def _say_dict_without_its_port(
     keys = ", ".join(repr(key) for key in result) or "none"
     # For a port whose token is a dict, the value itself is what was
     # returned: only the port map sends it.
-    ports = getattr(getattr(actor, "meta", None), "output_ports", None) or {}
-    declared = next(
-        (pd for attr, pd in ports.items() if (getattr(pd, "name", None) or attr) == port), None
-    )
+    declared = (getattr(getattr(actor, "meta", None), "output_ports", None) or {}).get(port)
     advice = (
         f"To send a dict through {port!r}, return {{{port!r}: value}}"
         if declared is not None and _holds_dicts(declared.port_type)
@@ -268,7 +283,7 @@ def _try_fire_action(
             return value
 
         ext = path.suffix or (pd.ext or "")
-        target = out_dir / f"{actor.name}__{port_name}__{actor.fire_count}{ext}"
+        target = output_file(out_dir, actor.name, port_name, actor.fire_count, ext)
         target.parent.mkdir(parents=True, exist_ok=True)
 
         if path.is_dir():
@@ -295,6 +310,9 @@ def _try_fire_action(
             if pd.direction in ("out",)
             or (pd.name or pd.attr_name).lower() in ("out", "output", "result", "report", "summary")
         }
+
+    if isinstance(result, dict) and adef.produces:
+        result = _by_port_names(actor.meta, adef.produces, result)
 
     # What of the result goes to no port is said, once an action of a node.
     say_of_a_result(actor, adef, result, plan)
