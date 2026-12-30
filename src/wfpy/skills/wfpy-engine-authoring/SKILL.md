@@ -29,7 +29,9 @@ script is what you turn into `load` and `generate`. If there is none that you ca
 for one. Do not write the calls from memory.
 
 Ask the person which Python has the library. It goes in the host's table
-(`[hosts.NAME] python = "..."`). Install nothing yourself, and download nothing.
+(`[hosts.NAME] python = "..."`) of their own `~/.config/wfpy/connectors.toml`: wfpy sends
+no token through a host that a project's file changed. Install nothing yourself, and
+download nothing.
 
 ## 2. Start from one that works
 
@@ -57,7 +59,8 @@ After each, `wfpy engines check NAME`. It loads no model, says every mistake of
    memory line of `wfpy engines check NAME --real` says what was measured. Write that.
 6. **The files:** listed in `engine.toml` with address, size and sha256, or `look`. wfpy
    downloads listed files with `wfpy models pull NAME`. That can be many GB: say how many,
-   and let the person run it.
+   and let the person run it. A `look` is asked before each run: return the `files` its
+   answer rests on, and wfpy asks it again only when one of them changes.
 
 Then ask before `wfpy engines check NAME --real`: it loads the model on their machine and
 makes about ten small files, with the fewest steps that `engine.toml` allows. It makes the

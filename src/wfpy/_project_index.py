@@ -32,7 +32,7 @@ from wfpy._source_bytes import SourceError
 from wfpy._source_bytes import source_text as read_source_text
 from wfpy._source_repair import SourceFault, repair_source
 from wfpy._source_text import signature_parameters
-from wfpy.types import resource_names, shared_name_refusal, type_ext, type_text
+from wfpy.types import port_side, resource_names, shared_name_refusal, type_ext, type_text
 
 if TYPE_CHECKING:
     from wfpy._connection_rules import PortOf
@@ -654,10 +654,6 @@ def type_parameters(file_path: str, type_name: str) -> dict[str, object]:
 
 # ── Ports, as the source declares them ─────────────────────────────────
 
-# A port of no declared direction is an output by these names and an input by
-# any other (`core._infer_direction`).
-_OUTPUT_PORT_NAMES = {"out", "output", "result", "report", "summary"}
-
 # wfpy's control constructs, as the runtime graph draws them
 # (`_graph_export.export_graph_json`): the kind the runtime names one by, and
 # its ports by name, direction, type.
@@ -1160,8 +1156,7 @@ def _port_entry(text: str, file: Path, stmt: ast.stmt) -> dict[str, object] | No
     # that is not read here; `stated` is whether it is written at all;
     # `direction` is the side it is drawn on.
     declared = "" if unread else direction
-    if direction not in ("in", "out"):
-        direction = "out" if name.lower() in _OUTPUT_PORT_NAMES else "in"
+    direction = port_side(name, direction)
     entry: dict[str, object] = {
         "attr": attrs[0],
         # Its other attributes (`Input = In`, `A = B = Port[T]()`).

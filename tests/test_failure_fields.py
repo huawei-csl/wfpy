@@ -87,6 +87,26 @@ def held_to_its_line(fields: dict[str, Any], line: str, which: bool = True) -> N
         ]  # fmt: skip
 
 
+def held_back(error: BaseException, runs: Path, not_done: str) -> dict[str, Any]:
+    """The fields of a firing that kept a secret of the person's here
+    (`wfpy._secret_pairs`). They are the whole line, word for word and in its
+    order, behind the agent's name: why, what to do, and what a host that
+    looked had said. None is a way to fetch it, since none does before the
+    person has said where the secret goes. The run's record and its firing
+    have them as well."""
+    fields = fields_of(error)
+    agent, _, said = " ".join(str(error).split()).partition(": ")
+    detail = f"Detail: {fields['detail']}" if "detail" in fields else ""
+    assert said == " ".join(f"{fields['reason']} {fields['fix']} {detail}".split()), agent
+    assert fields["reason"].startswith(f"the {not_done}"), fields
+    assert not {"pull", "command"} & set(fields), fields
+    record = max(runs.rglob("run.wf-run.json"), key=lambda file: file.stat().st_mtime_ns)
+    recorded = json.loads(record.read_text())["error"]
+    (firing,) = recorded["firingsFailedOrStopped"]
+    assert fields.items() <= recorded.items() and fields.items() <= firing.items()
+    return fields
+
+
 # ── A run: its record and its firing ──────────────────────────────────────
 
 
@@ -558,6 +578,32 @@ def test_what_another_interpreter_said_is_held_to_its_types() -> None:
         "fix": "DO IT", "packages": ["A"], "python": {"path": "/P", "version": ""},
     }  # fmt: skip
     assert parts_read(["reason"], str) == {} == parts_read(None, str)
+
+
+def test_a_mask_keeps_the_parts_of_a_failure() -> None:
+    """An image server's failure is masked whole as it leaves: a refusal of
+    its setting keeps its fix and its command as fields of their own."""
+    from wfpy._failure_fields import FailedGeneration
+    from wfpy._http_media_runtime import _Said
+
+    said = _Said()
+    said.key(SECRET)
+    parts = InParts(
+        ("reason", f"it was asked with {SECRET}"),
+        ("fix", f"\n  write {SECRET} elsewhere"),
+        command=f"echo {SECRET}",
+    )
+    failure = FailedGeneration("painter", parts, model={"name": SECRET}, says_which=False)
+    masked = failure.masked(said.value)
+    hidden = said.text(SECRET)
+    assert SECRET not in hidden + masked.line() + json.dumps(masked.fields())
+    assert masked.line() == f"painter: it was asked with {hidden}\n  write {hidden} elsewhere"
+    assert masked.fields() == {
+        "model": {"name": hidden},
+        "reason": f"it was asked with {hidden}",
+        "fix": f"write {hidden} elsewhere",
+        "command": f"echo {hidden}",
+    }
 
 
 def test_a_part_is_said_by_the_line_and_by_its_field_alone() -> None:

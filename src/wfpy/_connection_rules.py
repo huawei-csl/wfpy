@@ -25,7 +25,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Iterable, Mapping
 
 from wfpy._port_types import RESOURCE, UNREAD, Form, feeds, known_type, read
-from wfpy.types import port_side_by_name
+from wfpy.types import port_side
 
 if TYPE_CHECKING:
     from wfpy._project_index import ProjectIndex
@@ -244,7 +244,7 @@ class PortOf:
             return self.direction == "out", self.direction == "in", False
         if self.either_side:
             return True, True, False
-        side = port_side_by_name(self.name or self.attr)
+        side = port_side(self.name or self.attr, self.direction)
         return side == "out", side == "in", True
 
 

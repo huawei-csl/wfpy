@@ -642,6 +642,13 @@ def port_side_by_name(name: str) -> str:
     return "out" if name.lower() in _OUTPUT_PORT_NAMES else "in"
 
 
+def port_side(name: str, direction: str) -> str:
+    """``out`` or ``in``: the side of a port named ``name`` that is declared
+    with ``direction``. The direction says it; the name is read only for a
+    port that states neither side (``inout``, or none)."""
+    return direction if direction in ("in", "out") else port_side_by_name(name)
+
+
 def shared_name_refusal(first: str, second: str, side: str, name: str, line: int | None) -> str:
     """What wfpy says of a class with two ports of one side and one name.
     ``first`` and ``second`` name the declarations (``Two.Ports.A``) and
