@@ -207,7 +207,8 @@ READ = {
 }
 
 #: A node `x` whose class the source does not say in a way that is read: the
-#: lines the reply names, below the workflow's first.
+#: lines the reply names, below the workflow's first, none where no line is
+#: found that makes it.
 NOT_READ = {
     "helper-of-two": ("    x, z = both()\n", "line {1}"),
     "helper-of-two-in-an-if": ("    if YES:\n        x, z = both()\n", "line {2}"),
@@ -225,7 +226,6 @@ NOT_READ = {
         "    if YES:\n        x = hidden_and_named(Unlike)\n",
         "line {2}",
     ),
-    "a-name-the-class-computes": ("    if YES:\n        x = Computed()\n", "line {2}"),
     "a-name-of-the-module": (
         "    if YES:\n        x = Make()\n    else:\n        x = SHARED\n",
         "line {4}",
@@ -262,14 +262,16 @@ NOT_READ = {
     "capture": ("    match Make():\n        case x:\n            pass\n", "line {1}"),
     "an-item": ("    made = [Make()]\n    x = made[0]\n", "line {2}"),
     "loop-over-a-list": ("    made = [Make()]\n    for x in made:\n        pass\n", "line {2}"),
-    "classes-that-write-it-otherwise": (
-        "    if YES:\n        x = Make()\n    else:\n        x = Unlike()\n",
+    "two-lines": (
+        "    if YES:\n        x, z = both()\n    else:\n        x = SHARED\n",
         "lines {2} and {4}",
     ),
     "one-of-two-lines": (
         "    if NO:\n        x, z = both()\n    if YES:\n        x = Make()\n",
         "line {2}",
     ),
+    "text-that-is-run": ('    if YES:\n        x = eval("Make()")\n', ""),
+    "an-import-that-is-a-call": ('    if YES:\n        x = __import__("others").Far()\n', ""),
 }
 
 PORTS = {
@@ -403,6 +405,11 @@ def test_a_word_that_is_no_port_of_the_class_is_refused_as_for_any_node(file: Pa
 
 # ── Where it is not ────────────────────────────────────────────────────
 
+USE = (
+    "The line says 'x.X'. If the class writes that port with another word, the line fails "
+    "or connects another port: use that word."
+)
+
 
 @pytest.mark.parametrize("form", PORTS)
 @pytest.mark.parametrize("made", NOT_READ)
@@ -413,10 +420,7 @@ def test_a_port_of_a_class_that_is_not_read_is_written_as_given_and_said(
     first = len(HEAD.splitlines())
     for down in range(1, 6):
         where = where.replace(f"{{{down}}}", str(first + down))
-    said = (
-        f"wfpy cannot read how 'x' is made ({where}). The line says 'x.X'. If the class "
-        "writes that port with another word, the line fails: use that word."
-    )
+    said = f"wfpy cannot read how 'x' is made{f' ({where})' if where else ''}. " + USE
     file.write_text(HEAD + body, encoding="utf-8")
 
     check = _ask(file, "checkConnection", **PORTS[form])
@@ -426,10 +430,11 @@ def test_a_port_of_a_class_that_is_not_read_is_written_as_given_and_said(
     assert (reply.status, _said(reply)) == ("ok", [f"Connected, but {said}"])
     assert file.read_text(encoding="utf-8") == HEAD + body + "    connect(x.X, y.B)\n"
     warning = next(w for w in reply.diagnostic["warnings"] if w["code"] == "port_not_read")
-    assert (warning["name"], f"line {warning['line']}" in where.replace("lines", "line")) == (
-        "x",
-        True,
-    )
+    assert warning["name"] == "x"
+    if where:
+        assert f"line {warning['line']}" in where.replace("lines", "line")
+    else:
+        assert "line" not in warning
 
 
 @pytest.mark.parametrize("form", PORTS)
@@ -486,9 +491,203 @@ def test_a_class_of_an_installed_package_is_not_read(file: Path) -> None:
     file.write_text(text, encoding="utf-8")
     line = len(text.splitlines())
     assert _said(_ask(file, "connect", **PORTS["port"])) == [
-        f"Connected, but wfpy cannot read how 'x' is made (line {line}). The line says 'x.X'. "
-        "If the class writes that port with another word, the line fails: use that word."
+        f"Connected, but wfpy cannot read every port of 'x', made by 'Far' (line {line}). " + USE
     ]
+
+
+def test_a_class_that_computes_a_name_is_said(file: Path) -> None:
+    text = HEAD + "    if YES:\n        x = Computed()\n    else:\n        x = Far()\n"
+    file.write_text(text, encoding="utf-8")
+    line = len(text.splitlines()) - 2
+    assert _said(_ask(file, "connect", **PORTS["port"])) == [
+        f"Connected, but wfpy cannot read every port of 'x', made by 'Computed' (line {line}). "
+        + USE
+    ]
+
+
+@pytest.mark.parametrize("form", PORTS)
+def test_two_classes_that_write_a_port_otherwise_are_said_with_their_words(
+    file: Path, form: str
+) -> None:
+    """Both words are known: the reply says them, and following it gives a
+    file that builds, whichever branch runs."""
+    text = HEAD + "    if YES:\n        x = Make()\n    else:\n        x = Unlike()\n"
+    file.write_text(text, encoding="utf-8")
+    first = len(HEAD.splitlines())
+    said = (
+        f"'X' is 'x.A' for Make (line {first + 2}) and 'x.Z' for Unlike (line {first + 4}), and "
+        "the line says 'x.X'. Put one connection below each of those lines instead, with its "
+        "own word."
+    )
+    check = _ask(file, "checkConnection", **PORTS[form])
+    assert (check.status, _said(check)) == ("ok", [f"Can be connected, but {said}"])
+    reply = _ask(file, "connect", **PORTS[form])
+    assert (reply.status, _said(reply)) == ("ok", [f"Connected, but {said}"])
+    assert file.read_text(encoding="utf-8") == text + "    connect(x.X, y.B)\n"
+
+    for word in ("YES = True", "YES = False"):
+        followed = text.replace("x = Make()\n", "x = Make()\n        connect(x.A, y.B)\n")
+        followed += "        connect(x.Z, y.B)\n"
+        file.write_text(followed.replace("YES = True", word), encoding="utf-8")
+        assert _edges(file) == 1
+
+
+def test_two_classes_a_helper_makes_are_said_to_need_a_line_each(file: Path) -> None:
+    opens = "def of(kind)"
+    helper = "def either(one):\n    if one:\n        node = Make()\n    else:\n"
+    helper += "        node = Unlike()\n    return node\n\n\n"
+    text = HEAD.replace(opens, helper + opens) + "    x = either(YES)\n"
+    file.write_text(text, encoding="utf-8")
+    line = len(text.splitlines())
+    assert _said(_ask(file, "connect", **PORTS["port"])) == [
+        f"Connected, but 'X' is 'x.A' for Make (line {line}) and 'x.Z' for Unlike (line {line}), "
+        "and the line says 'x.X'. Make each node on a line of its own. Put one connection below "
+        "each of those lines instead, with its own word."
+    ]
+
+
+def test_a_node_a_function_of_the_body_makes_is_not_read(file: Path) -> None:
+    body = "    x = None\n\n    def make():\n        nonlocal x\n        x = Make()\n\n    make()\n"
+    file.write_text(HEAD + body, encoding="utf-8")
+    assert _said(_ask(file, "checkConnection", **PORTS["port"])) == [
+        "Can be connected, but wfpy cannot read how 'x' is made. " + USE
+    ]
+
+
+#: A class whose source does not tell every port the run has: `T` has `More`.
+MORE = {
+    "written-twice-in-a-try": """
+try:
+    import others
+
+    @task
+    class T:
+        class Ports:
+            Out = Port[str](direction="out")
+            More = Port[str](direction="out")
+except ImportError:
+
+    @task
+    class T:
+        class Ports:
+            Out = Port[str](direction="out")
+""",
+    "written-twice-in-an-if": """
+if "":
+    pass
+elif "a":
+
+    @task
+    class T:
+        class Ports:
+            Out = Port[str](direction="out")
+            More = Port[str](direction="out")
+else:
+
+    @task
+    class T:
+        class Ports:
+            Out = Port[str](direction="out")
+""",
+    "a-decorator": """
+def wide(cls):
+    cls.Ports.More = Port[str](direction="out")
+    return cls
+
+
+@task
+@wide
+class T:
+    class Ports:
+        Out = Port[str](direction="out")
+""",
+    "a-base-that-changes-its-subclasses": """
+class Wide:
+    def __init_subclass__(cls):
+        cls.Ports.More = Port[str](direction="out")
+
+
+@task
+class T(Wide):
+    class Ports:
+        Out = Port[str](direction="out")
+""",
+    "a-metaclass": """
+class Wide(type):
+    def __new__(mcs, name, bases, body):
+        body["Ports"].More = Port[str](direction="out")
+        return super().__new__(mcs, name, bases, body)
+
+
+@task
+class T(metaclass=Wide):
+    class Ports:
+        Out = Port[str](direction="out")
+""",
+}
+
+
+@pytest.mark.parametrize("form", FORMS)
+@pytest.mark.parametrize("above", ["if YES:", "for _ in range(1):"], ids=["if", "for"])
+@pytest.mark.parametrize("told", MORE)
+def test_a_port_the_source_may_not_show_is_written_as_given_and_said(
+    file: Path, told: str, above: str, form: str
+) -> None:
+    """The run has the port, and the editor shows it: no edit is refused for
+    what the source does not tell."""
+    head, workflow = HEAD.split("@workflow", 1)
+    text = f"{head}{MORE[told]}\n\n@workflow{workflow}    {above}\n        x = T()\n"
+    file.write_text(text, encoding="utf-8")
+    ends = json.loads(json.dumps(FORMS[form]).replace('"X"', '"More"').replace("x.X", "x.More"))
+    if form == "id":
+        ends["sourceId"] = "n:x:p:More"
+
+    check = _ask(file, "checkConnection", **ends)
+    reply = _ask(file, "connect", **ends)
+
+    line = len(text.splitlines())
+    assert (check.status, reply.status) == ("ok", "ok"), reply.message
+    assert _said(reply) == [
+        f"Connected, but wfpy cannot read every port of 'x', made by 'T' (line {line}). "
+        + USE.replace("x.X", "x.More")
+    ]
+    assert _said(check) == [_said(reply)[0].replace("Connected", "Can be connected")]
+    assert file.read_text(encoding="utf-8") == text + "    connect(x.More, y.B)\n"
+    assert _edges(file) == 1
+
+
+@pytest.mark.parametrize("beside", ["x, z = both()", "x = Computed()"])
+def test_a_word_one_class_lacks_and_another_may_have_is_not_refused(
+    file: Path, beside: str
+) -> None:
+    text = HEAD + f"    if YES:\n        x = Make()\n    else:\n        {beside}\n"
+    file.write_text(text, encoding="utf-8")
+    ends = {**PORTS["port"], "from_port": {"type": "actor", "actor": "x", "port": "More"}}
+    reply = _ask(file, "connect", **ends)
+    assert reply.status == "ok", reply.message
+    (said,) = _said(reply)
+    assert said.startswith("Connected, but wfpy cannot read ") and "says 'x.More'" in said
+
+
+CONTROLS = {
+    "createIf": {"name": "c", "condition_expr": "x.X"},
+    "createLoop": {"name": "c", "iterable_expr": "x.X"},
+    "wrapInIf": {"node_names": ["y"], "condition_expr": "x.X"},
+    "wrapInLoop": {"node_names": ["y"], "iterable_expr": "x.X"},
+}
+
+
+@pytest.mark.parametrize("op", CONTROLS)
+def test_a_construct_of_a_port_that_is_not_read_is_said(file: Path, op: str) -> None:
+    text = HEAD.replace("import copy\n", "import copy\n\nimport wfpy\n")
+    text += NOT_READ["helper-of-two"][0]
+    file.write_text(text, encoding="utf-8")
+    reply = _ask(file, op, **CONTROLS[op])
+    did = "Added" if op.startswith("create") else "Wrapped"
+    line = len(text.splitlines())
+    assert reply.status == "ok", reply.message
+    assert _said(reply) == [f"{did}, but wfpy cannot read how 'x' is made (line {line}). " + USE]
+    assert "(x.X)\n" in file.read_text(encoding="utf-8")
 
 
 def test_a_node_that_is_drawn_is_not_doubted(file: Path) -> None:

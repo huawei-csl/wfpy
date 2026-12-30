@@ -1501,9 +1501,11 @@ and Claude Code a turn as well.
   - A node made in an `if`, a loop, a `try` or a `match`, by `x := Make()`, by
     another name of it or by a helper has its port written by the attribute too:
     the class is read from the lines that make the node. Where they do not say
-    it, as in `x, y = pair()`, the port is written with the word given, as
-    before, and the reply warns of it and says what to write (`port_not_read`
-    in `diagnostic.warnings`).
+    it, as in `x, y = pair()`, where the class may have more ports than its source
+    shows, or where two classes write the port with different words, it is written
+    with the word given, as before, and the reply warns of it and says what to
+    write (`port_not_read` in `diagnostic.warnings`). So does that of a new `if_`
+    or `loop`.
   - `checkConnection` answers what `connect` would do. Given `from_expr` and
     `to_expr` it answered ok to anything. A nested workflow's input is refused
     as a source, and its output as a target; both were written, and such a

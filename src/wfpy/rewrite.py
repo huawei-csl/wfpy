@@ -2700,6 +2700,24 @@ class _Use:
     ordinal: int | None = None
 
 
+@dataclasses.dataclass(frozen=True)
+class _Makings:
+    """How a workflow writes a port of a node made in a block, by the lines
+    that make the node (`RewriteEngine._words_by_makings`)."""
+
+    #: The attributes of the port where every line tells them.
+    words: list[str] = dataclasses.field(default_factory=list)
+    #: The lines whose type is not read.
+    unmade: list[cst.CSTNode] = dataclasses.field(default_factory=list)
+    #: The types whose ports are not all read, each with a line that makes one.
+    unread: dict[str, cst.CSTNode] = dataclasses.field(default_factory=dict)
+    #: The types that write the port otherwise than one another: the
+    #: attribute, and a line that makes one.
+    told: dict[str, tuple[str, cst.CSTNode]] = dataclasses.field(default_factory=dict)
+    #: No line is found that makes the node.
+    nowhere: bool = False
+
+
 def _comment_run(lines: Sequence[cst.EmptyLine]) -> list[cst.EmptyLine]:
     """The comment lines at the end of `lines`, with no blank line among
     them: the comment directly above what follows. A comment further up,
@@ -5111,7 +5129,7 @@ class RewriteEngine:
         of `node` (`port_as_written`), the attribute that declares it first;
         none when `node` is no node of `fn` the drawing reads, nor one whose
         class the lines that make it say (`_words_by_makings`)."""
-        if words := self._words_by_makings(fn, node, given, side, shown)[0]:
+        if words := self._words_by_makings(fn, node, given, side, shown).words:
             return [f"{node}.{word}" for word in words]
         nodes, edges = self._static_items(fn)
         found: list[list[str]] = []
@@ -5222,16 +5240,17 @@ class RewriteEngine:
 
     def _words_by_makings(
         self, fn: cst.FunctionDef, node: str, given: str, side: str, shown: bool
-    ) -> tuple[list[str], list[cst.CSTNode]]:
+    ) -> _Makings:
         """For a `node` the drawing does not have, since a block it does not
         read binds the name, the attributes that hold the port `given` in
         every type the lines that make it say (`_makings_of`). Where one of
-        them does not say its type, or two write the port otherwise, none and
-        those lines: the port is then written as it is given, which is right
-        where it has no `name=`. What a connection of the workflow writes is
-        no guess."""
+        them does not say its type, or a type its every port, or two write
+        the port otherwise, none and those lines: the port is then written as
+        it is given, which is right where it has no `name=`. What a connection
+        of the workflow writes is no guess. Refused where every type that
+        makes the node is read whole and has no such port."""
         if any(drawn.get("id") == node for drawn in self._static_items(fn)[0]):
-            return [], []
+            return _Makings()
         makings = self._makings_of(fn, node)
         written = {
             end[1]
@@ -5240,59 +5259,103 @@ class RewriteEngine:
             for end in (_port_of(arg.value) for arg in call.args)
             if end is not None and isinstance(end[0], cst.Name) and end[0].value == node
         }
-        held: list[list[str]] = []
-        unread = [at for ref, at in makings if ref is None]
+        held: dict[str, list[str]] = {}
+        lines = {ref: next(at for made, at in makings if made == ref) for ref, _at in makings}
+        unread: dict[str, cst.CSTNode] = {}
         without: list[RewriteError] = []
         for ref in dict.fromkeys(ref for ref, _at in makings if ref is not None):
             try:
-                held.append(self._attributes_of_port(ref, node, given, side, shown, written))
+                held[ref] = self._attributes_of_port(ref, node, given, side, shown, written)
             except RewriteError as refused:
                 code = (refused.diagnostic or {}).get("code")
                 if code == "port_not_read":
-                    unread += [at for made, at in makings if made == ref]
+                    unread[ref] = lines[ref]
                 elif code == "port_not_found":
                     without.append(refused)  # not the class of the node that has it
                 else:
                     raise
-        if without and not held and not unread:
+        unmade = [at for ref, at in makings if ref is None]
+        if without and not (held or unread or unmade):
             raise without[0]
-        common = [word for word in held[0] if all(word in one for one in held)] if held else []
-        if common and not unread:
-            return common, []
+        first, *others = held.values() if held else [[]]
+        common = [word for word in first if all(word in one for one in others)]
+        if common and not (unread or unmade):
+            return _Makings(common)
         if given in written:
-            return [], []
-        return [], unread or [at for _made, at in makings]
+            return _Makings()
+        told = {} if unread or unmade else {ref: (words[0], lines[ref]) for ref, words in held.items()}
+        return _Makings([], unmade, unread, told, not makings)
 
     def _port_not_read(
-        self, workflow: str | None, given: str, side: str, written: str
+        self, workflow: str | None, given: str, side: str, written: str, shown: bool, did: str
     ) -> dict[str, Any] | None:
-        """The warning of the end `given` of a new connection, a port as a
-        diagram shows it, that the line writes it as `written` though the
-        class of its node is not read (`_words_by_makings`); None where it is."""
+        """The warning of the port `given` of a new line, that it is written
+        as `written` though the class of its node is not read, or two makings
+        of the node write it otherwise (`_words_by_makings`); None where the
+        line is right. A port not `shown` is the caller's own Python: it is
+        said for a class that is found and has no such port as far as the
+        source tells."""
         fn, _body = self._get_workflow_body(workflow)
         node, port = _node_and_port(given)
-        _words, unread = self._words_by_makings(fn, node, port, side, True)
-        if not unread:
+        read = self._words_by_makings(fn, node, port, side, shown)
+        line_says = (
+            f"The line says '{written}'. If the class writes that port with another word, "
+            "the line fails or connects another port: use that word."
+        )
+        if read.told:
+            words = [
+                f"'{node}.{word}' for {ref} ({self._at_lines([at])})"
+                for ref, (word, at) in read.told.items()
+            ]
+            places = [at for _word, at in read.told.values()]
+            apart = len({self._line_of(at) for at in places}) == len(places)
+            message = (
+                f"but '{port}' is {', '.join(words[:-1])} and {words[-1]}, and the line says "
+                f"'{written}'. "
+                + ("" if apart else "Make each node on a line of its own. ")
+                + "Put one connection below each of those lines instead, with its own word."
+            )
+        elif shown and (read.unmade or read.nowhere):
+            places = [*read.unmade, *read.unread.values()]
+            at = f" ({self._at_lines(places)})" if places else ""
+            message = f"but wfpy cannot read how '{node}' is made{at}. {line_says}"
+        elif read.unread:
+            places = list(read.unread.values())
+            classes = " and ".join(f"'{ref}'" for ref in read.unread)
+            message = (
+                f"but wfpy cannot read every port of '{node}', made by {classes} "
+                f"({self._at_lines(places)}). {line_says}"
+            )
+        else:
             return None
-        lines = sorted({line for at in unread if (line := self._line_of(at))})
-        *others, last = [str(line) for line in lines] or [""]
-        where = f"lines {', '.join(others)} and {last}" if others else f"line {last}"
+        line = min((found for at in places if (found := self._line_of(at))), default=None)
         return {
             "code": "port_not_read",
-            "message": (
-                f"{self._said('Connected')}, but wfpy cannot read how '{node}' is made"
-                f"{f' ({where})' if last else ''}. The line says '{written}'. If the class writes "
-                "that port with another word, the line fails: use that word."
-            ),
+            "message": f"{self._said(did)}, {message}",
             "name": node,
-            **({"line": lines[0]} if lines else {}),
+            **({"line": line} if line else {}),
         }
+
+    def _out_of(self, expr: str, workflow: str | None, did: str) -> str:
+        """`expr`, what a new `if_`, `loop` or wrap reads, as the source writes
+        it where it is a port (`port_as_written`), warned of where that is not
+        read (`_port_not_read`): an editor gives it as an expression alone."""
+        written = self.port_as_written(expr, "out", workflow)
+        said = self._port_not_read(workflow, expr, "out", written, True, did)
+        self.warnings.extend([said] if said is not None else [])
+        return written
+
+    def _at_lines(self, places: list[cst.CSTNode]) -> str:
+        """`line 3`, or `lines 3, 5 and 8`."""
+        lines = [str(line) for line in sorted({self._line_of(at) or 0 for at in places})]
+        return f"lines {', '.join(lines[:-1])} and {lines[-1]}" if lines[1:] else f"line {lines[0]}"
 
     def _attributes_of_port(
         self, ref: str, node: str, given: str, side: str, shown: bool, written: set[str]
     ) -> list[str]:
         """The attributes that hold the port `given` of `node`, a node of
         `ref`; `written` are those the workflow's connections write."""
+        from wfpy._action_keys import told_whole
         from wfpy._project_index import declared_as, declared_ports, reads_every_port
 
         index = self._project()
@@ -5345,11 +5408,12 @@ class RewriteEngine:
         if not (shown or given.isidentifier()):
             return [given]  # an expression that is no port
         if ref and reads_every_port(index, self.file_path, ref):
-            raise RewriteError(
-                message=f"'{ref}' has no port '{given}'",
-                diagnostic={"code": "port_not_found", "entityType": ref, "port": given},
-            )
-        if not shown:
+            if found_as is not None and told_whole(index, found_as[1]):
+                raise RewriteError(
+                    message=f"'{ref}' has no port '{given}'",
+                    diagnostic={"code": "port_not_found", "entityType": ref, "port": given},
+                )
+        elif not shown:
             return [given]  # Python as the caller writes it, an id's attribute included
         raise RewriteError(
             message=(
@@ -7802,8 +7866,8 @@ class RewriteEngine:
         from_expr = self.port_as_written(source, "out", workflow, shown=from_by_port)
         to_expr = self.port_as_written(target, "in", workflow, shown=to_by_port)
         not_read = [
-            self._port_not_read(workflow, source, "out", from_expr) if from_by_port else None,
-            self._port_not_read(workflow, target, "in", to_expr) if to_by_port else None,
+            self._port_not_read(workflow, source, "out", from_expr, from_by_port, "Connected"),
+            self._port_not_read(workflow, target, "in", to_expr, to_by_port, "Connected"),
         ]
         joined_at = self.connection_written(fn, target_block, from_expr, to_expr)
         if joined_at is not None:
@@ -11670,7 +11734,7 @@ class RewriteEngine:
         scope_branch: str | None = None,
     ) -> None:
         self._ensure_identifier(name)
-        condition_expr = self.port_as_written(condition_expr, "out", workflow)
+        condition_expr = self._out_of(condition_expr, workflow, "Added")
         fn, body = self._get_workflow_body(workflow)
         target_block = self._find_scope_block(body, scope_control, scope_branch)
         target_body = list(target_block.body)
@@ -11718,7 +11782,7 @@ class RewriteEngine:
         scope_branch: str | None = None,
     ) -> None:
         self._ensure_identifier(name)
-        iterable_expr = self.port_as_written(iterable_expr, "out", workflow)
+        iterable_expr = self._out_of(iterable_expr, workflow, "Added")
         fn, body = self._get_workflow_body(workflow)
         target_block = self._find_scope_block(body, scope_control, scope_branch)
         target_body = list(target_block.body)
@@ -11827,7 +11891,7 @@ class RewriteEngine:
     def _wrap_in_control(self, kind: str, workflow: str | None, node_names: list[str], expr: str) -> None:
         if not node_names:
             raise RewriteError(message="node_names is required")
-        expr = self.port_as_written(expr, "out", workflow)
+        expr = self._out_of(expr, workflow, "Wrapped")
         fn, body = self._get_workflow_body(workflow)
         for name in node_names:
             self._refuse_no_node(fn, str(name), workflow)
