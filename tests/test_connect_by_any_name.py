@@ -72,6 +72,14 @@ def wrapped(x, y):
 
 def wire(x, y):
     connect(x.Out, y.In)
+
+
+def staged(k):
+    @wfpy.workflow(inputs={"X": str}, outputs={"Z": str})
+    def stage():
+        connect("X", "Z")
+
+    return stage
 """
 
 LINK = "from wfpy import connect as link\n"
@@ -130,10 +138,44 @@ IN_THE_BODY: dict[str, Form] = {
     ),
 }
 
+#: The word has another meaning where no line of the body reads it, or no value.
+ELSEWHERE: dict[str, Form] = {
+    "a-lambda-s-parameter": ("", "k = lambda connect: connect\n    connect(a.Out, b.In)"),
+    "a-comprehension-s-name": ("", "k = [connect for connect in ()]\n    connect(a.Out, b.In)"),
+    "an-inner-function-s-parameter": (
+        "",
+        "def k(connect):\n        return connect\n    connect(a.Out, b.In)",
+    ),
+    "an-inner-function-s-local": (
+        "",
+        "def k():\n        connect = 1\n        return connect\n    connect(a.Out, b.In)",
+    ),
+    "a-method": (
+        "",
+        "class K:\n        def connect(self):\n            pass\n    connect(a.Out, b.In)",
+    ),
+    "a-class-s-value": ("", "class K:\n        connect = 1\n    connect(a.Out, b.In)"),
+    "none-where-wfpy-is-not-there": (
+        "try:\n    from wfpy import connect\nexcept ImportError:\n    connect = None\n",
+        "connect(a.Out, b.In)",
+    ),
+    "none-in-the-body": (
+        "",
+        "try:\n        from wfpy import connect as link\n    except ImportError:\n"
+        "        link = None\n    link(a.Out, b.In)",
+    ),
+    "a-method-of-the-workflow-s-name": (
+        "class K:\n    def flow(self, connect):\n        return connect\n",
+        "connect(a.Out, b.In)",
+    ),
+    "an-alias-that-is-none-first": (f"link: object = None\n{LINK}", "link(a.Out, b.In)"),
+}
+
 #: The other forms that are drawn, some of them of two connections.
 DRAWN: dict[str, Form] = {
     **BY_NAME,
     **IN_THE_BODY,
+    **ELSEWHERE,
     "one-of-a-tuple": ("", "k, m = 1, connect(a.Out, b.In)"),
     "two-of-a-tuple": ("", "connect(a.Out, b.In), wfpy.connect(b.Out, c.In)"),
     "two-returned": ("", "return connect(a.Out, b.In), connect(b.Out, c.In)"),
@@ -234,7 +276,7 @@ SAID: dict[str, tuple[str, str, str]] = {
         BLOCK,
     ),
     "a-try-s-import": (
-        f"try:\n    {LINK}except ImportError:\n    link = None\n",
+        f"try:\n    {LINK}except ImportError:\n    def link(x, y):\n        connect(x, y)\n",
         "link(a.Out, b.In)",
         BLOCK,
     ),
@@ -253,6 +295,88 @@ SAID: dict[str, tuple[str, str, str]] = {
         "def pick(x):\n    o = 1\n    return if_(x)\n",
         "o = a.Out\n    i = pick(o)",
         END,
+    ),
+}
+
+STAGE = """@workflow(inputs={"X": str}, outputs={"Z": str})
+    def stage():
+        u = Up()
+        connect("X", u.In)
+        connect(u.Out, "Z")
+"""
+FACTORY = f"def staged(k):\n    {STAGE}    return stage\n"
+OF_A_FACTORY = "s = staged(3)()\n    connect(a.Out, s.X)\n    connect(s.Z, b.In)"
+
+#: What makes the type of a node, a workflow with connections of its own: the
+#: drawing lacks none.
+FACTORIES: dict[str, Form] = {
+    "a-workflow": (FACTORY, OF_A_FACTORY),
+    "another-file-s": ("from joins import staged\n", OF_A_FACTORY),
+    "another-file-s-module": ("import joins\n", OF_A_FACTORY.replace("staged", "joins.staged")),
+    "by-another-name-of-workflow": (
+        "from wfpy import workflow as wf\n" + FACTORY.replace("@workflow", "@wf"),
+        OF_A_FACTORY,
+    ),
+    "a-helper-that-makes-the-node": (
+        FACTORY + "def made(k):\n    return staged(k)()\n",
+        OF_A_FACTORY.replace("staged(3)()", "made(3)"),
+    ),
+    "a-workflow-made-by-a-call": (
+        FACTORY.replace(STAGE, STAGE.partition("\n")[2].strip(" ")).replace(
+            "return stage", 'return workflow(inputs={"X": str}, outputs={"Z": str})(stage)'
+        ),
+        OF_A_FACTORY,
+    ),
+    "a-function-of-the-factory-s": (
+        "def staged(k):\n    def wire(x, y):\n        connect(x, y)\n\n    "
+        + STAGE.replace("connect(", "wire(")
+        + "    return stage\n",
+        OF_A_FACTORY,
+    ),
+    "a-factory-in-a-factory": (
+        "def staged(k):\n    def inner():\n        "
+        + STAGE.replace("\n    ", "\n        ")
+        + "        return stage\n\n    return inner()\n",
+        OF_A_FACTORY,
+    ),
+    "a-task-s-own-connect": (
+        "def staged(k):\n    @task\n    class Dial(Up):\n        def dial(self):\n"
+        "            connect(1, 2)\n\n    return Dial\n",
+        "s = staged(3)()\n    connect(a.Out, s.In)\n    connect(s.Out, b.In)",
+    ),
+}
+
+#: What makes a node's type, or a function, and connects `a` to `b` itself.
+CONNECTING: dict[str, Form] = {
+    "beside-the-type": (
+        FACTORY.replace("(k)", "(x, y)").replace(
+            "    return", "    connect(x.Out, y.In)\n    return"
+        ),
+        "s = staged(a, b)()",
+    ),
+    "by-a-function-in-it": (
+        "def staged(x, y):\n    def join():\n        connect(x.Out, y.In)\n\n"
+        f"    join()\n    {STAGE}    return stage\n",
+        "s = staged(a, b)()",
+    ),
+    "by-a-function-of-a-function-in-it": (
+        "def staged(x, y):\n    def join():\n        connect(x.Out, y.In)\n\n"
+        "    def both():\n        join()\n\n    both()\n    return Up\n",
+        "s = staged(a, b)()",
+    ),
+    "by-a-function-its-decorator-calls": (
+        "def now(f):\n    return f()\ndef staged(x, y):\n    @now\n    def join():\n"
+        "        connect(x.Out, y.In)\n\n    return Up\n",
+        "s = staged(a, b)()",
+    ),
+    "by-a-function-it-returns": (
+        "def staged():\n    def join(x, y):\n        connect(x.Out, y.In)\n\n    return join\n",
+        "staged()(a, b)",
+    ),
+    "by-a-class-in-it": (
+        "def staged(x, y):\n    class Join:\n        def __init__(self):\n"
+        f"            connect(x.Out, y.In)\n\n    Join()\n    {STAGE}    return stage\n",
+        "s = staged(a, b)()",
     ),
 }
 
@@ -377,6 +501,31 @@ def test_a_connection_only_a_run_can_say_is_said(tmp_path: Path, form: str) -> N
     assert not graph.get("partial")
 
 
+@pytest.mark.parametrize("form", FACTORIES)
+def test_a_node_s_type_made_by_a_call_is_no_connection(tmp_path: Path, form: str) -> None:
+    path = _file(tmp_path, *FACTORIES[form])
+    made = _run(path)
+    assert len(made) == 2
+    graph, document = _sidecar(path), _document(path)
+    assert (_edges(graph), _edges(document)) == (made, made)
+    said = [*graph.get("errors", []), *document["errors"]]
+    assert [error["message"] for error in said if error.get("code") == BLOCK] == []
+    [stage] = [node for node in graph["nodes"] if node["id"] == "s"]
+    # Its type is one the drawing knows.
+    assert "diagnostics" not in (stage.get("metadata") or {})
+
+
+@pytest.mark.parametrize("form", CONNECTING)
+def test_what_makes_a_type_and_connects_is_said(tmp_path: Path, form: str) -> None:
+    path = _file(tmp_path, *CONNECTING[form])
+    assert _run(path) == ["a.Out -> b.In"]
+    for graph in (_sidecar(path), _document(path)):
+        assert _edges(graph) == []
+        assert "connections" in " ".join(
+            e["message"] for e in graph["errors"] if e.get("code") == BLOCK
+        )
+
+
 @pytest.mark.parametrize("form", NOT_WFPYS)
 def test_a_connect_of_somebody_else_s_is_no_connection(tmp_path: Path, form: str) -> None:
     path = _file(tmp_path, *NOT_WFPYS[form])
@@ -394,6 +543,12 @@ def test_a_connect_of_somebody_else_s_is_no_connection(tmp_path: Path, form: str
             "link(a.Out, b.In)",
         ),
         ("", "link = connect\n    link = print\n    link(a.Out, b.In)"),
+        (
+            "",
+            "link = connect\n    def k():\n        nonlocal link\n        link = print\n"
+            "    k()\n    link(a.Out, b.In)",
+        ),
+        ("", "link = connect\n    [link := print for _ in (1,)]\n    link(a.Out, b.In)"),
     ],
 )
 def test_a_name_that_is_given_another_value_too_is_not_drawn(
@@ -428,6 +583,24 @@ def test_no_rule_is_held_where_the_file_may_replace_connect(
     path = _file(tmp_path, above, "wfpy.connect(b.In, a.Out)")
     assert _run(path) == []
     assert not [e for e in _sidecar(path).get("errors") or [] if e["severity"] == "error"]
+
+
+@pytest.mark.parametrize(
+    ("above", "lines"),
+    [(LINK + "link = None\n", "link(a.Out, to=b.In)"), ("", f"{LINK}    link = None\n    link(a)")],
+)
+def test_a_name_that_is_none_is_no_wrong_call(tmp_path: Path, above: str, lines: str) -> None:
+    """The run's words are of None, which it cannot call."""
+    path = _file(tmp_path, above, lines)
+    with pytest.raises(TypeError, match="not callable"):
+        _run(path)
+    assert "wrong_arguments" not in [code for code, _line in _said(_sidecar(path))]
+
+
+def test_a_name_that_is_only_none_is_no_connect(tmp_path: Path) -> None:
+    path = _file(tmp_path, "connect = None\n", "connect(a.Out, b.In)")
+    path.write_text(path.read_text(encoding="utf-8").replace("action, connect, if_", "action, if_"))
+    assert _edges(_sidecar(path)) == []
 
 
 def test_a_name_bound_below_the_line_is_no_wrong_call(tmp_path: Path) -> None:
@@ -509,7 +682,7 @@ def test_the_plainest_drawing_reads_a_connection_by_whatever_name(
 # ── The edits ─────────────────────────────────────────────────────────
 
 JOINED = {"from_expr": "a.Out", "to_expr": "b.In"}
-EDITED = {**BY_NAME, **IN_THE_BODY}
+EDITED = {**BY_NAME, **IN_THE_BODY, **ELSEWHERE}
 
 
 @pytest.mark.parametrize("form", EDITED)
@@ -574,6 +747,19 @@ def test_a_deleted_connection_leaves_the_rest_of_its_line(tmp_path: Path, lines:
     assert _ask(path, "deleteEdge", **JOINED).status == "ok"
     assert _body(path) == f"    {LEFT[lines]}\n"
     assert _run(path) == [edge for edge in made if edge != "a.Out -> b.In"]
+
+
+def test_a_workflow_in_a_factory_is_not_read_as_another_function_of_its_name(
+    tmp_path: Path,
+) -> None:
+    """The other's parameter is the word `connect`."""
+    path = _file(tmp_path, "", "connect(a.Out, b.In)")
+    head, flow = path.read_text(encoding="utf-8").split("@workflow")
+    other = "class K:\n    def flow(self, connect):\n        return connect\n\n\n"
+    inside = f"    @workflow{flow}\nreturn flow".replace("\n", "\n    ")
+    path.write_text(f"{head}{other}def make():\n{inside}\n", encoding="utf-8")
+    assert _ask(path, "deleteEdge", **JOINED).status == "ok"
+    assert "connect(a.Out" not in path.read_text(encoding="utf-8")
 
 
 def test_a_return_above_other_lines_stays_one(tmp_path: Path) -> None:

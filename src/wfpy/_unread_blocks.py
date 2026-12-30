@@ -71,6 +71,8 @@ _UNKNOWN = "unknown"
 _NODE_DECORATORS = frozenset(
     {"task", "agent", "tool", "viewer", "streamblocks", "workflow", "source", "context"}
 )
+# What may be a node's type, under one of them.
+_DEFINITIONS = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
 # wfpy's own modules whose classes are node types (an agent's templates).
 _WFPY_NODE_MODULES = ("wfpy.templates",)
 _WFPY_DIR = Path(__file__).resolve().parent
@@ -195,13 +197,10 @@ class Reader:
         text = callee if isinstance(callee, str) else _cst_dotted(callee)
         return text is not None and self._names_of(self.file).is_connect(text, line)
 
-    def line_of(self, function: str) -> int:
-        """The line of the first function of the file called `function`."""
-        tree = self.index.tree(self.file)
-        for part in ast.walk(tree) if tree is not None else ():
-            if isinstance(part, (ast.FunctionDef, ast.AsyncFunctionDef)) and part.name == function:
-                return part.lineno
-        return 0
+    def line_of(self, function: str) -> int | None:
+        """The line of the one function of the file called `function`."""
+        found = [f for f in self._names_of(self.file).functions() if f.name == function]
+        return found[0].lineno if len(found) == 1 else None
 
     def _names_of(self, file: Path) -> ConnectNames:
         if file not in self._names:
@@ -663,12 +662,50 @@ class Reader:
         writes: set[str] = set()
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             # A helper or a factory: what it writes itself.
-            for inner in ast.walk(node):
-                if isinstance(inner, ast.Call):
-                    dotted = _ast_dotted(inner.func)
+            for part in self._run_by_a_call(file, node):
+                if part is not node and isinstance(part, _DEFINITIONS):
+                    writes.add("nodes")  # a type it makes, for its caller to call
+                elif isinstance(part, ast.Call):
+                    dotted = _ast_dotted(part.func)
                     if dotted is not None:
-                        writes |= self._writes(file, dotted, seen, line=inner.lineno)
+                        writes |= self._writes(file, dotted, seen, line=part.lineno)
         return frozenset(writes)
+
+    def _run_by_a_call(self, file: Path, function: ast.stmt) -> Iterator[ast.AST]:
+        """The parts of ``function`` that a call of it may run: its own, and
+        those of a function or a class in it that they name. A node's type in
+        it (`@workflow def stage(): ...`, `workflow()(stage)`) is given
+        without its parts: its connections are of a graph of its own."""
+        inside: dict[str, list[ast.stmt]] = {}
+        read: set[str] = set()
+        todo: list[ast.AST] = [function]
+        while todo:
+            part = todo.pop()
+            if part is not function and isinstance(part, _DEFINITIONS):
+                todo.extend(part.decorator_list)
+                if any(self._node_decorator(file, d) for d in part.decorator_list):
+                    yield part
+                    continue
+                inside.setdefault(part.name, []).append(part)
+                if part.decorator_list:  # which may call it
+                    read.add(part.name)
+            else:
+                yield part
+                given = list(ast.iter_child_nodes(part))
+                if isinstance(part, ast.Call) and self._node_decorator(file, part.func):
+                    types = {arg.id for arg in part.args if isinstance(arg, ast.Name)}
+                    made = [d for name in types for d in inside.pop(name, [])]
+                    yield from made
+                    given = [part.func, *part.keywords] if made else given
+                elif isinstance(part, ast.Name):
+                    read.add(part.id)
+                todo.extend(reversed(given))
+            if not todo:
+                named = [d for name in read & inside.keys() for d in inside.pop(name)]
+                todo.extend(child for d in named for child in ast.iter_child_nodes(d))
+                # The methods of a class: its value may call any.
+                bodies = [d.body for d in named if isinstance(d, ast.ClassDef)]
+                read |= {d.name for body in bodies for d in body if isinstance(d, _DEFINITIONS)}
 
 
 def _first_place(function: ast.AST, name: str) -> tuple[int, int]:
