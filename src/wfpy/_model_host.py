@@ -4718,7 +4718,7 @@ def _listed_request(
     """What a load or a pull asks of the download process for the files an
     engine lists: the list, and the variable of the token with the one server
     the engine's data file says it is for. wfpy sends no variable where the
-    rule on tokens does not let it go there (``_generation_runtime.token_fault``)."""
+    rule on tokens does not let it go there (``_secret_pairs``)."""
     asked = {key: request.get(key) for key in ("name", "model", "tokenEnv", "tokenOrigin")}
     return {**asked, "engine": engine, "files": files}
 
@@ -4950,8 +4950,9 @@ def _driver() -> Any:
     """The driver of diffusers, loaded by its path the first time this
     process asks for it: a model's process that runs it, a download from the
     hub, the host for a check that the notes in the cache answer, and wfpy
-    for those notes and a folder's configs. Nothing else does, and nothing
-    of another engine's model. It reads this file's names from ``_host``,
+    for those notes, for a folder's configs, and for whether the cache has
+    anything of a model whose token is held back. Nothing else does, and
+    nothing of another engine's model. It reads this file's names from ``_host``,
     this module itself. A driver that does not load is a `HostError`
     (`_own_file`), in a host's process the answer of its request. A file that
     ``WFPY_DRIVER_TRACE`` names gets a line for each load: its process and
