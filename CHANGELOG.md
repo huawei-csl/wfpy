@@ -1523,7 +1523,10 @@ and Claude Code a turn as well.
   deleted. Installed packages are imported compiled as before. It costs the
   compiling at each start, about 0.3 s for 150 files of 100 lines, and a
   `SyntaxWarning` in a module is shown at each run, not at the first alone. A
-  program that calls `run()` imports its modules itself, as Python does.
+  library kept in the project outside a `.venv` is compiled each time too,
+  unless its folder is named `site-packages`. A program that calls `run()`
+  imports its modules itself, as Python does, and so does a Python that a
+  task or a tool starts, a pool of processes too: it is another program.
 - A workflow with an input and an output of one name (an image in, an image
   out), used as a node of another workflow, left the IDE's diagram blank. The
   exported graph gave the two ports one `id`, and an editor refuses such a
