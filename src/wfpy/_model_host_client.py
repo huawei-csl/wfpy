@@ -1478,7 +1478,7 @@ def _callers(skip: int, depth: int) -> list[str]:
 #: are one; and in each item of a list of the host's. Each in its own place and
 #: no other: an engine may give a fact any name.
 _NAMES = frozenset("agent event id keep key kind partials port".split())
-_PATHS = frozenset("cache file folder notesIn path restsOn".split())
+_PATHS = frozenset("cache file folder notesIn path restsOn scratch".split())
 _ITEMS = {"models": {"key"}, "outputs": {"port", "path"}, "refusals": {"agent", "kind"}}
 
 

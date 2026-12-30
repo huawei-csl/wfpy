@@ -619,6 +619,22 @@ def test_an_unfinished_file_that_wfpy_cannot_remove_is_said_once(
         locked.chmod(0o700)
 
 
+@_LINUX
+def test_a_secret_in_the_name_of_the_temporary_folder_leaves_nothing_there(
+    paint: Paint, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A host killed outright removes nothing. wfpy does, by the folder the
+    host said it works in, which is a path and no text."""
+    monkeypatch.setenv("SESSION_KEY", paint.base.name)
+    paint.does(fetch=_HELD)
+    with _holding(paint, "models", "pull", "oil") as (proc, host, _):
+        assert len(paint.scratch()) == 1
+        os.kill(host, signal.SIGKILL)
+        _, err = proc.communicate(timeout=60)
+        assert proc.returncode == 1 and err.startswith("Error: model host 'default'"), err
+    assert not paint.scratch()
+
+
 #: Two files that a library in C writes, which no audit of Python's sees, one
 #: with a line break in its name: closed, or open until its process ends.
 _IN_C = r"""import ctypes
