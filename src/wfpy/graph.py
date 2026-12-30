@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -84,12 +84,21 @@ def _definition_location(definition: Any) -> dict[str, Any]:
     return {"file": file, "line": start}
 
 
+def in_two_branches(one: Sequence[str], other: Sequence[str]) -> bool:
+    """Whether two nodes are in the two branches of one ``if_``, of which a run
+    takes one: ``one`` and ``other`` are the blocks each is in, the outermost
+    first, each the construct's name and its branch (``i:then``)."""
+    parted = next(((a, b) for a, b in zip(one, other) if a != b), None)
+    return parted is not None and len({block.rpartition(":")[0] for block in parted}) == 1
+
+
 def second_producer_refusal(
     port: str,
     first: str,
     second: str,
     into: str,
     *,
+    branches: bool = False,
     lines: Iterable[int | None] = (),
     file: str | None = None,
 ) -> str:
@@ -98,7 +107,9 @@ def second_producer_refusal(
     ``first`` the producer connected first and ``second`` the other
     (``a.Out``, or a boundary input as ``"A"``), ``into`` what the port is of:
     ``node``, ``output`` (the workflow's own) or ``control`` (an ``if_``'s
-    ``cond``, a ``loop``'s ``iter``). ``lines`` are those of the two
+    ``cond``, a ``loop``'s ``iter``). ``branches`` is `in_two_branches` of the
+    two producers: only one of them sends, so a node with a port for each would
+    wait for both, and it is not told to be made. ``lines`` are those of the two
     ``connect()`` calls and ``file`` the file they are in, as far as known.
     A run, a drawing and the sidecar's ``connect`` say this one text."""
     known = list(dict.fromkeys(line for line in lines if isinstance(line, int)))
@@ -107,12 +118,14 @@ def second_producer_refusal(
         where = "line " + str(known[0]) if len(known) == 1 else f"lines {known[0]} and {known[1]}"
         where = f" See {where}{f' of {Path(file).name}' if file else ''}."
     merge = "a node that merges them in front of"
+    each = ", with an input port and an action for each branch" if branches else ""
     owner = port.split(".", 1)[0]
-    write = {
-        "node": f"Give {owner} an input port for each, or put {merge} it.",
-        "output": f"Give the workflow an output for each, or put {merge} {port}.",
-        "control": f"Put {merge} {owner}.",
-    }[into]
+    if into == "output":
+        write = f"Give the workflow an output for each, or put {merge} {port}{each}."
+    elif into == "control" or branches:
+        write = f"Put {merge} {owner}{each}."
+    else:
+        write = f"Give {owner} an input port for each, or put {merge} it."
     return (
         f"{second} cannot go into {port}: {first} is already connected to it.{where} "
         f"Only one connection can go into a port. {write}"
@@ -262,11 +275,32 @@ def second_producers(graph: WorkflowGraph) -> list[tuple[Connection, str]]:
             names(earlier.from_port),
             names(conn.from_port),
             into,
+            branches=in_two_branches(
+                _blocks(graph, earlier.from_port), _blocks(graph, conn.from_port)
+            ),
             lines=(before.get("line") if same_file else None, at.get("line")),
             file=at.get("file"),
         )
         found.append((conn, message))
     return found
+
+
+def _blocks(graph: WorkflowGraph, endpoint: Any) -> tuple[str, ...]:
+    """The blocks that the node or the construct of ``endpoint`` is made in, as
+    `in_two_branches` reads them; none for a port of the workflow itself."""
+    scope: str | None = None
+    if isinstance(endpoint, ControlPortInstance):
+        scope = graph.control_nodes[endpoint.control_node_id].parent_scope_id
+    elif not isinstance(endpoint, str):
+        records = graph.actors.values()
+        node = endpoint.actor_instance
+        scope = next((record.scope_id for record in records if record.instance is node), None)
+    blocks: list[str] = []
+    while scope is not None and (held := graph.scopes.get(scope)) is not None:
+        if held.control_node_id is not None:
+            blocks.insert(0, f"{held.control_node_id}:{held.kind}")
+        scope = held.parent_id
+    return tuple(blocks)
 
 
 def refuse_second_producer(graph: WorkflowGraph) -> None:

@@ -1183,8 +1183,8 @@ and Claude Code a turn as well.
     shows what comes on either.
   - Give the workflow an output for each.
   - For the two branches of an `if_` that give one result, add a node that
-    merges them, with a port and an action for each branch. It passes on
-    whichever comes:
+    merges them, with a port and an action for each branch. The message says
+    this alone for two such branches. The node passes on whichever comes:
 
     ```python
     @task

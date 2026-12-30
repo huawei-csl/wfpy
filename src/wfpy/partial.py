@@ -653,11 +653,14 @@ def _apply_node_flags(
                     break
 
 
-def _mark_second_producers(data: dict[str, Any], graph: WorkflowGraph) -> None:
+def _mark_second_producers(
+    data: dict[str, Any], graph: WorkflowGraph, errors: list[PartialError]
+) -> None:
     """Say each connection into a port that has one already
     (`graph.second_producers`) on the node of the port, at the later
-    ``connect()``, and mark its edge: the export of ``graph``, whose edges
-    are its connections one for one."""
+    ``connect()``, mark its edge, and add it to the graph's ``errors``, as the
+    drawings of the source do: the export of ``graph``, whose edges are its
+    connections one for one."""
     exported = data["graph"]
     nodes = {node["id"]: node for node in exported["nodes"]}
     edges = {id(conn): edge for conn, edge in zip(graph.connections, exported["edges"])}
@@ -676,6 +679,7 @@ def _mark_second_producers(data: dict[str, Any], graph: WorkflowGraph) -> None:
             # For the Problems panel, as a failed connect's.
             at = {"file": place["file"], "line": place["line"], "column": 1}
             node.setdefault("location", at)
+        errors.append(PartialError(message, str(place.get("file", "")), place.get("line"), 1))
 
 
 def _finalize_graph(
@@ -688,7 +692,7 @@ def _finalize_graph(
     data = export_graph_json(graph)
     if failed_connects:
         _apply_node_flags(data, failed_connects, errors, file_path)
-    _mark_second_producers(data, graph)
+    _mark_second_producers(data, graph, errors)
     data["partial"] = partial
     data["errors"] = [
         {"message": e.message, "file": e.file, "line": e.line, "column": e.column}

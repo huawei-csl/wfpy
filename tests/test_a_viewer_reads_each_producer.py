@@ -120,6 +120,45 @@ def test_a_firing_takes_what_waits_in_the_order_of_the_connections(tmp_path: Pat
     assert _leftovers(tmp_path / "r") == []
 
 
+def test_a_firing_takes_all_that_waits_on_one_port(tmp_path: Path) -> None:
+    """Three tokens wait on `P`, and one on `Q`, at the viewer's one firing."""
+
+    @task
+    class Three:
+        class Ports:
+            Out = Port[str](direction="out")
+
+        _sent: int = 0
+
+        @action(consumes={}, produces={"Out": 1})
+        @guard(lambda self: self._sent < 3)
+        def send(self) -> str:
+            self._sent += 1
+            return str(self._sent)
+
+    @workflow(outputs={})
+    def flow() -> None:
+        p, q = Three(), Send(turn=0)
+        show = Show()
+        connect(p.Out, show.P)
+        connect(q.Out, show.Q)
+
+    # Put on the queues by hand, so that all wait whatever the scheduler does.
+    from wfpy.runner import _build_workflow_graph, _step_viewer, build_plan
+
+    plan = build_plan(_build_workflow_graph(flow._wfpy_workflow), flow._wfpy_workflow)
+    viewer_node = next(actor for actor in plan.actors if actor.name == "show")
+    [three], [one] = viewer_node.in_queues["P"], viewer_node.in_queues["Q"]
+    for value in "123":
+        three.enqueue(value)
+    one.enqueue("q")
+    assert _step_viewer(viewer_node, plan, verbose=False)
+    assert (three.size(), one.size(), viewer_node.fire_count) == (0, 0, 1)
+    run(flow, out_dir=tmp_path, run_id="r", max_workers=1)
+    assert sorted(name for firing in _shown(tmp_path / "r") for name in firing) == ["p"] * 3 + ["q"]
+    assert _leftovers(tmp_path / "r") == []
+
+
 @pytest.mark.parametrize("workers", [None, 1])
 @pytest.mark.parametrize("order", ["pqr", "rqp", "qp"])
 def test_a_run_again_at_each_step_shows_the_same(
