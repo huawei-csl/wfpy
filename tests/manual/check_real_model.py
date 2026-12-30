@@ -265,13 +265,10 @@ def drift() -> int:
                             )
                         )
     # The two messages of diffusers the host matches, as diffusers writes them.
-    spec = importlib.util.spec_from_file_location("wfpy_model_host", HOST_FILE)
-    assert spec is not None and spec.loader is not None
-    host = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(host)
+    driver = _driver_module()
     sources = {
-        host._NO_SAFETENSORS: "diffusers.pipelines.pipeline_loading_utils",
-        host._REMOTE_CODE: "diffusers.utils.dynamic_modules_utils",
+        driver._NO_SAFETENSORS: "diffusers.pipelines.pipeline_loading_utils",
+        driver._REMOTE_CODE: "diffusers.utils.dynamic_modules_utils",
     }
     # What the stand-in pipelines copy of SDXL's, and the engine's strength
     # check counts on: the steps a strength runs, the refusals, the upcast.
@@ -377,7 +374,7 @@ def drift() -> int:
             "class LocalEntryNotFoundError(FileNotFoundError, EntryNotFoundError):",
             "huggingface_hub.errors",
         ),
-        # A download's progress (``_model_host._Tally``): the hub's bars of a
+        # A download's progress (``driver._Tally``): the hub's bars of a
         # snapshot, a file's own bars, a class not the hub's called with
         # the bar's keywords alone, and each file's bytes fed into the bar
         # of the bytes written.
@@ -396,9 +393,9 @@ def drift() -> int:
         ("cached_folder = snapshot_download(", "diffusers.pipelines.pipeline_utils"),
         # The model's model_index.json is fetched into the cache before the
         # snapshot, so a dry run of the snapshot leaves it there
-        # (``_model_host._dry_look`` asks through a cache of its own).
+        # (``driver._dry_look`` asks through a cache of its own).
         ("config_file = hf_hub_download(", "diffusers.pipelines.pipeline_utils"),
-        # ``wfpy models search`` and ``inspect`` (``_model_host._form_verdict``):
+        # ``wfpy models search`` and ``inspect`` (``driver._form_verdict``):
         # the class each auto pipeline makes is diffusers' own look-up, which
         # the stand-in's ``auto_pipeline`` copies.
         (
@@ -442,7 +439,7 @@ def drift() -> int:
             "huggingface_hub.utils._xet_progress_reporting",
         ),
         # A model's download goes on from the bytes kept
-        # (``_model_host._continued``): the hub's download into the cache
+        # (``driver._continued``): the hub's download into the cache
         # calls ``_download_to_tmp_and_move`` by its module's name, writes a
         # partial file of its own, takes the HTTP route where Xet is
         # disabled, and moves the file by ``_chmod_and_move``; ``http_get``
@@ -456,7 +453,7 @@ def drift() -> int:
         ),
         ("_chmod_and_move(tmp_path, destination_path)", "huggingface_hub.file_download"),
         # ``--discard`` reads a download in flight from the hub's lock of
-        # the file (an ``flock``, ``_model_host._partials_in_flight``).
+        # the file (an ``flock``, ``driver._partials_in_flight``).
         (
             "lock_path = os.path.join(locks_dir, repo_folder_name(repo_id=repo_id, "
             'repo_type=repo_type), f"{etag}.lock")',
@@ -558,7 +555,7 @@ def drift() -> int:
             )
         ),
         # The frame rate each family's own example writes its video at
-        # (_model_host.FAMILY_FPS).
+        # (driver.FAMILY_FPS).
         (
             'export_to_video(video, "output.mp4", fps=8)',
             "diffusers.pipelines.cogvideo.pipeline_cogvideox",
@@ -577,7 +574,7 @@ def drift() -> int:
             "diffusers.pipelines.motif_video.pipeline_motif_video",
         ),
         # Wan's image to video made of a WanPipeline's modules
-        # (_model_host._image_form_refused, the stand-in's
+        # (driver._image_form_refused, the stand-in's
         # WanImageToVideoPipeline): the condition in the first frame's place
         # with expand_timesteps, the latents, the mask and the condition
         # together without, and the image encoder for a transformer with an
@@ -666,11 +663,11 @@ def drift() -> int:
         ),
     ]
     # The parts a table may give a dtype of their own: the lines that cast
-    # to each part's dtype (_model_host.PART_DTYPES), and diffusers' load of
+    # to each part's dtype (driver.PART_DTYPES), and diffusers' load of
     # a dtype by part, float32 for a part a dict without a default leaves out.
     copied += [
         (text, module)
-        for parts in host.PART_DTYPES.values()
+        for parts in driver.PART_DTYPES.values()
         for lines in parts.values()
         for module, text in lines
     ]
@@ -681,9 +678,9 @@ def drift() -> int:
             "diffusers.pipelines.pipeline_utils",
         )
     )
-    # The flow shift each scheduler reads (_model_host.SHIFTS), and the frame
-    # count Wan's calls round (_model_host.ROUNDS_FRAMES).
-    copied += [(text, module) for _, _, (module, text) in host.SHIFTS.values()]
+    # The flow shift each scheduler reads (driver.SHIFTS), and the frame
+    # count Wan's calls round (driver.ROUNDS_FRAMES).
+    copied += [(text, module) for _, _, (module, text) in driver.SHIFTS.values()]
     copied += [
         (
             "num_frames = num_frames // self.vae_scale_factor_temporal * "
@@ -692,22 +689,22 @@ def drift() -> int:
         )
         for module in ("pipeline_wan", "pipeline_wan_i2v")
     ]
-    differences += _shift_defaults_hold(host)
+    differences += _shift_defaults_hold(driver)
     for text, module_name in [*sources.items(), *copied]:
         checked += 1
         if text not in inspect.getsource(importlib.import_module(module_name)):
             differences.append(f"{module_name} no longer says {text!r}")
     checked += 1
-    differences += _wan_defaults_hold(host)
-    differences += _never_given_hold(host)
+    differences += _wan_defaults_hold(driver)
+    differences += _never_given_hold(driver)
     checked += 1
-    differences += _longest_sound_holds(host)
+    differences += _longest_sound_holds(driver)
     checked += 1
-    differences += _unguarded_packages_hold(host)
+    differences += _unguarded_packages_hold(driver)
     checked += 1
-    differences += _sound_pipelines_hold(host)
+    differences += _sound_pipelines_hold(driver)
     checked += 1
-    differences += _component_packages_hold(host)
+    differences += _component_packages_hold(driver)
     checked += 1
     differences += _lazy_import_error_holds()
     checked += 2
@@ -768,14 +765,14 @@ def drift() -> int:
     return len(differences)
 
 
-def _shift_defaults_hold(host: Any) -> list[str]:
-    """Each scheduler of `_model_host.SHIFTS` takes its key, defaulting to
+def _shift_defaults_hold(driver: Any) -> list[str]:
+    """Each scheduler of `driver.SHIFTS` takes its key, defaulting to
     1.0 (what inspect says where a config gives none), and its
     ``use_flow_sigmas`` and ``use_dynamic_shifting``, as the engine reads."""
     import diffusers
 
     said = []
-    for cls, (key, sigmas, _) in host.SHIFTS.items():
+    for cls, (key, sigmas, _) in driver.SHIFTS.items():
         params = inspect.signature(getattr(diffusers, cls).__init__).parameters
         if key not in params or params[key].default != 1.0:
             said.append(f"{cls} no longer takes {key} defaulting to 1.0")
@@ -783,9 +780,9 @@ def _shift_defaults_hold(host: Any) -> list[str]:
             if flag not in params or params[flag].default is not False:
                 said.append(f"{cls} no longer takes {flag} defaulting to False")
     # The branches of `set_timesteps` read before use_flow_sigmas, each of
-    # which then reads no flow_shift (`_model_host.SHIFT_BEFORE`): the flags
+    # which then reads no flow_shift (`driver.SHIFT_BEFORE`): the flags
     # of the chain at the indent of its `elif self.config.use_flow_sigmas:`.
-    for cls, before in host.SHIFT_BEFORE.items():
+    for cls, before in driver.SHIFT_BEFORE.items():
         lines = inspect.getsource(getattr(diffusers, cls).set_timesteps).splitlines()
         branch = re.compile(r"^(\s*)(if|elif) self\.config\.(use_\w+):\s*$")
         found = [(m.group(1), m.group(2), m.group(3)) for m in map(branch.match, lines) if m]
@@ -966,15 +963,15 @@ def _raised_without(fn: Any, given_none: set[str], checks: Any = None) -> list[s
     return found
 
 
-def _never_given(host: Any, cls: Any) -> list[str]:
+def _never_given(driver: Any, cls: Any) -> list[str]:
     """The arguments the call of ``cls`` cannot do without and no agent
     gives: those its signature has no default for, and those it raises
     without (`_raised_without`); less what ``options["extra"]`` can carry,
     but only of a class that takes a ``prompt``, since wfpy's call gives one
     and fails on any other whatever ``extra`` says."""
-    takes = host._call_parameters(cls)
-    given = ("prompt",) if host._makes_sound(cls) else host._GIVEN_ARGUMENTS
-    needs = host._arguments_never_given(cls)
+    takes = driver._call_parameters(cls)
+    given = ("prompt",) if driver._makes_sound(cls) else driver._GIVEN_ARGUMENTS
+    needs = driver._arguments_never_given(cls)
     left_out = {a for a, p in takes.items() if p.default is None and a not in given}
     checks = getattr(cls, "check_inputs", None)
     needs += _raised_without(cls.__call__, left_out, checks)
@@ -984,12 +981,12 @@ def _never_given(host: Any, cls: Any) -> list[str]:
         needs += _raised_without(checks, left_out & set(inspect.signature(checks).parameters))
     return [
         a for a in dict.fromkeys(needs)
-        if "prompt" not in takes or not host._extra_gives(takes[a].annotation)
+        if "prompt" not in takes or not driver._extra_gives(takes[a].annotation)
     ]  # fmt: skip
 
 
-def _never_given_hold(host: Any) -> list[str]:
-    """`_model_host.NEVER_GIVEN` against the library: of each pipeline class
+def _never_given_hold(driver: Any) -> list[str]:
+    """`driver.NEVER_GIVEN` against the library: of each pipeline class
     diffusers exports that the load's rule of its class (`_check_class`)
     would run for some task with that table empty, the arguments its call
     raises without and no agent gives (`_never_given`): what the signature
@@ -998,10 +995,10 @@ def _never_given_hold(host: Any) -> list[str]:
     read."""
     import diffusers
 
-    table = dict(host.NEVER_GIVEN)
+    table = dict(driver.NEVER_GIVEN)
     found: dict[str, tuple[str, ...]] = {}
     said = []
-    host.NEVER_GIVEN.clear()
+    driver.NEVER_GIVEN.clear()
     try:
         for name in sorted(dir(diffusers)):
             if not name.endswith("Pipeline") or name == "DiffusionPipeline":
@@ -1012,28 +1009,28 @@ def _never_given_hold(host: Any) -> list[str]:
                     continue
             except Exception:  # noqa: BLE001 - a dummy of a missing backend
                 continue
-            for task in host._tasks_run(diffusers, {"_class_name": name}):
-                called = host._check_class(diffusers, name, task, "")
-                never = tuple(_never_given(host, called))
+            for task in driver._tasks_run(diffusers, {"_class_name": name}):
+                called = driver._check_class(diffusers, name, task, "")
+                never = tuple(_never_given(driver, called))
                 if never:
                     found[called.__name__] = never
     finally:
-        host.NEVER_GIVEN.update(table)
+        driver.NEVER_GIVEN.update(table)
     for name in sorted(set(found) | set(table)):
         if found.get(name) != table.get(name):
             said.append(
                 f"{name}: the call wfpy makes raises without {found.get(name)}, NEVER_GIVEN "
                 f"says {table.get(name)}"
             )
-    for name in sorted(host.WHAT_IT_DOES):
+    for name in sorted(driver.WHAT_IT_DOES):
         cls = getattr(diffusers, name, None)
-        if cls is None or "prompt" in host._call_parameters(cls):
+        if cls is None or "prompt" in driver._call_parameters(cls):
             said.append(f"{name}: WHAT_IT_DOES holds it, and its call takes a prompt or is gone")
     return said
 
 
-def _unguarded_packages_hold(host: Any) -> list[str]:
-    """`_model_host.CLASS_PACKAGES` against the library: each class of
+def _unguarded_packages_hold(driver: Any) -> list[str]:
+    """`driver.CLASS_PACKAGES` against the library: each class of
     diffusers' pipelines whose module's helpers use a guarded import
     unguarded (`_unguarded_packages`) is an entry with those packages,
     unless `_UNGUARDED_OFF_WFPYS_CALL` says why not, and each entry is such
@@ -1051,14 +1048,14 @@ def _unguarded_packages_hold(host: Any) -> list[str]:
     # class, needs no entry.
     for name in list(library):
         cls = getattr(diffusers, name, None)
-        if cls is not None and host._arguments_never_given(cls):
+        if cls is not None and driver._arguments_never_given(cls):
             library.pop(name)
-    table = {name: {module for module, _ in needs} for name, needs in host.CLASS_PACKAGES.items()}
+    table = {name: {module for module, _ in needs} for name, needs in driver.CLASS_PACKAGES.items()}
     said = []
     # `MADE_AT_THE_LOAD`, whose words say the class a pipeline makes at its
     # start: each package of the second reading, with its class.
     seen = {package: sorted(classes) for package, classes in _STAND_INS_SEEN.items()}
-    named = {package: [cls] for package, cls in host.MADE_AT_THE_LOAD.items()}
+    named = {package: [cls] for package, cls in driver.MADE_AT_THE_LOAD.items()}
     if seen != named:
         said.append(f"diffusers makes {seen} at a pipeline's start, MADE_AT_THE_LOAD says {named}")
     for name in sorted(set(library) | set(table)):
@@ -1070,8 +1067,8 @@ def _unguarded_packages_hold(host: Any) -> list[str]:
     return said
 
 
-def _sound_pipelines_hold(host: Any) -> list[str]:
-    """`_model_host._makes_sound` against the library: each argument of
+def _sound_pipelines_hold(driver: Any) -> list[str]:
+    """`driver._makes_sound` against the library: each argument of
     `_SECONDS_ARGUMENTS` is a length in seconds of a pipeline of diffusers
     whose call takes no frame count, every class of diffusers' text-to-audio
     auto mapping is one, and no class that makes frames is."""
@@ -1080,23 +1077,23 @@ def _sound_pipelines_hold(host: Any) -> list[str]:
 
     said = []
     classes = [getattr(diffusers, n) for n in dir(diffusers) if n.endswith("Pipeline")]
-    for argument in host._SECONDS_ARGUMENTS:
+    for argument in driver._SECONDS_ARGUMENTS:
         if not any(
-            argument in host._call_parameters(c) and not host._makes_frames(c) for c in classes
+            argument in driver._call_parameters(c) and not driver._makes_frames(c) for c in classes
         ):
             said.append(f"no sound pipeline of diffusers takes {argument}")
     for name, cls in auto_pipeline.AUTO_TEXT2AUDIO_PIPELINES_MAPPING.items():
-        if not host._makes_sound(cls):
+        if not driver._makes_sound(cls):
             said.append(f"{cls.__name__} ({name}) is not read as a sound pipeline")
     for cls in classes:
-        if host._makes_frames(cls) and host._makes_sound(cls):
+        if driver._makes_frames(cls) and driver._makes_sound(cls):
             said.append(f"{cls.__name__} makes frames and is read as a sound pipeline")
     # Stable Audio's call: cancelled by its older callback (it has no
     # callback_on_step_end), guided where guidance_scale > 1 with no
     # attribute that says it (`_GUIDED_ABOVE_ONE`), its rate its VAE's.
     from diffusers.pipelines.stable_audio import pipeline_stable_audio as sao
 
-    params = host._call_parameters(diffusers.StableAudioPipeline)
+    params = driver._call_parameters(diffusers.StableAudioPipeline)
     if "callback_on_step_end" in params or not {"callback", "callback_steps"} <= set(params):
         said.append("StableAudioPipeline's call no longer takes callback and callback_steps alone")
     text = inspect.getsource(sao)
@@ -1110,13 +1107,13 @@ def _sound_pipelines_hold(host: Any) -> list[str]:
     ):
         if line not in text:
             said.append(f"pipeline_stable_audio.py no longer says {line!r}")
-    if not any(n.startswith("StableAudio") for n in host._GUIDED_ABOVE_ONE):
+    if not any(n.startswith("StableAudio") for n in driver._GUIDED_ABOVE_ONE):
         said.append("_GUIDED_ABOVE_ONE leaves Stable Audio out")
     return said
 
 
-def _component_packages_hold(host: Any) -> list[str]:
-    """`_model_host.COMPONENT_PACKAGES` against the library: each class of
+def _component_packages_hold(driver: Any) -> list[str]:
+    """`driver.COMPONENT_PACKAGES` against the library: each class of
     ``utils/dummy_torch_and_torchsde_objects.py`` (a stand-in that raises
     without torchsde) is an entry, and each entry is such a class, with
     the words of its error."""
@@ -1128,7 +1125,8 @@ def _component_packages_hold(host: Any) -> list[str]:
         for name, value in vars(dummies).items()
         if isinstance(value, type) and getattr(value, "_backends", None) == ["torch", "torchsde"]
     }
-    table = {n for n, needs in host.COMPONENT_PACKAGES.items() if ("torchsde", "torchsde") in needs}
+    packages = driver.COMPONENT_PACKAGES
+    table = {n for n, needs in packages.items() if ("torchsde", "torchsde") in needs}
     said = []
     if library != table:
         said.append(
@@ -1159,8 +1157,8 @@ def _lazy_import_error_holds() -> list[str]:
     return said
 
 
-def _longest_sound_holds(host: Any) -> list[str]:
-    """`_model_host.longest_sound`: the defaults `SOUND_CONFIG_DEFAULTS`
+def _longest_sound_holds(driver: Any) -> list[str]:
+    """`driver.longest_sound`: the defaults `SOUND_CONFIG_DEFAULTS`
     gives a config that leaves a value out, against the library's
     ``__init__`` of each, the lines of Stable Audio's call and of its VAE
     that compute the longest sound, and the figure on Stable Audio Open's
@@ -1175,11 +1173,11 @@ def _longest_sound_holds(host: Any) -> list[str]:
         "sampling_rate": diffusers.AutoencoderOobleck,
     }
     said = []
-    for key, value in host.SOUND_CONFIG_DEFAULTS.items():
+    for key, value in driver.SOUND_CONFIG_DEFAULTS.items():
         real = inspect.signature(owners[key].__init__).parameters[key].default
         if (tuple(real) if isinstance(real, list) else real) != value:
             said.append(f"{owners[key].__name__}'s {key} defaults to {real!r}, not {value!r}")
-    for name in host.LONGEST_SOUND_FROM:
+    for name in driver.LONGEST_SOUND_FROM:
         if not hasattr(diffusers, name):
             said.append(f"diffusers has no {name}")
     for module, line in (
@@ -1190,7 +1188,7 @@ def _longest_sound_holds(host: Any) -> list[str]:
     ):  # fmt: skip
         if line not in inspect.getsource(module):
             said.append(f"{module.__name__} no longer says {line!r}")
-    longest = host.longest_sound(
+    longest = driver.longest_sound(
         "StableAudioPipeline",
         lambda: ({}, [{"sample_size": 1024}],
                  {"downsampling_ratios": [2, 4, 4, 8, 8], "sampling_rate": 44100}),
@@ -1202,8 +1200,8 @@ def _longest_sound_holds(host: Any) -> list[str]:
     return said
 
 
-def _wan_defaults_hold(host: Any) -> list[str]:
-    """The defaults `_model_host.WAN_CONFIG_DEFAULTS` gives a config that
+def _wan_defaults_hold(driver: Any) -> list[str]:
+    """The defaults `driver.WAN_CONFIG_DEFAULTS` gives a config that
     leaves a value out, against the library's ``__init__`` of each, and
     the image-to-video class of each family `VIDEO_IMAGE_FORMS` names."""
     import diffusers
@@ -1218,15 +1216,15 @@ def _wan_defaults_hold(host: Any) -> list[str]:
         "expand_timesteps": diffusers.WanImageToVideoPipeline,
     }
     said = []
-    for key, value in host.WAN_CONFIG_DEFAULTS.items():
+    for key, value in driver.WAN_CONFIG_DEFAULTS.items():
         real = inspect.signature(owners[key].__init__).parameters[key].default
         if real != value:
             said.append(f"{owners[key].__name__}'s {key} defaults to {real!r}, not {value!r}")
-    for text_to_video, image_to_video in host.VIDEO_IMAGE_FORMS.items():
+    for text_to_video, image_to_video in driver.VIDEO_IMAGE_FORMS.items():
         for name in (text_to_video, image_to_video):
             if not hasattr(diffusers, name):
                 said.append(f"diffusers has no {name}")
-    said += _image_form_made_as_from_pipe(host)
+    said += _image_form_made_as_from_pipe(driver)
     # `wan_size_factor`: the call's own reading of the two configs, and its
     # rounding down with a warning only.
     from diffusers.pipelines.wan import pipeline_wan, pipeline_wan_i2v
@@ -1245,9 +1243,9 @@ def _wan_defaults_hold(host: Any) -> list[str]:
     return said
 
 
-def _image_form_made_as_from_pipe(host: Any) -> list[str]:
+def _image_form_made_as_from_pipe(driver: Any) -> list[str]:
     """The engine makes the image-to-video form by its constructor
-    (`_model_host._made_of_its_modules`) because diffusers' own
+    (`driver._made_of_its_modules`) because diffusers' own
     ``DiffusionPipeline.from_pipe`` ends by casting the modules it shares
     (the stand-in's from_pipe copies that cast), while the auto pipelines'
     ``from_pipe`` of an image model's forms makes none. Held on tiny random
@@ -1298,7 +1296,7 @@ def _image_form_made_as_from_pipe(host: Any) -> list[str]:
         return {**found, "kept": transformer.scale_shift_table.dtype}
 
     before = dtypes()
-    made = host._made_of_its_modules(WanImageToVideoPipeline, base)
+    made = driver._made_of_its_modules(WanImageToVideoPipeline, base)
     if dtypes() != before:
         said.append(f"the engine's image-to-video form changed the modules: {before} {dtypes()}")
     if any(made.components[n] is not base.components[n] for n in base.components):
@@ -1346,11 +1344,11 @@ def _index_first_holds() -> list[str]:
 
 
 def _hub_cache_rule_holds() -> list[str]:
-    """``_model_host.hub_cache_of``, the hub's rule for its cache read
+    """``driver.hub_cache_of``, the hub's rule for its cache read
     without importing it (the host's look at a note, and wfpy's before it
     starts a host), against ``huggingface_hub.constants.HF_HUB_CACHE`` in a
     process of each environment."""
-    host = _host_module()
+    driver = _driver_module()
     base = {k: v for k, v in os.environ.items() if not k.startswith(("HF_", "HUGGINGFACE_"))}
     base.pop("XDG_CACHE_HOME", None)
     cases = [
@@ -1372,7 +1370,7 @@ def _hub_cache_rule_holds() -> list[str]:
              "from huggingface_hub import constants; print(constants.HF_HUB_CACHE)"],
             env=env, capture_output=True, text=True, check=True,
         ).stdout.strip()  # fmt: skip
-        ours = host.hub_cache_of(env)
+        ours = driver.hub_cache_of(env)
         if ours != hub:
             differences.append(f"hub_cache_of({case}) is {ours!r}, the hub's {hub!r}")
     return differences
@@ -1409,7 +1407,7 @@ def _download_progress_holds() -> list[str]:
     hub = importlib.import_module("huggingface_hub")
     hub_file = importlib.import_module("huggingface_hub.file_download")
     for name, takes in (
-        ("_download_to_tmp_and_move", _host_module()._TMP_AND_MOVE),
+        ("_download_to_tmp_and_move", _driver_module()._TMP_AND_MOVE),
         ("_chmod_and_move", ("src", "dst")),
         ("http_get", ("url", "temp_file", "resume_size", "expected_size", "tqdm_class")),
         ("_check_disk_space", ("expected_size", "target_dir")),
@@ -1425,7 +1423,7 @@ def _download_progress_holds() -> list[str]:
     for name in ("file_size", "filename", "local_path", "is_cached"):
         if name not in info_fields:
             differences.append(f"huggingface_hub.DryRunFileInfo has no {name}")
-    host = _host_module()
+    driver = _driver_module()
     scratch = HERE.parents[1] / ".tmp"
     scratch.mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(dir=scratch) as cache:
@@ -1439,7 +1437,7 @@ def _download_progress_holds() -> list[str]:
         (repo / "snapshots" / commit / "model_index.json").symlink_to(
             Path("..", "..", "blobs", "b" * 64)
         )
-        (repo / host.PULL_NOTE).write_text('{"v": 1, "files": []}' + " " * 5000)
+        (repo / driver.PULL_NOTE).write_text('{"v": 1, "files": []}' + " " * 5000)
         scanned = hub.scan_cache_dir(cache)
         if scanned.warnings:
             differences.append(
@@ -1460,12 +1458,13 @@ def _download_progress_holds() -> list[str]:
     return differences
 
 
-def _host_module() -> Any:
+def _driver_module() -> Any:
+    """The driver's code, as a host and its model's process reach it."""
     spec = importlib.util.spec_from_file_location("wfpy_model_host", HOST_FILE)
     assert spec is not None and spec.loader is not None
-    host = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(host)
-    return host
+    module = sys.modules[spec.name] = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module._driver()
 
 
 # ── The runs (on wfpy's python) ──────────────────────────────────────────

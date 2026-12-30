@@ -10,9 +10,10 @@ contract does not have, so that a word written wrong is never ignored, and
 where an engine is found (`find`: the connectors files, an installed package,
 wfpy's own).
 
-The only engine inside wfpy is ``fake``, which needs nothing. The driver of
-``diffusers``, the engine of a table that names none, is still in the host
-file, beside this door: a table of it has no `Engine` until it leaves.
+The only engine inside wfpy that comes by this door is ``fake``, which needs
+nothing. The driver of ``diffusers``, the engine of a table that names none, is
+a file of its own (``engines/diffusers/driver.py``) that the host file loads
+beside this door: a table of it has no `Engine` until it comes by it too.
 """
 
 from __future__ import annotations
@@ -1085,10 +1086,10 @@ class Finder:
 
 @functools.lru_cache(maxsize=1)
 def driver() -> Engine:
-    """What the ``diffusers`` driver takes. Its code is still in the host
-    file, so its folder here has the data file alone, and a table of it has
-    no `Engine` (`find`): this is for the check of an agent, and for the
-    feature ``agentTransports``."""
+    """What the ``diffusers`` driver takes. Its folder has no ``engine.py``:
+    its code is a ``driver.py`` that the host file loads (``_driver``), and a
+    table of it has no `Engine` (`find`): this is for the check of an agent,
+    and for the feature ``agentTransports``."""
     data = _data((OWN_FOLDER / DEFAULT / DATA_FILE).read_bytes(), DEFAULT)
     return Engine(DEFAULT, "", data, "wfpy", "wfpy's own")
 
@@ -1126,8 +1127,8 @@ class Ask:
     @property
     def task(self) -> str:
         """What it asks of its model in one word, what it makes and from what
-        (`_model_host.HUB_TASKS`), by which the driver holds the model's class
-        to its load's rule (`_model_host._check_class`)."""
+        (`driver.HUB_TASKS`), by which the driver holds the model's class
+        to its load's rule (`driver._check_class`)."""
         if self.kind == "audio":
             return "text-to-audio"
         if self.kind == "video":
