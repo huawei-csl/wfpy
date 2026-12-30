@@ -242,6 +242,61 @@ def test_a_validator_is_read_from_its_source(tmp_path: Path) -> None:
     assert _compiled(tmp_path) == before
 
 
+#: What setuptools writes for a project installed editable whose packages are
+#: not where the path leads (``package_dir={"pkg": "lib/pkg"}``): a finder,
+#: put after Python's own as Python starts, that gives a file by its path.
+EDITABLE = """
+    import sys
+    from importlib.util import spec_from_file_location
+    from pathlib import Path
+
+    HERE = Path(__file__).parent
+
+    class Finder:
+        @classmethod
+        def find_spec(cls, name, path=None, target=None):
+            for file in (HERE / "lib" / name / "__init__.py", HERE / "lib" / (name + ".py")):
+                if "." not in name and file.exists():
+                    return spec_from_file_location(name, file)
+            return None
+
+    sys.meta_path.append(Finder)
+"""
+
+
+@pytest.mark.parametrize("file", ["lib/pkg/__init__.py", "lib/pkg/sub.py", "lib/one.py"])
+def test_a_project_installed_editable_is_read_from_its_source(project: Path, file: str) -> None:
+    """Whatever finder gives the file."""
+    _write(
+        project,
+        {
+            "sitecustomize.py": EDITABLE,
+            "lib/pkg/__init__.py": "NUMBER = 1\n",
+            "lib/pkg/sub.py": "NUMBER = 1\n",
+            "lib/one.py": "NUMBER = 1\n",
+            "flow.py": """
+                from wfpy import workflow
+
+                import one
+                import pkg
+                import pkg.sub
+
+                @workflow
+                def flow():
+                    pass
+
+                print("said", pkg.NUMBER, pkg.sub.NUMBER, one.NUMBER)
+            """,
+        },
+    )
+    _save_again(project / file)
+    before = _compiled(project)
+    out = _wfpy(project, "plan", "flow.py", beside=str(project))
+    said = [1 + (f"lib/{name}.py" == file) for name in ("pkg/__init__", "pkg/sub", "one")]
+    assert "said {} {} {}".format(*said) in out
+    assert [name for name in _compiled(project) if name.startswith("lib")] == before
+
+
 # ── No compiled copy is written into a project ───────────────────────────
 
 
@@ -357,9 +412,9 @@ def test_a_program_that_calls_run_imports_as_python_does(project: Path) -> None:
 @pytest.fixture
 def importing() -> Iterator[Callable[..., None]]:
     """`import_from_source`, with this process's imports put back after."""
-    hooks, folders = list(sys.path_hooks), imports._folders
+    hooks, folders, finders = list(sys.path_hooks), imports._folders, list(sys.meta_path)
     yield imports.import_from_source
-    sys.path_hooks[:], imports._folders = hooks, folders
+    sys.path_hooks[:], imports._folders, sys.meta_path[:] = hooks, folders, finders
     sys.path_importer_cache.clear()
 
 
@@ -411,6 +466,62 @@ def test_a_second_project_is_read_so_too(tmp_path: Path, importing: Callable[...
     assert _loader("b", tmp_path / "two") is imports._FromSource
     assert _loader("a", tmp_path / "one") is imports._FromSource
     assert sys.path_hooks.count(imports._finder_of) == 1
+    assert sys.meta_path.count(imports._GivenByPath) == 1
+
+
+def test_the_finders_after_pythons_own_are_asked_as_python_asks_them(
+    tmp_path: Path, importing: Callable[..., None], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """In their order, the first that answers; one of a library's file, of no
+    file, or of the old kind, as ever."""
+    _write(tmp_path, {"mine/a.py": "", "other/b.py": ""})
+    importing([tmp_path / "mine"])
+    asked: list[str] = []
+
+    class Gives:
+        def __init__(self, name: str, spec: Any) -> None:
+            self.name, self.spec = name, spec
+
+        def find_spec(self, name: str, path: Any = None, target: Any = None) -> Any:
+            asked.append(self.name)
+            return self.spec if name == self.name else None
+
+    def by_path(name: str, file: str) -> Any:
+        return importlib.util.spec_from_file_location(name, tmp_path / file)
+
+    bare = importlib.machinery.ModuleSpec("bare_one", None, is_package=True)
+    after = [
+        Gives("mine_one", by_path("mine_one", "mine/a.py")),
+        Gives("other_one", by_path("other_one", "other/b.py")),
+        Gives("mine_one", None),
+        Gives("bare_one", bare),
+    ]
+    monkeypatch.setattr(sys, "meta_path", [*sys.meta_path, *after])
+    found = importlib.util.find_spec("mine_one")
+    assert found is not None and type(found.loader) is imports._FromSource
+    assert asked == ["mine_one"]
+    other = importlib.util.find_spec("other_one")
+    assert other is not None and type(other.loader) is importlib.machinery.SourceFileLoader
+    assert importlib.util.find_spec("bare_one") is bare
+    assert importlib.util.find_spec("no_such_module_at_all") is None
+
+    monkeypatch.setattr(sys, "meta_path", [*sys.meta_path[: -len(after)], object(), after[0]])
+    assert imports._GivenByPath.find_spec("mine_one") is None, "Python goes on from there"
+
+
+def test_a_folder_is_looked_up_in_the_same_time_whatever_the_number_of_projects(
+    tmp_path: Path, importing: Callable[..., None], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A program that loads many workflows had each load slower than the last."""
+    importing([tmp_path / f"p{number}" for number in range(400)])
+    looked: list[Any] = []
+    of = Path.is_relative_to
+    monkeypatch.setattr(
+        Path, "is_relative_to", lambda path, *other: looked.append(path) or of(path, *other)
+    )
+    assert imports._is_the_persons(str(tmp_path / "p7/src/tasks"))
+    assert not imports._is_the_persons(str(tmp_path / "p7x"))
+    assert len(looked) <= 8, "the libraries' two folders, for each of two paths"
 
 
 def test_python_and_wfpy_in_a_project_are_libraries(importing: Callable[..., None]) -> None:

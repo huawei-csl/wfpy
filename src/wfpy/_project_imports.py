@@ -28,6 +28,7 @@ from importlib.machinery import (
     ExtensionFileLoader,
     FileFinder,
     ModuleSpec,
+    PathFinder,
     SourceFileLoader,
     SourcelessFileLoader,
 )
@@ -71,6 +72,8 @@ def import_from_source(folders: Iterable[Path]) -> None:
     _folders |= {Path(os.path.realpath(folder)) for folder in folders}
     if _finder_of not in sys.path_hooks:
         sys.path_hooks.insert(0, _finder_of)
+    if _GivenByPath not in sys.meta_path and PathFinder in sys.meta_path:
+        sys.meta_path.insert(sys.meta_path.index(PathFinder) + 1, _GivenByPath)
     # Python keeps the finder of each folder it has looked in: of the folder
     # `python -m wfpy.cli` was started in, before any workflow was named.
     for entry in list(sys.path_importer_cache):
@@ -85,13 +88,36 @@ def _finder_of(entry: str) -> Any:
     return _find_in(entry)
 
 
+class _GivenByPath:
+    """For a file that a finder after Python's own gives by its path, which
+    asks no path hook: a project installed editable by setuptools, where the
+    path does not lead to its packages, has such a finder, and it gives a
+    package's ``__init__.py`` and a module of one file so. This one comes
+    right after Python's own, and asks those after it, in their order."""
+
+    @classmethod
+    def find_spec(cls, name: str, path: Any = None, target: Any = None) -> ModuleSpec | None:
+        for finder in sys.meta_path[sys.meta_path.index(cls) + 1 :]:
+            find = getattr(finder, "find_spec", None)
+            if find is None:
+                return None  # one of the old kind, which Python asks its own way
+            spec: ModuleSpec | None = find(name, path, target)
+            if spec is not None:
+                given = spec.loader
+                if type(given) is SourceFileLoader and _is_the_persons(os.path.dirname(given.path)):
+                    return from_source(spec)
+                return spec
+        return None
+
+
 def _is_the_persons(entry: str) -> bool:
     """Whether the folder *entry* is of the person's project: in one of its
     folders by its name or where a link leads, and a library by neither."""
     paths = {Path(os.path.abspath(entry)), Path(os.path.realpath(entry))}
     if any(_is_a_library(path) for path in paths):
         return False
-    return any(path.is_relative_to(folder) for path in paths for folder in _folders)
+    # Not one folder after another: a program that loads many workflows has many.
+    return any(not _folders.isdisjoint((path, *path.parents)) for path in paths)
 
 
 #: Where the standard library's modules are, which a project may hold too (a
