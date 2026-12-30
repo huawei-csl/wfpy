@@ -64,7 +64,7 @@ from wfpy._generation_runtime import cancelled_by_an_interrupt as generation_can
 from wfpy._elicitation_runtime import ElicitationCancelled
 from wfpy._failure_fields import fields_of
 from wfpy import _agent_firing_events
-from wfpy._action_keys import name_in
+from wfpy._action_keys import listed, name_in, quoted
 from wfpy._agent_io_runtime import ReplyNotOfPort
 from wfpy._agent_text import AgentText, secret_values
 from wfpy._mock_agent_runtime import MOCK_TRANSPORT, MOCK_VALUES
@@ -3862,6 +3862,30 @@ def _journal_of(
     return header, entries
 
 
+def _say_what_was_left_out(plan: FifoPlan, run_dir: Path, replays: bool) -> None:
+    """One line where the run in *run_dir* that this one carries on from had
+    firings that sent less than their action sends (`_journal_runtime
+    .left_out`): each is kept as it ended, and what waits for the value gets
+    none."""
+    replayed = plan.journal.to_replay if replays and plan.journal is not None else None
+    found = _journal_runtime.left_out(plan, run_dir, replayed)
+    if not found:
+        return
+
+    def said(of: tuple[tuple[str, str], int]) -> str:
+        (node, port), times = of
+        where = f"on its port {quoted(port)}" if port else "on a port it sends on"
+        return f"{node} sent nothing {where} at {times} firing{'' if times == 1 else 's'}"
+
+    say(
+        f"wfpy: {listed(found.items(), show=said)} of the run this one carries on from, and what "
+        "waits for those values gets none. A run refuses that now: mend the node, and run that "
+        "run again from its start (--at-step=0) to have them.",
+        file=sys.stderr,
+        flush=True,
+    )
+
+
 def _replay_from_step(plan: FifoPlan, workflow_name: str, source: Path, step: int) -> Any:
     """Load the firings *source*'s run had completed by *step* for replay: a
     run again at that step (`_journal_runtime.entries_at_step`).
@@ -4352,6 +4376,7 @@ def run(
             _drop_unstarted_run(run_out_dir, plan.journal, wdir)
             raise _val_runtime.refused(exc)
         resumed_run = _run_folder_of(Path(resume_from))
+        _say_what_was_left_out(plan, resumed_run, at_step is not None or continued)
         if at_step is not None or continued:
             resumed_from = resumed_run.name
             # The run's folder, resolved: its journal and trace are what a

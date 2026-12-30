@@ -134,6 +134,8 @@ class Journal:
             "graphScheme": GRAPH_SCHEME,
             "workflowName": workflow_name,
             "graph": graph,
+            # A firing of this run sent on every port it produces (`left_out`).
+            "sendsOnEveryPort": True,
         }
         if resumed_from is not None:
             head["resumedFrom"] = resumed_from
@@ -210,6 +212,11 @@ class Journal:
 
     def pending(self) -> bool:
         return any(self._replay.values())
+
+    @property
+    def to_replay(self) -> list[dict[str, Any]]:
+        """The firings still to replay."""
+        return [entry for due in self._replay.values() for entry in due]
 
     def stop_replay(self, reason: str) -> None:
         """Run everything live from here; the first reason is kept."""
@@ -333,6 +340,71 @@ def load_journal(run_dir: Path) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     if header is None:
         raise ValueError(f"{path} has no header line")
     return header, entries
+
+
+def left_out(
+    plan: Any, run_dir: Path, replayed: list[dict[str, Any]] | None
+) -> dict[tuple[str, str], int]:
+    """How many firings of *run_dir*'s run sent nothing on a port that their
+    action sends on, by the node and the port (no port where the node has
+    several actions that read the same). wfpy let a firing do so once, and
+    since it does not, a journal's header says ``sendsOnEveryPort``. Of the
+    firings *replayed* alone; None for all that the journal holds."""
+    try:
+        with open(run_dir / JOURNAL, encoding="utf-8") as journal:
+            header = json.loads(journal.readline()).get("header") or {}
+        if header.get("sendsOnEveryPort"):
+            return {}
+        entries = load_journal(run_dir)[1] if replayed is None else replayed
+    except (OSError, ValueError, AttributeError):
+        return {}
+    actors: dict[str, Any] = {}
+    plans = [plan]
+    for one in plans:
+        for actor in one.actors:
+            actors[actor_path(one, actor)] = actor
+            if actor.sub_plan is not None:
+                # As its firing will name it (`runner._run_sub_plan`).
+                actor.sub_plan.overlay_path_prefix = [*one.overlay_path_prefix, actor.name]
+                plans.append(actor.sub_plan)
+    found: dict[tuple[str, str], int] = collections.Counter()
+    for entry in entries:
+        actor = actors.get(entry["actor"])
+        if actor is not None and "produced" in entry:
+            missing = _ports_left_out(actor, entry)
+            if missing:
+                found[entry["actor"], missing[0] if len(missing) == 1 else ""] += 1
+    return dict(found)
+
+
+def _ports_left_out(actor: Any, entry: dict[str, Any]) -> list[str]:
+    """The ports on which a recorded firing of *actor* sent nothing, though
+    each action that reads what it read sends on one of them."""
+    from wfpy.core import TaskMeta
+
+    if not isinstance(actor.meta, TaskMeta) or actor.kind != "internal":
+        return []
+    names = _output_names(actor)
+    read = {queue_id for queue_id, _count, _digest_of in entry["consumed"]}
+    sent = {name for name, _tokens in entry["produced"]}
+    missing: list[str] = []
+    for adef in actor.meta.actions:
+        consumes = actor.in_queues if adef.consumes is None else adef.consumes
+        if {actor.in_queues[port][0].id for port in consumes if actor.in_queues.get(port)} != read:
+            continue
+        left = [
+            port
+            for port in adef.produces or {}
+            if any(
+                names[id(final)][0] not in sent
+                for queue in actor.out_queues.get(port, [])
+                for final, _via in _landing(queue)
+            )
+        ]
+        if not left:
+            return []  # it may be this action that fired
+        missing += [port for port in left if port not in missing]
+    return missing
 
 
 def _whole_seq(entries: list[dict[str, Any]]) -> int:
