@@ -439,6 +439,10 @@ class PortDescriptor:
     attr_name: str = ""
     source_file: str | None = None
     source_line: int | None = None
+    # The other attributes of a class that hold this port (`Input = In`).
+    aliases: tuple[str, ...] = dataclasses.field(
+        default=(), init=False, repr=False, compare=False
+    )
     # A port with no stated direction is warned of once, however many classes
     # share its declaration and however often their ports are read.
     _direction_warned: bool = dataclasses.field(
@@ -558,6 +562,8 @@ def extract_ports(
                 val.attr_name = attr_name
                 if at is not None:
                     val.source_file, val.source_line = at
+            elif attr_name not in val.aliases:
+                val.aliases = (*val.aliases, attr_name)
             result[attr_name] = val
         elif isinstance(val, PortFactory):
             desc = val._as_descriptor(attr_name)
