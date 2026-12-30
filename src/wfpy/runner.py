@@ -2196,10 +2196,7 @@ def _finish_control(
     holds the scopes it was running and, for an if, the token it passes on.
     """
     pending = actor.pending
-    assert pending is not None and actor.control is not None
-    # The construct's own: a checkpoint of an earlier wfpy holds the scopes
-    # below it too.
-    running = set(pending["scopes"]) & set(actor.control.scopes.values())
+    assert pending is not None
     base_scopes = active_scopes or {"scope:root"}
     actor._control_running = True
     try:
@@ -2207,7 +2204,7 @@ def _finish_control(
             plan,
             out_dir,
             verbose,
-            base_scopes | running,
+            base_scopes | set(pending["scopes"]),
         )
     finally:
         actor._control_running = False
@@ -3863,6 +3860,18 @@ def _continued_from_journal(source: Path) -> bool:
     return not isinstance(record, dict) or "error" in record
 
 
+def _journal_in_its_place(plan: FifoPlan, path: Path, checkpoint: dict[str, Any]) -> bool:
+    """Whether the run of the checkpoint at *path* is continued from the
+    journal beside it: an earlier wfpy made it, which ran a construct inside
+    another otherwise (`_checkpoint_runtime.runs_constructs_otherwise`)."""
+    return (
+        checkpoint["resumable"] is True
+        and checkpoint["graph"] == _checkpoint_runtime.graph_fingerprint(plan)
+        and _checkpoint_runtime.runs_constructs_otherwise(plan, checkpoint)
+        and _journal_runtime.continues(path.parent)
+    )
+
+
 def _continue_from_journal(
     plan: FifoPlan, workflow_name: str, run_dir: Path
 ) -> tuple[Any, tuple[Path, dict[str, Any]] | None]:
@@ -4296,6 +4305,15 @@ def run(
         continued = at_step is None and _continued_from_journal(Path(resume_from))
         started_from: tuple[Path, dict[str, Any]] | None = None
         try:
+            if at_step is None and not continued:
+                checkpoint_path, checkpoint = _checkpoint_runtime.load_checkpoint(resume_from)
+                started_from = (checkpoint_path, checkpoint)
+                if _journal_in_its_place(plan, checkpoint_path, checkpoint):
+                    continued = True
+                    logger.info(
+                        "An earlier wfpy made this run, and ran an if_ or a loop inside another "
+                        "otherwise: its journal, not its checkpoint, says what is left to do"
+                    )
             if at_step is not None:
                 inputs = _replay_from_step(plan, wf_def.name or "", Path(resume_from), at_step)
             elif continued:
@@ -4306,11 +4324,8 @@ def run(
                     plan, wf_def.name or "", _run_folder_of(Path(resume_from))
                 )
             else:
-                checkpoint_path, checkpoint = _checkpoint_runtime.load_checkpoint(resume_from)
-                _checkpoint_runtime.restore_checkpoint(
-                    plan, wf_def.name or "", checkpoint_path, checkpoint
-                )
-                started_from = (checkpoint_path, checkpoint)
+                assert started_from is not None
+                _checkpoint_runtime.restore_checkpoint(plan, wf_def.name or "", *started_from)
         except (ValueError, OSError) as exc:
             _drop_unstarted_run(run_out_dir, plan.journal, wdir)
             raise _val_runtime.refused(exc)

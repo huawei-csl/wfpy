@@ -1475,7 +1475,10 @@ and Claude Code a turn as well.
 - A value written in an `if_()` or a `loop()` that is in a loop's body or in a
   branch is read each time that body or branch runs. `loop([1, 2])` in the
   body of a loop over two items goes through its list twice; it did for the
-  first item only.
+  first item only. A failed run of an earlier build, of a workflow with an
+  `if_` or a `loop` inside another, is continued from its journal, not from
+  its checkpoint, which does not say what is left of the inner one; with no
+  journal, one that stopped inside such a construct is refused.
 
 ### Fixed
 - A workflow with an input and an output of one name (an image in, an image

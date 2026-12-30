@@ -235,7 +235,9 @@ sinks as actors inside.
 - **A choice in a loop.** An `if_()` or a `loop()` in a loop's body or in a
   branch is one node of it. It runs one branch, or its own body, when it
   fires, and a value written in it (`if_(FAST)`, `loop([1, 2])`) is read each
-  time the body around it runs.
+  time the body around it runs. Write a list there, not an iterator: an
+  iterator is empty the second time. A value written inside a nested workflow
+  is read once in the run, also when the nested workflow is in a loop's body.
 
 ## Agents are actors
 
