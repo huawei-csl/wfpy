@@ -618,10 +618,16 @@ def test_an_unfinished_file_that_wfpy_cannot_remove_is_said_once(
         locked.chmod(0o700)
 
 
-_PROGRAM = """import subprocess
-    held = open(HOME + "/p.part", "wb"); held.write(b"p"); held.flush()
-    program = subprocess.Popen(["sleep", "600"], stdout=held, start_new_session=%s)
-    held.close()
+#: It always holds one unfinished file, and it is soon another.
+_PROGRAM = """import subprocess, sys
+    program = subprocess.Popen([sys.executable, "-c", '''if True:
+        import itertools, os, time
+        last = open("p.part", "wb")
+        for number in itertools.count():
+            held = open(str(number) + ".part", "wb")
+            os.unlink(last.name); last.close(); last = held
+            time.sleep(0.001)
+    '''], cwd=HOME, start_new_session=%s)
     with open(HOME + "/program", "w") as fp: fp.write(str(program.pid))
     """
 
@@ -632,7 +638,7 @@ _PROGRAM = """import subprocess
 def test_a_program_that_a_fetch_started_ends_with_the_host(
     paint: Paint, killed: str, session: bool
 ) -> None:
-    """With the unfinished file that it holds, whoever is there to end it: the
+    """With the unfinished files that it holds, whoever is there to end it: the
     host, which knows its group, or the download, which knows its own. A host
     whose stdin a fork of wfpy still holds ends by its watch of wfpy."""
     if session and killed != "wfpy-and-host":
