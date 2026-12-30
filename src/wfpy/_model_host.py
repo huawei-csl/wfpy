@@ -297,9 +297,10 @@ LOAD_CANCEL_KILL_S = 1.0
 #: cache given back; what a worker does at its end too, which the host
 #: gives ``WORKER_END_S``.
 WORKER_RELEASE_S = 10.0
-#: A look at a loaded model's LoRA files in the cache (``lorasMissing``): a
-#: few calls to the file system. Past it the load that asked fails and the
-#: worker is left as it is: its model may be generating for another firing.
+#: Whether the files that a look found of a loaded model's LoRAs are still
+#: there (``lorasMissing``): a call to the file system for each. Past it the
+#: load that asked fails and the worker is left as it is: its model may be
+#: generating for another firing.
 WORKER_LOOK_S = 10.0
 #: An estimate's reading of a model's files (``estimate``): its index and the
 #: headers of its weights, nothing loaded.
@@ -616,8 +617,9 @@ class Engine:
         raise NotImplementedError
 
     def loras_missing(self, request: dict[str, Any], host: Host) -> bool:
-        """Whether a LoRA of a load's ``loras`` is not where the generation
-        will read it: a load of a model that is loaded then fetches it."""
+        """Whether a LoRA of a load's ``loras`` has no file that the
+        generation will read: a load of a model that is loaded then looks for
+        it (`fetch_loras`)."""
         return False
 
     def fetch_loras(self, request: dict[str, Any], job: Job) -> None:
@@ -5280,7 +5282,8 @@ class FolderEngine(Engine):
                 said = self._not_fetched(asked, what, found["why"])
                 raise HostError("download-failed", said, lora=lora, looked=True)
         if found["why"]:
-            raise HostError("not-cached", found["why"], lora=lora, looked=True)
+            said = self._not_cached(asked, what, found["why"], job.host)
+            raise HostError("not-cached", said, lora=lora, looked=True)
         return found
 
     def _refused(self, found: dict[str, Any], lora: str | None) -> dict[str, Any]:
@@ -5306,6 +5309,11 @@ class FolderEngine(Engine):
         """What a download of it is called where the name of its table is not
         enough (``label``)."""
         return {}
+
+    def _not_cached(self, asked: dict[str, Any], what: str, why: str, host: Host) -> str:
+        """What a load is told of what its ``look`` does not find, ``why`` in
+        the look's words."""
+        return why
 
     def _not_fetched(self, asked: dict[str, Any], what: str, why: str) -> str:
         """Its ``fetch`` returned, and its ``look`` finds nothing."""
@@ -6891,7 +6899,7 @@ class Host:
         job = Job(self, request, message)
         try:
             # A load of a model that is loaded answers at once, unless one of
-            # its LoRAs is not where the generation will read it (it may
+            # its LoRAs has no file yet (its look is asked, and it may
             # download), or a load that waits for room waits on the model.
             loras = bool(message.get("loras"))
             kept = self._loaded_for(job, key, residency, token)

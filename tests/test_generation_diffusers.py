@@ -7248,6 +7248,71 @@ def test_a_lora_download_ended_leaves_no_partial_file(
         assert [n["kind"] for n in notes] == ["lora"], notes
 
 
+@pytest.mark.parametrize("weight_name", [None, "pytorch_lora_weights.safetensors"])
+def test_a_generation_reads_the_lora_file_that_its_load_found(
+    tmp_path: Path, stub_python: str, weight_name: str | None
+) -> None:
+    """The look of the load finds the file, and each generation reads that
+    one: the hub's library is not asked again, nor for a load of a model that
+    is loaded. Once the file is gone the look is asked, and the next load
+    fetches it."""
+    _publish_lora(tmp_path, "org/style")
+    folder = _pipeline(tmp_path / "models" / "m")
+    lora = {**_REVIEW_STYLE, "weightName": weight_name}
+    drawn = {**_generate(tmp_path, folder, 2), "loras": [{**lora, "weight": 0.5}]}
+
+    def of_the_hub() -> int:
+        return sum(entry["event"].startswith("hub.") for entry in _log(tmp_path))
+
+    with _stub_host(tmp_path, stub_python, None) as host:
+        host.request(_load(folder, loras=[lora]), timeout=60)
+        asked = of_the_hub()
+        for _ in range(2):
+            host.request(drawn, timeout=60)
+            assert host.request(_load(folder, loras=[lora]), timeout=60)["loadMs"] == 0
+        assert asked and of_the_hub() == asked
+        assert len(_loras(tmp_path)) == 2 and all(_loras(tmp_path))
+        root = tmp_path / "hf" / "hub" / "models--org--style" / "snapshots" / COMMIT
+        (root / "pytorch_lora_weights.safetensors").unlink()
+        with pytest.raises(ModelHostError) as err:
+            host.request(drawn, timeout=60)
+        where = f"the Hugging Face cache of host '{host.spec.name}' ("
+        assert err.value.code == "not-cached"
+        assert str(err.value).startswith("LoRA 'style' (org/style") and where in str(err.value)
+        assert host.request(_load(folder, loras=[lora]), timeout=60)["loadMs"] == 0
+        host.request(drawn, timeout=60)
+    assert len(_loras(tmp_path)) == 3
+
+
+def test_a_lora_file_that_goes_from_a_folder_is_looked_for_again(
+    tmp_path: Path, stub_python: str
+) -> None:
+    """A person's own folder: the file that is in it now is used, and a folder
+    that is gone is said."""
+    folder = _pipeline(tmp_path / "models" / "m")
+    first = _lora(tmp_path / "loras" / "a.safetensors")
+    lora = {"name": "own", "model": str(first.parent), "weight": 1.0}
+    drawn = {**_generate(tmp_path, folder, 2), "loras": [lora]}
+    with _stub_host(tmp_path, stub_python, None) as host:
+        host.request(_load(folder, loras=[lora]), timeout=60)
+        host.request(drawn, timeout=60)
+        first.rename(first.with_name("b.safetensors"))
+        host.request(drawn, timeout=60)
+        first.parent.rename(tmp_path / "elsewhere")
+        with pytest.raises(ModelHostError, match="no file or folder for LoRA 'own'") as err:
+            host.request(drawn, timeout=60)
+    assert err.value.code == "failed"
+    loaded = [entry["weight_name"] for entry in _events(tmp_path, "pipe.load_lora")]
+    assert loaded == ["a.safetensors", "b.safetensors"]
+
+
+def test_the_driver_finds_and_fetches_a_lora_as_any_engine_does() -> None:
+    """Which LoRA is here, and what fetches one that is not, is the door's:
+    the driver has no way of its own."""
+    own = vars(driver.DiffusersEngine)
+    assert not {"loras_missing", "fetch_loras", "_lora_here", "_found"} & set(own)
+
+
 def test_review_a_first_lora_loaded_then_a_second_refused_leaves_the_next_call_plain(
     tmp_path: Path, stub_python: str
 ) -> None:
@@ -11185,8 +11250,7 @@ def test_a_lora_found_whole_drops_its_stale_note_alone(
     monkeypatch.setitem(sys.modules, "huggingface_hub", hub)
     monkeypatch.setattr(driver, "_hub_cache", lambda: cache)
     lora = {"name": "a", **_ONE_REPOSITORY[which], "revision": "main"}
-    engine = object.__new__(driver.DiffusersEngine)
-    assert engine._lora_file(lora) == (str(snapshot / "a.safetensors"), "")
+    assert driver._lora_file(lora) == (str(snapshot / "a.safetensors"), "")
     for other, request in _ONE_REPOSITORY.items():
         noted = driver._pull_notes(cache, request, any_revision=True)
         assert bool(noted) == (other != which), other

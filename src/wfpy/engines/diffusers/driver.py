@@ -48,6 +48,7 @@ HUB_PARTIALS = _host.HUB_PARTIALS
 IMAGE_EXTS = _host.IMAGE_EXTS
 InParts = _host.InParts
 Job = _host.Job
+_lora_key = _host._lora_key
 _lora_label = _host._lora_label
 _lora_name = _host._lora_name
 _MIB = _host._MIB
@@ -492,17 +493,18 @@ class DiffusersEngine(FolderEngine):
                 )
         return folder
 
+    def _answers(self, function: str) -> bool:
+        """What wfpy says of an engine comes with the request of a look. A
+        load has this one's name alone, and asks for its LoRAs."""
+        return function in ("look", "fetch") or super()._answers(function)
+
     def _download(self, request: dict[str, Any], job: Job) -> None:
-        """Download the model, or the LoRA, of a load into the cache, by this
-        file's `fetch`: a cancel ends it at once."""
-        lora = request.get("kind") == "lora"
+        """Download the model of a load into the cache, by this file's
+        `fetch`: a cancel ends it at once."""
         asked = self._asked({**request, "table": {
             "revision": request.get("revision"), "variant": request.get("variant"),
         }})  # fmt: skip
-        if lora:
-            asked.update(_lora_asked(request))
-        cache = hub_cache_of(os.environ)
-        self._fetch(asked, job, "lora" if lora else "model", _not_here(cache, request, "-"))
+        self._fetch(asked, job, "model", _not_here(hub_cache_of(os.environ), request, "-"))
 
     def _fetch(
         self, asked: dict[str, Any], job: Job, what: str, found: dict[str, Any], dry: bool = False,
@@ -531,88 +533,22 @@ class DiffusersEngine(FolderEngine):
         label = _lora_label(request) if what == "lora" else _model_label(request)
         return {"label": label, "hub": True}
 
+    def _not_cached(self, asked: dict[str, Any], what: str, why: str, host: Host) -> str:
+        named, why = self._lacking(asked, what, why)
+        where = f"the Hugging Face cache of host '{host.name}' ({_hub_cache()})"
+        return f"{named} is not in {where}{why}"
+
     def _not_fetched(self, asked: dict[str, Any], what: str, why: str) -> str:
+        named, why = self._lacking(asked, what, why)
+        return f"the Hugging Face cache still lacks {named} after its download{why}"
+
+    def _lacking(self, asked: dict[str, Any], what: str, why: str) -> tuple[str, str]:
+        """What is not in the cache, by its name, and its look's reason where
+        it says more than that."""
         named = self._called(asked, what)["label"]
         if what == "lora":
             named = f"LoRA '{asked['name']}' ({named})"
-        why = _because("" if why == NOT_IN_CACHE else why)
-        return f"the Hugging Face cache still lacks {named} after its download{why}"
-
-    # LoRAs: their files ----------------------------------------------------
-
-    def _lora_file(self, lora: dict[str, Any]) -> tuple[str | None, str]:
-        """The safetensors file of a LoRA, or None and why it is not there: a
-        file or a folder ``model`` names, or the file in the Hugging Face
-        cache, the one ``weightName`` names or else the only one at the
-        top of the repository. Nothing is downloaded (``local_files_only``)."""
-        model = str(lora.get("model") or "")
-        weight = lora.get("weightName") or None
-        if os.path.isabs(model):
-            if os.path.isfile(model):
-                if not model.endswith(".safetensors"):
-                    raise HostError(
-                        "unsafe-model",
-                        f"LoRA '{_lora_name(lora)}' is not a .safetensors file, and wfpy reads no "
-                        f"other kind of weights: {model}",
-                        lora=_lora_name(lora),
-                    )
-                return model, ""
-            if not os.path.isdir(model):
-                raise HostError(
-                    "failed",
-                    f"this host has no file or folder for LoRA '{_lora_name(lora)}': {model}",
-                    lora=_lora_name(lora),
-                )
-            return _lora_in(model, weight, lora), ""
-        hub = importlib.import_module("huggingface_hub")
-        revision = lora.get("revision") or None
-        try:
-            if weight:
-                path = hub.hf_hub_download(
-                    model, str(weight), revision=revision, local_files_only=True, token=False
-                )
-                _drop_pull_note(_hub_cache(), {**lora, "kind": "lora"})
-                return str(path), ""
-            # The patterns of the download: the hub's look into its cache
-            # checks the files of the repository's listing they leave.
-            folder = hub.snapshot_download(
-                model, revision=revision, local_files_only=True, token=False, **_LORA_PATTERNS
-            )
-        except Exception as exc:  # noqa: BLE001 - not in the cache: said by the caller
-            return None, _not_cached_why(exc, model, revision)
-        if not _top_safetensors(str(folder)):
-            return None, "the copy in the cache holds no .safetensors file at its top"
-        # Whole: a note of a download of it that did not finish is no longer true.
-        _drop_pull_note(_hub_cache(), {**lora, "kind": "lora"})
-        return _lora_in(str(folder), None, lora), ""
-
-    def loras_missing(self, request: dict[str, Any], host: Host) -> bool:
-        self._modules(host)
-        return any(self._lora_file(lora)[0] is None for lora in request.get("loras") or [])
-
-    def fetch_loras(self, request: dict[str, Any], job: Job) -> None:
-        self._modules(job.host)
-        for lora in request.get("loras") or []:
-            path, why = self._lora_file(lora)
-            if path is not None:
-                continue
-            name, label = _lora_name(lora), _lora_label(lora)
-            if not lora.get("download"):
-                raise HostError(
-                    "not-cached",
-                    f"LoRA '{name}' ({label}) is not in the Hugging Face cache of host "
-                    f"'{job.host.name}' ({_hub_cache()}){_because(why)}",
-                    lora=name,
-                )
-            self._download({**lora, "kind": "lora"}, job)
-            path, why = self._lora_file(lora)
-            if path is None:
-                raise HostError(
-                    "download-failed",
-                    f"the cache of host '{job.host.name}' still lacks LoRA '{name}' ({label}) "
-                    f"after its download{_because(why)}",
-                    lora=name,
-                )
+        return named, _because("" if why == NOT_IN_CACHE else why)
 
     def pull(self, request: dict[str, Any], job: Job) -> dict[str, Any]:
         return {**super().pull(request, job), "cache": hub_cache_of(os.environ)}
@@ -1236,21 +1172,22 @@ class DiffusersEngine(FolderEngine):
         model.adapters.clear()
 
     def _lora_path(self, model: DiffusersModel, lora: dict[str, Any]) -> str:
-        """The file of a call's LoRA, checked before any is loaded."""
-        name, label = _lora_name(lora), _lora_label(lora)
+        """The file of a call's LoRA, which the look of its load found; checked
+        before any is loaded."""
+        name = _lora_name(lora)
         weight = lora.get("weight", 1.0)
         if isinstance(weight, bool) or not isinstance(weight, (int, float)):
             raise HostError("bad-request", f"LoRA '{name}': a weight is a number, not {weight!r}")
-        path, why = self._lora_file(lora)
-        if path is None:
-            # Fetched by the load, and gone since.
-            raise HostError(
-                "not-cached",
-                f"LoRA '{name}' ({label}) is not in the Hugging Face cache of host "
-                f"'{model.host.name}' ({_hub_cache()}){_because(why)}",
-                lora=name,
-            )
-        return path
+        file = self._loras.get(_lora_key(lora)) or ""
+        if os.path.isfile(file):
+            return file
+        # Gone since: its look says what is there now.
+        found, why = _lora_file(lora)
+        if found is None:
+            asked = {**self._asked(lora), **_lora_asked(lora)}
+            said = self._not_cached(asked, "lora", why or NOT_IN_CACHE, model.host)
+            raise HostError("not-cached", said, lora=name)
+        return found
 
     def _attach(
         self, model: DiffusersModel, pipe: Any, lora: dict[str, Any], path: str
@@ -1645,6 +1582,53 @@ def _top_safetensors(folder: str) -> list[str]:
     return [
         n for n in names if n.endswith(".safetensors") and os.path.isfile(os.path.join(folder, n))
     ]
+
+
+def _lora_file(lora: dict[str, Any]) -> tuple[str | None, str]:
+    """The safetensors file of a LoRA, or None and why it is not there: a
+    file or a folder ``model`` names, or the file in the Hugging Face
+    cache, the one ``weightName`` names or else the only one at the
+    top of the repository. Nothing is downloaded (``local_files_only``)."""
+    model = str(lora.get("model") or "")
+    weight = lora.get("weightName") or None
+    if os.path.isabs(model):
+        if os.path.isfile(model):
+            if not model.endswith(".safetensors"):
+                raise HostError(
+                    "unsafe-model",
+                    f"LoRA '{_lora_name(lora)}' is not a .safetensors file, and wfpy reads no "
+                    f"other kind of weights: {model}",
+                    lora=_lora_name(lora),
+                )
+            return model, ""
+        if not os.path.isdir(model):
+            raise HostError(
+                "failed",
+                f"this host has no file or folder for LoRA '{_lora_name(lora)}': {model}",
+                lora=_lora_name(lora),
+            )
+        return _lora_in(model, weight, lora), ""
+    hub = importlib.import_module("huggingface_hub")
+    revision = lora.get("revision") or None
+    try:
+        if weight:
+            path = hub.hf_hub_download(
+                model, str(weight), revision=revision, local_files_only=True, token=False
+            )
+            _drop_pull_note(_hub_cache(), {**lora, "kind": "lora"})
+            return str(path), ""
+        # The patterns of the download: the hub's look into its cache
+        # checks the files of the repository's listing they leave.
+        folder = hub.snapshot_download(
+            model, revision=revision, local_files_only=True, token=False, **_LORA_PATTERNS
+        )
+    except Exception as exc:  # noqa: BLE001 - not in the cache: said by the caller
+        return None, _not_cached_why(exc, model, revision)
+    if not _top_safetensors(str(folder)):
+        return None, "the copy in the cache holds no .safetensors file at its top"
+    # Whole: a note of a download of it that did not finish is no longer true.
+    _drop_pull_note(_hub_cache(), {**lora, "kind": "lora"})
+    return _lora_in(str(folder), None, lora), ""
 
 
 def _lora_in(folder: str, weight: Any, lora: dict[str, Any]) -> str:
@@ -3577,10 +3561,10 @@ def look(request: dict[str, Any], job: Any) -> dict[str, Any]:
         return _look_on_the_hub(asked, request, job)
     cache = hub_cache_of(os.environ)
     if request["what"] == "lora":
-        path, why = job._engine._lora_file(asked)
-        if path is None:
-            return _not_here(cache, asked, why or NOT_IN_CACHE)
-        return {"file": path, "files": [path, *_ref_file(cache, asked)]}
+        file, lacks = _lora_file(asked)
+        if file is None:
+            return _not_here(cache, asked, lacks or NOT_IN_CACHE)
+        return {"file": file, "files": [file, *_ref_file(cache, asked)]}
     engine, host, label = job._engine, job._host, _model_label(asked)
     folder = request["folder"]
     if folder is None:
