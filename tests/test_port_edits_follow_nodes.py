@@ -171,7 +171,9 @@ OF_ANOTHER = {
     "another name": "y, w = Take(), Other()\nx = w\n" + C,
     "a function that is given both": "x = Take()\nwire_the_other(m, x)\n",
     "a list of the others": "y, xs = Take(), [Other()]\nconnect(m.A, xs[0].Plain)\n",
-    "a word that is computed": "w = Take()\nfor p in ('Second',):\n    connect(m.A, getattr(w, p))\n",
+    "a word that is computed": (
+        "w = Take()\nfor p in ('Second',):\n    connect(m.A, getattr(w, p))\n"
+    ),
 }
 
 
