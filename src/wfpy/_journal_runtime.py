@@ -573,8 +573,8 @@ def _steps_of(run_dir: Path) -> list[dict[str, Any]]:
     if not trace_path.is_file():
         raise FileNotFoundError(
             f"no run.wf-queues.json in {run_dir}, which says the run's steps: the run ended "
-            "before it wrote the file, or an earlier wfpy made it and no node fired. It can be "
-            "run again from its start, at step 0"
+            "before it wrote the file, or an earlier wfpy made it and it completed no step. "
+            "It can be run again from its start, at step 0"
         )
     steps = json.loads(trace_path.read_text(encoding="utf-8")).get("steps") or []
     return list(steps)
