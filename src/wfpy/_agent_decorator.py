@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import contextlib
+from collections.abc import Iterator
 from typing import Any
 
 from wfpy.core import (
@@ -9,6 +11,29 @@ from wfpy.core import (
     LspServerConfig,
     McpServerInlineConfig,
 )
+
+
+@contextlib.contextmanager
+def _of(name: str, spelled: Any) -> Iterator[str]:
+    """A refusal raised inside is of the argument ``name``, given as the file
+    spells it: in camelCase where ``spelled``, the value given so, is one."""
+    from wfpy._generation_runtime import refusal_of
+
+    first, *rest = name.split("_")
+    argument = name if spelled is None else first + "".join(map(str.capitalize, rest))
+    with refusal_of(argument):
+        try:
+            yield argument
+        except KeyError as exc:
+            raise ValueError(f"an entry of {argument}= has no {exc.args[0]!r}") from exc
+
+
+def _int(name: str, value: Any) -> int:
+    with _of(name, value) as argument:
+        try:
+            return int(value)
+        except (TypeError, ValueError) as exc:
+            raise type(exc)(f"{argument}= must be a whole number, not {value!r}") from exc
 
 
 def _normalize_agent_kwargs(
@@ -50,11 +75,15 @@ def _normalize_agent_kwargs(
         "use_skill_hooks": use_skill_hooks if useSkillHooks is None else bool(useSkillHooks),
         "ask_user": ask_user if askUser is None else bool(askUser),
         "ask_permissions": bool(ask_permissions) if askPermissions is None else bool(askPermissions),
-        "timeout_ms": timeout_ms if timeoutMs is None else int(timeoutMs),
+        "timeout_ms": timeout_ms if timeoutMs is None else _int("timeout_ms", timeoutMs),
         "fireable_without_input": (
-            fireable_without_input if fireableWithoutInput is None else int(fireableWithoutInput)
+            fireable_without_input
+            if fireableWithoutInput is None
+            else _int("fireable_without_input", fireableWithoutInput)
         ),
-        "context_budget": context_budget if contextBudget is None else int(contextBudget),
+        "context_budget": (
+            context_budget if contextBudget is None else _int("context_budget", contextBudget)
+        ),
         "truncation_strategy": (
             truncation_strategy if truncationStrategy is None else str(truncationStrategy)
         ),
@@ -82,10 +111,29 @@ def _parse_mcp_configs(
 
     if raw_mcp is not None:
         server_name_filters = []
-        for item in raw_mcp:
-            if isinstance(item, str):
-                server_name_filters.append(item)
-            elif isinstance(item, dict):
+        with _of("mcp_servers", mcpServers):
+            for item in raw_mcp:
+                if isinstance(item, str):
+                    server_name_filters.append(item)
+                elif isinstance(item, dict):
+                    cfg = McpServerInlineConfig(
+                        name=item["name"],
+                        transport=item.get("transport", "streamable-http"),
+                        url=item.get("url", ""),
+                        command=item.get("command", ""),
+                        args=item.get("args", []),
+                        env=item.get("env", {}),
+                    )
+                    inline_configs.append(cfg)
+                    server_name_filters.append(cfg.name)
+
+    # Also accept explicit mcpServerConfigs / mcp_server_configs
+    raw_configs = mcp_server_configs if mcpServerConfigs is None else mcpServerConfigs
+    if raw_configs:
+        if server_name_filters is None:
+            server_name_filters = []
+        with _of("mcp_server_configs", mcpServerConfigs):
+            for item in raw_configs:
                 cfg = McpServerInlineConfig(
                     name=item["name"],
                     transport=item.get("transport", "streamable-http"),
@@ -95,25 +143,8 @@ def _parse_mcp_configs(
                     env=item.get("env", {}),
                 )
                 inline_configs.append(cfg)
-                server_name_filters.append(cfg.name)
-
-    # Also accept explicit mcpServerConfigs / mcp_server_configs
-    raw_configs = mcp_server_configs if mcpServerConfigs is None else mcpServerConfigs
-    if raw_configs:
-        if server_name_filters is None:
-            server_name_filters = []
-        for item in raw_configs:
-            cfg = McpServerInlineConfig(
-                name=item["name"],
-                transport=item.get("transport", "streamable-http"),
-                url=item.get("url", ""),
-                command=item.get("command", ""),
-                args=item.get("args", []),
-                env=item.get("env", {}),
-            )
-            inline_configs.append(cfg)
-            if cfg.name not in server_name_filters:
-                server_name_filters.append(cfg.name)
+                if cfg.name not in server_name_filters:
+                    server_name_filters.append(cfg.name)
 
     return server_name_filters, inline_configs
 
@@ -150,33 +181,36 @@ def _parse_lsp_configs(
         lsp_severity_threshold if lspSeverityThreshold is None else lspSeverityThreshold
     )
     normalized_lsp_max_repair_attempts = (
-        lsp_max_repair_attempts if lspMaxRepairAttempts is None else int(lspMaxRepairAttempts)
+        lsp_max_repair_attempts
+        if lspMaxRepairAttempts is None
+        else _int("lsp_max_repair_attempts", lspMaxRepairAttempts)
     )
 
     parsed_lsp_servers: list[LspServerConfig] | None = None
     if raw_lsp:
         parsed_lsp_servers = []
-        for item in raw_lsp:
-            parsed_lsp_servers.append(
-                LspServerConfig(
-                    command=item["command"],
-                    args=item.get("args", []),
-                    language_id=item.get("languageId", item.get("language_id", "cpp")),
-                    root_uri=item.get("rootUri", item.get("root_uri")),
-                    initialization_options=item.get(
-                        "initializationOptions", item.get("initialization_options")
-                    ),
-                    extra_flags=item.get("extraFlags", item.get("extra_flags")),
-                    severity_threshold=item.get(
-                        "severityThreshold", item.get("severity_threshold", "error")
-                    ),
-                    ports=item.get("ports"),
-                    max_repair_attempts=item.get(
-                        "maxRepairAttempts", item.get("max_repair_attempts", 2)
-                    ),
-                    timeout_ms=item.get("timeoutMs", item.get("timeout_ms", 30_000)),
+        with _of("lsp_servers", lspServers):
+            for item in raw_lsp:
+                parsed_lsp_servers.append(
+                    LspServerConfig(
+                        command=item["command"],
+                        args=item.get("args", []),
+                        language_id=item.get("languageId", item.get("language_id", "cpp")),
+                        root_uri=item.get("rootUri", item.get("root_uri")),
+                        initialization_options=item.get(
+                            "initializationOptions", item.get("initialization_options")
+                        ),
+                        extra_flags=item.get("extraFlags", item.get("extra_flags")),
+                        severity_threshold=item.get(
+                            "severityThreshold", item.get("severity_threshold", "error")
+                        ),
+                        ports=item.get("ports"),
+                        max_repair_attempts=item.get(
+                            "maxRepairAttempts", item.get("max_repair_attempts", 2)
+                        ),
+                        timeout_ms=item.get("timeoutMs", item.get("timeout_ms", 30_000)),
+                    )
                 )
-            )
 
     normalized_shorthand = {
         "lsp_command": normalized_lsp_command,
@@ -203,27 +237,28 @@ def _parse_output_validators(
     parsed_validators: list[AgentOutputValidator] | None = None
     if raw_validators:
         parsed_validators = []
-        for v in raw_validators:
-            parsed_validators.append(
-                AgentOutputValidator(
-                    cmd=v["cmd"],
-                    args=v.get("args", []),
-                    ports=v.get("ports"),
-                    max_repair_attempts=v.get(
-                        "maxRepairAttempts", v.get("max_repair_attempts", 2)
-                    ),
-                    timeout_ms=v.get("timeoutMs", v.get("timeout_ms", 30_000)),
-                    kind=v.get("kind", "cmd"),
-                    env=v.get("env"),
-                    language_id=v.get("languageId", v.get("language_id", "cpp")),
-                    root_uri=v.get("rootUri", v.get("root_uri")),
-                    initialization_options=v.get(
-                        "initializationOptions", v.get("initialization_options")
-                    ),
-                    extra_flags=v.get("extraFlags", v.get("extra_flags")),
-                    severity_threshold=v.get(
-                        "severityThreshold", v.get("severity_threshold", "error")
-                    ),
+        with _of("output_validators", outputValidators):
+            for v in raw_validators:
+                parsed_validators.append(
+                    AgentOutputValidator(
+                        cmd=v["cmd"],
+                        args=v.get("args", []),
+                        ports=v.get("ports"),
+                        max_repair_attempts=v.get(
+                            "maxRepairAttempts", v.get("max_repair_attempts", 2)
+                        ),
+                        timeout_ms=v.get("timeoutMs", v.get("timeout_ms", 30_000)),
+                        kind=v.get("kind", "cmd"),
+                        env=v.get("env"),
+                        language_id=v.get("languageId", v.get("language_id", "cpp")),
+                        root_uri=v.get("rootUri", v.get("root_uri")),
+                        initialization_options=v.get(
+                            "initializationOptions", v.get("initialization_options")
+                        ),
+                        extra_flags=v.get("extraFlags", v.get("extra_flags")),
+                        severity_threshold=v.get(
+                            "severityThreshold", v.get("severity_threshold", "error")
+                        ),
+                    )
                 )
-            )
     return parsed_validators

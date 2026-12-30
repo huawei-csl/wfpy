@@ -687,7 +687,7 @@ def refusal_of(argument: str, option: Any = None) -> Iterator[None]:
     inside another says it nearer."""
     try:
         yield
-    except (TypeError, ValueError) as exc:
+    except (TypeError, ValueError, AttributeError) as exc:
         if not hasattr(exc, "refused_argument"):
             exc.refused_argument = argument  # type: ignore[union-attr]
             exc.refused_option = option if isinstance(option, str) else None  # type: ignore[union-attr]
@@ -781,12 +781,23 @@ def no_medium(where: str) -> TypeError:
 
 
 def options_on_another_transport(class_name: str, transport: Any) -> TypeError:
-    """The refusal of ``options=`` on an agent that is no generation agent."""
-    exc = TypeError(
-        f"{class_name}: options= is for a generation agent "
-        f"(transport={GENERATION_TRANSPORTS[0]!r}); transport={transport!r} takes none"
-    )
-    exc.refused_argument = "options"  # type: ignore[attr-defined]
+    """The refusal of ``options=`` on an agent that is no generation agent: of
+    the transport, where wfpy has none of that name."""
+    from wfpy._agent_cli_runtime import TRANSPORT_ALIASES
+
+    name = str(transport or "http").strip().lower()
+    if name in TRANSPORT_ALIASES:
+        argument, said = "options", (
+            f"options= is for a generation agent (transport={GENERATION_TRANSPORTS[0]!r}); "
+            f"transport={transport!r} takes none"
+        )
+    else:
+        argument, said = "transport", (
+            f"wfpy has no transport {transport!r}. The transports are "
+            f"{', '.join(dict.fromkeys(TRANSPORT_ALIASES.values()))}"
+        )
+    exc = TypeError(f"{class_name}: {said}")
+    exc.refused_argument = argument  # type: ignore[attr-defined]
     return exc
 
 

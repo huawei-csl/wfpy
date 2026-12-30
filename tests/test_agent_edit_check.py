@@ -3089,6 +3089,23 @@ _PLACES: dict[str, tuple[str, dict[str, str], tuple[str, str | None], str]] = {
         _PLAIN.replace(".png", ".mp4"), {"transport": '"http-media"'}, ("transport", None),
         "runs on transport='local'"),
     "another-transport": (_PLAIN, {"transport": '"acp"'}, ("options", None), "options= is for"),
+    "no-such-transport": (
+        _PLAIN, {"transport": '"nope"'}, ("transport", None), "wfpy has no transport 'nope'. The "),
+    "context": (
+        _PLAIN, {"contextBudget": '"abc"'}, ("contextBudget", None),
+        "contextBudget= must be a whole number, not 'abc'"),
+    "time": (_PLAIN, {"timeoutMs": "[1]"}, ("timeoutMs", None), "must be a whole number, not [1]"),
+    "firings": (
+        _PLAIN, {"fireableWithoutInput": '"x"'}, ("fireableWithoutInput", None), "whole number"),
+    "repairs": (
+        _PLAIN, {"lspMaxRepairAttempts": '"x"'}, ("lspMaxRepairAttempts", None), "whole number"),
+    "validators": (
+        _PLAIN, {"outputValidators": '[{"kind": "lsp", "server": "x"}]'},
+        ("outputValidators", None), "an entry of outputValidators= has no 'cmd'"),
+    "validators-in-python-s-spelling": (
+        _PLAIN, {"output_validators": '[{"kind": "lsp"}]'}, ("output_validators", None),
+        "an entry of output_validators= has no 'cmd'"),
+    "lsp": (_PLAIN, {"lspServers": '["clangd"]'}, ("lspServers", None), "string ind"),
     "http-endpoint": (
         _PLAIN, {"transport": '"http-media"', "endpoint": '"ftp://x"', "options": "{}"},
         ("endpoint", None), "endpoint="),
@@ -3138,6 +3155,25 @@ def test_a_value_that_is_not_python_says_its_argument(
     answer = _handle_request({"file": str(path), "op": f"wfpy.{op}", "args": args})
     assert answer.diagnostic["code"] == "invalid_expression"
     assert "argument" not in answer.diagnostic
+
+
+@pytest.mark.parametrize(
+    "argument",
+    ["mcp_servers", "mcpServers", "mcp_server_configs", "mcpServerConfigs", "lsp_servers",
+     "lspServers", "output_validators", "outputValidators"],
+)  # fmt: skip
+def test_an_entry_that_lacks_what_it_needs_is_of_its_argument(argument: str) -> None:
+    """An edit writes some of these in another way, or not at all: the file
+    may have any of them."""
+    from wfpy import Port, agent
+
+    class Asks:
+        class Ports:
+            Out = Port[str](direction="out")
+
+    with pytest.raises(ValueError, match=f"^an entry of {argument}= has no '") as refused:
+        agent(prompt="x", **{argument: [{"kind": "lsp"}]})(Asks)
+    assert (refused.value.refused_argument, refused.value.refused_option) == (argument, None)  # type: ignore[attr-defined]
 
 
 def test_a_refusal_of_the_ports_is_of_no_argument(tmp_path: Path) -> None:
