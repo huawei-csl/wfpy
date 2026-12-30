@@ -1505,6 +1505,16 @@ def _connect_ends(call: cst.Call) -> tuple[cst.Arg, cst.Arg] | None:
     return (second, first) if names == ["target", "source"] else None
 
 
+def _say_refusal(node: dict[str, Any], code: str, message: str) -> None:
+    """Say a run's refusal of a `connect()` on a node of the static export."""
+    noted = node.setdefault("metadata", {})
+    said = noted.setdefault("diagnostics", [])
+    if not any(d.get("message") == message for d in said):
+        said.append({"severity": "error", "code": code, "message": message})
+    noted["isErrored"] = True
+    noted.setdefault("errorMessage", message)
+
+
 def _connect_calls(stmt: cst.CSTNode) -> list[cst.Call] | None:
     """The `connect(...)` calls of a line that holds nothing else, else None."""
     if not isinstance(stmt, cst.SimpleStatementLine):
@@ -2023,6 +2033,10 @@ class _Flow:
         if flow.call_site is None:
             flow.call_site = call_site
         return flow
+
+    def lines_to(self, line: int) -> list[int]:
+        """`line` and, in a helper's body, that of the workflow's call of it."""
+        return [line, *([self.call_site[0]] if self.call_site is not None else [])]
 
     def bind(self, name: str, key: int) -> None:
         self.env[name] = key
@@ -4281,7 +4295,7 @@ class RewriteEngine:
         # Only the body's own names and those of a helper it calls are read.
         if not isinstance(call, cst.Call) or (flow.parent and flow.parent.parent):
             return False
-        lines = [line, *([flow.call_site[0]] if flow.call_site is not None else [])]
+        lines = flow.lines_to(line)
         for role, arg in zip(("source", "target"), call.args):
             if arg.keyword is not None:
                 role = arg.keyword.value
@@ -4316,14 +4330,37 @@ class RewriteEngine:
                 flow.unread.append(entry)
             node = flow.made.get(key) if key is not None else None
             if node is not None:
-                noted = node.setdefault("metadata", {})
-                said = noted.setdefault("diagnostics", [])
-                if not any(d.get("message") == message for d in said):
-                    said.append({"severity": "error", "code": code, "message": message})
-                noted["isErrored"] = True
-                noted.setdefault("errorMessage", message)
+                _say_refusal(node, code, message)
             return True
         return False
+
+    def _note_refused_arguments(
+        self, call: cst.Call, flow: _Flow, simple: cst.CSTNode, bindings: dict[str, str] | None
+    ) -> None:
+        """Say, on the graph at its line and on each node it names, a
+        `connect()` that a run refuses for the arguments it is given: nothing
+        is drawn for it."""
+        from wfpy._unread_blocks import WRONG_ARGUMENTS, refused_entry
+
+        positions = self._source_positions()
+        at = positions.get(simple) if positions is not None else None
+        if at is None or any(arg.star for arg in call.args) or (flow.parent and flow.parent.parent):
+            return
+        line = at.start.line
+        names = [arg.keyword.value for arg in call.args if arg.keyword is not None]
+        message = self._unread_reader().refused_arguments(
+            len(call.args) - len(names), names, flow.lines_to(line)
+        )
+        if message is None:
+            return
+        entry = refused_entry(self.file_path, WRONG_ARGUMENTS, message, line)
+        if entry not in flow.unread:
+            flow.unread.append(entry)
+        for arg in call.args:
+            of, _port = _port_of(arg.value) or (arg.value, "")
+            key = flow.lookup(self._resolve_expr_code(of, bindings).partition(".")[0])
+            if key is not None:
+                _say_refusal(flow.made[key], WRONG_ARGUMENTS, message)
 
     def _unread_reader(self) -> Any:
         """The reader of what a call writes of the graph, for the module as
@@ -4768,6 +4805,7 @@ class RewriteEngine:
                         continue
                     given_ends = _connect_ends(call)
                     if given_ends is None:
+                        self._note_refused_arguments(call, flow, simple, bindings)
                         continue
                     # A node made in the `connect()` itself (`Src(value=2).Out`)
                     # has the name the runtime gives it (`graph.register_actor`).

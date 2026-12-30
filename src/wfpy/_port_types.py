@@ -21,6 +21,7 @@ import inspect
 import numbers
 import os
 import pathlib
+import re
 import sys
 import types
 import typing
@@ -58,7 +59,8 @@ CLASS = "class"
 class Form:
     """What a declared type stands for. ``kind`` is one of the constants
     above, and ``text`` the type as a person reads it (``list[int]``,
-    ``int | None``, ``File(ext=".md")``)."""
+    ``int | None``, ``File(ext=".md")``): a type that names itself says its
+    name there (``list[Tree]``), and a long text is cut (`_LONGEST`)."""
 
     kind: str
     text: str
@@ -115,6 +117,10 @@ _ABSTRACT_CONTAINERS = (
 _ANY_VALUE = (Any, object, builtins.any, inspect.Parameter.empty)
 #: A type may name itself (``type Tree = list[Tree]``): read this far down.
 _DEEPEST = 12
+#: The most characters of a type that an error quotes.
+_LONGEST = 120
+#: The types that hold the one being read, the outermost first.
+_Inside = tuple[Any, ...]
 
 
 def read(declared: Any, *, ext: str = "", names: Names | None = None) -> Form:
@@ -127,26 +133,39 @@ def read(declared: Any, *, ext: str = "", names: Names | None = None) -> Form:
     be read is `UNREAD`."""
     if declared is None:
         return Form(OPEN, "Any")  # a port that declares no type
-    form = _read(declared, names or known_type, 0)
+    form = _read(declared, names or known_type, ())
     if ext and form.kind == RESOURCE and form.ext != ext:
         form = dataclasses.replace(form, ext=ext)
+    if len(form.text) > _LONGEST:
+        form = dataclasses.replace(form, text=f"{form.text[: _LONGEST - 3]}...")
     return form
 
 
-def _read(declared: Any, names: Names, depth: int) -> Form:
+def _read(declared: Any, names: Names, inside: _Inside) -> Form:
     try:
-        if depth > _DEEPEST:
+        if len(inside) > _DEEPEST:
             return Form(UNREAD, "...")
-        return _read_one(declared, names, depth + 1)
+        return _read_one(declared, names, (*inside, declared))
     except Exception:  # a class or an annotation of somebody else's
         return Form(UNREAD, _named(declared))
 
 
-def _read_one(declared: Any, names: Names, depth: int) -> Form:
+def _said_by_name(form: Form, name: str, named: Any, inside: _Inside) -> Form:
+    """``form``, what ``name`` stands for. Its text is the name where the type
+    ``named`` is one of those it is inside of, or says that name in its own
+    text: written out, a type that names itself has no end."""
+    word = name.rpartition(".")[2]
+    says_it = form.text != word and re.search(rf"\b{re.escape(word)}\b", form.text)
+    if says_it or any(named is one for one in inside):
+        return dataclasses.replace(form, text=name)
+    return form
+
+
+def _read_one(declared: Any, names: Names, inside: _Inside) -> Form:
     if isinstance(declared, typing.ForwardRef):
         declared = declared.__forward_arg__
     if isinstance(declared, str):
-        return _read_text(declared, names, depth)
+        return _read_text(declared, names, inside)
     if declared is None or declared is type(None):
         return Form(NONE, "None")
     if any(declared is one for one in _ANY_VALUE):
@@ -156,21 +175,22 @@ def _read_one(declared: Any, names: Names, depth: int) -> Form:
     if isinstance(declared, Map):
         return Form(CONTAINER, "Map", cls=Map)
     if isinstance(declared, typing.TypeVar):
-        return _type_variable(declared, names, depth)
+        return _type_variable(declared, inside)
     # `type Doc = File`, whose value is read when it is asked for.
     if type(declared).__name__ == "TypeAliasType":
-        return _read(declared.__value__, names, depth)
+        form = _read(declared.__value__, names, inside)
+        return _said_by_name(form, declared.__name__, declared, inside[:-1])
     if (of := getattr(declared, "__supertype__", None)) is not None:
-        form = _read(of, names, depth)
+        form = _read(of, names, inside)
         return dataclasses.replace(form, new_type=str(declared.__name__), text=declared.__name__)
 
     origin, arguments = typing.get_origin(declared), typing.get_args(declared)
     if type(origin).__name__ == "TypeAliasType":
         return Form(UNREAD, _named(declared))  # `type Pair[T] = ...`, given its T
     if origin is typing.Annotated:
-        return _read(arguments[0], names, depth)
+        return _read(arguments[0], names, inside)
     if origin is typing.Union or origin is types.UnionType:
-        return _union([_read(argument, names, depth) for argument in arguments])
+        return _union([_read(argument, names, inside) for argument in arguments])
     if origin is typing.Literal:
         return _literal(arguments)
     if origin is None and declared is getattr(typing, "LiteralString", None):
@@ -180,16 +200,16 @@ def _read_one(declared: Any, names: Names, depth: int) -> Form:
         return Form(UNREAD, _named(declared))
     # `tuple[()]` has one argument on Python 3.10, and none from 3.11.
     given = [argument for argument in arguments if argument != ()]
-    return _class(cls, [_argument(argument, names, depth) for argument in given])
+    return _class(cls, [_argument(argument, names, inside) for argument in given])
 
 
-def _argument(argument: Any, names: Names, depth: int) -> Form | None:
+def _argument(argument: Any, names: Names, inside: _Inside) -> Form | None:
     """The type an argument of a generic is; None for ``...``."""
     if argument is Ellipsis:
         return None
     if isinstance(argument, (list, tuple)):
-        return _parameters([_read(one, names, depth) for one in argument])
-    return _read(argument, names, depth)
+        return _parameters([_read(one, names, inside) for one in argument])
+    return _read(argument, names, inside)
 
 
 def _parameters(forms: list[Form]) -> Form:
@@ -238,24 +258,29 @@ def _resource(cls: type, kind: Any, ext: Any, text: str) -> Form:
     return Form(RESOURCE, text, cls=cls, place=place, ext=ext if isinstance(ext, str) else "")
 
 
-def _type_variable(variable: Any, names: Names, depth: int) -> Form:
+def _type_variable(variable: Any, inside: _Inside) -> Form:
     """A type variable: what its bound or its constraints say it is, a name in
     them being one of the module that makes the variable."""
     names = names_where(variable)
     if variable.__constraints__:
-        return _union([_read(one, names, depth) for one in variable.__constraints__])
+        return _union([_read(one, names, inside) for one in variable.__constraints__])
     if variable.__bound__ is not None:
-        return _read(variable.__bound__, names, depth)
+        return _read(variable.__bound__, names, inside)
     return Form(OPEN, variable.__name__)
 
 
 def _union(members: list[Form]) -> Form:
     flat: list[Form] = []
+    said: list[str] = []
     for member in members:
         flat.extend(one for one in member.members() if one not in flat)
+        texts = [one.text for one in member.members()]
+        if member.text != " | ".join(texts):
+            texts = [member.text]  # a union said by its name (`Json`)
+        said.extend(text for text in texts if text not in said)
     if len(flat) == 1:
         return flat[0]
-    return Form(UNION, " | ".join(one.text for one in flat), items=tuple(flat))
+    return Form(UNION, " | ".join(said), items=tuple(flat))
 
 
 def _literal(values: tuple[Any, ...]) -> Form:
@@ -317,9 +342,12 @@ def names_where(made: Any) -> Names:
     """What a name stands for in a type written as text in the module of
     ``made``, a class or a function: what the module binds it to, else
     `known_unbound`. Of one made inside a function no name is known, since
-    that function may bind it."""
-    module = sys.modules.get(getattr(made, "__module__", None) or "")
-    bound = getattr(made, "__globals__", None) or getattr(module, "__dict__", None)
+    that function may bind it. A function that a decorator of another module
+    wrapped (`functools.wraps`) is of the module that wrote it."""
+    module = getattr(made, "__module__", None) or ""
+    bound = getattr(made, "__globals__", None)
+    if bound is None or (bound.get("__name__") or "") != module:
+        bound = getattr(sys.modules.get(module), "__dict__", None)
     if "<locals>" in getattr(made, "__qualname__", ""):
         bound = None
 
@@ -340,37 +368,38 @@ def names_where(made: Any) -> Names:
     return known
 
 
-def _read_text(text: str, names: Names, depth: int) -> Form:
+def _read_text(text: str, names: Names, inside: _Inside) -> Form:
     """A type written as text (``"list[int] | None"``): its names are what
     ``names`` says, and one it does not know is `UNREAD`, by itself: the list
     of an unknown is a list."""
     text = text.strip()
     if not text:
         return Form(OPEN, "Any")
-    return _of_node(ast.parse(text, mode="eval").body, names, depth)
+    return _of_node(ast.parse(text, mode="eval").body, names, inside)
 
 
-def _of_node(node: ast.expr, names: Names, depth: int) -> Form:
+def _of_node(node: ast.expr, names: Names, inside: _Inside) -> Form:
     written = ast.unparse(node)
     unread = Form(UNREAD, written)
-    if depth > _DEEPEST:
+    if len(inside) > _DEEPEST:
         return unread
-    depth += 1
+    inside = (*inside, node)
     if isinstance(node, ast.Constant):
         if node.value is None:
             return Form(NONE, "None")
-        return _read(node.value, names, depth) if isinstance(node.value, str) else unread
+        return _read(node.value, names, inside) if isinstance(node.value, str) else unread
     if isinstance(node, (ast.Name, ast.Attribute)):
         try:
-            return _read(names(written), names, depth)
+            named = names(written)
         except LookupError:
             return unread
+        return _said_by_name(_read(named, names, inside), written, named, inside)
     if isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr):
-        return _union([_of_node(side, names, depth) for side in (node.left, node.right)])
+        return _union([_of_node(side, names, inside) for side in (node.left, node.right)])
     if isinstance(node, ast.Call):
         return _called(node, names) or unread
     if isinstance(node, ast.List):
-        return _parameters([_of_node(one, names, depth) for one in node.elts])
+        return _parameters([_of_node(one, names, inside) for one in node.elts])
     if not isinstance(node, ast.Subscript):
         return unread
     try:
@@ -384,18 +413,18 @@ def _of_node(node: ast.expr, names: Names, depth: int) -> Form:
         except ValueError:  # a member of an Enum
             return unread
     if head is typing.Annotated:
-        return _of_node(given[0], names, depth)
+        return _of_node(given[0], names, inside)
     if head is typing.Optional:
-        return _union([_of_node(given[0], names, depth), Form(NONE, "None")])
+        return _union([_of_node(given[0], names, inside), Form(NONE, "None")])
     if head is typing.Union:
-        return _union([_of_node(one, names, depth) for one in given])
+        return _union([_of_node(one, names, inside) for one in given])
     cls = typing.get_origin(head) or head
     if not isinstance(cls, type):
         return unread
     arguments = [
         None
         if isinstance(one, ast.Constant) and one.value is Ellipsis
-        else _of_node(one, names, depth)
+        else _of_node(one, names, inside)
         for one in given
     ]
     return _class(cls, arguments)

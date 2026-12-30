@@ -974,6 +974,54 @@ def test_the_type_of_an_inherited_port_is_read_where_it_is_written(tmp_path: Pat
     assert "it gives Text, and t.In takes int" in str(_refused(path))
 
 
+WRAPS = """\
+import functools
+from typing import Text
+
+
+def whole(function):
+    @functools.wraps(function)
+    def around(*args, **kwargs):
+        return function(*args, **kwargs)
+
+    return around
+
+
+def bare(function):
+    def around(*args, **kwargs):
+        return function(*args, **kwargs)
+
+    around.__name__ = function.__name__
+    return around
+"""
+
+
+@pytest.mark.parametrize("decorator", ["whole", "bare"])
+def test_the_text_of_a_decorated_workflow_is_read_where_it_is_written(
+    tmp_path: Path, decorator: str
+) -> None:
+    """`Text` is a class of `flow.py`, and `str` in the module of the decorator."""
+    (tmp_path / "wrap.py").write_text(WRAPS, encoding="utf-8")
+    path = tmp_path / "flow.py"
+
+    def written(takes: str) -> None:
+        text = _OF_A_NAME.format(
+            pre="import wrap\n\n\nclass Text: ...", gives="'Text'", takes=takes, source='"A"'
+        )
+        path.write_text(
+            text.replace("def flow():", f"@wrap.{decorator}\ndef flow():"), encoding="utf-8"
+        )
+
+    written("Text")
+    _built(path)
+    assert not _drawn(path).get("partial")
+    written("int")
+    if decorator == "bare":  # which module wrote it is not known
+        _built(path)
+    else:
+        assert "it gives Text, and t.In takes int" in str(_refused(path))
+
+
 def test_a_workflow_input_of_no_type_goes_everywhere(tmp_path: Path) -> None:
     path = tmp_path / "flow.py"
     path.write_text(

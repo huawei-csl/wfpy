@@ -128,7 +128,8 @@ file that does not import. It is one a reader can draw:
   port (`connect("In", 3)`), is refused by a run. Where the source shows that
   every run refuses it, the graph says so in the run's words, as an error of
   code `node_not_port` or `not_a_port` at that line, on the node too, and is
-  `partial`.
+  `partial`. So it does of a `connect()` not given a source and a target
+  (`connect(a.Out, to=b.In)`), code `wrong_arguments`, on each node it names.
 - Only the statements of the builder's own body are read (with a `with`
   scope's and those of a helper function of the same file it calls), never a
   Python `if`, `for`, `while` or `try` block: a node made or a `connect()`
@@ -333,8 +334,8 @@ The codes of a graph's warnings: `port_without_direction`,
 `inferred_action_without_output` (what it returns goes nowhere) and
 `inferred_action_reads_less` (it has fewer parameters than the class has inputs,
 so it never reads some of them). The codes of its errors: `syntax_error`,
-`port_name_shared`, `node_not_port`, `not_a_port`, and those of a refused
-connection above.
+`port_name_shared`, `node_not_port`, `not_a_port`, `wrong_arguments`, and those
+of a refused connection above.
 
 A nested workflow's node says the `*args` and `**kwargs` its body ran with in
 `meta.variadicParameters` (`name`, `variadic`: `positional` or `keyword`,

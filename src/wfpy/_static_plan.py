@@ -71,12 +71,19 @@ _NODE_CODES = (
     "type_not_read",
     "end_not_read",
     "node_not_port",
+    "wrong_arguments",
     "port_name_shared",
     "action_key",
     *CONNECTION_CODES,
 )
 # Those of them whose message is a refusal of wfpy's, no fault of the syntax.
-_REFUSALS = ("port_name_shared", *CONNECTION_CODES)
+_REFUSALS = (
+    "port_name_shared",
+    "node_not_port",
+    "not_a_port",
+    "wrong_arguments",
+    *CONNECTION_CODES,
+)
 
 
 class _Shown:
@@ -898,7 +905,7 @@ def _add_errors_elsewhere(errors: list[dict[str, Any]], payload: dict[str, Any])
             continue
         place = (_resolved(str(location.get("file", ""))), location.get("line"))
         message = str(error.get("message", ""))
-        refused = error.get("code") in (*_REFUSALS, "node_not_port", "not_a_port")
+        refused = error.get("code") in _REFUSALS
         # What importing the file raised may be this refusal, at the class.
         if place in seen or (refused and any(message in str(e["message"]) for e in errors)):
             continue

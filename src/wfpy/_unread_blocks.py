@@ -36,6 +36,7 @@ from __future__ import annotations
 
 import ast
 import builtins
+import inspect
 import sys
 from collections.abc import Iterator
 from pathlib import Path
@@ -52,6 +53,8 @@ END_NOT_READ = "end_not_read"
 # (the first is the code of `partial`, which replays the body).
 NODE_NOT_PORT = "node_not_port"
 NOT_A_PORT = "not_a_port"
+# A `connect()` that is not given a source and a target, which a run refuses.
+WRONG_ARGUMENTS = "wrong_arguments"
 # What a call may write when what it is bound to is not known.
 _UNKNOWN = "unknown"
 
@@ -223,6 +226,46 @@ class Reader:
             return None, self._why_unknown(dotted)
         return False, None
 
+    def _frames_of_a_connect(self, lines: list[int]) -> list[ast.AST] | None:
+        """The functions at `lines`, the one with the `connect()` first, where
+        every run comes to it and it is wfpy's: the file may have one of its
+        own, that takes nodes. None where that is not so."""
+        from wfpy._agent_source import wfpy_name
+
+        tree = self.index.tree(self.file)
+        functions = [_function_at(tree, line) for line in lines] if tree is not None else []
+        frames = [function for function in functions if function is not None]
+        if tree is None or not frames or len(frames) != len(lines):
+            return None
+        if not all(_every_run_comes_to(frame, line) for frame, line in zip(frames, lines)):
+            return None
+        if wfpy_name(tree, ast.Name("connect", ast.Load())) != "connect" or any(
+            _times_bound(frame, "connect") for frame in frames
+        ):
+            return None
+        return frames
+
+    def refused_arguments(self, by_place: int, names: list[str], lines: list[int]) -> str | None:
+        """What a run says of a `connect()` given `by_place` values and those of
+        `names`, where they are no source and target (`connect(a.Out,
+        to=b.In)`); None where they are, or where not every run comes to it.
+        `lines` are `refused_end`'s."""
+        from wfpy.graph import connect
+
+        if self._frames_of_a_connect(lines) is None:
+            return None
+        given: tuple[list[Any], dict[str, Any]] = ([None] * by_place, dict.fromkeys(names))
+        try:
+            inspect.signature(connect).bind(*given[0], **given[1])
+            return None
+        except TypeError:
+            pass
+        try:
+            connect(*given[0], **given[1])  # Python's own words: its body is not reached
+        except TypeError as refused:
+            return str(refused)
+        return None
+
     def refused_end(
         self,
         role: str,
@@ -240,25 +283,16 @@ class Reader:
         `held_by` every name that has held that node and `current` those that
         do; `lines` a line of each function whose names they are, the one
         with the `connect()` first."""
+        frames = self._frames_of_a_connect(lines)
+        if frames is None:
+            return None
         from wfpy._action_keys import _static_actions, _told_whole
         from wfpy._agent_source import wfpy_name
         from wfpy._project_index import declared_as, declared_ports, reads_every_port
         from wfpy.graph import no_port_message, node_not_port_message
 
         tree = self.index.tree(self.file)
-        if tree is None:
-            return None
-        functions = [_function_at(tree, line) for line in lines]
-        if not functions or None in functions:
-            return None
-        frames = [function for function in functions if function is not None]
-        if not all(_every_run_comes_to(frame, line) for frame, line in zip(frames, lines)):
-            return None
-        # `connect` is wfpy's: the file may have one that takes nodes.
-        if wfpy_name(tree, ast.Name("connect", ast.Load())) != "connect" or any(
-            _times_bound(frame, "connect") for frame in frames
-        ):
-            return None
+        assert tree is not None  # the frames are of it
         written_out = _no_port_written_out(role, text)
         if written_out is not None:
             return NOT_A_PORT, written_out

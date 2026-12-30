@@ -432,6 +432,16 @@ def flow():
 """
 
 
+def _errored(nodes: list[dict[str, Any]], noted: str) -> dict[str, str]:
+    """The nodes marked with an error, each with what it says; `noted` is where
+    the sidecar's graph and the document keep it."""
+    return {
+        node.get("label", node["id"]): node[noted]["errorMessage"]
+        for node in nodes
+        if (node.get(noted) or {}).get("isErrored")
+    }
+
+
 def _refused_by_a_run(path: str) -> str | None:
     with pytest.raises(TypeError) as raised:
         _runtime(path)
@@ -480,15 +490,77 @@ def test_an_end_that_is_no_port_is_said_as_a_run_refuses_it(
     assert (
         wrong in Path(path).read_text(encoding="utf-8").splitlines()[said["location"]["line"] - 1]
     )
-    flagged = {
-        n["id"]: n["metadata"]["errorMessage"]
-        for n in graph["nodes"]
-        if (n.get("metadata") or {}).get("isErrored")
-    }
     # A run gives a node held by no public name its class's, numbered.
     node = "up_2" if node == "_hidden" else node
-    assert flagged == ({node: refusal} if node else {})
-    assert [e["message"] for e in _static(path)["errors"]][1:] == [refusal]
+    assert _errored(graph["nodes"], "metadata") == ({node: refusal} if node else {})
+    document = _static(path)
+    assert [e["message"] for e in document["errors"]][1:] == [refusal]
+    if node not in ("turns", "asked"):  # the document marks no `if_` or `loop`
+        assert _errored(document["nodes"], "meta") == ({node: refusal} if node else {})
+
+
+@pytest.mark.parametrize(
+    ("line", "nodes"),
+    [
+        ("connect(a.Out, to=b.In)", ["a", "b"]),
+        ("connect(source=a.Out, to=b.In)", ["a", "b"]),
+        ("connect(a.Out, source=b.In)", ["a", "b"]),
+        ("connect(a.Out, b.In, a.In)", ["a", "b"]),
+        ("connect(b.In)", ["b"]),
+        ('connect(getattr(a, "Out"), to="R")', ["a"]),
+        ('connect("Go", to="R")', []),
+        ("connect()", []),
+        ("short(b)", ["b"]),
+        ("with loop([1]):\n        connect(a.Out, to=b.In)", ["a", "b"]),
+    ],
+)
+def test_a_connection_of_no_source_and_target_is_said_as_a_run_refuses_it(
+    tmp_path: Path, line: str, nodes: list[str]
+) -> None:
+    """It is not drawn, and the graph says why."""
+    text = NO_PORT.replace("LINE", line)
+    path = _file(tmp_path, NAMED + f'def short(x):\n    connect(x.Out, to="R")\n\n\n{text}')
+    refusal = _refused_by_a_run(path)
+    assert str(refusal).startswith("connect() ")
+
+    graph = _sidecar(path)
+    (said,) = graph["errors"]
+    assert graph["partial"] is True
+    assert (said["severity"], said["message"]) == ("error", refusal)
+    assert said["code"] == "wrong_arguments"
+    wrong = 'connect(x.Out, to="R")' if line == "short(b)" else line.rpartition("\n")[2].strip()
+    written = Path(path).read_text(encoding="utf-8").splitlines()
+    assert written[said["location"]["line"] - 1].strip() == wrong
+    assert len(graph["edges"]) == 2
+
+    document = _static(path)
+    assert [e["message"] for e in document["errors"]][1:] == [refusal]
+    flagged = dict.fromkeys(nodes, refusal)
+    assert _errored(graph["nodes"], "metadata") == flagged
+    assert _errored(document["nodes"], "meta") == flagged
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "def connect(x, to): pass\n    connect(a.Out, to=b.In)",
+        "if many: return\n    connect(a.Out, to=b.In)",
+        "with contextlib.suppress(TypeError):\n        connect(a.Out, to=b.In)",
+        "connect(*[a.Out, b.In])",
+        "connect(a.Out, *[b.In])",
+        'connect(a.Out, **{"target": b.In})',
+        "connect(source=a.Out, target=b.In)",
+    ],
+)
+def test_no_arguments_a_run_takes_are_said_to_be_refused(tmp_path: Path, line: str) -> None:
+    text = NO_PORT.replace("LINE", line).replace('    connect("Go", b.In)\n', "")
+    if "def connect" in line:  # the workflow's other connection is that one's too
+        text = text.replace('    connect(b.Out, "R")\n', "")
+    path = _file(tmp_path, NAMED + text)
+    _runtime(path)
+    graph = _sidecar(path)
+    assert not graph.get("partial")
+    assert {e["severity"] for e in graph.get("errors") or []} <= {"warning"}
 
 
 @pytest.mark.parametrize(

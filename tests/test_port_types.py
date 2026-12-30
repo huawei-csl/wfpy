@@ -278,6 +278,7 @@ def test_an_alias_is_what_it_names() -> None:
     held: dict[str, Any] = {"File": File}
     exec("type Doc = File | None\ntype Tree = list[Tree]\ntype Pair[A] = tuple[A, A]", held)
     assert _short(read(held["Doc"])) == (UNION, FILE, NONE)
+    assert (read(held["Tree"]).text, read(held["Doc"]).text) == ("Tree", "File | None")
     tree = read(held["Tree"])  # it names itself, and the reading ends
     assert (tree.kind, tree.cls, takes(tree, [1]), takes(tree, 1)) == (CONTAINER, list, True, False)
     depth = 0
@@ -285,6 +286,54 @@ def test_an_alias_is_what_it_names() -> None:
         tree, depth = tree.items[0], depth + 1
     assert tree.kind == UNREAD and depth < 20
     assert read(held["Pair"][int]).kind == UNREAD
+
+
+_JSON = Union[dict[str, "Json"], list["Json"], str, int, float, bool, None]  # noqa: F821
+_TREE = dict[str, Optional["Tree"]]  # noqa: F821
+_ODD = list["Even"]  # noqa: F821
+_EVEN = dict[str, "Odd"]  # noqa: F821
+_WORD = "list[Word] | int"
+_NAMED = {"Json": _JSON, "Tree": _TREE, "Odd": _ODD, "Even": _EVEN, "Word": _WORD}
+_NAMED |= {"own.Word": _WORD, "own.Batch": Batch}
+_SAID = "dict[str, Json] | list[Json] | str | int | float | bool | None"
+
+
+@pytest.mark.parametrize(
+    ("declared", "text"),
+    [
+        (_JSON, _SAID),
+        ("Json", "Json"),
+        (list["Json"], "list[Json]"),  # noqa: F821
+        ("bytes | Json | None", "bytes | Json | None"),
+        (_TREE, "dict[str, Tree | None]"),
+        (_ODD, "list[dict[str, Odd]]"),
+        (_EVEN, "dict[str, list[Even]]"),
+        (_WORD, "list[Word] | int"),
+        ("own.Word", "own.Word"),
+        ("own.Batch", "Batch"),
+    ],
+    ids=str,
+)
+def test_a_type_that_names_itself_is_said_by_its_name(declared: Any, text: str) -> None:
+    form = read(declared, names=lambda name: _NAMED[name] if name in _NAMED else known_type(name))
+    assert form.text == text
+
+
+def test_a_type_that_names_itself_is_read_through_its_name() -> None:
+    """It is short where it is said, and as deep as before for the rule."""
+    names = {"Json": _JSON, "str": str}.__getitem__
+    json = read(_JSON, names=names)
+    assert feeds(read(dict[str, list[int]]), json) and feeds(json, read(list[dict[str, str]]))
+    assert not feeds(json, read(list[bytes])) and not feeds(read(list[list[bytes]]), json)
+
+
+def test_a_long_type_is_cut_where_it_is_said() -> None:
+    form = read(Literal[tuple(range(200))])
+    assert len(form.text) == 120
+    assert form.text.startswith("Literal[0, 1, 2") and form.text.endswith("...")
+    assert takes(form, 199) and not takes(form, 200)
+    held = read(list[Literal[tuple(range(200))]])
+    assert len(held.text) == 120 and not takes(held.items[0], 200)
 
 
 def test_the_names_of_a_text_are_the_callers_to_give() -> None:
