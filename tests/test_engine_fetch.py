@@ -907,6 +907,21 @@ def test_a_lora_is_pulled_by_the_engine_of_the_model_it_is_for(
     assert status == 2 and "--model goes with a LoRA" in said
 
 
+def test_a_pull_of_a_lora_that_leaves_nothing_ends_its_note(
+    paint: Paint, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Its own alone: the model's is of another question."""
+    _with_a_lora(paint)
+    code = paint.engine / "engine.py"
+    gone = "if os.path.exists(file) and not os.path.exists(HOME + '/gone'):"
+    code.write_text(code.read_text().replace("if os.path.exists(file):", gone))
+    (paint.home / "ink").write_bytes(b"i")
+    assert _needed(capsys)[0] == 0 and len(paint.project.notes()) == 2
+    (paint.home / "gone").touch()
+    assert _wfpy(capsys, "models", "pull", "--lora", "ink", "--model", "oil")[0] == 1
+    assert len(paint.project.notes()) == 1
+
+
 def test_a_lora_that_is_not_here_refuses_the_load_that_may_not_fetch_it(
     paint: Paint, capsys: pytest.CaptureFixture[str]
 ) -> None:
