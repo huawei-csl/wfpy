@@ -286,7 +286,11 @@ def _lines(
     key."""
     from wfpy import _hub_models as hub
 
+    users = connectors._users_file(workspace, None, None)
+    # As a pull has it (`_secret_pairs.token`): a mirror of the person's own is
+    # another address than the one the hub's variable is for.
     paired = token_env in connectors.HUB_TOKENS and engine.data["token_origin"] == connectors.HUB
+    paired = paired and users.hub(host) == connectors.HUB
     taken = set(connectors.load_models(workspace))
     if token_env and not paired:
         taken |= {grant.name for grant in connectors.model_grants(workspace)}
@@ -314,10 +318,14 @@ def _lines(
         which += [f"{key} = {hub._toml(value)}" for key, value in read]
         said["tokenTable"] = own = hub._token_table(name, token_env, host, which)
         # Whose code the engine is, where the project holds it.
-        users = connectors._users_file(workspace, None, None)
         for turn in _secret_pairs._holder_turns(users, engine):
             for kind, its_name, line in turn.lines:
-                own["lines"] += f"[{kind}.{its_name}]\n{line}\n"
+                table_line = _secret_pairs.head(kind, its_name)
+                if its_name in connectors._read_kind(users.path, kind):
+                    # A file that has one table twice is read by nothing.
+                    own["set"] = {"table": table_line, "lines": f"{line}\n"}
+                else:
+                    own["lines"] += f"{table_line}\n{line}\n"
     return said
 
 

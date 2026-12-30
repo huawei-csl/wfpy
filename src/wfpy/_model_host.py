@@ -152,6 +152,9 @@ AUDIO_EXTS = (".wav", ".flac", ".mp3", ".ogg")
 
 #: How often a request waiting for a model or a device looks at its cancel.
 _POLL_S = 0.2
+#: A file's time is written by a clock that may be this late, in seconds: a file
+#: that changed so little before a look is as one that changed after it.
+CLOCK_S = 0.01
 #: How often a load reads the files placed by hand for their hash, at most,
 #: where what a read found of them is not there after it (``_ListedFiles``).
 CHECKS_AT_MOST = 3
@@ -662,7 +665,9 @@ class Engine:
 
     def hub(self, op: str, request: dict[str, Any], job: Job) -> dict[str, Any]:
         """A question about models that no table names (``search``,
-        ``inspect``): no weight fetched, nothing written to its cache."""
+        ``inspect``): no weight fetched, nothing written to its cache. The
+        answer is the engine's own dict, with any key, so a line of the
+        protocol has it under one key, ``answer``, beside its own words."""
         raise HostError("bad-request", f"the engine '{self.name}' has no {op}")
 
 
@@ -2392,7 +2397,7 @@ def _left_by_a_download(
     not past ``by``: the download's end waits."""
     found = {}
     until = min(by, time.monotonic() + LEFT_LOOK_S)
-    for place in places:
+    for place in _its_own(places):
         folder, ending = partial_files(place)
         for root, _, names in os.walk(folder) if ending and os.path.isabs(folder) else ():
             if time.monotonic() > until:
@@ -2420,6 +2425,27 @@ def _left_by_a_download(
         for path in left[:LEFT_SAID]
     ]
     return {"left": said, "leftCount": len(left)}
+
+
+def _its_own(places: list[PartialFiles]) -> list[PartialFiles]:
+    """Of the places of a download's unfinished files, those that hold no
+    other: a ``fetch`` that says a folder within the one its ``look`` gave (a
+    model's own in a whole cache) says where its files are, and those beside it
+    may be another program's. One that only names a file to keep is none."""
+    folders = {
+        place: os.path.realpath(folder)
+        for place in places
+        for folder, ending in [partial_files(place)]
+        if ending and os.path.isabs(folder)
+    }
+    return [
+        place
+        for place, folder in folders.items()
+        if not any(
+            inner != folder and os.path.commonpath([inner, folder]) == folder
+            for inner in folders.values()
+        )
+    ]
 
 
 def _is_in(path: str, place: PartialFiles) -> bool:
@@ -3556,7 +3582,7 @@ def _worker_run(
         elif op == "pull":
             result = engine.pull(asked, Job(whost, request))
         elif op in ("search", "inspect"):
-            result = engine.hub(op, asked, Job(whost, request))
+            result = {"answer": engine.hub(op, asked, Job(whost, request))}
         elif op == "lorasMissing":
             result = {"missing": engine.loras_missing(asked, whost)}  # type: ignore[arg-type]
         elif op == "fetchLoras":
@@ -4468,7 +4494,7 @@ class WorkerEngine(Engine):
             )
         finally:
             host.end_worker(worker, "")
-        return {k: v for k, v in reply.items() if k not in ("id", "ok")}
+        return dict(reply["answer"])
 
     def loras_missing(self, request: dict[str, Any], host: Host) -> bool:
         worker = host.model_worker(str(request.get("key") or ""))
@@ -4948,6 +4974,38 @@ def _say_files(job: Job, files: list[str]) -> None:
         job.send("looked", restsOn=piece)
 
 
+#: The longest answer of a ``search`` or an ``inspect``, as JSON: a line of the
+#: protocol holds it, and the words around it.
+ANSWER_CHARS = MAX_LINE_BYTES - 1000
+
+
+def _is_count(number: Any) -> bool:
+    """Whether it is a whole number that a size, or a count of files, can be."""
+    return type(number) is int and 0 <= number < 1 << 63
+
+
+def _odd_number(value: Any, at: str = "", size: bool = False) -> str:
+    """What is wrong with the first number of an answer that no JSON holds
+    (nan, an infinity), that no float does, or that is no size where its key
+    says one (``bytes``, ``...Bytes``, ``files``); or empty."""
+    if isinstance(value, list):
+        each = [(f"{at}[{n}]", False, one) for n, one in enumerate(value)]
+    elif isinstance(value, dict):
+        each = [
+            (f"{at}.{key}".lstrip("."), key in ("bytes", "files") or key.endswith("Bytes"), one)
+            for key, one in value.items()
+        ]
+    elif isinstance(value, (int, float)) and not isinstance(value, bool):
+        if size and not 0 <= value < 1 << 63:
+            return f"Its {_start_of(at, 80)} must be a size, a number of 0 or more."
+        if not abs(value) <= sys.float_info.max:
+            return f"Its {_start_of(at, 80)} must be a finite number, or None."
+        return ""
+    else:
+        return ""
+    return next((said for where, its, one in each if (said := _odd_number(one, where, its))), "")
+
+
 def _search_takes(found: dict[str, Any]) -> str:
     """What a ``search`` must return, where ``found`` is not that; or empty."""
     rows = found.get("models")
@@ -5397,10 +5455,10 @@ class FolderEngine(Engine):
             must(key not in given or "why" in given, f"An answer with {key} must say why too.")
         must(unfinished is None or isinstance(unfinished, dict), counts)
         if unfinished is not None:
-            must(all(type(unfinished.get(key)) is int for key in ("bytes", "of")), counts)
+            must(all(_is_count(unfinished.get(key)) for key in ("bytes", "of")), counts)
             keys(unfinished, ("bytes", "of", *_UNFINISHED, "since"), "Its unfinished")
             more = [unfinished[key] for key in _UNFINISHED if key in unfinished]
-            must(all(type(n) is int and n >= 0 for n in more), "The rest are whole numbers too.")
+            must(all(map(_is_count, more)), "The rest are whole numbers too.")
             must(
                 isinstance(unfinished.get("since", ""), str),
                 "Its since must be the time its download began, a text.",
@@ -5416,7 +5474,7 @@ class FolderEngine(Engine):
             size is None
             or (
                 isinstance(size, dict)
-                and all(n is None or (type(n) is int and n >= 0) for n in size.values())
+                and all(n is None or _is_count(n) for n in size.values())
             ),
             "Its to_fetch must be a dict with files and bytes, two whole numbers.",
         )
@@ -5548,6 +5606,9 @@ class FolderEngine(Engine):
             pass
         elif request.get("download") and (found["why"] or found["unknown"]):
             self._fetch(asked, job, what, found)
+            # A download ends as it writes its last file, and wfpy notes no
+            # file as young as its look (`_ready_notes.write`).
+            time.sleep(2 * CLOCK_S)
             found = self._looked(asked, door, what)
             reply["downloaded"] = True
             if found["why"]:
@@ -5608,7 +5669,7 @@ class FolderEngine(Engine):
         """What its downloads that did not finish left, removed by itself."""
         answer = self._call("discard", asked, door)
         gone = answer if isinstance(answer, dict) else {}
-        if not all(type(gone.get(key)) is int and gone[key] >= 0 for key in ("files", "bytes")):
+        if not all(_is_count(gone.get(key)) for key in ("files", "bytes")):
             takes = "It must return a dict with files and bytes, two whole numbers."
             raise self._answered("discard", answer, takes)
         kept = {"partialsKept": gone["files"], "bytesKept": gone["bytes"]}
@@ -5629,17 +5690,21 @@ class FolderEngine(Engine):
         else:
             asked = {**self._asked(request), "prefer_variant": bool(request.get("preferVariant"))}
             answer = self._call("inspect", asked, _EngineJob(self, job.host, job.cancel, asked))
+        takes = ""
         try:
             said = json.loads(json.dumps(answer)) if isinstance(answer, dict) else None
+            takes = _odd_number(said)
         except (TypeError, ValueError, RecursionError):
             said = None
         if said is None:
             takes = "It must return a dict of texts, numbers, true or false, lists and dicts."
             raise self._answered(op, answer, takes)
         found: dict[str, Any] = said
-        takes = _search_takes(found) if op == "search" else _inspect_takes(found)
+        takes = takes or (_search_takes(found) if op == "search" else _inspect_takes(found))
         if takes:
             raise self._answered(op, answer, takes)
+        if op == "search":
+            found["models"] = found["models"][: asked["limit"]]
         refused = (found.get("checks") or {}).get("verdict") == "refused"
         if op == "inspect" and self._answers("look") and self._fetches(asked) and not refused:
             its = {key: found[key] for key in ("revision", "variant") if key in found}
@@ -5651,6 +5716,10 @@ class FolderEngine(Engine):
                 found["toFetch"] = looked["to_fetch"] or None
             except HostError:
                 pass  # its size is not known
+        size = len(json.dumps(found))
+        if size > ANSWER_CHARS:
+            most = f"It is {size:,} characters as JSON, and may be {ANSWER_CHARS:,} at most."
+            raise self._answered(op, answer, most)
         return found
 
     # Its LoRAs --------------------------------------------------------------
@@ -6782,7 +6851,7 @@ class Host:
             elif op == "estimate":
                 result = self.estimate(message)
             elif op in ("search", "inspect"):
-                result = self.hub(op, rid, message)
+                result = {"answer": self.hub(op, rid, message)}
             else:
                 result = self.release(message)
             self.reply(rid, **result)

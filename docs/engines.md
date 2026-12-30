@@ -613,7 +613,9 @@ beside `why`:
   left out. `keep` may also be the name of one such file, where the others in the
   folder are another download's.
 - Where only `fetch` knows the folder, call `job.partials(folder, remove="*.part")`
-  in it, **before** you open such a file.
+  in it, **before** you open such a file. A folder within the one that `look` gave
+  says more: other programs may write beside it, and wfpy then says as left only
+  what is in yours.
 
 **Call `job.progress` often.** The person sees it, and it is how wfpy knows that
 the download lives: a download that says nothing new for the host's
@@ -759,8 +761,11 @@ Leave out what you do not know:
 | `card` | `{"text": "..."}`, what its publisher wrote of it |
 
 Everything in both answers is text, numbers, `True` or `False`, lists and dicts. A key
-that is not here is given to whoever reads `--json`. wfpy asks your `look` how much there
-is to download, with `remote` and `sizes`. Load nothing here, and fetch no weight.
+that is not here is given to whoever reads `--json`, whatever its name. A number is no
+`nan` and no infinity, and one that says bytes is 0 or more. An answer has at most
+260,000 characters as JSON, and of `models` wfpy takes the first `limit`. wfpy asks your
+`look` how much there is to download, with `remote` and `sizes`. Load nothing here, and
+fetch no weight.
 
 For `inspect`, `request["token"]` is the name of the variable that the person gave
 with `--token-env`, or `None`. With that option wfpy asks nothing of an engine that

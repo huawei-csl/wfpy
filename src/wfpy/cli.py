@@ -1515,7 +1515,7 @@ def _needed_said(needed: Any) -> None:
         if not row.get("ready"):
             if may["allowed"]:
                 print(f"    a run may download it ({may['by']}: {may['file']})")
-            elif row["pull"]:
+            elif row["pull"] and row.get("state") not in _NO_PULL:
                 print(f"    fetch it: {shlex.join(row['pull'])}")
             for line in row.get("fix") or []:
                 print(f"    {line}")
@@ -1710,8 +1710,10 @@ def _models_hub(args: argparse.Namespace) -> None:
         if told is None:
             raise
         # The hub's words in it (an error of the hub's, a file's name) through
-        # the one door of the hub's text to a terminal; wfpy's own, a line each.
-        lines = told.split("\n") if own else [told]
+        # the one door of the hub's text to a terminal; wfpy's own, a line each,
+        # and the detail of an engine's fault (`_model_host._shown`) on its own.
+        first, mark, detail = told.partition("\n  Detail: ")
+        lines = told.split("\n") if own else [first, *([f"  Detail: {detail}"] if mark else [])]
         said_lines = "\n".join(_hub_models.shown(line, 2000) for line in lines)
         print(f"Error: {said_lines}", file=sys.stderr)
         sys.exit(1)
@@ -2186,7 +2188,10 @@ _CHECK_SAID = {
     "no-key": "no key",
 }
 
-#: The states of a LoRA's folder or file (``_lora_on_disk``).
+#: The states in which a pull would fail for the reason the check did.
+_NO_PULL = ("no-host", "no-engine")
+
+#: The states of a LoRA's folder or file (`_models_needed.lora_on_disk`).
 _FOUND_SAID = {"ready": "found", "not-cached": "not found", "refused": "found, and refused"}
 
 
@@ -2307,25 +2312,16 @@ def _unfinished_said(row: dict[str, Any]) -> str:
     )
 
 
-def _lora_on_disk(path: Path, weight_name: Any) -> tuple[str, str]:
-    """The state of a LoRA read where it is (`_models_needed.lora_on_disk`)."""
-    from wfpy._models_needed import lora_on_disk
-
-    return lora_on_disk(path, weight_name)
-
-
 def _lora_check(row: dict[str, Any], workspace: str) -> dict[str, Any]:
     """Whether a LoRA of `wfpy models list --check` is in the cache of the
     host `wfpy models pull --lora` fills (``_generation_runtime.lora_host``):
     the states of ``_model_check``."""
     from wfpy._generation_runtime import pull_lora
-    from wfpy._models_needed import asked
+    from wfpy._models_needed import asked, lora_said
 
     path = Path(str(row["model"]))
     if path.is_absolute():
-        state, reason = _lora_on_disk(path, row.get("weightName"))
-        return {"state": state, "ready": state == "ready", "cached": state != "not-cached",
-                "reason": reason}  # fmt: skip
+        return lora_said(path, row.get("weightName"))
     return asked(lambda: pull_lora(row["name"], workspace=workspace, download=False))
 
 

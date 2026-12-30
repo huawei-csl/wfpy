@@ -97,7 +97,7 @@ def _ask(
         reply = ask_hub(started, request, generations=generations)
     finally:
         REGISTRY.run_finished()
-    return {k: v for k, v in reply.items() if k not in ("id", "ok")}, spec
+    return dict(reply["answer"]), spec
 
 
 def _held_to_a_count(limit: int) -> None:
@@ -366,6 +366,8 @@ _THE_TABLES = ("revision", "variant")
 
 #: The most bytes of a string from the hub a line says (`shown`).
 SHOWN_MOST = 400
+#: No bound: for a line that wfpy wrote, and that a person pastes.
+WHOLE = 1 << 62
 
 
 def shown(text: Any, most: int = SHOWN_MOST) -> str:
@@ -387,11 +389,11 @@ def shown(text: Any, most: int = SHOWN_MOST) -> str:
 
 
 def _shown_all(value: Any) -> Any:
-    """Every string of an answer through `shown`; a table's ``lines``, wfpy's
-    own, line by line."""
+    """Every string of an answer through `shown`, a key too; a table's
+    ``lines``, wfpy's own, line by line and each whole, to be pasted."""
     if isinstance(value, dict):
         return {
-            k: "\n".join(shown(line) for line in v.split("\n"))
+            shown(k): "\n".join(shown(line, WHOLE) for line in v.split("\n"))
             if k == "lines" and isinstance(v, str)
             else _shown_all(v)
             for k, v in value.items()
@@ -896,6 +898,10 @@ def _tables_said(found: dict[str, Any]) -> list[str]:
 
         lines.append(f"  and these lines for your own settings, {_home_path(Path(token['file']))}:")
         lines += [f"    {line}" for line in token["lines"].splitlines()]
+        there = token.get("set")
+        if there:
+            lines.append(f"  and in the table {there['table']} that is there, set this line:")
+            lines += [f"    {line}" for line in there["lines"].splitlines()]
     return lines
 
 

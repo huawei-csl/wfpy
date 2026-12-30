@@ -201,7 +201,7 @@ def of_plan(plan: Any, source: str, *, allow_model_download: bool = False) -> Ne
     needed = Needed(file=str(Path(source).resolve()) if source else "", workflow="")
     needed.workflow = str(getattr(getattr(plan, "wf_def", None), "name", "") or "")
     options = {"source_path": source}
-    models: dict[str, Entry] = {}
+    models: dict[tuple[Any, str], Entry] = {}
     loras: dict[tuple[Any, ...], Entry] = {}
 
     def walk(at: Any, seen: set[int], within: str) -> None:
@@ -254,7 +254,7 @@ def of_plan(plan: Any, source: str, *, allow_model_download: bool = False) -> Ne
 
 
 def _of_an_agent(
-    models: dict[str, Entry],
+    models: dict[tuple[Any, str], Entry],
     loras: dict[tuple[Any, ...], Entry],
     resolved: Any,
     ask: Any,
@@ -279,7 +279,9 @@ def _of_an_agent(
     if not its_own and gen.on_disk(table, resolved.host) is None and not unfit:
         return
     nothing = _said("ready", f"the {table.engine} engine downloads nothing", True)
-    if key not in models:
+    # A model that two hosts load is looked for on each, in its own cache.
+    on_host = (resolved.host, key)
+    if on_host not in models:
         entry = _model_entry(table, resolved, revision, variant, source, allow_model_download)
         if its_own:
             entry.look = of_model(resolved, load)
@@ -291,8 +293,8 @@ def _of_an_agent(
             entry.on_disk = lambda: gen.on_disk(table, resolved.host) or nothing
         if not fetches:
             entry.row.update(_held_back())
-        models[key] = entry
-    entry = models[key]
+        models[on_host] = entry
+    entry = models[on_host]
     entry.row["agents"].append(instance)
     if ask.task == "image-to-video":
         entry.row.setdefault("referenceFrom", []).append(instance)
@@ -393,7 +395,7 @@ def _lora_entry(
     if local:
         path = Path(lora_id)
         entry.host = None
-        entry.on_disk = lambda: _said(*lora_on_disk(path, lora.weight_name))
+        entry.on_disk = lambda: lora_said(path, lora.weight_name)
     elif looks(table):
         entry.look = of_lora(resolved, load, lora)
         if entry.look.fix:
@@ -407,6 +409,13 @@ def _lora_entry(
 
 def _said(state: str, reason: str, cached: bool | None = None) -> dict[str, Any]:
     return {"state": state, "ready": state == "ready", "cached": cached, "reason": reason}
+
+
+def lora_said(path: Path, weight_name: Any) -> dict[str, Any]:
+    """`lora_on_disk` in the fields of a row: here (``cached``) or not, which
+    wfpy knows of every such LoRA, one it refuses too."""
+    state, reason = lora_on_disk(path, weight_name)
+    return _said(state, reason, state != NOT_HERE)
 
 
 def lora_on_disk(path: Path, weight_name: Any) -> tuple[str, str]:
@@ -858,7 +867,7 @@ __all__ = [
     "asked",
     "check",
     "check_before_run",
-    "lora_on_disk",
+    "lora_said",
     "needed_for",
     "of_plan",
     "refusal",
