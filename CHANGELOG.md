@@ -1666,9 +1666,9 @@ and Claude Code a turn as well.
   is given `locals()`, the edit is written and the reply has a warning with the
   line and what to write there (`renamed_port_named`, `deleted_port_named`). A
   word that is computed, as in `getattr(x, p)`, is said at the line that gives
-  it. Not followed, and not said: a class or a function that another file gets
-  by its name's text or by `importlib`, and a port got by `x.__getattr__` or
-  `operator.methodcaller` (`docs/sidecar.md` has the list).
+  it. `docs/sidecar.md` lists what is followed and the few forms that are
+  neither followed nor said, as a class of a module that another file imports by
+  a text it computes.
 - The direction a port declares is its side, whatever the port is called.
   `Report = Port[str](direction="in")` is an input for an inferred `action`,
   which consumes it; it was taken for an output by its name, so that the action

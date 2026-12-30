@@ -33,8 +33,14 @@ _BLOCKS = (cst.Module, cst.IndentedBlock, cst.SimpleStatementSuite, cst.SimpleSt
 _COMPREHENSIONS = (cst.ListComp, cst.SetComp, cst.DictComp, cst.GeneratorExp)
 _FUNCTIONS = (cst.FunctionDef, cst.Lambda)
 
+#: The methods of an object that give an attribute by its text.
+_GETS = ("__getattr__", "__getattribute__")
+
 #: What may give anything the file, or its modules, have a name for.
 _ANYTHING = ("globals", "eval", "import_module", "__import__")
+
+#: Those that give a module: no node, but what it has may be one.
+_MODULES = ("import_module", "__import__")
 
 
 @dataclasses.dataclass(frozen=True)
@@ -84,6 +90,8 @@ class Known:
     #: Whether a name of another file leads to a node of the class
     #: (`ProjectIndex.leading`).
     leads: Callable[[str], bool]
+    #: The modules of the project that the file imports whole, by their text.
+    modules: Collection[str]
     #: The functions, classes and lambdas of the module that a function which
     #: may have a node calls or hands on: whether one of another file does.
     given: Mapping[str, bool]
@@ -251,8 +259,11 @@ class _Reader:
 
     def _got(self, call: cst.Call) -> tuple[cst.BaseExpression, cst.BaseExpression] | None:
         """The object and the name of a `getattr(x, "Plain")`, by whatever name
-        the file calls it, or of an `attrgetter("Plain")(x)`."""
+        the file calls it, of an `x.__getattr__("Plain")`, or of an
+        `attrgetter("Plain")(x)`."""
         func, args = call.func, call.args
+        if isinstance(func, cst.Attribute) and func.attr.value in _GETS:
+            return (func.value, args[0].value) if len(args) == 1 and not args[0].star else None
         if isinstance(func, cst.Call):
             if len(args) != 1 or len(func.args) != 1 or args[0].star or func.args[0].star:
                 return None
@@ -304,7 +315,7 @@ class _Reader:
             if ref is not None:
                 return frozenset({self._known.of_class(ref)})
             node = node.value
-        return self._held(node)
+        return _OTHER if self._is_a_module(node) else self._held(node)
 
     def _strings(self, port: cst.BaseExpression) -> set[str] | None:
         """The strings the name `port` may hold, None where that is not read."""
@@ -515,11 +526,17 @@ class _Reader:
 
     def _held(self, value: cst.BaseExpression) -> Held:
         """What the expression `value` gives."""
+        from wfpy.rewrite import _dotted_name
+
         if isinstance(value, cst.Name):
             return self._held_by(value)
         if isinstance(value, cst.NamedExpr):
             return self._held(value.value)
         ref = self._type_text(value.func) if isinstance(value, cst.Call) else None
+        if isinstance(value, cst.Call) and (
+            _dotted_name(value.func).rpartition(".")[2] in _MODULES
+        ):
+            return _OTHER
         if ref is None or not isinstance(value, cst.Call):
             return self._not_read(value)
         fn = next((s for s in self._scopes(value) if isinstance(s, cst.FunctionDef)), None)
@@ -718,7 +735,10 @@ class _Reader:
         else:
             made = self._call_may_make(value, seen) if isinstance(value, cst.Call) else None
             parts = self._tree.children.get(id(value), ())
-            if isinstance(value, (cst.Attribute, cst.Arg, cst.Subscript)):
+            if isinstance(value, cst.Attribute) and self._is_a_module(value.value):
+                # A name of another file, and none that `_leads` says.
+                parts = [value.value] if value.attr.value == "__dict__" else []
+            elif isinstance(value, (cst.Attribute, cst.Arg, cst.Subscript)):
                 parts = [value.value]
             elif isinstance(value, cst.IfExp):
                 parts = [value.body, value.orelse]  # its test is no part of what it gives
@@ -758,17 +778,27 @@ class _Reader:
 
     def _leads(self, node: cst.BaseExpression) -> bool:
         """Whether `node`, a name or a dotted one, is what another file has that
-        leads to a node of the class, imported by the module or by a function."""
+        leads to a node of the class, or a whole module that has such a name."""
+        ref = self._imported(node)
+        return ref is not None and self._known.leads(ref)
+
+    def _is_a_module(self, node: cst.BaseExpression) -> bool:
+        """Whether `node` is a file of the project that this one imports."""
+        return bool(self._known.modules) and self._imported(node) in self._known.modules
+
+    def _imported(self, node: cst.BaseExpression) -> str | None:
+        """The text of `node`, a name or a dotted one that the module binds, or
+        an import that a function writes; None for anything else."""
         head = _head(node, cst.Attribute)
         scope = self._scope_of(head) if head is not None else None
         if head is None or (scope is not None and not isinstance(scope, cst.FunctionDef)):
-            return False
+            return None
         if scope is not None and not any(
             isinstance(line, (cst.Import, cst.ImportFrom))
             for line in self._giving(scope.body, head.value)
         ):
-            return False
-        return self._known.leads(self._engine._resolve_expr_code(node))
+            return None
+        return self._engine._resolve_expr_code(node)
 
     def _names_may_hold(self, call: cst.Call, seen: set[int]) -> bool:
         """Whether a name of the function that `call`, a `locals()`, is in may

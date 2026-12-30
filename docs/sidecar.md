@@ -812,14 +812,16 @@ Line 31 may name 'In' of 'x', by getattr(x, p). If so, write 'Input' where that 
 
 `portUses` names a file that reaches the class by its imports, those written in a
 function included: the class, a function, a method, a `lambda`, an object or a
-dict of another file that has it or was given it.
+dict of another file that has it or was given it, and the class got by its name's
+text (`getattr(tasks, kind)()`, `import_module("tasks").TaskA()`).
 
 These are not followed, and no entry says them:
 
-- a class or a function got by its name's text or by `importlib` in a file other
-  than the class's (`getattr(tasks, kind)()`);
-- a port got by a method of the node that wfpy does not read
-  (`x.__getattr__("In")`, `operator.methodcaller`);
+- in a file other than the class's, a class of a module that is imported by a
+  text which the file computes (`import_module(name)`) or got from `sys.modules`;
+- a port got by a `getattr` or an `attrgetter` that the file hands on
+  (`partial(getattr, x)("In")`, `map(attrgetter("In"), nodes)`), or by another
+  call that gives an attribute (`operator.methodcaller("__getattr__", "In")(x)`);
 - a file that is not in `usedIn`, and one outside the project.
 
 `reorderEntityPorts` puts a definition's ports in the order a diagram draws

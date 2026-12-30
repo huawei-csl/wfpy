@@ -184,6 +184,7 @@ FOLLOWED = {
     "a function whose calls are kept": "x = kept()\n" + C,
     "getattr by a second name": "x = Take()\nget = getattr\nconnect(m.A, get(x, 'Plain'))\n",
     "getattr of builtins": "x = Take()\nconnect(m.A, builtins.getattr(x, 'Plain'))\n",
+    "the method that getattr calls": "x = Take()\nconnect(m.A, x.__getattr__('Plain'))\n",
     "attrgetter": "x = Take()\nconnect(m.A, operator.attrgetter('Plain')(x))\n",
     "the class's own Ports": "x = Take()\nconnect(m.A, x.Second)\nkept = Alias.Ports.Plain\n",
 }
@@ -929,6 +930,43 @@ THROUGH = {
         "KINDS = {}\n\n\ndef add(kind):\n    KINDS[kind.__name__] = kind\n\n\nadd(Take)\n",
         "flow.py said",
     ),
+    "a class by its name's text": (
+        "x = getattr(tasks, 'Take')()\n" + C,
+        "import tasks\nfrom tasks import Make",
+        "",
+        "flow.py said",
+    ),
+    "a class by its name's text, in a dict": (
+        "x = vars(kit)['Take']()\n" + C,
+        "import tasks as kit\nfrom tasks import Make",
+        "",
+        "flow.py said",
+    ),
+    "a class by its name's text, imported in the body": (
+        "import tasks as kit\nx = kit.__dict__['Take']()\n" + C,
+        "from tasks import Make",
+        "",
+        "flow.py said",
+    ),
+    "a function that takes it by its name's text": (
+        "x = made('Take')\n" + C,
+        "from tasks import Make\nfrom helpers import made",
+        "import tasks\n\n\ndef made(kind):\n    return getattr(tasks, kind)()\n",
+        "flow.py said",
+    ),
+    "a module by its text": (
+        "x = import_module('tasks').Take()\n" + C,
+        "from importlib import import_module\n\nfrom tasks import Make",
+        "",
+        "flow.py said",
+    ),
+    "a function that imports a module by its text": (
+        "x = made('Take')\n" + C,
+        "from tasks import Make\nfrom helpers import made",
+        "import importlib\n\n\ndef made(kind):\n"
+        "    return getattr(importlib.import_module('tasks'), kind)()\n",
+        "flow.py said",
+    ),
     "a dataclass there": (
         "n = Nodes(Take())\nconnect(m.A, n.take.Plain)\n",
         "from tasks import Make, Take\nfrom helpers import Nodes",
@@ -1042,6 +1080,27 @@ def test_a_function_that_two_files_call_is_read_by_both(
     (said,) = answer["warnings"]
     line = _line_of(tasks, "connect(a.A, b.Plain)")
     assert said["message"].startswith(f"Line {line} still names 'Plain' of 'b', which may be a ")
+
+
+def test_what_a_module_has_beside_the_class_is_another(tmp_path: Path) -> None:
+    imports = "import tasks\nfrom tasks import Make, Take"
+    body = "x, y, z = Take(), tasks.Other(), tasks.nullcontext(tasks.Other())\n" + C
+    body += "connect(m.A, y.Plain)\nconnect(m.A, z.enter_result.Plain)\n"
+    path = _two_files(tmp_path, body, imports)
+
+    answer = _edit(tmp_path / "tasks.py", "renamePort", usedIn=_uses(tmp_path))
+
+    assert (answer["status"], answer["warnings"]) == ("ok", []), answer
+    after = path.read_text(encoding="utf-8")
+    assert "x.New" in after and "y.Plain" in after and "z.enter_result.Plain" in after
+
+
+def test_a_file_that_imports_another_module_by_its_text_is_not_named(tmp_path: Path) -> None:
+    imports = "from importlib import import_module\n\nfrom tasks import Make, Other"
+    body = "x = Other()\nimport_module('json').dumps({})\n" + C
+    _two_files(tmp_path, body, imports)
+
+    assert _uses(tmp_path) == []
 
 
 def test_a_class_of_the_name_in_another_file_is_another(tmp_path: Path) -> None:

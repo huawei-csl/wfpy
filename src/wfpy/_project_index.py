@@ -146,6 +146,7 @@ class ProjectIndex:
         self._bound: dict[tuple[Path, str, bool], Definition | External | None] = {}
         self._imports: dict[Path, list[ast.Import | ast.ImportFrom]] = {}
         self._two: dict[tuple[Path, str], bool] = {}
+        self._modules: dict[Path, dict[str, Path]] = {}
         self._resolved: dict[Path, Path] = {}
         # For a reader that only draws: a file that does not parse is read
         # from a repaired copy of its text (`_source_repair`). An op that
@@ -194,7 +195,7 @@ class ProjectIndex:
         path = Path(path).resolve()
         self._texts[path] = text
         self._trees.pop(path, None)
-        for read in (self._bound, self._imports, self._two):
+        for read in (self._bound, self._imports, self._two, self._modules):
             read.clear()
         self.errors.pop(path, None)
 
@@ -316,6 +317,27 @@ class ProjectIndex:
             if at is not None:
                 return _past_aliases(self, self.binding(*at))
         return bound
+
+    def modules(self, file: Path) -> dict[str, Path]:
+        """The files of the project that ``file`` imports whole, by the text it
+        reads each with: ``tasks`` after ``import tasks`` or ``from pkg import
+        tasks``, ``pkg.tasks`` after ``import pkg.tasks``."""
+        file = self._whole(file)
+        if file not in self._modules:
+            tree, found = self.tree(file), self._modules.setdefault(file, {})
+            statements = _module_statements(tree.body if tree is not None else [])
+            for stmt in (*statements, *self._inner_imports(file)):
+                for alias in stmt.names if isinstance(stmt, (ast.Import, ast.ImportFrom)) else ():
+                    dotted = alias.name
+                    if isinstance(stmt, ast.ImportFrom):
+                        source, package = self._import_source(file, stmt)
+                        if source is not None and source.name != "__init__.py":
+                            continue  # a name of a module, and no module
+                        dotted = f"{package}.{alias.name}"
+                    at = self.module_file(dotted, near=file)
+                    if at is not None:
+                        found[alias.asname or alias.name] = at
+        return self._modules[file]
 
     def _inner_imports(self, file: Path) -> list[ast.Import | ast.ImportFrom]:
         """The imports that the functions and the classes of ``file`` write."""
@@ -553,18 +575,23 @@ class ProjectIndex:
     ) -> tuple[set[Definition], set[str], set[Path], set[Path]]:
         """Each name of the modules ``files`` that leads to a node of ``target``:
         its own, and that of each class, function and value whose lines read one
-        of them; the names alone; those of ``files`` where a function that
-        `instances_of` does not cover reads one; and those with an instance."""
+        of them, or a whole module of one (``getattr(tasks, kind)``), or import
+        one by its text (``import_module("tasks")``); the names
+        alone; those of ``files`` where a function that `instances_of` does not
+        cover reads one; and those with an instance."""
         lead, words, may = {target}, {target.name}, {target.file}
+        homes = {target.file}  # the files of `lead`
         used: set[Path] = set()
         texts = {path: self.text(path) or "" for path in files}
         read: dict[Path, list[_Reads]] = {}
         grown = True
         while grown:
             grown = False
+            stems = {(of.parent if of.stem == "__init__" else of).stem for of in homes}
             for path, text in texts.items():
                 if path not in read:
-                    tree = self.tree(path) if any(word in text for word in words) else None
+                    named_in = any(word in text for word in (*words, *stems))
+                    tree = self.tree(path) if named_in else None
                     if tree is None:
                         continue
                     named = {
@@ -579,12 +606,20 @@ class ProjectIndex:
                     ]
                 for reads in read[path]:
                     own = {Definition(path, name) for name in reads.binds}
-                    if own <= lead or not self._reads_one_of(path, reads, lead, words):
+                    if own <= lead:
+                        continue
+                    whole = {self.modules(path).get(ref) for ref in reads.whole}
+                    if (
+                        not whole & homes
+                        and not reads.loaded & (words | stems)
+                        and not self._reads_one_of(path, reads, lead, words)
+                    ):
                         continue
                     if reads.function:
                         may.add(path)
                     if not reads.workflow:
                         lead |= own
+                        homes.add(path)
                         words |= reads.binds
                         grown = True
         return lead, words, may, used
@@ -749,11 +784,15 @@ def _given(
 @dataclasses.dataclass(frozen=True)
 class _Reads:
     """One statement of a module: the names it defines (not an import's), and
-    those it reads, dotted ones (``tasks.Take``) by their text."""
+    those it reads, dotted ones (``tasks.Take``) by their text, and in ``whole``
+    those of both of which it reads no attribute. ``loaded``: where it imports a
+    module by a text, each part of its strings and the attributes it reads."""
 
     binds: frozenset[str]
     names: frozenset[str]
     dotted: frozenset[str]
+    whole: frozenset[str]
+    loaded: frozenset[str]
     imports: tuple[ast.Import | ast.ImportFrom, ...]
     function: bool
     workflow: bool
@@ -808,7 +847,13 @@ def _reads(stmt: ast.stmt, but: set[int], filled: Mapping[str, set[str]]) -> _Re
         binds = {stmt.name}
     names: set[str] = set()
     dotted: set[str] = set()
+    whole: dict[int, str] = {}
+    heads: set[int] = set()
     for node in _run_in(stmt):
+        if isinstance(node, ast.Attribute) and node.attr != "__dict__":
+            heads.add(id(node.value))
+        if isinstance(node, (ast.Name, ast.Attribute)) and isinstance(node.ctx, ast.Load):
+            whole[id(node)] = _dotted_text(node) or ""
         if isinstance(node, ast.Name) and id(node) not in but:
             names.add(node.id)
         elif isinstance(node, ast.Attribute) and id(node) not in but:
@@ -822,11 +867,26 @@ def _reads(stmt: ast.stmt, but: set[int], filled: Mapping[str, set[str]]) -> _Re
         frozenset(binds),
         frozenset(names),
         frozenset(dotted),
+        frozenset(text for at, text in whole.items() if at not in heads),
+        _loaded(stmt),
         tuple(node for node in ast.walk(stmt) if isinstance(node, (ast.Import, ast.ImportFrom)))
         if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
         else (),
         function,
         isinstance(stmt, ast.FunctionDef) and is_workflow_function(stmt),
+    )
+
+
+def _loaded(stmt: ast.stmt) -> frozenset[str]:
+    """`_Reads.loaded` of ``stmt``."""
+    nodes = list(_run_in(stmt))
+    attributes = {node.attr for node in nodes if isinstance(node, ast.Attribute)}
+    called = attributes | {node.id for node in nodes if isinstance(node, ast.Name)}
+    if not called & {"import_module", "__import__"}:
+        return frozenset()
+    texts = (node.value for node in nodes if isinstance(node, ast.Constant))
+    return frozenset(
+        attributes.union(*(re.split(r"\W+", text) for text in texts if isinstance(text, str)))
     )
 
 

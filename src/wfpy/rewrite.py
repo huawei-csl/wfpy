@@ -10369,9 +10369,11 @@ class RewriteEngine:
         given: dict[Any, bool] = {}
         if any(Path(file).resolve() != here for file, _workflow, _names in self._port_uses(usedIn)):
             lead, given = self._project().leading(Definition(here, entity))
+        homes = {of.file for of in lead}
 
         def known(engine: RewriteEngine, drawn: dict[str, set[str]]) -> Known:
             index, file = engine._project(), Path(engine.file_path).resolve()
+            modules = index.modules(file) if lead else {}
 
             @functools.cache
             def has(ref: str) -> bool | None:
@@ -10396,13 +10398,16 @@ class RewriteEngine:
             @functools.cache
             def leads(ref: str) -> bool:
                 of = index.defined(file, ref) if lead else None
-                return isinstance(of, Definition) and of.file != file and of in lead
+                if isinstance(of, Definition):
+                    return of.file != file and of in lead
+                return modules.get(ref) in homes
 
             return Known(
                 of_class=has,
                 drawn=drawn,
                 instances=instances.get(id(engine), {}),
                 leads=leads,
+                modules=modules,
                 given={of.name: other for of, other in given.items() if of.file == file},
             )
 
