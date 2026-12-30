@@ -262,14 +262,14 @@ def test_a_sound_longer_than_the_model_makes_is_refused_in_its_words(
 
 
 @pytest.mark.parametrize(("kind", "dtype", "said"), [
-    ("nan", "float16", "it broke down at float16 for output 'S0', so nothing was saved. "
+    ("nan", "float16", "the model broke down at float16 for output 'S0', so nothing was saved. "
                        'Set dtype = "float32" in [models.'),
-    ("nan", "float32", "it broke down at float32 for output 'S0', so nothing was saved. "
+    ("nan", "float32", "the model broke down at float32 for output 'S0', so nothing was saved. "
                        "Try another prompt or seed. The model stays loaded."),
-    ("silent", "float16", "it made only silence for output 'S0', so nothing was saved. Try "
+    ("silent", "float16", "the model made only silence for output 'S0', so nothing was saved. Try "
                           'another prompt or seed. If it happens every time, set dtype = '
                           '"float32" in [models.'),
-    ("silent", "float32", "it made only silence for output 'S0', so nothing was saved. Try "
+    ("silent", "float32", "the model made only silence for output 'S0', so nothing was saved. Try "
                           "another prompt or seed. The model stays loaded."),
 ])  # fmt: skip
 def test_a_sound_of_numbers_not_finite_or_of_silence_is_not_delivered(
@@ -304,8 +304,9 @@ def test_a_compressed_sound_needs_the_hosts_ffmpeg_and_a_wav_does_not(
     tmp_path: Path, stub_python: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A .mp3 on a host whose imageio-ffmpeg finds no ffmpeg is refused
-    before any step (``engine-missing``) in words that name the install and
-    the .wav; a .wav is written; an ffmpeg that fails leaves no file."""
+    before any step (``engine-missing``) in words that say how to give it one
+    and name the .wav; a .wav is written; an ffmpeg that fails leaves no
+    file."""
     monkeypatch.delenv("IMAGEIO_FFMPEG_EXE", raising=False)
     folder = _audio_pipeline(tmp_path / "models" / "sao")
     with _stub_host(tmp_path, stub_python, WFPY_STUB_NO_FFMPEG=1) as host:
@@ -317,10 +318,11 @@ def test_a_compressed_sound_needs_the_hosts_ffmpeg_and_a_wav_does_not(
         steps = len(_events(tmp_path, "pipe.step"))
         host.request(_sound_request(tmp_path, folder, {"seconds": 1, "steps": 1}), timeout=60)
     assert missing.value.code == "engine-missing"
-    assert "cannot write a .mp3 file: it has no ffmpeg. Install it with: " in str(missing.value)
-    assert "-m pip install imageio-ffmpeg, or give the output port the extension .wav" in str(
-        missing.value
-    )
+    said = str(missing.value)
+    assert "cannot write a .mp3 file: the package imageio-ffmpeg is installed there, and" in said
+    # The package is there: to install it again would mend nothing.
+    assert "pip install" not in said and "name one with IMAGEIO_FFMPEG_EXE in the host's" in said
+    assert "or give the output port the extension .wav, which wfpy writes itself. Detail: " in said
     assert steps == 0
     with _stub_host(
         tmp_path, stub_python, IMAGEIO_FFMPEG_EXE=FFMPEG, WFPY_STUB_FFMPEG_FAILS=1
@@ -389,7 +391,7 @@ def test_a_picture_agent_on_a_sound_model_and_a_sound_agent_on_a_picture_model_a
     with _stub_host(tmp_path, stub_python) as host:
         for request, said in (
             (_load(sound, variant=None),
-             "it is a sound model (StableAudioPipeline), and the agent's output ports are "
+             "the model is a sound model (StableAudioPipeline), and the agent's output ports are "
              "images: give the agent audio output ports (.wav, .flac, .mp3, .ogg)"),
             (_audio_load(picture),
              "the agent's output ports are sounds, but this is an image model "
@@ -820,7 +822,7 @@ def test_a_sound_class_that_needs_a_sound_is_refused_by_name_and_a_mismatch_firs
 
     for cls, kind, words in (
         (StableAudio3InpaintPipeline, "audio", "This model needs 'audio'."),
-        (StableAudio3InpaintPipeline, "image", "it is a sound model"),
+        (StableAudio3InpaintPipeline, "image", "the model is a sound model"),
         (WanAnimatePipeline, "audio", "but this is a video model"),
         (WanAnimatePipeline, "video", "This model needs 'pose_video' and"),
     ):

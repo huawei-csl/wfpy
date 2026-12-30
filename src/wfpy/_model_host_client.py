@@ -2118,8 +2118,9 @@ def _generate_once(
             if not (pending.done or pending.interrupted or "started" in pending.events):
                 ended = _stop(host, rid, spec.cancel_grace_s, grace, stop_until)
                 raise ModelHostTimeout(
-                    f"waited longer than {spec.limit('wait_timeout_s')}, for the model and the "
-                    "device, or for the turn of a load that waits for room on the host"
+                    f"the generation waited longer than {spec.limit('wait_timeout_s')}, for the "
+                    "model and the device, or for the turn of a load that waits for room on the "
+                    "host"
                     + ("" if ended is not None else "; the host was stopped")
                 )
         if not pending.done and not pending.interrupted:
@@ -2149,14 +2150,17 @@ def _generate_once(
         ended = _stop(host, rid, clock.to_the_end(), both, stop_until)
         if ended is None:
             raise ModelHostTimeout(
-                f"took longer than {limit}, and did not stop within {grace}, after it was "
-                "cancelled; the host was stopped, and its models with it"
+                f"the generation took longer than {limit}, and did not stop within {grace}, after "
+                "it was cancelled; the host was stopped, and its models with it"
             )
         if ended.get("ok"):
             raise ModelHostTimeout(
-                f"took longer than {limit}: it ended after the limit, and its files are removed"
+                f"the generation took longer than {limit}: it ended after the limit, and its files "
+                "are removed"
             )
-        raise ModelHostTimeout(f"took longer than {limit} and was {_how_cancelled(ended)}")
+        raise ModelHostTimeout(
+            f"the generation took longer than {limit} and was {_how_cancelled(ended)}"
+        )
     except BaseException as exc:
         if not isinstance(exc, Exception):
             # An interrupt raised in this thread's own wait: a firing in a
@@ -2198,8 +2202,8 @@ def _wait_loaded(host: ModelHost, rid: int, pending: _Pending, stopping: list[bo
                 stopping.append(True)
                 ended = _stop(host, rid, spec.cancel_grace_s, spec.limit("cancel_grace_s"))
                 raise ModelHostTimeout(
-                    f"waited longer than {spec.limit('wait_timeout_s')}, for room on the host "
-                    "for the load, which a model in use held"
+                    f"the load waited longer than {spec.limit('wait_timeout_s')}, for room on the "
+                    "host, which a model in use held"
                     + ("" if ended is not None else "; the host was stopped")
                 )
             continue

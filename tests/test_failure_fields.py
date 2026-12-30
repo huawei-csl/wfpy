@@ -237,6 +237,8 @@ def _broken(folder: Path) -> Any:
 
 
 SOUNDS = [{"path": "a.mp3"}]
+#: To install the package again would mend nothing.
+NO_FFMPEG = "the package imageio-ffmpeg is installed there, and gives no ffmpeg."
 
 
 @pytest.mark.parametrize(
@@ -265,17 +267,19 @@ SOUNDS = [{"path": "a.mp3"}]
          "install wfpy[video] in it (or imageio imageio-ffmpeg, where wfpy is not installed), or"),
         (lambda _: driver._check_mp4_writer(HOST), ("imageio", "imageio_ffmpeg"),
          {"case": "no-ffmpeg", "packages": None, "command": None},
-         "this host cannot write the video: an .mp4 file is written through imageio's ffmpeg",
-         "install wfpy[video] in it"),
+         f"model host 'default' cannot write an .mp4 file: {NO_FFMPEG}",
+         "Install ffmpeg on that machine, or name one with IMAGEIO_FFMPEG_EXE in the host's env, "
+         "or give the output port the extension .gif"),
         (lambda _: driver._check_sound_writer(HOST, SOUNDS), (),
          {"case": "sound-writer", "packages": ["imageio-ffmpeg"],
           "command": _pip("imageio-ffmpeg")},
          "model host 'default' cannot write a .mp3 file: it has no ffmpeg.",
          f"Install it with: {_pip('imageio-ffmpeg')}, or give the output port"),
         (lambda _: driver._check_sound_writer(HOST, SOUNDS), ("imageio_ffmpeg",),
-         {"case": "no-ffmpeg", "packages": ["imageio-ffmpeg"],
-          "command": _pip("imageio-ffmpeg")},
-         "model host 'default' cannot write a .mp3 file: it has no ffmpeg.", "Install it with: "),
+         {"case": "no-ffmpeg", "packages": None, "command": None},
+         f"model host 'default' cannot write a .mp3 file: {NO_FFMPEG}",
+         "Install ffmpeg on that machine, or name one with IMAGEIO_FFMPEG_EXE in the host's env, "
+         "or give the output port the extension .wav, which wfpy writes itself."),
         (_peft, (),
          {"case": "lora", "packages": ["peft"], "command": _pip("peft"), "lora": None},
          "diffusers loads a LoRA through peft, which is not installed for this interpreter",

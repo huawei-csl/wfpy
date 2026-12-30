@@ -778,10 +778,10 @@ def test_a_reference_whose_white_is_unknown_is_refused(
     with pytest.raises(ModelHostError) as err:
         _run(flow, tmp_path, source, {"Reference": picture})
     assert err.value.code == "bad-input"
-    assert f"the reference image {picture} {said}" in str(err.value)
+    assert f"the reference image {said}" in str(err.value)
     assert (
         "and wfpy cannot know which value is white: save it as an 8-bit or 16-bit greyscale "
-        "image, or as RGB. This was the engine "
+        f"image, or as RGB. The image is {picture}. This was the engine "
     ) in str(err.value)
     assert _events(tmp_path, "pipe.call") == []
 
@@ -2259,7 +2259,7 @@ def test_a_hub_model_with_code_of_its_own_is_refused(tmp_path: Path, stub_python
     with pytest.raises(ModelHostError) as err:
         gen.pull_model("m", workspace=str(Path(source).parent))
     assert err.value.code == "unsafe-model"
-    assert "it asks to run code of its own, which wfpy never does" in str(err.value)
+    assert "the model asks to run code of its own, which wfpy never does" in str(err.value)
     # diffusers reads the model's model_index.json first, fetched into the
     # cache by the hub, and refuses before the snapshot: nothing else.
     assert [e["files"] for e in _events(tmp_path, "download.files")] == [["model_index.json"]]
@@ -8043,7 +8043,7 @@ def test_an_mp4_needs_the_video_extra_and_is_refused_before_a_step(
     tmp_path: Path, stub_python: str, no_video_python: str
 ) -> None:
     """Without imageio diffusers would fall back to OpenCV, and without an
-    ffmpeg it raises after the steps: the engine says what to install before
+    ffmpeg it raises after the steps: the engine says what is missing before
     the first step. A .gif needs Pillow alone."""
     folder = _video_pipeline(tmp_path / "models" / "v")
     with _stub_host(tmp_path, no_video_python) as host:
@@ -8061,9 +8061,10 @@ def test_an_mp4_needs_the_video_extra_and_is_refused_before_a_step(
         with pytest.raises(ModelHostError) as no_exe:
             host.request(_video_generate(tmp_path, folder, {"steps": 1}), timeout=60)
     assert no_exe.value.code == "engine-missing"
-    assert "imageio-ffmpeg finds no ffmpeg: RuntimeError: No ffmpeg exe could be found" in str(
-        no_exe.value
-    )
+    said = str(no_exe.value)
+    assert "the package imageio-ffmpeg is installed there, and gives no ffmpeg. Install" in said
+    assert "Detail: RuntimeError: No ffmpeg exe could be found" in said
+    assert "pip install" not in said and "wfpy[video]" not in said
     assert len(_events(tmp_path, "pipe.call")) == 1
 
 
@@ -8128,9 +8129,8 @@ def test_an_image_agent_on_a_video_model_is_told_so(tmp_path: Path, stub_python:
         with pytest.raises(ModelHostError) as err:
             host.request(_load(folder, variant=None), timeout=60)
     assert err.value.code == "unsupported-pipeline"
-    assert "it is a video model (CogVideoXPipeline), and the agent's output ports are images" in (
-        str(err.value)
-    )
+    says = "the model is a video model (CogVideoXPipeline), and the agent's output ports are images"
+    assert says in str(err.value)
 
 
 def test_a_video_refuses_a_sampler_a_lora_and_the_engine_s_own_arguments(

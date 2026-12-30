@@ -837,7 +837,7 @@ therefore reads the exception and not its class:
   is a mistake for whoever writes the engine, so a run's message does not say it:
   the run's record has it (`error.engineCode`), and `wfpy run --verbose` and
   `engines check` print it. An engine that gives no message is said to have
-  failed and not to have said why.
+  failed and to have given no reason.
 
 The codes are today's (`ERROR_CODES`), the whole list open to an engine but for
 `bad-request`, `cancelled` and `released`, which are the host's. An engine that

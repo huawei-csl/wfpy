@@ -2340,10 +2340,14 @@ def _download_failure(
     if _NO_SAFETENSORS in str(exc):
         return (
             "unsafe-model",
-            f"it has no safetensors weights for each of its parts, and wfpy reads no other: {text}",
+            "the model has no safetensors weights for each of its parts, and wfpy reads no other: "
+            + text,
         )
     if _REMOTE_CODE in str(exc):
-        return "unsafe-model", f"it asks to run code of its own, which wfpy never does: {text}"
+        return (
+            "unsafe-model",
+            f"the model asks to run code of its own, which wfpy never does: {text}",
+        )
     return "download-failed", f"the download failed: {text}"
 
 
@@ -3743,12 +3747,12 @@ def _check_kind(named: Any, kind: str, label: str) -> None:
             )
         elif makes == "audio":
             said = (
-                f"it is a sound model ({named.__name__}), and the agent's output ports are "
+                f"the model is a sound model ({named.__name__}), and the agent's output ports are "
                 f"{kind}s: give the agent audio output ports ({', '.join(AUDIO_EXTS)})"
             )
         elif makes == "video":
             said = (
-                f"it is a video model ({named.__name__}), and the agent's output ports are "
+                f"the model is a video model ({named.__name__}), and the agent's output ports are "
                 "images: give the agent video output ports (.mp4, .gif)"
             )
         else:
@@ -4029,7 +4033,8 @@ def _open_image(pil: Any, ops: Any, role: str, path: str) -> Any:
     except Exception as exc:  # noqa: BLE001 - whatever the library says of the file
         raise HostError(
             "bad-input",
-            f"the {role} image {path} cannot be read as an image: {type(exc).__name__}: {exc}",
+            f"the {role} image cannot be read as an image: {path}. Detail: "
+            f"{type(exc).__name__}: {exc}",
         ) from None
 
 
@@ -4045,8 +4050,9 @@ def _to_8_bits(image: Any, role: str, path: str) -> Any:
         low, high = image.getextrema()
         raise HostError(
             "bad-input",
-            f"the {role} image {path} is of floating-point values (Pillow's mode F, here from "
-            f"{low:g} to {high:g}), and wfpy cannot know which value is white: {convert}",
+            f"the {role} image is of floating-point values (Pillow's mode F, here from {low:g} "
+            f"to {high:g}), and wfpy cannot know which value is white: {convert}. The image is "
+            f"{path}",
         )
     if image.mode != "I":
         image = image.convert("I")
@@ -4054,9 +4060,9 @@ def _to_8_bits(image: Any, role: str, path: str) -> Any:
     if low < 0 or high > 65535:
         raise HostError(
             "bad-input",
-            f"the {role} image {path} is of 32-bit integers from {low} to {high} (Pillow's mode "
-            f"I), beyond the 0 to 65535 of a 16-bit image, and wfpy cannot know which value is "
-            f"white: {convert}",
+            f"the {role} image is of 32-bit integers from {low} to {high} (Pillow's mode I), "
+            "beyond the 0 to 65535 of a 16-bit image, and wfpy cannot know which value is white: "
+            f"{convert}. The image is {path}",
         )
     return image.point(lambda value: value * (255 / 65535))
 
@@ -4484,10 +4490,10 @@ def _check_sound(sound: _Sound, output: dict[str, Any], model: Any, name: str, r
             if dtype != "float32"
             else "Try another prompt or seed."
         )
-        said = f"it broke down at {dtype} for output {port!r}, so nothing was saved. {cure}"
+        said = f"the model broke down at {dtype} for output {port!r}, so nothing was saved. {cure}"
     else:
-        said = f"it made only silence for output {port!r}, so nothing was saved. Try another "
-        said += "prompt or seed."
+        said = f"the model made only silence for output {port!r}, so nothing was saved. "
+        said += "Try another prompt or seed."
         if dtype != "float32":
             said += f' If it happens every time, set dtype = "float32" in [models.{table}].'
     raise HostError("blank-output", f"{said} The model stays loaded. {detail}")
@@ -4513,20 +4519,36 @@ def _check_sound_writer(host: Host, outputs: list[dict[str, Any]]) -> None:
         return
     except Exception as exc:  # noqa: BLE001 - said as the detail
         why = f"{type(exc).__name__}: {_first_line(exc)}"
+    cannot = f"model host '{host.name}' cannot write a {' or '.join(exts)} file"
+    instead = "give the output port the extension .wav, which wfpy writes itself"
+    if _found("imageio_ffmpeg"):
+        raise HostError("engine-missing", _no_ffmpeg(cannot, instead, why))
     command = _pip(["imageio-ffmpeg"])
     said = InParts(
-        ("reason", f"model host '{host.name}' cannot write a {' or '.join(exts)} file: it has no "
-         "ffmpeg."),
+        ("reason", f"{cannot}: it has no ffmpeg."),
         ("", " "),
-        ("fix", f"Install it with: {command}, or give the output port the extension .wav, which "
-         "wfpy writes itself."),
+        ("fix", f"Install it with: {command}, or {instead}."),
         ("", " Detail: "),
         ("detail", why),
-        # With the package here and no ffmpeg in it, another install may not mend it.
-        case="no-ffmpeg" if _found("imageio_ffmpeg") else "sound-writer",
-        packages=["imageio-ffmpeg"], python=_this_python(), command=command,
+        case="sound-writer", packages=["imageio-ffmpeg"], python=_this_python(), command=command,
     )  # fmt: skip
     raise HostError("engine-missing", said)
+
+
+def _no_ffmpeg(cannot: str, instead: str, why: str) -> InParts:
+    """A sound or a video that is not written for want of an ffmpeg, though the
+    package that brings one is installed: to install the package again would
+    not mend it, and no command is given."""
+    return InParts(
+        ("reason", f"{cannot}: the package imageio-ffmpeg is installed there, and gives no "
+         "ffmpeg."),
+        ("", " "),
+        ("fix", "Install ffmpeg on that machine, or name one with IMAGEIO_FFMPEG_EXE in the "
+         f"host's env, or {instead}."),
+        ("", " Detail: "),
+        ("detail", why),
+        case="no-ffmpeg", python=_this_python(),
+    )  # fmt: skip
 
 
 def sound_parts(path: str) -> list[str]:
@@ -4986,7 +5008,7 @@ def packages_lacking(classes: list[str], host_name: str) -> dict[str, Any] | Non
         "packages": dists,
         "host": host_name,
         "python": sys.executable,
-        "install": f"{sys.executable} -m pip install {' '.join(dists)}",
+        "install": _pip(dists),
         "fix": f"Install it in the Python of model host '{host_name}'.",
         "detail": f"{' and '.join(dists)} {are} not installed for {sys.executable}. "
         + " ".join(why),
@@ -5384,7 +5406,7 @@ def refused_before_load(
             asked = ", ".join(f"{a!r} {s:g}" for a, s in sorted(over.items()))
             said.add(
                 "length",
-                f"{label}: it makes at most {_seconds_said(most)} seconds of sound, and "
+                f"{label}: the model makes at most {_seconds_said(most)} seconds of sound, and "
                 f"options['seconds'] asks for more ({asked}). Detail: {detail}",
                 case="too-long", longest=_seconds_said(most), asked=over, detail=detail,
             )  # fmt: skip
@@ -5577,27 +5599,25 @@ def _check_mp4_writer(host: Host) -> None:
     but without imageio-ffmpeg (``AttributeError: Found an existing imageio
     backend ...``)."""
     missing = [dist for module, dist in _MP4_NEEDS if not _found(module)]
-    why = ""
     if not missing:
         try:
             importlib.import_module("imageio_ffmpeg").get_ffmpeg_exe()
             return
-        except Exception as exc:  # noqa: BLE001 - said as the reason
-            why = f"imageio-ffmpeg finds no ffmpeg: {type(exc).__name__}: {_first_line(exc)}"
-    else:
-        are = "is" if len(missing) == 1 else "are"
-        why = f"it needs {' and '.join(missing)}, which {are} not installed for this interpreter"
+        except Exception as exc:  # noqa: BLE001 - said as the detail
+            why = f"{type(exc).__name__}: {_first_line(exc)}"
+        cannot = f"model host '{host.name}' cannot write an .mp4 file"
+        instead = "give the output port the extension .gif"
+        raise HostError("engine-missing", _no_ffmpeg(cannot, instead, why))
+    are = "is" if len(missing) == 1 else "are"
     said = InParts(
         ("", f"host '{host.name}' ({sys.executable}): "),
         ("reason", "this host cannot write the video: an .mp4 file is written through imageio's "
-         f"ffmpeg, and {why}"),
+         f"ffmpeg, and it needs {' and '.join(missing)}, which {are} not installed for this "
+         "interpreter"),
         ("", ": "),
         ("fix", "install wfpy[video] in it (or imageio imageio-ffmpeg, where wfpy is not "
          "installed), or give the output port the extension .gif"),
-        # With both packages here and no ffmpeg found, another install may not mend it.
-        case="video-writer" if missing else "no-ffmpeg",
-        packages=missing or None, python=_this_python(),
-        command=_pip(missing) if missing else None,
+        case="video-writer", packages=missing, python=_this_python(), command=_pip(missing),
     )  # fmt: skip
     raise HostError("engine-missing", said)
 
@@ -9543,7 +9563,7 @@ def _text_of(value: Any) -> str:
 def _error_words(exc: BaseException) -> str:
     """The class and the words of an error that wfpy has no words for."""
     said = _text_of(exc)
-    return f"{type(exc).__name__}: {said}" if said else type(exc).__name__
+    return f"{type(exc).__name__}: {said or 'it gave no reason'}"
 
 
 def _shown(text: Any, lines: bool = False) -> str:
@@ -10580,7 +10600,8 @@ class _EngineJob:
     def error(
         self, code: str, message: str, *, untrusted: bool = False, lora: str | None = None
     ) -> HostError:
-        return HostError(str(code), _text_of(message), untrusted=untrusted, lora=lora)
+        said = "" if message is None else _text_of(message)
+        return HostError(str(code), said, untrusted=untrusted, lora=lora)
 
     def option(self, name: str) -> Any:
         options = self._asked.get("options") or {}
@@ -10708,8 +10729,8 @@ class _EngineJob:
                 cure += f' If it happens every time, set dtype = "float32" in {self._table()}.'
             raise HostError(
                 "blank-output",
-                f"it made {what} for output {port!r}, so nothing was saved. {cure} The model "
-                "stays loaded.",
+                f"the model made {what} for output {port!r}, so nothing was saved. {cure} The "
+                "model stays loaded.",
             )
         made = _write_sound(
             sound, int(rate), output, self._asked["_message"], self._asked["options"],
@@ -10908,7 +10929,7 @@ class FolderEngine(Engine):
         return self._fault(said, exc)
 
     def _no_words(self) -> str:
-        return f"the engine '{self.name}' failed, and did not say why"
+        return f"the engine '{self.name}' failed, and gave no reason"
 
     def _fault(self, said: str, exc: BaseException | None = None) -> HostError:
         """A fault of the engine's code, after which its process is not used

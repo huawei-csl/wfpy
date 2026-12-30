@@ -2552,6 +2552,26 @@ def cancelled_by_an_interrupt(error: BaseException) -> bool:
     )
 
 
+def _host_before(text: str, host: str) -> tuple[str, str] | None:
+    """What a message has before its reason of the host it is of: ``host 'x': ``,
+    or ``host 'x' (<its interpreter>): ``, whose path may hold parentheses. The
+    interpreter, in its parentheses after a space, and what comes after."""
+    named = f"host '{host}'"
+    if not text.startswith(named):
+        return None
+    end = len(named)
+    if text.startswith(" (", end):
+        depth = 0
+        for end in range(end + 1, len(text)):
+            depth += {"(": 1, ")": -1}.get(text[end], 0)
+            if depth == 0:
+                break
+        end += 1
+    if not text.startswith(": ", end):
+        return None
+    return text[len(named) : end], text[end + 2 :]
+
+
 def _reason_first(
     text: str,
     instance: str,
@@ -2571,12 +2591,11 @@ def _reason_first(
     model = {"name": table.name, "id": _model_id(table), "revision": revision or None}
     its_label = _model_label({"model": _model_id(table), "revision": revision})
     failed = f"the engine '{table.engine}' failed: "
-    its_host = re.compile(rf"host '{re.escape(host)}'( \([^()]*\))?: ")
     while True:
-        said = its_host.match(reason)
-        if said is not None:
-            interpreter += said.group(1) or ""
-            reason = reason[said.end() :]
+        of_host = _host_before(reason, host)
+        if of_host is not None:
+            interpreter += of_host[0]
+            reason = of_host[1]
         elif reason.startswith(f"{its_label}: "):
             model_label = its_label if its_label != table.name else ""
             reason = reason[len(its_label) + 2 :]

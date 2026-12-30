@@ -48,6 +48,10 @@ def generate(model, request, job):
     said = request["prompt"].split(", go")[0]
     if said == "raises":
         return {}["ear"]
+    if said == "raises nothing":
+        raise ValueError()
+    if said == "says None":
+        raise job.error("bad-input", None)
     if said == "exits":
         raise SystemExit(3)
     if said == "stops":
@@ -125,13 +129,15 @@ UNLOADED = " The model was unloaded, and loads again at its next use."
     ("prompt", "reason", "unloaded"),
     [
         ("raises", "KeyError: 'ear'.", True),
+        ("raises nothing", "ValueError: it gave no reason.", True),
+        ("says None", "the engine 'mine' failed, and gave no reason.", False),
         ("exits", "the engine's code called sys.exit(3), which an engine ma", True),
         ("stops", "the engine raised job.Cancelled, and nothing was stopped", True),
         ("makes nothing", "the engine 'mine' wrote no file for output 'Picture'.", False),
         ("moon|The moon is full.", "The moon is full.", True),
-        ("moon|", "the engine 'mine' failed, and did not say why.", True),
+        ("moon|", "the engine 'mine' failed, and gave no reason.", True),
         ("bad-input|The picture is empty.", "The picture is empty.", False),
-        ("bad-input|", "the engine 'mine' failed, and did not say why.", False),
+        ("bad-input|", "the engine 'mine' failed, and gave no reason.", False),
         ("not-cached|The voice 'ana' is not here.", "The voice 'ana' is not here.", False),
         ("out-of-memory|The card is full!", "The card is full!", False),
     ],
@@ -376,6 +382,77 @@ def test_the_drivers_reason_is_seen(
     assert python is None or f"on the host 'default' {python.group(1)}." in said
 
 
+#: A path of a length that people have, which would hide what comes after it.
+FAR = "a-project-of-mine/pictures-of-the-summer/of-last-year/at-the-harbour/day.png"
+
+
+def _picture(mode: str, *values: float) -> Callable[[Path], Any]:
+    """An input image that the driver cannot take, by its mode in Pillow."""
+
+    class Values:
+        def getextrema(self) -> tuple[float, ...]:
+            return values
+
+    image = Values()
+    image.mode = mode  # type: ignore[attr-defined]
+    return lambda folder: driver._to_8_bits(image, "reference", str(folder / FAR))
+
+
+def _not_a_picture(folder: Path) -> Any:
+    def opens(path: str) -> Any:
+        raise OSError(f"cannot identify image file {path!r}")
+
+    driver._open_image(SimpleNamespace(open=opens), None, "reference", str(folder / FAR))
+
+
+def _of_kind(made: str, kind: str) -> Callable[[Path], Any]:
+    named = {"sound": StableAudioPipeline, "video": WanPipeline}[made]
+    return lambda _: driver._check_kind(named, kind, LABEL)
+
+
+def _download(error: str) -> Callable[[Path], Any]:
+    def ask(_: Path) -> Any:
+        raise HostError(*driver._download_failure(ValueError(error), {"model": "org/m"}))
+
+    return ask
+
+
+class StableAudioPipeline:
+    def __call__(self, prompt: str, audio_end_in_s: float = 1.0) -> Any: ...
+
+
+class WanPipeline:
+    def __call__(self, prompt: str, num_frames: int = 1) -> Any: ...
+
+
+@pytest.mark.parametrize(
+    ("ask", "code", "seen"),
+    [
+        (_picture("F", 0.0, 1.0), "bad-input", "the reference image is of floating-point values"),
+        (_picture("I", 0, 70000), "bad-input", "the reference image is of 32-bit integers from 0"),
+        (_not_a_picture, "bad-input", "the reference image cannot be read as an image: "),
+        (_of_kind("sound", "image"), "unsupported-pipeline", "the model is a sound model (Stable"),
+        (_of_kind("video", "image"), "unsupported-pipeline", "the model is a video model (WanPip"),
+        (_download(driver._NO_SAFETENSORS), "unsafe-model",
+         "the model has no safetensors weights for each of its par"),
+        (_download(driver._REMOTE_CODE), "unsafe-model",
+         "the model asks to run code of its own, which wfpy never "),
+    ],
+)  # fmt: skip
+def test_a_reason_has_its_subject_and_a_path_comes_after_it(
+    tmp_path: Path, ask: Callable[[Path], Any], code: str, seen: str
+) -> None:
+    """In the first words, where a row or a notification ends: what is wrong,
+    and of what. A path a person has is longer than all of them."""
+    with pytest.raises(Exception) as err:
+        ask(tmp_path)
+    said = _said(str(err.value))
+    assert getattr(err.value, "code", None) == code, repr(err.value)
+    assert said[:SEEN].startswith(f"painter: {seen}"[:SEEN]), said
+    if FAR in said:
+        assert said.index(FAR) > said.index(seen) + len(seen) - 1
+
+
 def _said(message: str, released: bool = False) -> str:
     vega = ModelTable("vega", model="segmind/Segmind-Vega")
     ink = LoraTable("ink", model="org/ink", weight_name="ink.safetensors")
@@ -397,6 +474,15 @@ def _said(message: str, released: bool = False) -> str:
             f"painter: it stopped. This was the engine 'diffusers' with the model 'vega' "
             f"({LABEL}), on the host 'default' (cuda:0).",
         ),
+        # A folder's name with parentheses in it is the interpreter's all the same.
+        (
+            "host 'default' (/opt/python (3.12)/bin/python): it (the card) stopped: no (x): y",
+            "painter: it (the card) stopped: no (x): y. This was the engine 'diffusers' with the "
+            "model 'vega', on the host 'default' (/opt/python (3.12)/bin/python).",
+        ),
+        ("host 'default' (/a: b (c): d/python): no: x",
+         "painter: no: x. This was the engine 'diffusers' with the model 'vega', on the host "
+         "'default' (/a: b (c): d/python)."),
         # The end of a log, or a command, keeps its last line to itself.
         (
             "model host 'default' (pid 7) exited with status 1; the end of its stderr:\nBoom",

@@ -4219,9 +4219,9 @@ its VAE says (`sampling_rate`, or its vocoder's), its size checked against
 bits, rounded half to even and interleaved by PyTorch in the worker
 (`_sound_samples`: no Python number is made of a sample; 600 s of stereo
 takes under a second). It is refused (`blank-output`, nothing written, the
-model kept) where a sample is not finite ("it broke down at float16 ...
+model kept) where a sample is not finite ("the model broke down at float16 ...
 Set dtype = "float32"", or, at float32 already, another prompt or seed) or
-every sample is below one step of a 16-bit file (`SILENT`: "it made only
+every sample is below one step of a 16-bit file (`SILENT`: "the model made only
 silence ... Try another prompt or seed", the dtype only if it happens every
 time). A `.wav` is written by the standard library (16-bit, the call's
 channels and rate, the channels interleaved), with the generation's facts as JSON in its `LIST`/`INFO`/`ICMT`

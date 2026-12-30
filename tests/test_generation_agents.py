@@ -2430,9 +2430,8 @@ def test_a_text_file_on_an_image_input_is_a_bad_input_that_names_its_role(
             source_path=_project(tmp_path),
         )
     assert err.value.code == "bad-input"
-    assert f"the reference image {reference.resolve()} is not a PNG, JPEG, WebP or GIF" in str(
-        err.value
-    )
+    says = f"the reference image is not a PNG, JPEG, WebP or GIF: {reference.resolve()}. "
+    assert says in str(err.value)
 
 
 @pytest.mark.parametrize(
