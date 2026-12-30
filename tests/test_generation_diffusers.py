@@ -5858,10 +5858,15 @@ spec = importlib.util.spec_from_file_location("the_host_file", sys.argv[1])
 host = importlib.util.module_from_spec(spec)
 sys.modules["the_host_file"] = host
 spec.loader.exec_module(host)
-host.DOWNLOAD_END_S = host.END_LATE_S = 0.1
+host.DOWNLOAD_END_S = 0.1
 host._stop_download = lambda *held: time.sleep(600)
 if sys.argv[3] == "its removal too":
     host._remove_scratch = lambda *held: time.sleep(600)
+if sys.argv[3] == "its kill too":
+    def waits(self, seconds):
+        time.sleep(seconds)
+        raise subprocess.TimeoutExpired("the download", seconds)
+    host._Starter.wait = waits
 folder, scratch = sys.argv[2], sys.argv[2] + "/scratch"
 os.mkdir(scratch)
 open(folder + "/closed.x", "w").close()
@@ -5872,7 +5877,7 @@ host._end_download_main(os.getppid(), host.PartialFiles(folder, "*.x"), scratch=
 """
 
 
-@pytest.mark.parametrize("held", ["its stop", "its removal too"])
+@pytest.mark.parametrize("held", ["its stop", "its kill too", "its removal too"])
 def test_what_ends_a_download_from_outside_has_a_bound(tmp_path: Path, held: str) -> None:
     """It may have stopped the download when a disk holds it: past its bound
     it kills the download, which nobody else would continue, and ends. What

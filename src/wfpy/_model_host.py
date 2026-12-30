@@ -2744,7 +2744,7 @@ def _end_download_main(download: int, *places: PartialFiles, scratch: str = "") 
 
     def tidy() -> None:
         try:
-            starter.wait(END_LATE_S)
+            starter.wait(END_LATE_S / 2)
         except subprocess.TimeoutExpired:
             pass  # killed, and the disk holds a thread of it
         if ended.said is not None:
