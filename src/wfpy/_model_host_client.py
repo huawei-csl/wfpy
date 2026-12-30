@@ -79,6 +79,7 @@ import atexit
 import collections
 import dataclasses
 import errno
+import functools
 import json
 import logging
 import os
@@ -543,6 +544,8 @@ class ModelHost:
     #: A request that may download was sent: the host's group may hold a
     #: download, whose partial files its end removes (``_end_group``).
     _may_download = False
+    #: When the end of the host's group is over, once it has begun.
+    _group_end: float | None = None
     #: The folders the host named for its downloads, each with the pattern
     #: of a download's partial files there (the ``cache`` and ``partials`` of
     #: a ``downloading`` event): the only files the end of its group removes.
@@ -801,15 +804,17 @@ class ModelHost:
             return
         self._finish()
 
-    def kill(self) -> None:
+    def kill(self, by: float | None = None) -> None:
         """Kill the host, and on POSIX every process of its group: an engine's
-        helper that held a pipe of the host would keep its reader waiting."""
+        helper that held a pipe of the host would keep its reader waiting.
+        ``by``: when the caller's own wait ends, and may end this process,
+        which would leave a group stopped and not yet killed so for good."""
         proc = self._proc
         if proc is None:
             return
         self._closing.set()
         if os.name == "posix":
-            self._kill_group()
+            self._kill_group(by)
         else:  # pragma: no cover - Windows is not tested
             try:
                 proc.kill()
@@ -821,16 +826,18 @@ class ModelHost:
             )
         self._finish()
 
-    def _kill_group(self) -> None:
+    def _kill_group(self, by: float | None = None) -> None:
         """On POSIX, kill the host's process group: the host, and the helpers
         its engine started, which hold its pipes and have no use without it.
         Only while the host is not reaped (see the module's docstring)."""
         with self._reap_lock:
-            self._signal_group()
+            self._signal_group(by)
 
-    def _signal_group(self) -> None:
+    def _signal_group(self, by: float | None = None) -> None:
         """``_kill_group``, under ``_reap_lock``: on Linux, with the partial
-        files of the group's downloads removed (``_end_group``)."""
+        files of the group's downloads removed (``_end_group``). The end of a
+        host's group has one deadline, however often this is called: what a
+        first call killed and the disk still holds is not waited for again."""
         proc = self._proc
         if _GROUP_END_TRACE:
             _trace(
@@ -841,13 +848,18 @@ class ModelHost:
             )
         if os.name != "posix" or proc is None or proc.returncode is not None:
             return
+        if self._group_end is None:
+            self._group_end = time.monotonic() + GROUP_END_S
+        if by is not None:
+            self._group_end = min(self._group_end, by)
+        end = self._group_end
         if not self._may_download:
             _kill(proc.pid)
         elif not _GROUP_END_TRACE:
-            _end_group(proc.pid, self.spec.name, self._download_caches, self._held)
+            _end_group(proc.pid, self.spec.name, self._download_caches, self._held, by=end)
         else:
             try:
-                _end_group(proc.pid, self.spec.name, self._download_caches, self._held)
+                _end_group(proc.pid, self.spec.name, self._download_caches, self._held, by=end)
             except BaseException as exc:
                 _trace(f"host {self.spec.name}: _end_group raised {exc!r}")
                 raise
@@ -1435,11 +1447,12 @@ class ModelHost:
             self._finish()
 
 
-#: How long the end of a host's group waits for its processes to be stopped
-#: before it reads their files (as the host's own ``STOPPED_WAIT_S``), and
-#: then for its killed processes to be gone.
-GROUP_STOPPED_WAIT_S = 0.5
-GROUP_GONE_WAIT_S = 2.0
+#: How long the end of a host's group takes, in all: the wait for its
+#: processes to be stopped, before their files are read, and then the wait for
+#: the killed ones to be gone, which has what the first left of it, and
+#: ``GROUP_GONE_WAIT_S`` at least.
+GROUP_END_S = 2.5
+GROUP_GONE_WAIT_S = 0.5
 #: Where Linux says which processes there are, and what each has open.
 _PROC = Path("/proc")
 #: Whether this is macOS, where libproc says it (``_model_host._libproc``).
@@ -1551,6 +1564,7 @@ def _end_group(
     host: str,
     caches: Collection[tuple[str, str] | str],
     held: set[int] | None = None,
+    by: float | None = None,
 ) -> None:
     """Kill process group ``group``, a host's, and remove the partial files
     of the downloads in it. The Hugging Face hub gives each
@@ -1563,15 +1577,34 @@ def _end_group(
     named for its downloads, each with its partial files' pattern; a bare
     folder is a Hugging Face cache) whose path names the file the process
     holds (``_open_partials``, ``_unlink_partial``). The killed
-    processes are waited for, ``GROUP_GONE_WAIT_S`` at most, and one that is
-    there after that is said and noted in ``held``, whose processes are not
-    waited for again. Elsewhere, and
+    processes are waited for, and one that is there at the end of that wait
+    is said and noted in ``held``, whose processes are not waited for again.
+    Elsewhere, and
     where neither can be read, the group is killed and nothing removed. Called only while the
     host, the group's leader, is not reaped: its process id and its group's
-    are no other's."""
+    are no other's.
+
+    Both waits end by one deadline, ``by`` or ``GROUP_END_S`` from now. The
+    first has all of it but ``GROUP_GONE_WAIT_S``: a thread that the disk
+    holds in an ``open()`` writes its file into the folder when the disk
+    answers, stopped or killed, and read sooner that file is not seen, and
+    stays. On macOS, which says a group stopped while a thread of it is still
+    in an ``open()``, the files are removed before the kill, and read again
+    after each removal (the host's ``_stop_download`` says why of both)."""
+    deadline = time.monotonic() + GROUP_END_S if by is None else by
+    stopped_by = deadline - GROUP_GONE_WAIT_S
     held = set() if held is None else held
     members: list[int] = []
-    partials: list[tuple[str, int, int]] = []
+    # Each partial file read, and what came of its removal. One held on two
+    # descriptors, or by two processes, is removed, and said, once.
+    partials: dict[tuple[str, int, int], str] = {}
+
+    def remove(files: list[tuple[str, int, int]]) -> None:
+        for path, device, inode in files:
+            result = partials[path, device, inode] = _unlink_partial(path, device, inode)
+            if _GROUP_END_TRACE:
+                _trace(f"host {host}: group {group}: unlink {path}: {result}")
+
     try:
         if _open_files_readable():
             roots = _real_folders(caches)
@@ -1582,30 +1615,38 @@ def _end_group(
                     _trace(f"host {host}: group {group}: {_no_stop(group, exc)}")
             else:
                 members = _group_members(group)
-                deadline = time.monotonic() + GROUP_STOPPED_WAIT_S
                 for pid in members:
-                    _wait_stopped(pid, deadline)
+                    if pid not in held:  # killed before, and it cannot stop
+                        _wait_stopped(pid, stopped_by)
                 if _GROUP_END_TRACE:
                     states = ", ".join(f"{pid} {_state(pid).decode() or 'gone'}" for pid in members)
                     _trace(f"host {host}: group {group}: members {states}; caches {roots}")
-                settled = _settled_files(members, deadline, host, group)
-                for pid in members:
-                    partials += _open_partials(pid, roots, settled.get(pid))
+                    for pid in members:
+                        if running := _running_threads(pid):
+                            _trace(f"process {pid}: threads not stopped in time: {running}")
+                while True:
+                    settled = _settled_files(members, stopped_by, host, group)
+                    read = [
+                        part for pid in members
+                        for part in _open_partials(pid, roots, settled.get(pid))
+                    ]  # fmt: skip
+                    new = [part for part in dict.fromkeys(read) if part not in partials]
+                    partials.update(dict.fromkeys(new, ""))
+                    if not (_DARWIN and new) or time.monotonic() >= stopped_by:
+                        break
+                    # On a thread: the disk can hold a removal, and the kill
+                    # does not wait for it past its time.
+                    within(stopped_by - time.monotonic(), functools.partial(remove, new))
     finally:
         # Whatever came of the read: a group left stopped would hold its
         # files, and its host, for good.
         _kill(group)
-    # A file held on two descriptors, or by two processes, is read once for
-    # each: it is removed, and said, once.
-    for path, device, inode in dict.fromkeys(partials):
-        result = _unlink_partial(path, device, inode)
-        if _GROUP_END_TRACE:
-            _trace(f"host {host}: group {group}: unlink {path}: {result}")
-    deadline = time.monotonic() + GROUP_GONE_WAIT_S
+    remove([part for part, result in partials.items() if not result])
     left = [pid for pid in members if pid != group and pid not in held]
-    while left and time.monotonic() < deadline:
+    while left := [pid for pid in left if not _let_go(pid)]:
+        if time.monotonic() >= deadline:
+            break
         time.sleep(0.01)
-        left = [pid for pid in left if not _let_go(pid)]
     if left:
         held.update(left)
         many = len(left) > 1
@@ -1719,6 +1760,23 @@ def _wait_stopped(pid: int, deadline: float) -> None:
 
     while not _model_host._every_task_stopped(pid) and time.monotonic() < deadline:
         time.sleep(0.001)
+
+
+def _running_threads(pid: int) -> str:
+    """On Linux, the threads of process ``pid`` that are neither stopped nor
+    dead, each with its state and where in the kernel it is, for the trace."""
+    if _DARWIN:
+        return ""
+    said = []
+    for task in sorted((_PROC / str(pid) / "task").glob("*")):
+        state = _state(f"{pid}/task/{task.name}")
+        if state not in (b"", b"T", b"t", b"Z", b"X"):
+            try:
+                where = (task / "wchan").read_text()
+            except OSError:
+                where = "?"
+            said.append(f"{task.name} {state.decode()} in {where}")
+    return ", ".join(said)
 
 
 def _settled_files(

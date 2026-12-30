@@ -499,6 +499,49 @@ def test_a_download_whose_processes_are_killed_leaves_what_the_engine_keeps(
     assert _left(paint) == ["a.half", "another.part"]
 
 
+#: Four threads that write unfinished files of two places, and close each: in
+#: all, their names are longer than what a pipe holds. And one in each that a
+#: library in C has open, which no audit of Python's sees.
+_MANY = """import ctypes, itertools, threading
+    more = HOME + "/more"; os.mkdir(more)
+    job.partials(HOME, remove="*.part", keep="*.half"); job.partials(more, remove="*.tmp")
+    for name in (HOME + "/held.part", more + "/held.tmp"):
+        assert ctypes.CDLL(None).open(os.fsencode(name), os.O_CREAT | os.O_WRONLY, 0o600) > 0
+    def writes(k):
+        for n in itertools.count():
+            one = f"{k}-{n % 100}-{'long' * 50}"
+            for name in (f"{HOME}/{one}.part", f"{more}/{one}.tmp"):
+                with open(name, "wb") as part:
+                    part.write(b"x")
+    for k in range(4):
+        threading.Thread(target=writes, args=(k,), daemon=True).start()
+    """
+
+
+@_LINUX
+@pytest.mark.parametrize("killed", ["wfpy", "wfpy-and-host", "nothing"])
+def test_what_a_download_had_closed_goes_whoever_ends_it(paint: Paint, killed: str) -> None:
+    """The host, or the process a download whose host is gone starts to end it,
+    which hears of each file as the host did: of those that its threads open
+    until it is stopped too. The folder it worked in goes after it."""
+    paint.does("pass", _MANY + _HELD)
+    with _holding(paint, "models", "pull", "oil") as (proc, host, _):
+        until(lambda: len(os.listdir(paint.home / "more")) == 401)
+        if killed == "nothing":
+            proc.send_signal(signal.SIGINT)
+        else:
+            if killed == "wfpy-and-host":
+                os.kill(host, signal.SIGSTOP)
+            proc.kill()
+        proc.wait(60)
+        if killed == "wfpy-and-host":
+            os.kill(host, signal.SIGKILL)
+    # What ends it from outside is no process of the host's list, and removes
+    # them once the download is gone.
+    until(lambda: _left(paint) == ["a.half", "another.part"])
+    until(lambda: os.listdir(paint.home / "more") == [])
+
+
 @_LINUX
 @_SAID_BY
 def test_the_end_of_a_hosts_group_by_wfpy_removes_what_the_engine_says(

@@ -1179,7 +1179,9 @@ def end_the_processes(deadline: float) -> None:
     pids = (getattr(getattr(host, "_proc", None), "pid", None) for host in hosts)
     spared = {pid for pid in pids if pid}
     killers = [
-        threading.Thread(target=_kill_host, args=(host,), name="wfpy-stop-host", daemon=True)
+        threading.Thread(
+            target=_kill_host, args=(host, deadline), name="wfpy-stop-host", daemon=True
+        )
         for host in hosts
     ]
     for killer in killers:
@@ -1193,9 +1195,9 @@ def end_the_processes(deadline: float) -> None:
         killer.join(max(0.0, deadline - time.monotonic()))
 
 
-def _kill_host(host: Any) -> None:
+def _kill_host(host: Any, by: float) -> None:
     try:
-        host.kill()
+        host.kill(by=by)
     except Exception:  # noqa: BLE001 - the other hosts still end
         pass
 

@@ -19,6 +19,7 @@ import os
 import signal
 import subprocess
 import sys
+import threading
 import time
 import types
 from pathlib import Path
@@ -374,9 +375,14 @@ def test_the_rule_holds_on_macos(tmp_path: Path, libproc: fake.LibprocOnLinux, b
     assert outside.read_text() == "a user's file"
 
 
+@pytest.mark.parametrize("lists", [1, 2], ids=["at-the-first-read", "past-two-that-agree"])
 @pytest.mark.parametrize("by", ["host", "wfpy"])
 def test_a_file_whose_open_ends_after_macos_says_stopped_is_removed(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, libproc: fake.LibprocOnLinux, by: str
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    libproc: fake.LibprocOnLinux,
+    by: str,
+    lists: int,
 ) -> None:
     """macOS says a process is stopped (``SSTOP``) as soon as it is sent
     SIGSTOP, while a thread of it that was in the kernel still finishes its
@@ -384,7 +390,10 @@ def test_a_file_whose_open_ends_after_macos_says_stopped_is_removed(
     took the state at its word, and the file stays once the process is
     killed (a Mac saw it in 2 of about 1,220 stops). Here the first list of
     the process's descriptors after the stop leaves out its newest; the
-    files are read until two reads agree, and both go."""
+    files are read until two reads agree, and both go. So they do where the
+    first two lists leave it out, as they agree when the disk holds the
+    ``open()`` longer than the time between them: the files are read again
+    once the first has been removed."""
     cache, partial = _cache(tmp_path)
     newest = partial.with_name("e5f6.a7b8.incomplete")
     newest.write_bytes(b"part")
@@ -393,7 +402,7 @@ def test_a_file_whose_open_ends_after_macos_says_stopped_is_removed(
     def stopping(signal_it: Any) -> Any:
         def send(pid: int, sig: int) -> None:
             if sig == signal.SIGSTOP:
-                libproc.unlisted[pid] = 1
+                libproc.unlisted[pid] = lists
             signal_it(pid, sig)
 
         return send
@@ -408,6 +417,41 @@ def test_a_file_whose_open_ends_after_macos_says_stopped_is_removed(
         assert proc.wait(timeout=30) == -signal.SIGKILL
     assert libproc.unlisted == {proc.pid: 0}, "the stop was not sent through os.kill or killpg"
     assert not partial.exists() and not newest.exists()
+
+
+def test_a_removal_that_the_disk_holds_does_not_hold_the_kill_of_a_group(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, libproc: fake.LibprocOnLinux
+) -> None:
+    """The removal before the last read is made while the group is stopped,
+    and waits for the disk. A wfpy that ends at its stop's deadline would
+    leave the group stopped for good if the kill waited too: the kill comes
+    by the group's deadline, and the file goes once the disk answers."""
+    cache, partial = _cache(tmp_path)
+    answers = threading.Event()
+    unlink, held = client._unlink_partial, []
+
+    def waits(path: str, device: int, inode: int) -> str:
+        if not held:
+            held.append(threading.get_ident())
+            answers.wait(60)
+        elif len(held) == 1:
+            held.append(threading.get_ident())
+            assert killed(), "the group is killed before another removal is made"
+        return unlink(path, device, inode)
+
+    def killed() -> bool:
+        return proc.wait(timeout=30) == -signal.SIGKILL
+
+    monkeypatch.setattr(client, "_unlink_partial", waits)
+    with _holding(partial) as proc:
+        began = time.monotonic()
+        try:
+            client._end_group(proc.pid, "vega", [str(cache)], by=began + 1.5)
+            took = time.monotonic() - began
+        finally:
+            answers.set()
+    assert took < 30 and held[1:] == [threading.get_ident()] != held[:1]
+    assert not partial.exists()
 
 
 class _Overlong(fake.LibprocOnLinux):
