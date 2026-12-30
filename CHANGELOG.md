@@ -84,6 +84,34 @@ and Claude Code a turn as well.
   `wfpy run --verbose` and `wfpy engines check` say it. In the host's protocol an
   error has two more optional fields, `engineCode` and `released`. About twenty
   sentences of the diffusers engine now begin with what is wrong.
+- **A failed generation says itself in fields**, beside its line, so that an
+  editor offers what mends it without reading the sentence: `code`, `engine`,
+  `model`, `lora`, `host`, `reason`, `fix`, `command` and `detail`; the `pull`
+  and the `store` of a model that is not here; the `page` of a gated model; and
+  the `case`, the `packages` and the `python` of a library the host lacks. They
+  are in the run's record (`error`, `error.cause` and each of
+  `error.firingsFailedOrStopped`) and in the firing's `agent.message.end`. What
+  wfpy itself refuses in a generation's firing (an input file that does not
+  exist, a host with no table) and what an image server answers are said the
+  same way, the agent first, and `wfpy run` ends on a refused input with one
+  `Error:` line and no traceback. The failed end of `wfpy models pull
+  --json-lines` has the `page`, or the `address` and `file` of a file a server
+  keeps back, and a row of `wfpy models needed --json` the `refusedUnreadCode`
+  and the `page`. An edit that the sidecar refuses says the `argument` and the
+  `option` it is of. docs/model-downloads.md and docs/sidecar.md have the tables.
+  In the host's protocol an error has one more optional field, `parts`.
+- The line of a failed generation says what is wrong before a path, which could
+  hide it, and says what "it" was: `the model broke down at float16`. An engine
+  that gives no message is said to have given no reason. A command to install a
+  package is quoted for a shell, `wfpy models pull` with a name that has a space
+  too. A host that has imageio-ffmpeg and no ffmpeg is no longer told to install
+  the package again: the line says to install ffmpeg or to name one.
+- A token that a library broke over two lines or spaced, or that the host's own
+  cut of a long message left in part, is masked in the line of a failure and in
+  its fields.
+- An edit in the editor that gives `transport=` a name wfpy does not have, or a
+  value to `contextBudget`, `timeoutMs` or a server's or a validator's entry
+  that cannot be read, is refused beside that argument.
 - A model that is released gives the computer's memory back too, on Linux: the C
   library kept what was freed, 4 to 5 GB more at each load of a model of 5 GB.
   The error of a model that raised says in fewer words that it was released.

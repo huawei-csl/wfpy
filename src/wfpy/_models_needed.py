@@ -172,6 +172,23 @@ def _workspace_flag(source: str) -> list[str]:
     return ["--workspace", str(connectors.workspace_root(folder) or folder)]
 
 
+def pull_argv(
+    source: str, *, model: Any = None, revision: Any = None, lora: str = "", host: str = "default"
+) -> list[str]:
+    """The ``wfpy models pull`` of a model's table (``model``), or of a LoRA
+    (its name) into the cache of ``host``: what ``models needed --json`` and
+    a failed firing give as ``pull``."""
+    if lora:
+        pull = ["wfpy", "models", "pull", "--lora", lora]
+        if host != "default":
+            pull += ["--host", host]
+    else:
+        pull = ["wfpy", "models", "pull", model.name]
+        if revision and revision != model.revision:
+            pull += ["--revision", str(revision)]
+    return pull + _workspace_flag(source)
+
+
 def of_plan(plan: Any, source: str, *, allow_model_download: bool = False) -> Needed:
     """Every model and LoRA the ``local`` generation agents of ``plan`` name,
     at every depth, whether or not a firing reaches them, resolved as a run
@@ -385,12 +402,7 @@ def _model_entry(
 
     model_id = gen._model_id(table)
     local = Path(model_id).is_absolute()
-    pull = None
-    if not local:
-        pull = ["wfpy", "models", "pull", table.name]
-        if revision and revision != table.revision:
-            pull += ["--revision", str(revision)]
-        pull += _workspace_flag(source)
+    pull = None if local else pull_argv(source, model=table, revision=revision)
     row: dict[str, Any] = {
         "kind": "model",
         "name": table.name,
@@ -437,12 +449,7 @@ def _lora_entry(
 
     lora_id = gen._lora_id(lora)
     local = Path(lora_id).is_absolute()
-    pull = None
-    if not local:
-        pull = ["wfpy", "models", "pull", "--lora", lora.name]
-        if resolved.host.name != "default":
-            pull += ["--host", resolved.host.name]
-        pull += _workspace_flag(source)
+    pull = None if local else pull_argv(source, lora=lora.name, host=resolved.host.name)
     row: dict[str, Any] = {
         "kind": "lora",
         "name": lora.name,
@@ -533,7 +540,10 @@ def asked(pull: Callable[[], dict[str, Any]]) -> dict[str, Any]:
         at_load["refusedAtLoadParts"] = dict(reply.get("refusedAtLoadParts") or {})
     if isinstance(reply.get("refusedUnread"), str):
         # The hub's configs could not be read: no refusal on a check not made.
-        at_load["refusedUnread"] = reply["refusedUnread"]
+        # The code and the page of it, for an editor (`_failure_fields`).
+        for name in ("refusedUnread", "refusedUnreadCode", "page"):
+            if isinstance(reply.get(name), str):
+                at_load[name] = reply[name]
     if reply.get("hubLooked"):
         at_load["hubLooked"] = True
     if reply.get("cached"):

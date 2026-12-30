@@ -94,7 +94,8 @@ import uuid
 from pathlib import Path
 from typing import IO, Any, Callable, Collection, Iterator
 
-from wfpy._agent_text import AgentText, secret_values
+from wfpy._agent_text import HostText, secret_values
+from wfpy._failure_fields import parts_read
 
 logger = logging.getLogger("wfpy.model_host")
 
@@ -183,7 +184,9 @@ class ModelHostError(RuntimeError):
     ``released``: the host unloaded the model for it, and the next firing
     loads it again. ``engine_code``: the code an engine gave that wfpy does
     not have, a mistake for whoever writes the engine, which the message
-    leaves out (`code_said`)."""
+    leaves out (`code_said`). ``parts``: the fields the host made of the
+    pieces of its message (`_model_host.InParts`), which a firing's failure
+    says in ``failure`` (`_failure_fields`)."""
 
     def __init__(
         self,
@@ -194,6 +197,7 @@ class ModelHostError(RuntimeError):
         where: dict[str, Any] | None = None,
         released: bool = False,
         engine_code: str | None = None,
+        parts: dict[str, Any] | None = None,
     ) -> None:
         super().__init__(message)
         self.code = code
@@ -201,6 +205,7 @@ class ModelHostError(RuntimeError):
         self.where = where
         self.released = released
         self.engine_code = engine_code
+        self.parts = parts or {}
 
     def code_said(self) -> str:
         return engine_code_said(self.engine_code)
@@ -559,7 +564,7 @@ class ModelHost:
         #: The temporary folders its processes may make (``LINKS_ENV``).
         self._links: list[str] = []
         self._token_names: frozenset[str] = frozenset()
-        self._text = AgentText()
+        self._text = HostText()
         #: How many times the log's reader found nothing more to read.
         self._log_idle = 0
         self._readers: list[threading.Thread] = []
@@ -663,7 +668,7 @@ class ModelHost:
         # PWD is no password: the folder wfpy runs in, which errors name.
         env = {name: value for name, value in self._env.items() if name != "PWD"}
         given = {name: env[name].strip() for name in self._token_names if name in env}
-        self._text = AgentText(secret_values(env, given))
+        self._text = HostText(secret_values(env, given))
 
     def _hello(self, generations: Generations | None) -> dict[str, Any]:
         limit = f"HELLO_TIMEOUT_S = {HELLO_TIMEOUT_S:g} s"
@@ -1071,6 +1076,7 @@ class ModelHost:
                 engine_code=(
                     self._text.masked(engine_code) if isinstance(engine_code, str) else None
                 ),
+                parts=parts_read(error.get("parts"), self._text.masked),
             )
         return reply
 
@@ -1358,7 +1364,8 @@ class ModelHost:
                 f"was killed by signal {-status}" if status < 0 else f"exited with status {status}"
             )
         )
-        tail = "\n".join(self.log_tail()).strip()
+        # Again, whole: a secret broken over two lines is in neither of them.
+        tail = self._text.masked("\n".join(self.log_tail())).strip()
         message = f"model host '{self.spec.name}' (pid {self.pid}) {how}"
         if tail:
             message += f"; the end of its stderr:\n{tail}"
@@ -2138,8 +2145,9 @@ def _generate_once(
             if not (pending.done or pending.interrupted or "started" in pending.events):
                 ended = _stop(host, rid, spec.cancel_grace_s, grace, stop_until)
                 raise ModelHostTimeout(
-                    f"waited longer than {spec.limit('wait_timeout_s')}, for the model and the "
-                    "device, or for the turn of a load that waits for room on the host"
+                    f"the generation waited longer than {spec.limit('wait_timeout_s')}, for the "
+                    "model and the device, or for the turn of a load that waits for room on the "
+                    "host"
                     + ("" if ended is not None else "; the host was stopped")
                 )
         if not pending.done and not pending.interrupted:
@@ -2169,14 +2177,17 @@ def _generate_once(
         ended = _stop(host, rid, clock.to_the_end(), both, stop_until)
         if ended is None:
             raise ModelHostTimeout(
-                f"took longer than {limit}, and did not stop within {grace}, after it was "
-                "cancelled; the host was stopped, and its models with it"
+                f"the generation took longer than {limit}, and did not stop within {grace}, after "
+                "it was cancelled; the host was stopped, and its models with it"
             )
         if ended.get("ok"):
             raise ModelHostTimeout(
-                f"took longer than {limit}: it ended after the limit, and its files are removed"
+                f"the generation took longer than {limit}: it ended after the limit, and its files "
+                "are removed"
             )
-        raise ModelHostTimeout(f"took longer than {limit} and was {_how_cancelled(ended)}")
+        raise ModelHostTimeout(
+            f"the generation took longer than {limit} and was {_how_cancelled(ended)}"
+        )
     except BaseException as exc:
         if not isinstance(exc, Exception):
             # An interrupt raised in this thread's own wait: a firing in a
@@ -2218,8 +2229,8 @@ def _wait_loaded(host: ModelHost, rid: int, pending: _Pending, stopping: list[bo
                 stopping.append(True)
                 ended = _stop(host, rid, spec.cancel_grace_s, spec.limit("cancel_grace_s"))
                 raise ModelHostTimeout(
-                    f"waited longer than {spec.limit('wait_timeout_s')}, for room on the host "
-                    "for the load, which a model in use held"
+                    f"the load waited longer than {spec.limit('wait_timeout_s')}, for room on the "
+                    "host, which a model in use held"
                     + ("" if ended is not None else "; the host was stopped")
                 )
             continue

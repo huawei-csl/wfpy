@@ -25,7 +25,9 @@ it comes. The end adds:
   run's stop``);
 - ``error``: the first line of the error a failed or stopped firing raised,
   the text the run's own line prints (an ``http-media`` error has been
-  through that transport's redaction by then);
+  through that transport's redaction by then), and beside it what a failed
+  generation says in fields (``code``, ``reason``, ``fix`` and the others of
+  `_failure_fields`), the same as in the run's record;
 - ``fire``: the firing's number, as the run's lines count it;
 
 and its ``stopReason`` is ``error`` for a failed firing and ``cancelled``
@@ -46,6 +48,8 @@ from __future__ import annotations
 
 import threading
 from typing import Any
+
+from wfpy._failure_fields import fields_of
 
 #: The outcomes of a firing, and the ``stopReason`` each gives when the
 #: transport's own does not hold.
@@ -95,10 +99,15 @@ class FiringEvents:
         self._send(event)
 
     def end(
-        self, outcome: str, error: BaseException | None = None, error_line: str | None = None
+        self,
+        outcome: str,
+        error: BaseException | None = None,
+        error_line: str | None = None,
+        fields: dict[str, Any] | None = None,
     ) -> None:
         """Publish the firing's one end; nothing after the first. The
-        error's line is *error*'s, or *error_line* as the record says it."""
+        error's line is *error*'s, or *error_line* as the record says it, and
+        its fields *error*'s, or *fields*."""
         with _LOCK:
             if self.ended:
                 return
@@ -113,9 +122,10 @@ class FiringEvents:
             # The run's record says the same line (`_stop_runtime.Firing`).
             from wfpy._stop_runtime import error_line as line_of
 
-            event["error"] = line_of(error)
+            event["error"], fields = line_of(error), fields_of(error)
         elif error_line is not None:
             event["error"] = error_line
+        event = {**(fields or {}), **event}
         self._send(event)
 
 
@@ -144,4 +154,4 @@ def close_open(stream: Any, outcome: str = "stopped") -> None:
         if settled is None:
             events.end(outcome)
         else:
-            events.end(settled, error_line=firing.error)
+            events.end(settled, error_line=firing.error, fields=firing.fields)
