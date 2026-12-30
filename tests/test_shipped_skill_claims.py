@@ -2825,11 +2825,40 @@ class TestGenerationModels:
 
         memory = _hub_models._memory(_reply("cuda:0", 12 * GIB, 20 * GIB), _spec())
         assert memory["verdict"] == "fits-with-offload"
-        lines = _hub_models._table("m", "org/m", "a" * 40, "fp16", True, "MY_TOKEN")
+        lines = _hub_models._table("m", "org/m", "a" * 40, "fp16", True, "HF_TOKEN")
         assert lines == (
             '[models.m]\nmodel = "org/m"\nrevision = "' + "a" * 40 + '"\nvariant = "fp16"\n'
-            'offload = "model"\ntoken_env = "MY_TOKEN"\n'
+            'offload = "model"\ntoken_env = "HF_TOKEN"\n'
         )
+
+    def test_a_token_table_is_given_for_a_variable_no_projects_file_may_name(
+        self, tmp_path, stub_python, monkeypatch, capsys
+    ):
+        """`tokenTable` is the person's to add: `inspect` gives it where
+        `--token-env` named a variable other than `HF_TOKEN`, which no
+        project's file may name; its `file` is their own settings."""
+        from test_generation_diffusers import _cli
+        from test_hub_models import _hub, _image, _workspace
+
+        _image(tmp_path, "org/vega", 9, gated=True)
+        tokens = {"WFPY_STUB_TOKEN": "t", "MY_TOKEN": "t", "HF_TOKEN": "t"}
+        workspace = _workspace(tmp_path, stub_python, **tokens)
+        for name in ("MY_TOKEN", "HF_TOKEN"):
+            _, found, _ = _hub(
+                monkeypatch, capsys, "inspect", "org/vega", "--token-env", name,
+                "--workspace", workspace, "--json",
+            )  # fmt: skip
+            assert ("tokenTable" in found) is (name == "MY_TOKEN")
+            if name == "MY_TOKEN":
+                assert "token_env" not in found["table"]["lines"]
+                asked = found["tokenTable"]
+                assert asked["file"] == str(tmp_path / "config" / "wfpy" / "connectors.toml")
+                assert asked["lines"] == '[models.vega]\ntoken_env = "MY_TOKEN"\n'
+        project = Path(workspace) / ".wfpy" / "connectors.toml"
+        table = found["table"]["lines"].replace("HF_TOKEN", "MY_TOKEN")
+        project.write_text(project.read_text() + table)
+        assert _cli(monkeypatch, "models", "pull", "vega", "--workspace", workspace) == 1
+        assert "only your own settings may say" in capsys.readouterr().err
 
     def test_the_output_ports_extension_is_the_format_and_image_to_image_takes_a_reference(
         self,
