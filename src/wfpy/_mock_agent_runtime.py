@@ -20,6 +20,7 @@ import json
 import logging
 from typing import Any
 
+from wfpy._action_keys import name_in
 from wfpy._agent_validation_runtime import _is_resource_type
 from wfpy.types import Map
 
@@ -65,7 +66,11 @@ def build_mock_outputs(
 
     declared = dict(output_ports or {})
     configured = getattr(spec, "mock_outputs", None)
-    configured = dict(configured) if isinstance(configured, dict) else {}
+    configured = (
+        {name_in(word, declared): value for word, value in configured.items()}
+        if isinstance(configured, dict)
+        else {}
+    )
 
     resolved: dict[str, Any] = {}
     for port_name, port_descriptor in declared.items():

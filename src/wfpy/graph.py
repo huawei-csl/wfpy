@@ -11,6 +11,7 @@ import weakref
 from wfpy import _graph_context
 from wfpy._node_names import BodyNames, frame_position, numbered_on
 from wfpy.core import TaskMeta, WorkflowDef
+from wfpy._action_keys import check_node
 from wfpy.types import PortInstance
 
 __all__ = [
@@ -509,7 +510,9 @@ class WorkflowGraph:
     def register_actor(self, instance: Any, explicit_name: str = "") -> str:
         """Register an actor instance and return its assigned name. A node
         belongs to one graph, the one it is registered in first: the graph
-        being built when it was made (`_GraphOwner`)."""
+        being built when it was made (`_GraphOwner`). Warned of is one whose
+        class has an action with a key that names no port of it
+        (`_action_keys.check_node`)."""
         owner = _owner_of(instance)
         if owner is not None and owner.graph() is not self:
             raise TypeError(_foreign_node_message(instance, owner, self, None, None))
@@ -568,6 +571,8 @@ class WorkflowGraph:
         if name in self.actors:
             self.actors[name].made_at = self._body_position()
         self._creation_order.append(("actor", name))
+        if meta is not None:
+            check_node(meta)
         return name
 
     def rename_actor_instance(self, instance: Any, new_name: str) -> None:
@@ -946,17 +951,34 @@ def _endpoint_error(role: str, endpoint: Any, caller: Any | None) -> str:
     meta = definition if isinstance(definition, TaskMeta) else None
     wf_def = definition if isinstance(definition, WorkflowDef) else None
     if meta is not None:
-        ports = getattr(meta, "output_ports" if role == "source" else "input_ports", None)
+        side_ports = meta.output_ports if role == "source" else meta.input_ports
+        ports: Any = [pd.attr_name for pd in side_ports.values()]
     elif wf_def is not None:
         ports = getattr(wf_def, "output_names" if role == "source" else "input_names", None)
+    elif isinstance(endpoint, _LoopContext):
+        ports = ["item", "out"] if role == "source" else ["iter"]
+    elif isinstance(endpoint, _IfContext):
+        ports = ["out"] if role == "source" else ["cond"]
     else:
-        return (
-            f"connect() {role} must be a port (node.Port) or a workflow port name, "
-            f"not {type(endpoint).__name__}: {endpoint!r}"
-        )
+        return no_port_message(role, type(endpoint).__name__, repr(endpoint))
     # The node is named by the variable that holds it: it is registered, and
     # given that name, only by a connect() that succeeds.
-    node = _local_name(endpoint, caller) or type(endpoint).__name__
+    made_of = wf_def.name if wf_def is not None else type(endpoint).__name__
+    if isinstance(endpoint, (_LoopContext, _IfContext)):
+        made_of = "loop" if isinstance(endpoint, _LoopContext) else "if_"
+    return node_not_port_message(role, _local_name(endpoint, caller) or made_of, list(ports or ()))
+
+
+def no_port_message(role: str, kind: str, text: str) -> str:
+    """A `connect()` given a value, of the type `kind`, that is no port."""
+    return (
+        f"connect() {role} must be a port (node.Port) or a workflow port name, not {kind}: {text}"
+    )
+
+
+def node_not_port_message(role: str, node: str, ports: list[str]) -> str:
+    """A `connect()` given the node `node` for one of its `ports`, those of
+    the side it is given on. A static reading says the same words."""
     side = "output" if role == "source" else "input"
     if not ports:
         return f"connect() {role} is the node {node!r}, which has no {side} port to connect from there"
