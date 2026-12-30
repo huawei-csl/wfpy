@@ -12,6 +12,7 @@ from typing import Any
 
 from wfpy import _run_folder
 from wfpy._agent_validation_runtime import _is_resource_type
+from wfpy._file_names import name_part
 from wfpy.types import Resource, infer_resource_kind
 
 AGENT_FILE_INPUT_MAX_CHARS = 200_000
@@ -399,13 +400,17 @@ def _safe_stage_name(
     original_path: str,
     input_ports: dict[str, Any],
 ) -> str:
-    """Generate a filesystem-safe staged filename for a CLI agent input."""
+    """Generate a filesystem-safe staged filename for a CLI agent input.
+
+    `port_name` is a port's name, or made of the keys of a JSON input, which
+    hold anything (`_stage_cli_json_path`)."""
     src = Path(original_path)
     port_desc = input_ports.get(port_name)
     suffix = src.suffix or (port_desc.ext if port_desc and port_desc.ext else ".txt")
     stem = src.stem or port_name
-    safe_stem = re.sub(r"[^A-Za-z0-9_.-]+", "_", stem).strip("_") or port_name
-    return f"{port_name}__{safe_stem}{suffix}"
+    port_part = name_part(port_name)
+    safe_stem = re.sub(r"[^A-Za-z0-9_.-]+", "_", stem).strip("_") or port_part
+    return f"{port_part}__{safe_stem}{suffix}"
 
 
 def _stage_cli_file_input(

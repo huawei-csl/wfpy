@@ -54,6 +54,7 @@ from typing import TYPE_CHECKING, Any
 from wfpy import _generation_runtime as gen
 from wfpy._agent_text import any_form
 from wfpy._failure_fields import FailedGeneration
+from wfpy._file_names import output_file
 from wfpy._generation_progress import Progress
 from wfpy._stdio_runtime import say
 from wfpy.connectors import SettingRefused
@@ -1328,6 +1329,7 @@ def _fire(
         payload = json.loads(payload_text)
         instance = str(plan_options.get("_wf_instance_path") or payload.get("instance") or "")
         actor_name = str(payload.get("instance") or instance.rsplit("/", 1)[-1])
+        spec = gen.in_names(spec, plan_options.get("_wf_input_ports") or {})
         options: dict[str, Any] = dict(spec.options or {})
         server = resolve_server(spec, options, plan_options)
         said.key(server.key)
@@ -1359,7 +1361,8 @@ def _fire(
             ext = gen._ext(pd)
             seed = gen.firing_seed(base, instance, fire_count, attempt, port)
             seeds[port] = seed
-            path = (out_dir / f"{actor_name}__{port}__{fire_count}__a{attempt}{ext}").resolve()
+            made = output_file(out_dir, actor_name, port, fire_count, f"__a{attempt}{ext}")
+            path = made.resolve()
             outputs.append({"port": port, "path": str(path), "ext": ext, "seed": seed})
         debug_meta.update(
             api=server.api,
