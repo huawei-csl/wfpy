@@ -330,7 +330,7 @@ def test_the_drivers_data_file_says_what_its_code_and_wfpy_hold() -> None:
 def _another_driver(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """The default engine with another data file: a sampler more and one less,
     another name for the frames of a call, one that ``extra`` may give, tiling
-    off, and fewer words for a table."""
+    off, steps where an agent says none, and fewer words for a table."""
     text = (_engines.OWN_FOLDER / "diffusers" / _engines.DATA_FILE).read_text()
     for before, after in (
         ('"heun", ', '"huen", '),
@@ -338,6 +338,7 @@ def _another_driver(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
          "clip_length = { refused = \"options['frames']\""),
         ("generator = { refused = \"options['seed']\" }\n", ""),
         ("vae_tiling = { default = true }", "vae_tiling = { default = false }"),
+        ("steps = {}", "steps = { default = 7 }"),
         (', "float16", "bfloat16"], default', ', "float16"], default'),
         ('"sequential", "group"]', '"sequential"]'),
     ):  # fmt: skip
@@ -360,10 +361,15 @@ def test_what_the_default_engine_takes_is_read_from_its_data_file(
         ask = _ask("image", ext=".png", **options)
         return [f"{no['reason']} {no['fix']}" for no in _engines.misfits(engine, ask, "m")]
 
-    before = gen.agent_transports()["transports"]["local"]["options"]
+    said = gen.agent_transports()["transports"]
+    before = said["local"]["options"]
     _another_driver(tmp_path, monkeypatch)
     driver = _engines.driver()
-    options = gen.agent_transports()["transports"]["local"]["options"]
+    now = gen.agent_transports()["transports"]
+    options = now["local"]["options"]
+    # What the engine takes is nothing of a server's.
+    assert now["http-media"] == said["http-media"]
+    assert options["steps"] == {**before["steps"], "default": 7}
     assert [n for n in before["sampler"]["values"] if n not in options["sampler"]["values"]] == [
         "heun"
     ]
@@ -372,7 +378,7 @@ def test_what_the_default_engine_takes_is_read_from_its_data_file(
     assert set(before["extra"]["refusedKeys"]) ^ set(options["extra"]["refusedKeys"]) == {
         "num_frames", "clip_length", "generator",
     }  # fmt: skip
-    same = set(before) - {"sampler", "vae_tiling", "extra"}
+    same = set(before) - {"sampler", "vae_tiling", "extra", "steps"}
     assert {k: before[k] for k in same} == {k: options[k] for k in same}
 
     assert reasons(driver, sampler="huen", extra={"generator": 1, "num_frames": 2}) == []
