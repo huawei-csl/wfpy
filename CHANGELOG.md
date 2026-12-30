@@ -1294,6 +1294,19 @@ and Claude Code a turn as well.
   is held to the same where the file shows that it is wfpy's. The diagram of a
   file that does not import no longer calls a node given for its port a
   `SyntaxError`.
+- A diagram draws a connection by whatever name the file has for wfpy's
+  `connect`: `wfpy.connect(a.Out, b.In)`, `from wfpy import connect as link`, an
+  import in the workflow's body, and wherever a line makes it: `c =
+  connect(...)`, `return connect(...)`, two in a tuple, a comprehension over a
+  list that is written out. The sidecar left each out without a word, though a
+  run makes it. These are held to the same rules, and an editor deletes them and
+  refuses to write them twice as it does a plain one. Where only a run can say
+  whether a line connects (`many and connect(...)`, a helper of another file),
+  the diagram says that it may lack a connection, code `block_not_read`.
+- The sidecar draws the connections of a helper that is given nodes (`wire(a,
+  b)` of `def wire(x, y): connect(x.Out, y.In)`) between those nodes. It drew them
+  on nodes named `x` and `y`, or on the wrong ones where the workflow has nodes of
+  these names.
 - The sidecar's drawing of a large workflow is much faster: it read the workflow
   again for each connection. A chain of 50 nodes took 10.7 s of processor time
   and takes 0.5 s.

@@ -129,9 +129,18 @@ file that does not import. It is one a reader can draw:
   every run refuses it, the graph says so in the run's words, as an error of
   code `node_not_port` or `not_a_port` at that line, on the node too, and is
   `partial`. So it does of a `connect()` not given a source and a target
-  (`connect(a.Out, to=b.In)`), code `wrong_arguments`, on each node it names,
-  by another name too (`wfpy.connect(...)`, `from wfpy import connect as link`)
-  where the file shows that it is wfpy's.
+  (`connect(a.Out, to=b.In)`), code `wrong_arguments`, on each node it names.
+- A connection is drawn, and edited, by whatever name the file has for wfpy's
+  `connect` (`wfpy.connect(...)`, `from wfpy import connect as link`, `link =
+  connect`, an import in the body), and wherever a statement makes it: `c =
+  connect(...)`, `return connect(...)`, two of a tuple, a comprehension over a
+  list written out. Where only a run says whether, or how often, a statement
+  makes it (`many and connect(...)`, a comprehension over a name, a helper of
+  another file), or whether the name is wfpy's, it is not drawn, and the graph
+  says so with a warning of code `block_not_read` at that line ("This drawing
+  may lack connections: only a run reads `wire(a, b)` at line 20.").
+  `deleteEdge` and `deleteNode` refuse to take out one of the connections that
+  one comprehension makes (code `edge_not_alone`).
 - Only the statements of the builder's own body are read (with a `with`
   scope's and those of a helper function of the same file it calls), never a
   Python `if`, `for`, `while` or `try` block: a node made or a `connect()`
