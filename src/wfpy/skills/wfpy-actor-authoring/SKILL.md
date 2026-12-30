@@ -163,6 +163,8 @@ class Ports:
 - **An action that reads no port has a guard, or a schedule that leaves its state.** With
   neither it would fire for ever, and it is refused before the run (`Tick.go would never
   stop firing: it reads no port and has no guard. ...`), one that only sets a field too.
+  One that goes on until Ctrl-C, or ends by what it calls (`next(self.items)`, a helper
+  that raises), says so with `@guard(lambda self: True)`.
 - **A key of `consumes`, `produces` or a returned dict names a port of the node.** One that
   names none is an error (`Count.add consumes "Inn", which is no port of Count. See line 9
   of flow.py. Its input port is "In".`). A base class may name ports that only its

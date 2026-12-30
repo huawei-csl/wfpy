@@ -1150,7 +1150,9 @@ and Claude Code a turn as well.
     it fires in. With neither it would fire for ever, and is refused before the
     run. One that sets a field and returns nothing fired once if its class had an
     output port, and for ever if it had none. A source that is to go on until
-    Ctrl-C needs a guard now, `@guard(lambda self: True)`.
+    Ctrl-C needs a guard now, `@guard(lambda self: True)`. So does one that ends
+    by what it calls, `next(self.items)` or a helper that raises: only a `raise`,
+    an `assert` or an `exit` in the action's own code is seen.
   - An action returns no value that it has no port for: one with no `produces=`
     that returns a value, a method named `action` with no return type, a dict with
     a key that is none of the ports it sends on. With no `produces=` the value went

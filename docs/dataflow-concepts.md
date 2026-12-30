@@ -297,7 +297,9 @@ sinks as actors inside.
   One that reads no port and has no guard would fire for ever, and is refused:
   give it a guard that stops it, a port to read, or a schedule that leaves the
   state it fires in. A source that is to go on until you press Ctrl-C has a
-  guard that stays `True`.
+  guard that stays `True`, `@guard(lambda self: True)`, and so has one that ends
+  by what it calls (`next(self.items)`, a helper that raises), since wfpy looks
+  for a `raise` in the action's own code only.
 
 - **Sinks.** A task with no output ports, whose action has no `produces=`.
 - **Fan-out.** Connect one output to several consumers; each gets its own copy

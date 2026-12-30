@@ -95,6 +95,7 @@ ENDLESS = (
     " would never stop firing: it reads no port and has no guard.{see} Give it a guard that stops "
     "it, @guard(lambda self: not self.done), "
 )
+BY_ITSELF = " If it ends by itself, say so with @guard(lambda self: True)."
 
 
 def _task(body: str, ports: str = IN_OUT, decorator: str = "@task") -> str:
@@ -320,19 +321,19 @@ SHOWN_BY_THE_SOURCE: dict[str, tuple[str, str, str]] = {
     "it reads no port and has no guard": (
         _task(f"    ready: bool = False\n\n{FREE}    def setup(self):\n{READY}\n{GO}"),
         "@action(consumes={})",
-        "N.setup" + ENDLESS + "or a port to read.",
+        "N.setup" + ENDLESS + "or a port to read." + BY_ITSELF,
     ),
     "it sends at each firing": (
         _task(
             '    @action(consumes={}, produces={"Out": 1})\n    def tick(self) -> int: return 1\n'
         ),
         "@action(",
-        "N.tick" + ENDLESS + "or a port to read.",
+        "N.tick" + ENDLESS + "or a port to read." + BY_ITSELF,
     ),
     "the action wfpy infers reads nothing": (
         _task("    def action(self) -> int:\n        return 1\n"),
         "def action",
-        "N.action" + ENDLESS + "or a port to read.",
+        "N.action" + ENDLESS + "or a port to read." + BY_ITSELF,
     ),
     "no transition leaves it": (
         _task(
@@ -343,7 +344,7 @@ SHOWN_BY_THE_SOURCE: dict[str, tuple[str, str, str]] = {
             '            ("a", "spin", "b"), ("b", "spin", "a"),\n        ]\n'
         ),
         "# two",
-        "N.spin" + ENDLESS + "a port to read, or a transition to a state without it.",
+        "N.spin" + ENDLESS + "a port to read, or a transition to a state without it." + BY_ITSELF,
     ),
     # an action that returns nothing for a port it sends on
     "it returns nothing": (
@@ -580,25 +581,48 @@ def test_an_action_that_ends_by_its_own_error_is_left_to_it(tmp_path: Path, body
         assert _said(graph, notes) == []
 
 
+#: How the code of an action is out of reach: what its class is written under.
+NOT_HAD = {
+    "a decorator with functools.wraps": "    @functools.wraps(fn)\n",
+    "a decorator without it": "",
+    "a class made by exec": None,
+}
+
+
+@pytest.mark.parametrize("how", NOT_HAD)
+def test_an_action_whose_code_is_not_had_is_not_called_endless(tmp_path: Path, how: str) -> None:
+    ends = (
+        "    def go(self):\n        self.k += 1\n        if self.k > 2:\n"
+        '            raise ValueError("its own")\n'
+    )
+    wraps = NOT_HAD[how]
+    if wraps is None:
+        klass = _task(f"    k: int = 0\n\n{FREE}{ends}")
+        path = _file(tmp_path, f"exec({klass!r})\n")
+    else:
+        kept = f"def kept(fn):\n{wraps}    def held(self): fn(self)\n    return held\n\n\n"
+        path = _file(tmp_path, kept + _task(f"    k: int = 0\n\n{FREE}    @kept\n{ends}"))
+    with pytest.raises(ValueError, match="its own"):
+        _ran(path)
+    for graph, notes in _drawings(path):
+        assert _said(graph, notes) == []
+
+
 @pytest.mark.parametrize(
     "body",
     [
-        f"{FREE}    @kept\n    def spin(self): pass\n",
         f"{GO}\n{FREE}    def spin(self): pass\n\n    class Priority:\n"
         '        rules = [["spin", "go"]]\n\n    class Schedule:\n        initial = "run"\n'
         '        transitions = [("run", "go", "end"), ("run", "spin", "run")]\n',
         f"{FREE}    def spin(self): pass\n\n    class Schedule:\n"
         '        initial = "run"\n        transitions = [(s, "spin", s) for s in ("run",)]\n',
     ],
-    ids=["a decorator of a person's", "a Priority", "a Schedule that is worked out"],
+    ids=["a Priority", "a Schedule that is worked out"],
 )
 def test_what_a_run_alone_knows_to_fire_for_ever_is_refused_by_it(
     tmp_path: Path, body: str
 ) -> None:
-    kept = (
-        "def kept(fn):\n    @functools.wraps(fn)\n    def held(self): fn(self)\n    return held\n"
-    )
-    path = _file(tmp_path, f"{kept}\n\n{_task(body)}")
+    path = _file(tmp_path, _task(body))
     assert _refused(path).said.startswith("N.spin would never stop firing")
     for graph, notes in _drawings(path):
         assert _said(graph, notes) == []

@@ -206,7 +206,8 @@ def _never_stops(action: str, schedule: bool) -> Words:
             "a port to read, or a transition to a state without it."
             if schedule
             else "or a port to read."
-        ),
+        )
+        + " If it ends by itself, say so with @guard(lambda self: True).",
     )
 
 
@@ -440,10 +441,18 @@ def _is_a_stub(fn: ast.stmt | None) -> bool:
 
 def _may_end_the_run(fn: ast.stmt | None) -> bool:
     """Whether an action has a ``raise`` or an ``assert`` of its own, or ends
-    the program: it may stop by that."""
-    return isinstance(fn, ast.FunctionDef) and any(
+    the program: it may stop by that. So may one whose source is not had. What
+    a call in it does (``next(...)``, a helper that raises) is not looked into."""
+    return not isinstance(fn, ast.FunctionDef) or any(
         isinstance(part, ast.Assert) or _ends_the_run(part) for part in _own_parts(fn)
     )
+
+
+def _is_a_wrapper(fn: Callable[..., Any]) -> bool:
+    """Whether an action's function was made in another function, as a
+    decorator's is: its source is not that of the method it stands for."""
+    within = getattr(fn, "__qualname__", "").rpartition(".")[0]
+    return hasattr(fn, "__wrapped__") or within.endswith("<locals>")
 
 
 _NEVER_NONE = (
@@ -538,7 +547,9 @@ def _endless_action(meta: Any) -> Any:
 
     def free(adef: Any) -> bool:
         reads = adef.consumes if adef.consumes is not None else meta.input_ports
-        return not reads and adef.guard_fn is None and not _may_end_the_run(_source_of(adef.fn))
+        if reads or adef.guard_fn is not None or _is_a_wrapper(adef.fn):
+            return False
+        return not _may_end_the_run(_source_of(adef.fn))
 
     def moves(to: dict[str, str] | None) -> list[Move]:
         some = [adef for adef in in_order if to is None or adef.name in to]
