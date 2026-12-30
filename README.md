@@ -113,6 +113,17 @@ run` puts on the import path both the nearest folder with a `pyproject.toml`
 or a `.git` and the project's root, so a `.wfpy` below a repository's root
 keeps that root's packages importable.
 
+`wfpy run`, `wfpy plan` and `wfpy models needed` read the Python files of
+those folders from their source each time, and leave no `__pycache__` in them.
+Python's own compiled copy can be the older file: it is taken for the
+source's when both have the same size and the same time in whole seconds, as
+after two quick saves. Installed packages are imported compiled as ever, those
+of a `.venv` in the project too, and so is a module from outside these folders
+(one your own code adds to `sys.path`). A program of yours that calls `run()`
+imports its modules itself, as Python does: where a tool edits its files and
+starts it again within the second, start it by `python -B`, which makes no
+compiled copies, and delete the ones already there.
+
 ## Dependencies
 
 wfpy needs Python 3.10 or newer. What `pip` installs beside it depends on the
