@@ -110,6 +110,7 @@ import re
 import shlex
 import shutil
 import signal
+import stat
 import struct
 import subprocess
 import sys
@@ -461,6 +462,8 @@ class Loaded:
         self.last_used = time.monotonic()
         self.released = False
         self.why = ""
+        #: Why its process is not used again, once what runs in it has ended.
+        self.untrusted = ""
         #: What the host does with it between firings (``RESIDENCIES``): the
         #: last load's, and ``run`` once any load has said ``run``.
         self.residency = residency
@@ -885,6 +888,8 @@ _PROC_FDINFO = struct.Struct("=iI")
 _PROC_BSDINFO_SIZE = 136
 _PBI_STATUS = struct.Struct("=I")
 _PBI_STATUS_AT = 4
+#: pbi_ppid, a uint32_t too.
+_PBI_PPID_AT = 16
 #: pbi_status: stopped, and dead and not reaped (sys/proc.h).
 _SSTOP = 4
 _SZOMB = 5
@@ -905,7 +910,7 @@ _LIBPROC: list[Any] = []
 
 
 def _libproc() -> Any:
-    """macOS's libproc, its three calls typed; None elsewhere, or where it
+    """macOS's libproc, its four calls typed; None elsewhere, or where it
     cannot be loaded."""
     if _LIBPROC:
         return _LIBPROC[0]
@@ -925,6 +930,8 @@ def _libproc() -> Any:
             lib.proc_pidfdinfo.restype = c_int
             lib.proc_listpgrppids.argtypes = [c_int, c_void_p, c_int]
             lib.proc_listpgrppids.restype = c_int
+            lib.proc_listallpids.argtypes = [c_void_p, c_int]
+            lib.proc_listallpids.restype = c_int
         except (OSError, AttributeError):
             lib = None
     _LIBPROC.append(lib)
@@ -1030,8 +1037,9 @@ def _darwin_state(pid: int) -> bytes:
     return {_SSTOP: b"T", _SZOMB: b"Z"}.get(status, b"R")
 
 
-def _darwin_group_members(group: int) -> list[int]:
-    """The processes of process group ``group``, as libproc lists them."""
+def _darwin_group_members(group: int | None) -> list[int]:
+    """The processes of process group ``group``, as libproc lists them, or
+    with None every process."""
     import ctypes
 
     lib = _libproc()
@@ -1039,8 +1047,75 @@ def _darwin_group_members(group: int) -> list[int]:
         return []
     size = _LIBPROC_MOST * ctypes.sizeof(ctypes.c_int)
     pids = (ctypes.c_int * _LIBPROC_MOST)()
-    count = lib.proc_listpgrppids(group, pids, size)
+    if group is None:
+        count = lib.proc_listallpids(pids, size)
+    else:
+        count = lib.proc_listpgrppids(group, pids, size)
     return [pid for pid in pids[: max(0, min(count, _LIBPROC_MOST))] if pid > 0]
+
+
+# ── The programs of a process ────────────────────────────────────────────
+
+
+def _pids() -> list[int]:
+    """Every process of this computer."""
+    if _DARWIN:
+        return _darwin_group_members(None)
+    try:
+        return [int(name) for name in os.listdir("/proc") if name.isdigit()]
+    except OSError:
+        return []
+
+
+def _parent_and_group(pid: int) -> tuple[int, int]:
+    """The parent of process ``pid`` and its process group; 0 and 0 for one
+    that is gone."""
+    try:
+        if _DARWIN:
+            raw = _darwin_bsdinfo(pid)
+            if raw is None:
+                return 0, 0
+            return int(_PBI_STATUS.unpack_from(raw, _PBI_PPID_AT)[0]), os.getpgid(pid)
+        with open(f"/proc/{pid}/stat", "rb") as told:
+            fields = told.read().rpartition(b")")[2].split()
+        return int(fields[1]), int(fields[2])
+    except (OSError, IndexError):
+        return 0, 0
+
+
+def _end_programs(places: Callable[[], list[PartialFiles]], *, of_the_group: bool) -> None:
+    """End the programs that an engine started and that go on as this process
+    ends, no process of wfpy's being left to end them: what is left of its
+    process group, which a host leads (``of_the_group``), or what this one
+    started and what that did. The unfinished files of a download that they
+    hold open go with them."""
+    own = os.getpid()
+    if os.name != "posix" or (of_the_group and os.getpgrp() != own):
+        return  # started by hand, in the group of another program
+    known = {pid: _parent_and_group(pid) for pid in _pids()}
+    if of_the_group:
+        left = [pid for pid, (_, group) in known.items() if group == own and pid != own]
+    else:
+        left, looked = [], {own}
+        while looked:
+            looked = {pid for pid, (parent, _) in known.items() if parent in looked}
+            left += looked
+    for pid in left:
+        _signalled(pid, signal.SIGSTOP)
+    deadline = time.monotonic() + STOPPED_WAIT_S
+    for pid in left:
+        _wait_stopped(pid, max(0.0, deadline - time.monotonic()))
+        for place in places():
+            _remove(_partials(pid, place))
+    for pid in left:
+        _signalled(pid, signal.SIGKILL)
+
+
+def _signalled(pid: int, what: int) -> None:
+    try:
+        os.kill(pid, what)
+    except OSError:
+        pass
 
 
 def _process_memory(torch: Any, device: str) -> tuple[int, int] | None:
@@ -1767,6 +1842,7 @@ def _run_download(
     if asker is not None and asker.ended:
         raise asker._gone("download")
     started = time.monotonic()
+    began = time.time()
     proc = subprocess.Popen(
         [sys.executable, "-I", os.path.abspath(__file__), DOWNLOAD_ARG, str(os.getpid())],
         stdin=subprocess.PIPE,
@@ -1778,7 +1854,7 @@ def _run_download(
         """The ``fetch`` says where its unfinished files will be, and opens
         none until it is answered: the host's end, and wfpy's, remove them."""
         folder, remove = str(where.get("folder") or ""), str(where.get("remove") or "")
-        download.partials.append(PartialFiles(folder, remove))
+        download.add(PartialFiles(folder, remove))
         kept = where.get("keep")
         job.send("partials", cache=folder, partials=remove or None,
                  **({"keep": kept} if kept else {}), **of)  # fmt: skip
@@ -1791,6 +1867,7 @@ def _run_download(
 
     assert proc.stdout is not None
     said = _DownloadSaid(proc.stdout, told_where) if its_own else _DownloadSaid(proc.stdout)
+    download.said = said
     rate = _Rate()
 
     def added() -> int:
@@ -1878,11 +1955,17 @@ def _run_download(
     if listed:
         job.host.listed_files.remember(answer)
     if not answer.get("ok"):
+        who = f"the engine '{of['engine']}'" if its_own else "the download process"
+        how = f"status {proc.returncode}"
+        if proc.returncode < 0:
+            how = f"signal {-proc.returncode}"
         no_answer = {
             "code": "download-failed",
-            "message": f"the download process ended with status {proc.returncode} and no answer",
+            "message": f"{who} ended in the middle of its download ({how}), and gave no reason",
         }
         its = {**no_answer, **{k: v for k, v in answer.items() if v}, "lora": of.get("lora")}
+        if its_own:
+            _said_of_its_own(its, _left_by_a_download(download.partials, began))
         # What a look says is said of its model already, in its row.
         raise _error_of(its, before="" if request.get("dryRun") else f"{label}: ")
     if request.get("dryRun"):
@@ -1914,13 +1997,30 @@ def _run_download(
     return None
 
 
+def _said_of_its_own(its: dict[str, Any], left: list[str]) -> None:
+    """The failure of an engine's own ``fetch``, as a run and a pull say it:
+    not that nothing may be downloaded, which is what ``not-cached`` says of a
+    load, and with the unfinished files that nobody removed."""
+    if its["code"] == "not-cached":
+        its["code"] = "download-failed"
+    if not left:
+        return
+    more = f" and {len(left) - 3} more" if len(left) > 3 else ""
+    what = "an unfinished file" if len(left) == 1 else "unfinished files"
+    said = f"The download left {what} that wfpy did not remove: {', '.join(left[:3])}{more}"
+    parts = its.get("parts") or {"reason": its["message"]}
+    detail = "\n".join(filter(None, [parts.get("detail"), said]))
+    its.update(message=f"{its['message']}\n  {said}", parts={**parts, "detail": detail})
+
+
 class _DownloadSaid:
     """What a download process says on its stdout, read on a thread of its
     own: a ``progress`` line every ``DOWNLOAD_SAMPLE_S`` once it knows what
     it will fetch (``state``, the last one), where a hub does not say it a
     ``check`` line of the bytes written and the hash checks (``checks``), and
-    its answer, the last line. A
-    ``partials`` line of an engine's ``fetch`` goes to ``told_where``."""
+    its answer, the last line. A ``partials`` line of an engine's ``fetch``
+    goes to ``told_where``, and each unfinished file it opens is in
+    ``opened`` before it does."""
 
     def __init__(
         self, stream: IO[bytes], told_where: Callable[[dict[str, Any]], None] | None = None
@@ -1929,6 +2029,7 @@ class _DownloadSaid:
         self.state: dict[str, Any] | None = None
         self.checks: dict[str, Any] | None = None
         self.answer: dict[str, Any] = {}
+        self.opened: list[str] = []
         self._thread = threading.Thread(
             target=self._read, args=(stream,), name="download-said", daemon=True
         )
@@ -1949,6 +2050,8 @@ class _DownloadSaid:
                     self.checks = line["check"]
                 elif isinstance(line.get("partials"), dict) and self._told_where is not None:
                     self._told_where(line["partials"])
+                elif isinstance(line.get("opened"), str):
+                    self.opened.append(line["opened"])
                 elif "ok" in line:
                     self.answer = line
         except (OSError, ValueError):
@@ -2084,7 +2187,10 @@ class _Download:
         self.proc = proc
         #: Each place its unfinished files may be: an engine's ``fetch`` may
         #: say another as it goes.
-        self.partials = [partials]
+        self.partials: list[PartialFiles] = []
+        self.add(partials)
+        #: What its process said, the unfinished files it opened among it.
+        self.said: _DownloadSaid | None = None
         self.scratch = scratch
         self._lock = threading.Lock()
         self._ended = False
@@ -2094,15 +2200,23 @@ class _Download:
             # The host began to end after its look at the downloads.
             self.end(DOWNLOAD_END_S)
 
+    def add(self, partials: PartialFiles) -> None:
+        self.partials.append(partials)
+        _PLACES.add(partials)
+
     def end(self, timeout: float) -> None:
-        """Kill the process if it runs, and remove its partial files; wait
-        no longer than ``timeout`` for an end under way on another thread."""
+        """Kill the process if it runs, and remove its partial files, those
+        it had closed too; wait no longer than ``timeout`` for an end under
+        way on another thread."""
         if not self._lock.acquire(timeout=max(0.0, timeout)):
             return
         try:
             if not self._ended:
                 self._ended = True
                 _stop_download(self.proc, timeout, self.partials)
+                if self.said is not None:
+                    self.said.join(timeout)
+                    _remove(_opened_partials(self.said.opened, self.partials))
                 _remove_scratch(self.scratch)
         finally:
             self._lock.release()
@@ -2111,6 +2225,8 @@ class _Download:
 
 
 _DOWNLOADS: set[_Download] = set()
+#: Each place the host's downloads had unfinished files in.
+_PLACES: set[PartialFiles] = set()
 _DOWNLOADS_GUARD = threading.Lock()
 _DOWNLOADS_ENDING = threading.Event()
 
@@ -2146,6 +2262,77 @@ def _scratch_in(place: str) -> str:
             # Another process of the host's removed the one above, empty.
             if not os.path.isdir(os.path.dirname(os.path.dirname(place))):
                 raise
+
+
+def _opened_partials(paths: list[str], places: list[PartialFiles]) -> list[tuple[str, int, int]]:
+    """Of the files a download that has ended opened (``paths``, as its process
+    said each before it did, `_note_what_it_opens`), those of its places that
+    it left: a file with one of their endings under their folder, and no link,
+    that no process holds open now. One that another holds is of a download
+    that goes on with it."""
+    left = []
+    for path in paths:
+        try:
+            found = os.lstat(path)
+        except OSError:
+            continue  # renamed, or removed
+        if stat.S_ISREG(found.st_mode) and any(_is_in(path, place) for place in places):
+            left.append((path, found.st_dev, found.st_ino))
+    held = _held_open({(device, inode) for _, device, inode in left}) if left else set()
+    return [file for file in left if file[1:] not in held]
+
+
+def _left_by_a_download(places: list[PartialFiles], since: float) -> list[str]:
+    """The unfinished files that are there once a download has failed, by the
+    names its engine gave: those written ``since`` it began, and that no
+    process holds open. wfpy could not remove them, or did not know whose they
+    are (a program or a library in C opened them)."""
+    found = {}
+    for place in places:
+        folder, ending = partial_files(place)
+        for root, _, names in os.walk(folder) if ending and os.path.isabs(folder) else ():
+            for name in names:
+                path = os.path.join(root, name)
+                try:
+                    its = os.lstat(path)
+                except OSError:
+                    continue
+                # A file's time is written by a clock that may be a little late.
+                if name.endswith(ending) and stat.S_ISREG(its.st_mode):
+                    if its.st_ctime >= since - 0.01:
+                        found[path] = (its.st_dev, its.st_ino)
+    held = _held_open(set(found.values())) if found else set()
+    return sorted(path for path, file in found.items() if file not in held)
+
+
+def _is_in(path: str, place: PartialFiles) -> bool:
+    folder, ending = partial_files(place)
+    if not ending or not path.endswith(ending) or not os.path.isabs(folder):
+        return False
+    root = os.path.realpath(folder)
+    return os.path.commonpath([os.path.realpath(path), root]) == root
+
+
+def _held_open(files: set[tuple[int, int]]) -> set[tuple[int, int]]:
+    """Which of ``files`` (each a device and an inode) a process of this
+    computer that may be read has open."""
+    held = set()
+    if _DARWIN:
+        for pid in _pids():
+            held |= {(device, inode) for _, _, device, inode in _darwin_open_files(pid) or []}
+        return held & files
+    for pid in _pids():
+        try:
+            open_now = os.listdir(f"/proc/{pid}/fd")
+        except OSError:
+            continue
+        for fd in open_now:
+            try:
+                found = os.stat(f"/proc/{pid}/fd/{fd}")
+            except OSError:
+                continue
+            held.add((found.st_dev, found.st_ino))
+    return held & files
 
 
 def _stop_download(
@@ -2307,11 +2494,15 @@ def _download_main(host: int) -> None:
     # Where the download's partial files are, once it says so: until then
     # it has opened none.
     caches: list[PartialFiles] = []
+    opened: list[str] = []
     request: dict[str, Any] = {}
 
     def remove_own() -> None:
+        # What a program that the engine started holds goes with it.
+        _end_programs(lambda: caches, of_the_group=False)
         for partials in caches:
             _remove(_partials(os.getpid(), partials))
+        _remove(_opened_partials(opened, caches))
         _remove_scratch(str(request.get("scratch") or ""))
 
     _AT_END.append(remove_own)
@@ -2332,6 +2523,7 @@ def _download_main(host: int) -> None:
     try:
         if request.get("fetch"):
             _kept_from_its_forks(answer_fd, asked.fileno())
+            _note_what_it_opens(send, caches, opened)
             answer = _fetch_by_its_engine(request, send, asked, caches)
         else:
             caches.append(PartialFiles(str(request["cache"]), str(request["partials"])))
@@ -2344,6 +2536,32 @@ def _download_main(host: int) -> None:
         pass  # the host is gone: no one reads the answer
     _flush_prints()
     os._exit(0)
+
+
+def _note_what_it_opens(
+    send: Callable[[dict[str, Any]], None], places: list[PartialFiles], opened: list[str]
+) -> None:
+    """Tell the host of each unfinished file of ``places`` that Python opens in
+    this process to write it, before it does: one that is closed when the
+    download ends, by an error most often, is no open file of it any more, and
+    a process that crashed can say nothing (`_opened_partials`)."""
+    own = os.getpid()
+
+    def on_event(event: str, args: tuple[Any, ...]) -> None:
+        if event != "open" or os.getpid() != own:
+            return
+        try:
+            path, flags = args[0], args[2]
+            if not isinstance(path, (str, bytes)) or not flags & (os.O_WRONLY | os.O_RDWR):
+                return
+            path = os.path.abspath(os.fsdecode(path))
+            if path not in opened and any(_is_in(path, place) for place in places):
+                opened.append(path)
+                send({"opened": path})
+        except (TypeError, ValueError, OSError):
+            pass  # no path, or the host is gone
+
+    sys.addaudithook(on_event)
 
 
 def _fetch_listed(
@@ -2401,7 +2619,6 @@ class _Fetching:
         self._asking = threading.Lock()
         self._guard = threading.Lock()
         self._figures: dict[str, int] = {}
-        self._first: dict[str, int] = {}
         self._sent_at = -math.inf
         self._unsent = False
 
@@ -2416,8 +2633,6 @@ class _Fetching:
 
     def progress(self, figures: dict[str, int]) -> None:
         with self._guard:
-            for name, figure in figures.items():
-                self._first.setdefault(name, figure)
             self._figures.update(figures)
             self._unsent = True
             if time.monotonic() - self._sent_at >= FETCH_SAMPLE_S:
@@ -2432,16 +2647,16 @@ class _Fetching:
     def _say(self) -> None:
         now = self._figures
         files, size = now.get("files"), now.get("bytes_total")
-        here = self._first.get("bytes_done", 0)
+        here, done = now.get("bytes_here", 0), now.get("files_here", 0)
         self._sent_at, self._unsent = time.monotonic(), False
         self.send({"progress": {
             "filesTotal": files,
-            "filesCached": None if files is None else self._first.get("files_done", 0),
-            "filesDone": now.get("files_done", None if files is None else 0),
+            "filesCached": None if files is None else done,
+            "filesDone": now.get("files_done", None if files is None else done),
             "bytesTotal": size or 0,
             "sizesUnknown": (files or 1) if size is None else 0,
-            # What was here as it began: which of it is of a whole file, the
-            # engine does not say.
+            # What was here before it began, where the engine says so: its
+            # first figure may be of a file that is fetched already.
             "bytesCached": here,
             "written": max(0, now.get("bytes_done", 0) - here),
         }})  # fmt: skip
@@ -3865,7 +4080,9 @@ class WorkerEngine(Engine):
         about = request.get("engine")
         if isinstance(about, dict) and about.get("files"):
             return self._pull_listed(request, about["files"], job)
-        what = "look" if isinstance(about, dict) else "pull"
+        what = "pull"
+        if isinstance(about, dict):
+            what = "discard" if request.get("discard") else "look"
         if key and not request.get("download") and not request.get("discard"):
             # In the model's own worker, which stays, empty and warm, for its
             # load.
@@ -4238,11 +4455,14 @@ class _EngineJob:
         files_done: Any = None,
         bytes_total: Any = None,
         bytes_done: Any = None,
+        files_here: Any = None,
+        bytes_here: Any = None,
     ) -> None:
         fetching = self._of_a_fetch("progress")
         figures: dict[str, int] = {}
         for name, given in (("files", files), ("files_done", files_done),
-                            ("bytes_total", bytes_total), ("bytes_done", bytes_done)):  # fmt: skip
+                            ("bytes_total", bytes_total), ("bytes_done", bytes_done),
+                            ("files_here", files_here), ("bytes_here", bytes_here)):  # fmt: skip
             if given is None:
                 continue
             try:
@@ -4791,9 +5011,10 @@ class FolderEngine(Engine):
 
     def _not_fetched(self, asked: dict[str, Any], what: str, why: str) -> str:
         """Its ``fetch`` returned, and its ``look`` finds nothing."""
+        named = f"the {'LoRA' if what == 'lora' else 'model'} '{asked['name']}'"
         return (
-            f"the engine '{self.name}' said that its download is done, and does not find what it "
-            f"downloaded: {why}"
+            f"{named} is not here after its download: {why.rstrip('.')}. The engine "
+            f"'{self.name}' said that the download was done"
         )
 
     def _fetch(
@@ -5032,10 +5253,11 @@ class FolderEngine(Engine):
             found = self._looked(asked, door, what)
             reply["downloaded"] = True
             if found["why"]:
-                raise HostError(
-                    "download-failed", self._not_fetched(asked, what, found["why"])
-                )
+                said = self._not_fetched(asked, what, found["why"])
+                raise HostError("download-failed", said)
         elif found["why"] and (request.get("hubLook") or request.get("sizes")):
+            # Said before its hub is asked, which may never answer.
+            job.send("looked", why=found["why"])
             found, more = self._asked_its_hub(asked, job, what, found, bool(request.get("sizes")))
             reply.update(more)
         if found["refusals"]:
@@ -6450,6 +6672,10 @@ class Host:
                     # The LoRAs' files, after the model's: the model stays
                     # loaded when one of them is not there.
                     engine.fetch_loras(message, Job(self, request, message))
+            except HostError as exc:
+                if exc.untrusted:
+                    self._not_used_again(key)
+                raise
             finally:
                 lock.release()
         finally:
@@ -7481,6 +7707,8 @@ class Host:
             )
             self._acquire(loaded.call_lock, request)
         try:
+            if loaded.untrusted and not loaded.released:
+                self._release_untrusted(loaded, loaded.untrusted)
             if loaded.released:
                 # wfpy loads it again and sends this generation again
                 # (_model_host_client.generate): it fails for its own error,
@@ -7536,6 +7764,28 @@ class Host:
                 self._slots.release()
         finally:
             loaded.call_lock.release()
+            self._release_once_idle(loaded)
+
+    def _not_used_again(self, key: str) -> None:
+        """An engine's look for a LoRA of the loaded model ``key`` raised what
+        is no refusal: the model's process is not used again, but a generation
+        that runs in it, another agent's, ends first."""
+        with self._guard:
+            loaded = self._loaded.get(key)
+        if loaded is not None:
+            loaded.untrusted = "after an error of its engine in the look for a LoRA"
+            self._release_once_idle(loaded)
+
+    def _release_once_idle(self, loaded: Loaded) -> None:
+        """Release a model that is not to be used again, if nothing generates
+        with it: else the end of that generation does (its call comes after it
+        gave the lock back, and the mark was set before this one asked for it)."""
+        if loaded.untrusted and loaded.call_lock.acquire(blocking=False):
+            try:
+                if not loaded.released:
+                    self._release_untrusted(loaded, loaded.untrusted)
+            finally:
+                loaded.call_lock.release()
 
     def _give_room_to_generate(self, loaded: Loaded) -> None:
         """A generation is given its room as a load is (``_device_figures``):
@@ -7575,13 +7825,15 @@ class Host:
         if among:
             self._device_figures(None, trim=True, among=among)
 
-    def _release_untrusted(self, loaded: Loaded) -> None:
+    def _release_untrusted(
+        self, loaded: Loaded, why: str = "after an error of the generation before it"
+    ) -> None:
         """Release a model whose pipeline raised, under its lock (the reply's
         error says ``released``). wfpy does not call such a pipeline again: an
         error inside it can leave it in a state the next call fails in (SDXL's
         VAE left in float32 by an error in the decode it was upcast for), and
         its tensors on the device. The next firing loads the model again."""
-        self._forget(loaded, "after an error of the generation before it")
+        self._forget(loaded, why)
         try:
             # Its process ends with it: what the error left in the library's
             # state, or on the device, goes with the process.
@@ -7722,6 +7974,8 @@ def main() -> None:
     threading.Thread(target=_watch_parent, args=(parent, wfpy), name="parent", daemon=True).start()
     host = Host(out)
     _AT_END.append(lambda: shutil.rmtree(host.scratch, ignore_errors=True))
+    # Last: a wfpy that was killed ends no process of the host's group.
+    _AT_END.append(lambda: _end_programs(lambda: list(_PLACES), of_the_group=True))
     try:
         host.serve(sys.stdin.buffer)
     finally:
@@ -7730,6 +7984,7 @@ def main() -> None:
         shutil.rmtree(host.scratch, ignore_errors=True)
         _remove_links()
         out.flush()
+        _end_programs(lambda: list(_PLACES), of_the_group=True)
     # Not a return: a generation still running on a thread must not keep the
     # process, whose wfpy has gone.
     os._exit(0)

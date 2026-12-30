@@ -1098,6 +1098,7 @@ class ModelHost:
                 parts=parts_read(error.get("parts"), self._text.masked),
                 looked=error.get("looked") is True,
             )
+        reply = {name: _masked(each, self._text.masked, name) for name, each in reply.items()}
         if pending.rests_on:
             reply["restsOn"] = pending.rests_on
         return reply
@@ -1346,7 +1347,7 @@ class ModelHost:
                          engine=str(message.get("engine") or ""))  # fmt: skip
             if pending.on_event is not None:
                 try:
-                    pending.on_event(message)
+                    pending.on_event(_masked(message, self._text.masked, ""))
                 except Exception:  # noqa: BLE001 - a listener does not stop the reader
                     logger.warning(
                         "model host %s: an event listener failed", self.spec.name, exc_info=True
@@ -1444,6 +1445,26 @@ def _callers(skip: int, depth: int) -> list[str]:
         names.append(f"{frame.f_code.co_name}:{frame.f_lineno}")
         frame = frame.f_back
     return names
+
+
+#: The fields of a reply and of an event that are wfpy's own names or words of
+#: the protocol, held to them before they are sent; and those it reads as a
+#: path, where they are one.
+_NAMES = frozenset("agent event id keep key kind partials port".split())
+_PATHS = frozenset("cache file folder notesIn path restsOn".split())
+
+
+def _masked(said: Any, masked: Callable[[str], str], field: str) -> Any:
+    """What a host answered in ``field``, or said in an event, with no value
+    of a secret in any text of it: an engine's reason, a note and a fact of
+    the record are said again as an error's message is."""
+    if isinstance(said, dict):
+        return {name: _masked(each, masked, name) for name, each in said.items()}
+    if isinstance(said, list):
+        return [_masked(each, masked, field) for each in said]
+    if not isinstance(said, str) or field in _NAMES or (field in _PATHS and os.path.isabs(said)):
+        return said
+    return masked(said)
 
 
 def _exit_status(info: Any) -> int | None:
@@ -2321,6 +2342,7 @@ def _loaded_or_past(
     left: float,
     stopping: list[bool],
     late: str | None = None,
+    again: bool = False,
 ) -> tuple[_Pending, float]:
     """Request ``rid`` (a load or a pull) once ``ready`` holds of it or it is
     interrupted, and what is left of ``left``, its ``load_timeout_s``.
@@ -2331,8 +2353,9 @@ def _loaded_or_past(
     rest of its time is, and past it the request is stopped
     (`_past_load_timeout`). The main thread waits here (``wfpy models
     pull``): each wait is `ModelHost.wait_until`'s, and the state is read
-    without a lock."""
-    spec = host.spec
+    without a lock. ``again``: ``left`` is the time of each look of an
+    engine's, the one after its download too."""
+    spec, whole = host.spec, left
     pending = host.wait_until(rid, lambda p: True, 0)
     while not (ready(pending) or pending.interrupted):
         if pending.downloading:
@@ -2343,6 +2366,7 @@ def _loaded_or_past(
             pending = host.wait_until(
                 rid, lambda p: ready(p) or p.interrupted or not p.downloading, bound
             )
+            left = whole if again else left
             continue
         began = time.monotonic()
         pending = host.wait_until(
@@ -2517,7 +2541,8 @@ def pull(
     ``download_stall_s`` without progress (`_loaded_or_past`); an
     interrupt, from another thread (``generations``) or in this one, stops a
     download as a run's does. ``late``: the most an engine's own look may
-    take, in place of ``load_timeout_s``, and what is said past it."""
+    take, in place of ``load_timeout_s``, and what is said past it; the one
+    after its download has as long."""
     spec = host.spec
     rid = host.register(on_event)
     stopping: list[bool] = []
@@ -2533,7 +2558,9 @@ def pull(
             limit=spec.limit("load_timeout_s"),
         )
         most, said = late or (spec.load_timeout_s, None)
-        pending, _ = _loaded_or_past(host, rid, lambda p: p.done, most, stopping, said)
+        pending, _ = _loaded_or_past(
+            host, rid, lambda p: p.done, most, stopping, said, again=late is not None
+        )
         if pending.interrupted and not pending.done:
             stopping.append(True)
             raise ModelHostInterrupted(_stop_load(host, rid, "the pull"))

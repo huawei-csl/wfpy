@@ -289,7 +289,7 @@ other file: one that you write beside them stays in the person's folder.
 | `job.room(mb, what, advice="")` | asks for room in the middle of a generation |
 | `job.scratch()` | a folder to work in, the same one at each ask of a call. wfpy removes it when the function has returned, or its process has ended |
 | `job.partials(folder, remove=, keep=)` | in `fetch` only: where its unfinished files are, where your `look` could not say it |
-| `job.progress(files=, files_done=, bytes_total=, bytes_done=)` | in `fetch` only: how far the download is |
+| `job.progress(files=, files_done=, files_here=, bytes_total=, bytes_done=, bytes_here=)` | in `fetch` only: how far the download is |
 | `job.cancelled(wait=0)` | whether a stop was asked. With `wait`, it waits that many seconds for one |
 | `job.Cancelled` | what `job.step` raises at a stop. Let it pass |
 | `job.host` | `name`, `device`, `threads`, `memory_mb` and `headroom_mb` of the host |
@@ -584,9 +584,10 @@ download that failed. Where it cannot download, it raises `job.error`.
 
 It runs in a process of its own, which has no model and which wfpy ends when the
 person stops. `start` was not called there. Download in Python, not with a program
-that you start: wfpy ends this process alone and looks at its open files alone,
-and a program would go on until the model's host ends. Two workflows may download
-one model at once: give each its own unfinished file, or take a lock.
+that you start: wfpy ends this process alone and removes its files alone, and a
+program would go on until the model's host ends, wfpy itself killed too. Two
+workflows may download one model at once: give each its own unfinished file, or
+take a lock.
 
 **Say what a stop leaves.** The `look` that says "not here" gives,
 beside `why`:
@@ -595,8 +596,13 @@ beside `why`:
 "partials": {"folder": str(folder), "remove": "*.part", "keep": "*.half"}
 ```
 
-- `remove` is for the files that nobody can go on with. wfpy removes those that the
-  download had open, however it ended, wfpy itself killed too.
+- `remove` is for the files that nobody can go on with. wfpy removes those that your
+  Python code opened to write, however the download ended: an error, a crash, a
+  stop, wfpy itself killed. One that another download has open stays. Where wfpy has
+  to kill a host that does not answer, only those still open are removed.
+- What a program or a library in C wrote, wfpy does not know as yours: it leaves
+  such a file, and says it, with its path, in the message of the download that
+  failed. `discard` is where you remove those. wfpy never calls it by itself.
 - `keep` is for the files that the next `fetch` goes on from. wfpy tells the person
   how much of them there is.
 - Each is `*.` and an ending that no file of a model has. One of the two may be
@@ -605,18 +611,24 @@ beside `why`:
 - Where only `fetch` knows the folder, call `job.partials(folder, remove="*.part")`
   in it, **before** you open such a file.
 
-**Call `job.progress` often.** The person sees it, and it is how wfpy knows that the
-download lives: a download that says nothing new for the host's `download_stall_s`,
-300 seconds, is stopped. Leave out what you do not know. The figures are of the
-whole: what was here before too.
+**Call `job.progress` often.** The person sees it, and it is how wfpy knows that
+the download lives: a download that says nothing new for the host's
+`download_stall_s`, 300 seconds, is stopped. Leave out what you do not know. The
+figures are of the whole: `bytes_done` and `files_done` count what was here before
+the download began too. Say how much that was in `bytes_here` and `files_here`:
+the person reads it as "here already", and it is left out of the speed.
 
 The person's token is in the variable that `request["token"]` names. Write
 `token_env = {}` in `[table]`. wfpy gives you the name only where the person's own
 connectors file has it, with `engine`, your engine's name, in the model's table,
 and names the folder of an engine that belongs to a project. The hub's own
 `HF_TOKEN` is no exception here, since your code says where it goes. No `fetch` is
-called without it, nor through a host that a project's file changed (Files that you
-list). Send it to your model's server and to nobody else, and never print it.
+called without it, nor through a host that a project's file changed (Files that
+you list). Nor where the project's file sets a text that you read, as a `mirror`
+of your `[table]`, the `model` or the `revision`, and the person's own file does
+not set the same: any of them could send the token elsewhere. A number, a `bool`
+and a key with `values` do not matter. wfpy says the lines that the person writes.
+Send the token to your model's server and to nobody else, and never print it.
 
 `discard(request, job)` removes what stopped downloads left of the model, and
 returns `{"files": 2, "bytes": 5000000}`, what it removed. It must not take the
@@ -846,6 +858,7 @@ can give:
       "refusedExtra": {},
       "otherExtra": false,
       "table": {},
+      "downloads": false,
       "fault": "the engine 'horn' is not there: there is no folder engines/horn.\n  Set the path of [engines.horn] to the folder that holds its engine.toml."
     },
     "tones": {
@@ -874,7 +887,8 @@ can give:
       "otherExtra": false,
       "table": {
         "voice": {"type": "str", "values": ["deep", "bright"], "default": "deep"}
-      }
+      },
+      "downloads": false
     }
   }
 }
@@ -892,6 +906,7 @@ can give:
 | `refusedExtra` | names that an agent may not write in `extra`, each with what to use instead, or `""` |
 | `otherExtra` | `true` where it takes other names in `extra` too, and checks them itself |
 | `table` | what a `[models.*]` table may set for it, beside wfpy's own keys |
+| `downloads` | `true` where `wfpy models pull` can download its models: the files it lists, or by its `fetch` |
 | `replaces` | there only where it takes the place of another engine of its name: which one |
 | `fault` | there only where it cannot be used: why, and what to do. It then makes nothing. A path in it is short below the folder that the command runs in |
 

@@ -224,17 +224,22 @@ are what the engine says:
   table are there once it has said something, and absent for an engine that says
   nothing. `filesTotal`, `filesCached` and `filesDone` are null where it does not
   say its files. `sizesUnknown` is not 0 where it does not say the whole size, and
-  `bytesTotal` says nothing then. `bytesCached` is what it says was there as it
-  began. `bytesKept`, `restarted`, `largestLeft` and what is read for a hash have
-  nothing in them.
+  `bytesTotal` says nothing then. `bytesCached` and `filesCached` are what it says
+  was here before it began, 0 where it does not say. `bytesKept`, `restarted`,
+  `largestLeft` and what is read for a hash have nothing in them.
 - A download is stopped where the engine says no more than before for
   `download_stall_s`.
 - `bytesKept` of a stopped pull's `end` is read from the disk, by `keep`.
+- `bytes` of a pull's `end` is what the engine says it fetched, null where it says
+  nothing or fetched nothing.
+- The message of a download that failed ends with a line for the unfinished files
+  that wfpy did not remove, with their paths. It is the `detail` of a run's record.
 
 A LoRA of such an engine is pulled with the model it is for: `wfpy models pull
 --lora ink --model oil`, the `pull` that `models needed` gives. Without `--model`
-it is the hub's. `--discard` has the engine remove what stopped downloads left,
-and says so where it cannot.
+it is the hub's. For a model of the hub's, `--model` says whose host's cache the
+LoRA goes in, in place of `--host`. `--discard` has the engine remove what
+stopped downloads left, and says so where it cannot.
 
 ## Where a token goes
 
@@ -255,6 +260,11 @@ model on another gets no token. Nor does one that sets `python`, or anything at
 all in `env`, in the `[hosts.*]` table of that host, unless the person's own
 file sets the same key to the same value. No list says which variables matter:
 many lead a connection elsewhere, some of them read by the system itself.
+
+An engine that downloads its models itself chooses the server in its own code, by
+what it is given. So it gets no token where the project's file sets a text that
+the engine reads, a `mirror` of its table or the `model`, that the person's own
+file does not set to the same.
 
 Where no token goes, wfpy asks nothing of the server, downloads nothing, and
 says what the person writes in their own file, or takes out of the project's.
@@ -291,6 +301,8 @@ Each has `"v": 1`, `"event"`, `"name"` (the name pulled) and `"kind"`
 - `{"event": "progress", ...}` once a second, with the fields of the table
   above, and `seconds`. One more comes at its end where the figures changed
   since, so that the last one has the whole.
+- Of a download that an engine makes, each line has `engine`, its name, from
+  `start` on, and the `end` of its model that was here already too.
 - `{"event": "end", "outcome": ...}`, once, last:
   - `"done"`: `downloaded` (false for a model that was in the cache
     already), `path`, `files`, `bytes`, and for a download `seconds`,
@@ -555,7 +567,9 @@ at 0 and at 1 alike. A Ctrl-C ends the command as it ends `list --check`.
   - `pull`: the command that fetches it, as argv, run as it is: `wfpy
     models pull NAME`, then `--revision R` where the agents ask a revision
     their table does not, then `--workspace DIR`; for a LoRA `wfpy models
-    pull --lora NAME`, then `--host H` for a host other than `default`, then
+    pull --lora NAME`, then `--host H` for a host other than `default`, and
+    where the project's models run on more than one, or `--model M` where the
+    engine of the model `M` downloads its LoRAs itself, then
     `--workspace DIR` (null for a folder or a file read where it is). `DIR`
     is the project's root as wfpy finds it from the workflow's file (the
     folder that holds `.wfpy`, a `pyproject.toml` or a `.git`), where the
