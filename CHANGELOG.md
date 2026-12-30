@@ -567,15 +567,16 @@ and Claude Code a turn as well.
     `.incomplete`, which huggingface_hub never takes up again) is removed:
     by the host when it stops the download, and when the host ends by the
     end of its stdin or its parent gone (a wfpy killed outright included),
-    within 3 s; and by the download's own process, within a second, when
-    its host is gone without ending it (a host killed or crashed, one that
-    had stopped the download to read its files included: on Linux the
-    host's end continues it). When wfpy kills a host with its process group
-    (a Ctrl-C while a download is being stopped, a host that does not stop
-    within `cancel_grace_s`, one that does not exit within the 10 s a close
-    gives it, one that died), it stops the group first, reads the partial
-    files its processes hold open, kills it, removes them, and waits up to
-    2 s for the killed processes to be gone. The open files are read from
+    within 3 s; and when the host is gone without ending the download (a
+    host killed or crashed, one that had stopped the download to read its
+    files included: on Linux the host's end continues it), by a process that
+    the download starts within a second. When wfpy kills a host with its
+    process group (a Ctrl-C while a download is being stopped, a host that
+    does not stop within `cancel_grace_s`, one that does not exit within the
+    10 s a close gives it, one that died), it stops the group first, reads
+    the partial files its processes hold open, kills it, removes them, and
+    waits for the killed processes to be gone, 2.5 s at most in all. The
+    open files are read from
     `/proc` on Linux and from libproc on macOS; elsewhere none is read, and
     a download's partial file is left. Only a file in a Hugging Face cache
     that the host named for its download is removed, and only while its
@@ -1121,6 +1122,34 @@ and Claude Code a turn as well.
     its limits.
 
 ### Changed
+- A `loop` given or sent a value it cannot go through is an error. `loop(5)`
+  is refused when the graph is built (`loop() needs a list, and it was given
+  5.`), and a number or `None` sent to `iter` stops the run (`s.Out sent 5 to
+  the loop l, which needs a list.`), the value still on its queue. Each was
+  taken for an empty list, without a word. The `out` of an `if_` or a `loop`
+  may send `None`, so one connected into `iter` can now stop a run. Going on
+  from the checkpoint of such a run would stop there again, so it is refused
+  in those words, and the run's record names the last step before the value was
+  sent (`resumableAtStep`).
+- An `if_` with a condition written in its call and a producer connected into
+  its `cond`, and a `loop` with a list and a producer into its `iter`, are
+  refused before the run: `p.Out cannot go into c.cond: c already has the
+  condition written in if_(...).`, with the two lines and what to do. Both were
+  used, the written value at a moment nothing in the graph says. The three
+  drawings show the error (code `two_sources`), and the sidecar's `connect`,
+  `checkConnection` and `updateNodeParameter` refuse to write it. `if_()` and
+  `if_(None)` have nothing written, and take a connection as before.
+- `if_()` and `loop()` need no argument. One that nothing is connected to does
+  nothing, and the run and the drawings warn of it. It was a `TypeError`.
+- A node given to `if_()` or `loop()` in place of one of its ports is refused
+  when the graph is built (`if_() is given the node 'p', not one of its ports:
+  give an output port (p.Out)`). `if_(p)` was always true.
+- `None` sent to an `if_`'s `cond` is false: the `else_` block runs. It was
+  taken off its queue and neither block ran. The `out` of a finished `loop`
+  sends `None`, so `if_(l.out)` runs `else_`; it always ran `then`.
+- A run of a workflow with a port given to `if_()` or `loop()` that an earlier
+  build of wfpy stopped is not resumed: the graph has a connection more, and
+  the refusal says that another build made it.
 - A run stopped at once is continued from its journal: `wfpy run
   --resume-from <run>` with no `--at-step` (`run(resume_from=<run folder>)`)
   of a run with no checkpoint keeps every firing whose journal line is
@@ -1482,6 +1511,14 @@ and Claude Code a turn as well.
   3.11, a generator without parentheses in an f-string's field
   (`f"{x for x in y}"`). The IDE draws no node of such a file and gives
   libcst's error; `wfpy run` and `wfpy plan` run and draw it as before.
+- A run in which no node fired writes its `run.wf-queues.json` too, with a
+  `stepCount` of 0 and its `leftovers`. It was left out, so nothing said what
+  waited on the queues of a run given part of its inputs, of one whose first
+  firing failed, or of one continued from a checkpoint with nothing left to
+  fire. No file now means that the queue trace was off, or that the run ended
+  before it could write it. Run again at a step (`--at-step 1`), such a run is
+  refused because it completed no step, and not because it "kept no queue
+  trace".
 - A value written in an `if_()` or a `loop()` that is in a loop's body or in a
   branch is read each time that body or branch runs. `loop([1, 2])` in the
   body of a loop over two items goes through its list twice; it did for the
@@ -1517,6 +1554,43 @@ and Claude Code a turn as well.
   (code `inferred_action_reads_less`). Such a class still runs.
 
 ### Fixed
+- A condition given as a port was always true, and a loop given a port never
+  ran its body: `if_(p.Out)` took `then` whatever `p` sent, and
+  `loop(s.Out)` went through nothing, with no error. The port is now the
+  producer, as `docs/sidecar.md` says: `c = if_(p.Out)` is `c = if_()` with
+  `connect(p.Out, c.cond)`, and `l = loop(s.Out)` is `connect(s.Out, l.iter)`.
+  - Every drawing has the connection: `wfpy plan --format graph`, the
+    sidecar's, and that of a file that does not import.
+  - A port of a node of another workflow, or of none, is refused as
+    `connect()` refuses it.
+  - The sidecar's `deleteEdge` takes the port out of the call, and so does
+    `deleteNode` of its node, which left a name that no longer existed.
+    `connect` of the same two ports is refused as a second connection.
+  - `createIf`, `createLoop`, `wrapInIf` and `wrapInLoop` refuse an input
+    port, a node in place of its port, and a value no loop can go through.
+  - `if_` and `loop` imported by another name (`import if_ as branch`) are
+    drawn as such in the sidecar's graph, and a function of the project's own
+    named `loop` or `if_` is not.
+- A value whose truth or whose items cannot be read, sent to an `if_` or a
+  `loop`, stays on its queue when the run stops, and the run's record names
+  the construct.
+- **`wfpy run` and `wfpy plan` no longer run an older copy of a file.** A
+  workflow, or a module it imports from the project, saved twice within a
+  second with the same size (a digit changed, a name for another of its
+  length), with a `wfpy plan` between the two, ran as it was at the first
+  save, at every run until the next edit, and nothing said so: Python takes
+  its compiled copy (`__pycache__`) for the source's when their time in whole
+  seconds and their size agree. An editor that draws each edit does just that.
+  `wfpy run`, `wfpy plan` and `wfpy models needed` now read the project's
+  Python files from their source, a port's validator too, and leave no
+  `__pycache__` in the project; the ones there are not read, and can be
+  deleted. Installed packages are imported compiled as before. It costs the
+  compiling at each start, about 0.3 s for 150 files of 100 lines, and a
+  `SyntaxWarning` in a module is shown at each run, not at the first alone. A
+  library kept in the project outside a `.venv` is compiled each time too,
+  unless its folder is named `site-packages`. A program that calls `run()`
+  imports its modules itself, as Python does, and so does a Python that a
+  task or a tool starts, a pool of processes too: it is another program.
 - A workflow with an input and an output of one name (an image in, an image
   out), used as a node of another workflow, left the IDE's diagram blank. The
   exported graph gave the two ports one `id`, and an editor refuses such a
@@ -2725,8 +2799,33 @@ and Claude Code a turn as well.
   macOS says a process is stopped from the moment it is sent SIGSTOP,
   before a thread of it that was in the kernel has finished its system
   call: there the files are now read every 10 ms until two reads agree
-  (a Mac saw a file missed in 2 of about 1,220 stops). Both within the
-  stop's own half second; the macOS part has not yet run on a Mac.
+  (a Mac saw a file missed in 2 of about 1,220 stops); the macOS part has
+  not yet run on a Mac.
+  On Linux, a disk that takes long to open a file (a busy spinning one, a
+  network drive) no longer leaves one either: the wait has the whole time of
+  the stop, 2 to 3 seconds, where it gave up after half a second. While the
+  disk does not answer, a Ctrl-C can therefore take about 3 seconds to end a
+  download, where it could take less than one. The removal of the files after
+  that has no time limit, as before: it takes as long as the disk does. A
+  second Ctrl-C makes `wfpy run` give it up, and one more than 5 seconds
+  after the second makes `wfpy models pull` do so. Files can then stay, and
+  the command still ends only once the disk has answered the removal it was
+  in. Of two downloads that end with
+  their model host, one that the disk holds no longer takes the time of the
+  other. On macOS the files are read again after each
+  removal, which waits for a slow disk as the opening of a file does. A disk
+  that takes longer still than the stop can leave one, and so can, on macOS,
+  one that takes more than 10 ms while the download has no other partial
+  file open. A kill from outside wfpy of the model host and its download
+  together still leaves the files, as before. A download whose model host was
+  killed or crashed is stopped
+  the same way. It removed the files it had open and ended, while its other
+  threads went on and opened more: it now starts a small process that stops
+  it, removes its files and ends it, as the host does. That process is given
+  no token, and shows the path of the model cache in `ps` while it runs, for
+  about 0.2 seconds. Where the system can
+  start no process, it ends as before. Nor does such a download ask its
+  server for the file once more before it ends.
 - An agent on `transport="http"` with an OpenAI-shaped provider (`openai`,
   `openrouter`, `ollama`, or any other but `anthropic`) sends one system
   message, first: the agent's prompt and the runtime instruction joined
