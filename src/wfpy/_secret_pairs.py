@@ -38,7 +38,7 @@ import urllib.parse
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
-    from wfpy.connectors import LoraTable, ModelTable, UsersFile
+    from wfpy.connectors import LoraTable, ModelTable, Told, UsersFile
 
 #: A line of the person's own file: the kind of table, its name, and the line.
 _Line = tuple[str, str, str]
@@ -112,7 +112,7 @@ class HeldBack:
         after it, then what to do, a line each."""
         return [f"{lead}{self.safe}. {self.why}", *self.fix]
 
-    def told(self, lead: str) -> Exception:
+    def told(self, lead: str) -> Told:
         """The same as a refusal (``connectors.Told``)."""
         from wfpy.connectors import Told
 

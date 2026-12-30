@@ -53,12 +53,14 @@ from typing import TYPE_CHECKING, Any
 
 from wfpy import _generation_runtime as gen
 from wfpy._agent_text import any_form
+from wfpy._failure_fields import FailedGeneration
 from wfpy._generation_progress import Progress
 from wfpy._stdio_runtime import say
-from wfpy.connectors import SettingRefused, Told
+from wfpy.connectors import SettingRefused
 
 if TYPE_CHECKING:
     from wfpy._http_media_client import Reply, Session
+    from wfpy._model_host import InParts
     from wfpy._secret_pairs import HeldBack
 
 HTTP_MEDIA = "http-media"
@@ -314,26 +316,34 @@ def check_class(where: str, spec: Any, options: dict[str, Any], meta: Any) -> No
     decorator names the dialect, what that dialect does not take."""
     medium = gen.output_medium(meta.output_ports)
     if medium == "video":
-        raise TypeError(
-            f"{where} makes images in this version of wfpy: a video agent runs on transport='local'"
-        )
+        with gen.refusal_of("transport"):
+            raise TypeError(
+                f"{where} makes images in this version of wfpy: a video agent runs on "
+                "transport='local'"
+            )
     endpoint = str(getattr(spec, "endpoint", "") or "").strip()
     if endpoint:
         fault = endpoint_fault(endpoint)
         if fault:
-            raise TypeError(f"{where}: endpoint={said_endpoint(endpoint)!r} {fault}")
+            with gen.refusal_of("endpoint"):
+                raise TypeError(f"{where}: endpoint={said_endpoint(endpoint)!r} {fault}")
     api = options.get("api")
     if api is not None and api not in DIALECTS:
-        raise TypeError(f"{where}: option 'api' must be one of {', '.join(DIALECTS)}, not {api!r}")
+        with gen.refusal_of("options", "api"):
+            raise TypeError(
+                f"{where}: option 'api' must be one of {', '.join(DIALECTS)}, not {api!r}"
+            )
     extra = options.get("extra")
     if isinstance(extra, dict):
         fault = extra_fault(extra)
         if fault:
-            raise TypeError(f"{where}: {fault}")
+            with gen.refusal_of("options", "extra"):
+                raise TypeError(f"{where}: {fault}")
     if api is not None:
-        fault = dialect_fault(str(api), options, meta.input_ports, meta.output_ports)
-        if fault:
-            raise TypeError(f"{where}: {fault}")
+        misfit = _dialect_misfit(str(api), options, meta.input_ports, meta.output_ports)
+        if misfit:
+            with gen.refusal_of("options", misfit[0]):
+                raise TypeError(f"{where}: {misfit[1]}")
 
 
 def said_endpoint(endpoint: str) -> str:
@@ -408,6 +418,14 @@ def dialect_fault(
     """What of an agent the dialect ``api`` does not take, or None: an
     option with no field, a mask its edits do not take, a format it does
     not make, a field of ``extra`` that is an option's."""
+    misfit = _dialect_misfit(api, options, input_ports, output_ports)
+    return misfit[1] if misfit else None
+
+
+def _dialect_misfit(
+    api: str, options: dict[str, Any], input_ports: dict[str, Any], output_ports: dict[str, Any]
+) -> tuple[str, str] | None:
+    """`dialect_fault`, after the option it is of."""
     dialect = DIALECTS[api]
     route = _route(dialect, input_ports, options)
     kind = "edits" if route is dialect.edits else "generations"
@@ -419,23 +437,26 @@ def dialect_fault(
                 if other.takes(option)
                 else ""
             )
-            return (
+            return option, (
                 f"option {option!r} is not taken by api={api!r}: the server's {kind} have no "
                 f"such field{beside}, and wfpy does not drop an option"
             )
     roles = gen.image_roles(input_ports, options)
     if "mask" in roles.values() and not route.mask:
-        return f"api={api!r} takes no mask in an edit: remove the input with the role 'mask'"
+        return (
+            "roles",
+            f"api={api!r} takes no mask in an edit: remove the input with the role 'mask'",
+        )
     formats = {FORMATS.get(gen._ext(pd), "") for pd in output_ports.values()}
     for fmt in sorted(formats):
         if fmt not in route.formats:
             makes = " or ".join(_FORMAT_NAMES[f] for f in route.formats)
-            return (
+            return "api", (
                 f"api={api!r} {kind} make {makes} only, and an output port asks for "
                 f"{_FORMAT_NAMES.get(fmt, fmt or 'another format')}"
             )
     if len(formats) > 1 and not _per_port(route):
-        return (
+        return "api", (
             f"api={api!r} makes a firing's images in one request, of one format: give every "
             "output port the same extension"
         )
@@ -449,7 +470,7 @@ def dialect_fault(
         }
         for key in extra:
             if key in owned:
-                return (
+                return "extra", (
                     f"options['extra'][{key!r}] is the field api={api!r} gives "
                     f"options[{owned[key]!r}]: use that option"
                 )
@@ -564,12 +585,7 @@ def resolve_server(spec: Any, options: dict[str, Any], plan_options: dict[str, A
     if table is not None and table.api_key_env:
         held = key_held_back(table, endpoint, endpoint_by)
         if held:
-            instance = plan_options.get("_wf_instance_path")
-            raise held.told(
-                f"Agent '{instance}' did not ask the model '{name}'"
-                if instance
-                else f"The model '{name}' was not asked"
-            )
+            raise held.told(f"The model '{name}' was not asked")
         key_env = table.api_key_env
         key = os.environ.get(key_env, "")
         if not key:
@@ -1252,11 +1268,10 @@ class _Said:
     def error(self, error: Exception | None) -> Exception | None:
         if error is None:
             return None
-        if isinstance(error, Told):
-            command, detail = (one and self.text(one) for one in (error.command, error.detail))
-            reason, fix = self.text(error.reason), self.text(error.fix)
-            return Told(reason, fix, command=command, detail=detail)
         said = type(error)(self.text(str(error)))
+        failure = getattr(error, "failure", None)
+        if isinstance(failure, FailedGeneration):  # its fields leave with it
+            said.failure = failure.masked(self.value)  # type: ignore[attr-defined]
         if type(error.__cause__).__name__ == "Interrupted":
             from wfpy import _http_media_client as client
 
@@ -1308,6 +1323,7 @@ def _fire(
     counts = {"requests": 0, "fetches": 0}
     session: Session | None = None
     progress: Progress | None = None
+    server: Server | None = None
     generations = plan_options.get("_wf_generations")
     try:
         payload = json.loads(payload_text)
@@ -1462,13 +1478,14 @@ def _fire(
         for output in outputs:
             Path(output["path"]).unlink(missing_ok=True)
         from_client = type(exc).__module__ == "wfpy._http_media_client"
+        message: str | InParts
         if from_client and type(exc).__name__ == "Interrupted":
             message = (
                 "interrupted: the request was cancelled (a server may still finish, and bill, it)"
             )
         else:
-            message = str(exc)
-        where = f"{instance}: model {str(spec.model)!r} on transport='http-media'"
+            its_own = from_client or isinstance(exc, Failure)
+            message = str(exc) if its_own else gen._words_of(exc)
         error_type: type[Exception] = ValueError if isinstance(exc, ValueError) else RuntimeError
         if isinstance(exc, Failure) or from_client:
             # wfpy's own message, whole in the run's line
@@ -1478,9 +1495,22 @@ def _fire(
             # The server the agent names, refused (`resolve_server`): wfpy's
             # message to the person, about their files or the decorator.
             error_type = SettingRefused
+        elif isinstance(exc, gen.InputRefused):
+            error_type = gen.InputRefused
         debug_meta.update(requests=counts["requests"], fetches=counts["fetches"])
-        # A key held back is said in its own words, the agent first.
-        error = exc if isinstance(exc, Told) else error_type(f"{where}: {message}")
+        name = str(spec.model or "")
+        failure = FailedGeneration(
+            instance=instance,
+            said=message,
+            engine="http",
+            model={"name": name, "id": server.model if server else name, "revision": None},
+            code=exc.code if isinstance(exc, gen.InputRefused) else None,
+            # wfpy's own refusal of an input or a setting is about them.
+            says_which=error_type is Failure and server is not None,
+            ran_on=f"the image server {server.endpoint}" if server else "",
+        )
+        error = error_type(failure.line())
+        error.failure = failure  # type: ignore[attr-defined]
         if from_client and type(exc).__name__ == "Interrupted":
             # What tells the run's line a cancel by its stop from a failure.
             error.__cause__ = exc

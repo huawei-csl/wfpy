@@ -831,11 +831,13 @@ therefore reads the exception and not its class:
   is the last line of the engine's before a library's, and a refusal has none.
   A run's message does not repeat it; `engines check` prints it. A `release`
   that raised is said the same way, in `failed` of the release's reply.
+- A run's record and events say an engine's refusal in fields too: its `code`,
+  and its message as `reason` (docs/model-downloads.md).
 - A code the contract does not have is in `engineCode`, as the engine gave it. It
   is a mistake for whoever writes the engine, so a run's message does not say it:
   the run's record has it (`error.engineCode`), and `wfpy run --verbose` and
   `engines check` print it. An engine that gives no message is said to have
-  failed and not to have said why.
+  failed and to have given no reason.
 
 The codes are today's (`ERROR_CODES`), the whole list open to an engine but for
 `bad-request`, `cancelled` and `released`, which are the host's. An engine that

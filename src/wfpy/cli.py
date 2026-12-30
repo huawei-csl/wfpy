@@ -1372,8 +1372,8 @@ class _PullJson:
         fields["bytesKept"] = kept[0] if kept is not None else None
         self.line("end", outcome="stopped", **fields)
 
-    def failed(self, code: str, message: str) -> None:
-        self.line("end", outcome="failed", code=code, message=message)
+    def failed(self, code: str, message: str, facts: dict[str, Any]) -> None:
+        self.line("end", outcome="failed", code=code, message=message, **facts)
 
 
 def _models_hub(args: argparse.Namespace) -> None:
@@ -1455,10 +1455,10 @@ def _models_pull(args: argparse.Namespace) -> None:
                 check=event.get("checkOnly"),
             )
 
-    def failed(code: str, message: str, status: int) -> NoReturn:
+    def failed(code: str, message: str, status: int, **facts: Any) -> NoReturn:
         erase_status_line()
         if lines is not None:
-            lines.failed(code, message)
+            lines.failed(code, message, facts)
         else:
             print(f"Error: {message}", file=sys.stderr)
         sys.exit(status)
@@ -1542,7 +1542,11 @@ def _models_pull(args: argparse.Namespace) -> None:
         _end_as_python_does(again_at_once=False)
     except (ValueError, RuntimeError, TimeoutError) as exc:
         code = getattr(exc, "code", None)
-        failed(str(code) if code else "refused", str(exc), 1)
+        # What an editor opens for the person: a gated model's page, or the
+        # address of a file a server keeps back (`_failure_fields`).
+        parts = getattr(exc, "parts", {})
+        facts = {name: parts[name] for name in ("page", "address", "file") if name in parts}
+        failed(str(code) if code else "refused", str(exc), 1, **facts)
     if lines is not None:
         lines.done(reply)
         return

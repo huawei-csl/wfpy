@@ -31,8 +31,20 @@ import wfpy
 from test_agent_firing_events import events as events
 from test_engine_door import _FLOW, CODE, DATA, _engine, _log, _run, _wfpy
 from test_engine_door import _no_connectors_of_this_machine as _no_connectors_of_this_machine
+from test_failure_fields import held_back
 from test_generation_progress import _of, _on_a_screen, _stages
-from test_listed_files import SECRET, Server, _plain_environment, redirect, sha, stalls_after, until
+from test_listed_files import (
+    HTML,
+    PAGE,
+    SECRET,
+    Server,
+    _plain_environment,
+    redirect,
+    says,
+    sha,
+    stalls_after,
+    until,
+)
 from test_listed_files import new_server as new_server
 from test_listed_files import server as server
 from test_listed_files import status as answers
@@ -41,6 +53,7 @@ from wfpy import _generation_runtime as gen
 from wfpy import _listed_files as lf
 from wfpy import _model_host as host_program
 from wfpy import _model_host_client as client
+from wfpy._failure_fields import fields_of
 from wfpy._model_host_client import (
     REGISTRY,
     ModelHost,
@@ -262,6 +275,7 @@ def test_a_pull_says_the_fields_of_the_contract(project: Project) -> None:
     with its fields, those of a hub's download among them. The server sends
     the rest of the file once a line has said how far it is."""
     contract = Path(__file__).parents[1].joinpath("docs", "model-downloads.md").read_text()
+    contract = contract[: contract.index("### The files an engine lists")]
     table = set(re.findall(r"^\| `(\w+)` \|", contract, re.M)) - {"dryRun", "checkOnly"}
     project.server.answers["/net"] = [stalls_after(PART)]
     proc = project.start("models", "pull", "hum", "--json-lines")
@@ -1292,7 +1306,35 @@ def test_a_firing_that_may_not_download_says_the_ways(project: Project, tmp_path
         f"{gen._home_path(project.user)}",
         "  Detail: 2 of its 2 files are missing (net.bin, voice/v.bin), 3 MB.",
     ]
+    fields = fields_of(err.value)
+    pull = ["wfpy", "models", "pull", "hum", "--workspace", str(project.folder)]
+    assert (fields["store"], fields["pull"]) == ("listed-files", pull)
+    assert fields["detail"] == "2 of its 2 files are missing (net.bin, voice/v.bin), 3 MB"
     assert not project.server.asked
+
+
+@pytest.mark.parametrize("answer", ["a-page", "refused"])
+def test_a_file_a_server_keeps_back_is_named_with_its_address(
+    project: Project, tmp_path: Path, answer: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A login page in the file's place, or a refusal: the address to open is
+    a field of the run's failure, as the download's process gave it, and of
+    the end of a pull."""
+    page = says(200, PAGE, Content_Type=HTML, Content_Length=len(PAGE))
+    project.server.answers["/net"] = [page if answer == "a-page" else answers(403)] * 2
+    with pytest.raises(ModelHostError) as err:
+        _run(project.folder, tmp_path / "runs", allow_model_download=True)
+    fields = fields_of(err.value)
+    code = "download-failed" if answer == "a-page" else "no-access"
+    assert (fields["code"], fields["file"]) == (code, "net.bin")
+    assert fields["address"] == project.server.url("/net")
+    assert fields["reason"] in str(err.value)
+    assert (fields["address"] in str(err.value)) is (answer == "a-page")
+    status, said = _wfpy(capsys, "models", "pull", "hum", "--json-lines")
+    end = json.loads(said.splitlines()[-1])
+    assert (status, end["outcome"], end["code"]) == (1, "failed", code)
+    assert (end["address"], end["file"]) == (fields["address"], "net.bin")
+    assert "page" not in end
 
 
 def test_a_download_that_fails_says_why_and_loads_nothing(
@@ -1403,10 +1445,12 @@ def test_no_token_goes_where_a_projects_engine_says(
     more = {"allow_model_download": True, "allow_missing_models": True}
     with pytest.raises(ModelHostError) as err:
         _run(gated.folder, tmp_path / "runs", **more)
-    said = str(err.value)
-    assert err.value.code == "not-cached" and all(f"\n  {line}" in said for line in fault[1:])
-    lead = "needs the model 'hum', which was not downloaded, to keep your token safe. "
-    assert said.startswith("Agent '") and lead + " ".join(reasons) in said, said
+    said, (why, *ways) = str(err.value), fault
+    assert said.startswith(f"hum: t{why[1:]}") and all(f"\n  {line}" in said for line in ways)
+    fields = held_back(err.value, tmp_path / "runs", "model 'hum' was not downloaded, to keep ")
+    assert (fields["code"], fields["store"]) == ("not-cached", "listed-files")
+    assert fields["reason"] == f"t{why[1:]}"
+    assert fields["fix"].splitlines() == [line.strip() for line in ways]
     assert not gated.server.asked and not hosts
 
     gated.tables(*(line.strip() for line in fault[2:]), file=gated.user)
@@ -1565,9 +1609,14 @@ def test_no_token_of_listed_files_goes_by_a_host_a_project_changed(
             f"'default' ({name}), and your token is not sent" in said
         ), said
         assert f" {name} out of the table [hosts.default] of this project's settings, " in said
-    for more in ({}, {"allow_missing_models": True}):
-        with pytest.raises((ModelsMissing, ModelHostError), match="to keep your token safe"):
-            _run(gated.folder, tmp_path / "runs", allow_model_download=True, **more)
+    with pytest.raises(ModelsMissing, match="to keep your token safe"):
+        _run(gated.folder, tmp_path / "runs", allow_model_download=True)
+    more = {"allow_model_download": True, "allow_missing_models": True}
+    with pytest.raises(ModelHostError) as err:
+        _run(gated.folder, tmp_path / "runs", **more)
+    fields = held_back(err.value, tmp_path / "runs", "model 'hum' was not downloaded, to keep ")
+    assert f"changes the host 'default' ({name}), and your token" in fields["reason"]
+    assert fields["fix"].startswith(f"Take {name} out of the table [hosts.default] of this ")
     assert not gated.server.asked and not hosts
     gated.tables("[hosts.default]", line, file=gated.user)
     assert gen.pull_model("hum", workspace=str(gated.folder), say=str)["downloaded"]

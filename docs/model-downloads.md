@@ -4,8 +4,9 @@ This is what wfpy says of a model's download to a program (an IDE): the
 fields of the host's `downloading` and `downloaded` events, which a run gives
 as `agent.generation.downloading` and `agent.generation.downloaded`; the
 lines of `wfpy models pull --json-lines`; what `wfpy models list --check
---json` says of a download that did not finish; and what `wfpy models needed
---json` says a workflow needs; and what `wfpy models search --json` and
+--json` says of a download that did not finish; what `wfpy models needed
+--json` says a workflow needs; what a failed generation says in fields, in a
+run's record and events; and what `wfpy models search --json` and
 `wfpy models inspect --json` say of the hub's models, which the shipped
 skill `wfpy-generation-models` reads. The protocol table of
 `docs/proposals/generation-agents.md` says the same.
@@ -191,7 +192,10 @@ Each has `"v": 1`, `"event"`, `"name"` (the name pulled) and `"kind"`
     `download-failed`, `not-cached`, `unsafe-model`, or `refused` for what
     wfpy refuses before a host is asked) and `message`; exit status 1, or
     exit status 2 for a command line it refuses (`--host` with a model, as
-    the parser's own refusals).
+    the parser's own refusals). Where there is something to open in a browser,
+    beside them: `page`, the page of a gated model on the hub (`no-access`),
+    or `address` and `file`, for a file an engine lists: the address that
+    sent a web page in its place or refused it, and the file's name.
 
 A process that ends without an `end` line was killed: the download did not
 finish. A reader that goes away (closes its end of the pipe: an IDE's window
@@ -462,7 +466,10 @@ at 0 and at 1 alike. A Ctrl-C ends the command as it ends `list --check`.
   the hub: a run's check, for every model the run would download, and
   `--sizes`, for every model not here (its index and, where asked, its
   configs); `refusedUnread` says why a look could not be made, and refuses
-  nothing; `hubLooked` is true where the hub was read. A run whose models
+  nothing; beside it, where the hub was asked and gave an error,
+  `refusedUnreadCode` is that error's code (`no-access`, `download-failed`,
+  ...) and `page` the page of a gated model, to open in a browser;
+  `hubLooked` is true where the hub was read. A run whose models
   are all in the cache asks the hub nothing (a model with no note of the
   library's verdict is looked at by its host before the run, in the
   worker its first load then uses). A run offline (`HF_HUB_OFFLINE` in its
@@ -625,6 +632,83 @@ refused run, or one interrupted before its body began, gives the count back,
 and its hosts end unless another run holds them. A Ctrl-C during the check
 is a stop before anything started (`wfpy: interrupted before the run
 started; nothing ran`).
+
+## A failed generation, in fields
+
+An agent whose generation fails says one sentence, for a person: `painter:
+The moon is full. This was the engine 'mine' with the model 'mine', on the
+host 'default'.` The same failure is in fields beside it, made of the same
+parts, so that a program never takes the sentence apart. They are:
+
+- in the run's record, `run.wf-run.json`, and in the checkpoint: in `error`,
+  beside its `message`; in `error.cause`, for a failure met as a run was
+  stopped; and in each entry of `error.firingsFailedOrStopped`, beside its
+  `error`;
+- in the run's events, in the `agent.message.end` of the firing, beside its
+  `error`.
+
+That holds for every failure of a generation's firing: what a model's host or
+an image server answered, and what wfpy itself refuses or meets in it, such as
+an input file that does not exist, a host with no table, or a disk that is
+full. A firing of a task, a tool or a conversing agent has its line and none of
+these.
+
+Each field is there only where wfpy knows it, so a reader asks for a field
+before it reads it. Every failure has `reason` and `model`.
+
+| Field | Type | What it is |
+| --- | --- | --- |
+| `code` | string | one of the host's error codes (docs/proposals/generation-agents.md has the list): `not-cached`, `no-access`, `engine-missing`, `bad-options`, `out-of-memory`, `failed`, ... Of what wfpy refuses itself, `bad-input` for an input and `bad-options` for an option. Absent where the host gave no answer (it ended, or a time limit passed), for a setting wfpy refuses, for a fault, and for what an image server answered |
+| `engineCode` | string | a code of the engine's own that is none of those; `code` is `failed` then |
+| `engine`, `host` | string | the engine that runs the model (`http` for an image server's), and the host it runs on. Absent where the firing failed before wfpy knew it; an image server's model is on no host |
+| `model` | object | `name` (its `[models.*]` table, or what `model=` says where there is none), `id` (the hub's id, a folder, or an image server's name for it) and `revision` (or null) |
+| `lora` | object | `name` and `id` of the LoRA, where the failure is a LoRA's |
+| `reason` | string | what went wrong, without the agent's name before it and without the engine, the model and the host behind it |
+| `fix` | string | what to do, one way a line |
+| `command` | string | a command to copy that mends it |
+| `detail` | string | the technical facts |
+
+By code, there is more:
+
+| Code | Field | What it is |
+| --- | --- | --- |
+| `not-cached` | `pull` | the command that downloads it, as a list of words, the same as in `wfpy models needed --json`. It names the project's folder, so it runs from anywhere. Absent, `command` too, where the table's token may not be sent and so nothing is downloaded, whatever allows it: `reason` says why, and `fix` the lines for the person's own file, or what to take out of the project's (see Where a token goes) |
+| | `store` | `hub`: a model or a LoRA of the Hugging Face hub. `listed-files`: the files an engine lists |
+| `no-access` | `page` | the page of a gated model, where the person accepts its licence |
+| | `address`, `file` | a file an engine lists that its server refused: its address and its name |
+| `download-failed` | `address`, `file` | the same, where the server sent a web page in place of the file |
+| `engine-missing` | `case` | what the host lacks (below) |
+| | `packages` | the Python packages that are missing, as `pip` takes them; a package that an engine has installed in another way is named by its module, and `fix` says how |
+| | `python` | the host's interpreter: `path` and `version` |
+
+`command` of an `engine-missing` installs what `pip` can of `packages` in
+`python`, and is quoted for a shell. It is absent where one command does not do
+it: PyTorch, whose build depends on the card, another version of Python, or a
+package that is there already.
+
+| `case` | What is missing |
+| --- | --- |
+| `libraries` | packages the engine needs |
+| `python-too-old` | a newer Python |
+| `does-not-import` | nothing: the packages are there and cannot be imported |
+| `package` | a package that this one model needs |
+| `lora` | peft, which a LoRA needs |
+| `tokenizer` | the packages that read the model's tokenizer |
+| `sound-writer` | the package that writes a `.flac`, `.mp3` or `.ogg` file |
+| `video-writer` | the packages that write an `.mp4` file |
+| `no-ffmpeg` | ffmpeg, though the package that brings it is there: `fix` says how to give the host one |
+| `engine-code` | nothing: the engine's own code cannot be loaded, and `detail` says why |
+
+More codes and cases may come: a reader shows `reason` and `fix` of one it does
+not know. A text of more than 4,000 characters keeps its start and its end; a
+command or an address that long is left out, and so is one with a control
+character in it, or a package's name of more than 200.
+
+A field says what its part of the line says, in the same words. The value of a
+secret (a token, a key) stands in neither: `<HF_TOKEN>`, the name of the
+variable that holds it, is in its place, also where a program broke the value
+over two lines, spaced it, or where a part of it is left beside a cut
+(`[cut]`). The variable's name is said wherever the person needs it to act.
 
 ## Finding a model: `wfpy models search` and `wfpy models inspect`
 

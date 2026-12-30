@@ -18,6 +18,7 @@ from typing import Any
 import pytest
 
 import test_generation_diffusers as diffusers_tests
+from test_failure_fields import held_back
 from test_generation_diffusers import (
     _cli,
     _flow,
@@ -223,6 +224,18 @@ def _fires(tmp_path: Path, source: str, lora: bool, **more: Any) -> None:
     _run(_flow(_illustrator(options=options)), tmp_path, source, **more)
 
 
+def _kept(error: Exception, tmp_path: Path, lora: bool, safe: bool = True) -> dict[str, Any]:
+    """The fields of a firing that sent no token: which model or LoRA is not
+    here, and no value of the person's in the whole record."""
+    what = "LoRA 'style'" if lora else "model 'm'"
+    why = f"{what} was not downloaded{', to keep your token safe' if safe else ''}. "
+    fields = held_back(error, tmp_path / "out", why)
+    assert (fields["code"], fields["store"]) == ("not-cached", "hub")
+    assert (fields["model"]["name"], "lora" in fields) == ("m", lora)
+    assert TOKEN not in (tmp_path / "out" / "r" / "run.wf-run.json").read_text()
+    return fields
+
+
 @pytest.mark.parametrize("word", WORDS)
 @pytest.mark.parametrize("lora", [False, True], ids=["model", "lora"])
 @pytest.mark.parametrize("way", ["firing", "run", "pull", "check"])
@@ -247,14 +260,15 @@ def test_a_token_goes_only_where_the_person_or_the_hub_says(
     what = "LoRA 'style'" if lora else "model 'm'"
     lead = f"The {what} was not downloaded, to keep your token safe. "
     if way == "firing":
-        lead = f"Agent 'i' needs the {what}, which was not downloaded, to keep your token safe. "
+        lead = f"i: t{lead[1:]}"
         if goes:
             _fires(tmp_path, source, lora, allow_missing_models=True)
         else:
             with pytest.raises(ModelHostError) as err:
                 _fires(tmp_path, source, lora, allow_missing_models=True)
             assert err.value.code == "not-cached"
-            said = str(err.value)
+            said, fields = str(err.value), _kept(err.value, tmp_path, lora)
+            assert str(refused) in fields["reason"] and WORDS[word].way in fields["fix"]
     elif way == "run" and goes:
         _fires(tmp_path, source, lora)
     elif way == "run":
@@ -662,6 +676,11 @@ def test_an_address_of_the_hub_that_is_none_is_refused_by_wfpy(
         "Error: the model 'm' was not downloaded. The host 'default' has no address for Hugging "
         f"Face: HF_ENDPOINT is {why}.\n  {way}"
     )
+    with pytest.raises(ModelHostError) as err:
+        _fires(tmp_path, source, False, allow_missing_models=True)
+    fields = _kept(err.value, tmp_path, False, safe=False)
+    assert fields["reason"].endswith(f"for Hugging Face: HF_ENDPOINT is {why}.")
+    assert fields["fix"].split() == way.split()
     assert not started
 
 
@@ -791,6 +810,10 @@ def test_a_persons_file_inside_the_project_is_not_their_word(
         own.write_text(text)
         assert _cli(monkeypatch, *pull) == 1
         assert "are inside this project, which could have written them" in capsys.readouterr().err
+    with pytest.raises(ModelHostError) as err:
+        _fires(tmp_path, source, False, allow_missing_models=True)
+    fields = _kept(err.value, tmp_path, False)
+    assert fields["fix"].startswith(f"Your own settings, {own}, are inside this project, ")
     assert _received(tmp_path) == (0, set())
     # The hub's own variable, to the hub: anyone's to name.
     own.write_text('[models.m]\ntoken_env = "HF_TOKEN"\n')
@@ -829,38 +852,44 @@ def test_a_model_already_here_runs_whatever_its_token(
 
 
 @pytest.mark.parametrize("way", ["firing", "run", "pull", "check"])
+@pytest.mark.parametrize("lora", [False, True], ids=["model", "lora"])
 def test_a_model_in_part_here_is_looked_at_with_no_token(
     tmp_path: Path,
     stub_python: str,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
     started: list[ModelHost],
+    lora: bool,
     way: str,
 ) -> None:
     """The cache has something of it, so its host says whether it is whole,
     and is given neither the token nor the leave to download."""
-    source = _tables(tmp_path, monkeypatch, stub_python, False, Word())
-    assert _cli(monkeypatch, "models", "pull", "m", "--workspace", source) == 0
+    source = _tables(tmp_path, monkeypatch, stub_python, lora, Word())
+    pull = ("models", "pull", *(["--lora", "style"] if lora else ["m"]), "--workspace", source)
+    assert _cli(monkeypatch, *pull) == 0
     project = Path(source).parent / ".wfpy" / "connectors.toml"
     project.write_text(project.read_text().replace('"HF_TOKEN"', '"OTHER"'))
-    weights = next(_snapshot(tmp_path, "org/gated").rglob("*.safetensors"))
+    weights = next(_snapshot(tmp_path, "org/style" if lora else "org/gated").rglob("*.safetensors"))
     weights.resolve().unlink()
     weights.unlink()
     before = _received(tmp_path)
     started.clear()
     capsys.readouterr()
     if way == "firing":
-        with pytest.raises(ModelHostError, match="which was not downloaded, to keep your token"):
-            _fires(tmp_path, source, False, allow_model_download=True, allow_missing_models=True)
+        with pytest.raises(ModelHostError) as err:
+            _fires(tmp_path, source, lora, allow_model_download=True, allow_missing_models=True)
+        # What the host that looked said is behind it, in the line's order.
+        looked = _kept(err.value, tmp_path, lora)["detail"]
+        assert " is not in the Hugging Face cache of host 'default' (" in looked
     elif way == "run":
         with pytest.raises(ModelsMissing, match="was not downloaded, to keep your token safe"):
-            _fires(tmp_path, source, False, allow_model_download=True)
+            _fires(tmp_path, source, lora, allow_model_download=True)
     elif way == "pull":
-        assert _cli(monkeypatch, "models", "pull", "m", "--workspace", source) == 1
+        assert _cli(monkeypatch, *pull) == 1
         assert "was not downloaded, to keep your token safe" in capsys.readouterr().err
     else:
         _, needed, _ = _hub(monkeypatch, capsys, "needed", source, "--sizes", "--json")
-        assert "was not downloaded, to keep your token safe" in needed["needed"][0]["fix"][0]
+        assert "was not downloaded, to keep your token safe" in needed["needed"][-1]["fix"][0]
     assert _received(tmp_path) == before and len(started) == 1
 
 
