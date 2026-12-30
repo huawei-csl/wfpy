@@ -16,6 +16,7 @@ import tempfile
 import textwrap
 import warnings
 from pathlib import Path
+from collections.abc import Collection
 from typing import (
     IO,
     TYPE_CHECKING,
@@ -47,6 +48,8 @@ from wfpy.graph import (
     duplicate_connection_refusal,
     second_producer_notice,
 )
+from wfpy._action_keys import CODE as ACTION_KEY
+from wfpy._action_keys import port_of_key, rows_declared, static_key_faults
 from wfpy._source_text import python_literal, writable_between
 from wfpy._sure_names import (
     Doubt,
@@ -999,18 +1002,106 @@ def _node_and_port(expr: str) -> tuple[str, str]:
     return (node, port) if dot and node.isidentifier() and port else ("", "")
 
 
+def _port_of(end: cst.BaseExpression) -> tuple[cst.BaseExpression, str] | None:
+    """What the end `end` of a connection is a port of, and the port, as
+    written: of `x.P`, and of `getattr(x, "P")`, which is the same port and
+    the only way Python has to write one whose name is no plain word
+    (`getattr(child, "a-b")`). None for any other expression."""
+    if isinstance(end, cst.Attribute):
+        return end.value, end.attr.value
+    if (
+        isinstance(end, cst.Call)
+        and isinstance(end.func, cst.Name)
+        and end.func.value == "getattr"
+        and len(end.args) in (2, 3)
+        and not any(arg.keyword is not None or arg.star for arg in end.args)
+    ):
+        of, port = end.args[0].value, _string_constant(end.args[1].value)
+        made = isinstance(of, cst.NamedExpr) and isinstance(of.value, cst.Call)
+        if port and (made or isinstance(of, (cst.Name, cst.Attribute, cst.Call))):
+            return of, port
+    return None
+
+
+def _end_text(end: cst.BaseExpression) -> str:
+    """The text of the end `end`, `x.P` for either way to write one."""
+    port = None if isinstance(end, cst.Attribute) else _port_of(end)
+    return _expr_to_code(end) if port is None else f"{_expr_to_code(port[0])}.{port[1]}"
+
+
+def plain_end_text(given: str) -> str:
+    """The text of an end an edit gives as an expression: `a.Out` where it is
+    `getattr(a, "Out")`, and otherwise as it is given."""
+    if not given.lstrip().startswith("getattr"):
+        return given
+    try:
+        return _end_text(cst.parse_expression(given.strip()))
+    except cst.ParserSyntaxError:
+        return given
+
+
+#: The id of a port of a graph the sidecar draws: of a node's, and of the
+#: workflow's own.
+_NODE_PORT_ID = re.compile(r"n:([^:]+):(?:(in|out):)?p:(.+)", re.S)
+_OWN_PORT_ID = re.compile(r"wf:(?:(in|out|input|output):)?(.+)", re.S)
+
+
+def _read_port_id(text: str) -> tuple[str, str | None, str] | None:
+    """The node, empty for the workflow's own, the side of a connection
+    (`out` for the source) and the port that the id `text` says; the side is
+    None where it says none. None for what is no id."""
+    if (of_node := _NODE_PORT_ID.fullmatch(text)) is not None:
+        return of_node[1], of_node[2], of_node[3]
+    if (own := _OWN_PORT_ID.fullmatch(text)) is not None:
+        # An input of the workflow is a source inside it. `wf:input:Text`
+        # is the id of the node that port is drawn on.
+        side = {"in": "out", "input": "out", "out": "in", "output": "in"}.get(own[1])
+        return "", side, own[2]
+    return None
+
+
+def _sides_drawn(nodes: list[dict[str, Any]], owner: str, word: str) -> set[str]:
+    """The sides of a connection the port `word` of the node `owner`, or of
+    the workflow (`owner` empty), is drawn on among `nodes`."""
+    sides: set[str] = set()
+    for node in nodes:
+        at = "" if node.get("kind") in ("wf-input", "wf-output") else str(node["id"])
+        if at == owner:
+            for port in node.get("ports") or []:
+                if port_word(at, port) == word:
+                    sides.add(str(port["direction"]))
+    return sides
+
+
+def own_port_name(expr: str) -> str | None:
+    """The name of the workflow's own port an end written `expr` is: a string
+    names one, whatever it holds (`"a.b"` is the port `a.b`, never the port
+    `b` of a node `a`), as in a run. None for any other expression."""
+    try:
+        return _string_constant(cst.parse_expression(expr.strip()))
+    except cst.ParserSyntaxError:
+        return None
+
+
+@dataclasses.dataclass(frozen=True)
+class _OwnPort:
+    """An end of a `connect()` that is the workflow's own port `name`."""
+
+    name: str
+
+
 def _same_endpoint(written: cst.BaseExpression, given: str) -> bool:
     """Whether the argument `written` of a `connect(...)` is the endpoint
     the IDE names as source text: a workflow's port by its name, whatever
     the quotes of either (`"Out"`, `'Out'`), a node's port as the same
-    expression but for whitespace."""
+    expression but for whitespace, `getattr(a, "Out")` for `a.Out` in both."""
     written_name = _string_constant(written)
     if written_name is not None:
         try:
             return written_name == _string_constant(cst.parse_expression(given.strip()))
         except cst.ParserSyntaxError:
             return False
-    return _same_tokens(cst.Module([]).code_for_node(written), given)
+    return _same_tokens(_end_text(written), plain_end_text(given))
 
 
 def _quoted_like(original: cst.SimpleString, value: str) -> cst.SimpleString:
@@ -1682,6 +1773,19 @@ def _placeholders_renamed(
     return renamed if _string_value(renamed) == wanted else None
 
 
+def _line_without(
+    line: cst.SimpleStatementLine, gone: Collection[int]
+) -> cst.SimpleStatementLine | cst.RemovalSentinel:
+    """`line` without its statements at the places `gone`: the others stay,
+    and the comments of the line with them; no line where none is left."""
+    kept = [small for place, small in enumerate(line.body) if place not in gone]
+    if not kept:
+        return cst.RemovalSentinel.REMOVE
+    # The `;` that stood before the end of the line has nothing to part.
+    kept[-1] = kept[-1].with_changes(semicolon=line.body[-1].semicolon)
+    return line.with_changes(body=kept)
+
+
 class _WorkflowBodyTransformer(cst.CSTTransformer):
     """A transformer run on one workflow def: it edits that def's own body
     and never a function or class defined inside it (a helper's locals are
@@ -1710,11 +1814,12 @@ def _parse_port_value(
     resource types (`resource_names`): every caller passes them, so a
     file's `File` is read alike whoever asks.
 
-    A port that states neither `in` nor `out` (no direction, `inout`, any
-    other string) has the side its name gives, as the runtime takes it
-    (`core._infer_direction`) and as it is drawn: `Out = Port[T]()` is an
-    output. A direction that is written but is no string (`direction=OUT`)
-    is not read here: it is `inout`, and no connection is refused for it."""
+    A port that states no direction, or a string that is none, has the side
+    its name gives, as the runtime takes it (`core._infer_direction`) and as
+    it is drawn: `Out = Port[T]()` is an output. One declared `inout` is on
+    both, and so, since it is not read here, is one whose direction is
+    written but is no string (`direction=OUT`): no connection is refused for
+    it."""
     call = value if isinstance(value, cst.Call) else None
     subscript = call.func if call and isinstance(call.func, cst.Subscript) else (
         value if isinstance(value, cst.Subscript) else None
@@ -1741,7 +1846,7 @@ def _parse_port_value(
                 if written is None:
                     return {"direction": "inout", "type": port_type}
                 direction = written
-    if direction not in ("in", "out"):
+    if direction not in ("in", "out", "inout"):
         direction = port_side_by_name(name)
     return {"direction": direction, "type": port_type}
 
@@ -3665,6 +3770,17 @@ class RewriteEngine:
             return bindings[expr.value]
         return _expr_to_code(expr)
 
+    def _own_port(
+        self, end: cst.BaseExpression, bindings: dict[str, str] | None
+    ) -> _OwnPort | None:
+        """The workflow's own port the end `end` of a `connect()` names, by
+        itself or as a helper's argument; None for any other end."""
+        if bindings and isinstance(end, cst.Name) and end.value in bindings:
+            name = own_port_name(bindings[end.value])
+        else:
+            name = _string_constant(end)
+        return _OwnPort(name) if name is not None else None
+
     def _build_call_bindings(
         self,
         fn: cst.FunctionDef,
@@ -3916,6 +4032,114 @@ class RewriteEngine:
             said = node.setdefault("metadata", {}).setdefault("diagnostics", [])
             if not any(d.get("message") == message for d in said):
                 said.append({"severity": "warning", "code": CODE, "message": message})
+
+    @staticmethod
+    def _node_port_text(end: str) -> str | None:
+        """`end`, an end of a `connect()` that is no string, as `node.port`
+        text (`getattr(a, "Out")` is `a.Out`); None where only a run can say
+        its port: a value the body computes, or keeps by a name."""
+        try:
+            expr = cst.parse_expression(end)
+        except cst.ParserSyntaxError:
+            return None
+        return _end_text(expr) if _port_of(expr) is not None else None
+
+    def _note_unread_ends(
+        self,
+        unread: list[tuple[cst.BaseExpression, str]],
+        ends: list[str | tuple[int, str, str] | _OwnPort],
+        flow: _Flow,
+        simple: cst.CSTNode,
+    ) -> None:
+        """Say a connection that is not drawn because only a run can say one
+        of its ends: on the graph, at its line, and on each node it is known
+        to be a connection of. No port is drawn for the text of such an end.
+        One that a run refuses whatever it holds then, a node given for one of
+        its ports, is an error in the run's words."""
+        from wfpy._unread_blocks import END_NOT_READ, end_entry, end_message
+
+        positions = self._source_positions()
+        at = positions.get(simple) if positions is not None else None
+        line = at.start.line if at is not None else None
+        if line is not None and self._note_refused_end(unread, flow, simple, line):
+            return
+        texts = [" ".join(text.split()) for _end, text in unread]
+        entry = end_entry(self.file_path, texts, line)
+        if not any(e.get("message") == entry["message"] for e in flow.unread):
+            flow.unread.append(entry)
+        keys = [end[0] for end in ends if isinstance(end, tuple)]
+        for end, _text in unread:
+            # The node of `getattr(a, NAME)` is known, its port is not.
+            if isinstance(end, cst.Call) and _expr_to_code(end.func) == "getattr" and end.args:
+                held = flow.lookup(_expr_to_code(end.args[0].value))
+                if held is not None:
+                    keys.append(held)
+        message = end_message(texts, line)
+        for key in dict.fromkeys(keys):
+            node = flow.made.get(key)
+            if node is None:
+                continue
+            said = node.setdefault("metadata", {}).setdefault("diagnostics", [])
+            if not any(d.get("message") == message for d in said):
+                said.append({"severity": "warning", "code": END_NOT_READ, "message": message})
+
+    def _note_refused_end(
+        self,
+        unread: list[tuple[cst.BaseExpression, str]],
+        flow: _Flow,
+        simple: cst.CSTNode,
+        line: int,
+    ) -> bool:
+        """Say the first end of `unread` that a run refuses, if one is."""
+        from wfpy._unread_blocks import refused_entry
+
+        call = simple.value if isinstance(simple, cst.Expr) else None
+        # Only the body's own names and those of a helper it calls are read.
+        if not isinstance(call, cst.Call) or (flow.parent and flow.parent.parent):
+            return False
+        lines = [line, *([flow.call_site[0]] if flow.call_site is not None else [])]
+        for role, arg in zip(("source", "target"), call.args):
+            if arg.keyword is not None:
+                role = arg.keyword.value
+            text = next((text for end, text in unread if end is arg.value), None)
+            if text is None or arg.star:
+                continue
+            value, ref, key = arg.value, None, None
+            current: set[str] = set()
+            if isinstance(value, cst.NamedExpr) and isinstance(value.target, cst.Name):
+                current.add(value.target.value)
+                value = value.value
+            if isinstance(value, cst.Name):
+                current.add(value.value)
+                key = flow.lookup(value.value)
+                if key is None and text.isidentifier():
+                    key = flow.lookup(text)
+                ref = str(flow.made[key].get("ref", "")) if key in flow.made else None
+                current |= {name for name, held in flow.env.items() if held == key}
+            elif isinstance(value, cst.Call):
+                ref = self._resolve_expr_code(value.func, {})
+                if self._call_makes_node(ref)[0] is not True:
+                    ref = None
+            held_by = flow.ever.get(key, set()) if key is not None else set()
+            for outer in (flow.parent,) if flow.parent is not None else ():
+                held_by = held_by | (outer.ever.get(key, set()) if key is not None else set())
+            refused = self._unread_reader().refused_end(role, text, ref, held_by, current, lines)
+            if refused is None:
+                continue
+            code, message = refused
+            entry = refused_entry(self.file_path, code, message, line)
+            if entry not in flow.unread:
+                flow.unread.append(entry)
+            node = flow.made.get(key) if key is not None else None
+            if node is not None:
+                noted = node.setdefault("metadata", {})
+                said = noted.setdefault("diagnostics", [])
+                if not any(d.get("message") == message for d in said):
+                    said.append({"severity": "error", "code": code, "message": message})
+                noted["isErrored"] = True
+                noted.setdefault("errorMessage", message)
+            return True
+        return False
 
     def _unread_reader(self) -> Any:
         """The reader of what a call writes of the graph, for the module as
@@ -4337,25 +4561,21 @@ class RewriteEngine:
                         continue
                     # A node made in the `connect()` itself (`Src(value=2).Out`)
                     # has the name the runtime gives it (`graph.register_actor`).
-                    written_ends: list[str | tuple[int, str, str]] = []
+                    written_ends: list[str | tuple[int, str, str] | _OwnPort] = []
+                    # The ends that only a run can say, with their text.
+                    unread_ends: list[tuple[cst.BaseExpression, str]] = []
                     for arg in call.args[:2]:
                         made_at = arg.value
+                        of, port = _port_of(made_at) or (None, "")
                         # `(q := Up()).In`: a node made and bound in the end.
                         walrus = (
-                            made_at.value.value
-                            if isinstance(made_at, cst.Attribute)
-                            and isinstance(made_at.value, cst.NamedExpr)
-                            and isinstance(made_at.value.target, cst.Name)
-                            and isinstance(made_at.value.value, cst.Call)
+                            of.target.value
+                            if isinstance(of, cst.NamedExpr) and isinstance(of.target, cst.Name)
                             else None
                         )
-                        made_call = walrus
-                        if (
-                            made_call is None
-                            and isinstance(made_at, cst.Attribute)
-                            and isinstance(made_at.value, cst.Call)
-                        ):
-                            made_call = made_at.value
+                        made_call = of.value if isinstance(of, cst.NamedExpr) and walrus else of
+                        if not isinstance(made_call, cst.Call):
+                            made_call = None
                         makes, why = (
                             self._call_makes_node(self._resolve_expr_code(made_call.func, bindings))
                             if made_call is not None
@@ -4364,7 +4584,7 @@ class RewriteEngine:
                         if made_call is not None and makes is False:
                             # `len(x).Out`: no node, so no connection either.
                             written_ends.append("")
-                        elif isinstance(made_at, cst.Attribute) and made_call is not None:
+                        elif made_call is not None:
                             made = made_call
                             callee = self._resolve_expr_code(made.func, bindings)
                             name = self._made_name(callee)
@@ -4394,13 +4614,21 @@ class RewriteEngine:
                             _made(nodes[-1], callee, made, name)
                             self._say_type_not_read(nodes[-1], why)
                             if walrus is not None:
-                                assert isinstance(made_at.value, cst.NamedExpr)
-                                assert isinstance(made_at.value.target, cst.Name)
-                                flow.bind(made_at.value.target.value, nodes[-1]["_key"])
+                                flow.bind(walrus, nodes[-1]["_key"])
                             self._made_by(nodes[-1], made)
-                            written_ends.append((nodes[-1]["_key"], made_at.attr.value, ""))
+                            written_ends.append((nodes[-1]["_key"], port, ""))
+                        elif (own := self._own_port(made_at, bindings)) is not None:
+                            written_ends.append(own)
                         else:
                             end = self._resolve_expr_code(made_at, bindings)
+                            if not isinstance(made_at, cst.Attribute):
+                                # A helper's argument, or a value of the body.
+                                text = self._node_port_text(end)
+                                if text is None:
+                                    unread_ends.append((made_at, end))
+                                    written_ends.append("")
+                                    continue
+                                end = text
                             head, dot, rest = end.partition(".")
                             key = flow.lookup(head) if dot else None
                             if key is None and dot and head in flow.no_node:
@@ -4408,11 +4636,17 @@ class RewriteEngine:
                                 written_ends.append("")
                             else:
                                 written_ends.append((key, rest, head) if key is not None else end)
+                    if unread_ends:
+                        self._note_unread_ends(unread_ends, written_ends, flow, simple)
                     left, right = written_ends
                     if not left or not right:
                         continue
 
-                    def parse_endpoint(expr: str | tuple[int, str, str]) -> dict[str, Any]:
+                    def parse_endpoint(
+                        expr: str | tuple[int, str, str] | _OwnPort,
+                    ) -> dict[str, Any]:
+                        if isinstance(expr, _OwnPort):
+                            return {"kind": "workflow", "port": expr.name}
                         if isinstance(expr, tuple):
                             # A node of the body, named once the body is read
                             # (by the name written, `_via`, unless the flow
@@ -4432,13 +4666,7 @@ class RewriteEngine:
                                 "port": port,
                                 "ref": instance_to_type.get(node_id, "")
                             }
-                        raw = expr.strip()
-                        if (raw.startswith('"') and raw.endswith('"')) or (raw.startswith("'") and raw.endswith("'")):
-                            raw = raw[1:-1]
-                        return {
-                            "kind": "workflow",
-                            "port": raw
-                        }
+                        raise AssertionError(expr)  # `_node_port_text` has a dot
 
                     edge_loc = _loc(simple)
                     edges.append({
@@ -4622,51 +4850,128 @@ class RewriteEngine:
         is the port, whatever its name holds (a workflow's may be `a:p:b`).
         The side is the port's own, as it is drawn, and an id that says
         another one (of a diagram drawn before an edit) is no such port's."""
-        fn, _body = self._get_workflow_body(workflow)
         text = given.strip()
-        of_node = re.fullmatch(r"n:([^:]+):(?:(in|out):)?p:(.+)", text, re.S)
-        of_workflow = re.fullmatch(r"wf:(?:(in|out|input|output):)?(.+)", text, re.S)
+        of_id = _read_port_id(text)
         said: str | None = None
-        if of_node is not None:
-            owner, said, word = of_node.groups()
-            text = f"{owner}.{word}"
-        elif of_workflow is not None:
-            # An input of the workflow is a source inside it. `wf:input:Text`
-            # is the id of the node that port is drawn on.
-            owner, word = "", of_workflow[2]
-            said = {"in": "out", "input": "out", "out": "in", "output": "in"}.get(of_workflow[1])
-            text = python_literal(word)
+        if of_id is not None:
+            owner, said, word = of_id
+            text = f"{owner}.{word}" if owner else python_literal(word)
         else:
-            owner, word = _node_and_port(text)
-            if not owner:
+            name = own_port_name(text)
+            plain = plain_end_text(text)
+            owner, word = _node_and_port(plain) if name is None else ("", name)
+            if name is None and word.isidentifier():
+                text = plain  # `a.In` of `getattr(a, "In")`
+            if not word:
                 return text, True
         if said is not None and said != side:
             return text, False
-        cached = getattr(self, "_drawn_cache", None)
-        if cached is None or cached[0] is not self.module or cached[1] != workflow:
-            graph = self.export_workflow_graph(workflow=workflow, include_nested=False)
-            cached = self._drawn_cache = (self.module, workflow, graph["nodes"])
-        nodes: list[dict[str, Any]] = cached[2]
-        sides: set[str] = set()
-        for node in nodes:
-            at = "" if node.get("kind") in ("wf-input", "wf-output") else str(node["id"])
-            if at == owner:
-                for port in node.get("ports") or []:
-                    if port_word(at, port) == word:
-                        sides.add(str(port["direction"]))
+        # A string names the workflow's port as `from_port` does.
+        as_port = of_id is None and not owner
+        return text, self._stands_on(owner, word, side, workflow, as_port=as_port)
+
+    def port_given(self, spec: Any, side: str, workflow: str | None = None) -> tuple[str, bool]:
+        """`end_given` for an end given as a port (`from_port`, `to_port`),
+        whose word is the name a diagram shows. A port with no direction, and
+        one of the workflow itself, may stand on either side here, with a
+        warning in the reply. So may a port that its class, or the nested
+        workflow it is of, uses against its direction, with none."""
+        text = self.port_as_written(self._port_expr_from_spec(spec), side, workflow, shown=True)
+        name = own_port_name(text)
+        owner, word = _node_and_port(text) if name is None else ("", name)
+        return text, self._stands_on(owner, word, side, workflow, as_port=True)
+
+    def _stands_on(
+        self, owner: str, word: str, side: str, workflow: str | None, *, as_port: bool = False
+    ) -> bool:
+        """Whether the port `word` of the node `owner` (an attribute), or of
+        the workflow (`owner` empty, a name), may stand on `side` of a
+        connection. It may where no declaration says its side, and where one
+        says both (`inout`). `as_port` is `port_given`'s."""
+        fn, _body = self._get_workflow_body(workflow)
+        nodes = self._drawn_nodes(workflow)
+        sides = _sides_drawn(nodes, owner, word)
         if not sides or side in sides:
-            return text, True
+            return True
         # The port is drawn on the other side alone: by its declaration, or
         # only by the connections written so far, which say nothing more.
         if not owner:
             names = self._workflow_port_names(fn)
-            return text, word not in (*names["inputs"], *names["outputs"])
-        from wfpy._project_index import declared_ports
+            if word not in (*names["inputs"], *names["outputs"]):
+                return True
+            if as_port:
+                # A run makes the port of the other side too.
+                is_one, used, where = (
+                    ("an output", "an input", "inputs")
+                    if side == "out"
+                    else ("an input", "an output", "outputs")
+                )
+                self.warnings.append(
+                    {
+                        "code": "port_of_the_other_side",
+                        "message": f"{word!r} is {is_one} of {fn.name.value}, and this connection "
+                        f"uses it as {used}. If you mean that, add it to {where}= too.",
+                        "file": self.file_path,
+                        "line": self._line_of(fn),
+                    }
+                )
+            return as_port
+        from wfpy._action_keys import static_may_use
+        from wfpy._project_index import declared_as, declared_ports
 
+        index = self._project()
         ref = next(str(node.get("ref", "")) for node in nodes if node["id"] == owner)
-        ports = (declared_ports(self._project(), self.file_path, ref) if ref else None) or []
+        ports = (declared_ports(index, self.file_path, ref) if ref else None) or []
+        found = next((port for port in ports if port["attr"] == word), {"declared": ""})
         # `declared` is empty for a direction written by a name (`direction=OUT`).
-        return text, not any(port["attr"] == word and port.get("declared", True) for port in ports)
+        declared = found.get("declared", "none")
+        if not declared or (declared == "inout" and found.get("stated")):
+            return True
+        of = declared_as(index, self.file_path, ref)
+        if not as_port or of is None:
+            return False
+        if of[0] == "workflow":
+            return self._may_join(of[1].file, of[1].name, word, side)
+        if declared in ("in", "out"):
+            return static_may_use(index, of[1], of[0], ports, word, side)
+        where = f"{found['owner']}.Ports.{word}"
+        self.warnings.append(
+            {
+                "code": "port_without_direction",
+                "message": port_without_direction_notice(where, None)
+                + f" This connection uses it as {'an output' if side == 'out' else 'an input'}: "
+                f'write direction="{side}", or declare one port for each side.',
+                "file": str(found["file"]),
+                "line": found["line"],
+            }
+        )
+        return True
+
+    @staticmethod
+    def _may_join(file: Path, workflow: str, word: str, side: str) -> bool:
+        """Whether `workflow` of `file` may take from its own port `word`
+        (`side` `in`) or give to it (`out`), whatever it declares: a run then
+        carries what a parent connects there. So it may where a line of it is
+        not read."""
+        try:
+            module, source, faults = load_drawable_module(str(file))
+            engine = RewriteEngine(str(file), module, source, faults)
+            graph = engine.export_workflow_graph(workflow=workflow, include_nested=False)
+        except (RewriteError, cst.ParserSyntaxError, OSError):
+            return True
+        end = "from" if side == "in" else "to"
+        return bool(graph.get("errors")) or any(
+            edge[end]["kind"] == "workflow" and edge[end]["port"] == word
+            for edge in graph["edges"]
+        )
+
+    def _drawn_nodes(self, workflow: str | None) -> list[dict[str, Any]]:
+        """The nodes of the graph this engine draws of `workflow`."""
+        cached = getattr(self, "_drawn_cache", None)
+        if cached is None or cached[0] is not self.module or cached[1] != workflow:
+            graph = self.export_workflow_graph(workflow=workflow, include_nested=False)
+            cached = self._drawn_cache = (self.module, workflow, graph["nodes"])
+        return cast("list[dict[str, Any]]", cached[2])
 
     def port_as_written(
         self, expr: str, side: str, workflow: str | None = None, *, shown: bool = False
@@ -4739,20 +5044,22 @@ class RewriteEngine:
         ports = (declared_ports(index, self.file_path, ref) if ref else None) or []
         found_as = declared_as(index, self.file_path, ref) if ref else None
         workflow = found_as is not None and found_as[0] == "workflow"
+
+        def by_its_name() -> list[str]:
+            if given.isidentifier() and not keyword.iskeyword(given):
+                return [given]
+            raise RewriteError(
+                message=(
+                    f"Python cannot write {node}.{given}: {given!r} is not a plain name. "
+                    f"Give this port of {ref} another name, or write the connection in the "
+                    f"file, with getattr({node}, {given!r})"
+                ),
+                diagnostic={"code": "invalid_expression", "node": node, "port": given},
+            )
+
         if workflow or (ports and "control" in ports[0]):
             # A construct's port, or a workflow's, is written by its name.
-            if any(port["name"] == given for port in ports) and (
-                not given.isidentifier() or keyword.iskeyword(given)
-            ):
-                raise RewriteError(
-                    message=(
-                        f"Python cannot write {node}.{given}: {given!r} is not a plain name. "
-                        f"Give this port of {ref} another name, or write the connection in the "
-                        f"file, with getattr({node}, {given!r})"
-                    ),
-                    diagnostic={"code": "invalid_expression", "node": node, "port": given},
-                )
-            return [given]
+            return by_its_name() if any(p["name"] == given for p in ports) else [given]
 
         def attributes(port: dict[str, Any]) -> list[str]:
             return [port["attr"], *port["aliases"]]
@@ -4778,8 +5085,10 @@ class RewriteEngine:
                 or f"{given!r} is two ports of {ref}, {both}: write this connection in the file",
                 diagnostic={"code": "ambiguous_port", "node": node, "port": given},
             )
-        if given in written or not (shown or given.isidentifier()):
-            return [given]  # the file's own word, or an expression that is no port
+        if given in written:
+            return by_its_name()  # the file's own word, by `getattr` where it is no plain one
+        if not (shown or given.isidentifier()):
+            return [given]  # an expression that is no port
         if ref and reads_every_port(index, self.file_path, ref):
             raise RewriteError(
                 message=f"'{ref}' has no port '{given}'",
@@ -5886,19 +6195,15 @@ class RewriteEngine:
             def leave_SimpleStatementLine(
                 self, original_node: cst.SimpleStatementLine, updated_node: cst.SimpleStatementLine
             ) -> cst.SimpleStatementLine | cst.RemovalSentinel:
-                kept = [
-                    small for small in updated_node.body
-                    if not (
-                        isinstance(small, cst.Expr)
-                        and _is_connect_call(small.value)
-                        and isinstance(small.value, cst.Call)
-                        and len(small.value.args) > end_index
-                        and _string_value(small.value.args[end_index].value) == portName
-                    )
+                gone = [
+                    place for place, small in enumerate(updated_node.body)
+                    if isinstance(small, cst.Expr)
+                    and _is_connect_call(small.value)
+                    and isinstance(small.value, cst.Call)
+                    and len(small.value.args) > end_index
+                    and _string_value(small.value.args[end_index].value) == portName
                 ]
-                if len(kept) == len(updated_node.body):
-                    return updated_node
-                return updated_node.with_changes(body=kept) if kept else cst.RemovalSentinel.REMOVE
+                return _line_without(updated_node, gone) if gone else updated_node
 
             def leave_IndentedBlock(
                 self, original_node: cst.IndentedBlock, updated_node: cst.IndentedBlock
@@ -6091,6 +6396,9 @@ class RewriteEngine:
                 body, positions=self._source_positions(), workflow_fn=fn
             )
             unread: list[dict[str, Any]] = list(self.__dict__.get("_unread_blocks") or [])
+            # What a run refuses is a fault of the graph, no warning.
+            refused = [said for said in unread if said["severity"] == "error"]
+            unread = [said for said in unread if said["severity"] != "error"]
         finally:
             self._made_counts = saved_counts if saved_counts is not None else {}
         # Additively attach canonical, stable element ids (contract v2) without
@@ -6098,7 +6406,7 @@ class RewriteEngine:
         _augment_graph_ids(nodes, edges)
         # What a drawing needs and the nodes and edges alone do not say: the
         # ports an edge ends on, and the workflow's own inputs and outputs.
-        elsewhere = self._add_static_ports(fn, nodes, edges)
+        elsewhere = [*self._add_static_ports(fn, nodes, edges), *refused]
         _say_sides(nodes, edges)
         # A pair of ports connected twice is one edge, as at run time
         # (`graph.WorkflowGraph.add_connection`): no two edges of one
@@ -6332,7 +6640,12 @@ class RewriteEngine:
         fault is in are flagged. No error is lost in a drawing that looks
         whole."""
         from wfpy._agent_source import static_agent
-        from wfpy._project_index import ProjectIndex, declared_as, declared_ports
+        from wfpy._project_index import (
+            ProjectIndex,
+            declared_as,
+            declared_ports,
+            reads_every_port,
+        )
 
         # One reading of the project for the module as it stands: a graph
         # with nested workflows of this file comes back here once for each.
@@ -6443,6 +6756,28 @@ class RewriteEngine:
                 if "location" in entry:
                     notice["location"] = dict(entry["location"])
                 notices.append(notice)
+            # A repaired text may lack the line a port is declared on.
+            whole = by_its_name and not self.faults and not index.faults
+            # A name the workflow binds itself is not the module's class.
+            whole = whole and ref.split("(")[0].split(".")[0].strip() not in the_workflows
+            if whole and reads_every_port(index, self.file_path, ref):
+                # A key of an action that names no port of the class: a run
+                # warns of it in these words (`_action_keys.check_node`).
+                for wrong, written_in, line in static_key_faults(
+                    index, defined[ref][1], defined[ref][0], declared_by_ref[ref]
+                ):
+                    of_file = str(Path(written_in).resolve())
+                    notices.append(
+                        {
+                            "severity": "warning",
+                            "code": ACTION_KEY,
+                            "message": wrong,
+                            "location": {
+                                "file": self.file_path if of_file == here else of_file,
+                                "line": line,
+                            },
+                        }
+                    )
             if defined[ref] is not None:
                 # The runtime warns of a class whose inferred action drops
                 # what it returns when the class is made
@@ -6597,21 +6932,6 @@ class RewriteEngine:
 
         boundary: dict[str, dict[str, Any]] = {}
         positions = self._source_positions()
-        # A name the workflow assigns is a local, not a port of the workflow:
-        # `src = a.Out` then `connect(src, b.In)` names no input `src`.
-        local_names: set[str] = set()
-        for assign in m.findall(fn, m.Assign()):
-            if not isinstance(assign, cst.Assign):
-                continue
-            for assigned in assign.targets:
-                written = assigned.target
-                parts = (
-                    [element.value for element in written.elements]
-                    if isinstance(written, cst.Tuple)
-                    else [written]
-                )
-                local_names.update(part.value for part in parts if isinstance(part, cst.Name))
-
         def boundary_node(
             kind: str,
             name: str,
@@ -6669,9 +6989,7 @@ class RewriteEngine:
                     continue
                 named = str(end.get("port", ""))
                 if end.get("kind") == "workflow":
-                    node_id = f"{'wf:input' if kind == 'wf-input' else 'wf:output'}:{named}"
-                    if named and (node_id in boundary or named not in local_names):
-                        boundary_node(kind, named)
+                    boundary_node(kind, named)
                     continue
                 owner = by_name.get(str(end.get("nodeId", "")))
                 port_id = str(end.get("portId", ""))
@@ -7275,6 +7593,7 @@ class RewriteEngine:
         a `connect()` of `block`, where the new one goes, is taken then. The
         runtime would keep the first and warn of the second
         (`graph.duplicate_connection_notice`)."""
+        from_expr, to_expr = plain_end_text(from_expr), plain_end_text(to_expr)
         bound: dict[str, int] = {}
 
         class _Bindings(cst.CSTVisitor):
@@ -7360,6 +7679,9 @@ class RewriteEngine:
                 self.removed = False
 
             def _is_incident_edge_expr(self, expr: cst.BaseExpression) -> bool:
+                if isinstance(expr, cst.Call) and _expr_to_code(expr.func) == "getattr":
+                    # `getattr(a, NAME)`: a port of `a`, whichever it is.
+                    expr = expr.args[0].value if expr.args else expr
                 code = _expr_to_code(expr)
                 return code == self._node_name or code.startswith(f"{self._node_name}.")
 
@@ -7371,15 +7693,14 @@ class RewriteEngine:
                 if not self._in_target_fn:
                     return updated_node
 
-                kept = []
-                changed = False
-                for stmt in updated_node.body:
+                gone = []
+                for place, stmt in enumerate(updated_node.body):
                     if any(
                         isinstance(target.target, cst.Name) and target.target.value == self._node_name
                         for target in getattr(stmt, "targets", [])
                     ):
                         self.removed = True
-                        changed = True
+                        gone.append(place)
                         continue
 
                     if isinstance(stmt, cst.Expr) and isinstance(stmt.value, cst.Call):
@@ -7393,16 +7714,9 @@ class RewriteEngine:
                                 or self._is_incident_edge_expr(expr.args[1].value)
                             )
                         ):
-                            changed = True
-                            continue
+                            gone.append(place)
 
-                    kept.append(stmt)
-
-                if not changed:
-                    return updated_node
-                if not kept:
-                    return cst.RemovalSentinel.REMOVE
-                return updated_node.with_changes(body=kept)
+                return _line_without(updated_node, gone) if gone else updated_node
 
         transformer = _RemoveNode(fn, name)
         updated = fn.visit(transformer)
@@ -7410,23 +7724,57 @@ class RewriteEngine:
             raise RewriteError(message=f"Node not found: {name}", diagnostic={"code": "node_not_found"})
         self._replace_node(fn, updated)
 
-    def delete_edge(self, *, workflow: str | None = None, from_expr: str, to_expr: str) -> None:
+    def _end_to_delete(
+        self, workflow: str | None, expr: str | None, port: Any, side: str
+    ) -> tuple[str, tuple[bool, ...]]:
+        """One end of a connection to delete, given as `connect` takes one, as
+        an expression, and the readings to try of it (`shown` of
+        `port_as_written`). An editor names a port as it is drawn, another
+        caller as the file writes it: an expression is read both ways, and
+        what is written decides. An id of the graph says the attribute, and a
+        port (`from_port`) the name. No connection has an end by an id that
+        says the other side: the drawing gives it to an end of its side."""
+        if expr:
+            text = str(expr).strip()
+            if (of_id := _read_port_id(text)) is not None:
+                if of_id[1] not in (None, side):
+                    raise RewriteError(
+                        message="Edge not found", diagnostic={"code": "edge_not_found"}
+                    )
+                return self.end_given(text, side, workflow)[0], (False,)
+            return text, (False, True)
+        if port is not None:
+            return self._port_expr_from_spec(port), (True,)
+        raise RewriteError(
+            message="missing source or target endpoint", diagnostic={"code": "parse_error"}
+        )
+
+    def delete_edge(
+        self,
+        *,
+        workflow: str | None = None,
+        from_expr: str | None = None,
+        to_expr: str | None = None,
+        from_port: Any = None,
+        to_port: Any = None,
+    ) -> None:
         fn, _ = self._get_workflow_body(workflow)
-        # An editor names a port as it is drawn, another caller as the file
-        # writes it: each end is read both ways, and what is written decides.
+        from_text, from_readings = self._end_to_delete(workflow, from_expr, from_port, "out")
+        to_text, to_readings = self._end_to_delete(workflow, to_expr, to_port, "in")
         # An end the wrong way round is on the port of the other side.
         meant = [
             [
                 (
-                    self._texts_of_end(fn, from_expr, source, shown=by_name),
-                    self._texts_of_end(fn, to_expr, target, shown=name_too),
+                    self._texts_of_end(fn, from_text, source, shown=by_name),
+                    self._texts_of_end(fn, to_text, target, shown=name_too),
                 )
                 for source, target in sides
-                for by_name in (False, True)
-                for name_too in (False, True)
+                for by_name in from_readings
+                for name_too in to_readings
             ]
             for sides in ([("out", "in")], [("in", "in"), ("out", "out"), ("in", "out")])
         ]
+        # Each connection a reading finds: its statement, by the line it is on.
         found: dict[int, cst.SimpleStatementLine] = {}
 
         class _RemoveEdge(_WorkflowBodyTransformer):
@@ -7445,7 +7793,7 @@ class RewriteEngine:
             ) -> cst.SimpleStatementLine | cst.RemovalSentinel:
                 if not self._in_target_fn or self.removed:
                     return updated_node
-                for s in updated_node.body:
+                for place, s in enumerate(updated_node.body):
                     if not isinstance(s, cst.Expr):
                         continue
                     if not m.matches(s, m.Expr(value=m.Call(func=m.Name("connect")))):
@@ -7463,8 +7811,8 @@ class RewriteEngine:
                         _same_endpoint(right, text) for text in self._targets
                     ):
                         self.removed = True
-                        found[id(original_node)] = original_node
-                        return cst.RemovalSentinel.REMOVE
+                        found[id(original_node.body[place])] = original_node
+                        return _line_without(updated_node, (place,))
                 return updated_node
 
         without: cst.FunctionDef | None = None
@@ -7479,13 +7827,14 @@ class RewriteEngine:
         if without is None:
             raise RewriteError(message="Edge not found", diagnostic={"code": "edge_not_found"})
         if len(found) > 1:
-            lines = " and ".join(str(self._line_of(statement)) for statement in found.values())
+            at = list(dict.fromkeys(str(self._line_of(line)) for line in found.values()))
+            lines = f"line{'s' if len(at) > 1 else ''} {' and '.join(at)}"
             raise RewriteError(
                 message=(
-                    f"{from_expr} to {to_expr} may be either of two connections (lines {lines}): "
+                    f"{from_text} to {to_text} may be either of two connections ({lines}): "
                     "delete the one you mean in the file"
                 ),
-                diagnostic={"code": "ambiguous_port", "source": from_expr, "target": to_expr},
+                diagnostic={"code": "ambiguous_port", "source": from_text, "target": to_text},
             )
         self._replace_node(fn, without)
 
@@ -9105,10 +9454,30 @@ class RewriteEngine:
                 diagnostic={"code": "name_shadows", "name": hidden[0], "entityType": entity},
             )
 
+    def _keys_of_port(self, cls: cst.ClassDef, port: str) -> Callable[[str | None, str], bool]:
+        """Whether a key of an action of `cls` on a side (`in` of
+        `consumes`, `out` of `produces` and of a returned dict) names the
+        port of the attribute `port`, by that word or by the port's name, as
+        a run reads it (`_action_keys.port_of_key`)."""
+        from wfpy._project_index import declared_ports
+
+        declared = declared_ports(self._project(), self.file_path, cls.name.value) or []
+        rows = rows_declared(declared)
+        if not any(row[0] == port for row in rows):
+            return lambda key, _side: key == port  # a class the reading does not follow
+
+        def names_it(key: str | None, side: str) -> bool:
+            # A key of the other side's port names none: its word is the port's.
+            attribute = port_of_key(key, side, rows)
+            return key == port if attribute is None else attribute == port
+
+        return names_it
+
     def _action_port_mentions(self, cls: cst.ClassDef, port: str) -> list[tuple[str, str, cst.CSTNode]]:
         """The `@action(consumes=..., produces=...)` of `cls` naming `port`:
         (action, keyword, the key)."""
         found: list[tuple[str, str, cst.CSTNode]] = []
+        names_it = self._keys_of_port(cls, port)
         for stmt in cls.body.body:
             if not isinstance(stmt, cst.FunctionDef):
                 continue
@@ -9118,9 +9487,12 @@ class RewriteEngine:
                 for arg in dec.decorator.args:
                     if arg.keyword is None or arg.keyword.value not in ("consumes", "produces"):
                         continue
+                    side = "in" if arg.keyword.value == "consumes" else "out"
                     if isinstance(arg.value, cst.Dict):
                         for element in arg.value.elements:
-                            if isinstance(element, cst.DictElement) and _string_value(element.key) == port:
+                            if isinstance(element, cst.DictElement) and names_it(
+                                _string_value(element.key), side
+                            ):
                                 found.append((stmt.name.value, arg.keyword.value, element.key))
         return found
 
@@ -10121,7 +10493,7 @@ class RewriteEngine:
         sees it or not. An end written as an expression is refused too where
         the name is known to hold no node; one given `by_port` comes from the
         drawing, which has none for it."""
-        name, dot, _port = expr.partition(".")
+        name, dot, _port = plain_end_text(expr).partition(".")
         name = name.strip()
         if not dot or not name.isidentifier():
             return None  # a workflow's own port, or a node made in the call
@@ -10506,7 +10878,8 @@ class RewriteEngine:
         # two of the name apart): a use renamed without it would name a port
         # the class no longer has. The strings followed are renamed in the
         # same pass.
-        transformer = _PortRenameTransformer(cls, direction, old, new, followed)
+        names_it = self._keys_of_port(cls, old)
+        transformer = _PortRenameTransformer(cls, direction, old, new, followed, names_it)
         renamed = self.module.visit(transformer)
         if not transformer.found:
             raise RewriteError(
@@ -11092,9 +11465,13 @@ class _PortRenameTransformer(_PortBaseTransformer):
         port_name: str,
         new_name: str,
         replacements: dict[int, cst.CSTNode] | None = None,
+        names_it: Callable[[str | None, str], bool] | None = None,
     ) -> None:
         super().__init__(target, direction, port_name)
         self.new_name = new_name
+        # Whether a key of an action names the port (`_keys_of_port`): the
+        # word may be another port's name.
+        self._names_it = names_it or (lambda key, _side: key == port_name)
         # Strings of the class's @agent the rename follows, by the `id` of
         # the string each replaces (`rename_port`).
         self._replacements = replacements or {}
@@ -11147,7 +11524,11 @@ class _PortRenameTransformer(_PortBaseTransformer):
         if not isinstance(call, cst.Call):
             return updated_node
         args = [
-            arg.with_changes(value=self._renamed_keys(arg.value))
+            arg.with_changes(
+                value=self._renamed_keys(
+                    arg.value, "in" if arg.keyword.value == "consumes" else "out"
+                )
+            )
             if arg.keyword is not None and arg.keyword.value in ("consumes", "produces") and isinstance(arg.value, cst.Dict)
             else arg
             for arg in call.args
@@ -11157,15 +11538,16 @@ class _PortRenameTransformer(_PortBaseTransformer):
     def leave_Return(self, original_node: cst.Return, updated_node: cst.Return) -> cst.Return:
         """`return {"Old": ...}` of an action of the class."""
         if self._in_entity and self._action_depth > 0 and isinstance(updated_node.value, cst.Dict):
-            return updated_node.with_changes(value=self._renamed_keys(updated_node.value))
+            return updated_node.with_changes(value=self._renamed_keys(updated_node.value, "out"))
         return updated_node
 
-    def _renamed_keys(self, mapping: cst.Dict) -> cst.Dict:
+    def _renamed_keys(self, mapping: cst.Dict, side: str) -> cst.Dict:
         elements = [
             element.with_changes(key=_quoted_like(element.key, self.new_name))
             if isinstance(element, cst.DictElement)
             and isinstance(element.key, cst.SimpleString)
             and _string_value(element.key) == self.port_name
+            and self._names_it(self.port_name, side)
             else element
             for element in mapping.elements
         ]

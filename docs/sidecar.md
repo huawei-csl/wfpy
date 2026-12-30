@@ -97,9 +97,11 @@ file that does not import. It is one a reader can draw:
   too: two inputs of one class with one `name=`, which wfpy refuses where the
   class is made, are drawn as two ports, each with an id of its own.
 - A port has a name and an attribute, one word unless the class gives the
-  name: `A = Port[str](name="X")` is reached as `node.A`, and drawn, and named
-  in an action's `consumes`, as `X`. `name` is the name. The `<port>` of the
-  id here is the attribute (`n:<node>:p:A`), and in `wfpy plan --format graph`
+  name: `A = Port[str](name="X")` is reached as `node.A`, and drawn as `X`. An
+  action's `consumes` and `produces` may use either word, and where a word is
+  one port's name and another's attribute it is the name. The edits that
+  rename or delete a port read those keys the same way. `name` is the name.
+  The `<port>` of the id here is the attribute (`n:<node>:p:A`), and in `wfpy plan --format graph`
   the name. Two attributes of one port (`Input = In` in `class Ports`) are
   that port, drawn once.
 - `wfpy plan --format graph` has ids of its own, by the same rule:
@@ -108,8 +110,25 @@ file that does not import. It is one a reader can draw:
   made of the ids of its ends. The queues of a run, its trace, its checkpoint
   and its journal are named `a.Image-->b.Image` as before: the arrow says the
   side.
-- A name the workflow assigns is a local of it and no port of the workflow:
-  `src = a.Out` then `connect(src, b.In)` adds no input `src`.
+- An end written as a string is a port of the workflow, whatever the string
+  holds, as in a run: `connect("a.b", up.In)` starts at the port `a.b`, not at
+  a port `b` of a node `a`. An edit is read the same way: `"a.b"` in quotes,
+  `wf:a.b` or `{"type": "workflow", "name": "a.b"}` is the workflow's port,
+  and the expression `a.b` is the port of a node.
+- `getattr(a, "Out")` is the end `a.Out`, in every reading. An end that only
+  a run can say (`getattr(a, NAME)`, `ends["x"]`, an f-string, `src` of
+  `src = a.Out`) is not drawn, nor is a port made of its text: the graph says
+  the connection is missing, as a warning in its `errors` (`"severity":
+  "warning"`, code `end_not_read`, at the line of the `connect()`: "The
+  connection at line 20 is not drawn: `getattr(a, NAME)` says which port only
+  when the file runs."), and so does each node the connection is known to be
+  on, in its `metadata.diagnostics`. The document of a file that does not
+  import says the same. The runtime's graph draws them all.
+- A node given for one of its ports (`connect("In", a)`), or a value that is no
+  port (`connect("In", 3)`), is refused by a run. Where the source shows that
+  every run refuses it, the graph says so in the run's words, as an error of
+  code `node_not_port` or `not_a_port` at that line, on the node too, and is
+  `partial`.
 - Only the statements of the builder's own body are read (with a `with`
   scope's and those of a helper function of the same file it calls), never a
   Python `if`, `for`, `while` or `try` block: a node made or a `connect()`
@@ -186,7 +205,9 @@ it is drawn on and the direction the warning says to write. `checkConnection`,
 refuse it as a target; a port named otherwise is the reverse. The runtime
 itself checks no direction of a connection, so one that goes against the
 names can still run where an action names the port; it is refused here until
-the direction is stated.
+the direction is stated, but for an end given as a port, which `connect`
+writes with a warning. A port that states `direction="inout"` has the
+runtime's warning too, is drawn by its name, and is taken on either side.
 
 A direction written by a name (`direction=OUT`) is stated, and this reading
 does not follow the name: the port is drawn by its name, no warning is given
@@ -283,9 +304,20 @@ tell them apart, and wfpy refuses the class where it is made. The graph is
 `port_name_shared`, in its `errors` and on each node of the class. Each of the
 two is still drawn, with an id and the edges of its own.
 
+An action of a node may name a port its class does not have. With such a key in
+`consumes` the action can never fire; with one in `produces` its value goes
+nowhere. A run warns of either and goes on, and the node says the run's words as
+a warning, code `action_key`, at the action. The graph is not `partial` for it.
+Only a node is held to this: a class with `@task` may name ports that its
+subclasses declare. The graph says nothing of a class the source does not wholly
+tell: one with a decorator that is not wfpy's, with a metaclass, with several
+bases or one from another package, or one that another line changes; and nothing
+of an action whose keys are written by a name.
+
 The codes of a graph's warnings: `port_without_direction`, `second_producer`,
-`duplicate_connection`, `name_withheld`, `block_not_read`, `type_not_read`.
-The codes of its errors: `syntax_error`, `port_name_shared`.
+`duplicate_connection`, `name_withheld`, `block_not_read`, `type_not_read`,
+`end_not_read`, `action_key`. The codes of its errors: `syntax_error`,
+`port_name_shared`, `node_not_port`, `not_a_port`.
 
 A nested workflow's node says the `*args` and `**kwargs` its body ran with in
 `meta.variadicParameters` (`name`, `variadic`: `positional` or `keyword`,
@@ -373,11 +405,35 @@ workflow whose name Python cannot write after a dot, as `a-b` or `in`
 (`invalid_expression`: give the port another name, or write the connection in
 the file with `getattr`).
 
+`deleteEdge` takes an end in every form `connect` does (`sourceId` and
+`targetId`, `from_port` and `to_port`, `from_expr` and `to_expr`). By the ids
+of its ends it deletes the connection those two ports have. It takes out that
+one `connect(...)`; what else stands on its line stays, with the line's
+comments. An expression is read as a diagram's name too, and is refused where it
+may be either of two connections (`ambiguous_port`). A connection the wrong way round
+can be deleted. Ends that name no connection are `edge_not_found`, and so is an
+id that says a side its port does not have.
+
 An end given by an id is the port that has that id, whatever its name holds.
-An id, or an expression, of a port that is declared on the other side is
-refused (`invalid_source_direction`, `invalid_target_direction`), with an id
-of an older drawing that says a side the port no longer has. A side that only
-the connections written so far tell of refuses nothing.
+An end of a port that is declared on the other side is refused in any form
+(`invalid_source_direction`, `invalid_target_direction`), with an id of an
+older drawing that says a side the port no longer has. A side that only the
+connections written so far tell of refuses nothing. A port declared
+`direction="inout"` is accepted on either side. These ends are written all the
+same when they are given as a port (`from_port`, `to_port`), the form an editor
+sends:
+
+- a port declared with no direction, on the side its name does not give. The
+  reply then has a warning of code `port_without_direction`, with the
+  declaration's `file` and `line` and what to write there. Given by an id or an
+  expression it is held to the side its name gives;
+- a port that an action of its class uses against its direction (`consumes` of
+  an output, `produces` of an input), or may, where the source does not say; and
+  a port of a nested workflow that its body joins so;
+- a port of the workflow itself, given as a port or as a string in an
+  expression (`"R"`). A run then makes a port of the other side with that name.
+  The reply has a warning of code `port_of_the_other_side`, with the workflow's
+  `file` and `line`.
 
 `checkConnection` answers the same (see "Connect ports" below). Its
 `sourceExpr` and `targetExpr` are the two ends as `connect` would write them.
@@ -633,11 +689,12 @@ characters or so.
 `checkConnection` takes the same forms and gives the answer `connect` would to
 the same request, with nothing written: its refusals, an `expectedRevision`
 that is no longer the file's and a file `connect` may not write
-(`nonUtf8Writes`) included. Its warnings begin "Can be connected, but". It
-also refuses a request that leaves an end out. In both, the type and scope of
-the ports are checked only where both ends come as expressions or ids. An end
-that comes so is held to its port's declared side by itself, and only such an
-end is refused for a name known to hold no node (`size = len(text)`).
+(`nonUtf8Writes`) included. Its warnings of code `node_not_sure` begin "Can be
+connected, but". It also refuses a request that leaves an end out. In both, an
+end in any form is held to the side its port may stand on, as said above. The
+type and scope of the ports are checked only where both ends come as
+expressions or ids, and only an end that comes so is refused for a name known
+to hold no node (`size = len(text)`).
 
 ### Control nodes
 

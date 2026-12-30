@@ -186,6 +186,23 @@ class TestInstanceFiring:
         trace_path = argv[argv.index("--turnus-trace-file") + 1]
         assert trace_path.endswith("Node__trace__0.jsonl")
 
+    @pytest.mark.parametrize("name", ["the/trace", "../trace", "/ABSOLUTE/trace"])
+    def test_a_file_is_in_the_runs_folder_whatever_its_port_is_named(
+        self, tmp_path, recording_calpy, name
+    ):
+        @streamblocks(facade="instance", network="n.py")
+        class Node:
+            class Ports:
+                stimulus = Port[str](direction="in")
+                A = Port[str](direction="out", ext=".jsonl", name=name)
+
+        Node._wfpy_meta.annotations["streamblocks"]["flags"] = {name: "--turnus-trace-file"}
+        actor = FakeActor(Node, {"stimulus": "bits.bin"})
+        _step_streamblocks_instance(actor, tmp_path, FakePlan(tmp_path), False)
+
+        argv = recording_calpy.read_text().splitlines()
+        assert Path(argv[argv.index("--turnus-trace-file") + 1]).parent == tmp_path
+
     def test_it_does_not_fire_without_a_token(self, tmp_path, recording_calpy):
         @streamblocks(facade="instance", network="n.py")
         class Node:

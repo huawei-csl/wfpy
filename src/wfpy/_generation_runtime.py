@@ -31,7 +31,9 @@ from collections.abc import Iterator
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from wfpy._action_keys import name_in
 from wfpy._failure_fields import FailedGeneration, in_parts, saying
+from wfpy._file_names import output_file
 from wfpy._generation_progress import PROGRESS_LINE_S, Progress
 from wfpy._stdio_runtime import remove_status_line, say, status_line
 from wfpy.connectors import HUB_ID, SettingRefused, Told
@@ -595,9 +597,39 @@ def default_timeout_ms(transport: Any, output_ports: dict[str, Any]) -> int:
     return DEFAULT_TIMEOUT_MS.get(output_medium(output_ports) or "image", CONVERSING_TIMEOUT_MS)
 
 
+def _roles(input_ports: dict[str, Any], options: dict[str, Any]) -> dict[str, Any]:
+    """``options["roles"]`` by the names of the ports: a key may be a port's
+    attribute, as in an action's ``consumes``."""
+    return {name_in(word, input_ports): r for word, r in (options.get("roles") or {}).items()}
+
+
+def in_names(spec: Any, input_ports: dict[str, Any]) -> Any:
+    """``spec`` with each ``{in.<port>}`` of its prompt and its negative
+    prompt that is written by the port's attribute written by its name."""
+
+    def named(match: re.Match[str]) -> str:
+        kind, word = match.group(1), match.group(2)
+        name = name_in(word, input_ports) if kind == "in" and word else ""
+        # A placeholder holds a word: `_check_template` says it of another.
+        return f"{{in.{name}}}" if re.fullmatch(r"\w+", name) else match.group(0)
+
+    if all(pd.attr_name == name and not pd.aliases for name, pd in input_ports.items()):
+        return spec
+    changes: dict[str, Any] = {}
+    if isinstance(spec.prompt, str):
+        changes["prompt"] = _placeholders().sub(named, spec.prompt)
+    negative = (spec.options or {}).get("negative_prompt")
+    if isinstance(negative, str):
+        changes["options"] = {
+            **spec.options,
+            "negative_prompt": _placeholders().sub(named, negative),
+        }
+    return dataclasses.replace(spec, **changes)
+
+
 def image_roles(input_ports: dict[str, Any], options: dict[str, Any]) -> dict[str, str]:
     """The image inputs and their roles: a single one is the reference."""
-    roles = options.get("roles") or {}
+    roles = _roles(input_ports, options)
     images = [
         name
         for name, pd in input_ports.items()
@@ -623,7 +655,7 @@ def given_roles(
     (`_image_hint`). On ``http-media`` the pictures only."""
     if transport != LOCAL_TRANSPORT:
         return image_roles(input_ports, options)
-    roles = options.get("roles") or {}
+    roles = _roles(input_ports, options)
     others: dict[str, str] = {}
     for name, pd in input_ports.items():
         if not _is_file_port(pd):
@@ -749,6 +781,7 @@ def check_agent_class(
                 "transport='local'"
             )
 
+    spec = in_names(spec, meta.input_ports)
     options = spec.options or {}
     with refusal_of("options"):
         _check_options(where, transport, medium, options, meta)
@@ -980,9 +1013,8 @@ def _parse_size(text: Any) -> tuple[int, int] | None:
 
 
 def _check_inputs(where: str, transport: str, options: dict[str, Any], meta: Any) -> None:
-    roles = options.get("roles") or {}
-    for port in roles:
-        pd = meta.input_ports.get(port)
+    for port in options.get("roles") or {}:
+        pd = meta.input_ports.get(name_in(port, meta.input_ports))
         if pd is None or not _is_file_port(pd):
             raise TypeError(f"{where}: options['roles'] names {port!r}, which is not a File input")
     files = given_roles(meta.input_ports, options, transport)
@@ -1117,6 +1149,12 @@ def _check_placeholders(
             raise TypeError(
                 f"{where}: the {label} names {match.group(0)}, {what} input, which is "
                 "not text"
+            )
+        elif name_in(name, meta.input_ports) != name:
+            raise TypeError(
+                f"{where}: the {label} names {match.group(0)}, whose port is named "
+                f"{name_in(name, meta.input_ports)!r}: a placeholder needs a name of "
+                "letters, digits and _"
             )
         elif name not in texts:
             raise TypeError(
@@ -1601,6 +1639,7 @@ def ask_of(
     options."""
     from wfpy._engines import Ask
 
+    spec = in_names(spec, input_ports)
     options = dict(spec.options or {})
     kind = output_medium(output_ports) or "image"
     takes = _taken_by(engine, kind)
@@ -2200,6 +2239,7 @@ def invoke_generation(
         payload = json.loads(payload_text)
         instance = str(plan_options.get("_wf_instance_path") or payload.get("instance") or "")
         actor_name = str(payload.get("instance") or instance.rsplit("/", 1)[-1])
+        spec = in_names(spec, plan_options.get("_wf_input_ports") or {})
         options: dict[str, Any] = dict(spec.options or {})
         resolved = resolve(spec, plan_options)
         table = resolved.model
@@ -2232,7 +2272,8 @@ def invoke_generation(
             ext = _ext(pd)
             seed = firing_seed(base, instance, fire_count, attempt, port)
             seeds[port] = seed
-            path = (out_dir / f"{actor_name}__{port}__{fire_count}__a{attempt}{ext}").resolve()
+            file = output_file(out_dir, actor_name, port, fire_count, f"__a{attempt}{ext}")
+            path = file.resolve()
             outputs.append({"port": port, "path": str(path), "ext": ext, "seed": seed})
         revision = table.revision or options.get("revision")
         variant = table.variant or options.get("variant")

@@ -7,7 +7,6 @@ import copy
 import dataclasses
 import json
 import os
-import re
 import sys
 import threading
 import time
@@ -15,6 +14,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterator
 
 from wfpy._agent_io_runtime import reply_ends_record
+from wfpy._file_names import name_part
 from wfpy.types import File, Resource
 
 
@@ -298,7 +298,8 @@ def _materialize_edge_token(plan: Any, q: Any, value: Any) -> Any:
 
     token_dir = Path(work_dir) / "edge-tokens"
     token_dir.mkdir(parents=True, exist_ok=True)
-    safe_queue_id = re.sub(r"[^A-Za-z0-9._-]+", "_", q.id).strip("_") or "queue"
+    # `a.Out-->b.In` is `a.Out--_b.In`: a `>` is in no file's name on Windows.
+    safe_queue_id = name_part(q.id.replace("-->", "--_", 1))
     # One file per token, numbered per queue. One file per queue was rewritten
     # by every token, so the queue trace's last token at an early step -- what
     # the IDE's stepper opens -- read as the run's final one.

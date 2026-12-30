@@ -644,6 +644,26 @@ def _run(flow: Any, tmp_path: Path, source: str, run_id: str = "r", **kwargs: An
     )
 
 
+@pytest.mark.parametrize("word", ["Subject", "Topic"])
+def test_a_port_with_a_name_is_read_by_either_word(
+    tmp_path: Path, stand_ins: Callable[..., StandIn], word: str
+) -> None:
+    """The request holds the text of the input, and the image reaches the
+    output of a port whose name reads as a path, and is where every one is."""
+    stand_in = stand_ins()
+
+    @agent(prompt=f"{{in.{word}}}, watercolor", transport="http-media", model="m")
+    class Draw:
+        class Ports:
+            Subject = Port[str](direction="in", name="Topic")
+            A = Port[File](direction="out", ext=".png", name="../../drawn/A")
+
+    out = _run(_flow(Draw), tmp_path, _project(tmp_path, stand_in))
+    assert [r["json"]["prompt"] for r in stand_in.posts()] == ["a fox, watercolor"]
+    assert Path(str(out["A"][0])).is_file()
+    assert [made.parent.name for made in tmp_path.rglob("*__0__a*.png")] == ["generated"]
+
+
 def _spellings(key: str) -> dict[str, str]:
     """``key`` in each form `media._Said` leaves out."""
     quoted = urllib.parse.quote(key, safe="")
