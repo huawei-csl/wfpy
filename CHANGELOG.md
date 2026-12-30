@@ -2826,6 +2826,12 @@ and Claude Code a turn as well.
     request with no end at all, for a file `connect` may not write and for an
     `expectedRevision` that is no longer the file's. It answers what `connect`
     answers to the same request.
+- A model host that ended as it started could lose the reason it gave. The
+  error said `exited with status 3` and nothing of the host's last lines,
+  which say why (a library that is not installed, a path that is not
+  there): about one start in twenty on a busy machine. wfpy now starts the
+  thread that reads a host's log before the one that sees the host's end,
+  so that the end always finds the log's reader to wait for.
 
 ### Documentation
 - A task's folder for the files it makes: the run's, which
