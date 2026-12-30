@@ -1288,13 +1288,15 @@ Beside the two, each only where it says something:
 | `released` | `true`: the host unloaded the model, whose call raised, and the next firing loads it again. The message does not say it: wfpy does, last |
 | `where` | the line of an engine's own code that failed (engines.md), `{"file": "engine.py", "line": 12, "function": "load"}`, for whoever writes the engine. `file` is its path in the engine's folder, and a file Python cannot read has no `function`. The message does not repeat it |
 | `engineCode` | the code an engine gave that is none of the codes below, for whoever writes the engine: `code` is `failed` then. The message does not repeat it; the run's record has it (`error.engineCode`), and `wfpy run --verbose` and `wfpy engines check` say it. A model of an `estimate`'s reply has it beside its `why` |
+| `parts` | the message in fields: `reason`, `fix` and `detail`, and of an `engine-missing` its `case`, `packages`, `python` and `command`, of a download `page`, or `address` and `file`. The message is made of the same pieces (`_model_host.InParts`), and an error of a model's process or of a download passes them on. A message that has no parts is all reason. A run's record and events have them (`docs/model-downloads.md`, "A failed generation, in fields") |
 | `ended` | `true`, beside `cancelled`: the request did not stop by itself, so its model's process was ended. wfpy says so in place of "at the end of a step" |
 
 **A person reads the reason first.** An IDE shows the first 65 characters or so
 of a failure, in an agent's row and in a notification. So wfpy puts a host's
 error in one order, in one place (`_generation_runtime._reason_first`): the
 agent, the reason, then which engine, model and host it was, then what wfpy did
-about it.
+about it. What it gives is an object (`_failure_fields.FailedGeneration`), and
+the line and the fields that a program reads are both made of it.
 
 ```
 painter: The moon is full. This was the engine 'mine' with the model 'mine',
@@ -4222,9 +4224,9 @@ its VAE says (`sampling_rate`, or its vocoder's), its size checked against
 bits, rounded half to even and interleaved by PyTorch in the worker
 (`_sound_samples`: no Python number is made of a sample; 600 s of stereo
 takes under a second). It is refused (`blank-output`, nothing written, the
-model kept) where a sample is not finite ("it broke down at float16 ...
+model kept) where a sample is not finite ("the model broke down at float16 ...
 Set dtype = "float32"", or, at float32 already, another prompt or seed) or
-every sample is below one step of a 16-bit file (`SILENT`: "it made only
+every sample is below one step of a 16-bit file (`SILENT`: "the model made only
 silence ... Try another prompt or seed", the dtype only if it happens every
 time). A `.wav` is written by the standard library (16-bit, the call's
 channels and rate, the channels interleaved), with the generation's facts as JSON in its `LIST`/`INFO`/`ICMT`
@@ -4367,7 +4369,9 @@ token's value.
     (`mergeDefinitionAnnotationArgs`, `updateDefinitionAnnotation`,
     `rewrite._checks_agent_arguments`) are refused with the decorator's own
     message when the decorator took the class before and refuses it as
-    the edit leaves it (`invalid_agent`, with the exception's type). A
+    the edit leaves it (`invalid_agent`, with the exception's type, and
+    the `argument` and the `option` the refusal is of, which the check of
+    a class says on its exception, `_generation_runtime.refusal_of`). A
     refused operation leaves the engine, and the other files it was
     editing, as they were.
   - Every other operation (`createEntityPort`, `deleteEntityPort`,

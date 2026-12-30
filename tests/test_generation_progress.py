@@ -1253,12 +1253,11 @@ _CHILD = (
 )
 
 
-@pytest.mark.parametrize("signals", [1, 2])
-def test_a_ctrl_c_in_a_generation_on_a_terminal(tmp_path: Path, signals: int) -> None:
-    """``wfpy run`` on a terminal, stopped while the line of its steps is
-    there: the stop's line starts a line of its own, no stage's comes after
-    it, and the process ends by SIGINT."""
-    gate, source = _held(tmp_path, "step2", table="ignore_cancel = true\n" * (signals == 2))
+@contextlib.contextmanager
+def _wfpy_run(tmp_path: Path, source: str, kind: str) -> Iterator[tuple[Any, Callable[[], str]]]:
+    """``wfpy run`` of a flow of the agent ``a``, its stdout and stderr one
+    terminal or one pipe, and what has come out of it. The test opens its
+    gates before it leaves."""
     Path(source).write_text(
         "from wfpy import File, Port, agent, connect, workflow\n\n\n"
         '@agent(prompt="{in.In}", transport="local", model="m")\n'
@@ -1269,12 +1268,12 @@ def test_a_ctrl_c_in_a_generation_on_a_terminal(tmp_path: Path, signals: int) ->
         "def flow() -> None:\n"
         '    a = Draw()\n    connect("In", a.In)\n    connect(a.Out, "Out")\n'
     )
-    end, side = os.openpty()
+    end, side = os.openpty() if kind == "terminal" else os.pipe()
     src = str(Path(_stdio_runtime.__file__).resolve().parents[1])
     out = ["--out-dir", str(tmp_path / "out"), "--run-id", "r", "--input", "In=x"]
     child = subprocess.Popen(
         [sys.executable, "-c", _CHILD.format(src=src), "run", source, *out],
-        stdin=side,
+        stdin=side if kind == "terminal" else subprocess.DEVNULL,
         stdout=side,
         stderr=side,
         env={**os.environ, "TERM": "xterm-256color", "COLUMNS": "200", "PYTHONPATH": src},
@@ -1290,24 +1289,55 @@ def test_a_ctrl_c_in_a_generation_on_a_terminal(tmp_path: Path, signals: int) ->
 
     reader = threading.Thread(target=read, daemon=True)
     reader.start()
-
-    def text() -> str:
-        return b"".join(parts).decode(errors="replace").replace("\r\n", "\n")
-
     try:
-        assert _until(lambda: "\r[wfpy][agent] a: step 2 of 4, " in text(), 60), text()
-        os.killpg(child.pid, signal.SIGINT)
-        assert _until(lambda: "wfpy: stopping: waiting for a " in text()), text()
-        if signals == 2:
-            os.killpg(child.pid, signal.SIGINT)
-        assert child.wait(60) == -signal.SIGINT
+        yield child, lambda: b"".join(parts).decode(errors="replace").replace("\r\n", "\n")
     finally:
-        gate.open("step2")
         if child.poll() is None:
             os.killpg(child.pid, signal.SIGKILL)
             child.wait()
         reader.join(30)
         os.close(end)
+
+
+@pytest.mark.parametrize("kind", ["terminal", "pipe"])
+def test_a_failure_s_line_starts_a_line_of_its_own(tmp_path: Path, kind: str) -> None:
+    """The generation fails while its stage is said: the terminal's line is
+    taken away before the failure's comes, and a pipe's was a whole line."""
+    gate, source = _held(tmp_path, "step2", table="exit_at_step = 2\n")
+    with _wfpy_run(tmp_path, source, kind) as (child, text):
+        stage = "a: step 2 of 4, " if kind == "terminal" else "a: step 2 of 4\n"
+        try:
+            assert _until(lambda: stage in text(), 60), text()
+        finally:
+            gate.open("step2")
+        assert child.wait(60) == 1
+    seen = [_seen(line) for line in text().split("\n")]
+    failed = [line for line in seen if "the engine 'fake' with the model 'm'" in line]
+    assert [line.partition(": ")[0] for line in failed] == [
+        "[wfpy][agent] a FAILED on fire #0 after 0 API request(s)",
+        "Error",
+    ], seen
+    # What a person sees of the stage: nothing on the terminal, a line in a log.
+    left = [line for line in seen if "step 2 of 4" in line]
+    assert left == ([] if kind == "terminal" else ["[wfpy][agent] a: step 2 of 4"])
+
+
+@pytest.mark.parametrize("signals", [1, 2])
+def test_a_ctrl_c_in_a_generation_on_a_terminal(tmp_path: Path, signals: int) -> None:
+    """``wfpy run`` on a terminal, stopped while the line of its steps is
+    there: the stop's line starts a line of its own, no stage's comes after
+    it, and the process ends by SIGINT."""
+    gate, source = _held(tmp_path, "step2", table="ignore_cancel = true\n" * (signals == 2))
+    with _wfpy_run(tmp_path, source, "terminal") as (child, text):
+        try:
+            assert _until(lambda: "\r[wfpy][agent] a: step 2 of 4, " in text(), 60), text()
+            os.killpg(child.pid, signal.SIGINT)
+            assert _until(lambda: "wfpy: stopping: waiting for a " in text()), text()
+            if signals == 2:
+                os.killpg(child.pid, signal.SIGINT)
+            assert child.wait(60) == -signal.SIGINT
+        finally:
+            gate.open("step2")
     before, _, after = text().partition("wfpy: stopping: waiting for a ")
     assert before.endswith(("\n", "\r\x1b[K")), before[-80:]
     assert "step 2 of 4" not in after and "\x1b" not in after, after

@@ -18,16 +18,20 @@ seeds (``firing_seed``).
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import hashlib
 import json
 import math
 import os
 import re
+import shlex
 import time
+from collections.abc import Iterator
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from wfpy._failure_fields import FailedGeneration, in_parts, saying
 from wfpy._generation_progress import PROGRESS_LINE_S, Progress
 from wfpy._stdio_runtime import remove_status_line, say, status_line
 from wfpy.connectors import HUB_ID, SettingRefused, Told
@@ -35,6 +39,7 @@ from wfpy.connectors import HUB_ID, SettingRefused, Told
 if TYPE_CHECKING:
     from wfpy import connectors
     from wfpy._engines import Ask, Engine
+    from wfpy._model_host import InParts
     from wfpy._model_host_client import HostSpec
     from wfpy._stdio_runtime import LineWriter
     from wfpy.connectors import LoraTable, ModelTable
@@ -675,6 +680,21 @@ def negative_inputs(options: dict[str, Any], texts: list[str]) -> set[str]:
     return inputs_named(str(negative), texts) if negative else set()
 
 
+@contextlib.contextmanager
+def refusal_of(argument: str, option: Any = None) -> Iterator[None]:
+    """A refusal raised inside is of this argument of the decorator, as the
+    file spells it, and of this option of ``options``: said on the exception,
+    for an editor to show it beside that field (`_agent_source.Verdict`). One
+    inside another says it nearer."""
+    try:
+        yield
+    except (TypeError, ValueError, AttributeError) as exc:
+        if not hasattr(exc, "refused_argument"):
+            exc.refused_argument = argument  # type: ignore[union-attr]
+            exc.refused_option = option if isinstance(option, str) else None  # type: ignore[union-attr]
+        raise
+
+
 def check_agent_class(
     class_name: str, spec: Any, meta: Any, written: dict[str, str] | None = None
 ) -> None:
@@ -686,7 +706,8 @@ def check_agent_class(
     assert transport is not None
     where = f"{class_name}: transport={transport!r}"
     if transport in _NOT_BUILT:
-        raise not_built(where)
+        with refusal_of("transport"):
+            raise not_built(where)
 
     refused = [
         f"{spelled.get(name, name)}=" for name in _REFUSED if _given(getattr(spec, name, None))
@@ -704,30 +725,36 @@ def check_agent_class(
         reason = "a generation model, which takes no conversation and no tools"
         if on_local:
             reason += ", and loads its model itself"
-        raise TypeError(f"{where} runs {reason}: remove {' and '.join(refused + on_local)}.")
+        with refusal_of((refused + on_local)[0].partition("=")[0]):
+            raise TypeError(f"{where} runs {reason}: remove {' and '.join(refused + on_local)}.")
 
     if not str(spec.model or "").strip():
-        if transport == HTTP_MEDIA_TRANSPORT:
+        with refusal_of("model"):
+            if transport == HTTP_MEDIA_TRANSPORT:
+                raise TypeError(
+                    f'{where} needs model=: a [models.<name>] table with engine = "http", '
+                    "'openai/<model>', or the server's model name with endpoint="
+                )
             raise TypeError(
-                f'{where} needs model=: a [models.<name>] table with engine = "http", '
-                "'openai/<model>', or the server's model name with endpoint="
+                f"{where} needs model=: a [models.<name>] table, 'fake', a Hugging Face id or a "
+                "folder"
             )
-        raise TypeError(
-            f"{where} needs model=: a [models.<name>] table, 'fake', a Hugging Face id or a folder"
-        )
 
     medium = output_medium(meta.output_ports)
     if medium is None:
         raise no_medium(where)
     if transport == HTTP_MEDIA_TRANSPORT and medium != "image":
-        raise TypeError(
-            f"{where} makes images in this version of wfpy: a video or audio agent runs on "
-            "transport='local'"
-        )
+        with refusal_of("transport"):
+            raise TypeError(
+                f"{where} makes images in this version of wfpy: a video or audio agent runs on "
+                "transport='local'"
+            )
 
     options = spec.options or {}
-    _check_options(where, transport, medium, options, meta)
-    _check_inputs(where, transport, options, meta)
+    with refusal_of("options"):
+        _check_options(where, transport, medium, options, meta)
+    with refusal_of("options", "roles"):
+        _check_inputs(where, transport, options, meta)
     if transport == HTTP_MEDIA_TRANSPORT:
         from wfpy._http_media_runtime import check_class
 
@@ -755,11 +782,24 @@ def no_medium(where: str) -> TypeError:
 
 
 def options_on_another_transport(class_name: str, transport: Any) -> TypeError:
-    """The refusal of ``options=`` on an agent that is no generation agent."""
-    return TypeError(
-        f"{class_name}: options= is for a generation agent "
-        f"(transport={GENERATION_TRANSPORTS[0]!r}); transport={transport!r} takes none"
-    )
+    """The refusal of ``options=`` on an agent that is no generation agent: of
+    the transport, where wfpy has none of that name."""
+    from wfpy._agent_cli_runtime import TRANSPORT_ALIASES
+
+    name = str(transport or "http").strip().lower()
+    if name in TRANSPORT_ALIASES:
+        argument, said = "options", (
+            f"options= is for a generation agent (transport={GENERATION_TRANSPORTS[0]!r}); "
+            f"transport={transport!r} takes none"
+        )
+    else:
+        argument, said = "transport", (
+            f"wfpy has no transport {transport!r}. The transports are "
+            f"{', '.join(dict.fromkeys(TRANSPORT_ALIASES.values()))}"
+        )
+    exc = TypeError(f"{class_name}: {said}")
+    exc.refused_argument = argument  # type: ignore[attr-defined]
+    return exc
 
 
 def _given(value: Any) -> bool:
@@ -775,40 +815,46 @@ def _given(value: Any) -> bool:
 def _check_options(where: str, transport: str, medium: str, options: Any, meta: Any) -> None:
     if not isinstance(options, dict):
         raise TypeError(f"{where}: options= must be a dict, not {type(options).__name__}")
-    taken = [key for key, rule in OPTIONS.items() if transport in rule.transports]
     for key, value in options.items():
-        rule = OPTIONS.get(key)
-        if rule is None and key == "residency" and transport == LOCAL_TRANSPORT:
-            raise TypeError(
-                f"{where}: residency is not an option of the agent: it is set in the model's "
-                "table ([models.<name>] residency = ...) or the host's ([hosts.<name>]) of "
-                "connectors.toml, since it is a choice of the host's memory, which every agent "
-                "on the host shares"
-            )
-        if rule is None or transport not in rule.transports:
-            raise TypeError(
-                f"{where}: no option {key!r}; the options it takes are {', '.join(taken)}"
-            )
-        if medium not in rule.media:
-            made = KINDS[medium].made
-            why = _ONE_KIND_WHY.get(medium, {}).get(key)
-            why = f": {why}" if why else ""
-            raise TypeError(
-                f"{where}: option {key!r} is for {' or '.join(rule.media)} agents, and this one "
-                f"makes {made}{why}"
-            )
-        _check_value(where, key, rule, value, transport)
+        with refusal_of("options", key):
+            _check_option(where, transport, medium, key, value)
     if transport == LOCAL_TRANSPORT and "extra" in options:
-        _check_extra(where, options["extra"])
+        with refusal_of("options", "extra"):
+            _check_extra(where, options["extra"])
     size = _parse_size(options["size"]) if "size" in options else None
     if size and any(_ext(pd) == ".mp4" for pd in meta.output_ports.values()):
         width, height = size
         if width % _MP4_MULTIPLE or height % _MP4_MULTIPLE:
-            raise TypeError(
-                f"{where}: an .mp4 file's size must be a multiple of {_MP4_MULTIPLE} each way, not "
-                f"{options['size']!r} "
-                "(the writer would scale it up)"
-            )
+            with refusal_of("options", "size"):
+                raise TypeError(
+                    f"{where}: an .mp4 file's size must be a multiple of {_MP4_MULTIPLE} each "
+                    f"way, not {options['size']!r} (the writer would scale it up)"
+                )
+
+
+def _check_option(where: str, transport: str, medium: str, key: str, value: Any) -> None:
+    taken = [name for name, rule in OPTIONS.items() if transport in rule.transports]
+    rule = OPTIONS.get(key)
+    if rule is None and key == "residency" and transport == LOCAL_TRANSPORT:
+        raise TypeError(
+            f"{where}: residency is not an option of the agent: it is set in the model's "
+            "table ([models.<name>] residency = ...) or the host's ([hosts.<name>]) of "
+            "connectors.toml, since it is a choice of the host's memory, which every agent "
+            "on the host shares"
+        )
+    if rule is None or transport not in rule.transports:
+        raise TypeError(
+            f"{where}: no option {key!r}; the options it takes are {', '.join(taken)}"
+        )
+    if medium not in rule.media:
+        made = KINDS[medium].made
+        why = _ONE_KIND_WHY.get(medium, {}).get(key)
+        why = f": {why}" if why else ""
+        raise TypeError(
+            f"{where}: option {key!r} is for {' or '.join(rule.media)} agents, and this one "
+            f"makes {made}{why}"
+        )
+    _check_value(where, key, rule, value, transport)
 
 
 def _check_value(
@@ -960,10 +1006,11 @@ def _check_inputs(where: str, transport: str, options: dict[str, Any], meta: Any
             f"{where}: the role 'control' needs a ControlNet, which this version cannot load"
         )
     if "strength" in options and "reference" not in given:
-        raise TypeError(
-            f"{where}: option 'strength' is how far a result goes from its reference image, "
-            "and the agent has no image input"
-        )
+        with refusal_of("options", "strength"):
+            raise TypeError(
+                f"{where}: option 'strength' is how far a result goes from its reference image, "
+                "and the agent has no image input"
+            )
 
 
 #: A brace group whose head is ``in``, ``param`` or ``out``, in any case and
@@ -993,66 +1040,13 @@ def _check_template(
 ) -> None:
     texts = text_ports(meta.input_ports, options, transport)
     files = given_roles(meta.input_ports, options, transport)
-    params = set(meta.parameters)
     templates = [("prompt", spec.prompt or "")] if spec.use_prompt else []
     if options.get("negative_prompt"):
         templates.append(("negative_prompt", str(options["negative_prompt"])))
     for label, template in templates:
-        for near in _LIKE_A_PLACEHOLDER.finditer(template):
-            if _placeholders().fullmatch(near.group(0)) is None:
-                raise TypeError(
-                    f"{where}: the {label} has {near.group(0)}, which is not a placeholder: "
-                    f"{_VALID_FORM[near.group(1).lower()]}"
-                )
-        for typo in _SEPARATED.finditer(template):
-            head, name = typo.group(1).lower(), typo.group(3)
-            if name in (params if head == "param" else meta.input_ports):
-                raise TypeError(
-                    f"{where}: the {label} has {typo.group(0)}, which is not a placeholder: "
-                    f"write {{{head}.{name}}}"
-                )
-        for unclosed in _UNCLOSED.finditer(template):
-            head, name = unclosed.group(1).lower(), unclosed.group(2)
-            raise TypeError(
-                f"{where}: the {label} has {unclosed.group(0)} with no closing brace: "
-                f"write {{{head}.{name}}}"
-            )
-        for match in _placeholders().finditer(template):
-            kind, name = match.group(1), match.group(2)
-            if kind == "out":
-                raise TypeError(
-                    f"{where}: the {label} names {match.group(0)}; a model writes its "
-                    "outputs and does not read their paths"
-                )
-            if kind == "param":
-                if name is None:
-                    raise TypeError(
-                        f"{where}: the {label} names {{param}}; a parameter needs a name: "
-                        "{param.<name>}"
-                    )
-                if name not in params:
-                    raise TypeError(
-                        f"{where}: the {label} names {match.group(0)}, and the class has no "
-                        f"parameter {name!r}"
-                    )
-                continue
-            if name is None:
-                if len(texts) != 1:
-                    raise TypeError(
-                        f"{where}: the {label} names {{in}}, which needs exactly one text "
-                        f"input; there are {len(texts)}: write {{in.<port>}}"
-                    )
-            elif name in files:
-                what = f"a {files[name]}" if files[name] in FILE_ROLES else "an image"
-                raise TypeError(
-                    f"{where}: the {label} names {match.group(0)}, {what} input, which is "
-                    "not text"
-                )
-            elif name not in texts:
-                raise TypeError(
-                    f"{where}: the {label} names {match.group(0)}, and no text input is "
-                    f"called {name!r}"
-                )
+        of = ("prompt",) if label == "prompt" else ("options", label)
+        with refusal_of(*of):
+            _check_placeholders(where, label, template, meta, texts, files)
     # An input the negative prompt names is used. A prompt that names some
     # inputs must name every other one; a prompt that names none is followed
     # by the inputs the negative prompt does not name (``render``).
@@ -1062,10 +1056,74 @@ def _check_template(
     if named and unused:
         missing = ", ".join(sorted(unused))
         nor = ", and neither does the negative prompt" if negative else ""
+        with refusal_of("prompt"):
+            raise TypeError(
+                f"{where}: the prompt names some text inputs and not {missing}{nor}: an input "
+                "that is never used is a mistake; name it, or remove the port"
+            )
+
+
+def _check_placeholders(
+    where: str, label: str, template: str, meta: Any, texts: list[str], files: dict[str, str]
+) -> None:
+    """The placeholders of a template: each written right, and of an input or
+    a parameter that the class has."""
+    params = set(meta.parameters)
+    for near in _LIKE_A_PLACEHOLDER.finditer(template):
+        if _placeholders().fullmatch(near.group(0)) is None:
+            raise TypeError(
+                f"{where}: the {label} has {near.group(0)}, which is not a placeholder: "
+                f"{_VALID_FORM[near.group(1).lower()]}"
+            )
+    for typo in _SEPARATED.finditer(template):
+        head, name = typo.group(1).lower(), typo.group(3)
+        if name in (params if head == "param" else meta.input_ports):
+            raise TypeError(
+                f"{where}: the {label} has {typo.group(0)}, which is not a placeholder: "
+                f"write {{{head}.{name}}}"
+            )
+    for unclosed in _UNCLOSED.finditer(template):
+        head, name = unclosed.group(1).lower(), unclosed.group(2)
         raise TypeError(
-            f"{where}: the prompt names some text inputs and not {missing}{nor}: an input "
-            "that is never used is a mistake; name it, or remove the port"
+            f"{where}: the {label} has {unclosed.group(0)} with no closing brace: "
+            f"write {{{head}.{name}}}"
         )
+    for match in _placeholders().finditer(template):
+        kind, name = match.group(1), match.group(2)
+        if kind == "out":
+            raise TypeError(
+                f"{where}: the {label} names {match.group(0)}; a model writes its "
+                "outputs and does not read their paths"
+            )
+        if kind == "param":
+            if name is None:
+                raise TypeError(
+                    f"{where}: the {label} names {{param}}; a parameter needs a name: "
+                    "{param.<name>}"
+                )
+            if name not in params:
+                raise TypeError(
+                    f"{where}: the {label} names {match.group(0)}, and the class has no "
+                    f"parameter {name!r}"
+                )
+            continue
+        if name is None:
+            if len(texts) != 1:
+                raise TypeError(
+                    f"{where}: the {label} names {{in}}, which needs exactly one text "
+                    f"input; there are {len(texts)}: write {{in.<port>}}"
+                )
+        elif name in files:
+            what = f"a {files[name]}" if files[name] in FILE_ROLES else "an image"
+            raise TypeError(
+                f"{where}: the {label} names {match.group(0)}, {what} input, which is "
+                "not text"
+            )
+        elif name not in texts:
+            raise TypeError(
+                f"{where}: the {label} names {match.group(0)}, and no text input is "
+                f"called {name!r}"
+            )
 
 
 def gives_text(spec: Any, options: dict[str, Any], texts: list[str]) -> bool:
@@ -1089,6 +1147,7 @@ def _check_a_prompt_is_given(
     if transport == LOCAL_TRANSPORT and given_roles(meta.input_ports, options):
         return
     written = str(spec.prompt or "").strip()
+    name = "prompt"
     if spec.use_prompt:
         said, fix = "the prompt is blank", "write a prompt"
     else:
@@ -1100,10 +1159,11 @@ def _check_a_prompt_is_given(
         other = "a text input the negative prompt does not name"
     else:
         has, other = "the agent has no text input", "a text input"
-    raise TypeError(
-        f"{where}: {said} and {has}, so the model would be given no prompt: {fix}, or give "
-        f"the agent {other}, whose text is then the prompt"
-    )
+    with refusal_of(name):
+        raise TypeError(
+            f"{where}: {said} and {has}, so the model would be given no prompt: {fix}, or give "
+            f"the agent {other}, whose text is then the prompt"
+        )
 
 
 # ── The firing ────────────────────────────────────────────────────────────
@@ -1169,7 +1229,7 @@ def _text_values(
                 hint = (
                     _image_hint(_ext(input_ports.get(port))) if media.startswith("image/") else ""
                 )
-                raise ValueError(
+                raise InputRefused(
                     f"input {port!r} is a text input of the prompt, and its file is binary "
                     f"({media or 'not text'}){hint}"
                 )
@@ -1204,30 +1264,33 @@ def _image_paths(payload: dict[str, Any], roles: dict[str, str]) -> dict[str, st
         path = entry.get("path") if isinstance(entry, dict) else None
         if not path:
             what = role if role in FILE_ROLES else "image"
-            raise ValueError(f"{what} input {port!r}: {_no_file(inputs.get(port))}")
+            raise InputRefused(_no_file(f"the {what} input {port!r}", inputs.get(port)))
         paths[role] = str(Path(str(path)).resolve())
     return paths
 
 
-def _no_file(value: Any) -> str:
-    """Why the staging gave an image input no file: the token is no path, or
-    its path is missing, a directory, or a file that cannot be read."""
+def _no_file(the_input: str, value: Any) -> str:
+    """Why the staging gave ``the_input`` no file: the token is no path, or
+    its path is missing, a directory, or a file that cannot be read. The path
+    last, for it can hide what is wrong."""
     if value is None:
-        return "no token reached it"
+        return f"no token reached {the_input}"
     path = value.get("path") if isinstance(value, dict) else value
     if not isinstance(path, str) or not path:
-        return f"its token is not the path of a file ({value!r})"
+        said = repr(value)
+        said = said if len(said) <= 200 else f"{said[:200]} [cut]"
+        return f"the token of {the_input} is not the path of a file: {said}"
     where = Path(path)
     if not where.exists():
-        return f"its file {path} does not exist"
+        return f"the file of {the_input} does not exist: {path}"
     if where.is_dir():
-        return f"{path} is a directory, not a file"
+        return f"{the_input} was given a folder, not a file: {path}"
     try:
         with open(where, "rb"):
             pass
     except OSError as exc:
-        return f"its file {path} cannot be read ({exc.strerror or exc})"
-    return f"its file {path} could not be read when the firing began"
+        return f"the file of {the_input} cannot be read ({exc.strerror or exc}): {path}"
+    return f"the file of {the_input} could not be read when the firing began: {path}"
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1245,6 +1308,36 @@ class Resolved:
         """``residency = "auto"`` and where it was set, for a line."""
         where = f", set in {self.residency_where}" if self.residency_where else ", wfpy's default"
         return f'residency = "{self.residency}"{where}'
+
+
+class InputRefused(ValueError):
+    """What reached an input of a generation agent that no model can be given:
+    a file that is not there, a picture on a text input. wfpy's message to the
+    person, about their input."""
+
+    code = "bad-input"
+
+
+class UnfitForItsEngine(ValueError):
+    """What an agent asks that its model's engine does not do
+    (`_engines.misfits`), found at the firing of a plan run without
+    ``run()``, which refuses it before the run."""
+
+    code = "bad-options"
+
+    def __init__(self, text: str, unfit: list[dict[str, Any]] | None = None) -> None:
+        self.unfit = unfit or []
+        super().__init__(text)
+
+
+class UnknownLora(SettingRefused):
+    """A name of ``options["loras"]`` that is no LoRA wfpy can read."""
+
+    code = "bad-options"
+
+    def __init__(self, text: str, lora: str = "") -> None:
+        self.lora = lora
+        super().__init__(text)
 
 
 class UnknownModel(Told):
@@ -1306,7 +1399,7 @@ def resolve(spec: Any, options: dict[str, Any]) -> Resolved:
     host = hosts.get(table.host)
     if host is None:
         if table.host != "default":
-            raise ValueError(
+            raise SettingRefused(
                 f"[models.{table.name}] runs on host {table.host!r}, which no [hosts.*] table "
                 "declares"
             )
@@ -1387,20 +1480,22 @@ def resolve_loras(
             if path.is_dir() or (path.is_file() and path.suffix == ".safetensors"):
                 table = connectors.LoraTable(name=name, model=str(path.resolve()))
             elif path.exists():
-                raise ValueError(
-                    f"{asked} the file {name}, which is not a .safetensors "
-                    "file: wfpy reads no other kind of weights"
+                raise UnknownLora(
+                    f"{asked} a file that is not a .safetensors file, and wfpy reads no other "
+                    f"kind of weights: {name}",
+                    name,
                 )
             elif _HUB_ID.fullmatch(name):
                 table = connectors.LoraTable(name=name, model=name)
             else:
                 known = ", ".join(sorted(tables)) or "none"
-                raise ValueError(
+                raise UnknownLora(
                     f"{asked} {name!r}, which is no [loras.*] table of the "
                     + ("run's " if asked == _LORAS_OF_A_RUN else "")
                     + f"connectors files (they declare {known}), no folder or .safetensors "
                     "file on this machine, and no hub id (org/name)"
-                    + _granted_only("loras", name, connectors.lora_grants(source))
+                    + _granted_only("loras", name, connectors.lora_grants(source)),
+                    name,
                 )
         found.append((table, float(weight)))
     return found
@@ -2116,7 +2211,7 @@ def invoke_generation(
         # Refused before the run already: a plan run without `run()` was not.
         unfit = _engines.misfits_of(table, ask)
         if unfit:
-            raise ValueError("\n".join(_engines.lines(unfit)))
+            raise UnfitForItsEngine("\n".join(_engines.lines(unfit)), unfit)
         loras = resolve_loras(options, plan_options.get("source_path"))
         medium, takes = ask.kind, _taken_by(engine, ask.kind)
         fire_count = int(plan_options.get("_wf_fire_count", 0) or 0)
@@ -2414,15 +2509,12 @@ def invoke_generation(
         ours = table is not None and (
             table.runs_on is None or table.runs_on.name == "fake" or bool(listed_files(table))
         )
-        if table is not None and ours and getattr(exc, "code", None) == "not-cached":
-            source = plan_options.get("source_path")
-            lora = getattr(exc, "lora", None)
-            if lora:
-                error = _lora_not_cached(exc, instance, str(lora), resolved.host, source)
-            else:
-                error = _not_cached(exc, instance, table, revision, resolved.host, source)
-            return "", [], error, debug_meta
-        return "", [], _with_context(exc, instance, table, revision, loras, host_name), debug_meta
+        source = plan_options.get("source_path")
+        fetch_to = resolved.host if ours else None
+        error = _with_context(
+            exc, instance, table, revision, loras, host_name, source, fetch_to, name
+        )
+        return "", [], error, debug_meta
     except BaseException:
         # An interrupt raised in this thread (a firing of a control body runs
         # on the scheduler's): the generation was ended as above, and the
@@ -2496,6 +2588,26 @@ def cancelled_by_an_interrupt(error: BaseException) -> bool:
     )
 
 
+def _host_before(text: str, host: str) -> tuple[str, str] | None:
+    """What a message has before its reason of the host it is of: ``host 'x': ``,
+    or ``host 'x' (<its interpreter>): ``, whose path may hold parentheses. The
+    interpreter, in its parentheses after a space, and what comes after."""
+    named = f"host '{host}'"
+    if not text.startswith(named):
+        return None
+    end = len(named)
+    if text.startswith(" (", end):
+        depth = 0
+        for end in range(end + 1, len(text)):
+            depth += {"(": 1, ")": -1}.get(text[end], 0)
+            if depth == 0:
+                break
+        end += 1
+    if not text.startswith(": ", end):
+        return None
+    return text[len(named) : end], text[end + 2 :]
+
+
 def _reason_first(
     text: str,
     instance: str,
@@ -2504,48 +2616,120 @@ def _reason_first(
     loras: list[tuple[LoraTable, float]],
     host: str,
     released: bool,
-) -> str:
-    """What a person reads of a host's error: the agent, the reason, which
-    engine, model and host it was, and what wfpy did about it. The reason is
-    first because a row and a notification of an IDE show the first 65
-    characters or so. The one place these are put in order: what a message
-    has before its reason (the engine's failure, the repository of the model
-    or of a LoRA, the host with its interpreter) is said behind it.
-
-    An IDE reads some of the reasons by their words (a package the host
-    lacks, a model that is not here, a gated one), so they go through whole."""
+) -> FailedGeneration:
+    """A host's error with its reason first (`FailedGeneration.line`): what
+    the message has before its reason (the engine's failure, the repository
+    of the model or of a LoRA, the host with its interpreter) is taken from
+    it here, and said behind it."""
     from wfpy._model_host import _lora_label, _model_label
 
-    model, on, reason = f"the model '{table.name}'", f"the host '{host}'", text.strip()
+    reason, interpreter, model_label = text.strip(), "", ""
+    model = {"name": table.name, "id": _model_id(table), "revision": revision or None}
     its_label = _model_label({"model": _model_id(table), "revision": revision})
     failed = f"the engine '{table.engine}' failed: "
-    its_host = re.compile(rf"host '{re.escape(host)}'( \([^()]*\))?: ")
     while True:
-        said = its_host.match(reason)
-        if said is not None:
-            on += said.group(1) or ""
-            reason = reason[said.end() :]
+        of_host = _host_before(reason, host)
+        if of_host is not None:
+            interpreter += of_host[0]
+            reason = of_host[1]
         elif reason.startswith(f"{its_label}: "):
-            model += f" ({its_label})" if its_label != table.name else ""
+            model_label = its_label if its_label != table.name else ""
             reason = reason[len(its_label) + 2 :]
         elif reason.startswith(failed):
             reason = reason[len(failed) :]
         else:
             break
-    for lora, _ in loras:
+    lora, lora_label = None, ""
+    for each, _ in loras:
         its_label = _lora_label(
-            {"model": _lora_id(lora), "revision": lora.revision, "weightName": lora.weight_name}
+            {"model": _lora_id(each), "revision": each.revision, "weightName": each.weight_name}
         )
         if reason.startswith(f"{its_label}: "):
-            model += f" and the LoRA '{lora.name}' ({its_label})"
+            lora, lora_label = {"name": each.name, "id": _lora_id(each)}, its_label
             reason = reason[len(its_label) + 2 :]
             break
-    which = f"This was the engine '{table.engine}' with {model}, on {on}."
-    if released:
-        which += " The model was unloaded, and loads again at its next use."
-    if "\n" in reason:  # its last line may be a command, or the end of a log
-        return f"{instance}: {reason}\n  {which}"
-    return f"{instance}: {reason}{'' if reason.endswith(('.', '!', '?')) else '.'} {which}"
+    return FailedGeneration(
+        instance=instance,
+        said=reason,
+        engine=table.engine,
+        model=model,
+        host=host,
+        lora=lora,
+        model_label=model_label,
+        lora_label=lora_label,
+        interpreter=interpreter,
+        released=released,
+    )
+
+
+def _words_of(exc: Exception) -> str | InParts:
+    """What an error that no host said says went wrong: wfpy's own sentence,
+    in its parts where it has them, or the type and the text of any other."""
+    if isinstance(exc, UnfitForItsEngine) and exc.unfit:
+        return in_parts(exc.unfit)
+    if isinstance(exc, Told):
+        reason = exc.reason
+        if reason.startswith(("The ", "There ")):  # after the agent's name
+            reason = reason[:1].lower() + reason[1:]
+        asked = {"fix": exc.fix, "command": exc.command, "detail": exc.detail}
+        return in_parts([{"reason": reason, **asked}])
+    if isinstance(exc, SettingRefused):
+        # The file that a setting is in, behind what is wrong with it.
+        folder, file, wrong = str(exc).partition("connectors.toml: ")
+        if file and os.path.isabs(folder) and "\n" not in wrong:
+            wrong += "" if wrong.endswith(".") else "."
+            return f"{wrong} The file is {folder}connectors.toml"
+    if type(exc) in (ValueError, RuntimeError) or isinstance(
+        exc, (InputRefused, SettingRefused, UnfitForItsEngine)
+    ):
+        return str(exc) or type(exc).__name__
+    from wfpy._model_host import _error_words
+
+    return _error_words(exc)
+
+
+def _table_named(name: str, source: Any) -> ModelTable | None:
+    """The table of a model whose firing failed before it was resolved."""
+    from wfpy import connectors
+
+    try:
+        return connectors.load_models(source).get(name)
+    except Exception:  # noqa: BLE001 - a connectors file refused: the failure itself, perhaps
+        return None
+
+
+def failed_firing(
+    exc: Exception,
+    instance: str,
+    name: str,
+    table: ModelTable | None = None,
+    revision: Any = None,
+    host: str = "",
+    source: Any = None,
+) -> Exception:
+    """The failure of a generation agent's firing that no model host said,
+    with the agent in its line and the fields that a host's failure has:
+    wfpy's own refusal (an input, a setting, an option), or a fault. ``name``
+    is the agent's ``model=``, all that is known of its model before its table
+    is found."""
+    table = table or _table_named(name, source)
+    model = {"name": name, "id": name, "revision": revision or None}
+    if table is not None:
+        model.update(name=table.name, id=_model_id(table), revision=revision or table.revision)
+    lora = getattr(exc, "lora", None) if isinstance(exc, UnknownLora) else None
+    failure = FailedGeneration(
+        instance=instance,
+        said=_words_of(exc),
+        engine=table.engine if table is not None else None,
+        model=model,
+        host=host or (table.host if table is not None and table.engine != "http" else None),
+        code=getattr(type(exc), "code", None)
+        if isinstance(exc, (InputRefused, UnknownLora, UnfitForItsEngine))
+        else None,
+        lora={"name": lora, "id": lora} if lora else None,
+        says_which=False,
+    )
+    return saying(exc, failure)
 
 
 def _with_context(
@@ -2555,8 +2739,15 @@ def _with_context(
     revision: Any,
     loras: list[tuple[LoraTable, float]],
     host: str,
+    source: Any = None,
+    fetch_to: Any = None,
+    name: str = "",
 ) -> Exception:
-    """The same error, in the words a person reads (`_reason_first`)."""
+    """The same error, in the words a person reads and in the fields an
+    editor reads: both of one `FailedGeneration`, which the error keeps as
+    ``failure``. ``fetch_to``: the host whose cache a model or a LoRA that is
+    not on this machine goes into, where it is wfpy's to fetch: the ways to
+    have it fetched are said. ``name`` is the agent's ``model=``."""
     from wfpy._model_host_client import (
         ModelHostDied,
         ModelHostError,
@@ -2567,16 +2758,31 @@ def _with_context(
 
     hosts = (ModelHostTimeout, ModelHostDied, ModelHostStartError, ModelHostInterrupted)
     if table is None or not isinstance(exc, (ModelHostError, *hosts)):
-        return exc
-    released = isinstance(exc, ModelHostError) and exc.released
-    said = _reason_first(str(exc), instance, table, revision, loras, host, released)
-    if isinstance(exc, ModelHostError):
-        error: Exception = ModelHostError(
-            exc.code, said, lora=exc.lora, where=exc.where, released=released,
-            engine_code=exc.engine_code,
-        )  # fmt: skip
+        return failed_firing(exc, instance, name, table, revision, host, source)
+    if not isinstance(exc, ModelHostError):
+        failure = _reason_first(str(exc), instance, table, revision, loras, host, False)
+        error: Exception = type(exc)(failure.line())
     else:
-        error = type(exc)(said)
+        failure = _reason_first(str(exc), instance, table, revision, loras, host, exc.released)
+        failure = dataclasses.replace(
+            failure, code=exc.code, engine_code=exc.engine_code, parts=exc.parts
+        )
+        if exc.lora:
+            ids = {lora.name: _lora_id(lora) for lora, _ in loras}
+            lora = {"name": exc.lora, "id": ids.get(exc.lora, exc.lora)}
+            failure = dataclasses.replace(failure, lora=lora)
+        if fetch_to is not None and exc.code == "not-cached":
+            said, more = (
+                _lora_not_cached(exc, exc.lora, fetch_to, source)
+                if exc.lora
+                else _not_cached(exc, table, revision, fetch_to, source)
+            )
+            failure = dataclasses.replace(failure, said=said, parts=more, says_which=False)
+        error = ModelHostError(
+            exc.code, failure.line(), lora=exc.lora, where=exc.where, released=exc.released,
+            engine_code=exc.engine_code, parts=exc.parts,
+        )  # fmt: skip
+    error.failure = failure  # type: ignore[attr-defined]
     error.__cause__ = exc
     return error
 
@@ -3004,76 +3210,88 @@ def _home_path(path: Path) -> str:
         return str(path)
 
 
-def _no_token_sent(exc: Exception, instance: str, what: str, fault: list[str]) -> Exception:
-    """A model or a LoRA whose token this run may send to no one."""
-    from wfpy._model_host_client import ModelHostError
+def _no_token_sent(exc: Exception, what: str, fault: list[str]) -> InParts:
+    """A model or a LoRA whose token this run may send to no one: why, then
+    the settings that let it (`token_fault`)."""
+    from wfpy._model_host import InParts
 
-    said = "\n  ".join([f"{instance}: the {what} is not on this machine: {exc}", *fault])
-    refused = ModelHostError("not-cached", said)
-    refused.__cause__ = exc
-    return refused
+    why, *ways = fault
+    reason = f"the {what} is not on this machine: {exc}\n  {why}"
+    return InParts(("reason", reason), *(("fix", f"\n  {way}") for way in ways))
+
+
+def _ways(pull: str, source: Any, allow: str) -> list[tuple[str, str]]:
+    """The three ways to have a model or a LoRA fetched, a line each: the
+    line aligns them, the field does not."""
+    workflow = _shown_path(str(source)) if source else "<workflow>.py"
+    pieces: list[tuple[str, str]] = []
+    for what, how in (
+        ("Fetch it first:", pull),
+        ("Or let this run download it:", f"wfpy run {workflow} --allow-model-download"),
+        ("Or allow it on this machine:", allow),
+    ):
+        pieces += [("fix", f"\n  {what}"), ("", " " * (30 - len(what))), ("fix", f" {how}")]
+    return pieces
 
 
 def _not_cached(
-    exc: Exception, instance: str, table: ModelTable, revision: Any, host: Any, source: Any
-) -> Exception:
-    """A model this run may not download, with the three ways to allow it."""
+    exc: Exception, table: ModelTable, revision: Any, host: Any, source: Any
+) -> tuple[InParts, dict[str, Any]]:
+    """A model this run may not download, with the three ways to allow it,
+    and beside them ``pull``, the first as ``models needed --json`` gives it,
+    and ``store``, what keeps the model's files."""
     from wfpy import connectors
-    from wfpy._model_host_client import ModelHostError
+    from wfpy._model_host import InParts
+    from wfpy._models_needed import pull_argv
 
-    model_id = _model_id(table)
     listed = bool(listed_files(table))
+    store = {"store": "listed-files" if listed else "hub"}
     fault = token_fault(table, host)
     if fault:
-        return _no_token_sent(exc, instance, f"model '{table.name}'", fault)
+        return _no_token_sent(exc, f"model '{table.name}'", fault), store
     at = f" at {str(revision)[:7]}" if revision else ""
     # The name resolves as the agent's model= does: the table, or the hub id.
-    pull = f"wfpy models pull {table.name}"
-    if revision and not table.revision:
-        pull += f" --revision {revision}"
+    command = shlex.join(pull_argv("", model=table, revision=revision))
     table_name = table.name if _BARE_KEY.fullmatch(table.name) else json.dumps(table.name)
-    workflow = _shown_path(str(source)) if source else "<workflow>.py"
     where = "on this machine" if listed else f"in the Hugging Face cache of host '{host.name}'"
-    message = (
-        f"{instance}: model '{table.name}' ({model_id}{at}) is not {where}, and this run may not "
-        "download it.\n"
-        f"  Fetch it first:                {pull}\n"
-        f"  Or let this run download it:   wfpy run {workflow} --allow-model-download\n"
-        f"  Or allow it on this machine:   download = true in [models.{table_name}] of "
-        f"{_home_path(connectors.user_file())}\n"
-        + (f"  Detail: {exc}." if listed else f"The host looked: {exc}")
-    )
-    error = ModelHostError("not-cached", message)
-    error.__cause__ = exc
-    return error
+    allow = f"download = true in [models.{table_name}] of {_home_path(connectors.user_file())}"
+    said = InParts(
+        ("reason", f"model '{table.name}' ({_model_id(table)}{at}) is not {where}, and this run "
+         "may not download it."),
+        *_ways(command, source, allow),
+        ("", "\n  Detail: " if listed else "\nThe host looked: "),
+        ("detail", str(exc)),
+        ("", "." if listed else ""),
+        command=command,
+    )  # fmt: skip
+    return said, {
+        **store, "pull": pull_argv(str(source or ""), model=table, revision=revision)
+    }  # fmt: skip
 
 
-def _lora_not_cached(exc: Exception, instance: str, name: str, host: Any, source: Any) -> Exception:
-    """A LoRA this run may not download, with the three ways to allow it."""
+def _lora_not_cached(
+    exc: Exception, name: str, host: Any, source: Any
+) -> tuple[InParts, dict[str, Any]]:
+    """A LoRA this run may not download, as `_not_cached` says a model."""
     from wfpy import connectors
-    from wfpy._model_host_client import ModelHostError
+    from wfpy._model_host import InParts
+    from wfpy._models_needed import pull_argv
 
     table = connectors.load_loras(source).get(name)
     fault = token_fault(table, host) if table is not None else []
     if fault:
-        return _no_token_sent(exc, instance, f"LoRA '{name}'", fault)
+        return _no_token_sent(exc, f"LoRA '{name}'", fault), {"store": "hub"}
     key = name if _BARE_KEY.fullmatch(name) else json.dumps(name)
-    on_host = "" if host.name == "default" else f" --host {host.name}"
-    workflow = _shown_path(str(source)) if source else "<workflow>.py"
+    file = _home_path(connectors.user_file())
     allow = (
-        f"download = true in [loras.{key}] of {_home_path(connectors.user_file())}"
+        f"download = true in [loras.{key}] of {file}"
         if table is not None
-        else f"a [loras.{key}] table with download = true in {_home_path(connectors.user_file())}"
+        else f"a [loras.{key}] table with download = true in {file}"
     )
-    message = (
-        f"{instance}: {exc}\n"
-        f"  Fetch it first:                wfpy models pull --lora {name}{on_host}\n"
-        f"  Or let this run download it:   wfpy run {workflow} --allow-model-download\n"
-        f"  Or allow it on this machine:   {allow}"
-    )
-    error = ModelHostError("not-cached", message, lora=name)
-    error.__cause__ = exc
-    return error
+    command = shlex.join(pull_argv("", lora=name, host=host.name))
+    said = InParts(("reason", str(exc)), *_ways(command, source, allow), command=command)
+    pull = pull_argv(str(source or ""), lora=name, host=host.name)
+    return said, {"store": "hub", "pull": pull}
 
 
 def nothing_to_pull(table: ModelTable) -> str | None:

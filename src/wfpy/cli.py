@@ -29,7 +29,7 @@ import threading
 import time
 import traceback
 from pathlib import Path
-from typing import Any, Callable, Iterator, NoReturn
+from typing import Any, Callable, Iterator, NoReturn, TypeAlias
 
 from wfpy._agent_text import in_one_line
 from wfpy._source_bytes import lenient_text
@@ -1610,8 +1610,8 @@ class _PullJson:
         fields["bytesKept"] = kept[0] if kept is not None else None
         self.line("end", outcome="stopped", **fields)
 
-    def failed(self, code: str, message: str) -> None:
-        self.line("end", outcome="failed", code=code, message=message)
+    def failed(self, code: str, message: str, facts: dict[str, Any]) -> None:
+        self.line("end", outcome="failed", code=code, message=message, **facts)
 
 
 def _models_hub(args: argparse.Namespace) -> None:
@@ -1677,6 +1677,8 @@ def _models_pull(args: argparse.Namespace) -> None:
 
 #: What a pull that fails raises.
 _PULL_FAILS = (ValueError, RuntimeError, TimeoutError)
+#: How a pull failed: its code, its message and the facts beside them.
+_Failure: TypeAlias = "tuple[str, str, dict[str, Any]]"
 
 
 class _Pull:
@@ -1696,10 +1698,10 @@ class _Pull:
         #: The cache and model a download names: what its stop kept is read
         #: there. Empty until one begins.
         self.where: dict[str, Any] = {}
-        #: How the pull ended: the host's reply, or the failure's code and
-        #: message; neither until it has.
+        #: How the pull ended: the host's reply, or the failure's code, message
+        #: and facts; neither until it has.
         self.reply: dict[str, Any] | None = None
-        self.failure: tuple[str, str] | None = None
+        self.failure: _Failure | None = None
         self._error_said = False
 
     @property
@@ -1724,7 +1726,7 @@ class _Pull:
         except Exception as exc:
             # A fault of wfpy's own: its traceback is for stderr, and the
             # lines have their ``end`` all the same.
-            self.failure = "failed", f"{type(exc).__name__}: {exc}"
+            self.failure = "failed", f"{type(exc).__name__}: {exc}", {}
             if lines is not None:
                 lines.over = True
                 self.out.leave(self._last_line, last=True)(_LAST_WRITE_S)
@@ -1897,8 +1899,12 @@ def _nothing() -> None:
     """What waits for the lines a `LineWriter` has."""
 
 
-def _failure(exc: BaseException) -> tuple[str, str]:
-    return str(getattr(exc, "code", None) or "refused"), str(exc)
+def _failure(exc: BaseException) -> _Failure:
+    # What an editor opens for the person: a gated model's page, or the
+    # address of a file a server keeps back (`_failure_fields`).
+    parts = getattr(exc, "parts", {})
+    facts = {name: parts[name] for name in ("page", "address", "file") if name in parts}
+    return str(getattr(exc, "code", None) or "refused"), str(exc), facts
 
 
 def _failed_under(stop: BaseException) -> BaseException | None:
@@ -1917,11 +1923,12 @@ def _failed_under(stop: BaseException) -> BaseException | None:
     return None
 
 
-#: ``wfpy models pull NAME --host H`` of a model: the code and the message.
-_HOST_WITH_A_MODEL = (
+#: ``wfpy models pull NAME --host H`` of a model.
+_HOST_WITH_A_MODEL: _Failure = (
     "refused",
     "--host goes with a LoRA: a model is pulled into the cache of the "
     "host its [models.*] table names",
+    {},
 )
 
 

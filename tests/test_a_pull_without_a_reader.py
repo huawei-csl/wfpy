@@ -938,7 +938,9 @@ def ended(frame, event, arg):
 def _pulled(*given, **how):
     os.write(2, b"ended ")
     if ends == "failed":
-        raise ValueError("vega: no such model")
+        failed = ValueError("vega: a gated model")
+        failed.parts = {"page": "https://hub/vega"}
+        raise failed
     return {"downloaded": True, "path": "there", "files": 1, "bytes": 1}
 
 def swept(args, command=cli.cmd_models):
@@ -995,6 +997,8 @@ def test_a_ctrl_c_at_any_point_of_a_pull_ends_it_with_its_one_last_line(
         outcomes.append(end.get("outcome"))
         assert code == -signal.SIGINT and "Traceback" not in err, (at, code, out, err)
         assert outcomes[-1] == (ends if "ended " in err else "stopped"), (at, out, err)
+        # A failure's facts beside its message, whoever says it.
+        assert (end.get("page") == "https://hub/vega") is (outcomes[-1] == "failed"), end
     assert set(outcomes) == {"stopped", ends}
 
 

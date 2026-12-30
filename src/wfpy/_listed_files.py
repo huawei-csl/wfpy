@@ -143,12 +143,15 @@ Progress = Callable[[dict[str, Any]], None]
 
 class Refused(Exception):
     """What could not be done, in words for a person. ``code`` is one of the
-    host's ``ERROR_CODES``, so that the host says it as it is."""
+    host's ``ERROR_CODES``, so that the host says it as it is. ``facts`` are
+    what an editor reads beside the words: of a file a server did not give,
+    its name (``file``) and the address the engine lists (``address``)."""
 
-    def __init__(self, code: str, message: str) -> None:
+    def __init__(self, code: str, message: str, **facts: str) -> None:
         super().__init__(message)
         self.code = code
         self.message = message
+        self.facts = facts
 
 
 class Cancelled(Exception):
@@ -1606,6 +1609,8 @@ def _sent_instead(
             f"{at.hostname} sent a web page in place of {file.name!r}. It may want you to sign in "
             f"or to accept a licence first.{keeps} Open this address in a browser to see what it "
             f"asks, then download the model again: {file.url}",
+            address=file.url,
+            file=file.name,
         )
     return _not_the_listed(file, what, keeps)
 
@@ -1648,7 +1653,7 @@ def _refusal(
                 "signed in. Then put a token of that account in an environment variable, and name "
                 'the variable in the model\'s table: token_env = "...".'
             )
-        return Refused("no-access", why)
+        return Refused("no-access", why, address=file.url, file=file.name)
     if status in (404, 410):
         return Refused(
             "download-failed",
