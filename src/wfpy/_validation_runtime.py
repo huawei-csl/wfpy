@@ -16,6 +16,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from wfpy._project_imports import from_source
 from wfpy._stdio_runtime import say
 from wfpy.types import PortDescriptor
 
@@ -813,9 +814,11 @@ def _execute_module_validator(
 
     if module_obj is None:
         try:
-            module_spec = importlib.util.spec_from_file_location(
-                f"__wfpy_validator_{validator_id}__",
-                spec.module,
+            module_spec = from_source(
+                importlib.util.spec_from_file_location(
+                    f"__wfpy_validator_{validator_id}__",
+                    spec.module,
+                )
             )
             if module_spec is None or module_spec.loader is None:
                 return ValidationResult(

@@ -1016,13 +1016,13 @@ def test_a_killed_process_the_disk_holds_is_said_once_and_not_waited_for_twice(
         (tmp_path / path / "stat").write_text(f"1 (python) {state} 1 {proc.pid} 0")
     (tmp_path / "self" / "fd").mkdir(parents=True)
     monkeypatch.setattr(_model_host_client, "_PROC", tmp_path)
-    monkeypatch.setattr(_model_host_client, "GROUP_GONE_WAIT_S", 0.5)
+    monkeypatch.setattr(_model_host_client, "GROUP_END_S", 1.0)
     there: set[int] = set()
     try:
         _model_host_client._end_group(proc.pid, "gpu", [], there)
         assert there == {held}
         assert f"model host 'gpu': its process {held} is ended, but the disk" in caplog.text
-        monkeypatch.setattr(_model_host_client, "GROUP_GONE_WAIT_S", 60.0)
+        monkeypatch.setattr(_model_host_client, "GROUP_END_S", 60.0)
         began = time.monotonic()
         _model_host_client._end_group(proc.pid, "gpu", [], there)
         assert time.monotonic() - began < 30 and len(caplog.records) == 1, caplog.text

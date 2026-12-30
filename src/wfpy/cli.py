@@ -32,6 +32,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterator, NoReturn, TypeAlias
 
 from wfpy._agent_text import in_one_line
+from wfpy._project_imports import from_source, import_from_source
 from wfpy._source_bytes import lenient_text
 from wfpy._stdio_runtime import (
     _POLL_S,
@@ -224,7 +225,11 @@ def _load_module(filepath: str) -> Any:
     for the check of dynamic workflow names only, and a file wfpy's reading
     of source cannot read is checked from its bytes read as UTF-8
     (`_source_bytes.lenient_text`) and imported all the same. When Python
-    refuses it too, `SourceNotImported` carries Python's error."""
+    refuses it too, `SourceNotImported` carries Python's error.
+
+    The file, and whatever is imported from the folders put on ``sys.path``
+    for it, is read from its source, never from a compiled copy
+    (`_project_imports`)."""
     path = Path(filepath).resolve()
     if not path.exists():
         print(f"Error: file not found: {filepath}", file=sys.stderr)
@@ -241,6 +246,7 @@ def _load_module(filepath: str) -> Any:
 
     search_paths = _module_search_paths(path)
     _evict_conflicting_search_path_packages(search_paths)
+    import_from_source(search_paths)
     importlib.invalidate_caches()
 
     for search_path in reversed(search_paths):
@@ -249,7 +255,7 @@ def _load_module(filepath: str) -> Any:
             sys.path.insert(0, search_path_str)
 
     module_name, package_name = _resolve_module_name_and_package(path)
-    spec = importlib.util.spec_from_file_location(module_name, str(path))
+    spec = from_source(importlib.util.spec_from_file_location(module_name, str(path)))
     if spec is None or spec.loader is None:
         print(f"Error: cannot load module from: {filepath}", file=sys.stderr)
         sys.exit(1)

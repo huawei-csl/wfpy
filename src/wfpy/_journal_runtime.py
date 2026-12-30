@@ -543,6 +543,11 @@ def entries_at_step(
             "that did not keep a journal"
         )
     held = journalled_steps(steps, entries)
+    if not steps:
+        raise ValueError(
+            f"{run_dir} has no step {step}: no firing of it completed a step; it can be run "
+            "again from its start, at step 0"
+        )
     if step > held:
         if held == 0:
             raise ValueError(
@@ -593,7 +598,11 @@ def _steps_of(run_dir: Path) -> list[dict[str, Any]]:
     """The trace's steps."""
     trace_path = run_dir / "run.wf-queues.json"
     if not trace_path.is_file():
-        raise FileNotFoundError(f"no run.wf-queues.json in {run_dir}: the run kept no queue trace")
+        raise FileNotFoundError(
+            f"no run.wf-queues.json in {run_dir}, which says the run's steps: the run ended "
+            "before it wrote the file, or an earlier wfpy made it and it completed no step. "
+            "It can be run again from its start, at step 0"
+        )
     steps = json.loads(trace_path.read_text(encoding="utf-8")).get("steps") or []
     return list(steps)
 
