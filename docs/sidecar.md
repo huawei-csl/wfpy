@@ -322,8 +322,10 @@ The codes of a graph's warnings: `port_without_direction`, `second_producer`,
 `type_not_read`, `end_not_read`, `action_key`, and, for a class whose `action`
 wfpy infers, `inferred_action_without_output` (what it returns goes nowhere) and
 `inferred_action_reads_less` (it has fewer parameters than the class has inputs,
-so it never reads some of them). The codes of its errors: `syntax_error`,
-`port_name_shared`, `node_not_port`, `not_a_port`.
+so it never reads some of them), and `no_source` (an `if_` or a `loop` that
+nothing feeds). The codes of its errors: `syntax_error`, `port_name_shared`,
+`node_not_port`, `not_a_port`, `not_iterable`, `two_sources` (a warning where
+the value written may be `None`).
 
 A nested workflow's node says the `*args` and `**kwargs` its body ran with in
 `meta.variadicParameters` (`name`, `variadic`: `positional` or `keyword`,
