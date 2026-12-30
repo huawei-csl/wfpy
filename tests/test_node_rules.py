@@ -18,6 +18,7 @@ import json
 import os
 import subprocess
 import sys
+import textwrap
 import typing
 import warnings
 from pathlib import Path
@@ -1542,6 +1543,47 @@ def test_a_name_is_quoted_as_a_workflow_is_mostly_written() -> None:
         assert quoted(text)[0] == quoted(text)[-1] == '"'
         assert ast.literal_eval(quoted(text)) == text and quoted(text).isprintable()
     assert quoted(3) == "3"
+
+
+@pytest.mark.parametrize(
+    "body, nothing",
+    [
+        ("self.x = 1", True),
+        ("if x:\n    return None", True),
+        ("return", True),
+        ("if x:\n    raise ValueError(x)\nself.x = 1", True),
+        ("def inner():\n    return 1\nself.x = inner", True),
+        ("return x", False),
+        ("if x:\n    return None\nreturn x", False),
+        ("yield x", False),  # it returns the generator
+        ("raise NotImplementedError", False),
+        ("with x:\n    raise ValueError(x)", False),
+        ("sys.exit(1)", False),
+        ("if x:\n    raise ValueError(x)\nelse:\n    os.abort()", False),
+        ("while True:\n    x()", False),  # not read
+        ("try:\n    x()\nfinally:\n    y()", False),
+    ],
+)
+def test_a_body_that_returns_nothing_is_read_from_its_source(body: str, nothing: bool) -> None:
+    (action,) = ast.parse("def go(self, x):\n" + textwrap.indent(body, "    ")).body
+    assert _node_rules.returns_no_value(action) is nothing
+
+
+def test_an_action_that_returns_nothing_is_refused_where_its_class_is_made() -> None:
+    """Before a workflow has a node of it: what the action does is written."""
+    with pytest.raises(NodeRuleBroken) as caught:
+
+        @task
+        class N:
+            class Ports:
+                Out = Port[int](direction="out")
+
+            @action(consumes={}, produces={"Out": 1})
+            @guard(lambda self: True)
+            def go(self):
+                self.done = True
+
+    assert str(caught.value).startswith('N.go returns nothing for its port "Out". See line ')
 
 
 def test_no_return_type_is_none_or_says_none() -> None:

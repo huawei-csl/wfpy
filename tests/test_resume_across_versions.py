@@ -290,3 +290,57 @@ def test_what_an_earlier_run_left_out_is_said_at_its_resume(
         "and what waits for those values gets none. A run refuses that now: mend the node, and "
         "run that run again from its start (--at-step=0) to have them."
     ]
+
+
+@task
+class Route:
+    class Ports:
+        In = Port[int](direction="in")
+        Low = Port[int](direction="out")
+        High = Port[int](direction="out")
+
+    @action(consumes={"In": 1}, produces={"Low": 1})
+    @guard(lambda self, n: n < 5)
+    def low(self, n: int) -> int:
+        return n
+
+    @action(consumes={"In": 1}, produces={"High": 1})
+    @guard(lambda self, n: n >= 5)
+    def high(self, n: int) -> int:
+        return n
+
+
+@workflow(inputs={"In": int}, outputs={"Out": int, "High": int})
+def routes() -> None:
+    r, g = Route(), Gate()
+    connect("In", r.In)
+    connect(r.Low, g.In)
+    connect(g.Out, "Out")
+    connect(r.High, "High")
+
+
+@pytest.mark.parametrize("flow_of", [routes, splits], ids=["another action", "a run of this wfpy"])
+def test_a_firing_that_left_nothing_out_is_not_said_to(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    flow_of: Any,
+) -> None:
+    """One that sent on the port of the action it was, where another action of
+    the node reads the same and sends elsewhere; and each firing of a run that
+    says in its header that they all sent."""
+    monkeypatch.setattr(_Broken, "on", True)
+    with pytest.raises(ValueError, match="gate is broken"):
+        run(flow_of, {"In": 2}, out_dir=tmp_path, run_id="old")
+    journal = tmp_path / "old" / "run.wf-journal.jsonl"
+    header, *entries = [json.loads(line) for line in journal.read_text().splitlines()]
+    if flow_of is routes:
+        del header["header"]["sendsOnEveryPort"]
+    else:
+        for entry in entries:
+            entry["produced"] = []
+    journal.write_text("".join(json.dumps(line) + "\n" for line in [header, *entries]))
+    monkeypatch.setattr(_Broken, "on", False)
+    result = run(flow_of, resume_from=tmp_path / "old", out_dir=tmp_path / "new")
+    assert result["Out"] == [2]
+    assert "sent nothing" not in capsys.readouterr().err
