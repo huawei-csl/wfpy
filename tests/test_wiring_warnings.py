@@ -5,9 +5,7 @@ connected first, and the other's tokens are never read. wfpy warns when the
 graph is built, at the second `connect()`, and the sidecar's graph puts the
 same text on the node.
 
-An action with one output port that returns a dict with no key of that port:
-wfpy reads the dict as a port map, so nothing is emitted. The run prints one
-line, the first time each action of a node does it.
+Two ports joined twice are one connection, said the same two ways.
 
 Neither changes what runs; both were silent before.
 """
@@ -197,93 +195,6 @@ def test_a_node_whose_class_is_not_read_is_not_said_to_be_wrong(tmp_path: Path) 
     # It says only that its type is not read (`type_not_read`).
     said = (nodes["t"].get("metadata") or {}).get("diagnostics") or []
     assert [d["code"] for d in said] == ["type_not_read"]
-
-
-# --- a dict with no key of the only output port ----------------------------
-
-
-@task
-class Prepare:
-    class Ports:
-        Kernel = Port[str](direction="in")
-        Job = Port[object](direction="out")
-
-    @action(consumes={"Kernel": 1}, produces={"Job": 1})
-    def prepare(self, kernel: str) -> Any:
-        return {"kernel": kernel, "name": "x"}
-
-
-@task
-class Keyed:
-    class Ports:
-        Kernel = Port[str](direction="in")
-        Job = Port[object](direction="out")
-
-    @action(consumes={"Kernel": 1}, produces={"Job": 1})
-    def prepare(self, kernel: str) -> Any:
-        return {"Job": None} if kernel == "none" else None
-
-
-@task
-class Quiet:
-    class Ports:
-        Kernel = Port[str](direction="in")
-
-    @action(consumes={"Kernel": 1}, produces={})
-    def note(self, kernel: str) -> Any:
-        return {"kernel": kernel}
-
-
-def _said(out: str) -> list[str]:
-    return [line for line in out.splitlines() if "no key" in line]
-
-
-def test_said_once_for_each_node_and_action_in_a_run(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    @workflow(inputs={"K": str}, outputs={})
-    def inner() -> None:
-        p = Prepare()
-        connect("K", p.Kernel)
-
-    @workflow(inputs={"K": str, "L": str}, outputs={})
-    def flow() -> None:
-        p, q, c = Prepare(), Prepare(), inner()
-        connect("K", p.Kernel)
-        connect("L", q.Kernel)
-        connect("K", c.K)
-
-    from wfpy.runner import _build_workflow_graph, build_plan, execute_plan
-
-    plan = build_plan(_build_workflow_graph(flow._wfpy_workflow), flow._wfpy_workflow)
-    for kernels in (["k1", "k2"], ["k3"]):
-        for kernel in kernels:
-            execute_plan(plan, out_dir=tmp_path, inputs={"K": kernel, "L": kernel})
-    said = _said(capsys.readouterr().out)
-    assert sorted(line.split(" returned")[0] for line in said) == [
-        "[wfpy][task] c/p.prepare",
-        "[wfpy][task] p.prepare",
-        "[wfpy][task] q.prepare",
-    ]
-
-    # Another run says it again.
-    run(flow, {"K": "k", "L": "l"}, out_dir=tmp_path / "again")
-    assert len(_said(capsys.readouterr().out)) == 3
-
-
-def test_not_said_of_none_of_a_keyed_dict_or_of_an_action_with_no_output(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    @workflow(inputs={"K": str}, outputs={"Out": object})
-    def flow() -> None:
-        keyed, quiet = Keyed(), Quiet()
-        connect("K", keyed.Kernel)
-        connect("K", quiet.Kernel)
-        connect(keyed.Job, "Out")
-
-    for kernel in ("none", "other"):
-        assert run(flow, {"K": kernel}, out_dir=tmp_path / kernel) == {"Out": None}
-    assert _said(capsys.readouterr().out) == []
 
 
 # --- two ports joined twice -------------------------------------------------

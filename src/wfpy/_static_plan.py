@@ -26,6 +26,7 @@ from typing import Any, cast
 
 from wfpy._drawable_source import drawable_source, fault_owner, owner_of
 from wfpy._graph_export import export_graph_json, name_ports, names_on_both_sides, port_id
+from wfpy._node_rules import NodeRuleBroken
 from wfpy._project_index import ProjectIndex, _decorator_name, declared_as, declared_ports
 from wfpy._source_bytes import SourceError
 from wfpy._source_bytes import source_text as read_source_text
@@ -55,7 +56,11 @@ _NODE_CODES = (
     "node_not_port",
     "port_name_shared",
     "action_key",
+    "node_rule",
 )
+#: Those of them that are a refusal of wfpy's, in the words a run says: no
+#: fault of the file's text.
+_REFUSED = frozenset({"port_name_shared", "action_key", "node_rule", "node_not_port", "not_a_port"})
 
 
 class _Shown:
@@ -745,9 +750,7 @@ def _document(
         if isinstance(flags, dict) and flags.get("isErrored"):
             meta["isErrored"] = True
             fault = str(flags.get("errorMessage", ""))
-            refused = any(
-                d["code"] == "port_name_shared" and d.get("message") == fault for d in said
-            )
+            refused = any(d["code"] in _REFUSED and d.get("message") == fault for d in said)
             meta["errorMessage"] = fault if refused else f"SyntaxError: {fault}"
         drawn["meta"] = meta
     return document, doc_ids
@@ -822,9 +825,10 @@ def _add_errors_elsewhere(errors: list[dict[str, Any]], payload: dict[str, Any])
             continue
         place = (_resolved(str(location.get("file", ""))), location.get("line"))
         message = str(error.get("message", ""))
-        refused = error.get("code") in ("port_name_shared", "node_not_port", "not_a_port")
-        # What importing the file raised may be this refusal, at the class.
-        if place in seen or (refused and any(message in str(e["message"]) for e in errors)):
+        refused = error.get("code") in _REFUSED
+        # What importing the file raised may be this refusal, at the class;
+        # another refusal of the same class is another error.
+        if any(message in str(e["message"]) for e in errors) if refused else place in seen:
             continue
         seen.add(place)
         errors.append(
@@ -903,7 +907,9 @@ def _errors(
     file, line, column = _raised_at(exc, file_path)
     return [
         {
-            "message": f"{type(exc).__name__}: {exc}",
+            "message": exc.said
+            if isinstance(exc, NodeRuleBroken)
+            else f"{type(exc).__name__}: {exc}",
             "file": file,
             "line": line,
             "column": column,
@@ -916,6 +922,8 @@ def _raised_at(exc: BaseException, file_path: str) -> tuple[str, int | None, int
     other is at the last line of `file_path` it went through."""
     if isinstance(exc, SyntaxError) and exc.lineno:
         return exc.filename or file_path, exc.lineno, exc.offset or None
+    if isinstance(exc, NodeRuleBroken) and exc.at is not None:
+        return exc.at[0], exc.at[1], None
     here = str(Path(file_path).resolve())
     line: int | None = None
     for frame in traceback.extract_tb(exc.__traceback__):

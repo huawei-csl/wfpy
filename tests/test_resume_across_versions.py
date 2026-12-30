@@ -18,7 +18,7 @@ from typing import Any
 import pytest
 
 import wfpy
-from wfpy import Port, action, connect, run, task, workflow
+from wfpy import Port, action, connect, guard, run, task, workflow
 from wfpy._checkpoint_runtime import GRAPH_SCHEME, graph_fingerprint
 from wfpy.runner import _build_workflow_graph, build_plan
 
@@ -34,10 +34,9 @@ class Count:
     class Ports:
         Out = Port[int](direction="out")
 
+    @guard(lambda self: not self._sent)
     @action(consumes={}, produces={"Out": 1})
-    def go(self) -> int | None:
-        if self._sent:
-            return None
+    def go(self) -> int:
         self._sent = True
         return 2
 

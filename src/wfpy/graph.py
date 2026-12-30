@@ -11,7 +11,7 @@ import weakref
 from wfpy import _graph_context
 from wfpy._node_names import BodyNames, frame_position, numbered_on
 from wfpy.core import TaskMeta, WorkflowDef
-from wfpy._action_keys import check_node
+from wfpy._node_rules import NodeRuleBroken, check_node
 from wfpy.types import PortInstance
 
 __all__ = [
@@ -323,6 +323,9 @@ class WorkflowGraph:
         # that joined them first (`add_connection`): said once the builder
         # has returned (`warn_wiring_mistakes`), and never a second edge.
         self.duplicate_connections: list[tuple[Connection, Connection]] = []
+        # A drawing's: each node whose class a run refuses, kept with what is
+        # wrong with it. None for a graph that is to run, which raises it.
+        self.refused: list[tuple[Any, NodeRuleBroken]] | None = None
         self.scopes: dict[str, ScopeRecord] = {}
         self.control_nodes: dict[str, ControlNodeRecord] = {}
         self._creation_order: list[tuple[str, str]] = []
@@ -510,9 +513,9 @@ class WorkflowGraph:
     def register_actor(self, instance: Any, explicit_name: str = "") -> str:
         """Register an actor instance and return its assigned name. A node
         belongs to one graph, the one it is registered in first: the graph
-        being built when it was made (`_GraphOwner`). Warned of is one whose
-        class has an action with a key that names no port of it
-        (`_action_keys.check_node`)."""
+        being built when it was made (`_GraphOwner`). One whose class no run
+        could follow is refused (`_node_rules.check_node`), or, in a drawing,
+        kept with what is wrong with it (``refused``)."""
         owner = _owner_of(instance)
         if owner is not None and owner.graph() is not self:
             raise TypeError(_foreign_node_message(instance, owner, self, None, None))
@@ -572,7 +575,12 @@ class WorkflowGraph:
             self.actors[name].made_at = self._body_position()
         self._creation_order.append(("actor", name))
         if meta is not None:
-            check_node(meta)
+            try:
+                check_node(meta)
+            except NodeRuleBroken as exc:
+                if self.refused is None:
+                    raise
+                self.refused.append((instance, exc))
         return name
 
     def rename_actor_instance(self, instance: Any, new_name: str) -> None:

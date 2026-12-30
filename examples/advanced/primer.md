@@ -42,13 +42,17 @@ def flow():
     connect(add.Sum, "Total")      # a string names an output of the workflow
 ```
 
-Rules. The first two give a wrong result with no error when broken:
+Rules. The first gives a wrong result with no error when broken; the next three stop the run:
 
 - An input port takes exactly ONE edge; a second one is ignored. To join N values, give
   the joining node N input ports and consume them all in one action.
-- A dict returned from an action is read as `{port name: value}`; a dict without that
-  name emits nothing. To send a dict as the token of the port `Out`, return
-  `{"Out": the_dict}`.
+- An action returns a value for every port of its `produces`, at every firing, and never
+  `None`. When there may be nothing to send, add `@guard(lambda self, x: ...)` under
+  `@action`, which returns `True` when the action is to fire, or write one action for each
+  outcome.
+- A dict returned from an action is read as `{port name: value}`. To send a dict as the
+  token of the port `Out`, return `{"Out": the_dict}`.
+- A value is of the type its port declares. `Port[object]` takes anything.
 - Always state `direction="in"` or `direction="out"` on a port.
 - An output port may feed several input ports. They receive the same object, so do not
   change a token in place: build a new value.

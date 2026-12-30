@@ -304,20 +304,35 @@ tell them apart, and wfpy refuses the class where it is made. The graph is
 `port_name_shared`, in its `errors` and on each node of the class. Each of the
 two is still drawn, with an id and the edges of its own.
 
-An action of a node may name a port its class does not have. With such a key in
-`consumes` the action can never fire; with one in `produces` its value goes
-nowhere. A run warns of either and goes on, and the node says the run's words as
-a warning, code `action_key`, at the action. The graph is not `partial` for it.
-Only a node is held to this: a class with `@task` may name ports that its
-subclasses declare. The graph says nothing of a class the source does not wholly
-tell: one with a decorator that is not wfpy's, with a metaclass, with several
-bases or one from another package, or one that another line changes; and nothing
-of an action whose keys are written by a name.
+A node is held to what its class declares, and the graph says each rule it breaks
+as an error, in the words a run refuses the workflow with, at the action or the
+class, in its `errors` and on each node of the class. The graph is `partial` then,
+and the node is still drawn, with its edges. Two codes:
+
+- `action_key`: a key of `consumes` or `produces` that names no port of the class,
+  or one of the other side;
+- `node_rule`: an action that returns a value and sends on no port, a count of
+  `consumes` below 1 or of `produces` that is not 1, a schedule whose `initial` no
+  transition starts from, a `@viewer` with an output port, a task with ports and no
+  action, a port of an agent that takes a class of the project's own, which no
+  reply can be.
+
+Only a node is held to a rule its subclasses may meet: a class with `@task` may
+name ports that its subclasses declare, or leave its action to them. The graph says
+nothing of a class the source does not wholly tell: one with a decorator that is
+not wfpy's, with a metaclass, with several bases or one from another package, or
+one that another line changes; and nothing of an action whose keys are written by a
+name. What only a firing can tell (a value of the wrong type, a port left without
+one, what a guard answers) is the run's to say.
+
+A class whose one method named `action` says no return type sends nothing: the node
+says it as a warning, code `inferred_action_without_output`.
 
 The codes of a graph's warnings: `port_without_direction`, `second_producer`,
 `duplicate_connection`, `name_withheld`, `block_not_read`, `type_not_read`,
-`end_not_read`, `action_key`. The codes of its errors: `syntax_error`,
-`port_name_shared`, `node_not_port`, `not_a_port`.
+`end_not_read`, `inferred_action_without_output`. The codes of its errors:
+`syntax_error`, `port_name_shared`, `node_not_port`, `not_a_port`, `action_key`,
+`node_rule`.
 
 A nested workflow's node says the `*args` and `**kwargs` its body ran with in
 `meta.variadicParameters` (`name`, `variadic`: `positional` or `keyword`,
@@ -427,9 +442,9 @@ sends:
   reply then has a warning of code `port_without_direction`, with the
   declaration's `file` and `line` and what to write there. Given by an id or an
   expression it is held to the side its name gives;
-- a port that an action of its class uses against its direction (`consumes` of
-  an output, `produces` of an input), or may, where the source does not say; and
-  a port of a nested workflow that its body joins so;
+- an output port of a class with an action that says no `consumes`, which takes
+  from whatever is connected; a port of a class the source does not wholly tell;
+  and a port of a nested workflow that its body joins so;
 - a port of the workflow itself, given as a port or as a string in an
   expression (`"R"`). A run then makes a port of the other side with that name.
   The reply has a warning of code `port_of_the_other_side`, with the workflow's

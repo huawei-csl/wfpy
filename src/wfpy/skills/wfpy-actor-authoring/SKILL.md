@@ -1,12 +1,14 @@
 ---
 name: wfpy-actor-authoring
-description: "Write one wfpy node correctly - a @task, @tool, @source or @viewer, its fields, ports and actions, and the Schedule and Priority that say which action fires. Covers the rules that fail silently: a method named action with no return annotation emits nothing, a returned dict is a port map, a field with a default is state not a parameter, File ports need ext=, a @source emits a File object, an action left out of a schedule never fires. Use when adding or fixing a single actor, or when a task has several actions. Triggers: write a task, add an actor, @task, @tool, @source, @viewer, Port, action, guard, schedule, priority, action selection, state machine, produces, consumes, actor state, constructor parameter."
+description: "Write one wfpy node correctly - a @task, @tool, @source or @viewer, its fields, ports and actions, and the Schedule and Priority that say which action fires. Covers what a run refuses and what fails silently: a firing sends a value on every port it produces, a returned dict is a port map, a value is of its port's type, a guard returns True or False and changes nothing, a field with a default is state not a parameter, File ports need ext=, a @source emits a File object, an action left out of a schedule never fires. Use when adding or fixing a single actor, or when a task has several actions. Triggers: write a task, add an actor, @task, @tool, @source, @viewer, Port, action, guard, schedule, priority, action selection, state machine, produces, consumes, actor state, constructor parameter."
 ---
 
 # Writing one wfpy actor
 
-Most rules here are silent failures, not exceptions. The evidence is given so you can
-check it rather than trust it.
+A rule a node breaks is an error that stops the run: at its class, as the workflow is
+built, or at the firing. The message names the node, what is wrong and what to write. What
+still fails without a word is said to be so below, with the evidence, so that you can check
+it rather than trust it.
 
 ## Fields: a default decides what the field *is*
 
@@ -28,18 +30,28 @@ State is per instance: each instance starts from its own deep copy of the defaul
 attribute would be. What the default cannot do is differ between two nodes; that takes a
 parameter.
 
+A parameter keeps the value the node is made with: an action that writes one
+(`self.run_mode = "hw"`) fails the run (`prepare.run changed self.run_mode, a parameter of
+the node. ...`). Keep what changes in state. Not caught: a change inside the value
+(`self.paths.append(...)` on a list given as a parameter).
+
 ## Actions: a returned dict is a port map
 
-With a **single** declared output port, wfpy does `result.get(port_name)` on a returned
-dict. So this emits **nothing at all**, with no error, and the run reaches quiescence
-early. The run prints one line the first time each action of a node does it
-(`[wfpy][task] prepare.prepare returned a dict with no key 'Job', its only output port, so
-it emitted nothing (the dict's keys: 'kernel', 'name'). ...`), and nothing more:
+**An action sends one value on every port of its `produces`, at every firing.** A dict it
+returns is read as `{port: value}`, with one output port as with several. So a dict with no
+key for a port, or with a key that is no port the action sends on, fails the firing and
+stops the run:
 
 ```python
 @action(consumes={"Kernel": 1}, produces={"Job": 1})
 def prepare(self, kernel: str) -> dict:
-    return {"kernel": kernel, "name": "x"}      # WRONG: no "Job" key -> emits nothing
+    return {"kernel": kernel, "name": "x"}      # WRONG: no "Job" key
+```
+
+```
+Error: prepare.prepare returned no value for its port 'Job': a dict is read as a map from
+port to value, and its keys are 'kernel' and 'name'. To send the dict itself, return
+{'Job': value} (/path/flow.py:12).
 ```
 
 Three correct shapes:
@@ -51,24 +63,25 @@ return str(path)                                # a plain value, for a scalar po
 ```
 
 A port whose token *is* a dict (`Port[dict]`, `Port[Map]`) gets it only through the port
-map: `return {"Out": {"name": "x"}}`. Returned bare, the dict is read as a port map with no
-key `Out`, and the line says `To send a dict through 'Out', return {'Out': value}.`
+map: `return {"Out": {"name": "x"}}`.
 
-With **several** output ports a dict *is* the port map, and every declared port must get a
-key on every firing. A firing that fills only some of its ports leaves the consumers of the
-others waiting forever. If a port's value is sometimes unavailable, emit a fallback (a stub
-file, or a note) rather than skipping it. Two more shapes are accepted with several ports,
-and neither says which port gets what: a tuple or a list is handed out by position, in the
-order `produces` names the ports, and any other value is sent to **every** port. Return
-the dict.
+With **several** output ports, return the dict. Two more shapes are accepted, and neither
+says which port gets what: a tuple or a list is handed out by position, in the order
+`produces` names the ports, and must have a value for each; any other value is sent to
+**every** port.
 
-A dict with a key that is no port the action produces and a tuple or a list for several
-ports of another length than `produces` names are not refused either. A guard is read by
-its truth, as Python's `if` reads it (`return self._queue` fires while the queue holds
-something); only a value true whatever it holds (a coroutine, a generator, a function not
-called, a plain object) is said. The run prints one `[wfpy][task]` line the first time an
-action of a node does one of these (`d.split returned a tuple of 3 values for its 2 output
-ports ('A', 'B'), handed out by position, so the value past them went nowhere. ...`).
+**`None` is never sent**, and a firing that returns nothing for a port it produces fails:
+its consumer would wait for ever. When there may be nothing to send, do not fire:
+
+- a node that sends some values and then stops has a guard that says when there is one more
+  (`@guard(lambda self: self._sent < self.n)`), or a schedule; one that sends one file is
+  a `@source`;
+- an outcome with two exits is two actions, a guard for each and one port in each
+  `produces` (see `Decide` below). An action that keeps its result inside has no
+  `produces`, and returns nothing.
+- a value that is sometimes unavailable is sent as a fallback (a stub file, or a note).
+
+An action with no `produces=` sends nothing, so one that returns a value is refused.
 
 Use **frozen dataclasses as tokens**, not dicts. Non-resource ports pass values through
 untouched, so a dataclass arrives as itself; a dict invites the rule above.
@@ -76,23 +89,21 @@ untouched, so a dataclass arrives as itself; a dict invites the rule above.
 ### A method named `action` needs its return type
 
 A task with no `@action` and one method named `action` has that method as its action, its
-inputs taken from the parameters in port order. It **produces only if the method has a
-return annotation**: without one the action produces nothing, and what it returns is
-dropped.
+inputs taken from the parameters in port order. It sends **only if the method has a
+return annotation**.
 
 ```python
-def action(self, In):            # WRONG: no annotation -> emits nothing
+def action(self, In):            # WRONG: a firing that returns a value fails the run
     return In.upper()
 
-def action(self, In) -> str:     # emits on every output port
+def action(self, In) -> str:     # sends on every output port
     return In.upper()
 ```
 
-wfpy warns where the class is made, at the method's line (a `UserWarning`:
-`Show.action has no return annotation, so the action wfpy infers from it produces
-nothing, ...`, with the two remedies), the IDE's graph shows the same words on the node,
-and a run that drops such a value prints one `[wfpy][task]` line. Prefer `@action` with
-`consumes` and `produces`: it says the rates.
+wfpy warns of the first where the class is made (`Show.action says no return type, so wfpy
+takes it to send nothing, and Show.Ports.Out is never written. ...`), and refuses it there
+when the source shows that it returns a value (`return [In]`). Prefer `@action` with `consumes` and
+`produces`: it says the rates.
 
 ## Ports
 
@@ -135,11 +146,23 @@ class Ports:
   it shares wfpy's terminal, and the terminal's Ctrl-C reaches it too. A task reads
   `run_out_dir()`, not `os.environ["WF_RUN_OUT_DIR"]`: the process's variable, which `run()`
   still sets, names only the run started last when two runs are at once in one process.
+- **A value is of the type its port declares**, or the firing fails: text on a `Port[int]`
+  (`count.Out takes int, and was given the text '4'. ...`), a number on a `Port[File]`.
+  A `File` port takes a `File`, a `Path` or a path as text, and the file need not be there.
+  An `int` is a `float` too; a `bool` is no number. A list is held to be a list, and its
+  items are not looked at. `Port[object]` and `Port[Any]` take anything.
 - An output port **broadcasts**: wiring it to three consumers gives each its own copy of
   the token. An input port does **not** fan in; see `wfpy-graph-composition`.
-- One firing emits exactly **one** token per output port. The count in `produces` does not
-  change that: with `produces={"Out": 2}`, a returned list is one token, and wfpy warns of
-  such a count where the class is made.
+- One firing emits exactly **one** token per output port, so a count in `produces` is 1:
+  `{"Out": 2}` is refused where the class is made. To send several values, send one a
+  firing, or send them as one list. A count in `consumes` is 1 or more; an action that
+  reads no port has `consumes={}`.
+- **A key of `consumes`, `produces` or a returned dict names a port of the node.** One that
+  names none is an error (`count.add consumes 'Inn', which is no port of Count. Its input
+  port is 'In'.`). A base class may name ports that only its subclasses declare: it is the
+  node that is held to its keys.
+- A `@task` with ports needs an action. One with none is refused as its node joins the
+  workflow, not at its class, since a base may leave its action to a subclass.
 
 ## Which action fires: a schedule, then guards, then a priority
 
@@ -251,9 +274,9 @@ exits back to `deciding` and resets its counter there.
   action to the class and not to `transitions` adds nothing, with no error.
 - **State names are not checked.** A next state that is spelled wrong is a state with no
   way out. Measured with `("ready", "go", "raedy")`: three tokens in, one firing, and the
-  task never fired again. An `initial` that no transition starts from is accepted the same
-  way, and that task never fires at all.
-- What does raise, when the class is made: an action name the class does not have
+  task never fired again.
+- What does raise, when the class is made: an `initial` that no transition starts from (the
+  task would never fire), an action name the class does not have
   (`TypeError: X.Schedule references unknown action 'nope'`, and the same for `Priority`),
   two transitions for one state and action, and `rules` written flat (`["a", "b"]` where
   `[["a", "b"]]` is meant).
@@ -264,17 +287,17 @@ exits back to `deciding` and resets its counter there.
 A guard takes the tokens its action would consume, and says whether this action is for
 them: `@guard(lambda self, outcome: outcome.ok)`.
 
-**Keep it pure.** A guard is called to *test* the action, not to fire it, and it is called
-again on every pass of the scheduler while the token waits (measured: three calls for one
-token). One that mutates state corrupts the run. Count in the action, on the way round.
+**It returns `True` or `False`.** Any other answer fails the run (`The guard of gate.passes
+returned a list, not True or False. ...`): write the test out, `len(self._queue) > 0`,
+`found is not None`. So does an error it raises, with its traceback, as an error of an
+action does.
 
-**A guard returns `True` or `False`.** Anything else is read as Python reads a condition
-(`None`, a guard with no `return`, as false; the text `"no"` as true), and the run prints
-one line saying so the first time.
-
-**A guard that raises counts as false.** wfpy logs `Guard <node>.<action> raised; treating
-as not fireable` with the traceback and carries on, so a typo in a guard gives a run that
-ends without an error and without that action ever firing.
+**It changes nothing.** A guard is called to *test* the action, not to fire it, and it is
+called again on every pass of the scheduler while the token waits (measured: three calls
+for one token). One that gives a field of its node another value fails the run (`The guard
+of gate.passes changed self._rounds, and a guard changes nothing. ...`). Count in the
+action, on the way round. Not caught: a change inside a value (`self._seen.append(...)`), of
+a class attribute or of a global.
 
 ## Choosing the decorator
 
@@ -286,10 +309,11 @@ ends without an error and without that action ever firing.
   stop it, and wfpy writes the emit-once latch (a plain method named `action` is never
   called there, and wfpy warns of it; one under `@action` replaces the latch). Its `path` is a **parameter**, so one class
   serves many files.
-- **`@viewer`** is a sink: no outputs, no action of its own (a method it has for one is
-  never called, and wfpy warns of it), and it opens a file **on disk**. An upstream task must have written that file, so the port is `Port[File]`, never
-  a string that only exists in memory. A viewer class holding no state can be instantiated
-  several times, once per artifact to show.
+- **`@viewer`** is a sink: no output port (one is refused where the class is made), no
+  action of its own (a method it has for one is never called, and wfpy warns of it), and it
+  opens a file **on disk**. An upstream task must have written that file, so the port is
+  `Port[File]`, never a string that only exists in memory. A viewer class holding no state
+  can be instantiated several times, once per artifact to show.
 
 ## When the generated artifact is itself a checker
 

@@ -266,7 +266,7 @@ def test_an_optional_file_port_is_still_a_file(tmp_path: Path, port_type: Any) -
 
 @pytest.mark.parametrize(
     ("port_type", "reply"),
-    [(list[File], ["a.txt", "b.txt"]), (File | str, "not a path"), (FileSpec, {"job": "j1"})],
+    [(list[File], ["a.txt", "b.txt"]), (File | str, "not a path"), (FileSpec, FileSpec("j1"))],
     ids=str,
 )
 def test_an_agent_reply_on_a_port_that_is_not_one_file_is_handed_on(

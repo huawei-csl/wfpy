@@ -63,18 +63,26 @@ An **action** declares its token rates explicitly:
   to a parameter. It is also a *firing condition*: no token, no firing. Consumed
   tokens bind to the method's parameters **by position, in port order** — the
   parameter names are documentation, not a lookup key.
-- `produces={"Out": 1}` emits one token on `Out`, valued by the return.
+  A count is 1 or more; an action that reads no port has `consumes={}`.
+- `produces={"Out": 1}` emits one token on `Out`, valued by the return. The
+  count is always 1: a firing sends one value on a port. To send several, send
+  one a firing, or send them as one list.
 - A key is the name of a port of the class: the word it is declared with, or
-  the one its `name=` gives. Where `consumes` names no input port of a node's
-  class, that action can never fire: wfpy warns of it at the action's line, and
-  the node's other actions fire. It warns of a key of `produces` that names no
-  output port too. Nothing is said of a base class alone, which may name ports
-  that only its subclasses declare.
+  the one its `name=` gives. One that names no input port of a node's class in
+  `consumes`, or no output port in `produces`, is an error. A base class alone is
+  not held to it, since it may name ports that only its subclasses declare.
 - The same two words name a port in a tool's `{in.<port>}` and `{out.<port>}`,
   in `mock_outputs`, in the `ports` of a validator or a language server, in a
   validator's `{input_<port>}`, and in the prompt and the `roles` of a
   generation agent. The queues, the payload an
   agent is given and the files of a run use the name.
+
+The type of a port is a rule too. A firing that sends a value of another type
+fails: text on a `Port[int]`, a number on a `Port[File]`. An `int` may go where
+a `float` is asked, and a `bool` is no number. A `File` port takes a `File`, a
+`Path` or a path as text. A list is held to be a list; its items are not looked
+at. `Port[object]` and `Port[Any]` take anything, and a type wfpy cannot read is
+not checked.
 
 State the direction of every port: `direction="in"` or `direction="out"`. A
 port declared without one (`Port[int]()`, which is `direction="inout"`) is
@@ -85,19 +93,31 @@ to write to keep what the workflow does, and wfpy 2.0 will refuse it.
 
 **Always decorate actions with `@action`.** A bare method named `action` is
 inferred for convenience, but it only produces output when it carries a return
-annotation — a silent trap. `@action` is explicit and never surprising.
+annotation. Without one wfpy warns where the class is made, and a firing that
+returns a value fails. `@action` is explicit and never surprising.
+
+A task with ports needs an action: one with none would never fire, and is
+refused when its node joins the workflow.
 
 ### Producing on several ports, or none
 
-An action produces exactly the ports in its `produces=`. For several ports,
-return a **tuple in port-declaration order** (a dict keyed by port name, or a
-list by position, also work):
+An action sends a value on **each** port of its `produces=`, at every firing. For
+several ports, return a **tuple in the order `produces` names them** (a dict keyed
+by port name, or a list by position, also work):
 
 ```python
 @action(consumes={"In": 1}, produces={"P": 1, "N": 1})
 def split(self, x: int):
     return (x, -x)          # P <- x, N <- -x
 ```
+
+A firing that leaves a port out fails, and stops the run: a dict without its key,
+a tuple too short, or `None`, which is never sent. The node that waits for the
+value would wait for ever. So where there may be nothing to send, the action does
+not fire: give it a guard that says when there is something, or write one action
+for each outcome, each with the one port it sends on (see
+[`12_repair_loop.py`](../examples/12_repair_loop.py)). A value for a port the
+action does not send on fails the firing too.
 
 An action that produces **nothing** — a sink, or a state-only step — simply has
 no `produces=` and returns `None`:
@@ -109,12 +129,21 @@ def record(self, x: int) -> None:
     return None
 ```
 
+An action with no `produces=` that returns a value is refused.
+
 ## Guards
 
 A **guard** is a firing condition beyond token availability — a predicate on the
 token values, the actor's state, or both. It receives the same arguments the
 action would, and *peeks* without consuming: if it's false, the token stays for
 another action.
+
+A guard answers `True` or `False`, and changes nothing: it is asked again and
+again while a token waits. Any other answer (`None`, a list, a text) fails the
+run, and so does a guard that gives a field of its node another value. An error a
+guard raises is an error of the run, as one of an action is. What is not caught
+is a change inside a value (`self.seen.append(x)`), of a class attribute or of a
+global.
 
 ```python
 from wfpy import action, guard
@@ -155,6 +184,10 @@ or an agent's history, lives.
 A consequence worth remembering: giving a field a default makes it *state*, so a
 "parameter with a default" is not expressible — parameters are required.
 
+A parameter stays as it was given: an action that writes one (`self.step = 3`)
+fails the run. Keep what changes in a state field. A change inside a value
+(`self.steps.append(3)`, on a list given as a parameter) is not caught.
+
 ## Action selection
 
 An actor with several actions may have more than one ready at once. Which fires
@@ -181,6 +214,9 @@ class Schedule:
     initial = "s1"
     transitions = [("s1", "a", "s2"), ("s2", "b", "s1")]  # strict alternation
 ```
+
+A schedule whose `initial` no transition starts from is refused where the class
+is made: the actor would never fire.
 
 ### Priorities
 
@@ -247,6 +283,13 @@ agent graph is runnable and testable in CI. Swapping to a real transport changes
 nothing else about the graph. See
 [`09_agents_are_actors.py`](../examples/09_agents_are_actors.py).
 
+An agent's reply is held to the types of its ports. A model that sends a text for
+a `Port[int]` is told so and asked again, twice at most, and then the firing
+fails; a value of `mock_outputs` of the wrong type fails it at once. A port of a
+class of your own (`Port[Article]`) is refused on an agent as its node joins the
+workflow, since a reply is text or JSON: declare `dict`, and build the `Article`
+in a task. An agent may leave an output port without a value.
+
 An agent with no input port has nothing to wait for. It fires once in a run, and
 `@agent(fireable_without_input=N)` makes that N times. N is 1 or more: 0 is
 refused when the class is made, since the agent would never fire. The count is for the run,
@@ -267,8 +310,8 @@ and the `if_()` / `loop()` control nodes. See the README for that surface.
 Behaviours that are easy to trip over, all verified against the current version.
 
 - **Always use `@action`.** A bare `def action` with no return annotation
-  produces nothing, silently. `@action` (with explicit `consumes`/`produces`)
-  never surprises.
+  produces nothing: wfpy warns of it, and a firing that returns a value fails.
+  `@action` (with explicit `consumes`/`produces`) never surprises.
 - **A zero-input action needs `consumes={}` explicitly.** Omitting `consumes`
   means "infer from input ports"; such an action never fires on its own when the
   actor has any input port.

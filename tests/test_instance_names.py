@@ -10,6 +10,9 @@ def test_instance_name_preserved_without_connect() -> None:
         class Ports:
             pass
 
+        def action(self) -> None:
+            print("read")
+
     @workflow
     def demo():
         traceX = FileSource()

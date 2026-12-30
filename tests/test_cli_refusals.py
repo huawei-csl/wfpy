@@ -268,6 +268,7 @@ def _told() -> dict[str, tuple[BaseException, bool]]:
     from wfpy._http_media_runtime import Failure
     from wfpy._model_host import ERROR_CODES
     from wfpy._models_needed import ModelsMissing
+    from wfpy._node_rules import NodeRuleBroken
     from wfpy._validation_runtime import FileGone, refused
     from wfpy.connectors import Refusal, SettingRefused
 
@@ -299,6 +300,7 @@ def _told() -> dict[str, tuple[BaseException, bool]]:
         "an http-media failure": (Failure("the server said 500"), True),
         "a generation's input with no file": (InputRefused("the file does not exist"), True),
         "a file a token names, gone": (FileGone("output 'Out' of k names ..."), True),
+        "a node that breaks a rule": (NodeRuleBroken("N has ports and no action"), True),
         "wfpy's own request to its host": (client.ModelHostError("bad-request", "?"), False),
         "a ValueError of a task": (ValueError("a task's own"), False),
         "a RuntimeError of wfpy": (RuntimeError("a bug"), False),
@@ -323,6 +325,7 @@ _TOLD_ROWS = [
     "an http-media failure",
     "a generation's input with no file",
     "a file a token names, gone",
+    "a node that breaks a rule",
     "wfpy's own request to its host",
     "a ValueError of a task",
     "a RuntimeError of wfpy",

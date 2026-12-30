@@ -15,6 +15,7 @@ from pathlib import Path as _Path
 from typing import Any, Callable
 
 from wfpy._action_keys import keys_by_name, rows_of
+from wfpy._node_rules import NodeRuleBroken, check_class, is_inferred, says_nothing
 from wfpy.types import (
     PortDescriptor,
     PortInstance,
@@ -169,7 +170,9 @@ class ActionDef:
     name: str
     fn: Callable[..., Any]
     consumes: dict[str, int] | None  # None = auto-infer, {} = explicit zero-input
-    produces: dict[str, int] | None  # None = auto-infer
+    # The ports a firing sends a value on, one each. None as `@action` is
+    # written without it; an action of a class (`TaskMeta.actions`) has a dict.
+    produces: dict[str, int] | None
     guard_fn: Callable[..., bool] | None = None
     # source order index — used for priority
     order: int = 0
@@ -213,6 +216,11 @@ def action(
     the token consumption/production is inferred from the method signature and
     return annotation.
 
+    A firing sends one value on each port of ``produces``, of the port's type,
+    and on no other: an action that returns no value for one of them, or a
+    value for another, fails the run. Without ``produces=`` it sends nothing,
+    and returns nothing.
+
     Usage::
 
         @action
@@ -243,8 +251,10 @@ def action(
 def guard(predicate: Callable[..., bool]) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
     """Decorator attaching a guard predicate to an @action method.
 
-    The guard receives the same arguments as the action (peeked tokens).
-    All guards must return True for the action to fire.
+    The guard receives the same arguments as the action (peeked tokens), and
+    returns ``True`` when the action may fire, else ``False``. Any other
+    answer fails the run, and so does an error it raises, or a field of its
+    node that it changes.
 
     Usage::
 
@@ -521,12 +531,22 @@ def _name_the_ports(adef: ActionDef, ports: dict[str, PortDescriptor]) -> None:
     of its port, which its queues have (`_action_keys.keys_by_name`). A key
     that names no port of this class is kept: a subclass may declare it, and
     it is a node of the class that is held to its keys
-    (`_action_keys.check_node`)."""
+    (`_node_rules.check_node`)."""
     rows = rows_of(ports)
     if isinstance(adef.consumes, dict):
         adef.consumes = keys_by_name(adef.consumes, "in", rows)
     if isinstance(adef.produces, dict):
         adef.produces = keys_by_name(adef.produces, "out", rows)
+
+
+def _inferred_produces(
+    fn: Callable[..., Any], ports: dict[str, PortDescriptor]
+) -> dict[str, int]:
+    """What an action sends that declares nothing: by its return type, one
+    token on every output port; with none, or ``-> None``, nothing."""
+    if says_nothing(inspect.signature(fn).return_annotation):
+        return {}
+    return dict.fromkeys(_infer_direction(ports)[1], 1)
 
 
 def _collect_actions(cls: type, ports: dict[str, PortDescriptor]) -> list[ActionDef]:
@@ -559,6 +579,12 @@ def _collect_actions(cls: type, ports: dict[str, PortDescriptor]) -> list[Action
 
     if actions:
         for adef in actions:
+            if adef.produces is None:
+                # It sends nothing, but for the one bare `@action` of a class,
+                # which sends what its return type says.
+                adef.produces = (
+                    _inferred_produces(adef.fn, ports) if is_inferred(adef, actions) else {}
+                )
             _name_the_ports(adef, ports)
         return actions
 
@@ -569,38 +595,15 @@ def _collect_actions(cls: type, ports: dict[str, PortDescriptor]) -> list[Action
         sig = inspect.signature(action_method)
         params = [p for p in sig.parameters.values() if p.name != "self"]
         # Build default consumes: one token per input port, matched by param position
-        input_ports_list = [
-            pd
-            for pd in ports.values()
-            if pd.direction in ("in", "inout")
-            and (pd.name or pd.attr_name).lower()
-            not in ("out", "output", "result", "report", "summary")
-        ]
-        consumes: dict[str, int] = {}
-        for i, param in enumerate(params):
-            if i < len(input_ports_list):
-                port_name = input_ports_list[i].name or input_ports_list[i].attr_name
-                consumes[port_name] = 1
-
-        # Produces: if method returns non-None, one token to first output port
-        output_ports_list = [
-            pd
-            for pd in ports.values()
-            if pd.direction in ("out",)
-            or (pd.name or pd.attr_name).lower() in ("out", "output", "result", "report", "summary")
-        ]
-        produces: dict[str, int] = {}
-        return_annotation = sig.return_annotation
-        if return_annotation is not inspect.Parameter.empty and return_annotation is not None:
-            for op in output_ports_list:
-                produces[op.name or op.attr_name] = 1
+        inputs = list(_infer_direction(ports)[0])
+        consumes = dict.fromkeys(inputs[: len(params)], 1)
 
         actions.append(
             ActionDef(
                 name="action",
                 fn=action_method,
                 consumes=consumes,
-                produces=produces,
+                produces=_inferred_produces(action_method, ports),
                 guard_fn=getattr(action_method, "_wfpy_guard", None),
                 order=0,
             )
@@ -759,18 +762,16 @@ def _classify_fields(
 def task(cls: type) -> type:
     """Decorator that registers a class as a wfpy task.
 
-    Warns, where the class is made, of what it would drop without a word
-    (`_dropped_values.say_of_the_class`): the other decorators that make a
-    task of a class say it for their own kind."""
-    from wfpy._dropped_values import say_of_the_class
-
+    Refuses, where the class is made, one that no run could follow
+    (`_node_rules.check_class`): the other decorators that make a task of a
+    class do it for their own kind."""
     klass = _task(cls)
-    say_of_the_class(klass, "task")
+    check_class(klass, "task")
     return klass
 
 
 def _task(cls: type) -> type:
-    """The task of class ``cls``, as `task` makes it, said nothing of.
+    """The task of class ``cls``, as `task` makes it, held to no rule yet.
 
     Extracts ports, actions, parameters, and state from the class definition.
     The decorated class gains:
@@ -866,7 +867,7 @@ def _task(cls: type) -> type:
 
             # What the graph refuses of the class, or warns of where a
             # warning is an error, is the person's to read.
-            if refusal(exc) is not None or isinstance(exc, Warning):
+            if isinstance(exc, (NodeRuleBroken, Warning)) or refusal(exc) is not None:
                 raise
 
         _try_capture_instance_name(self)
@@ -1416,9 +1417,7 @@ def viewer(
 
     def decorator(klass: type) -> type:
         klass = _task(klass)
-        from wfpy._dropped_values import say_of_the_class
-
-        say_of_the_class(klass, "viewer")
+        check_class(klass, "viewer")
         meta: TaskMeta = klass._wfpy_meta  # type: ignore[attr-defined]
         meta.kind = "viewer"
         normalized_command = command if command is not None else command_name
@@ -1502,9 +1501,7 @@ def streamblocks(
     def decorator(klass: type) -> type:
         klass = _task(klass)
         if facade == "design":
-            from wfpy._dropped_values import say_of_the_class
-
-            say_of_the_class(klass, "streamblocks")
+            check_class(klass, "streamblocks")
         meta: TaskMeta = klass._wfpy_meta  # type: ignore[attr-defined]
         if facade == "instance" and not has_network and "network" not in meta.parameters:
             raise TypeError(
@@ -1638,9 +1635,7 @@ def source(
             setattr(klass, "_wfpy_source_emitted", False)
 
         klass = _task(klass)
-        from wfpy._dropped_values import say_of_the_class
-
-        say_of_the_class(klass, "source")
+        check_class(klass, "source")
         meta: TaskMeta = klass._wfpy_meta  # type: ignore[attr-defined]
         meta.kind = "source"
 

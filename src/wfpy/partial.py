@@ -10,6 +10,7 @@ from wfpy._source_bytes import lenient_text
 from wfpy.graph import ActorRecord
 from wfpy.graph import export_graph_json
 from wfpy._node_names import BodyNames
+from wfpy._node_rules import NodeRuleBroken
 from wfpy.graph import WorkflowGraph
 
 
@@ -22,7 +23,8 @@ class PartialError:
 
 
 def _format_exc(exc: BaseException) -> str:
-    return f"{type(exc).__name__}: {exc}"
+    # wfpy's own words for a class it refuses, whose place is told beside.
+    return exc.said if isinstance(exc, NodeRuleBroken) else f"{type(exc).__name__}: {exc}"
 
 
 def build_partial_graph(
@@ -54,6 +56,8 @@ def build_partial_graph(
     conservative AST-only stub keeps at least the node names.
     """
     top_error = PartialError(message=_format_exc(exc), file=file_path)
+    if isinstance(exc, NodeRuleBroken) and exc.at is not None:
+        top_error.file, top_error.line = exc.at
     errors: list[PartialError] = [top_error]
 
     try:
@@ -103,6 +107,7 @@ def build_partial_graph(
         failed_connects = []
 
     _dedup_errors(errors, top_error)
+    _add_refused(errors, graph)
     return _finalize_graph(
         graph, errors, partial=True, failed_connects=failed_connects, file_path=file_path
     )
@@ -153,6 +158,8 @@ def _build_from_real_module(
     flagged after export.
     """
     graph = WorkflowGraph(name=workflow_name or target_fn.name or "workflow")
+    # A node whose class a run refuses is drawn all the same, with the error.
+    graph.refused = []
     failed_connects: list[dict[str, Any]] = []
 
     # Shared namespace seeded from the module globals, used as both globals and
@@ -535,6 +542,41 @@ def _draw_broken_edge(
                 break
 
 
+def _add_refused(errors: list[PartialError], graph: WorkflowGraph) -> None:
+    """The errors of the classes of ``graph`` a run refuses, each once and at
+    its place: the run's own error, the first of them, is one of these."""
+    for _instance, refusal in graph.refused or []:
+        for error in [error for error in errors if error.message == refusal.said]:
+            errors.remove(error)
+        for fault in refusal.faults:
+            file, line = fault.at or (None, None)
+            if not any(e.message == fault.said and e.line == line for e in errors):
+                errors.append(PartialError(message=fault.said, file=file or "", line=line))
+
+
+def _flag_refused(data: dict[str, Any], graph: WorkflowGraph) -> None:
+    """Say on each node of a refused class what is wrong with it."""
+    drawn = data.get("graph")
+    nodes = drawn.get("nodes") if isinstance(drawn, dict) else None
+    by_label = {node.get("label"): node for node in nodes or [] if isinstance(node, dict)}
+    for instance, refusal in graph.refused or []:
+        node = by_label.get(getattr(instance, "_wfpy_instance_name", None))
+        if node is None:
+            continue
+        meta = node.setdefault("meta", {})
+        for fault in refusal.faults:
+            said: dict[str, Any] = {
+                "severity": "error",
+                "code": fault.code,
+                "message": fault.said,
+            }
+            if fault.at is not None:
+                said["location"] = {"file": fault.at[0], "line": fault.at[1]}
+            meta.setdefault("diagnostics", []).append(said)
+        meta["isErrored"] = True
+        meta.setdefault("errorMessage", refusal.faults[0].said)
+
+
 def _apply_node_flags(
     data: dict[str, Any],
     failed_connects: list[dict[str, Any]],
@@ -658,6 +700,7 @@ def _finalize_graph(
     file_path: str | None = None,
 ) -> dict[str, Any]:
     data = export_graph_json(graph)
+    _flag_refused(data, graph)
     if failed_connects:
         _apply_node_flags(data, failed_connects, errors, file_path)
     data["partial"] = partial

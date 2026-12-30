@@ -13,11 +13,14 @@ An **action** is one such step. You declare its token rates explicitly with
 * ``produces={"Out": 1}`` — emit one token on port ``Out`` per firing; its value
   is the method's return value.
 
+Both are rules, and a node that breaks one stops the run: a firing sends a value
+on each port of ``produces``, and the value is of the type the port declares.
+
 Always decorate an action with ``@action``. (An undecorated method named
 ``action`` is inferred, but only emits output when it has a return annotation:
-without one, wfpy warns where the class is made, ``Doubler.action has no return
-annotation, so the action wfpy infers from it produces nothing, ...``, and a
-run that drops its value prints one line saying so. ``@action`` is explicit.)
+without one, wfpy warns where the class is made, ``Doubler.action says no return
+type, so wfpy takes it to send nothing, ...``, and a firing that returns a value
+fails. ``@action`` is explicit.)
 
 Run it::
 

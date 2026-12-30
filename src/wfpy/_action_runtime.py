@@ -15,10 +15,9 @@ from wfpy._context_runtime import (
     _apply_context_patch,
     _build_context_view,
 )
-from wfpy._dropped_values import say_of_a_guard, say_of_a_result
 from wfpy._file_names import output_file
+from wfpy._node_rules import check_fields, check_guard, fields_of, tokens_of
 from wfpy._run_artifacts import _record_edge_token
-from wfpy._stdio_runtime import say
 from wfpy.core import ActionDef, _active_wf_config, _WorkflowEnvConfig
 from wfpy.types import File, Resource
 
@@ -57,68 +56,6 @@ def _ordered_internal_actions(actor: Any) -> list[ActionDef]:
     return sorted(actions, key=_priority_key)
 
 
-def _by_port_names(meta: Any, produces: dict[str, int], result: dict[Any, Any]) -> dict[Any, Any]:
-    """``result``, a dict an action returned for its ports, keyed by their
-    names: a value may be given by the port's attribute too, as a key of
-    ``produces`` may (`_action_keys.port_of_key`)."""
-    names = {
-        attr: pd.name or pd.attr_name
-        for attr, pd in getattr(meta, "ports", {}).items()
-        if pd.direction != "in"
-    }
-    return {
-        names[key]
-        if key not in produces and names.get(key) in produces and names[key] not in result
-        else key: value
-        for key, value in result.items()
-    }
-
-
-def _say_dict_without_its_port(
-    actor: Any, action: str, port: str, result: dict[Any, Any], plan: Any
-) -> None:
-    """One line, the first time in a run an action of ``actor`` returns a
-    dict with no key of its only output port: wfpy reads such a dict as a
-    port map (``result.get(port)``), so nothing was emitted. What runs is
-    not changed; it is said."""
-    said: set[str] | None = getattr(actor, "said_dicts_without_port", None)
-    if said is None:
-        said = set()
-        actor.said_dicts_without_port = said
-    if action in said:
-        return
-    said.add(action)
-    name = "/".join([*getattr(plan, "overlay_path_prefix", []), actor.name])
-    keys = ", ".join(repr(key) for key in result) or "none"
-    # For a port whose token is a dict, the value itself is what was
-    # returned: only the port map sends it.
-    declared = (getattr(getattr(actor, "meta", None), "output_ports", None) or {}).get(port)
-    advice = (
-        f"To send a dict through {port!r}, return {{{port!r}: value}}"
-        if declared is not None and _holds_dicts(declared.port_type)
-        else f"Return the value itself, or {{{port!r}: value}}"
-    )
-    say(
-        f"[wfpy][task] {name}.{action} returned a dict with no key {port!r}, its only "
-        f"output port, so it emitted nothing (the dict's keys: {keys}). {advice}.",
-        flush=True,
-    )
-
-
-def _holds_dicts(port_type: Any) -> bool:
-    """Whether a port of ``port_type`` carries dicts (``dict``,
-    ``dict[str, int]``, a ``Mapping``, wfpy's ``Map``)."""
-    import collections.abc
-    import typing
-
-    from wfpy.types import Map
-
-    if port_type is Map or isinstance(port_type, Map):
-        return True
-    origin = typing.get_origin(port_type) or port_type
-    return isinstance(origin, type) and issubclass(origin, (dict, collections.abc.Mapping))
-
-
 def _try_fire_action(
     actor: Any,
     adef: ActionDef,
@@ -155,18 +92,13 @@ def _try_fire_action(
 
     # Check guard
     if adef.guard_fn is not None:
+        fields = fields_of(actor.instance)
         try:
             guard_result = adef.guard_fn(actor.instance, *flat_args)
-        except Exception:
-            logger.warning(
-                "Guard %s.%s raised; treating as not fireable",
-                actor.name,
-                adef.name,
-                exc_info=True,
-            )
-            return False, None
-        say_of_a_guard(actor, adef, guard_result, plan)
-        if not guard_result:
+        except Exception as exc:
+            logger.error("Guard of %s.%s raised: %s", actor.name, adef.name, exc)
+            raise
+        if not check_guard(actor, adef, guard_result, fields, plan):
             return False, None
 
     # Guard passed — commit consumption (dequeue tokens)
@@ -188,6 +120,7 @@ def _try_fire_action(
     )
 
     # Execute the action
+    parameters = fields_of(actor.instance, actor.meta.parameters)
     try:
         if _action_accepts_ctx(adef.fn, len(flat_args)):
             result = adef.fn(actor.instance, *flat_args, ctx_facade)
@@ -206,18 +139,21 @@ def _try_fire_action(
     finally:
         _active_wf_config.reset(_wf_token)
 
+    # What the firing sends, before anything of it is kept: a firing that
+    # breaks a rule did not happen.
+    check_fields(actor, adef, parameters, plan)
+    tokens = tokens_of(actor, adef, result, plan)
+
     patch = ctx_facade.context_patch()
     if patch is not None:
         _apply_context_patch(plan, actor, policy, patch, source="internal-action")
 
     schedule = actor.meta.schedule
-    schedule_state_changed = False
     if schedule is not None:
         current_state = getattr(actor.instance, "_wfpy_schedule_state", schedule.initial)
         next_state = schedule.by_state.get(current_state, {}).get(adef.name)
         if next_state is not None:
             setattr(actor.instance, "_wfpy_schedule_state", next_state)
-            schedule_state_changed = next_state != current_state
 
     def _is_within(base: Path, candidate: Path) -> bool:
         try:
@@ -235,8 +171,6 @@ def _try_fire_action(
             plan.wf_input_resource_paths.add(locator)
 
     def _normalize_internal_output(port_name: str, value: Any) -> Any:
-        if value is None:
-            return None
         pd = actor.meta.output_ports.get(port_name)
         if pd is None or not _is_resource_type(pd.port_type):
             return value
@@ -302,73 +236,10 @@ def _try_fire_action(
             )
         return str(target)
 
-    effective_produces = adef.produces
-    if effective_produces is None:
-        effective_produces = {
-            port_name: 1
-            for port_name, pd in actor.meta.output_ports.items()
-            if pd.direction in ("out",)
-            or (pd.name or pd.attr_name).lower() in ("out", "output", "result", "report", "summary")
-        }
-
-    if isinstance(result, dict) and adef.produces:
-        result = _by_port_names(actor.meta, adef.produces, result)
-
-    # What of the result goes to no port is said, once an action of a node.
-    say_of_a_result(actor, adef, result, plan)
-
     # Enqueue outputs (fan-out to all connected queues)
-    if result is not None:
-        produces = adef.produces
-        if produces is None:
-            # Auto: push to all output ports
-            for port_name, queues in actor.out_queues.items():
-                normalized = _normalize_internal_output(port_name, result)
-                for q in queues:
-                    q.enqueue(normalized)
-                    _record_edge_token(plan, q, normalized)
-        else:
-            if isinstance(result, dict) and len(produces) > 1:
-                # Dict result → distribute by port name
-                for port_name in produces:
-                    val = _normalize_internal_output(port_name, result.get(port_name))
-                    if val is not None:
-                        for q in actor.out_queues.get(port_name, []):
-                            q.enqueue(val)
-                            _record_edge_token(plan, q, val)
-            elif isinstance(result, (tuple, list)) and len(produces) > 1:
-                # Positional result → distribute by index
-                port_names = list(produces.keys())
-                for i, port_name in enumerate(port_names):
-                    if i < len(result):
-                        val = _normalize_internal_output(port_name, result[i])
-                        for q in actor.out_queues.get(port_name, []):
-                            q.enqueue(val)
-                            _record_edge_token(plan, q, val)
-            elif isinstance(result, dict) and len(produces) == 1:
-                # Single declared output may still be returned as {port_name: value}
-                port_name = next(iter(produces))
-                if port_name not in result:
-                    _say_dict_without_its_port(actor, adef.name, port_name, result, plan)
-                val = _normalize_internal_output(port_name, result.get(port_name))
-                if val is not None:
-                    for q in actor.out_queues.get(port_name, []):
-                        q.enqueue(val)
-                        _record_edge_token(plan, q, val)
-            else:
-                # Single output → all produced ports
-                for port_name in produces:
-                    val = _normalize_internal_output(port_name, result)
-                    for q in actor.out_queues.get(port_name, []):
-                        q.enqueue(val)
-                        _record_edge_token(plan, q, val)
-
-    # If the action consumed input tokens or advanced schedule state, it already
-    # made observable progress even when it intentionally emits no output.
-    fired = (
-        result is not None
-        or not bool(effective_produces)
-        or bool(consumed_values)
-        or schedule_state_changed
-    )
-    return fired, result
+    for port_name, value in tokens.items():
+        normalized = _normalize_internal_output(port_name, value)
+        for q in actor.out_queues.get(port_name, []):
+            q.enqueue(normalized)
+            _record_edge_token(plan, q, normalized)
+    return True, result

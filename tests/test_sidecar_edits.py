@@ -71,6 +71,9 @@ class Text:
     class Ports:
         Out = Port[str](direction="out")
 
+    def action(self) -> str:
+        return "other"
+
 
 @workflow(outputs={"Out": str})
 def other():
@@ -390,7 +393,11 @@ def test_create_task_type_says_each_ports_direction(project: Path) -> None:
     assert 'In = Port[Any](direction="in")' in after
     assert 'Out = Port[Any](direction="out")' in after
     assert "\n\n\n@task\nclass Splitter:\n" in after
-    assert '        Out = Port[Any](direction="out")\n\n\n@workflow(' in after
+    # It hands on what it is given: a task with no action is refused.
+    assert (
+        '        Out = Port[Any](direction="out")\n\n'
+        "    def action(self, value: Any) -> Any:\n        return value\n\n\n@workflow("
+    ) in after
     # The imports where imports are: `typing` beside `os`, after the docstring's blank line.
     assert after.startswith(
         '"""A flow, run by hand."""\n\nimport os\nfrom typing import Any\n\nfrom wfpy import Port, connect, task, workflow\n'
@@ -1733,6 +1740,9 @@ class A:
     class Ports:
         In = Port[Any](direction="in")
         Out = Port[Any](direction="out")
+
+    def action(self, value: Any) -> Any:
+        return value
 
 
 @workflow(

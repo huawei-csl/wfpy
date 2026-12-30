@@ -343,9 +343,8 @@ class TestRunArtifacts:
             class Ports:
                 Out = Port[int]()
 
-            def action(self) -> int | None:
-                if self._done:
-                    return None
+            @guard(lambda self: not self._done)
+            def action(self) -> int:
                 self._done = True
                 return 1
 
@@ -684,9 +683,8 @@ class TestFanOut:
 
             _done: bool = False
 
+            @guard(lambda self: not self._done)
             def action(self) -> int:
-                if self._done:
-                    return None  # type: ignore[return-value]
                 self._done = True
                 return self.value
 
@@ -776,9 +774,8 @@ class TestControlNodes:
 
             _done: bool = False
 
+            @guard(lambda self: not self._done)
             def action(self) -> int:
-                if self._done:
-                    return None  # type: ignore[return-value]
                 self._done = True
                 return self.value
 
@@ -5627,10 +5624,9 @@ class TestEdgeTokenRecordingEndToEnd:
 
             _done: bool = False
 
+            @guard(lambda self: not self._done)
             @action(produces={"Out": 1})
             def emit(self) -> File:
-                if self._done:
-                    return None  # type: ignore[return-value]
                 self._done = True
                 temp_path = tmp_path / "outside-token.txt"
                 temp_path.write_text("hello")
@@ -6336,9 +6332,8 @@ class TestNestedWorkflows:
             class Ports:
                 Out = Port[int](direction="out")
 
-            def action(self) -> int | None:
-                if self._done:
-                    return None
+            @guard(lambda self: not self._done)
+            def action(self) -> int:
                 self._done = True
                 return 1
 
@@ -6430,9 +6425,8 @@ class TestNestedWorkflows:
             class Ports:
                 Out = Port[int](direction="out")
 
-            def action(self) -> int | None:
-                if self._done:
-                    return None
+            @guard(lambda self: not self._done)
+            def action(self) -> int:
                 self._done = True
                 return 1
 

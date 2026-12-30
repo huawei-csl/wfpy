@@ -48,8 +48,8 @@ from wfpy.graph import (
     duplicate_connection_refusal,
     second_producer_notice,
 )
-from wfpy._action_keys import CODE as ACTION_KEY
-from wfpy._action_keys import port_of_key, rows_declared, static_key_faults
+from wfpy._action_keys import port_of_key, rows_declared
+from wfpy._node_rules import static_faults, static_warning
 from wfpy._source_text import python_literal, writable_between
 from wfpy._sure_names import (
     Doubt,
@@ -2233,6 +2233,13 @@ def _touches(edge: dict[str, Any], names: set[str]) -> bool:
         and edge[side].get("nodeId") in names
         for side in ("from", "to")
     )
+
+
+def _place_in(shown: str, here: str, at: tuple[str, int]) -> dict[str, Any]:
+    """The place ``at`` as a graph says one: the file ``here`` by the path
+    ``shown`` that its other places give, another by its resolved one."""
+    file = str(Path(at[0]).resolve())
+    return {"file": shown if file == here else file, "line": at[1]}
 
 
 def _wiring_notices(
@@ -4933,7 +4940,7 @@ class RewriteEngine:
         if of[0] == "workflow":
             return self._may_join(of[1].file, of[1].name, word, side)
         if declared in ("in", "out"):
-            return static_may_use(index, of[1], of[0], ports, word, side)
+            return static_may_use(index, of[1], of[0], side)
         where = f"{found['owner']}.Ports.{word}"
         self.warnings.append(
             {
@@ -6761,43 +6768,34 @@ class RewriteEngine:
             # A name the workflow binds itself is not the module's class.
             whole = whole and ref.split("(")[0].split(".")[0].strip() not in the_workflows
             if whole and reads_every_port(index, self.file_path, ref):
-                # A key of an action that names no port of the class: a run
-                # warns of it in these words (`_action_keys.check_node`).
-                for wrong, written_in, line in static_key_faults(
+                # A rule the class breaks: a run refuses it in these words, as
+                # the class is made or as a node of it joins the graph.
+                for rule in static_faults(
                     index, defined[ref][1], defined[ref][0], declared_by_ref[ref]
                 ):
-                    of_file = str(Path(written_in).resolve())
-                    notices.append(
-                        {
-                            "severity": "warning",
-                            "code": ACTION_KEY,
-                            "message": wrong,
-                            "location": {
-                                "file": self.file_path if of_file == here else of_file,
-                                "line": line,
-                            },
-                        }
-                    )
+                    broken: dict[str, Any] = {
+                        "severity": "error",
+                        "code": rule.code,
+                        "message": rule.said,
+                    }
+                    if rule.at is not None:
+                        broken["location"] = _place_in(self.file_path, here, rule.at)
+                    notices.append(broken)
+                    refusals.setdefault(rule.said, copy.deepcopy(broken))
             if defined[ref] is not None:
-                # The runtime warns of a class whose inferred action drops
-                # what it returns when the class is made
-                # (`_dropped_values.say_of_the_class`): the same words here.
-                from wfpy._dropped_values import static_inferred_action
-
-                dropped = static_inferred_action(
+                # The runtime warns of a class whose one action says no return
+                # type when the class is made (`_node_rules.check_class`): the
+                # same words here.
+                doubt = static_warning(
                     index, defined[ref][1], defined[ref][0], declared_by_ref[ref]
                 )
-                if dropped is not None:
-                    at = str(Path(defined[ref][1].file).resolve())
+                if doubt is not None and doubt.at is not None:
                     notices.append(
                         {
                             "severity": "warning",
                             "code": "inferred_action_without_output",
-                            "message": dropped[0],
-                            "location": {
-                                "file": self.file_path if at == here else at,
-                                "line": dropped[1],
-                            },
+                            "message": doubt.said,
+                            "location": _place_in(self.file_path, here, doubt.at),
                         }
                     )
             # The runtime warns of a producer connected into an input port
@@ -7139,6 +7137,15 @@ class RewriteEngine:
             ]))
             ports_class = ports_class.with_changes(leading_lines=[cst.EmptyLine(indent=False)])
             class_body[1] = ports_class
+        elif kind == "task" or (kind == "streamblocks" and facade == "design"):
+            # A node of ports and no action is refused as it joins a graph:
+            # this one runs as written, and passes on what it is given.
+            class_body.append(
+                cst.ensure_type(
+                    cst.parse_statement("def action(self, value: Any) -> Any:\n    return value\n"),
+                    cst.FunctionDef,
+                ).with_changes(leading_lines=[cst.EmptyLine(indent=False)])
+            )
         class_def = cst.ClassDef(
             name=cst.Name(name),
             decorators=[cst.Decorator(decorator=decorator)],

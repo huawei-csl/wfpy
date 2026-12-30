@@ -365,7 +365,7 @@ def test_a_new_parameter_goes_where_no_call_binds_otherwise(
 # ── The four the review found, on a workflow of wfpy ──────────────────
 
 WORKFLOWS = """\
-from wfpy import Port, action, connect, task, workflow
+from wfpy import Port, action, connect, guard, task, workflow
 
 
 @task
@@ -378,9 +378,8 @@ class Emit:
         Out = Port[str](direction="out")
 
     @action(consumes={}, produces={"Out": 1})
+    @guard(lambda self: not self._done)
     def go(self):
-        if self._done:
-            return None
         self._done = True
         return f"{self.tag}:{self.k}"
 

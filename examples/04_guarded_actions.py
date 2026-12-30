@@ -7,6 +7,8 @@ when its guard is true.
 ``@guard(...)`` takes a lambda whose parameters mirror the action: ``self`` plus
 one per consumed port. It **peeks** at tokens without consuming them, so if the
 guard is false the token stays on the queue for another action to take.
+It answers ``True`` or ``False`` and changes nothing: a guard that answers
+anything else, raises, or writes a field of its node stops the run.
 
 ``Split`` routes each token to a different output port by sign — the dataflow
 equivalent of an ``if``. Note that the two guards are *exhaustive* (every value

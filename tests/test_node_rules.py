@@ -1,0 +1,1182 @@
+"""The rules of a node: what its class declares, and what its firings do.
+
+A class, a node or a firing that breaks one stops the workflow with an error
+of wfpy's words and the place in the source, at the first of the three that
+can know it. Where the source shows the mistake, both drawings of the file say
+the same words on the node, at the same place. Each refusal of a table below
+has a right class beside it that nothing is said of.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import typing
+import warnings
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+import wfpy
+from wfpy import Port, action, agent, connect, guard, run, task, workflow
+from wfpy._agent_io_runtime import _build_agent_runtime_instruction
+from wfpy._mock_agent_runtime import build_mock_outputs
+from wfpy._node_rules import NodeRuleBroken, says_nothing, shown
+from wfpy._static_plan import static_graph_document
+from wfpy._validation_runtime import told_to_the_person
+from wfpy.cli import _load_module
+from wfpy.runner import _build_workflow_graph
+from wfpy.sidecar import _handle_request
+from wfpy.types import extract_ports
+
+REPO = Path(__file__).resolve().parents[1]
+
+HEAD = """\
+import functools
+from typing import Any, Literal
+
+from wfpy import (
+    File, Port, action, agent, connect, guard, source, streamblocks, task, tool, viewer, workflow,
+)
+
+
+"""
+
+#: One node of the class under test, `N`, fed from the workflow's input.
+FLOW = """
+
+@workflow(inputs={"In": object}, outputs={"Out": object})
+def flow():
+    n = N()
+    connect("In", n.In)
+    connect(n.Out, "Out")
+"""
+
+IN_OUT = """\
+    class Ports:
+        In = Port[object](direction="in")
+        Out = Port[object](direction="out")
+
+"""
+
+REPORT = IN_OUT.replace("In = Port[object](", 'In = Port[object](name="Report", ')
+
+TWO_OUT = """\
+    class Ports:
+        In = Port[object](direction="in")
+        Out = Port[object](direction="out")
+        Err = Port[object](direction="out")
+
+"""
+
+BOTH = """    @action(consumes={"In": 1}, produces={"Out": 1, "Err": 1})
+"""
+ONE = """    @action(consumes={"In": 1}, produces={"Out": 1})
+"""
+
+
+def _task(body: str, ports: str = IN_OUT, decorator: str = "@task") -> str:
+    return f"{decorator}\nclass N:\n{ports}{body}"
+
+
+def _file(folder: Path, body: str, flow: str = FLOW, name: str = "flow.py") -> Path:
+    path = folder / name
+    path.write_text(HEAD + body + flow, encoding="utf-8")
+    return path
+
+
+def _ran(path: Path, value: Any = "x", **options: Any) -> dict[str, Any]:
+    module = _load_module(str(path))
+    return dict(run(module.flow, {"In": value}, out_dir=path.parent / "out", **options))
+
+
+def _refused(path: Path, value: Any = "x") -> NodeRuleBroken:
+    with pytest.raises(NodeRuleBroken) as caught:
+        _ran(path, value)
+    return caught.value
+
+
+def _line_of(path: Path, text: str) -> int:
+    lines = path.read_text(encoding="utf-8").splitlines()
+    (found,) = [at for at, line in enumerate(lines, 1) if text in line]
+    return found
+
+
+def _drawings(path: Path) -> list[tuple[dict[str, Any], str]]:
+    """The two readings of the source, and where each keeps a node's notes."""
+    answer = _handle_request(
+        {"file": str(path), "op": "wfpy.exportWorkflowGraph", "args": {"workflow": "flow"}}
+    )
+    assert answer.status == "ok", answer
+    document = static_graph_document(str(path), "flow", ImportError("not imported"))
+    assert document is not None
+    drawn = dict(document["graph"], errors=document["errors"])
+    return [((answer.diagnostic or {})["graph"], "metadata"), (drawn, "meta")]
+
+
+def _said(graph: dict[str, Any], notes: str, node: str = "n") -> list[tuple[str, str, int]]:
+    (found,) = [n for n in graph["nodes"] if (n.get("label") or n["id"]) == node]
+    return [
+        (d["severity"], d["message"], d["location"]["line"])
+        for d in (found.get(notes) or {}).get("diagnostics") or []
+        if d["code"] in ("node_rule", "action_key", "inferred_action_without_output")
+    ]
+
+
+# --- what the source shows ----------------------------------------------------
+
+SHOWN_BY_THE_SOURCE: dict[str, tuple[str, str, str]] = {
+    # a value for no port (8, 25)
+    "a value and no produces": (
+        _task(
+            '    @action(consumes={"In": 1})\n    def go(self, x: str) -> str:\n        return x\n'
+        ),
+        '@action(consumes={"In": 1})',
+        "N.go returns a value, and sends on no port. "
+        'Write what it sends, @action(consumes={"In": 1}, produces={"Out": 1}), or return nothing',
+    ),
+    "a value and produces of none": (
+        _task(
+            '    @action(consumes={"In": 1}, produces={})\n'
+            "    def go(self, x):\n        return [x]\n"
+        ),
+        "@action(",
+        "N.go returns a value, and sends on no port. "
+        'Write what it sends, @action(consumes={"In": 1}, produces={"Out": 1}), or return nothing',
+    ),
+    "a value of one of two bare actions": (
+        _task(
+            "    @action  # one\n    def go(self, x) -> str:\n        return x\n\n"
+            "    @action(consumes={'In': 1})\n    def rest(self, x): pass\n"
+        ),
+        "@action  # one",
+        "N.go returns a value, and sends on no port. "
+        'Write what it sends, @action(produces={"Out": 1}), or return nothing',
+    ),
+    "a value of a method that says no type": (
+        _task('    def action(self, x):\n        return f"{x}!"\n'),
+        "def action(",
+        "N.action returns a value, and sends on no port. It says no return type, so wfpy takes "
+        "it to send nothing. Write the type it returns (-> int), or what it sends: "
+        '@action(consumes={"In": 1}, produces={"Out": 1})',
+    ),
+    "a value of a node with no output": (
+        _task(
+            "    def action(self, x) -> str:\n        return x\n",
+            IN_OUT.replace('        Out = Port[object](direction="out")\n', ""),
+        ),
+        "def action(",
+        "N.action returns a value, and sends on no port. "
+        "N has no output port: declare one in its class Ports, or return nothing",
+    ),
+    # a count (12, 21)
+    "it reads none of a port": (
+        _task(
+            '    @action(consumes={"In": 0}, produces={"Out": 1})\n    def go(self): return "x"\n'
+        ),
+        "@action(",
+        "N.go consumes 0 of 'In', and a count is a whole number from 1. Write how many tokens "
+        "one firing reads. An action that reads no port has consumes={}",
+    ),
+    "it reads half of one": (
+        _task('    @action(consumes={"In": 1.5})\n    def go(self, x): pass\n'),
+        "@action(",
+        "N.go consumes 1.5 of 'In', and a count is a whole number from 1. Write how many tokens "
+        "one firing reads. An action that reads no port has consumes={}",
+    ),
+    "it reads True of one": (
+        _task('    @action(consumes={"In": True})\n    def go(self, x): pass\n'),
+        "@action(",
+        "N.go consumes True of 'In', and a count is a whole number from 1. Write how many tokens "
+        "one firing reads. An action that reads no port has consumes={}",
+    ),
+    "it reads a list of ports": (
+        _task('    @action(consumes=["In"], produces={"Out": 1})\n    def go(self, x): return x\n'),
+        "@action(",
+        "N.go: consumes is a list, and takes a dict of ports and counts. "
+        'Write consumes={"Port": 1}',
+    ),
+    "it sends two on a port": (
+        _task(
+            '    @action(consumes={"In": 1}, produces={"Out": 2})\n'
+            "    def go(self, x): return [x, x]\n"
+        ),
+        "@action(",
+        "N.go produces 2 on 'Out', and a firing sends one value on a port. Write 1. To send "
+        "several values, send one at each firing, or send them as one list",
+    ),
+    "it sends none on a port": (
+        _task(
+            '    @action(consumes={"In": 1}, produces={"Out": 0})\n    def go(self, x): return x\n'
+        ),
+        "@action(",
+        "N.go produces 0 on 'Out', and a firing sends one value on a port. Write 1. To send "
+        "several values, send one at each firing, or send them as one list",
+    ),
+    # a schedule (11)
+    "it starts in no state": (
+        _task(
+            f"{ONE}    def go(self, x): return x\n\n    class Schedule:\n"
+            '        initial = "redy"\n        transitions = [("ready", "go", "ready")]\n'
+        ),
+        "class N:",
+        "N.Schedule starts in 'redy', which no transition starts from, so N would never fire. "
+        "Its transitions start from 'ready': write it as initial",
+    ),
+    # a viewer (16)
+    "a viewer that sends": (
+        _task("", decorator="@viewer"),
+        "class N:",
+        'N is a @viewer, which has no output port, and declares Out. Declare it with direction="in"'
+        " to be sent what is shown, or make what sends a value a @task",
+    ),
+    # no action (17)
+    "no action": (
+        _task("    def go(self, x):\n        return x\n"),
+        "class N:",
+        "N has ports and no action, so it would never fire. Write "
+        '@action(consumes={"In": 1}, produces={"Out": 1}) on the method that does its work',
+    ),
+    "no action, beside values": (
+        _task(
+            "    _seen: set = set()\n    _to: File = File(path='x')\n    _all: list = []\n\n"
+            "    @staticmethod\n    def go(x):\n        return x\n"
+        ),
+        "class N:",
+        "N has ports and no action, so it would never fire. Write "
+        '@action(consumes={"In": 1}, produces={"Out": 1}) on the method that does its work',
+    ),
+    "a design with no action": (
+        _task("    pass\n", decorator='@streamblocks(facade="design")'),
+        "class N:",
+        "N has ports and no action, so it would never fire. Write "
+        '@action(consumes={"In": 1}, produces={"Out": 1}) on the method that does its work',
+    ),
+    # a key (20)
+    "it reads no port of its": (
+        _task(
+            '    @action(consumes={"Inn": 1}, produces={"Out": 1})\n    def go(self, x): return x\n'
+        ),
+        "@action(",
+        "N.go consumes 'Inn', which is no port of N. Its input port is 'In'",
+    ),
+    "it sends on no port of its": (
+        _task(
+            '    @action(consumes={"In": 1}, produces={"Outt": 1})\n    def go(self, x): return x\n'
+        ),
+        "@action(",
+        "N.go produces 'Outt', which is no port of N. Its output port is 'Out'",
+    ),
+    # an agent's port that no reply fills
+    "an agent's port of a class": (
+        "class Article: ...\n\n\n"
+        + _task(
+            "    pass\n",
+            IN_OUT.replace("Out = Port[object]", "Out = Port[Article]"),
+            '@agent(prompt="Write.")',
+        ),
+        "class N:",
+        "N.Out takes Article, which no agent's reply can be. A reply is text or JSON: "
+        "declare dict, and build the Article in a task",
+    ),
+}
+
+
+@pytest.mark.parametrize("row", SHOWN_BY_THE_SOURCE)
+def test_what_the_source_shows_is_refused_and_drawn(tmp_path: Path, row: str) -> None:
+    """Before anything of the workflow runs, in one line a person reads, and
+    in both drawings on the node, an error in the same words."""
+    body, line, words = SHOWN_BY_THE_SOURCE[row]
+    path = _file(tmp_path, body)
+    at = _line_of(path, line)
+    refusal = _refused(path)
+    assert refusal.said.rstrip(".") == words
+    assert refusal.at == (str(path), at)
+    assert str(refusal) == told_to_the_person(refusal) == f"{words} ({path}:{at})."
+    assert not (tmp_path / "out").exists(), "refused before the run's folder is made"
+    for graph, notes in _drawings(path):
+        assert _said(graph, notes) == [("error", refusal.said, at)]
+        (node,) = [n for n in graph["nodes"] if (n.get("label") or n["id"]) == "n"]
+        assert node[notes]["isErrored"] is True
+        assert node[notes]["errorMessage"] == refusal.said
+        assert [e["message"] for e in graph["errors"] if "ImportError" not in e["message"]] == [
+            refusal.said
+        ]
+
+
+BASE = '''
+@task
+class Base:
+    """A base may leave what its nodes need to the classes made from it."""
+
+{base}
+
+@task
+class N(Base):
+{kid}'''
+
+RIGHT: dict[str, tuple[str, Any]] = {
+    "the action is a subclass's": (
+        BASE.format(base=IN_OUT, kid=f"{ONE}    def go(self, x): return x\n"),
+        "x",
+    ),
+    "the ports are a subclass's": (
+        BASE.format(base=f"{ONE}    def go(self, x): return x\n", kid=IN_OUT),
+        "x",
+    ),
+    "the ports of an inferred action are a subclass's": (
+        BASE.format(base="    def action(self, x) -> str:\n        return x\n", kid=IN_OUT),
+        "x",
+    ),
+    "several ports by a dict": (
+        _task(f'{BOTH}    def go(self, x): return {{"Out": x, "Err": 1}}\n', TWO_OUT),
+        "x",
+    ),  # fmt: skip
+    "several ports by a tuple": (_task(f"{BOTH}    def go(self, x): return x, 1\n", TWO_OUT), "x"),
+    "one value to several ports": (_task(f"{BOTH}    def go(self, x): return x\n", TWO_OUT), "x"),
+    "a dict of the one port": (_task(f'{ONE}    def go(self, x): return {{"Out": x}}\n'), "x"),
+    "a tuple is one value of one port": (
+        _task(f"{ONE}    def go(self, x): return x, 1\n"),
+        ("x", 1),
+    ),  # fmt: skip
+    "a false value is a value": (_task(f"{ONE}    def go(self, x): return 0\n"), 0),
+    "nothing, and it sends nothing": (
+        _task('    @action(consumes={"In": 1})\n    def go(self, x): self.seen = x\n'),
+        None,
+    ),
+    "nothing, by a method that says so": (
+        _task("    def action(self, x) -> None: return None\n"),
+        None,
+    ),  # fmt: skip
+    "nothing, in a file of late annotations": (
+        _task('    def action(self, x) -> "None": pass\n'),
+        None,
+    ),  # fmt: skip
+    "nothing, and a function in it returns": (
+        _task(
+            '    @action(consumes={"In": 1})\n    def go(self, x):\n'
+            "        def twice(): return [x, x]\n        self.seen = twice()\n"
+        ),
+        None,
+    ),
+    "nothing, by what a decorator makes of it": (
+        "def quiet(fn):\n    @functools.wraps(fn)\n    def called(self, x): fn(self, x)\n"
+        "    return called\n\n\n"
+        + _task(
+            '    @action(consumes={"In": 1})\n    @quiet\n    def go(self, x): return [x, x]\n'
+        ),
+        None,
+    ),
+    "a method under another decorator is its action": (
+        _task(
+            '    @functools.lru_cache\n    @action(consumes={"In": 1}, produces={"Out": 1})\n'
+            "    def go(self, x): return x\n"
+        ),
+        "x",
+    ),
+    "a value of the class is its action": (
+        "def made():\n    @action(consumes={'In': 1}, produces={'Out': 1})\n"
+        "    def go(self, x): return x\n    return go\n\n\n" + _task("    go = made()\n"),
+        "x",
+    ),
+    "a method named action under another decorator": (
+        "def quiet(fn):\n    @functools.wraps(fn)\n    def called(self, x): fn(self, x)\n"
+        "    return called\n\n\n"
+        + _task("    @quiet\n    def action(self, x) -> None: return [x, x]\n"),
+        None,
+    ),
+    "one bare action beside a value of a call": (
+        "class Kept: ...\n\n\n"
+        + _task(
+            "    _kept: object = Kept()\n\n    @action\n"
+            "    def go(self, x) -> str:\n        return x + 'y'\n"
+        ),
+        "xy",
+    ),
+    # The side a port declares is its side, whatever its name.
+    "an input named as an output, inferred": (
+        _task("    def action(self, x) -> str:\n        return x\n", REPORT),
+        "x",
+    ),
+    "an input named as an output, by a bare @action": (
+        _task("    @action\n    def go(self, x) -> str:\n        return x\n", REPORT),
+        "x",
+    ),
+    "an output named as an input": (
+        _task(
+            "    def action(self, x) -> str:\n        return x\n",
+            IN_OUT.replace("Out = Port[object](", 'Out = Port[object](name="Data", '),
+        ),
+        "x",
+    ),
+    "a state of its own, and a parameter read": (
+        "@task\nclass N:\n    k: int\n    seen: int = 0\n\n"
+        + IN_OUT
+        + f"{ONE}    def go(self, x):\n        self.seen += self.k\n        return self.seen\n",
+        3,
+    ),
+}
+
+
+@pytest.mark.parametrize("row", RIGHT)
+def test_a_right_node_runs_and_nothing_is_said_of_it(tmp_path: Path, row: str) -> None:
+    body, given = RIGHT[row]
+    path = _file(tmp_path, body, FLOW.replace("N()", "N(k=3)") if "k: int" in body else FLOW)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        assert _ran(path)["Out"] == (None if given is None else [given])
+    for graph, notes in _drawings(path):
+        assert _said(graph, notes) == []
+
+
+def test_a_base_that_nothing_is_made_of_is_refused_only_as_a_node(tmp_path: Path) -> None:
+    """Of the base itself, a node with ports and no action, a run says so."""
+    base = BASE.format(base=IN_OUT, kid="    pass\n").replace("class N(Base)", "class M(Base)")
+    path = _file(tmp_path, base, FLOW.replace("N()", "Base()"))
+    assert _refused(path).said.startswith("Base has ports and no action, so it would never fire.")
+
+
+@pytest.mark.parametrize(
+    "decorator", ['@tool(cmd="echo", args=["{in.In}"])', '@agent(prompt="Say.", transport="mock")']
+)
+def test_a_node_that_runs_no_action_is_not_held_to_one(tmp_path: Path, decorator: str) -> None:
+    path = _file(tmp_path, _task("    pass\n", IN_OUT.replace("object", "str"), decorator))
+    assert _ran(path)["Out"]
+    for graph, notes in _drawings(path):
+        assert _said(graph, notes) == []
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "@task\nclass N:\n    pass\n",
+        _task("    pass\n", decorator='@streamblocks(facade="instance", network="n.py")'),
+    ],
+    ids=["it has no port", "an instance of a network"],
+)
+def test_a_node_that_needs_no_action_joins_its_workflow(tmp_path: Path, body: str) -> None:
+    flow = "\n\n@workflow\ndef flow():\n    n = N()\n"
+    path = _file(tmp_path, body, flow)
+    graph = _build_workflow_graph(_load_module(str(path)).flow._wfpy_workflow)
+    assert list(graph.actors) == ["n"]
+    for drawn, notes in _drawings(path):
+        assert _said(drawn, notes) == []
+
+
+def test_an_agent_s_port_of_a_typed_dict_is_right(tmp_path: Path) -> None:
+    """A class that is a dict by its base is what a reply can be."""
+    kind = "class Reply(TypedDict):\n    title: str\n\n\n"
+    ports = IN_OUT.replace("Out = Port[object]", "Out = Port[Reply]")
+    path = _file(tmp_path, kind + _task("    pass\n", ports, '@agent(prompt="Write.")'))
+    path.write_text("from typing import TypedDict\n" + path.read_text())
+    assert _build_workflow_graph(_load_module(str(path)).flow._wfpy_workflow).actors
+    for graph, notes in _drawings(path):
+        assert _said(graph, notes) == []
+
+
+def test_a_drawing_leaves_a_generation_s_port_to_its_own_refusal(tmp_path: Path) -> None:
+    """`Port[Article]` is refused where a generation agent's class is made, as
+    any port that is no file; it is no reply that would fill it."""
+    decorator = '@agent(prompt="Draw.", transport="local", model="m", task="text-to-image")'
+    ports = IN_OUT.replace("Out = Port[object]", "Out = Port[Article]")
+    path = _file(tmp_path, "class Article: ...\n\n\n" + _task("    pass\n", ports, decorator))
+    with pytest.raises(TypeError) as refused:
+        _load_module(str(path))
+    assert not isinstance(refused.value, NodeRuleBroken)
+    for graph, notes in _drawings(path):
+        assert _said(graph, notes) == []
+
+
+def test_every_fault_of_a_class_is_said_and_the_first_place(tmp_path: Path) -> None:
+    body = _task(
+        '    @action(consumes={"In": 0}, produces={"Out": 3})\n    def go(self): return 1\n'
+    )
+    path = _file(tmp_path, body)
+    refusal = _refused(path)
+    first, second = refusal.faults
+    assert first.said.startswith("N.go consumes 0 of 'In'")
+    assert second.said.startswith("N.go produces 3 on 'Out'")
+    assert refusal.said == f"{first.said} {second.said}"
+    for graph, notes in _drawings(path):
+        assert [m for _s, m, _l in _said(graph, notes)] == [first.said, second.said]
+
+
+def test_a_class_of_two_nodes_is_one_error_of_the_graph(tmp_path: Path) -> None:
+    body, _line, words = SHOWN_BY_THE_SOURCE["it reads no port of its"]
+    path = _file(tmp_path, body, FLOW + '    m = N()\n    connect("In", m.In)\n')
+    for graph, notes in _drawings(path):
+        assert [m for _s, m, _l in _said(graph, notes, "m")] == [f"{words}."]
+        assert len([e for e in graph["errors"] if e["message"] == f"{words}."]) == 1
+
+
+NOT_READ = {
+    "produces by a name": _task(
+        '    @action(consumes={"In": 1}, produces=SENDS)\n    def go(self, x): return x\n'
+    ),
+    "an initial by a name": _task(
+        f"{ONE}    def go(self, x): return x\n\n    class Schedule:\n"
+        '        initial = START\n        transitions = [("ready", "go", "ready")]\n'
+    ),
+    "an action a decorator adds": "def more(c):\n    c.go = action(consumes={'In': 1}, "
+    "produces={'Out': 1})(lambda self, x: x)\n    return c\n\n\n"
+    + _task("    pass\n", decorator="@task\n@more"),
+}
+
+
+@pytest.mark.parametrize("row", NOT_READ)
+def test_a_drawing_says_nothing_of_what_it_cannot_read(tmp_path: Path, row: str) -> None:
+    path = _file(tmp_path, f'SENDS = {{"Out": 1}}\nSTART = "ready"\n\n\n{NOT_READ[row]}')
+    assert _ran(path)["Out"] == ["x"]
+    for graph, notes in _drawings(path):
+        assert _said(graph, notes) == []
+
+
+def test_a_run_draws_a_refused_node_with_the_error_on_it(tmp_path: Path) -> None:
+    """`wfpy plan --format graph --best-effort` of a file that imports: the
+    node stays, wired, and says what a run says."""
+    body, line, words = SHOWN_BY_THE_SOURCE["it reads no port of its"]
+    path = _file(tmp_path, body)
+    done = _wfpy("plan", str(path), "--format", "graph", "--best-effort", cwd=tmp_path)
+    assert done.returncode == 0, done.stderr
+    document = json.loads(done.stdout)
+    graph = dict(document["graph"], errors=document["errors"])
+    assert _said(graph, "meta") == [("error", f"{words}.", _line_of(path, line))]
+    assert [(e["message"], e["line"]) for e in graph["errors"]] == [
+        (f"{words}.", _line_of(path, line))
+    ]
+    assert len(graph["edges"]) == 2
+
+
+def test_a_run_draws_each_fault_of_a_class_as_one_error(tmp_path: Path) -> None:
+    body = _task(
+        '    @action(consumes={"Inn": 1}, produces={"Outt": 1})\n    def go(self, x): return x\n'
+    )
+    path = _file(tmp_path, body)
+    done = _wfpy("plan", str(path), "--format", "graph", "--best-effort", cwd=tmp_path)
+    assert done.returncode == 0, done.stderr
+    assert [e["message"] for e in json.loads(done.stdout)["errors"]] == [
+        "N.go consumes 'Inn', which is no port of N. Its input port is 'In'.",
+        "N.go produces 'Outt', which is no port of N. Its output port is 'Out'.",
+    ]
+
+
+# --- a firing -------------------------------------------------------------------
+
+NO_GUARD = (
+    " A firing sends a value on each port of its produces. Where there may be none, give the "
+    "action a guard that says when there is one, or write one action for each case"
+)
+
+AT_A_FIRING: dict[str, tuple[str, str]] = {
+    # no value for a port (7)
+    "nothing for the one port": (
+        _task(f"{ONE}    def go(self, x):\n        return None\n"),
+        "n.go returned nothing for its port 'Out'. A firing sends a value on each port it "
+        "produces. To send some values and then stop, give the action a guard that says when "
+        "there is one more, or make a node that sends one file a @source",
+    ),
+    "nothing for two ports": (
+        _task(f"{BOTH}    def go(self, x):\n        pass\n", TWO_OUT),
+        "n.go returned nothing for its ports 'Out' and 'Err'." + NO_GUARD,
+    ),
+    "a dict with a port left out": (
+        _task(f'{BOTH}    def go(self, x):\n        return {{"Out": x}}\n', TWO_OUT),
+        "n.go returned no value for its port 'Err'." + NO_GUARD,
+    ),
+    "a dict with None for a port": (
+        _task(f'{BOTH}    def go(self, x):\n        return {{"Out": x, "Err": None}}\n', TWO_OUT),
+        "n.go returned None for its port 'Err', and None is never sent." + NO_GUARD,
+    ),
+    "a tuple with None for a port": (
+        _task(f"{BOTH}    def go(self, x):\n        return x, None\n", TWO_OUT),
+        "n.go returned None for its port 'Err', and None is never sent." + NO_GUARD,
+    ),
+    "a tuple too short": (
+        _task(f"{BOTH}    def go(self, x):\n        return (x,)\n", TWO_OUT),
+        "n.go returned 1 value for its 2 ports 'Out' and 'Err'. "
+        "Return one for each, in that order, or a dict keyed by port",
+    ),
+    "a list too long": (
+        _task(f"{BOTH}    def go(self, x):\n        return [x, x, x]\n", TWO_OUT),
+        "n.go returned 3 values for its 2 ports 'Out' and 'Err'. "
+        "Return one for each, in that order, or a dict keyed by port",
+    ),
+    # a value for no port (8, 20)
+    "a value, by a name, and no produces": (
+        _task('    @action(consumes={"In": 1})\n    def go(self, x):\n        return x\n'),
+        "n.go returns a value, and sends on no port. "
+        'Write what it sends, @action(consumes={"In": 1}, produces={"Out": 1}), or return nothing',
+    ),
+    "a key that is no port it sends on": (
+        _task(f'{ONE}    def go(self, x):\n        return {{"Out": x, "Note": x}}\n'),
+        "n.go returned a value for 'Note', which is no port it sends on. A dict is read as a map "
+        "from port to value, and it sends on 'Out'. To send a dict, return {'Out': value}",
+    ),
+    "a dict for a port of dicts": (
+        _task(f'{ONE}    def go(self, x):\n        return {{"title": x}}\n'),
+        "n.go returned no value for its port 'Out': a dict is read as a map from port to value, "
+        "and its keys are 'title'. To send the dict itself, return {'Out': value}",
+    ),
+    # a value of another type (19)
+    "a text for a number": (
+        _task(
+            f"{ONE}    def go(self, x):\n        return x\n",
+            IN_OUT.replace("Out = Port[object]", "Out = Port[int]"),
+        ),  # fmt: skip
+        "n.Out takes int, and was given the text 'x'. Return what the port takes from n.go, or "
+        "declare the port of the type it sends",
+    ),
+    "a number for a file": (
+        _task(
+            f"{ONE}    def go(self, x):\n        return 42\n",
+            IN_OUT.replace("Out = Port[object]", "Out = Port[File]"),
+        ),  # fmt: skip
+        "n.Out takes File, and was given 42. Return what the port takes from n.go, or "
+        "declare the port of the type it sends",
+    ),
+    "a bool for a number": (
+        _task(
+            f"{ONE}    def go(self, x):\n        return True\n",
+            IN_OUT.replace("Out = Port[object]", "Out = Port[float]"),
+        ),  # fmt: skip
+        "n.Out takes float, and was given True. Return what the port takes from n.go, or "
+        "declare the port of the type it sends",
+    ),
+    # a parameter (15)
+    "a parameter written": (
+        "@task\nclass N:\n    k: int\n\n"
+        + IN_OUT
+        + f"{ONE}    def go(self, x):\n        self.k += 1\n        return x\n",
+        "n.go changed self.k, a parameter of the node. A parameter keeps the value the node is "
+        "made with. Keep what changes in a field with a default (count: int = 0)",
+    ),
+}
+
+
+@pytest.mark.parametrize("row", AT_A_FIRING)
+def test_a_firing_that_breaks_a_rule_fails_and_did_not_happen(tmp_path: Path, row: str) -> None:
+    body, words = AT_A_FIRING[row]
+    path = _file(tmp_path, body, FLOW.replace("N()", "N(k=3)") if "k: int" in body else FLOW)
+    refusal = _refused(path)
+    assert refusal.said.rstrip(".") == words
+    assert refusal.at == (str(path), _line_of(path, "@action("))
+    # Its token is given back, and the journal has no firing.
+    (checkpoint,) = (tmp_path / "out").rglob("run.wf-checkpoint.json")
+    queues = json.loads(checkpoint.read_text())["plan"]["queues"]
+    assert [queue["id"] for queue in queues if queue["tokens"]] == ["WF.In-->n.In"], queues
+    (journal,) = (tmp_path / "out").rglob("run.wf-journal.jsonl")
+    assert len(journal.read_text().splitlines()) == 1, "its header alone"
+
+
+GUARDED = """    seen: int = 0
+
+    class Ports:
+        In = Port[str](direction="in")
+        Out = Port[str](direction="out")
+
+    def look(self, x):
+        self.seen += 1
+        return True
+
+    @functools.cached_property
+    def slow(self):
+        return True
+
+    @action(consumes={"In": 1}, produces={"Out": 1})
+    @guard(lambda self, x: ANSWER)
+    def go(self, x): return x
+"""
+
+GUARDS = {
+    # what it returns (14)
+    "a text": (
+        "'no'",
+        "The guard of n.go returned the text 'no', not True or False. "
+        'Write the test out (len(items) > 0, name != "", found is not None)',
+    ),
+    "None": (
+        "None",
+        "The guard of n.go returned None, not True or False. "
+        'Write the test out (len(items) > 0, name != "", found is not None)',
+    ),
+    "a number": (
+        "1",
+        "The guard of n.go returned 1, not True or False. "
+        'Write the test out (len(items) > 0, name != "", found is not None)',
+    ),
+    "a list": (
+        "[x]",
+        "The guard of n.go returned a list, not True or False. "
+        'Write the test out (len(items) > 0, name != "", found is not None)',
+    ),
+    "a method not called": (
+        "x.isupper",
+        "The guard of n.go returned the function isupper, not called, not True or False. "
+        'Write the test out (len(items) > 0, name != "", found is not None)',
+    ),
+    # what it changes (13)
+    "a field": (
+        "self.look(x)",
+        "The guard of n.go changed self.seen, and a guard changes nothing. "
+        "It may be asked many times for one firing: make the change in the action",
+    ),
+    "a field that was not there": (
+        "setattr(self, 'note', x) is None",
+        "The guard of n.go changed self.note, and a guard changes nothing. "
+        "It may be asked many times for one firing: make the change in the action",
+    ),
+}
+
+
+@pytest.mark.parametrize("row", GUARDS)
+def test_a_guard_answers_true_or_false_and_changes_nothing(tmp_path: Path, row: str) -> None:
+    answer, words = GUARDS[row]
+    path = _file(tmp_path, "@task\nclass N:\n" + GUARDED.replace("ANSWER", answer))
+    refusal = _refused(path)
+    assert refusal.said.rstrip(".") == words
+    assert refusal.at == (str(path), _line_of(path, "@guard("))
+
+
+@pytest.mark.parametrize(
+    ("answer", "gives"),
+    [("x == 'x'", ["x"]), ("x != 'x'", None), ("self.slow", ["x"]), ("not self.seen", ["x"])],
+)
+def test_a_guard_that_answers_is_read(tmp_path: Path, answer: str, gives: Any) -> None:
+    path = _file(tmp_path, "@task\nclass N:\n" + GUARDED.replace("ANSWER", answer))
+    assert _ran(path)["Out"] == gives
+
+
+def test_a_numpy_bool_is_a_guard_s_answer(tmp_path: Path) -> None:
+    """NumPy's, by the names of its classes: 1.x says `bool_`, 2.x `bool`."""
+
+    def numpy_bool(name: str, truth: bool) -> Any:
+        made = type(name, (), {"__bool__": lambda self: truth, "__module__": "numpy"})
+        return made()
+
+    for name in ("bool_", "bool"):
+        for truth in (True, False):
+
+            @task
+            class N:
+                class Ports:
+                    In = Port[str](direction="in")
+                    Out = Port[str](direction="out")
+
+                @action(consumes={"In": 1}, produces={"Out": 1})
+                @guard(lambda self, x, name=name, truth=truth: numpy_bool(name, truth))
+                def go(self, x: str) -> str:
+                    return x
+
+            @workflow(inputs={"In": str}, outputs={"Out": str})
+            def flow() -> None:
+                n = N()
+                connect("In", n.In)
+                connect(n.Out, "Out")
+
+            given = run(flow, {"In": "x"}, out_dir=tmp_path / f"{name}{truth}")
+            assert given == {"Out": ["x"] if truth else None}
+
+
+def test_a_guard_that_raises_fails_the_run_with_its_own_error(tmp_path: Path) -> None:
+    """The program's error, not wfpy's words: the traceback is shown."""
+    path = _file(tmp_path, "@task\nclass N:\n" + GUARDED.replace("ANSWER", "x.nope"))
+    with pytest.raises(AttributeError, match="'str' object has no attribute 'nope'") as caught:
+        _ran(path)
+    assert told_to_the_person(caught.value) is None
+    done = _wfpy("run", str(path), "-i", "In=x", "--out-dir", str(tmp_path / "o"), cwd=tmp_path)
+    assert done.returncode == 1
+    assert "Traceback" in done.stderr
+    assert done.stderr.rstrip().endswith("AttributeError: 'str' object has no attribute 'nope'")
+
+
+def test_what_a_guard_changed_is_put_back(tmp_path: Path) -> None:
+    """The node a resume restores is as it was before the guard was asked."""
+    path = _file(tmp_path, "@task\nclass N:\n" + GUARDED.replace("ANSWER", "self.look(x)"))
+    _refused(path)
+    (checkpoint,) = (tmp_path / "out").rglob("run.wf-checkpoint.json")
+    path = _file(tmp_path, "@task\nclass N:\n" + GUARDED.replace("ANSWER", "self.seen == 0"))
+    module = _load_module(str(path))
+    again = run(module.flow, {}, out_dir=tmp_path / "again", resume_from=checkpoint)
+    assert again == {"Out": ["x"]}
+
+
+def test_a_field_a_guard_made_is_taken_away(tmp_path: Path) -> None:
+    body = "@task\nclass N:\n" + GUARDED.replace("ANSWER", "setattr(self, 'found', x) or True")
+    path = _file(tmp_path, body, FLOW + "    NODES.append(n)\n")
+    path.write_text(path.read_text().replace("@task\n", "NODES = []\n\n\n@task\n", 1))
+    module = _load_module(str(path))
+    with pytest.raises(NodeRuleBroken, match=r"changed self\.found, and a guard changes nothing"):
+        run(module.flow, {"In": "x"}, out_dir=tmp_path / "out")
+    assert "found" not in vars(module.NODES[-1])
+
+
+def test_a_node_of_a_nested_workflow_is_named_by_its_path(tmp_path: Path) -> None:
+    body, words = AT_A_FIRING["nothing for the one port"]
+    child = FLOW.replace("def flow", "def child")
+    outer = FLOW.replace("n = N()", "c = child()").replace("n.", "c.")
+    path = _file(tmp_path, body, child + outer)
+    assert _refused(path).said.rstrip(".") == words.replace("n.go", "c/n.go")
+
+
+# --- wfpy run and the edits -------------------------------------------------------
+
+
+def _wfpy(*args: str, cwd: Path) -> subprocess.CompletedProcess[str]:
+    env = {**os.environ, "PYTHONPATH": str(Path(wfpy.__file__).resolve().parents[1])}
+    return subprocess.run(
+        [sys.executable, "-m", "wfpy.cli", *args],
+        capture_output=True,
+        text=True,
+        env=env,
+        cwd=cwd,
+        timeout=120,
+    )
+
+
+@pytest.mark.parametrize("table", ["a class", "a node", "a firing"])
+def test_wfpy_run_ends_with_one_line_and_no_traceback(tmp_path: Path, table: str) -> None:
+    body, words = {
+        "a class": SHOWN_BY_THE_SOURCE["it sends two on a port"][::2],
+        "a node": SHOWN_BY_THE_SOURCE["it reads no port of its"][::2],
+        "a firing": AT_A_FIRING["nothing for the one port"],
+    }[table]
+    path = _file(tmp_path, body)
+    at = f"{path}:{_line_of(path, '@action(')}"
+    done = _wfpy("run", str(path), "-i", "In=x", "--out-dir", str(tmp_path / "o"), cwd=tmp_path)
+    assert done.returncode == 1
+    assert f"Error: {words} ({at})." in done.stderr.splitlines()
+    assert "Traceback" not in done.stderr
+    out = str(tmp_path / "v")
+    loud = _wfpy("run", str(path), "-i", "In=x", "-v", "--out-dir", out, cwd=tmp_path)
+    assert "Traceback" in loud.stderr and f"Error: {words} ({at})." in loud.stderr.splitlines()
+    if table != "a firing":
+        planned = _wfpy("plan", str(path), cwd=tmp_path)
+        assert (planned.returncode, planned.stdout) == (1, "")
+        assert planned.stderr.splitlines()[-1] == f"Error: {words} ({at})."
+
+
+@pytest.mark.parametrize("facade", [None, "design"])
+def test_a_new_task_type_runs_as_it_is_written(tmp_path: Path, facade: str | None) -> None:
+    path = tmp_path / "flow.py"
+    path.write_text(
+        "from wfpy import connect, workflow\n\n\n"
+        '@workflow(inputs={"In": object}, outputs={"Out": object})\n'
+        "def flow():\n    pass\n",
+        encoding="utf-8",
+    )
+    of_a_design = {"facade": facade} if facade else {}
+    answer = _handle_request(
+        {
+            "file": str(path),
+            "op": "wfpy.createTaskType",
+            "args": {"kind": "streamblocks" if facade else "task", "name": "N", **of_a_design},
+        }
+    )
+    assert answer.status == "ok", answer
+    text = path.read_text(encoding="utf-8")
+    path.write_text(text[: text.index("@workflow(")].rstrip() + "\n" + FLOW, encoding="utf-8")
+    assert _ran(path)["Out"] == ["x"]
+
+
+# --- an agent's reply, and a mock's values ------------------------------------------
+
+
+def _of_an_agent(transport: str, port_type: Any, mock_outputs: Any = None, **ports: Any) -> Any:
+    given = {"mock_outputs": mock_outputs} if mock_outputs is not None else {}
+
+    @agent(prompt="Rate it.", transport=transport, **given)
+    class Rater:
+        Ports = type(
+            "Ports",
+            (),
+            {
+                "In": Port[str](direction="in"),
+                "Out": Port[port_type](direction="out"),
+                **{name: Port[of](direction="out") for name, of in ports.items()},
+            },
+        )
+
+    @workflow(inputs={"In": str}, outputs={"Out": object})
+    def flow() -> None:
+        r = Rater()
+        connect("In", r.In)
+        connect(r.Out, "Out")
+
+    return flow
+
+
+@pytest.fixture
+def replies(monkeypatch: pytest.MonkeyPatch) -> Any:
+    """A model that answers with each text of a list in turn, and keeps what it
+    was asked."""
+
+    class Model:
+        def __init__(self) -> None:
+            self.texts: list[str] = []
+            self.asked: list[str] = []
+
+        def __call__(self, _spec: Any, payload: str, _verbose: bool, **_options: Any) -> Any:
+            self.asked.append(payload)
+            text = self.texts[min(len(self.asked), len(self.texts)) - 1]
+            return text, [{"role": "user", "content": payload}], None, {}
+
+    model = Model()
+    monkeypatch.setattr("wfpy.runner._invoke_agent", model)
+    return model
+
+
+@pytest.mark.parametrize(
+    ("port_type", "text", "gives"),
+    [
+        (int, "42", 42),
+        (int, " 42\n", 42),
+        (int, '{"outputs": {"Out": 42}}', 42),
+        (int, '{"rating": 7}', 7),
+        (float, "3", 3.0),
+        (float, '{"outputs": {"Out": 3}}', 3),
+        (bool, "yes", True),
+        (list, '[{"a": 1}]', [{"a": 1}]),
+        (list[int], '{"outputs": {"Out": [1, 2]}}', [1, 2]),
+        (tuple, "[1, 2]", (1, 2)),
+        (tuple[int, int], '{"outputs": {"Out": [1, 2]}}', (1, 2)),
+        (dict, '{"a": 1}', {"a": 1}),
+        (dict, '{"report": {"a": 1}}', {"a": 1}),
+        (typing.Literal["yes", "no"], "yes\n", "yes"),
+        (typing.Optional[int], "42", 42),
+        (typing.Union[int, str], "42", "42"),
+        (str, "42", "42"),
+        (str, '{"answer": "42"}', "42"),
+        (str, '{"verdict": "ok", "why": []}', '{"verdict": "ok", "why": []}'),
+        (object, '{"a": 1, "b": 2}', {"a": 1, "b": 2}),
+    ],
+)
+def test_a_reply_is_read_as_what_its_port_takes(
+    tmp_path: Path, replies: Any, port_type: Any, text: str, gives: Any
+) -> None:
+    replies.texts = [text]
+    result = run(_of_an_agent("http", port_type), {"In": "x"}, out_dir=tmp_path)
+    assert result == {"Out": [gives]}
+    assert type(result["Out"][0]) is type(gives)
+    assert len(replies.asked) == 1
+
+
+@pytest.mark.parametrize(
+    ("port", "told"),
+    [
+        (Port[int](direction="out"), "Out (type: int). "),
+        (Port[list[str]](direction="out"), "Out (type: list[str]). "),
+        (Port[str](direction="out"), "Out. "),
+        (Port[object](direction="out"), "Out. "),
+        (Port[wfpy.File](direction="out", ext=".md"), "Out (format: md). "),
+    ],
+)
+def test_a_model_is_told_the_type_of_a_port_that_takes_no_text(port: Any, told: str) -> None:
+    class Rater:
+        class Ports:
+            Out = port
+
+    ports = extract_ports(Rater)
+    assert f"Declared output ports are: {told}" in _build_agent_runtime_instruction(ports)
+
+
+def test_a_model_is_told_what_its_reply_was_and_asked_again(tmp_path: Path, replies: Any) -> None:
+    replies.texts = ["about 42", '{"outputs": {"Out": "42"}}', '{"outputs": {"Out": 42}}']
+    assert run(_of_an_agent("http", int), {"In": "x"}, out_dir=tmp_path) == {"Out": [42]}
+    first, second = replies.asked[1:]
+    assert "Output port 'Out' takes int, and your reply gave it the text 'about 42'." in first
+    assert "Output port 'Out' takes int, and your reply gave it the text '42'." in second
+    assert '{"outputs": {"Out": 0}}' in first, "an example of the port's type"
+
+
+@pytest.mark.parametrize(
+    ("port_type", "text", "shown_as"),
+    [
+        (int, "about 42", "int, and the agent gave it the text 'about 42'"),
+        (int, '{"outputs": {"Out": true}}', "int, and the agent gave it True"),
+        (str, '{"outputs": {"Out": 42}}', "str, and the agent gave it 42"),
+        (list[str], '{"outputs": {"Out": {"a": 1}}}', "list[str], and the agent gave it a dict"),
+        (wfpy.File, '{"outputs": {"Out": 42}}', "File, and the agent gave it 42"),
+    ],
+)
+def test_a_firing_fails_once_the_model_has_been_asked_twice_more(
+    tmp_path: Path, replies: Any, port_type: Any, text: str, shown_as: str
+) -> None:
+    replies.texts = [text]
+    with pytest.raises(NodeRuleBroken) as caught:
+        run(_of_an_agent("http", port_type), {"In": "x"}, out_dir=tmp_path)
+    assert str(caught.value).startswith(
+        f"r.Out takes {shown_as}. wfpy told the model so and asked again twice."
+    )
+    assert len(replies.asked) == 3
+
+
+def test_a_secret_in_a_reply_is_not_shown(
+    tmp_path: Path, replies: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("SOME_API_KEY", "sk-made-up-0123456789")
+    replies.texts = ["key sk-made-up-0123456789"]
+    with pytest.raises(NodeRuleBroken) as caught:
+        run(_of_an_agent("http", int), {"In": "x"}, out_dir=tmp_path)
+    assert "sk-made" not in str(caught.value)
+
+
+def test_a_reply_may_leave_a_port_with_nothing(tmp_path: Path, replies: Any) -> None:
+    """An agent routes by the ports it fills: the rule of a task's action, a
+    value for each port it produces, is not an agent's."""
+    replies.texts = ['{"outputs": {"Out": 1, "Note": null}}']
+    assert run(_of_an_agent("http", int, Note=int), {"In": "x"}, out_dir=tmp_path) == {"Out": [1]}
+    assert len(replies.asked) == 1
+
+
+class Article:
+    def __init__(self, title: str) -> None:
+        self.title = title
+
+
+def test_a_mock_s_value_is_held_to_its_port_at_once(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    wrong = _of_an_agent("mock", int, {"Out": "many"})
+    with pytest.raises(NodeRuleBroken) as caught:
+        run(wrong, {"In": "x"}, out_dir=tmp_path)
+    assert str(caught.value) == (
+        "r.Out takes int, and mock_outputs gives it the text 'many'. "
+        "Write a value the port takes: mock_outputs={'Out': ...}."
+    )
+    assert "re-prompting" not in capsys.readouterr().out, "a mock would say the same again"
+
+
+def test_a_mock_may_give_a_value_of_a_class_of_the_workflow(tmp_path: Path) -> None:
+    given = Article("Tokens")
+    result = run(_of_an_agent("mock", Article, {"Out": given}), {"In": "x"}, out_dir=tmp_path)
+    (article,) = result["Out"]
+    assert isinstance(article, Article) and article.title == "Tokens"
+    assert article is not given, "of its own to each firing"
+    with pytest.raises(NodeRuleBroken) as caught:
+        run(_of_an_agent("mock", Article), {"In": "x"}, out_dir=tmp_path)
+    assert str(caught.value) == (
+        "r.Out takes Article, and the mock has none to give. wfpy makes up a number, a text, a "
+        "list or a dict, and no Article: write one in mock_outputs={'Out': ...}."
+    )
+
+
+@pytest.mark.parametrize(
+    ("port_type", "value"),
+    [
+        (list[int], []),
+        (tuple[int, int], ()),
+        (typing.Optional[int], 0),
+        (typing.Optional[bool], False),
+        (typing.Literal["yes", "no"], "yes"),
+        (typing.Union[int, str], "mock:Out"),
+        (dict[str, int], {}),
+        (set, set()),
+        (object, "mock:Out"),
+    ],
+)
+def test_a_mock_makes_up_a_value_its_port_takes(tmp_path: Path, port_type: Any, value: Any) -> None:
+    @agent(prompt="p", transport="mock")
+    class A:
+        Ports = type("Ports", (), {"Out": Port[port_type](direction="out")})
+
+    meta = A._wfpy_meta
+    made = build_mock_outputs(meta.agent_spec, meta.output_ports)["Out"]
+    assert (type(made), made) == (type(value), value)
+    assert run(_of_an_agent("mock", port_type), {"In": "x"}, out_dir=tmp_path) == {"Out": [value]}
+
+
+# --- the words ------------------------------------------------------------------
+
+
+def test_a_value_is_shown_short() -> None:
+    assert shown("a" * 60) == f"the text {'a' * 37 + '...'!r}"
+    assert shown(None) == "None"
+    assert shown([1] * 1000) == "a list"
+    assert shown({}) == "a dict"
+    assert shown(int) == "the class int"
+    assert shown(Article("x")) == "an Article"
+    assert shown(wfpy.File("a.md")) == "the File 'a.md'"
+
+
+def test_no_return_type_is_none_or_says_none() -> None:
+    import inspect
+
+    for annotation in (inspect.Parameter.empty, None, type(None), "None", "'None'", " None "):
+        assert says_nothing(annotation)
+    for annotation in (int, "int", "int | None", typing.Optional[int], typing.Any):
+        assert not says_nothing(annotation)
+
+
+@pytest.mark.parametrize(
+    "words",
+    [words for *_rest, words in SHOWN_BY_THE_SOURCE.values()]
+    + [words for _body, words in AT_A_FIRING.values()]
+    + [words for _answer, words in GUARDS.values()],
+)
+def test_the_point_of_an_error_is_in_an_editor_s_one_line(words: str) -> None:
+    """The node, and what is wrong with it, before the first 65 characters end."""
+    head = words[:65]
+    assert head.startswith(("N", "n.", "The guard of n.go "))
+    assert any(
+        point in head
+        for point in (
+            "sends on no port", "a count is", "a firing sends", "starts in", "a @viewer, which",
+            "no action", "which is no port of", "no agent's reply", "returned", "was given",
+            "changed", "takes",
+        )
+    )  # fmt: skip
+
+
+# --- what stays a warning ----------------------------------------------------------
+
+NOT_ANNOTATED = _task("    def action(self, x):\n        self.seen = x\n")
+
+
+def test_an_action_that_says_no_return_type_is_warned_of(tmp_path: Path) -> None:
+    """Whether it returns a value only a firing tells: until one does, no rule
+    is broken, and its output port is never written."""
+    path = _file(tmp_path, NOT_ANNOTATED)
+    with pytest.warns(UserWarning) as caught:
+        module = _load_module(str(path))
+    (warned,) = [w for w in caught if "says no return type" in str(w.message)]
+    assert (warned.filename, warned.lineno) == (str(path), _line_of(path, "def action("))
+    assert run(module.flow, {"In": "x"}, out_dir=tmp_path / "out") == {"Out": None}
+    graph, notes = _drawings(path)[0]
+    assert _said(graph, notes) == [("warning", str(warned.message), warned.lineno)]
+
+
+def test_a_method_a_source_or_a_viewer_never_calls_is_warned_of(tmp_path: Path) -> None:
+    path = tmp_path / "flow.py"
+    path.write_text(
+        HEAD
+        + "@source\nclass Frames:\n    path: File\n\n    class Ports:\n"
+        + '        Out = Port[File](direction="out")\n\n'
+        + "    def action(self):\n        return File('other.yuv')\n\n\n"
+        + "@viewer\nclass Show:\n    class Ports:\n"
+        + '        In = Port[File](direction="in", ext=".md")\n\n'
+        + "    def action(self, In):\n        print(In)\n",
+        encoding="utf-8",
+    )
+    with pytest.warns(UserWarning) as caught:
+        _load_module(str(path))
+    assert [str(w.message) for w in caught] == [
+        "Frames.action is never called: a @source emits its path by an action wfpy "
+        "writes, and runs one of its own only when @action is written on it.",
+        "Show.action is never called: a @viewer runs no action. wfpy takes the tokens "
+        "it is sent, and the IDE opens what they name; code to run on each token goes "
+        "in a @task.",
+    ]
+
+
+def test_the_examples_break_no_rule(tmp_path: Path) -> None:
+    examples = sorted((REPO / "examples").glob("*.py")) + sorted(
+        (REPO / "examples" / "advanced").glob("*.py")
+    )
+    assert len(examples) > 15
+    for example in examples:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", UserWarning)
+            _load_module(str(example))

@@ -497,7 +497,9 @@ def told_to_the_person(exc: BaseException) -> str | None:
       only wfpy's wait for the answer;
     - an input that a generation cannot be given, a file that is not there or
       is no text (``_generation_runtime.InputRefused``);
-    - a file a token names, gone when wfpy copies it (`FileGone`).
+    - a file a token names, gone when wfpy copies it (`FileGone`);
+    - a node, or its class, that does what the model forbids
+      (``_node_rules.NodeRuleBroken``), which says its place in the source.
     """
     from wfpy._generation_runtime import InputRefused
     from wfpy._http_media_runtime import Failure
@@ -508,6 +510,7 @@ def told_to_the_person(exc: BaseException) -> str | None:
         ModelHostStartError,
         ModelHostTimeout,
     )
+    from wfpy._node_rules import NodeRuleBroken
     from wfpy.connectors import SettingRefused
 
     said = refusal(exc)
@@ -524,6 +527,7 @@ def told_to_the_person(exc: BaseException) -> str | None:
         Failure,
         InputRefused,
         FileGone,
+        NodeRuleBroken,
     )
     return str(exc) if isinstance(exc, told) else None
 

@@ -4,15 +4,15 @@ names.
 A key is the port's name or the attribute that declares it (``X`` or ``A`` of
 ``A = Port[str](name="X")``). A class may have an action whose keys name ports
 only a subclass declares, or only its base, so nothing is said of a key where
-the class is made: a node, whose class is the one that runs, is warned of when
-it is put into a graph (`check_node`, from `graph.WorkflowGraph.register_actor`),
-and in the same words by the sidecar's drawing (`static_key_faults`). A key
-stops no build: the node's other actions fire."""
+the class is made: a node, whose class is the one that runs, is refused when it
+is put into a graph (`_node_rules.check_node`), and the drawing of a file says
+it on the node in the same words (`_node_rules.static_faults`)."""
 
 from __future__ import annotations
 
 import ast
-from typing import Any, Iterable
+import builtins
+from typing import Any, Iterable, NamedTuple
 
 from wfpy.types import port_side_by_name
 
@@ -79,18 +79,15 @@ def key_faults(
     side = "in" if keyword == "consumes" else "out"
     names = {attr: name for attr, name, _direction in ports}
     owner = action.split(".", 1)[0]
-    # An action that waits for such a key never fires; one that gives such a
-    # key fires, and its other ports are served.
-    so = f"{action} can never fire" if keyword == "consumes" else action
     of = f" The action is written in {written_in}." if written_in != owner else ""
     found: list[str] = []
-    for key, count in keys.items():
+    for key in keys:
         attr = port_of_key(key, side, ports)
         if attr is None:
-            text = _names_none(action, keyword, key, count, ports)
+            text = _names_none(action, keyword, key, ports)
         elif names[attr] != key:
             text = (
-                f"{so}: {keyword} names the port {names[attr]!r} twice, as "
+                f"{action}: {keyword} names the port {names[attr]!r} twice, as "
                 f"{names[attr]!r} and as {key!r}. Write it once."
             )
         else:
@@ -99,7 +96,7 @@ def key_faults(
     return found
 
 
-def _names_none(action: str, keyword: str, key: Any, count: Any, ports: list[PortRow]) -> str:
+def _names_none(action: str, keyword: str, key: Any, ports: list[PortRow]) -> str:
     side, kind, other = (
         ("in", "input", "output") if keyword == "consumes" else ("out", "output", "input")
     )
@@ -121,15 +118,8 @@ def _names_none(action: str, keyword: str, key: Any, count: Any, ports: list[Por
     else:
         hint = f"Its {kind} ports are {', '.join(could[:-1])} and {could[-1]}"
     named = any(key in port[:2] for port in ports)
-    if keyword == "consumes":
-        if named:
-            # A run takes a connection into an output, whose queue has the
-            # port's name: an action that waits for that name fires then.
-            sure = "may" if any(key == port[1] for port in ports) else "can"
-            return f"{action} {sure} never fire: {key!r} is an output port of {owner}. {hint}."
-        return f"{action} can never fire: {owner} has no port {key!r}. {hint}."
     what = f"an {other} port of {owner}" if named else f"no port of {owner}"
-    return f"{action}: {keyword}={{{key!r}: {count!r}}} names {what}. {hint}."
+    return f"{action} {keyword} {key!r}, which is {what}. {hint}."
 
 
 def rows_of(ports: dict[str, Any]) -> list[PortRow]:
@@ -155,47 +145,38 @@ def _runs_its_actions(kind: str, facade: Any) -> bool:
     )
 
 
-def check_node(meta: Any) -> None:
-    """Warn of each key of an action that names no port of the class of
-    ``meta``, that of a node, at the line of the action: once a class, as
-    Python counts a warning of one text and line. The run goes on."""
-    facade = (meta.annotations.get("streamblocks") or {}).get("facade")
-    if not _runs_its_actions(meta.kind, facade):
-        return
-    from wfpy._dropped_values import warn_at_the_action
+class Written(NamedTuple):
+    """An action as the source writes it."""
 
-    ports = rows_of(meta.ports)
-    for adef in meta.actions:
-        written_in = next(
-            (
-                klass.__name__
-                for klass in reversed(meta.cls.__mro__)
-                for held in vars(klass).values()
-                if getattr(getattr(held, "_wfpy_action", None), "fn", None) is adef.fn
-            ),
-            meta.name,
-        )
-        for keyword, keys in (("consumes", adef.consumes), ("produces", adef.produces)):
-            for fault in key_faults(f"{meta.name}.{adef.name}", keyword, keys, ports, written_in):
-                warn_at_the_action(adef.fn, meta.cls, fault)
+    #: The class whose body has it.
+    owner: str
+    file: str
+    line: int
+    #: The keywords of its `@action`.
+    keywords: dict[str, ast.expr]
+    fn: ast.stmt
 
 
-#: An action as the source writes it: the class it is written in, its file and
-#: line, and the keywords of its `@action`.
-_Written = tuple[str, str, int, dict[str, ast.expr]]
-#: A class and the bases it is read by, each with its file.
-_Chain = list[tuple[Any, ast.ClassDef]]
+class ActionsRead(NamedTuple):
+    """The actions of a class, as its source tells them."""
+
+    #: The classes they are read from, itself first, each with its file.
+    chain: list[tuple[Any, ast.ClassDef]]
+    #: Those a run finds, by their names.
+    actions: dict[str, Written]
+    #: The names that may be an action too: a method under a decorator that is
+    #: not wfpy's, a value that is not written out (``go = made()``).
+    unsure: set[str]
 
 
-def _static_actions(index: Any, definition: Any) -> tuple[_Chain, dict[str, _Written]] | None:
-    """The actions a run finds of class ``definition`` of the project, by
-    their names, and the classes they are read from, itself first; None where
-    a base is not followed. A class's own action takes the place of its
-    base's; one that may be something else is left out."""
+def _static_actions(index: Any, definition: Any) -> ActionsRead | None:
+    """The actions a run finds of class ``definition`` of the project; None
+    where a base is not followed. A class's own action takes the place of its
+    base's."""
     from wfpy._agent_source import wfpy_name
     from wfpy._project_index import Definition
 
-    chain: _Chain = []
+    chain: list[tuple[Any, ast.ClassDef]] = []
     at = definition
     while True:
         node = index.definition_node(at)
@@ -211,90 +192,104 @@ def _static_actions(index: Any, definition: Any) -> tuple[_Chain, dict[str, _Wri
         at = index.binding(at.file, base.id)
         if not isinstance(at, Definition):
             return None
-    actions: dict[str, _Written] = {}
+    actions: dict[str, Written] = {}
+    unsure: set[str] = set()
     for file, klass in reversed(chain):
-        own: dict[str, _Written] = {}
+        own: dict[str, Written] = {}
         for stmt in klass.body:
             if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 own.pop(stmt.name, None)
                 by_word = {wfpy_name(index.tree(file), d): d for d in stmt.decorator_list}
                 if not set(by_word) <= {"action", "guard"}:
-                    actions.pop(stmt.name, None)  # what it is is not known
+                    actions.pop(stmt.name, None)
+                    if not all(_is_a_builtin_kind(d) for d in stmt.decorator_list):
+                        unsure.add(stmt.name)  # what it is is not known
                 elif "action" in by_word:
                     line = stmt.decorator_list[0].lineno  # as a function's first line is
                     given = _keywords(by_word["action"])
-                    own[stmt.name] = (klass.name, str(file), line, given)
+                    own[stmt.name] = Written(klass.name, str(file), line, given, stmt)
+                    unsure.discard(stmt.name)
             else:
                 for name in _names_bound(stmt):
                     own.pop(name, None)
-                    if not isinstance(getattr(stmt, "value", None), ast.Constant):
+                    value = getattr(stmt, "value", None)
+                    if not isinstance(value, ast.Constant):
                         actions.pop(name, None)  # it may be an action
+                    if value is not None and _may_be_an_action(index.tree(file), value):
+                        unsure.add(name)
         actions.update(own)
-    return chain, actions
+    return ActionsRead(chain, actions, unsure)
 
 
-def static_key_faults(
-    index: Any, definition: Any, kind: str, ports: list[dict[str, Any]]
-) -> list[tuple[str, str, int]]:
-    """What `check_node` says of a node of class ``definition`` of the
-    project, with the file and the line of the action, read from the source
-    alone, ``ports`` as `_project_index.declared_ports` reads them all.
-    Nothing is said of a class the source does not wholly tell: one that is
-    not certain (`_told_whole`), an action under a decorator that is not
-    wfpy's, keys that are no literals."""
-    read = _static_actions(index, definition)
-    if read is None:
-        return []
-    chain, actions = read
-    owner = chain[0][1]
-    if not _runs_its_actions(kind, _facade(owner)):
-        return []
-    rows = rows_declared(ports)
-    found: list[tuple[str, str, int]] = []
-    for name, (written_in, path, line, given) in actions.items():
-        for keyword, side in (("consumes", "in"), ("produces", "out")):
-            keys = _literal_keys(given.get(keyword))
-            if keys is not None:
-                named = keys_by_name(keys, side, rows)
-                where = f"{owner.name}.{name}"
-                found.extend(
-                    (fault, path, line)
-                    for fault in key_faults(where, keyword, named, rows, written_in)
-                )
-    # Looked at last: only of a class there is something to say of.
-    if found and all(_told_whole(index.tree(file), klass) for file, klass in chain):
-        return found
-    return []
+def _is_a_builtin_kind(decorator: ast.expr) -> bool:
+    """Whether a decorator makes of a method something Python has a word for,
+    which is no action."""
+    return isinstance(decorator, ast.Name) and decorator.id in (
+        "property",
+        "staticmethod",
+        "classmethod",
+    )
 
 
-def static_may_use(
-    index: Any, definition: Any, kind: str, ports: list[dict[str, Any]], attr: str, side: str
-) -> bool:
+#: What a class body may write for a value that is a new one of Python's own.
+_NEW_VALUES = (
+    ast.Constant,
+    ast.List,
+    ast.Tuple,
+    ast.Dict,
+    ast.Set,
+    ast.ListComp,
+    ast.DictComp,
+    ast.SetComp,
+    ast.GeneratorExp,
+    ast.JoinedStr,
+    ast.Lambda,
+    ast.BinOp,
+    ast.UnaryOp,
+    ast.Compare,
+)
+
+
+def _may_be_an_action(tree: ast.Module, value: ast.expr) -> bool:
+    """Whether a value a class body of module ``tree`` gives a name may be an
+    action: not one that is written out, nor one that a class of Python's or
+    of wfpy's makes (``set()``, ``File(path="x")``)."""
+    from wfpy._agent_source import module_bindings, wfpy_name
+
+    if isinstance(value, _NEW_VALUES):
+        return False
+    if isinstance(value, ast.Call) and isinstance(value.func, ast.Name):
+        made_by = value.func.id
+        if isinstance(getattr(builtins, made_by, None), type):
+            return bool(module_bindings(tree, made_by))
+        return wfpy_name(tree, value) in (None, "action", "guard")
+    return True
+
+
+def static_may_use(index: Any, definition: Any, kind: str, side: str) -> bool:
     """Whether an action of a node of class ``definition`` may take a token
-    from (``side`` ``in``), or put one on (``out``), its port ``attr``, which
-    is declared on the other side: a run does, once something is connected
-    there. So it may of a class the source does not wholly tell."""
+    from (``side`` ``in``), or put one on (``out``), a port that is declared
+    on the other side. No key says so, since a node with a key that names no
+    port of its side is refused (`_node_rules.check_node`); an action with no
+    ``consumes`` takes from whatever is connected. So it may, on either side,
+    of a class the source does not wholly tell."""
     read = _static_actions(index, definition)
     if read is None:
         return True
-    chain, actions = read
+    chain, actions, unsure = read
     if not _runs_its_actions(kind, _facade(chain[0][1])):
         return False
     if not all(_told_whole(index.tree(file), klass) for file, klass in chain):
         return True
-    name = next(str(port["name"]) for port in ports if port["attr"] == attr)
-    if not actions:
-        # An inferred action gives its value to each port of an output's name.
-        return side == "out" and port_side_by_name(name) == "out"
-    for *_place, given in actions.values():
-        value = given.get("consumes" if side == "in" else "produces")
-        if value is None:
-            return True  # it takes from, or gives to, whatever is connected
-        keys = _literal_keys(value)
-        # Its attribute names a port of the side it is declared on alone.
-        if keys is None or name in keys:
-            return True
-    return False
+    return side == "in" and (
+        bool(unsure)
+        or any(_is_none(written.keywords.get("consumes")) for written in actions.values())
+    )
+
+
+def _is_none(value: ast.expr | None) -> bool:
+    """Whether a keyword is not given, or is written ``None``, which is the same."""
+    return value is None or (isinstance(value, ast.Constant) and value.value is None)
 
 
 def _names_bound(stmt: ast.stmt) -> list[str]:
@@ -385,17 +380,3 @@ def _facade(node: ast.ClassDef) -> Any:
                 return None
             return facade.value if isinstance(facade, ast.Constant) else "instance"
     return None
-
-
-def _literal_keys(value: ast.expr | None) -> dict[str, int] | None:
-    """The keys a dict display writes, all of them strings; else None."""
-    if not isinstance(value, ast.Dict):
-        return None
-    keys: dict[str, int] = {}
-    for key, count in zip(value.keys, value.values):
-        if not (isinstance(key, ast.Constant) and isinstance(key.value, str)):
-            return None
-        if not isinstance(count, ast.Constant):
-            return None
-        keys[key.value] = count.value  # type: ignore[assignment]
-    return keys

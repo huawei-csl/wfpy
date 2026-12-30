@@ -1,6 +1,6 @@
 """Tests for wfpy graph module."""
 
-from wfpy import action, task, workflow, connect, if_, loop, Port, agent, viewer
+from wfpy import action, guard, task, workflow, connect, if_, loop, Port, agent, viewer
 from wfpy.graph import WorkflowGraph, export_graph_json
 from wfpy.types import PortInstance
 
@@ -13,8 +13,8 @@ class TestWorkflowGraph:
             class Ports:
                 In = Port[int]()
 
-            def action(self, x: int) -> int:
-                return x
+            def action(self, x: int) -> None:
+                print(x)
 
         graph = WorkflowGraph("test")
         inst = T()
@@ -37,8 +37,8 @@ class TestWorkflowGraph:
             class Ports:
                 In = Port[int]()
 
-            def action(self, x: int) -> int:
-                return x
+            def action(self, x: int) -> None:
+                print(x)
 
         graph = WorkflowGraph("test")
         a = A()
@@ -99,9 +99,8 @@ class TestControlScopes:
 
             _done: bool = False
 
+            @guard(lambda self: not self._done)
             def action(self) -> int:
-                if self._done:
-                    return None  # type: ignore[return-value]
                 self._done = True
                 return self.value
 
@@ -110,8 +109,8 @@ class TestControlScopes:
             class Ports:
                 In = Port[int]()
 
-            def action(self, x: int) -> int:
-                return x
+            def action(self, x: int) -> None:
+                print(x)
 
         @workflow(inputs={"Input": int}, outputs={"Output": int})
         def wf():
