@@ -30,7 +30,7 @@ class TestWorkflowGraph:
                 Out = Port[int]()
 
             def action(self) -> int:
-                return 1
+                raise NotImplementedError  # planned, never run
 
         @task
         class B:
