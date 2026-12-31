@@ -2221,9 +2221,15 @@ def test_a_file_edited_between_two_drawings_is_drawn_as_it_is_now(tmp_path: Path
     static, sidecar = drawn()
     assert set(static["o"]) == set(sidecar["o"]) == {"unread"}
     assert static["g"]["options"] == {"steps": 3}
-    # The workflow function binds the name itself.
+    # The workflow function binds the name itself: to the other class, whose
+    # node a run makes, or to what only a run says.
     path.write_text(
         _REDRAWN.replace("    g = Gen()\n", "    Own = Gen\n    g = Gen()\n"), encoding="utf-8"
+    )
+    static, sidecar = drawn()
+    assert static["o"]["options"] == sidecar["o"]["options"] == {"steps": 3}
+    path.write_text(
+        _REDRAWN.replace("    g = Gen()\n", "    Own = [Gen][0]\n    g = Gen()\n"), encoding="utf-8"
     )
     static, sidecar = drawn()
     assert static["o"] == sidecar["o"]
@@ -2276,7 +2282,7 @@ def test_a_class_a_workflow_binds_is_said_where_this_python_does_not_parse_the_f
         '        Image = Port[File](direction="out", ext=".png")\n\n\n'
         '@workflow(inputs={"S": str}, outputs={"Image": File})\n'
         "def flow() -> None:\n"
-        "    Gen = Other\n"
+        "    Gen = [Other][0]\n"
         '    label = f"{"a"}"\n'
         "    g = Gen()\n"
         '    connect("S", g.Subject)\n'

@@ -14,6 +14,8 @@ import types as _pytypes
 from urllib.parse import urlparse
 from typing import Any, Mapping, TypeVar
 
+from wfpy._port_value import NoValue
+
 __all__ = [
     "Port",
     "Resource",
@@ -371,17 +373,18 @@ class PortFactory:
         self,
         name: str | None = None,
         *,
-        direction: str = "inout",
+        direction: str | None = None,
         ext: str = "",
         validate: list[str] | None = None,
     ) -> PortDescriptor:
         descriptor = PortDescriptor(
             name=name,
             port_type=self._type,
-            direction=direction,
+            direction="inout" if direction is None else direction,
             ext=ext or _type_ext(self._type),
             validate=validate or [],
         )
+        descriptor.either_side = direction == "inout"
         if ext and _type_ext(self._type) and ext != _type_ext(self._type):
             # Two extensions for one port: refused when the class is made
             # (`extract_ports`), where the port has its name.
@@ -443,6 +446,10 @@ class PortDescriptor:
     aliases: tuple[str, ...] = dataclasses.field(
         default=(), init=False, repr=False, compare=False
     )
+    # Whether the declaration writes `direction="inout"`: such a port stands on
+    # either side of a connection, one that writes no direction on the side its
+    # name gives. Both have the `direction` "inout".
+    either_side: bool = dataclasses.field(default=False, init=False, repr=False, compare=False)
     # A port with no stated direction is warned of once, however many classes
     # share its declaration and however often their ports are read.
     _direction_warned: bool = dataclasses.field(
@@ -466,12 +473,13 @@ class PortDescriptor:
 # PortInstance — runtime reference to an actor's port (for connect())
 # ---------------------------------------------------------------------------
 
-@dataclasses.dataclass
-class PortInstance:
+@dataclasses.dataclass(eq=False)
+class PortInstance(NoValue):
     """A reference to a specific port on a specific actor instance.
 
     Created at runtime when you access ``actor_instance.PortName`` inside a
-    ``@workflow`` function.
+    ``@workflow`` function. There it is no value: to compare it, to test it
+    or to compute with it is refused (``_port_value``).
     """
 
     actor_instance: Any  # ActorInstance (forward ref to avoid circular)
@@ -482,8 +490,16 @@ class PortInstance:
         return self.port_descriptor.name or self.port_descriptor.attr_name
 
     def __repr__(self) -> str:
-        actor_name = getattr(self.actor_instance, "_wfpy_instance_name", "?")
-        return f"PortInstance({actor_name}.{self.port_name})"
+        # Of two ports of a node this text tells which one it is, so where an
+        # input and an output have one name it says the side too.
+        actor_name, name = getattr(self.actor_instance, "_wfpy_instance_name", "?"), self.port_name
+        meta = getattr(self.actor_instance, "_wfpy_meta", None)
+        both = all(name in getattr(meta, f"{side}_ports", ()) for side in ("input", "output"))
+        side = f", {port_side(name, self.port_descriptor.direction)}" if both else ""
+        return f"PortInstance({actor_name}.{name}{side})"
+
+    def _identity(self) -> tuple[Any, ...]:
+        return self.actor_instance, self.port_descriptor
 
     # Support >> operator for pipeline syntax
     def __rshift__(self, other: PortInstance | str) -> PortInstance:

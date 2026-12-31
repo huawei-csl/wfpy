@@ -451,7 +451,7 @@ class Flow:
         Clip = Port[File](ext=".gif")
         Result = Port[File](ext=".mp4")
 
-    connections = [("Image", "Image"), ("Clip", "Result")]
+    connections = []
 """,
     )
     lines = path.read_text(encoding="utf-8").splitlines()
@@ -749,6 +749,8 @@ def test_a_side_only_connections_tell_of_refuses_nothing(tmp_path: Path) -> None
 
 
 OUT, TEXT = {"type": "actor", "actor": "a", "port": "Text"}, {"type": "workflow", "name": "Text"}
+#: `PAIR` with no producer into `b.Hint`: a connection can go into it.
+FREE = PAIR.replace("    connect(a.Said, b.Hint)\n", "")
 
 
 @pytest.mark.parametrize(
@@ -774,7 +776,7 @@ OUT, TEXT = {"type": "actor", "actor": "a", "port": "Text"}, {"type": "workflow"
 def test_a_connection_is_checked_as_it_is_written(tmp_path: Path, ends: dict[str, Any]) -> None:
     """`checkConnection` answers what `connect` does to the same request, and
     writes nothing."""
-    path = _written(tmp_path, PAIR)
+    path = _written(tmp_path, FREE)
     before = path.read_bytes()
 
     checked = _asked(path, "checkConnection", workflow="parent", **ends)
@@ -795,7 +797,7 @@ def test_a_connection_is_checked_as_its_file_is_written(tmp_path: Path) -> None:
     """A file of another encoding is written only for a caller that says it
     can take it."""
     path = tmp_path / "flow.py"
-    path.write_bytes(("# -*- coding: latin-1 -*-\n# é" + PAIR).encode("latin-1"))
+    path.write_bytes(("# -*- coding: latin-1 -*-\n# é" + FREE).encode("latin-1"))
     ends = {"workflow": "parent", "from_expr": "a.Text", "to_expr": "b.Hint"}
     for more, status in (({}, "error"), ({"nonUtf8Writes": True}, "ok")):
         checked = _asked(path, "checkConnection", **ends, **more)

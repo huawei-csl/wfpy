@@ -25,9 +25,8 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
-from . import _child_group, _run_folder
+from . import _child_group, _run_folder, _tokens
 from ._file_names import output_file
-from ._run_artifacts import _record_edge_token
 from ._stdio_runtime import say
 from .core import TaskMeta
 from .types import Resource, infer_resource_kind
@@ -73,11 +72,10 @@ def _hand_on_network(actor: Any, network: str, plan: Any) -> bool:
     meta: TaskMeta = actor.meta
     connected = [name for name in meta.input_ports if actor.in_queues.get(name)]
     if connected:
-        if any(q.size() == 0 for name in connected for q in actor.in_queues[name]):
+        if any(actor.in_queues[name][0].size() == 0 for name in connected):
             return False
         for name in connected:
-            for q in actor.in_queues[name]:
-                q.dequeue()
+            actor.in_queues[name][0].dequeue()
     elif actor.fire_count > 0:
         return False
 
@@ -86,11 +84,7 @@ def _hand_on_network(actor: Any, network: str, plan: Any) -> bool:
     except OSError:
         plan.wf_input_resource_paths.add(network)
     for port_name in meta.output_ports:
-        for q in actor.out_queues.get(port_name, []):
-            q.enqueue(network)
-            # The overlay's last token, as every other step records it: an
-            # edge it is missing from is drawn as never having carried one.
-            _record_edge_token(plan, q, network)
+        _tokens.send(plan, actor, port_name, network)
     actor.fire_count += 1
     return True
 
@@ -121,13 +115,12 @@ def _step_streamblocks_instance(
     # Every input must have a token, as for any other actor.
     for port_name in meta.input_ports:
         queues = actor.in_queues.get(port_name) or []
-        if not queues or any(q.size() == 0 for q in queues):
+        if not queues or queues[0].size() == 0:
             return False
 
     input_values: dict[str, str] = {}
     for port_name in meta.input_ports:
-        for q in actor.in_queues.get(port_name, []):
-            input_values[port_name] = str(q.dequeue())
+        input_values[port_name] = str(actor.in_queues[port_name][0].dequeue())
 
     # One directory per firing for anything folder-shaped, so a rewritten design
     # keeps its earlier versions instead of overwriting them.
@@ -183,9 +176,7 @@ def _step_streamblocks_instance(
         _collect_artifacts(proc.stdout, Path(output_values[artifact_port]), actor.name)
 
     for port_name, value in output_values.items():
-        for q in actor.out_queues.get(port_name, []):
-            q.enqueue(value)
-            _record_edge_token(plan, q, value)
+        _tokens.send(plan, actor, port_name, value)
 
     actor.fire_count += 1
     return True

@@ -2407,7 +2407,19 @@ def cmd_templates(args: argparse.Namespace) -> None:
 
 
 def cmd_plan(args: argparse.Namespace) -> None:
-    """Execute the 'plan' sub-command — export plan JSON."""
+    """Execute the 'plan' sub-command — export plan JSON. A workflow refused
+    for its wiring is one ``Error:`` line and exit 1, as ``wfpy run`` says
+    it, where it is not drawn with the error on it (``--best-effort``)."""
+    from wfpy.graph import ConnectionRefused, TwoSources
+
+    try:
+        _plan(args)
+    except (ConnectionRefused, TwoSources) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        sys.exit(1)
+
+
+def _plan(args: argparse.Namespace) -> None:
     from wfpy.runner import build_plan, export_plan_json, _build_workflow_graph
     from wfpy.graph import export_graph_json
     from wfpy.partial import build_partial_graph

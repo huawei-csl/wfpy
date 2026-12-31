@@ -122,12 +122,8 @@ def _names_none(action: str, keyword: str, key: Any, count: Any, ports: list[Por
         hint = f"Its {kind} ports are {', '.join(could[:-1])} and {could[-1]}"
     named = any(key in port[:2] for port in ports)
     if keyword == "consumes":
-        if named:
-            # A run takes a connection into an output, whose queue has the
-            # port's name: an action that waits for that name fires then.
-            sure = "may" if any(key == port[1] for port in ports) else "can"
-            return f"{action} {sure} never fire: {key!r} is an output port of {owner}. {hint}."
-        return f"{action} can never fire: {owner} has no port {key!r}. {hint}."
+        why = f"{key!r} is an output port of {owner}" if named else f"{owner} has no port {key!r}"
+        return f"{action} can never fire: {why}. {hint}."
     what = f"an {other} port of {owner}" if named else f"no port of {owner}"
     return f"{action}: {keyword}={{{key!r}: {count!r}}} names {what}. {hint}."
 
@@ -267,33 +263,13 @@ def static_key_faults(
     return []
 
 
-def static_may_use(
-    index: Any, definition: Any, kind: str, ports: list[dict[str, Any]], attr: str, side: str
-) -> bool:
-    """Whether an action of a node of class ``definition`` may take a token
-    from (``side`` ``in``), or put one on (``out``), its port ``attr``, which
-    is declared on the other side: a run does, once something is connected
-    there. So it may of a class the source does not wholly tell."""
+def class_told(index: Any, definition: Any) -> bool:
+    """Whether the source tells every port of class ``definition`` of the
+    project: it and each class it is read from is certain (`_told_whole`)."""
     read = _static_actions(index, definition)
-    if read is None:
-        return True
-    chain, actions = read
-    if not _runs_its_actions(kind, _facade(chain[0][1])):
-        return False
-    if not all(_told_whole(index.tree(file), klass) for file, klass in chain):
-        return True
-    name = next(str(port["name"]) for port in ports if port["attr"] == attr)
-    if not actions:
-        return False  # an inferred action goes by the directions declared
-    for *_place, given in actions.values():
-        value = given.get("consumes" if side == "in" else "produces")
-        if value is None:
-            return True  # it takes from, or gives to, whatever is connected
-        keys = _literal_keys(value)
-        # Its attribute names a port of the side it is declared on alone.
-        if keys is None or name in keys:
-            return True
-    return False
+    return read is not None and all(
+        _told_whole(index.tree(file), klass) for file, klass in read[0]
+    )
 
 
 def _names_bound(stmt: ast.stmt) -> list[str]:

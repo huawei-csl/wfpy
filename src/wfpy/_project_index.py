@@ -24,15 +24,19 @@ from __future__ import annotations
 import ast
 import dataclasses
 import os
+import re
 import warnings
 from pathlib import Path
-from typing import Iterator, Mapping, cast
+from typing import TYPE_CHECKING, Iterable, Iterator, Mapping, Sequence, cast
 
 from wfpy._source_bytes import SourceError
 from wfpy._source_bytes import source_text as read_source_text
 from wfpy._source_repair import SourceFault, repair_source
 from wfpy._source_text import signature_parameters
 from wfpy.types import port_side, resource_names, shared_name_refusal, type_ext, type_text
+
+if TYPE_CHECKING:
+    from wfpy._connection_rules import PortOf
 
 # Folders that hold no project source: environments, caches, build output.
 _SKIP_DIRS = {
@@ -142,6 +146,12 @@ class ProjectIndex:
         self._trees: dict[Path, ast.Module | None] = {}
         self._texts: dict[Path, str | None] = {}
         self.errors: dict[Path, str] = {}
+        self._bound: dict[tuple[Path, str, bool], Definition | External | None] = {}
+        self._imports: dict[Path, list[ast.Import | ast.ImportFrom]] = {}
+        self._two: dict[tuple[Path, str], bool] = {}
+        self._modules: dict[Path, dict[str, Path]] = {}
+        self._resolved: dict[Path, Path] = {}
+        self._names_bound: dict[Path, tuple[ast.Module, frozenset[str]]] = {}
         # For a reader that only draws: a file that does not parse is read
         # from a repaired copy of its text (`_source_repair`). An op that
         # edits leaves this off, so it never acts on what a repair left out.
@@ -158,6 +168,12 @@ class ProjectIndex:
 
     # ── Files ──────────────────────────────────────────────────────────
 
+    def _whole(self, path: Path) -> Path:
+        """``path.resolve()``, asked of the disk once."""
+        if path not in self._resolved:
+            self._resolved[path] = path.resolve()
+        return self._resolved[path]
+
     def files(self) -> list[Path]:
         found: list[Path] = []
         for folder, dirs, names in os.walk(self.root):
@@ -168,7 +184,7 @@ class ProjectIndex:
         return found
 
     def text(self, path: Path) -> str | None:
-        path = path.resolve()
+        path = self._whole(path)
         if path not in self._texts:
             try:
                 self._texts[path] = read_source_text(path)
@@ -183,10 +199,30 @@ class ProjectIndex:
         path = Path(path).resolve()
         self._texts[path] = text
         self._trees.pop(path, None)
+        for read in (self._bound, self._imports, self._two, self._modules):
+            read.clear()
         self.errors.pop(path, None)
 
+    def drawn_with(self, path: str | Path, text: str) -> "ProjectIndex":
+        """An index for a reader that only draws, with ``path`` read as
+        ``text``: a file this one has read is not read again, and a repaired
+        copy the reader makes stays its own."""
+        drawn = ProjectIndex.__new__(ProjectIndex)
+        drawn.__dict__.update(self.__dict__)
+        drawn._texts = dict(self._texts)
+        # One that does not parse is asked again, for its repaired copy.
+        drawn._trees = {file: tree for file, tree in self._trees.items() if tree is not None}
+        drawn.errors = dict(self.errors)
+        drawn._names_bound = dict(self._names_bound)
+        drawn.faults = dict(self.faults)
+        # What its files' names are bound to is its own: one of them differs.
+        drawn._bound, drawn._imports, drawn._two, drawn._modules = {}, {}, {}, {}
+        drawn.repair_unparsed = True
+        drawn.use_text(path, text)
+        return drawn
+
     def tree(self, path: Path) -> ast.Module | None:
-        path = path.resolve()
+        path = self._whole(path)
         if path not in self._trees:
             text = self.text(path)
             tree: ast.Module | None = None
@@ -270,6 +306,133 @@ class ProjectIndex:
         module = node.module or ""
         return self.module_file(module, near=file), module
 
+    def by_import(
+        self, file: Path, stmt: ast.Import | ast.ImportFrom, ref: str
+    ) -> tuple[Path, str] | None:
+        """The project file and the name in it that ``ref``, a name or a dotted
+        one, is where ``stmt``, an import of ``file``, binds its first name:
+        ``tasks.Take`` after ``import tasks`` or ``from pkg import tasks``."""
+        head, _, rest = ref.partition(".")
+        for alias in stmt.names:
+            if (alias.asname or alias.name.split(".")[0]) != head:
+                continue
+            if isinstance(stmt, ast.ImportFrom):
+                source, dotted = self._import_source(file, stmt)
+                if source is not None and not rest:
+                    return source, alias.name
+                module = f"{dotted}.{alias.name}"
+            else:
+                module = alias.name if alias.asname else head
+            within, _, name = rest.rpartition(".")
+            found = self.module_file(f"{module}.{within}" if within else module, near=file)
+            return (found, name) if found is not None and name else None
+        return None
+
+    def defined(self, file: Path, ref: str) -> Definition | External | None:
+        """What ``ref``, a name or a dotted one, is in ``file``: by the module's
+        own bindings, or by an import that a function of the file writes."""
+        bound = _ref_binding(self, file, ref)[0]
+        if bound is not None and self.binding(self._whole(file), ref.partition(".")[0]) is not None:
+            return bound
+        for stmt in self._inner_imports(file):
+            at = self.by_import(file, stmt, ref)
+            if at is not None:
+                return _past_aliases(self, self.binding(*at))
+        return bound
+
+    def modules(self, file: Path) -> dict[str, Path]:
+        """The files of the project that ``file`` imports whole, by the text it
+        reads each with: ``tasks`` after ``import tasks`` or ``from pkg import
+        tasks``, ``pkg.tasks`` after ``import pkg.tasks``."""
+        file = self._whole(file)
+        if file not in self._modules:
+            tree, found = self.tree(file), self._modules.setdefault(file, {})
+            statements = _module_statements(tree.body if tree is not None else [])
+            for stmt in (*statements, *self._inner_imports(file)):
+                for alias in stmt.names if isinstance(stmt, (ast.Import, ast.ImportFrom)) else ():
+                    dotted = alias.name
+                    if isinstance(stmt, ast.ImportFrom):
+                        source, package = self._import_source(file, stmt)
+                        if source is not None and source.name != "__init__.py":
+                            continue  # a name of a module, and no module
+                        dotted = f"{package}.{alias.name}"
+                    at = self.module_file(dotted, near=file)
+                    if at is not None:
+                        found[alias.asname or alias.name] = at
+        return self._modules[file]
+
+    def packaged(self, file: Path, dotted: str) -> Path | None:
+        """The file of the project that ``dotted`` is where the module ``file``
+        writes ``from pkg import dotted``."""
+        tree, found = self.tree(file), None
+        for stmt in _module_statements(tree.body if tree is not None else []):
+            if isinstance(stmt, ast.ImportFrom):
+                found = self.by_import(file, stmt, f"{dotted}.*") or found
+        return found[0] if found is not None else None
+
+    def imports_own(self, file: Path, name: str) -> bool:
+        """Whether a ``from ... import`` of ``file`` takes ``name`` from a file of
+        the project, and not from a library."""
+        tree = self.tree(file)
+        statements = _module_statements(tree.body if tree is not None else [])
+        return any(
+            self._import_source(file, stmt)[0] is not None
+            for stmt in (*statements, *self._inner_imports(file))
+            if isinstance(stmt, ast.ImportFrom)
+            and any((alias.asname or alias.name) == name for alias in stmt.names)
+        )
+
+    def _inner_imports(self, file: Path) -> list[ast.Import | ast.ImportFrom]:
+        """The imports that the functions and the classes of ``file`` write."""
+        file = self._whole(file)
+        if file not in self._imports:
+            tree = self.tree(file)
+            self._imports[file] = [
+                node
+                for stmt in _module_statements(tree.body if tree is not None else [])
+                if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+                for node in ast.walk(stmt)
+                if isinstance(node, (ast.Import, ast.ImportFrom))
+            ]
+        return self._imports[file]
+
+    def given_two(self, file: Path, name: str) -> bool:
+        """Whether lines of module ``file`` give ``name`` more than one thing, so
+        that `binding` may not say the one a run has: a function written twice, a
+        class that a later line, an ``if`` or a function changes (``Take = Other``).
+        One thing imported from two places (``try: from a import x``, ``except
+        ImportError: from b import x``) is one."""
+        file = self._whole(file)
+        if (file, name) not in self._two:
+            tree = self.tree(file)
+            given: dict[object, bool] = {}
+            for stmt in _module_statements(tree.body if tree is not None else [], True):
+                defined = getattr(stmt, "name", None) == name
+                found: list[object] = [stmt] if defined else []
+                if isinstance(stmt, (ast.Import, ast.ImportFrom)):
+                    if name in {(one.asname or one.name.split(".")[0]) for one in stmt.names}:
+                        at = self.by_import(file, stmt, name)
+                        found = [(at and self.binding(*at)) or ast.dump(stmt)]
+                elif not isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                    found = [
+                        node
+                        for node in ast.walk(stmt)
+                        if isinstance(node, ast.Name)
+                        and node.id == name
+                        and not isinstance(node.ctx, ast.Load)
+                    ]
+                if found and not any(given.values()) and stmt in cast(ast.Module, tree).body:
+                    given.clear()  # it takes the place of each line above, whatever ran
+                given.update(dict.fromkeys(found, defined))
+            if len(given) == 1 and "global" in (self.text(file) or ""):
+                given.update(
+                    (node, False)
+                    for node in ast.walk(cast(ast.Module, tree))
+                    if isinstance(node, ast.Global) and name in node.names
+                )
+            self._two[file, name] = len(given) > 1
+        return self._two[file, name]
+
     # ── Bindings ───────────────────────────────────────────────────────
 
     def binding(
@@ -278,7 +441,16 @@ class ProjectIndex:
         """What ``name``, bound at the top level of module ``file``, is. With
         ``runtime``, only as the module runs: not by an ``if TYPE_CHECKING:``
         block's import."""
-        file = file.resolve()
+        if _seen:
+            return self._read_binding(file, name, _seen, runtime)
+        if (file, name, runtime) not in self._bound:
+            self._bound[file, name, runtime] = self._read_binding(file, name, _seen, runtime)
+        return self._bound[file, name, runtime]
+
+    def _read_binding(
+        self, file: Path, name: str, _seen: frozenset[tuple[str, str]], runtime: bool
+    ) -> Definition | External | None:
+        file = self._whole(file)
         key = (str(file), name)
         if key in _seen or len(_seen) > 32:
             return None
@@ -327,6 +499,25 @@ class ProjectIndex:
                     if found is not None:
                         break
         return found
+
+    def names_bound(self, file: Path) -> frozenset[str]:
+        """Every name module ``file`` may bind at its top level, by a statement
+        of any form (a tuple, a ``for``, a ``with``) or by a function that
+        declares it ``global``, which `binding` does not follow."""
+        from wfpy._static_plan import _scope_bindings
+
+        file = file.resolve()
+        tree = self.tree(file)
+        if tree is None:
+            return frozenset()
+        cached = self._names_bound.get(file)
+        if cached is None or cached[0] is not tree:
+            names = set().union(*_scope_bindings(tree.body))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Global):
+                    names.update(node.names)
+            cached = self._names_bound[file] = (tree, frozenset(names))
+        return cached[1]
 
     def definition_node(self, definition: Definition) -> ast.stmt | None:
         tree = self.tree(definition.file)
@@ -397,40 +588,237 @@ class ProjectIndex:
 
     def instances_of(self, path: Path, workflow: ast.FunctionDef, target: Definition) -> list[str]:
         """The names workflow ``workflow`` of ``path`` binds instances of ``target`` to."""
-        names: list[str] = []
-        local_classes = {
-            stmt.name for stmt in _own_statements(workflow.body) if isinstance(stmt, ast.ClassDef)
+        return list(dict.fromkeys(name for name, _made in self._instances(path, workflow, target)))
+
+    def _instances(
+        self, path: Path, workflow: ast.FunctionDef, target: Definition
+    ) -> Iterator[tuple[str, ast.expr]]:
+        """Each name `instances_of` gives, with what the line calls to make it."""
+        own = list(_own_statements(workflow.body))
+        local_classes = {stmt.name for stmt in own if isinstance(stmt, ast.ClassDef)}
+        imports = [stmt for stmt in own if isinstance(stmt, (ast.Import, ast.ImportFrom))]
+        for stmt in own:
+            targets = stmt.targets if isinstance(stmt, ast.Assign) else []
+            if isinstance(stmt, ast.AnnAssign):
+                targets = [stmt.target]
+            value = stmt.value if isinstance(stmt, (ast.Assign, ast.AnnAssign)) else None
+            for name, call in _given(targets, value):
+                func = call.func
+                if isinstance(func, ast.Call) and not call.args and not call.keywords:
+                    func = func.func  # `factory(...)()`: an instance of what the factory builds
+                head = func
+                while isinstance(head, ast.Attribute):
+                    head = head.value
+                if not isinstance(head, ast.Name) or head.id in local_classes:
+                    continue
+                if self._is(path, func, target, imports) and not (
+                    # Another line gives the name, or the class's own, something else.
+                    self.given_two(path, head.id) or self.given_two(target.file, target.name)
+                ):
+                    yield name, func
+
+    def _is(
+        self,
+        path: Path,
+        name: ast.expr,
+        target: Definition,
+        imports: Sequence[ast.Import | ast.ImportFrom] = (),
+    ) -> bool:
+        """Whether ``name``, a name or a dotted one, is ``target`` in module
+        ``path``, in a function that writes ``imports``."""
+        for stmt in imports:
+            at = self.by_import(path, stmt, _dotted_text(name) or "")
+            if at is not None:
+                return _past_aliases(self, self.binding(*at)) == target
+        if isinstance(name, ast.Name):
+            return _past_aliases(self, self.binding(path, name.id)) == target
+        dotted = isinstance(name, ast.Attribute) and name.attr == target.name
+        return dotted and _ref_binding(self, path, ast.unparse(name))[0] == target
+
+    def _leading(
+        self, target: Definition, files: Sequence[Path]
+    ) -> tuple[set[Definition], set[str], set[Path], set[Path]]:
+        """Each name of the modules ``files`` that leads to a node of ``target``:
+        its own, and that of each class, function and value whose lines read one
+        of them, or a whole module of one (``getattr(tasks, kind)``), or import
+        one by its text (``import_module("tasks")``); the names
+        alone; those of ``files`` where a function that `instances_of` does not
+        cover reads one; and those with an instance."""
+        lead, words, may = {target}, {target.name}, {target.file}
+        homes = {target.file}  # the files of `lead`
+        used: set[Path] = set()
+        texts = {path: self.text(path) or "" for path in files}
+        read: dict[Path, list[_Reads]] = {}
+        grown = True
+        while grown:
+            grown = False
+            stems = {(of.parent if of.stem == "__init__" else of).stem for of in homes}
+            for path, text in texts.items():
+                if path not in read:
+                    named_in = any(word in text for word in (*words, *stems))
+                    tree = self.tree(path) if named_in else None
+                    if tree is None:
+                        continue
+                    named = {
+                        id(made)
+                        for workflow in self.workflows(path)
+                        for _name, made in self._instances(path, workflow, target)
+                    }
+                    used.update({path} if named else ())
+                    filled = _filled_by(tree)
+                    read[path] = [
+                        _reads(stmt, named, filled) for stmt in _module_statements(tree.body)
+                    ]
+                for reads in read[path]:
+                    own = {Definition(path, name) for name in reads.binds}
+                    if own <= lead:
+                        continue
+                    whole = {self.modules(path).get(ref) for ref in reads.whole}
+                    if (
+                        not whole & homes
+                        and not reads.loaded & (words | stems)
+                        and not self._reads_one_of(path, reads, lead, words)
+                    ):
+                        continue
+                    if reads.function:
+                        may.add(path)
+                    if not reads.workflow:
+                        lead |= own
+                        homes.add(path)
+                        words |= reads.binds
+                        grown = True
+        return lead, words, may, used
+
+    def _reads_one_of(
+        self, path: Path, reads: _Reads, lead: set[Definition], words: set[str]
+    ) -> bool:
+        """Whether a statement that ``reads`` reads one of ``lead``."""
+        dotted = [ref for ref in reads.dotted if ref.rpartition(".")[2] in words]
+        if any(self.binding(path, name) in lead for name in reads.names):
+            return True
+        if any(_ref_binding(self, path, ref)[0] in lead for ref in dotted):
+            return True
+        for stmt in reads.imports:
+            for ref in (*reads.names, *dotted):
+                at = self.by_import(path, stmt, ref)
+                if at is not None and self.binding(*at) in lead:
+                    return True
+        return False
+
+    def _files_that_may(
+        self, target: Definition, files: Sequence[Path]
+    ) -> tuple[set[Path], set[str]]:
+        """Those of ``files`` but its own where a function may have a node of
+        ``target`` that `instances_of` does not name, and each name that leads
+        to one (`_leading`). A file whose function, or whose class, such a file
+        calls or hands on is one too where its lines have a port's word:
+        ``wire(m, x)`` connects the node it is given, and so may
+        ``Kit(x).join(m)`` and ``partial(wire, m)``."""
+        _lead, words, may, used = self._leading(target, files)
+        ports = {
+            str(word)
+            for port in declared_ports(self, target.file, target.name) or []
+            for word in (port["attr"], *cast("list[str]", port.get("aliases") or []))
         }
-        for stmt in _own_statements(workflow.body):
-            if not isinstance(stmt, ast.Assign) or not isinstance(stmt.value, ast.Call):
+        written = re.compile(rf"""\bgetattr\b|\battrgetter\b|[."'](?:{"|".join(ports)})\b""")
+        for of in self._called_by(may, used) if ports else ():
+            if of.file in may or not written.search(self.text(of.file) or ""):
                 continue
-            func = stmt.value.func
-            if isinstance(func, ast.Call) and not stmt.value.args and not stmt.value.keywords:
-                func = func.func  # `factory(...)()`: an instance of what the factory builds
-            if not isinstance(func, ast.Name) or func.id in local_classes:
-                continue
-            if self.binding(path, func.id) != target:
-                continue
-            for t in stmt.targets:
-                if isinstance(t, ast.Name) and t.id not in names:
-                    names.append(t.id)
-        return names
+            lines = (self.text(of.file) or "").splitlines()
+            for part in self._parts_of(of):
+                if written.search("\n".join(lines[part.lineno - 1 : part.end_lineno])):
+                    may.add(of.file)
+        return may - {target.file}, words
+
+    def leading(self, target: Definition) -> tuple[set[Definition], dict[Definition, bool]]:
+        """For an edit of a port of ``target``: each name of the project that
+        leads to a node of it (`_leading`), and what the functions that may have
+        one call or hand on, which it may be given to (`_called_by`)."""
+        lead, _words, may, used = self._leading(target, [path.resolve() for path in self.files()])
+        return lead, self._called_by(may, used)
+
+    def _called_by(self, may: set[Path], used: set[Path]) -> dict[Definition, bool]:
+        """Each function of the project that is no workflow, each class that is
+        no node's and each lambda with a name, that a line of a file of ``may``
+        or ``used`` (`_leading`) calls with an argument or hands on, and what
+        those do in turn: whether a line of another file than its own does. A
+        function that makes a workflow connects no node it is given, and the
+        class is given to one by a file of ``may``."""
+        found = self._called_from(may, True)
+        for of, by_another in self._called_from(used - may, False).items():
+            found[of] = found.get(of, False) or by_another
+        return found
+
+    def _called_from(self, files: Iterable[Path], makers: bool) -> dict[Definition, bool]:
+        """`_called_by` of the lines of ``files``, the functions that make a
+        workflow (``makers``) among them or not."""
+        found: dict[Definition, bool] = {}
+        calling = [(path, cast("ast.AST | None", self.tree(path))) for path in files]
+        asked: set[tuple[Path, str]] = set()
+        while calling:
+            path, runs = calling.pop()
+            nodes = list(ast.walk(runs)) if runs is not None else []
+            # A function that is given nothing connects no node of its caller's.
+            bare = {
+                id(node.func)
+                for node in nodes
+                if isinstance(node, ast.Call) and not (node.args or node.keywords)
+            }
+            for node in nodes:
+                ref = _dotted_text(node) if isinstance(node, (ast.Name, ast.Attribute)) else None
+                if ref is None or (path, ref) in asked:
+                    continue
+                of = self.defined(path, ref)
+                parts = self._parts_of(of) if isinstance(of, Definition) else []
+                if not makers and any(factory_workflow(part) is not None for part in parts):
+                    parts = []
+                if id(node) in bare and any(isinstance(part, ast.FunctionDef) for part in parts):
+                    continue
+                asked.add((path, ref))
+                if not isinstance(of, Definition) or not parts:
+                    continue
+                if of not in found:
+                    calling += [(of.file, part) for part in parts]
+                found[of] = found.get(of, False) or path != of.file
+        return found
+
+    def _parts_of(self, of: Definition) -> list[ast.stmt | ast.expr]:
+        """What runs where a node is given to ``of``: a function or a class that
+        is no node's and no workflow's, or what a name of the module is given
+        (``wire = lambda a, x: connect(a.Out, x.In)``)."""
+        node = self.definition_node(of)
+        if isinstance(node, (ast.FunctionDef, ast.ClassDef)):
+            return [] if declared_as(self, of.file, of.name) is not None else [node]
+        tree = self.tree(of.file) if node is None else None
+        return [
+            stmt.value
+            for stmt in _module_statements(tree.body if tree is not None else [])
+            if isinstance(stmt, ast.Assign)
+            and any(isinstance(one, ast.Name) and one.id == of.name for one in stmt.targets)
+        ]
 
     def uses_of(self, target: Definition) -> tuple[list[dict[str, object]], list[dict[str, str]]]:
         """Each workflow of the project with an instance of ``target`` (its
-        file, name and instances), and the files that could not be read."""
+        file, name and instances), and the files that could not be read. A
+        file with no such workflow, where a function makes one or is given
+        one, has an entry with no workflow and no instances: an edit reads
+        the whole of each file."""
         used_in: list[dict[str, object]] = []
         unchecked: list[dict[str, str]] = []
-        for path in self.files():
+        files = self.files()
+        may, words = self._files_that_may(target, [path.resolve() for path in files])
+        for path in files:
             text = self.text(path)
             if text is None:
                 unchecked.append(
                     {"file": str(path), "message": self.errors.get(path.resolve(), "unreadable")}
                 )
                 continue
-            if target.name not in text or "workflow" not in text:
+            if path.resolve() not in may and not any(word in text for word in words):
                 continue
             tree = self.tree(path)
+            if tree is None and "workflow" not in text:
+                continue
             if tree is None:
                 unchecked.append(
                     {
@@ -439,6 +827,7 @@ class ProjectIndex:
                     }
                 )
                 continue
+            found = len(used_in)
             for workflow in self.workflows(path):
                 instances = self.instances_of(path, workflow, target)
                 if instances:
@@ -449,7 +838,146 @@ class ProjectIndex:
                             "instances": instances,
                         }
                     )
+            if path.resolve() in may and len(used_in) == found:
+                used_in.append({"file": str(path.resolve()), "workflow": "", "instances": []})
         return used_in, unchecked
+
+
+def _given(
+    targets: Sequence[ast.expr], value: ast.expr | None
+) -> Iterator[tuple[str, ast.Call]]:
+    """The names ``targets`` binds to a call written for them in ``value``:
+    ``x = Make()``, and each of ``x, y = Make(), Take()``."""
+    for target in targets:
+        if isinstance(target, ast.Name) and isinstance(value, ast.Call):
+            yield target.id, value
+        elif isinstance(target, (ast.Tuple, ast.List)) and isinstance(value, (ast.Tuple, ast.List)):
+            parts = (*target.elts, *value.elts)
+            if len(target.elts) == len(value.elts) and not any(
+                isinstance(part, ast.Starred) for part in parts
+            ):
+                for one, part in zip(target.elts, value.elts):
+                    yield from _given([one], part)
+
+
+@dataclasses.dataclass(frozen=True)
+class _Reads:
+    """One statement of a module: the names it defines (not an import's), and
+    those it reads, dotted ones (``tasks.Take``) by their text, and in ``whole``
+    those of both of which it reads no attribute. ``loaded``: where it imports a
+    module by a text, each part of its strings and the attributes it reads."""
+
+    binds: frozenset[str]
+    names: frozenset[str]
+    dotted: frozenset[str]
+    whole: frozenset[str]
+    loaded: frozenset[str]
+    imports: tuple[ast.Import | ast.ImportFrom, ...]
+    function: bool
+    workflow: bool
+
+
+def _dotted_text(node: ast.AST) -> str | None:
+    """``tasks.Take`` as it is written, None for what is no name."""
+    parts: list[str] = []
+    while isinstance(node, ast.Attribute):
+        parts.append(node.attr)
+        node = node.value
+    return ".".join([node.id, *reversed(parts)]) if isinstance(node, ast.Name) else None
+
+
+def _head(node: ast.expr) -> str | None:
+    """The name ``KINDS`` of ``KINDS["a"]`` and of ``KINDS.update``."""
+    while isinstance(node, (ast.Attribute, ast.Subscript)):
+        node = node.value
+    return node.id if isinstance(node, ast.Name) else None
+
+
+def _filled_by(tree: ast.Module) -> dict[str, set[str]]:
+    """By each function of a module, the values of the module it reads, which
+    a call of it may fill: ``KINDS`` for ``def register(kind): KINDS[...] =
+    kind``."""
+    statements = list(_module_statements(tree.body))
+    values = {
+        target.id
+        for stmt in statements
+        if isinstance(stmt, (ast.Assign, ast.AnnAssign))
+        for target in (stmt.targets if isinstance(stmt, ast.Assign) else [stmt.target])
+        if isinstance(target, ast.Name)
+    }
+    return {
+        stmt.name: values & {node.id for node in ast.walk(stmt) if isinstance(node, ast.Name)}
+        for stmt in statements
+        if isinstance(stmt, ast.FunctionDef)
+    }
+
+
+def _reads(stmt: ast.stmt, but: set[int], filled: Mapping[str, set[str]]) -> _Reads:
+    """What ``stmt`` binds, or fills (``KINDS["a"] = Take``, and by ``filled``
+    ``register(Take)``), and reads, less the nodes whose ``id`` is in ``but``."""
+    targets = stmt.targets if isinstance(stmt, ast.Assign) else []
+    if isinstance(stmt, ast.AnnAssign):
+        targets = [stmt.target]
+    binds = {name for target in targets if (name := _head(target)) is not None}
+    if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call):
+        called = _head(stmt.value.func)
+        binds = set(filled.get(called or "", {called} if called else ()))
+    if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+        binds = {stmt.name}
+    names: set[str] = set()
+    dotted: set[str] = set()
+    whole: dict[int, str] = {}
+    heads: set[int] = set()
+    for node in _run_in(stmt):
+        if isinstance(node, ast.Attribute) and node.attr != "__dict__":
+            heads.add(id(node.value))
+        if isinstance(node, (ast.Name, ast.Attribute)) and isinstance(node.ctx, ast.Load):
+            whole[id(node)] = _dotted_text(node) or ""
+        if isinstance(node, ast.Name) and id(node) not in but:
+            names.add(node.id)
+        elif isinstance(node, ast.Attribute) and id(node) not in but:
+            head: ast.expr = node
+            while isinstance(head, ast.Attribute):
+                head = head.value
+            if isinstance(head, ast.Name) and isinstance(node.ctx, ast.Load):
+                dotted.add(_dotted_text(node) or "")
+    function = isinstance(stmt, ast.FunctionDef)
+    return _Reads(
+        frozenset(binds),
+        frozenset(names),
+        frozenset(dotted),
+        frozenset(text for at, text in whole.items() if at not in heads),
+        _loaded(stmt),
+        tuple(node for node in ast.walk(stmt) if isinstance(node, (ast.Import, ast.ImportFrom)))
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+        else (),
+        function,
+        isinstance(stmt, ast.FunctionDef) and is_workflow_function(stmt),
+    )
+
+
+def _loaded(stmt: ast.stmt) -> frozenset[str]:
+    """`_Reads.loaded` of ``stmt``."""
+    nodes = list(_run_in(stmt))
+    attributes = {node.attr for node in nodes if isinstance(node, ast.Attribute)}
+    called = attributes | {node.id for node in nodes if isinstance(node, ast.Name)}
+    if not called & {"import_module", "__import__"}:
+        return frozenset()
+    texts = (node.value for node in nodes if isinstance(node, ast.Constant))
+    return frozenset(
+        attributes.union(*(re.split(r"\W+", text) for text in texts if isinstance(text, str)))
+    )
+
+
+def _run_in(node: ast.AST) -> Iterator[ast.AST]:
+    """What is in ``node``, less the annotations."""
+    for field, value in ast.iter_fields(node):
+        if field in ("annotation", "returns"):
+            continue
+        for part in value if isinstance(value, list) else [value]:
+            if isinstance(part, ast.AST):
+                yield part
+                yield from _run_in(part)
 
 
 def _module_statements(body: list[ast.stmt], runtime: bool = False) -> Iterator[ast.stmt]:
@@ -734,13 +1262,96 @@ def declared_as(index: ProjectIndex, file: str | Path, ref: str) -> tuple[str, D
     return None
 
 
+def class_named(index: ProjectIndex, file: str | Path, ref: str) -> Definition | None:
+    """The class of the project that ``ref`` names in module ``file``."""
+    bound, called = _ref_binding(index, file, ref)
+    if called or not isinstance(bound, Definition):
+        return None
+    return bound if isinstance(index.definition_node(bound), ast.ClassDef) else None
+
+
+def ports_told(
+    index: ProjectIndex, file: str | Path, ref: str
+) -> tuple[str, list[PortOf]] | None:
+    """Every port of what ``ref`` names in module ``file``, as a rule of a
+    connection asks of them (`_connection_rules`), and what it is: ``if`` or
+    ``loop``, ``workflow``, or the decorator of a class. None where the source
+    does not tell them all: what is not of the project, a class that is not
+    certain (`_action_keys.class_told`), a workflow whose ``inputs=`` or
+    ``outputs=`` is no dict of names written out, one written as a class."""
+    from wfpy._action_keys import class_told
+    from wfpy._connection_rules import PortOf, type_written
+
+    ports = declared_ports(index, file, ref)
+    if ports is None:
+        return None
+    if ports and "control" in ports[0]:
+        return str(ports[0]["control"]), []
+    of = declared_as(index, file, ref)
+    if of is None:
+        return None
+    kind, definition = of
+    node = index.definition_node(definition)
+    if isinstance(node, ast.ClassDef):
+        if kind == "workflow" or not reads_every_port(index, file, ref):
+            return None
+        if not class_told(index, definition):
+            return None
+    elif not isinstance(node, ast.FunctionDef) or not names_its_ports(node):
+        return None
+    hidden: set[str] | None = None
+    if isinstance(node, ast.FunctionDef) and not is_workflow_function(node):
+        # The types of a factory's workflow are read inside the factory.
+        from wfpy._static_plan import _parameters, _scope_bindings
+
+        hidden = _parameters(node.args) | _scope_bindings(node.body)[0]
+    told: list[PortOf] = []
+    for port in ports:
+        declared = str(port.get("declared", port["direction"]))
+        told.append(
+            PortOf(
+                attr=str(port["attr"]),
+                direction=declared,
+                type=type_written(index, str(port["file"]), str(port["type"]), hidden),
+                name=str(port["name"]),
+                # A direction written by a name (`direction=OUT`) is not read.
+                either_side=not declared or (declared == "inout" and bool(port.get("stated"))),
+                ext=str(port.get("ext") or ""),
+            )
+        )
+    return kind, told
+
+
+def names_its_ports(node: ast.FunctionDef | ast.ClassDef) -> bool:
+    """Whether the ``inputs=`` and ``outputs=`` that ``@workflow`` is given on
+    ``node``, or on the workflow a factory builds, are dicts of names written
+    out."""
+    if isinstance(node, ast.FunctionDef) and not is_workflow_function(node):
+        node = factory_workflow(node) or node
+    for decorator in node.decorator_list:
+        if not isinstance(decorator, ast.Call) or _decorator_name(decorator) != "workflow":
+            continue
+        for keyword in decorator.keywords:
+            if keyword.arg is None:
+                return False
+            if keyword.arg in ("inputs", "outputs") and not (
+                isinstance(keyword.value, ast.Dict)
+                and all(
+                    isinstance(key, ast.Constant) and isinstance(key.value, str)
+                    for key in keyword.value.keys
+                )
+            ):
+                return False
+    return True
+
+
 def _ref_binding(
     index: ProjectIndex, file: str | Path, ref: str
 ) -> tuple[Definition | External | None, bool]:
     """What the name ``ref`` is written with is bound to in module ``file``,
     and whether ``ref`` is a call of it (``make(3)`` of ``flow = make(3)()``:
     what is instantiated is then what the call returns)."""
-    here = Path(file).resolve()
+    here = index._whole(Path(file))
     try:
         written: ast.expr = ast.parse(ref.strip(), mode="eval").body
     except (SyntaxError, ValueError):
@@ -853,10 +1464,12 @@ def control_kind(index: ProjectIndex, file: str | Path, ref: str) -> str | None:
 
 
 def _dotted_module(index: ProjectIndex, file: Path, dotted: str) -> Path | None:
-    """The project file ``dotted`` names in ``file`` after ``import pkg.mod``
-    or ``import pkg.mod as dotted``."""
+    """The project file ``dotted`` names in ``file`` after ``import pkg.mod``,
+    ``import pkg.mod as dotted`` or ``from pkg import dotted``."""
     head = dotted.split(".")[0]
     bound = index.binding(file, head)
+    if bound is None:
+        return index.packaged(file, dotted)
     if not isinstance(bound, External) or bound.name:
         return None
     for candidate in (dotted, bound.module + dotted[len(head) :], bound.module):

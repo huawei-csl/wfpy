@@ -764,8 +764,10 @@ class TestQuiescence:
 
 
 class TestControlNodes:
-    def test_if_control(self):
-        """if_ should execute only the selected branch."""
+    @pytest.mark.parametrize("taken", [True, False])
+    def test_if_control(self, taken):
+        """if_ should execute only the selected branch. The branches give one
+        output through a node with a port for each: a port has one producer."""
 
         @task
         class Source:
@@ -791,21 +793,38 @@ class TestControlNodes:
             def action(self, x: int) -> int:
                 return x
 
+        @task
+        class Merge:
+            class Ports:
+                Then = Port[int](direction="in")
+                Else = Port[int](direction="in")
+                Out = Port[int](direction="out")
+
+            @action(consumes={"Then": 1}, produces={"Out": 1})
+            def from_then(self, x: int) -> int:
+                return x
+
+            @action(consumes={"Else": 1}, produces={"Out": 1})
+            def from_else(self, x: int) -> int:
+                return -x
+
         @workflow(inputs={}, outputs={"Output": int})
         def wf():
             src = Source(value=7)
-            cond = if_(True)
+            merge = Merge()
+            cond = if_(taken)
             with cond.then:
                 t = Pass()
                 connect(src.Out, t.In)
-                connect(t.Out, "Output")
+                connect(t.Out, merge.Then)
             with cond.else_:
                 f = Pass()
                 connect(src.Out, f.In)
-                connect(f.Out, "Output")
+                connect(f.Out, merge.Else)
+            connect(merge.Out, "Output")
 
         outputs = run(wf)
-        assert outputs["Output"] == [7]
+        assert outputs["Output"] == [7 if taken else -7]
 
     def test_loop_control(self):
         """loop should execute body once per item."""
