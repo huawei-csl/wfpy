@@ -4382,6 +4382,10 @@ class WorkerEngine(Engine):
                 # As after a load: its code raised, and its next load is in a
                 # process of its own.
                 host.end_worker(worker, "", kill=True)
+            elif worker is not None:
+                # A model with no figure, as one still to be downloaded: the
+                # run's line says the device and its room all the same.
+                host.estimate_device(worker)
             code = {} if exc.engine_code is None else {"engineCode": exc.engine_code}
             return {"weightsMb": None, "why": exc.message, **code}
         finally:

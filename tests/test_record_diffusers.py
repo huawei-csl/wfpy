@@ -16,8 +16,11 @@ REQUESTS = ("lora-files", "picture-options", "sound-plain", "stopped-picture", "
 
 
 def _recorder(*argv: str | Path) -> subprocess.CompletedProcess[str]:
+    """Started with SIGINT ignored, as a job that a script put in the
+    background is: one of the requests ends by a Ctrl-C."""
+    ignored = ("sh", "-c", 'trap "" INT; exec "$@"', "sh")
     return subprocess.run(
-        [sys.executable, str(RECORDER), *map(str, argv)],
+        [*ignored, sys.executable, str(RECORDER), *map(str, argv)],
         capture_output=True, text=True, timeout=600,
     )  # fmt: skip
 

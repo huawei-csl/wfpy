@@ -1092,6 +1092,9 @@ _MEDIA = (".png", ".jpg", ".jpeg", ".webp", ".mp4", ".gif", ".wav", ".flac", ".m
 
 def _here(name: str, work: Path, pythons: dict[str, str]) -> None:
     """One request, in a process of its own."""
+    # A recorder that a script puts in the background ignores SIGINT, and so
+    # would this process, which one request sends a Ctrl-C.
+    signal.signal(signal.SIGINT, signal.default_int_handler)
     sys.path.insert(0, str(TESTS))
     place = Place(work, pythons)
     TAP.fit()

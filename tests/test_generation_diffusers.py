@@ -1482,6 +1482,22 @@ def test_the_estimate_says_why_a_model_has_no_figure_before_its_folder(
     assert "local models: a (offload = 'model' needs a CUDA GPU, and" in capsys.readouterr().out
 
 
+def test_a_first_run_says_the_room_of_models_that_are_all_to_be_downloaded(
+    tmp_path: Path, stub_python: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """None of them has a figure yet; the device has, and each load is held to
+    it, where the line said that nothing is checked."""
+    for name in ("org/vega", "org/lyra"):
+        _publish(tmp_path, name)
+    tables = VEGA + VEGA.replace("vega", "lyra")
+    source = _project(tmp_path, stub_python, tables, download=True, WFPY_STUB_FREE_MB=30000)
+    _run(_flow(_illustrator("vega"), _illustrator("lyra")), tmp_path, source)
+    out = capsys.readouterr().out
+    [line] = [line for line in out.splitlines() if "the run's local models:" in line]
+    assert "model host 'default' (cuda:0), the run's local models: vega (" in line
+    assert "; room 27,952 MB (30,000 MB free on the device" in line
+
+
 def test_vae_tiling_acts_and_is_part_of_the_load_key(tmp_path: Path, stub_python: str) -> None:
     folder = _pipeline(tmp_path / "models" / "m")
     tables = (
