@@ -248,7 +248,9 @@ class StableDiffusionXLLoraLoaderMixin:
         state = self._adapters()
         for name in names:
             state.loaded.pop(name, None)
-            state.active.pop(name, None)
+            if state.active.pop(name, None) is not None and not state.active and state.loaded:
+                # peft activates the first of those that are left.
+                state.active = {min(state.loaded): 1.0}
             for layer in self.unet.layers.values():
                 layer.lora_A.pop(name, None)
 
