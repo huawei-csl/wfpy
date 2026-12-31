@@ -8,13 +8,15 @@ from __future__ import annotations
 
 import os
 import sys
+import time
+import types
 from pathlib import Path
 from typing import Any, Iterator
 
 import pytest
 
 from test_engine_door import _ABC, _LISTED, CODE, DATA, _engine, _load, _log
-from wfpy import _engines, _models_needed
+from wfpy import _engines, _model_host, _models_needed, _ready_notes
 from wfpy._model_host_client import REGISTRY, HostSpec, ModelHost, ModelHostError
 
 _LOOKS = 'answers = ["look"]\n' + DATA
@@ -79,6 +81,18 @@ _TWO = [{"agent": "a", "inputs": ["text"], "options": {}}, {"agent": "b", "input
                 "unfinished": {"bytesHave": 3, "bytesTotal": 9},
             },
         ),
+        (
+            "{'why': 'half', 'unfinished': {'bytes': 3, 'of': 9, 'files': 1, 'of_files': 4,"
+            " 'no_size': 0, 'kept_files': 2, 'kept_bytes': 5, 'since': 'today'}}",
+            {
+                "cached": False,
+                "reason": "half",
+                "unfinished": {
+                    "bytesHave": 3, "bytesTotal": 9, "filesHave": 1, "filesTotal": 4,
+                    "sizesUnknown": 0, "partialsKept": 2, "bytesKept": 5, "startedAt": "today",
+                },
+            },
+        ),
         ("{'unknown': 'the hub is away'}", {"cached": False, "unknown": "the hub is away"}),
         (
             "{'folder': '/m', 'refusals': [{'kind': 'size', 'agent': 'b', 'reason': 'Too big.',"
@@ -107,7 +121,11 @@ def test_a_check_says_what_the_look_said(
     tmp_path: Path, host: ModelHost, answer: str, says: dict[str, Any]
 ) -> None:
     folder = _that(tmp_path, f"return {answer}")
+    began = time.time()
     reply = host.request(_check(folder, asks=_TWO), timeout=30)
+    # When its look began: a file that changed after it is not what it read.
+    if reply["cached"]:
+        assert began <= reply.pop("lookedAt") <= time.time()
     assert {k: v for k, v in reply.items() if k not in ("id", "ok")} == {**_HERE, **says}
     assert not _log(folder, "load")
 
@@ -117,7 +135,10 @@ def test_a_check_says_what_the_look_said(
     [
         ({}, {"what": "model", "model": "m", "folder": None, "asks": []}),
         ({"asks": _TWO}, {"asks": _TWO, "kind": "audio"}),
-        ({"folder": "/noted"}, {"model": "m", "folder": "/noted"}),
+        (
+            {"folder": "/noted", "answered": [{"inputs": ["text"]}]},
+            {"model": "m", "folder": "/noted", "answered": [{"inputs": ["text"]}]},
+        ),
         ({"model": "/mine"}, {"model": "/mine", "folder": "/mine"}),
         ({"table": {"voice": "x"}, "tokenEnv": "T"}, {"table": {"voice": "x"}, "token": "T"}),
         (
@@ -136,6 +157,30 @@ def test_a_look_is_given_what_the_contract_says(
     request = entry["request"]
     assert {key: request[key] for key in given} == given
     assert request["remote"] is False
+
+
+def test_the_files_a_download_wrote_last_are_old_enough_to_note(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A download ends as it writes its last file, and a file as young as the
+    look is not noted: the look after a download waits that long, or a model
+    just pulled is asked for again, in a process of its own, at the next
+    check. Here nothing passes between the file and the look but the wait."""
+    folder = _that(tmp_path, "return {}")
+    engine, weights = _model_host.FolderEngine(str(folder)), tmp_path / "weights"
+    monkeypatch.setattr(engine, "_fetch", lambda *_: weights.write_bytes(b"w"))
+    here, not_here = {"files": [str(weights)]}, {"why": "not in the cache"}
+    monkeypatch.setattr(engine, "_call", lambda *_: here if weights.exists() else not_here)
+    request = _check(folder, download=True)
+    request["engine"]["answers"] = ["look", "fetch"]
+    job: Any = types.SimpleNamespace(
+        host=None, cancel=_model_host.Request("1", "pull"), send=lambda *_, **__: None
+    )
+    reply = engine.pull(request, job)
+    assert (reply["downloaded"], reply["files"]) == (True, 1)
+    environ = {"XDG_CACHE_HOME": str(tmp_path / "notes")}
+    asked, since = _ready_notes.Question("model", "engine"), reply["lookedAt"] - _model_host.CLOCK_S
+    assert _ready_notes.write(asked, here, [], [], environ, since)
 
 
 def test_a_loras_file_is_said(tmp_path: Path, host: ModelHost) -> None:
@@ -169,8 +214,18 @@ def test_a_loras_file_is_said(tmp_path: Path, host: ModelHost) -> None:
         ("{'why': 'no', 'unknown': 'no'}", "It must say one thing: the model is here"),
         ("{'unfinished': {'bytes': 1, 'of': 2}}", "An answer with unfinished must say why too."),
         ("{'why': 'no', 'unfinished': {'bytes': 1, 'of': 2, 'x': 1}}", "Its unfinished has no 'x'"),
+        ("{'why': 'no', 'unfinished': {'bytes': 1, 'of': 2, 'files': -1}}", "The rest are whole"),
+        ("{'why': 'no', 'unfinished': {'bytes': 1, 'of': 2, 'since': 3}}", "Its since must be"),
         ("{'why': 'no', 'unfinished': 7}", "Its unfinished must be a dict with bytes and of,"),
         ("{'why': 'no', 'unfinished': {'bytes': 1}}", "Its unfinished must be a dict with bytes"),
+        ("{'to_fetch': {'files': 1}}", "An answer with to_fetch must say why too."),
+        ("{'why': 'no', 'to_fetch': 7}", "Its to_fetch must be a dict with files and bytes,"),
+        ("{'why': 'no', 'to_fetch': {'files': -1}}", "Its to_fetch must be a dict with files"),
+        ("{'why': 'no', 'to_fetch': {'size': 1}}", "Its to_fetch has no 'size': it has files,"),
+        ("{'partials': {'folder': '/m'}}", "An answer with partials must say why too."),
+        ("{'why': 'no', 'partials': '/m'}", "Its partials must be a dict."),
+        ("{'why': 'no', 'partials': {'removes': '*.a'}}", "Its partials has no 'removes': it has"),
+        ("{'files': ['/m'], 'partials': {}}", "It must say one thing: the model is here"),
         ("{'refusals': [{'agent': 'c'}]}", "A refusal of it is about the agent 'c', which was"),
         ("{'refusals': [{'facts': [1]}]}", "The facts of a refusal must be a dict."),
         ("{'refusals': [{'reasn': 'No.'}]}", "A refusal has no 'reasn': it has kind, agent, reas"),

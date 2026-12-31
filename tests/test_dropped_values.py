@@ -550,7 +550,7 @@ class Drop:
     def look(self, In):
         return {"Out": In, "Note": "x"}
 """
-        + WIRED
+        + WIRED.replace('{"Result": str}', '{"Result": dict}')
     )
     _, lines = _ran(tmp_path, body, capsys)
     assert lines == [

@@ -5,8 +5,8 @@ memory, the options its call takes, its card, and the ``[models.*]`` table
 to write). Their JSON is the contract of ``docs/model-downloads.md``, which
 the shipped skill ``wfpy-generation-models`` and an IDE read.
 
-Every fact is asked of a model host (``driver._hub_search``,
-``_hub_inspect``), in a worker of its own: the hub's library and diffusers
+Every fact is asked of the driver (its ``search`` and ``inspect``), by a model
+host, in a worker of its own: the hub's library and diffusers
 are the host's interpreter's, never wfpy's, and the verdict is the load's
 own checks applied to ``model_index.json`` and the repository's listing,
 without a weight. Nothing is downloaded and nothing is written to the
@@ -74,21 +74,22 @@ def _host(workspace: str, name: str | None) -> Any:
 
 def _ask(
     request: dict[str, Any], workspace: str, host: str | None
-) -> tuple[dict[str, Any], list[dict[str, Any]], Any]:
-    """The host's answer to ``request``, the events it said on the way, and
-    the host's spec. The host is started here and ends with the answer."""
+) -> tuple[dict[str, Any], Any]:
+    """The driver's answer to ``request``, and its host's spec. The host is
+    started here and ends with the answer."""
+    from wfpy._engines import driver
     from wfpy._model_host_client import REGISTRY, Generations, ask_hub
 
     spec = _host(workspace, host)
-    events: list[dict[str, Any]] = []
+    request = {**request, "engine": driver().host_said(str(request.get("model") or ""))}
     generations = Generations()
     REGISTRY.run_started()
     try:
         started, _ = REGISTRY.host_for(spec, generations)
-        reply = ask_hub(started, request, on_event=events.append, generations=generations)
+        reply = ask_hub(started, request, generations=generations)
     finally:
         REGISTRY.run_finished()
-    return {k: v for k, v in reply.items() if k not in ("id", "ok")}, events, spec
+    return {k: v for k, v in reply.items() if k not in ("id", "ok")}, spec
 
 
 def search(
@@ -105,9 +106,8 @@ def search(
         raise HubQuestionRefused(f"--task {task!r} is none of {', '.join(TASKS)}")
     if limit < 1:
         raise HubQuestionRefused(f"--limit is a count of 1 or more, not {limit}")
-    reply, _events, spec = _ask(
-        {"op": "search", "engine": "diffusers", "words": list(words), "task": task,
-         "limit": limit},
+    reply, spec = _ask(
+        {"op": "search", "words": list(words), "task": task, "limit": limit},
         workspace,
         host,
     )  # fmt: skip
@@ -620,11 +620,14 @@ def inspect(
         raise HubQuestionRefused(f"--token-env {token_env!r} is not the name of a variable")
     if token_env is not None:
         _held_to_the_hub(token_env, model, _host(workspace, host), workspace)
-    reply, events, spec = _ask(
-        {"op": "inspect", "engine": "diffusers", "model": model, "revision": revision,
-         "variant": variant, "preferVariant": None if variant else "fp16",
-         "tokenEnv": token_env, "dtype": default, "dtypeParts": parts,
-         "name": table_name(model, taken_names)},
+    # The table the flags make: fp16 is what one without a variant prefers.
+    table: dict[str, Any] = {"revision": revision, "variant": variant or "fp16", "dtype": default}
+    if parts:
+        table["dtype"] = {**({"default": default} if default else {}), **parts}
+    reply, spec = _ask(
+        {"op": "inspect", "model": model, "name": table_name(model, taken_names),
+         "table": {key: value for key, value in table.items() if value},
+         "preferVariant": not variant, "tokenEnv": token_env},
         workspace,
         host,
     )  # fmt: skip
@@ -660,12 +663,11 @@ def inspect(
     kind = reply.get("kind") or "image"
     parameters = list((said_form or {}).get("callParameters") or [])
     memory = _memory(reply, spec)
-    planned = [e for e in events if e.get("event") == "planned"]
-    look = planned[-1] if planned else {}
+    size = reply.get("toFetch") or {}
     fetch = {
-        "files": look.get("filesTotal"),
-        "bytes": None if look.get("sizesUnknown") else look.get("bytesTotal"),
-        "from": "the hub's dry run of a pull" if planned else None,
+        "files": size.get("files"),
+        "bytes": size.get("bytes"),
+        "from": "the hub's dry run of a pull" if size else None,
     }
     chosen_variant = reply.get("variant")
     tables = connectors.load_models(workspace)
@@ -683,6 +685,7 @@ def inspect(
             if k
             not in (
                 "forms", "checks", "card", "shift", "framesRule", "sizeMultipleOf", "longestSound",
+                "toFetch",
             )
         },
         "verdict": verdict,

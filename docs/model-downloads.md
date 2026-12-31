@@ -205,6 +205,47 @@ A model's folder is used only while each link in it leads to the file that the
 cache's name leads to now (the same disk and inode). Where a cache's file is a
 link that somebody turned to another file, the folder is made again.
 
+### The files an engine downloads itself
+
+An engine with a `fetch` (docs/engines.md) downloads its models and their LoRAs
+itself. A pull, a run and their lines are the same to a reader, and the figures
+are what the engine says:
+
+- Every event has `engine`, its name.
+- `cache`, of the first event, is the folder of its unfinished files, or null
+  where only the download itself will say it. `partials` is the pattern of those
+  a stop removes, null where there is none, and `keep`, where it is there, of
+  those a stop leaves for the next download.
+- The host's event `partials`, at any time of the download, says such a folder
+  with its two patterns, in the same three fields: a place more, not in place of
+  the first. It is wfpy's own to read, and is in no line of `--json-lines` and in
+  no run's events.
+- `bytes` is what the engine says it has fetched since it began. The fields of the
+  table are there once it has said something, and absent for an engine that says
+  nothing. `filesTotal`, `filesCached` and `filesDone` are null where it does not
+  say its files. `sizesUnknown` is not 0 where it does not say the whole size, and
+  `bytesTotal` says nothing then. `bytesCached` and `filesCached` are what it says
+  was here before it began, 0 where it does not say. `bytesKept`, `restarted`,
+  `largestLeft` and what is read for a hash have nothing in them.
+- A download is stopped where the engine says no more than before for
+  `download_stall_s`.
+- `bytesKept` of a stopped pull's `end` is read from the disk, by `keep`.
+- `bytes` of a pull's `end` is what the engine says it fetched, null where it says
+  nothing or fetched nothing.
+- The unfinished files that a download left, and that wfpy did not remove, are said
+  by `left`, the paths of the first three, and `leftCount`, how many there are.
+  Both are there only where it left some, in the event `downloaded` and in the
+  `end` of a pull that is `done`. The message of a download that failed, or that
+  was stopped for `download_stall_s`, ends with a line for them, which is the
+  `detail` of a run's record. At a Ctrl-C the line is on stderr alone: `wfpy: The
+  download left an unfinished file that wfpy did not remove: <path>`.
+
+A LoRA of such an engine is pulled with the model it is for: `wfpy models pull
+--lora ink --model oil`, the `pull` that `models needed` gives. Without `--model`
+it is the hub's. For a model of the hub's, `--model` says whose host's cache the
+LoRA goes in, in place of `--host`. `--discard` has the engine remove what
+stopped downloads left, and says so where it cannot.
+
 ## Where a token goes
 
 A project's settings, `.wfpy/connectors.toml`, do not say where a token or a key
@@ -224,6 +265,11 @@ model on another gets no token. Nor does one that sets `python`, or anything at
 all in `env`, in the `[hosts.*]` table of that host, unless the person's own
 file sets the same key to the same value. No list says which variables matter:
 many lead a connection elsewhere, some of them read by the system itself.
+
+An engine that downloads its models itself chooses the server in its own code, by
+what it is given. So it gets no token where the project's file sets a text that
+the engine reads, a `mirror` of its table or the `model`, that the person's own
+file does not set to the same.
 
 Where no token goes, wfpy asks nothing of the server, downloads nothing, and
 says what the person writes in their own file, or takes out of the project's.
@@ -260,6 +306,8 @@ Each has `"v": 1`, `"event"`, `"name"` (the name pulled) and `"kind"`
 - `{"event": "progress", ...}` once a second, with the fields of the table
   above, and `seconds`. One more comes at its end where the figures changed
   since, so that the last one has the whole.
+- Of a download that an engine makes, each line has `engine`, its name, from
+  `start` on, and the `end` of its model that was here already too.
 - `{"event": "end", "outcome": ...}`, once, last:
   - `"done"`: `downloaded` (false for a model that was in the cache
     already), `path`, `files`, `bytes`, and for a download `seconds`,
@@ -524,7 +572,9 @@ at 0 and at 1 alike. A Ctrl-C ends the command as it ends `list --check`.
   - `pull`: the command that fetches it, as argv, run as it is: `wfpy
     models pull NAME`, then `--revision R` where the agents ask a revision
     their table does not, then `--workspace DIR`; for a LoRA `wfpy models
-    pull --lora NAME`, then `--host H` for a host other than `default`, then
+    pull --lora NAME`, then `--host H` for a host other than `default`, and
+    where the project's models run on more than one, or `--model M` where the
+    engine of the model `M` downloads its LoRAs itself, then
     `--workspace DIR` (null for a folder or a file read where it is). `DIR`
     is the project's root as wfpy finds it from the workflow's file (the
     folder that holds `.wfpy`, a `pyproject.toml` or a `.git`), where the
@@ -548,8 +598,12 @@ at 0 and at 1 alike. A Ctrl-C ends the command as it ends `list --check`.
   - `ready`, with `path` where the look says a folder. `reason` says how many files
     the look named where they are more than the 5,000 wfpy keeps a note of, and
     then the engine is asked before each run;
-  - `not-cached`, with the look's words in `reason`; `pull` is null and `fix`
-    says how to get the files, since wfpy downloads nothing for such an engine.
+  - `not-cached`, with the look's words in `reason`. Where the engine has a
+    `fetch`, `pull` and `mayDownload` are as for every other model, and with
+    `--sizes` its look is asked again, and may ask its own hub: `filesTotal` and
+    `bytesTotal`, where it says them, and `refusals` that a load would give. A
+    run that may download asks it so too. Where it has none, `pull` is null and
+    `fix` says how to get the files.
     `unfinished` has `bytesHave` and `bytesTotal` alone, where the look says
     them. A run is refused;
   - `unchecked`, which refuses nothing, where the look could not tell, raised,
@@ -579,8 +633,8 @@ at 0 and at 1 alike. A Ctrl-C ends the command as it ends `list --check`.
   their cache cannot be written. A token that is not sent is said first, and
   alone in what to do; where the cache cannot be written either, a last line,
   `Detail: `, says so. `list --check` has `fix` too, for the key of a server's
-  model (`no-key`) as well. So has a model whose engine finds its files itself,
-  where it is not here.
+  model (`no-key`) as well. So has a model whose engine finds its files itself
+  and does not download them, where it is not here.
 - `referenceFrom`: the agents that give the model a reference image (a
   video agent with an image input).
 - `refusedAtLoad`: what the model's load would refuse before reading any
@@ -754,37 +808,29 @@ checked too.
 
 ### The note of a model found whole
 
-The library decides whether a model is in the cache, whole, and its process
-takes seconds to start (PyTorch and diffusers imported). Where its look (a
-check, a pull's end, a load) finds a model or a LoRA whole, after the checks
-a pull makes, its process notes that verdict in the model's folder of the
-cache, beside a download's notes and written as they are (beside and
-renamed): `wfpy-ready.<hex>.json`, one for each ask (the revision and
-variant asked, a LoRA's file), with the commit it resolved to, the cache the
-library read, the snapshot's files with their sizes and blobs, and for a
-model the tasks its class runs (`tasks`, as `--task` names them). The next
-check holds the note to the disk with the standard library alone: the ref
-still names that commit (a commit asked is that commit), and every file is
-there at its size and points to its blob. Where it holds, the model is ready,
-and no host is started for it; where it does not (no note, another revision
-or variant, a file gone or of another size, a ref moved, a note that does not
-read as one), the library looks as before, in the model's own process, and
-its look writes the note again or removes it. A note says no more than the
-library's look: neither reads a file's bytes.
+A model's engine says whether it is here, whole, and what it could not do for the
+run's agents: the engine's `look`, asked of a host, in the model's own process.
+For a model of the hub that is diffusers' own look into its cache, and importing
+the library takes seconds. So where a look finds a model or a LoRA whole, wfpy
+keeps a note of it in its own cache folder (`~/.cache/wfpy/ready`, or under
+`XDG_CACHE_HOME`): what was asked, each file the answer rests on with its size,
+its times and its inode, and which asks were answered with no refusal. For a
+model of the hub the files are those of the snapshot, and the one that says which
+commit a revision is.
 
-wfpy reads the note before it starts a host, in the cache the host's
-environment names (the hub's own rule: `HF_HUB_CACHE`, `HF_HOME`,
-`XDG_CACHE_HOME`; the note records the cache the library read, and is read
-only where it is that one). A host whose interpreter is a wrapper that sets
-another cache is not seen through: there the firing says what is missing,
-as before this check. The host itself answers a model that has no folder in
-its cache at all without a worker or a library (not cached by any reading),
-after it has found its engine's packages. So a run whose models are all
-noted starts no host for its check (its host starts at its first firing), a
-refusal of a model never fetched costs a host's start and no import, and
-only what the note cannot say pays the library's import, once, in the
-process the model's load then uses. A cache this process cannot write keeps
-no note, and each check is the library's.
+The next check holds the note to the disk with the standard library alone. Where
+every file is as it was, the model is ready and no host is started for it. Where
+one changed, is gone, or the question is another one (another revision or
+variant, another engine, another Python of the host, another cache), the engine
+is asked again. A model found not to be here loses its notes, whoever finds it.
+A note says no more than the look did: neither reads a file's bytes.
+
+So a run whose models are all noted starts no host for its check (its host starts
+at its first firing). A model never fetched costs a host's start and no import of
+the library. A `pull` notes what it found for `list --check`; the first run after
+it, which says what its agents make of the model, asks the engine once. Where the
+note cannot be written, each check asks. docs/proposals/engines.md ("The note")
+has the rest.
 
 The host the check started is the run's: its count of runs is the run's
 (`REGISTRY.run_started`, taken over by the run's body), and the model's
@@ -834,7 +880,7 @@ By code, there is more:
 | Code | Field | What it is |
 | --- | --- | --- |
 | `not-cached` | `pull` | the command that downloads it, as a list of words, the same as in `wfpy models needed --json`. It names the project's folder, so it runs from anywhere. Absent, `command` too, where wfpy downloads nothing whatever allows it: the table's token may not be sent (see Where a token goes), or the cache of an engine's files cannot be written or is not there. `reason` says why, and `fix` what lets it: the lines for the person's own file or what to take out of the project's, or what to do about the cache. Where both are so, the token is said first and `detail` says the cache |
-| | `store` | `hub`: a model or a LoRA of the Hugging Face hub. `listed-files`: the files an engine lists |
+| | `store` | `hub`: a model or a LoRA of the Hugging Face hub. `listed-files`: the files an engine lists. `engine`: what an engine downloads itself |
 | `no-access` | `page` | the page of a gated model, where the person accepts its licence |
 | | `address`, `file` | a file an engine lists that its server refused: its address and its name |
 | `download-failed` | `address`, `file` | the same, where the server sent a web page in place of the file |

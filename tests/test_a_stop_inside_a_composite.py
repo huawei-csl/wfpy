@@ -323,7 +323,7 @@ def recorded() -> None:
     connect(p.Out, "Out")
 
 
-@workflow(inputs={"In": str}, outputs={"Out": str})
+@workflow(inputs={"In": str}, outputs={"Out": str, "Note": str})
 def with_an_instance() -> None:
     a = A()
     k = recorded(instance=os.environ.get("WF_TEST_INSTANCE", "none"))
@@ -333,7 +333,7 @@ def with_an_instance() -> None:
     connect(k.Out, e.In)
     connect(e.Out, h.In)
     connect(h.Out, "Out")
-    connect(a.Out, "Out")
+    connect(a.Out, "Note")
 
 
 _DRIVE = """
@@ -700,9 +700,9 @@ def test_a_workflow_instance_cut_after_its_outputs(tmp_path: Path) -> None:
     record = runs.record("stopped")
     resumed, again = runs.again(_resume_line(first.stderr)[1], "continued")
     assert dict(stopped + resumed) == {"A": 1, "E": 1, "H": 2}
-    assert record["outputs"] == {"Out": ["hi a"]}
+    assert record["outputs"] == {"Note": ["hi a"]}
     assert _past(record) == []
-    assert sorted(again["outputs"]["Out"]) == ["hi a", "p e h"]
+    assert again["outputs"] == {"Out": ["p e h"], "Note": ["hi a"]}
 
 
 def test_a_finished_runs_steps_hold_every_firing(tmp_path: Path) -> None:

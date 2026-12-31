@@ -40,6 +40,7 @@ from wfpy.connectors import HUB_ID, SettingRefused, Told
 
 if TYPE_CHECKING:
     from wfpy import connectors
+    from wfpy._engine_look import Look
     from wfpy._engines import Ask, Engine
     from wfpy._model_host import InParts
     from wfpy._model_host_client import HostSpec
@@ -1594,6 +1595,11 @@ def _table_in_force(table: ModelTable, revision: Any, variant: Any) -> dict[str,
     """What an engine of a folder is given as its table: its values, and an
     agent's own ``revision`` and ``variant`` where the table has none."""
     values: dict[str, Any] = json.loads(table.values or "{}")
+    if table.runs_on is None:
+        # The driver's, whose keys the table has as fields.
+        parts = dict(table.dtype_parts)
+        dtype = {"default": table.dtype, **parts} if parts else table.dtype
+        values = {"dtype": dtype, "offload": table.offload, "vae_tiling": table.vae_tiling}
     for key, value in (("revision", revision), ("variant", variant)):
         if value is not None:
             values.setdefault(key, value)
@@ -1744,12 +1750,15 @@ def fetch_fault(table: ModelTable, host: Any) -> list[str]:
     """Why wfpy fetches none of the files the table's engine lists, whatever
     lets it download, and what to do, a line each: its token may not be sent
     (`token_held_back`), or the environment of its host says to use no
-    network, or names a cache that cannot be written."""
+    network, or names a cache that cannot be written. Of what an engine
+    fetches itself the last two are its own to say."""
     from wfpy._model_host import no_network_said
 
     held = token_held_back(table, host)
     if held:
         return held.lines(not_downloaded(table), _shut_too(table, host))
+    if not listed_files(table):
+        return []
     offline = no_network_said({**os.environ, **dict(host.env)})
     return [offline] if offline else _shut_fault(table, host)
 
@@ -1788,21 +1797,16 @@ def not_downloaded(table: ModelTable | LoraTable) -> str:
     return f"The {what} '{shown(table.name)}' was not downloaded"
 
 
-def _never_fetched(request: dict[str, Any], host: Any) -> str:
-    """Why the model or the LoRA of a ``pull`` or a ``load`` is not here,
-    where the cache of ``host`` has nothing of it, or empty: what wfpy can
-    tell with no host, so that none is started for one whose token is held
-    back (`driver.never_fetched`). Empty too where the driver does not load:
-    the host is asked then, with no token, and says why."""
-    from wfpy._models_needed import driver_here
+def _never_fetched(model: str, host: Any) -> str:
+    """Why a model or a LoRA of the hub is not here, where the cache of
+    ``host`` has nothing of it, or empty: what wfpy can tell with no host, so
+    that none is started for one whose token is held back
+    (`_model_host.never_fetched`)."""
+    from wfpy._model_host import hub_cache_of, never_fetched
 
-    if Path(str(request.get("model"))).is_absolute():
+    if Path(model).is_absolute():
         return ""  # a folder, loaded where it is
-    driver = driver_here()
-    if driver is None:
-        return ""
-    cache = driver.hub_cache_of({**os.environ, **dict(host.env)})
-    return str(driver.never_fetched(cache, request))
+    return never_fetched(hub_cache_of({**os.environ, **dict(host.env)}), model)
 
 
 class LocalModels:
@@ -2488,15 +2492,10 @@ def invoke_generation(
             say(f"[wfpy][agent] {instance}: {_negative_unused(unused)}")
         dropped = reply.get("soundDropped")
         if isinstance(dropped, dict):
+            words = dropped.pop("said", "")
             # Once a run for each agent: every firing would say the same.
             said_once = getattr(generations, "said_once", None)
             if said_once is None or ("soundDropped", instance) not in said_once:
-                from wfpy._models_needed import driver_here
-
-                # The file is made: words that are not here lose none of it.
-                words = "a video agent keeps only the picture, so its .mp4 has no sound."
-                if (driver := driver_here()) is not None:
-                    words = driver._sound_dropped(str(dropped.get("pipeline")), f"{instance}'s")
                 say(f"[wfpy][agent] {instance}: {words}")
                 if said_once is not None:
                     said_once.add(("soundDropped", instance))
@@ -2512,7 +2511,7 @@ def invoke_generation(
         # what to do; wfpy's own fake one, told to fail so, plays a model of
         # the hub.
         ours = table is not None and (
-            table.runs_on is None or table.runs_on.name == "fake" or bool(listed_files(table))
+            table.runs_on is None or table.runs_on.name == "fake" or table.runs_on.fetches()
         )
         source = plan_options.get("source_path")
         fetch_to = resolved.host if ours else None
@@ -2773,6 +2772,7 @@ def _with_context(
         return failed_firing(exc, instance, name, table, revision, host, source)
     if not isinstance(exc, ModelHostError):
         failure = _reason_first(str(exc), instance, table, revision, loras, host, False)
+        failure = dataclasses.replace(failure, parts=getattr(exc, "parts", {}))
         error: Exception = type(exc)(failure.line())
     else:
         failure = _reason_first(str(exc), instance, table, revision, loras, host, exc.released)
@@ -2783,16 +2783,16 @@ def _with_context(
             ids = {lora.name: _lora_id(lora) for lora, _ in loras}
             lora = {"name": exc.lora, "id": ids.get(exc.lora, exc.lora)}
             failure = dataclasses.replace(failure, lora=lora)
-        if fetch_to is not None and exc.code == "not-cached":
+        if to_get_it:
+            why = {"reason": f"{str(failure.said).removesuffix('.')}.", "fix": "\n".join(to_get_it)}
+            failure = dataclasses.replace(failure, said=in_parts([why]))
+        elif fetch_to is not None and exc.code == "not-cached":
             said, more = (
                 _lora_not_cached(exc, exc.lora, fetch_to, source, table)
                 if exc.lora
                 else _not_cached(exc, table, revision, fetch_to, source)
             )
             failure = dataclasses.replace(failure, said=said, parts=more, says_which=False)
-        elif to_get_it:
-            why = {"reason": f"{str(failure.said).removesuffix('.')}.", "fix": "\n".join(to_get_it)}
-            failure = dataclasses.replace(failure, said=in_parts([why]))
         error = ModelHostError(
             exc.code, failure.line(), lora=exc.lora, where=exc.where, released=exc.released,
             engine_code=exc.engine_code, parts=exc.parts,
@@ -2848,6 +2848,8 @@ def download_plan_said(event: dict[str, Any], listed: bool = False) -> str:
     """What a download will fetch, said once the hub has answered: its
     files and their size, those in the cache already, what is left. A size
     the hub did not give is said, and no total is made up for it."""
+    if event.get("engine"):
+        return _engines_plan_said(event)
     files, total = int(event.get("filesTotal") or 0), int(event.get("bytesTotal") or 0)
     unknown = int(event.get("sizesUnknown") or 0)
     said = f"{files} {'file' if listed and files == 1 else 'files'}, {_size(total)}"
@@ -2869,10 +2871,48 @@ def download_plan_said(event: dict[str, Any], listed: bool = False) -> str:
     return said + f"; {'at least ' if unknown else ''}{_size(left)} to fetch"
 
 
+def _engines_plan_said(event: dict[str, Any]) -> str:
+    """What an engine that downloads itself says it will fetch: as much of it
+    as it knows."""
+    files, here = event.get("filesTotal"), int(event.get("bytesCached") or 0)
+    said = [] if files is None else [f"{files} file{'' if files == 1 else 's'}"]
+    if not event.get("sizesUnknown"):
+        said.append(_size(event.get("bytesTotal")))
+    said = [", ".join(said) or "the engine does not say how much"]
+    if here:
+        said.append(f"{_size(here)} here already")
+    return "; ".join(said)
+
+
+def _engines_progress_said(event: dict[str, Any]) -> str:
+    """How far a download is that an engine makes itself, by what it says."""
+    done, files = int(event.get("bytesDone") or 0), event.get("filesTotal")
+    said = []
+    if event.get("bytesTotal") is None:
+        said.append(f"{_duration(event.get('seconds'))}, and the engine has not said how far it is")
+    elif not event.get("sizesUnknown"):
+        said.append(f"{_size(done)} of {_size(event['bytesTotal'])}")
+        if event.get("percent") is not None:
+            said[0] += f" ({float(event['percent']):.1f}%)"
+    elif done:
+        said.append(_size(done))
+    if files is not None:
+        said.append(f"{event.get('filesDone')} of {files} file{'' if files == 1 else 's'}")
+    elif event.get("filesDone"):
+        said.append(f"{event['filesDone']} file{'' if event['filesDone'] == 1 else 's'}")
+    if event.get("bytesPerSecond"):
+        said.append(_speed(event["bytesPerSecond"]))
+    if event.get("secondsLeft") is not None:
+        said.append(f"{_duration(event['secondsLeft'])} left")
+    return ", ".join(said) or f"{_duration(event.get('seconds'))} so far"
+
+
 def download_progress_said(event: dict[str, Any]) -> str:
     """How far a download is: done of the total, the percentage, the files,
     the speed over the last seconds and the time left, each where known;
     the bytes on disk where the hub could not say what it would fetch."""
+    if event.get("engine"):
+        return _engines_progress_said(event)
     if event.get("filesTotal") is None:
         return f"{_megabytes(event.get('bytes'))} on disk so far, in {event.get('seconds')} s"
     said = f"{_size(event.get('bytesDone'))} of {_size(event.get('bytesTotal'))}"
@@ -2903,6 +2943,8 @@ def download_progress_said(event: dict[str, Any]) -> str:
 def download_end_said(event: dict[str, Any]) -> str:
     """A download's end: what it fetched, in how long, and its mean speed,
     without what an earlier download had kept of its files (``bytesKept``)."""
+    if event.get("engine") and not event.get("bytesDone"):
+        return f"done in {_duration(event.get('seconds'))}"  # it said no bytes
     if event.get("bytesTotal") is None:
         return f"{_megabytes(event.get('bytes'))} in {event.get('seconds')} s"
     done, cached, kept = (
@@ -2912,7 +2954,7 @@ def download_end_said(event: dict[str, Any]) -> str:
     said = f"{_size(fetched)} in {_duration(event.get('seconds'))}"
     if event.get("bytesPerSecond"):
         said += f", {_speed(event['bytesPerSecond'])} on average"
-    if event.get("filesCached"):
+    if event.get("filesCached") and not event.get("engine"):
         said += f"; {_size(event.get('bytesDone'))} in the cache in all"
     return said
 
@@ -2972,10 +3014,11 @@ class _DownloadLines:
         named = lora.name if lora is not None else self.table.name
         of_a_lora = lora is not None or self.lora
         listed = not of_a_lora and bool(listed_files(self.table))  # type: ignore[arg-type]
+        its_own = bool(event.get("engine"))
         if event.get("checkOnly"):
             self._checking(event, named)
             return
-        if kind == "downloading" and event.get("cache") is not None and self.began != named:
+        if kind == "downloading" and "cache" in event and self.began != named:
             self.began = named
             self.planned = None
             self.noted = False
@@ -2988,12 +3031,13 @@ class _DownloadLines:
                 what = describe_model(self.table)  # type: ignore[arg-type]
             lead = f"{self.prefix}: " if self.prefix else ""
             into = f"the Hugging Face cache of host '{self.host}' ({event.get('cache')})"
-            if listed:
-                into = str(event.get("cache"))
-            self.say(f"{lead}downloading {what} into {into}")
+            if listed or its_own:
+                into = str(event.get("cache") or "")
+            into = f" into {into}" if into else ""
+            self.say(f"{lead}downloading {what}{into}")
         elif (
             kind == "downloading"
-            and event.get("filesTotal") is not None
+            and event.get("bytesTotal" if its_own else "filesTotal") is not None
             and (self.planned != named)
         ):
             self.planned = named
@@ -3002,7 +3046,7 @@ class _DownloadLines:
             self._say_restarts(event, self._lead("downloading", named))
         elif kind == "downloading":
             said = download_progress_said(event)
-            if event.get("filesTotal") is None and not self.noted:
+            if event.get("filesTotal") is None and not self.noted and not its_own:
                 self.noted = True
                 said += f"; {ON_DISK_NOTE}"
             if self.closed:
@@ -3022,6 +3066,11 @@ class _DownloadLines:
             # none after it) is said before the end.
             self._say_restarts(event, self._lead("downloading", named))
             self.say(f"{self._lead('downloaded', named)}{download_end_said(event)}")
+            if event.get("left"):
+                from wfpy._model_host import left_said
+
+                lead = f"{self.prefix}: " if self.prefix else "  "
+                self.say(f"{lead}{left_said(event)}")
 
     def _checking(self, event: dict[str, Any], named: str) -> None:
         """An event of a check of files placed by hand, which downloads
@@ -3240,10 +3289,11 @@ def _refuse_what_is_held_back(
 ) -> None:
     """Refuse a firing whose model or LoRA is not here and whose token may
     not be sent, before its host is started: what a run's check refuses
-    before the run. Asked only of what wfpy itself would fetch: the hub's,
-    and the files an engine lists. One whose cache has something of it is its
-    host's to look at, which is given no token. `_not_cached` and
-    `_lora_not_cached` say why, for this as for what the host answers."""
+    before the run. Asked only of the hub's, and of the files an engine
+    lists: what another engine keeps is its own look's to say. One whose
+    cache has something of it is its host's to look at, which is given no
+    token. `_not_cached` and `_lora_not_cached` say why, for this as for what
+    the host answers."""
     from wfpy._model_host_client import ModelHostError
 
     if table.runs_on is not None:
@@ -3252,12 +3302,11 @@ def _refuse_what_is_held_back(
             if found is not None and found["state"] == "not-cached":
                 raise ModelHostError("not-cached", "")
         return
-    held = token_held_back(table, host)
-    if held is not None and _never_fetched({"model": _model_id(table)}, host):
+    if token_held_back(table, host) is not None and _never_fetched(_model_id(table), host):
         raise ModelHostError("not-cached", "")
     for lora, _ in loras:
         held = token_held_back(lora, host, within=table)
-        if held is not None and _never_fetched({"model": _lora_id(lora)}, host):
+        if held is not None and _never_fetched(_lora_id(lora), host):
             raise ModelHostError("not-cached", "", lora=lora.name)
 
 
@@ -3299,13 +3348,15 @@ def _not_cached(
 ) -> tuple[InParts, dict[str, Any]]:
     """A model this run may not download, with the three ways to allow it,
     and beside them ``pull``, the first as ``models needed --json`` gives it,
-    and ``store``, what keeps the model's files."""
+    and ``store``, what keeps the model's files: the hub's cache, wfpy's own
+    of the files an engine lists, or an engine's that fetches them itself."""
     from wfpy import connectors
     from wfpy._model_host import InParts
     from wfpy._models_needed import pull_argv
 
-    listed = bool(listed_files(table))
-    store = {"store": "listed-files" if listed else "hub"}
+    of_the_hub = table.runs_on is None or table.runs_on.name == "fake"
+    kept = "hub" if of_the_hub else "listed-files" if listed_files(table) else "engine"
+    listed, store = not of_the_hub, {"store": kept}
     held = token_held_back(table, host)
     if held:
         return _no_token_sent(held, table, exc, _shut_too(table, host)), store
@@ -3336,15 +3387,20 @@ def _lora_not_cached(
     exc: Exception, name: str, host: Any, source: Any, within: ModelTable
 ) -> tuple[InParts, dict[str, Any]]:
     """A LoRA this run may not download into the cache of the model it is
-    for (``within``), as `_not_cached` says a model."""
+    for (``within``), as `_not_cached` says a model. That model's engine may
+    find its LoRAs itself."""
     from wfpy import connectors
     from wfpy._model_host import InParts
     from wfpy._models_needed import pull_argv
 
+    engine = within.runs_on
+    engine = None if engine is not None and engine.name == "fake" else engine
+    store = {"store": "hub" if engine is None else "engine"}
+    whose = {"host": host.name} if engine is None else {"model": within}
     table = connectors.load_loras(source).get(name)
     held = token_held_back(table, host, within=within) if table is not None else None
     if table is not None and held:
-        return _no_token_sent(held, table, exc), {"store": "hub"}
+        return _no_token_sent(held, table, exc), store
     key = name if _BARE_KEY.fullmatch(name) else json.dumps(name)
     file = _home_path(connectors.user_file())
     allow = (
@@ -3352,16 +3408,20 @@ def _lora_not_cached(
         if table is not None
         else f"a [loras.{key}] table with download = true in {file}"
     )
-    command = shlex.join(pull_argv("", lora=name, host=host.name))
+    pull = pull_argv(str(source or ""), lora=name, **whose)
+    short = pull[: pull.index("--workspace")] if "--workspace" in pull else pull
+    command = shlex.join(short)
     said = InParts(("reason", str(exc)), *_ways(command, source, allow), command=command)
-    pull = pull_argv(str(source or ""), lora=name, host=host.name)
-    return said, {"store": "hub", "pull": pull}
+    return said, {**store, "pull": pull}
 
 
 def nothing_to_pull(table: ModelTable) -> str | None:
     """Why ``wfpy models pull`` has nothing to do for a model of an engine of
-    a folder that downloads nothing; None for every other."""
-    if table.runs_on is None or table.runs_on.fetches():
+    a folder that downloads nothing; None for every other, and for one that
+    can say whether its model is here (`_engine_look.looks`)."""
+    from wfpy._engine_look import looks
+
+    if table.runs_on is None or table.runs_on.fetches() or looks(table):
         return None
     return f"the {table.engine} engine downloads nothing"
 
@@ -3389,7 +3449,7 @@ def on_disk(table: ModelTable, host: Any) -> dict[str, Any] | None:
     nobody read for their hash yet are ``unchecked``, with ``placed`` (bytes):
     `check_placed` has them read. Files that are here, of a model that no run
     can load for want of a place for its folder of links
-    (``Listed.no_place``), are ``refused``, with ``refusedAtLoad``. None where
+    (``Listed.no_place``), are ``refused``, with ``misfits``. None where
     the disk says nothing: an engine that lists no files of the model needs
     none, or finds them itself (`_engine_look.looks`)."""
     from wfpy import _listed_files
@@ -3418,8 +3478,12 @@ def on_disk(table: ModelTable, host: Any) -> dict[str, Any] | None:
     # Before a check, which can take minutes and would change nothing of it.
     nowhere = "" if found["missing"] else store.no_place()
     if nowhere:
-        return said("refused", "", True, path=store.where(), refusedAtLoad={"links": nowhere},
-                    **more)  # fmt: skip
+        no = {
+            "kind": "links", "agent": None, "model": table.name, "of_whom": True,
+            "reason": _listed_files.NO_PLACE, "fix": _listed_files.NO_PLACE_FIX, "command": None,
+            "check": None, "detail": nowhere, "message": nowhere,
+        }  # fmt: skip
+        return said("refused", "", True, path=store.where(), misfits=[no], **more)
     if found["here"]:
         # Its folder is made at its pull or its load. Every file can be here
         # before it, fetched for another model that lists them too.
@@ -3511,17 +3575,13 @@ def _not_pulled(
     return {"fix": held.lines(not_downloaded(table))}
 
 
-def _pull_request(
-    table: ModelTable, host: Any, revision: str | None, download: bool
-) -> dict[str, Any]:
-    return {
-        "op": "pull",
-        "engine": table.engine,
-        "model": _model_id(table),
-        "revision": revision or table.revision,
-        "variant": table.variant,
-        **_download_said(table, host, download),
-    }
+def _never_pulled(look: Look, never: str, asked: bool) -> dict[str, Any]:
+    """The pull of what is not here and whose token is held back, with no
+    host started (`Look.never_fetched`)."""
+    assert look.table is not None
+    reply = {"cached": False, "reason": never}
+    no = _not_pulled(look.table, reply, look.held, asked)
+    return {**reply, **no, "engine": look.engine.name, "host": look.host.name}
 
 
 def _pull_events(
@@ -3536,12 +3596,14 @@ def _pull_events(
     def on_event(event: dict[str, Any]) -> None:
         if watch is not None:
             watch({**event, **(kept or {})})
+        if event.get("event") == "partials":
+            return  # no line is made of it, and it would keep two lines apart
         if writer is None:
             said(event)
             return
         # How far the download is, not that it begins or has ended: a later
         # one says all of it again.
-        progress = event.get("event") == "downloading" and event.get("cache") is None
+        progress = event.get("event") == "downloading" and "cache" not in event
         writer.put(lambda: said(event), replaces=progress)
 
     return on_event
@@ -3567,7 +3629,6 @@ def pull_model(
     progress: Any = None,
     discard: bool = False,
     watch: Any = None,
-    asks: dict[str, Any] | None = None,
     writer: LineWriter | None = None,
 ) -> dict[str, Any]:
     """``wfpy models pull``: the model an agent's ``model=name`` would load,
@@ -3579,6 +3640,7 @@ def pull_model(
     import types
 
     from wfpy import _listed_files, connectors
+    from wfpy._engine_look import DISCARD_S, looks, of_table
     from wfpy._model_host_client import REGISTRY, Generations, pull
 
     served = connectors.load_models(workspace).get(name)
@@ -3592,10 +3654,25 @@ def pull_model(
     if nothing_to_pull(table):
         return {"cached": True, "engine": table.engine, "files": 0, "bytes": 0,
                 "downloaded": False, "nothingToPull": True}  # fmt: skip
-    ours: dict[str, Any] | None = None
-    if table.runs_on is not None and not Path(_model_id(table)).is_absolute():
-        if not listed_files(table):
-            raise ValueError(f"this wfpy cannot fetch the files of the engine '{table.engine}' yet")
+    model_id = _model_id(table)
+    if Path(model_id).is_absolute():
+        raise ValueError(
+            f"model {name!r} is the folder {model_id}, which a run loads where it is: a folder is "
+            "not pulled"
+        )
+    look: Look | None = None
+    listed, late = False, None
+    if looks(table):
+        look = of_table(name, workspace, revision)
+        takes = {**look.engine.data["options"], **look.engine.data["table"]}
+        if revision and "revision" not in takes:
+            raise ValueError(
+                f"the engine '{table.engine}' takes no revision: run the command without --revision"
+            )
+        late = (DISCARD_S, _can_discard(look.engine)) if discard else look.late()
+        request = look.pull(download, discard)
+    else:
+        listed = True
         if revision:
             raise ValueError(
                 f"--revision is for a model of the Hugging Face hub, and the engine "
@@ -3615,7 +3692,7 @@ def pull_model(
             raise ValueError(
                 f"the model '{name}' is in the cache, but no run can load it. "
                 f"{_listed_files.NO_PLACE} {_listed_files.NO_PLACE_FIX}\n"
-                f"  Detail: {found['refusedAtLoad']['links']}"
+                f"  Detail: {found['misfits'][0]['detail']}"
             )
         if found.get("fix"):
             held = token_held_back(table, resolved.host)
@@ -3623,60 +3700,110 @@ def pull_model(
                 raise held.told(not_downloaded(table), _shut_too(table, resolved.host))
             why = f"the model '{name}' is not on this machine: {found['reason']}"
             raise ValueError("\n  ".join([why, *found["fix"]]))
-        ours = _listed_pull(table, resolved.host, download)
-    model_id = _model_id(table)
-    if Path(model_id).is_absolute() and (download or discard or not asks):
-        raise ValueError(
-            f"model {name!r} is the folder {model_id}, which a run loads where it is: a folder is "
-            "not pulled"
-        )
+        request = _listed_pull(table, resolved.host, download)
+    if look is not None and not discard and (never := look.never_fetched()):
+        return _never_pulled(look, never, download)
     lines = _DownloadLines("", table, resolved.host.name, say_line=say)
     # What a stop keeps of listed files is read from their store.
-    kept = {"look": _store_of(table, resolved.host.env).look} if watch and ours else {}
+    kept = {"look": _store_of(table, resolved.host.env).look} if watch and listed else {}
     on_event = _pull_events(progress or lines.event, writer, watch, kept)
     generations = Generations()
-    held = token_held_back(table, resolved.host)
-    request = ours or {
-        **_pull_request(table, resolved.host, revision, download and not discard),
-        **(asks or {}),
-        # ``--discard``: what an unfinished download kept removed
-        **({"discard": True} if discard else {}),
-    }
-    never = "" if held is None or ours or discard else _never_fetched(request, resolved.host)
-    if never:
-        reply: dict[str, Any] = {"cached": False, "reason": never}
-    else:
-        REGISTRY.run_started()
-        try:
-            host, _ = REGISTRY.host_for(resolved.host, generations)
-            reply = pull(host, request, on_event=on_event, generations=generations)
-            REGISTRY.unwritten.update(reply.pop("unwritten", {}))
-        finally:
-            _pull_lines_end(lines, writer)
-            REGISTRY.run_finished()
-    if ours is not None and not reply.get("cached"):
-        # Files placed by hand that are not the listed ones, where nothing
-        # may be downloaded in their place.
-        if held:
-            raise held.told(not_downloaded(table), _shut_too(table, resolved.host))
-        raise ValueError(f"the model '{name}' is not on this machine: {reply.get('reason')}")
+    asked = look.question() if look is not None else None
+    held = look.held if look is not None else token_held_back(table, resolved.host)
+    reply: dict[str, Any] = {}
+    REGISTRY.run_started()
+    try:
+        host, _ = REGISTRY.host_for(resolved.host, generations)
+        reply = pull(host, request, on_event=on_event, generations=generations, late=late)
+        REGISTRY.unwritten.update(reply.pop("unwritten", {}))
+    finally:
+        _pull_lines_end(lines, writer)
+        REGISTRY.run_finished()
+        if look is not None and asked is not None and not discard:
+            look.pulled(asked, reply)
+    of_the_hub = look is not None and look.of_the_hub
+    if of_the_hub:
+        reply.update(_size_of_a_copy(reply.get("path")))
+    elif not discard:
+        fix = look.fix if look is not None else []
+        _pulled(table, reply, held, fix, _shut_too(table, resolved.host))
     return {
         **reply,
         **_not_pulled(table, reply, held, download and not discard),
         "engine": table.engine,
         "host": resolved.host.name,
-        **({"listed": True} if ours is not None else {}),
+        **({"listed": True} if listed else {} if of_the_hub else {"byItsEngine": True}),
     }
 
 
-def lora_host(workspace: str, host: str | None = None) -> connectors.HostTable:
-    """The host whose cache ``wfpy models pull --lora`` fills: ``host``, or
-    the one host the diffusers models of the ``[models.*]`` tables run on
-    (``default`` when they name none). A LoRA has no host of its own: it is
-    loaded into a model, on the model's host."""
+def _size_of_a_copy(path: str | None) -> dict[str, int]:
+    """The files of a copy in the hub's cache, a folder or a LoRA's file, and
+    their bytes, as a pull says them."""
+    if not path:
+        return {}
+    files = [path] if os.path.isfile(path) else [
+        os.path.join(root, name)
+        for root, _, names in os.walk(path, followlinks=True)
+        for name in names
+    ]  # fmt: skip
+    sizes = [os.path.getsize(file) for file in files if os.path.exists(file)]
+    return {"files": len(sizes), "bytes": sum(sizes)}
+
+
+def _can_discard(engine: Engine) -> str:
+    """What is said of an engine that took too long to remove what a stopped
+    download of its left; refuses one that cannot."""
+    if "discard" not in engine.data["answers"]:
+        raise ValueError(
+            f"the engine '{engine.name}' cannot remove what a stopped download left. Its author "
+            "can say where it is"
+        )
+    return f"the engine '{engine.name}' took longer than 180 s to remove what a download left"
+
+
+def _pulled(
+    table: ModelTable | LoraTable,
+    reply: dict[str, Any],
+    held: HeldBack | None,
+    fix: list[str],
+    shut: str = "",
+) -> None:
+    """Refuse a pull of what is still not here: a token that may not be sent
+    (``held``, with ``shut``, `_shut_too`), files placed by hand that are not
+    the listed ones, where nothing may be downloaded in their place, an
+    engine that downloads nothing (``fix``), or one that cannot tell."""
+    from wfpy.connectors import LoraTable
+
+    if reply.get("cached"):
+        return
+    what = f"{'LoRA' if isinstance(table, LoraTable) else 'model'} '{table.name}'"
+    if reply.get("unknown"):
+        why = f"its engine cannot tell whether the {what} is here: {reply['unknown']}"
+    else:
+        why = f"the {what} is not on this machine: {reply.get('reason')}"
+    if held:
+        raise held.told(not_downloaded(table), shut or (why if reply.get("unknown") else ""))
+    raise ValueError("\n  ".join([why, *fix]))
+
+
+def lora_host(
+    workspace: str, host: str | None = None, model: str | None = None
+) -> connectors.HostTable:
+    """The host whose cache ``wfpy models pull --lora`` fills: that of the
+    ``model`` it is for, ``host``, or the one host the diffusers models of the
+    ``[models.*]`` tables run on (``default`` when they name none). A LoRA has
+    no host of its own: it is loaded into a model, on the model's host."""
     from wfpy import connectors
 
     hosts = connectors.load_hosts(workspace)
+    if model is not None:
+        of = connectors.load_models(workspace).get(model)
+        its = of.host if of is not None else "default"
+        if host not in (None, its):
+            raise ValueError(
+                f"the model '{model}' runs on the host '{its}': run the command without --host"
+            )
+        host = its
     if host is None:
         # A server's model (engine = "http") runs on no host of wfpy's.
         named = sorted(
@@ -3711,12 +3838,15 @@ def pull_lora(
     progress: Any = None,
     discard: bool = False,
     watch: Any = None,
+    model: str | None = None,
     writer: LineWriter | None = None,
 ) -> dict[str, Any]:
     """``wfpy models pull --lora``: the LoRA ``options["loras"]`` would name
     by ``name``, put in the cache of its host (``lora_host``), or with
     ``download`` false whether it is there. A folder or a file is not
-    pulled: it is loaded where it is."""
+    pulled: it is loaded where it is. ``model`` is the one it is for: its
+    host's cache, and its engine where that finds its LoRAs itself."""
+    from wfpy._engine_look import DISCARD_S, of_a_hub_lora
     from wfpy._model_host_client import REGISTRY, Generations, pull
 
     ((table, _),) = resolve_loras(
@@ -3728,36 +3858,66 @@ def pull_lora(
             f"LoRA {name!r} is {lora_id}, which a run loads where it is: a folder or a file is "
             "not pulled"
         )
-    spec = _host_spec(lora_host(workspace, host))
-    held = token_held_back(table, spec, chosen=host is not None)
-    lines = _DownloadLines("", table, spec.name, lora=True, say_line=say)
+    look, of = None, dict[str, Any](chosen=host is not None)
+    spec = _host_spec(lora_host(workspace, host, model))
+    if model is not None:
+        its, look = _look_for_a_lora(model, table, workspace, revision)
+        of["within"] = its
+    if look is None:
+        its_table = dataclasses.replace(table, revision=revision or table.revision)
+        look = of_a_hub_lora(spec, its_table, **of)
+    late = (DISCARD_S, _can_discard(look.engine)) if discard else look.late()
+    if not discard and (never := look.never_fetched()):
+        return _never_pulled(look, never, download)
+    lines = _DownloadLines("", table, look.host.name, lora=True, say_line=say)
     on_event = _pull_events(progress or lines.event, writer, watch)
-    request = {
-        "op": "pull",
-        "engine": "diffusers",
-        "kind": "lora",
-        "name": table.name,
-        "model": lora_id,
-        "revision": revision or table.revision,
-        "weightName": table.weight_name,
-        **_download_said(table, spec, download and not discard, chosen=host is not None),
-        # ``--discard``: what an unfinished download kept removed
-        **({"discard": True} if discard else {}),
-    }
     generations = Generations()
-    never = "" if held is None or discard else _never_fetched(request, spec)
-    if never:
-        reply: dict[str, Any] = {"cached": False, "reason": never}
-    else:
-        REGISTRY.run_started()
-        try:
-            started, _ = REGISTRY.host_for(spec, generations)
-            reply = pull(started, request, on_event=on_event, generations=generations)
-        finally:
-            _pull_lines_end(lines, writer)
-            REGISTRY.run_finished()
-    no = _not_pulled(table, reply, held, download and not discard)
-    return {**reply, **no, "engine": "diffusers", "host": spec.name}
+    asked = look.question()
+    reply: dict[str, Any] = {}
+    REGISTRY.run_started()
+    try:
+        started, _ = REGISTRY.host_for(look.host, generations)
+        reply = pull(started, look.pull(download, discard), on_event=on_event,
+                     generations=generations, late=late)  # fmt: skip
+    finally:
+        _pull_lines_end(lines, writer)
+        REGISTRY.run_finished()
+        if not discard:
+            look.pulled(asked, reply)
+    said = {"engine": look.engine.name, "host": look.host.name}
+    if not look.of_the_hub:
+        if not discard:
+            _pulled(table, reply, look.held, look.fix)
+        return {**reply, **said, "byItsEngine": True}
+    reply.update(_size_of_a_copy(reply.get("path")))
+    no = _not_pulled(table, reply, look.held, download and not discard)
+    return {**reply, **no, **said}
+
+
+def _look_for_a_lora(
+    model: str, lora: LoraTable, workspace: str, revision: str | None
+) -> tuple[ModelTable, Look | None]:
+    """The table of ``model``, and the look of its engine for a LoRA, which may
+    fetch it; None for a model whose LoRAs are the hub's."""
+    import types
+
+    from wfpy._engine_look import looks, of_lora
+
+    resolved = resolve(types.SimpleNamespace(model=model), {"source_path": workspace})
+    if resolved.model.engine == "http":
+        raise ValueError(
+            f"the model '{model}' is a server's (engine = \"http\"), which keeps its own LoRAs"
+        )
+    if resolved.model.runs_on is None:
+        return resolved.model, None
+    load = load_request(resolved, "", None, None, False)
+    look = None
+    if looks(resolved.model):
+        table = dataclasses.replace(lora, revision=revision or lora.revision)
+        look = of_lora(resolved, load, table)
+    if look is None or not look.fetches:
+        raise ValueError(f"the engine '{resolved.model.engine}' of '{model}' downloads no LoRA")
+    return resolved.model, look
 
 
 def model_tables(workspace: str) -> dict[str, Any]:

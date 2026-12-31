@@ -870,7 +870,12 @@ def test_create_node_and_connect_in_a_factory_workflow(project: Path) -> None:
         )["status"]
         == "ok"
     )
-    answer = _send(pair, "connect", workflow="pair", from_expr="second.Out", to_expr='"Out"')
+    # The port has a producer: that connection goes first.
+    edge = {"workflow": "pair", "to_expr": '"Out"'}
+    answer = _send(pair, "connect", from_expr="second.Out", **edge)
+    assert answer["diagnostic"]["code"] == "second_producer", answer
+    assert _send(pair, "deleteEdge", from_expr="joined.Out", **edge)["status"] == "ok"
+    answer = _send(pair, "connect", from_expr="second.Out", **edge)
     assert answer["status"] == "ok", answer
     after = _text(project, "compile/workflows/pair.py")
     inner = after.split("    def pair():", 1)[1]
@@ -883,7 +888,8 @@ def test_an_edge_to_a_workflow_port_is_written_and_deleted_as_the_ide_names_it(
     project: Path,
 ) -> None:
     """The IDE connects a workflow's port as `{type: workflow}` and deletes the
-    edge naming the port `'Out'`, in single quotes, whatever the file wrote."""
+    edge naming the port `'Out'`, in single quotes, whatever the file wrote. A
+    port that has a producer takes no other: the file stays as it was."""
     pair = project / "compile/workflows/pair.py"
     assert (
         _send(
@@ -896,13 +902,19 @@ def test_an_edge_to_a_workflow_port_is_written_and_deleted_as_the_ide_names_it(
         )["status"]
         == "ok"
     )
-    answer = _send(
-        pair,
-        "connect",
-        workflow="pair",
-        from_port={"type": "actor", "actor": "second", "port": "Out"},
-        to_port={"type": "workflow", "name": "Out"},
-    )
+    ends = {
+        "from_port": {"type": "actor", "actor": "second", "port": "Out"},
+        "to_port": {"type": "workflow", "name": "Out"},
+    }
+    before = _text(project, "compile/workflows/pair.py")
+    answer = _send(pair, "connect", workflow="pair", **ends)
+    assert answer["message"].startswith(
+        'second.Out cannot go into "Out": joined.Out is already connected to it. See line 22 of '
+    ), answer
+    assert _text(project, "compile/workflows/pair.py") == before
+    answer = _send(pair, "deleteEdge", workflow="pair", from_expr="joined.Out", to_expr="'Out'")
+    assert answer["status"] == "ok", answer
+    answer = _send(pair, "connect", workflow="pair", **ends)
     assert answer["status"] == "ok", answer
     assert '        connect(second.Out, "Out")\n' in _text(project, "compile/workflows/pair.py")
     answer = _send(pair, "deleteEdge", workflow="pair", from_expr="second.Out", to_expr="'Out'")
@@ -1763,8 +1775,9 @@ def outer():
     s = inner()
     m = make("one")()
     b = A()
+    c = A()
     connect(s.y, b.In)
-    connect(m.path, b.In)
+    connect(m.path, c.In)
 '''
 
 
@@ -1786,7 +1799,7 @@ def test_rename_a_factory_workflow_port_past_a_string_that_is_not_it(tmp_path: P
     after = src.read_text(encoding="utf-8")
     assert '@workflow(outputs={"where": Any})' in after
     assert 'default = File(path="path")' in after
-    assert "connect(m.where, b.In)" in after
+    assert "connect(m.where, c.In)" in after
 
 
 def test_delete_a_workflow_port_this_file_connects_is_refused(tmp_path: Path) -> None:

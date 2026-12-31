@@ -536,6 +536,124 @@ def test_the_last_line_that_names_a_class_says_which(tmp_path: Path) -> None:
     assert _edges(path) == ["New"]
 
 
+# ── A connection by another name, and by what a construct is given ────
+
+#: What a file has for wfpy's `connect`: at its top, first in the function that
+#: calls it, and the name.
+LINKS = {
+    "imported as": ("from wfpy import connect as link\n", "", "link"),
+    "of the module imported as": ("import wfpy as w\n", "", "w.connect"),
+    "given a name": ("link = connect\n", "", "link"),
+    "imported in the body": ("", "from wfpy.graph import connect as link\n", "link"),
+}
+
+
+@pytest.mark.parametrize("by", ["flow", "join"])
+@pytest.mark.parametrize("link", LINKS)
+def test_a_connection_by_another_name_is_one(tmp_path: Path, link: str, by: str) -> None:
+    top, first, name = LINKS[link]
+    if by == "flow":
+        path = _write(tmp_path, f"{first}x, z = Take(), Other()\n{name}(m.A, x.Plain)\n", top=top)
+    else:
+        lines = f"{first}{name}(a.A, x.Plain)\n".splitlines(keepends=True)
+        top += "\n\ndef join(a, x):\n" + "".join(f"    {line}" for line in lines)
+        path = _write(tmp_path, "join(m, Take())\n", top=top)
+
+    deleted = _edit(path, "deleteEntityPort")
+    renamed = _edit(path, "renamePort")
+
+    line = _line_of(path, "x.New")
+    assert deleted["message"] == (
+        f"port 'Plain' of 'x' is connected in '{by}' (line {line} of flow.py): "
+        "delete its connections first"
+    )
+    assert (renamed["status"], renamed["warnings"]) == ("ok", []), renamed
+    assert _edges(path) == ["New"]
+
+
+@pytest.mark.parametrize("op", ["renamePort", "deleteEntityPort"])
+@pytest.mark.parametrize("link", ["link(a.A, end)", "branch(a.A)", "held.connect(a.A, end)"])
+def test_a_function_of_a_list_that_connects_is_read(tmp_path: Path, link: str, op: str) -> None:
+    """No workflow names it, and the word is in no connection."""
+    top = (
+        "from wfpy import connect as link, if_ as branch\n\n\n"
+        f"def join(a, xs, held):\n    end = xs[0].Plain\n    {link}\n    return end\n\n\n"
+        "JOINS = [join]\n"
+    )
+    body = "connect(m.A, JOINS[0](Make(), [Take()], SimpleNamespace(connect=connect)))\n"
+    path = _write(tmp_path, body, top=top)
+
+    answer = _edit(path, op)
+
+    assert answer["status"] == "ok", answer
+    (said,) = answer["warnings"]
+    assert said["line"] == _connecting(path) == _line_of(path, "end = xs[0]")
+    assert " still names 'Plain' of 'xs[0]', which may be a node of 'Take'." in said["message"]
+
+
+DATABASE = "class Database:\n    def connect(self, *given):\n        given[0].extend(given[1:])\n"
+
+
+@pytest.mark.parametrize("op", ["renamePort", "deleteEntityPort"])
+def test_the_connect_of_another_may_keep_the_node(tmp_path: Path, op: str) -> None:
+    body = "xs = []\nDatabase().connect(xs, Take())\nconnect(m.A, xs[0].Plain)\n"
+    path = _write(tmp_path, body, top=DATABASE)
+
+    answer = _edit(path, op)
+
+    assert answer["status"] == "ok", answer
+    (said,) = answer["warnings"]
+    assert said["line"] == _connecting(path)
+    assert " still names 'Plain' of 'xs[0]', which may be a node of 'Take'." in said["message"]
+
+
+def test_the_connect_of_another_makes_no_connection(tmp_path: Path) -> None:
+    path = _write(tmp_path, "x = Take()\nDatabase().connect([], x.Plain)\n", top=DATABASE)
+
+    answer = _edit(path, "deleteEntityPort")
+
+    assert answer["message"] == (
+        f"port 'Plain' of 'x' is used in 'flow' (line {_connecting(path)} of flow.py): "
+        "take it out there first"
+    )
+
+
+#: A port given to a construct, which is a connection from it.
+GIVEN = {
+    "if_": "c = if_(x.Plain)",
+    "loop": "c = loop(x.Plain)",
+    "by its keyword": "c = if_(condition=x.Plain)",
+    "getattr": "c = if_(getattr(x, 'Plain'))",
+    "attrgetter": "c = if_(operator.attrgetter('Plain')(x))",
+    "by another name": "c = branch(x.Plain)",
+    "in the expression of a with": "with if_(x.Plain).then:\n    y = Other()",
+}
+
+
+@pytest.mark.parametrize("by", ["flow", "given"])
+@pytest.mark.parametrize("form", GIVEN)
+def test_a_port_given_to_a_construct_is_connected(tmp_path: Path, form: str, by: str) -> None:
+    top = "from wfpy import if_ as branch, loop\n"
+    if by == "flow":
+        path = _write(tmp_path, f"x, z = Make(), Other()\n{GIVEN[form]}\n", top=top)
+    else:
+        lines = "".join(f"    {line}\n" for line in GIVEN[form].splitlines())
+        path = _write(tmp_path, "given(Make())\n", top=f"{top}\n\ndef given(x):\n{lines}")
+    line = _connecting(path)
+
+    deleted = _edit(path, "deleteEntityPort", entityType="Make", portDirection="output")
+    renamed = _edit(path, "renamePort", entity="Make", portDirection="output")
+
+    assert deleted["message"] == (
+        f"port 'Plain' of 'x' is connected in '{by}' (line {line} of flow.py): "
+        "delete its connections first"
+    )
+    assert (renamed["status"], renamed["warnings"]) == ("ok", []), renamed
+    graph = _build_workflow_graph(_find_workflows(_load_module(str(path)))["flow"]._wfpy_workflow)
+    (connection,) = graph.connections
+    assert connection.from_port.port_name == "New"
+
+
 # ── One name that holds two classes ───────────────────────────────────
 
 
@@ -1538,6 +1656,19 @@ def test_an_index_reads_a_name_again_in_a_new_text(tmp_path: Path) -> None:
     index.use_text(path, "def made():\n    pass\n")
 
     assert index.binding(path, "made") == Definition(path.resolve(), "made")
+
+
+def test_an_index_that_only_draws_keeps_what_it_reads_to_itself(tmp_path: Path) -> None:
+    """An edit asks one of the file as it stands now (`drawn_with`)."""
+    path = tmp_path / "kit.py"
+    index = ProjectIndex(tmp_path)
+    index.use_text(path, "from wfpy import task as made\n")
+
+    drawn = index.drawn_with(path, "def made():\n    pass\n")
+
+    assert drawn.binding(path, "made") == Definition(path.resolve(), "made")
+    assert index.binding(path, "made") == External("wfpy", "task")
+    assert drawn.binding(path, "made") == Definition(path.resolve(), "made")
 
 
 def test_an_attribute_that_is_no_port_is_left_in_another_file(

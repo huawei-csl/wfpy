@@ -321,21 +321,6 @@ def test_a_device_the_engine_cannot_use_leaves_the_room_without_figures() -> Non
     assert host_program.Engine.room_device(engine, host) == (None, "")
 
 
-def test_a_search_that_names_no_engine_asks_the_one_that_answers_the_hub(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    asked = []
-
-    def hub(engine: Any, op: str, request: dict[str, Any], job: Any) -> dict[str, Any]:
-        asked.append((engine.name, op))
-        return {"models": []}
-
-    monkeypatch.setattr(host_program.WorkerEngine, "hub", hub)
-    host = host_program.Host(io.StringIO())
-    assert host.hub("search", 1, {"text": "vega"}) == {"models": []}
-    assert asked == [("diffusers", "search")]
-
-
 # ── The pattern of an engine's unfinished downloads ──────────────────────
 
 #: Every pattern that is not taken: one that could name a whole file.
@@ -390,31 +375,19 @@ def test_a_kill_removes_the_files_of_an_ending_and_of_no_model(
     assert gone == ({"a.part", "a.tar.part"} if pattern == "*.part" else set())
 
 
-def test_the_host_downloads_with_the_workers_pattern_and_says_one_it_does_not_take(
-    monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]
+def test_the_host_downloads_with_the_workers_pattern(
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The kill removes by the pattern the engine gave, and a refused one
-    removes nothing: said once in the host's log, with the engine's name."""
+    """The kill removes by the pattern the engine gave, which its answer was
+    held to (`_held_partials`)."""
     ran = []
     monkeypatch.setattr(
-        host_program, "_run_download", lambda request, job, partials, *more: ran.append(partials)
+        host_program, "_run_download", lambda request, job, partials, *a, **k: ran.append(partials)
     )
     host = host_program.Host(io.StringIO())
     job = host_program.Job(host, host_program.Request(1, "m"))
-
-    def ask(engine: str, pattern: str) -> str:
+    for engine, pattern in (("small", "*.part"), ("diffusers", host_program.HUB_PARTIALS)):
         worker: Any = types.SimpleNamespace(engine=engine)
         fields = {"ask": "download", "cache": "/c", "partials": pattern}
         assert host.answer_ask(fields, job, worker, None) == {"ok": True}
         assert ran.pop() == ("/c", pattern)
-        return capfd.readouterr().err
-
-    assert ask("small", "*.part") == ask("diffusers", host_program.HUB_PARTIALS) == ""
-    said = ask("small", "*.safetensors")
-    assert said == (
-        "model host: engine 'small' names its unfinished downloads '*.safetensors', which wfpy "
-        "does not use: it must be '*.' and an ending that no model file has, such as "
-        "'*.incomplete'. A download that is stopped leaves its unfinished files on the disk\n"
-    )
-    assert ask("small", "*.safetensors") == ""
-    assert "'*'" in ask("small", "*")

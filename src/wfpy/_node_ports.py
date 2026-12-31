@@ -59,7 +59,7 @@ class PortWord:
     given_at: tuple[cst.CSTNode, ...]
     #: The workflow, the function or the class it is in, empty for none.
     within: str
-    #: Whether it is an end of a `connect()`.
+    #: Whether it is an end of a connection.
     connected: bool
     held: Held
     #: Whether the workflow has a node of the class by this name.
@@ -358,19 +358,36 @@ class _Reader:
         for part in parts:
             yield from self._strings_at(part, seen)
 
-    def _is_an_end(self, at: cst.CSTNode) -> bool:
-        from wfpy.rewrite import _is_connect_call
+    def _is_connect(self, call: cst.CSTNode) -> bool:
+        """Whether `call` is one of wfpy's `connect`, by whatever name the file
+        has for it (`_connect_calls`)."""
+        if not isinstance(call, cst.Call):
+            return False
+        line = self._engine._line_of(call) or 0
+        return bool(self._engine._unread_reader().is_connect(call.func, line))
 
+    def _given_to_a_construct(self, call: cst.CSTNode) -> cst.BaseExpression | None:
+        """What `call` gives an `if_()` or a `loop()`. A port is connected by it:
+        `x.Plain` of `if_(x.Plain)`."""
+        from wfpy.rewrite import _expr_to_code, _given_to_control
+
+        given = _given_to_control(call) if isinstance(call, cst.Call) else None
+        if given is None or not isinstance(call, cst.Call):
+            return None
+        kind = self._engine._control_kind(_expr_to_code(call.func))
+        return given if kind is not None else None
+
+    def _is_an_end(self, at: cst.CSTNode) -> bool:
         node = self._parent(at)
         while node is not None and not isinstance(node, (cst.BaseStatement, cst.BaseSuite)):
-            if _is_connect_call(node):
+            if self._is_connect(node) or self._given_to_a_construct(node) is at:
                 return True
             node = self._parent(node)
         return False
 
     def _builds(self, at: cst.CSTNode, builds: set[int]) -> bool:
         """Whether `at` is where a part of a graph may be made: in a function of
-        `builds`, in an end of a `connect()`, or in what a function that may
+        `builds`, in an end of a connection, or in what a function that may
         have a node calls."""
         around = self._around(at)
         if any(id(scope) in builds for scope in around) or self._is_an_end(at):
@@ -386,15 +403,19 @@ class _Reader:
     def _functions_that_build(self) -> set[int]:
         """The `id` of each function of the file that may make a part of a
         graph: a workflow, one written as a class too, a function that writes a
-        `connect()`, and one that such a function calls by its name."""
-        from wfpy.rewrite import _is_connect_call
-
+        `connect()`, an `if_()` or a `loop()`, and one that such a function calls
+        by its name. A call of another `connect` counts: its file may not show
+        whose it is."""
         every = [fn for fns in self._tree.functions.values() for fn in fns]
         building: list[cst.CSTNode] = [fn for fn in every if _is_workflow(fn)]
         for classes in self._tree.classes.values():
             building += [cls for cls in classes if _is_workflow(cls)]
         for at in self._tree.attributes:
-            if _is_connect_call(at):
+            if (
+                _calls_a_connect(at)
+                or self._is_connect(at)
+                or self._given_to_a_construct(at) is not None
+            ):
                 building += [s for s in self._scopes(at) if isinstance(s, cst.FunctionDef)]
         reads: dict[int, list[cst.FunctionDef]] = {}
         for name, fns in self._tree.functions.items():
@@ -960,8 +981,6 @@ class _Reader:
 
     def _put_by(self, call: cst.Call, arg: cst.Arg) -> list[cst.CSTNode]:
         """What `call` may put in what its argument `arg` holds."""
-        from wfpy.rewrite import _is_connect_call
-
         func = call.func
         others = [one.value for one in call.args if one is not arg]
         if isinstance(func, cst.Name):
@@ -971,7 +990,7 @@ class _Reader:
                 return [param for param in params if param is not None]
             if not functions and func.value != "setattr" and self._is_a_builtin(func):
                 return []
-        return [] if _is_connect_call(call) else [*others, func]
+        return [] if self._is_connect(call) else [*others, func]
 
     def _of_a_library(self, func: cst.Attribute) -> bool:
         """Whether `func` is of a name that the file imports from a library,
@@ -994,6 +1013,13 @@ def _is_workflow(fn: cst.FunctionDef | cst.ClassDef) -> bool:
     from wfpy.rewrite import _decorator_name
 
     return any(_decorator_name(dec) == "workflow" for dec in fn.decorators)
+
+
+def _calls_a_connect(node: cst.CSTNode) -> bool:
+    """Whether `node` calls something of the name `connect`, wfpy's or not."""
+    func = node.func if isinstance(node, cst.Call) else None
+    word = func.attr if isinstance(func, cst.Attribute) else func
+    return isinstance(word, cst.Name) and word.value == "connect"
 
 
 def _is_a_label(name: cst.Name, around: cst.CSTNode | None) -> bool:

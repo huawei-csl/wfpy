@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import math
 import os
 import re
 import shlex
@@ -145,24 +146,29 @@ def token(
 ) -> Secret | None:
     """The token of a table's ``token_env``, sent by ``host`` (a host's table
     or spec): to the Hugging Face hub, at the address that host has for it,
-    or to the server an engine names for the files it lists. A LoRA goes by
-    the host of the model it is loaded into (``within``), or by the one the
-    command line named (``chosen``). None where the table names none."""
+    to the server an engine names for the files it lists, or to an engine
+    that downloads its model itself, whose code says where it goes. A LoRA
+    goes by the host of the model it is loaded into (``within``), and by its
+    engine where it has one, or by the host the command line named
+    (``chosen``). None where the table names none."""
     from wfpy import connectors
 
     variable, users = table.token_env, _users(table)
     if not variable:
         return None
     kind = "loras" if isinstance(table, connectors.LoraTable) else "models"
-    own, engine = users.table(kind, table.name), getattr(table, "runs_on", None)
+    own, model = users.table(kind, table.name), within or table
     turns, nowhere = [], None
-    if engine is not None:
+    if isinstance(model, connectors.ModelTable) and model.runs_on is not None:
+        engine = model.runs_on
+        # None for one that downloads its model itself: wfpy holds a token to
+        # a server only where it fetches the files.
         origin = engine.data["token_origin"]
         to = shown(origin) if origin else "a server that the engine chooses"
         paired = variable in connectors.HUB_TOKENS and origin == connectors.HUB
         paired = paired and users.hub(host.name) == connectors.HUB
         if not paired:
-            turns += _engine_turns(users, table, engine, own, to)
+            turns += _engine_turns(users, model, engine, to, lora=table if within else None)
     else:
         to, paired = _hub_said(users, host), variable in connectors.HUB_TOKENS
         nowhere = _nowhere(users, host)
@@ -274,8 +280,7 @@ def _changed(users: UsersFile, host: Any, word: str) -> list[Turn]:
     changed = users.changed(host)
     if not changed:
         return []
-    names = [shown(name) for name in changed]
-    said = " and ".join(filter(None, [", ".join(names[:-1]), names[-1]]))
+    said = _and([shown(name) for name in changed])
     table = head("hosts", host.name)
     file = f", {users.holder / '.wfpy' / 'connectors.toml'}" if users.holder else ""
     return [Turn(
@@ -357,21 +362,32 @@ def _host_turns(
 
 
 def _engine_turns(
-    users: UsersFile, table: Any, engine: Any, own: dict[str, Any], to: str
+    users: UsersFile, table: ModelTable, engine: Any, to: str, lora: Any = None
 ) -> list[Turn]:
     """The turns of an engine whose server the person did not choose for the
-    model: the project's table names the engine, or the project holds it."""
+    model (or for a ``lora`` in it): the project's table names the engine, or
+    says what the engine reads as it chooses, or the project holds it."""
     turns, name = [], shown(engine.name)
-    if own.get("engine") != engine.name:
-        lines = [f"engine = {_toml(engine.name)}"]
-        if table.model:
+    read = _read_by_its_engine(users, table, engine, lora)
+    if users.table("models", table.name).get("engine") != engine.name:
+        lines = [("models", table.name, f"engine = {_toml(engine.name)}")]
+        model = ("models", table.name, f"model = {_toml(table.model)}")
+        if table.model and model not in read:
             # Without it, the person's table would be refused in every other
             # project where the engine has more than one model.
-            lines.append(f"model = {_toml(table.model)}")
+            lines.append(model)
         turns.append(Turn(
             f"This project uses the engine '{name}' for the model '{shown(table.name)}', and "
             f"that engine sends the token to {to}.",
-            tuple(("models", table.name, line) for line in lines),
+            (*lines, *read),
+        ))  # fmt: skip
+    elif read:
+        keys = [line.split(" = ")[0] for _, _, line in read]
+        turns.append(Turn(
+            f"This project sets {_and(keys)} in {_and([head(*of) for of in _tables_of(read)])}. "
+            f"The engine '{name}' reads {'it' if len(keys) == 1 else 'them'}, and sends the "
+            f"token to {to}.",
+            tuple(read),
         ))  # fmt: skip
     if engine.source in ("project", "user") and not users.names_engine(engine.folder):
         turns.append(Turn(
@@ -385,7 +401,63 @@ def _engine_turns(
     return turns
 
 
+def _read_by_its_engine(
+    users: UsersFile, table: ModelTable, engine: Any, lora: Any
+) -> list[_Line]:
+    """What the project's file gives an engine that downloads its model itself,
+    and the person's own does not, or not the same: its code chooses the
+    server, by anything it is given. Any text, whatever its key: which of them
+    is an address, no list can say. A number, a yes or no and a word of the
+    engine's own list are none. Nothing of an engine whose files wfpy fetches."""
+    if engine.data["token_origin"]:
+        return []
+    rules = {k: rule for k, rule in engine.data["table"].items() if k != "token_env"}
+    free = {k for k, rule in rules.items() if rule["type"] in ("str", "table")} | {"model"}
+    free -= {k for k, rule in rules.items() if rule.get("values")}
+    given = {"model": table.model, **json.loads(table.values or "{}")}
+    found = [("models", table.name, {k: v for k, v in given.items() if k in free})]
+    if lora is not None:
+        its = {key: getattr(lora, key) for key in ("model", "revision", "weight_name")}
+        found.append(("loras", lora.name, its))
+    return [
+        (kind, name, f"{_key(key)} = {_value(value)}")
+        for kind, name, said in found
+        for key, value in said.items()
+        if value and _given(value) != _given(users.table(kind, name).get(key))
+    ]
+
+
+def _given(value: Any) -> str:
+    """A value as an engine is given it: a date is a text there, and one nan
+    is as another."""
+    from wfpy._engines import table_as_text
+
+    return table_as_text({"": value})
+
+
+def _tables_of(lines: list[_Line]) -> list[tuple[str, str]]:
+    return list(dict.fromkeys((kind, name) for kind, name, _ in lines))
+
+
 # ── The words ─────────────────────────────────────────────────────────────
+
+
+def _and(words: list[str]) -> str:
+    return " and ".join(filter(None, [", ".join(words[:-1]), words[-1]]))
+
+
+def _value(value: Any) -> str:
+    """A value of a table, as an engine is given it (`table_as_text`), as TOML
+    writes it on one line."""
+    if isinstance(value, dict):
+        return f"{{ {', '.join(f'{_key(k)} = {_value(v)}' for k, v in value.items())} }}"
+    if isinstance(value, list):
+        return f"[{', '.join(map(_value, value))}]"
+    if isinstance(value, str):
+        return _toml(value)
+    if isinstance(value, float) and not math.isfinite(value):
+        return str(value)  # inf, -inf and nan: JSON has other words
+    return json.dumps(value)
 
 
 def _toml(text: str) -> str:

@@ -1689,7 +1689,7 @@ def test_inspects_look_at_a_pull_is_a_question_not_a_download(
     # The plan said (the files of the pipeline and its card).
     assert found["fetch"]["files"] == 10 and found["fetch"]["from"], found["fetch"]
     _nothing_in_the_cache(tmp_path)
-    assert not list((tmp_path / "tmp").glob("wfpy-dry-look-*"))
+    assert not list((tmp_path / "tmp").glob("wfpy-scratch-*"))
     # Held past the question's bound: stopped as a question.
     reached.unlink()
     (gate / "index-fetched.open").unlink()
@@ -1703,7 +1703,7 @@ def test_inspects_look_at_a_pull_is_a_question_not_a_download(
     ), err
     assert "download_stall_s" not in err, err
     _nothing_in_the_cache(tmp_path)
-    assert not list((tmp_path / "tmp").glob("wfpy-dry-look-*"))
+    assert not list((tmp_path / "tmp").glob("wfpy-scratch-*"))
 
 
 def test_inspect_says_the_sides_a_wan_model_takes_from_its_configs(
@@ -2219,34 +2219,25 @@ def test_a_size_is_read_as_the_agent_wrote_it_and_told_once(
     assert refusal["fix"] == f"Use {use} in options['size'] of 'p'."
 
 
-def test_the_words_of_a_size_with_no_agent_and_of_a_package_that_downloads_more() -> None:
-    """``list --check`` names no agent: the size's rule is said of the
-    model. A package that downloads models itself is said before its
-    command, which ends the line."""
-    from wfpy._models_needed import refusal_lines, refusals_of
+def test_the_words_of_a_package_that_downloads_more() -> None:
+    """It is said before the package's command, which ends the line. Where no
+    agent is named (``list --check``) the model is what cannot load."""
+    from wfpy._models_needed import refusal_lines
 
-    size = {"case": "not-a-multiple", "multiple": 32, "asked": {"w": "1280x720"},
-            "takes": {"w": ["1280x704", "1280x736"]}}  # fmt: skip
     install = "uv pip install --python /venv/bin/python cosmos_guardrail"
-    package = {"case": "package", "packages": ["cosmos_guardrail"], "host": "default",
-               "install": install, "fetches": "Installed, cosmos_guardrail downloads",
-               "detail": "the facts"}  # fmt: skip
-    row = {"name": "m", "agents": [], "refusedAtLoad": {"size": "words", "packages": "words"},
-           "refusedAtLoadParts": {"size": size, "packages": package}}  # fmt: skip
-    of_size, of_package = refusals_of(row, by_agent=False)
-    assert of_size["agent"] is None
-    assert of_size["reason"] == (
-        "The model 'm' cannot load. This model makes videos whose width and height divide by 32."
-    )
-    assert of_size["fix"] == "Use a width and a height that divide by 32 in options['size']."
-    assert of_package["fix"] == (
+    refused = driver.Refusals()
+    refused.add(
+        "packages", "words", case="package", packages=["cosmos_guardrail"], host="default",
+        install=install, fetches="Installed, cosmos_guardrail downloads", detail="the facts",
+    )  # fmt: skip
+    [said] = driver._refusals_said(refused, {"name": "m", "asks": []})
+    assert (said["agent"], said["head"]) == (None, "The model 'm' cannot load.")
+    assert said["fix"] == (
         "This package downloads more models by itself the first time, and wfpy cannot show that "
         f"download. To install it: {install}"
     )
-    assert of_package["command"] == install
-    assert [line for line in refusal_lines([of_package]) if install in line] == [
-        f"    {of_package['fix']}"
-    ]
+    assert said["command"] == install and said["detail"] == "the facts"
+    assert [line for line in refusal_lines([said]) if install in line] == [f"    {said['fix']}"]
 
 
 def test_each_class_said_to_raise_without_an_input_does(stub_python: str) -> None:

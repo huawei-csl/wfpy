@@ -120,6 +120,18 @@ class Noted:
     bytes: int
     asks: tuple[str, ...]
 
+    def inputs(self) -> list[list[str]]:
+        """What was given in the asks it answered, each once."""
+        given = []
+        for ask in self.asks:
+            try:
+                inputs = json.loads(ask)[0]
+            except (TypeError, ValueError, LookupError, RecursionError):
+                continue  # no ask of wfpy's
+            if isinstance(inputs, list) and inputs not in given:
+                given.append(inputs)
+        return given
+
     def new(self, asks: Sequence[Mapping[str, Any]], look_reads: Iterable[str]) -> list[Any]:
         """Those of ``asks`` the look has not answered: its engine is to be
         asked them, of the noted folder."""

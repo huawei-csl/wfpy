@@ -22,6 +22,7 @@ import textwrap
 import threading
 import time
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -196,7 +197,10 @@ def test_models_needed_says_each_model_and_lora_and_what_fetches_it(
         "not-cached",
         "pytorch_lora_weights.safetensors",
     )
-    assert style["pull"] == ["wfpy", "models", "pull", "--lora", "style", *workspace]
+    # The project's models name two hosts: without --host it would be refused.
+    assert style["pull"] == [
+        "wfpy", "models", "pull", "--lora", "style", "--host", "default", *workspace,
+    ]  # fmt: skip
     # The model on a host no table declares: read by no check, refusing nothing.
     (unread,) = said["unread"]
     assert unread["agent"] == "elsewhere" and unread["refusesRun"] is False
@@ -207,6 +211,8 @@ def test_models_needed_says_each_model_and_lora_and_what_fetches_it(
     assert "model absent (org/absent), host default, for nested/paint: not in the cache" in text
     assert "    fetch it: wfpy models pull absent --workspace " in text
     assert text.rstrip().endswith("a run is refused before it starts: see above")
+    monkeypatch.chdir(tmp_path)
+    assert _cli(monkeypatch, *style["pull"][1:]) == 0, capsys.readouterr()
 
 
 def test_a_grant_or_the_runs_leave_is_no_refusal(
@@ -319,9 +325,39 @@ def test_a_run_that_needs_a_model_not_here_is_refused_before_it_starts(
     assert REGISTRY.hosts() == []
 
 
-def _ready_notes(tmp_path: Path, model: str = "org/vega") -> list[Path]:
-    folder = tmp_path / "hf" / "hub" / ("models--" + model.replace("/", "--"))
-    return sorted(folder.glob("wfpy-ready.*.json"))
+@pytest.fixture(autouse=True)
+def _a_cache_of_its_own(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+
+
+def _ready_notes(tmp_path: Path) -> list[Path]:
+    """wfpy's notes of what a look found (`wfpy._ready_notes`)."""
+    return sorted((tmp_path / "cache" / "wfpy" / "ready").glob("*.json"))
+
+
+def _agents_note(tmp_path: Path) -> Path:
+    """The one of a check, which asks for an agent: a pull asks for none."""
+    (note,) = [n for n in _ready_notes(tmp_path) if json.loads(n.read_text())["asks"]]
+    return note
+
+
+def _checked(source: str, *agents: type) -> dict[str, str]:
+    """The states a whole check says of the models of these agents."""
+    needed = _models_needed.of_plan(_plan_of(_flow(*agents)), source)
+    REGISTRY.run_started()
+    try:
+        _models_needed.check(needed, only_held_back=False)
+    finally:
+        REGISTRY.run_finished()
+    return {entry.row["name"]: entry.row["state"] for entry in needed.entries}
+
+
+def test_a_row_keeps_the_refusals_it_has_beside_those_a_check_finds() -> None:
+    """What its engine does not take, by its data file, and what its look says."""
+    entry = _models_needed.Entry(row={"misfits": [{"kind": "size"}]})
+    entry.take({"state": "ready"})
+    entry.take({"state": "refused", "misfits": [{"kind": "links"}]})
+    assert entry.row == {"state": "refused", "misfits": [{"kind": "size"}, {"kind": "links"}]}
 
 
 def test_a_run_whose_models_are_noted_ready_starts_no_host_for_its_check(
@@ -330,12 +366,13 @@ def test_a_run_whose_models_are_noted_ready_starts_no_host_for_its_check(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """A pull's end notes the library's verdict; the check holds it to the
+    """A look that finds a model notes it; the next check holds the note to the
     disk with no host, and the run's host starts at its first firing."""
     _publish(tmp_path, "org/vega")
     source = _project(tmp_path, stub_python, TABLES)
     assert gen_pull(source, "vega")
-    assert len(_ready_notes(tmp_path)) == 1
+    assert _checked(source, _illustrator("vega")) == {"vega": "ready"}
+    assert _agents_note(tmp_path) and len(_ready_notes(tmp_path)) == 2
     needed = _models_needed.of_plan(_plan_of(_flow(_illustrator("vega"))), source)
     seen = _hosts_seen()
     try:
@@ -368,52 +405,48 @@ def test_a_note_that_does_not_hold_is_the_librarys_look_again(
     _publish(tmp_path, "org/vega")
     source = _project(tmp_path, stub_python, TABLES)
     assert gen_pull(source, "vega")
-    (note,) = _ready_notes(tmp_path)
+    assert _checked(source, _illustrator("vega")) == {"vega": "ready"}
+    note = _agents_note(tmp_path)
     written = json.loads(note.read_text())
-    snapshot = note.parent / "snapshots" / written["commit"]
-    weights = next(f["path"] for f in written["files"] if f["path"].endswith(".safetensors"))
+    snapshot = Path(written["folder"])
+    weights = next(f[0] for f in written["files"] if f[0].endswith(".safetensors"))
+    assert Path(weights).is_relative_to(snapshot)
     if change == "no-note":
         note.unlink()
     elif change == "file-gone":
-        (snapshot / weights).unlink()
+        Path(weights).unlink()
     elif change == "file-size":
-        target = (snapshot / weights).resolve()
+        target = Path(weights).resolve()
         target.write_bytes(target.read_bytes() + b"\0")
     elif change == "other-blob":
         # The same name and size, another blob: the note does not hold.
-        link = snapshot / weights
+        link = Path(weights)
         blob = link.resolve()
         other = blob.with_name("f" * 64)
         other.write_bytes(bytes(b ^ 1 for b in blob.read_bytes()))
         link.unlink()
         link.symlink_to(os.path.relpath(other, link.parent))
     elif change == "ref-moved":
-        (note.parent / "refs" / "main").write_text("0" * 40)
+        (snapshot.parent.parent / "refs" / "main").write_text("0" * 40)
     elif change == "note-garbled":
         note.write_text("{")
     (tmp_path / "stub.jsonl").unlink()
-    needed = _models_needed.of_plan(_plan_of(_flow(_illustrator("vega"))), source)
-    REGISTRY.run_started()
-    try:
-        _models_needed.check(needed, only_held_back=False)
-    finally:
-        REGISTRY.run_finished()
-    (entry,) = needed.entries
+    states = _checked(source, _illustrator("vega"))
     looked = [e for e in _log_of(tmp_path) if e["event"] == "download"]
     if change == "none":
-        assert entry.row["state"] == "ready" and looked == []
+        assert states == {"vega": "ready"} and looked == []
         return
     assert len(looked) == 1, looked
     if change in ("no-note", "note-garbled", "file-size", "other-blob"):
         # The library finds it whole (it reads no size, no bytes): noted again.
-        assert entry.row["state"] == "ready"
-        (again,) = _ready_notes(tmp_path)
-        noted = json.loads(again.read_text())
-        assert noted["commit"] == written["commit"]
-        blobs = {f["path"]: f["blob"] for f in noted["files"]}
-        assert (blobs[weights] == "f" * 64) == (change == "other-blob")
+        assert states == {"vega": "ready"}
+        noted = json.loads(_agents_note(tmp_path).read_text())
+        assert noted["folder"] == written["folder"]
+        sizes = {file: size for file, size, *_ in noted["files"]}
+        assert sizes[weights] == Path(weights).stat().st_size
+        assert (noted["files"] == written["files"]) == (change in ("no-note", "note-garbled"))
     else:
-        assert entry.row["state"] == "not-cached", entry.row
+        assert states == {"vega": "not-cached"}
         assert _ready_notes(tmp_path) == []
 
 
@@ -459,9 +492,7 @@ def test_whatever_ends_run_before_its_body_gives_the_checks_host_back(
 
     _publish(tmp_path, "org/vega")
     source = _project(tmp_path, stub_python, TABLES)
-    assert gen_pull(source, "vega")
-    for note in _ready_notes(tmp_path):
-        note.unlink()  # the check asks the host
+    assert gen_pull(source, "vega")  # not checked yet: the check asks the host
     out_dir = tmp_path / "out"
     expected: type[BaseException] = KeyboardInterrupt
     if point == "at-the-count":
@@ -544,47 +575,62 @@ def test_two_variants_of_one_model_are_two_asks(tmp_path: Path, stub_python: str
     tables = TABLES + '[models.plain]\nmodel = "org/vega"\n'
     source = _project(tmp_path, stub_python, tables)
     assert gen_pull(source, "vega")
+    assert _checked(source, _illustrator("vega")) == {"vega": "ready"}
     (tmp_path / "stub.jsonl").unlink()
-    plan = _plan_of(_flow(_illustrator("vega"), _illustrator("plain")))
-    needed = _models_needed.of_plan(plan, source)
-    REGISTRY.run_started()
-    try:
-        _models_needed.check(needed, only_held_back=False)
-    finally:
-        REGISTRY.run_finished()
-    states = {e.row["name"]: e.row["state"] for e in needed.entries}
+    states = _checked(source, _illustrator("vega"), _illustrator("plain"))
     looked = [e for e in _log_of(tmp_path) if e["event"] == "download"]
     assert states["vega"] == "ready" and len(looked) == 1, (states, looked)
     assert states["plain"] == "not-cached", states
 
 
-def test_a_note_under_another_asks_name_is_no_note(tmp_path: Path, stub_python: str) -> None:
-    _publish(tmp_path, "org/vega")
-    source = _project(tmp_path, stub_python, TABLES)
-    assert gen_pull(source, "vega")
-    (note,) = _ready_notes(tmp_path)
-    cache = str(tmp_path / "hf" / "hub")
-    fp16 = {"model": "org/vega", "variant": "fp16"}
-    plain = {"model": "org/vega"}
-    assert driver.noted_ready(cache, fp16) is not None
-    copied = Path(driver._ready_note_path(cache, plain))
-    copied.write_text(note.read_text())
-    assert driver.noted_ready(cache, plain) is None
-
-
-def test_no_note_is_written_where_the_ref_names_another_commit(
+def test_a_revision_an_agent_asks_for_is_an_ask_of_its_own(
     tmp_path: Path, stub_python: str
 ) -> None:
+    """The model noted at its branch says nothing of another revision."""
     _publish(tmp_path, "org/vega")
     source = _project(tmp_path, stub_python, TABLES)
     assert gen_pull(source, "vega")
-    (note,) = _ready_notes(tmp_path)
-    snapshot = note.parent / "snapshots" / json.loads(note.read_text())["commit"]
-    note.unlink()
-    (note.parent / "refs" / "main").write_text("0" * 40)
-    cache = str(tmp_path / "hf" / "hub")
-    driver._note_ready(cache, {"model": "org/vega", "variant": "fp16"}, str(snapshot))
-    assert _ready_notes(tmp_path) == []
+    assert _checked(source, _illustrator("vega")) == {"vega": "ready"}
+    other = _illustrator("vega", options={"revision": "0" * 40})
+    assert _checked(source, other) == {"vega": "not-cached"}
+
+
+def test_a_note_rests_on_the_library_that_was_asked(tmp_path: Path, stub_python: str) -> None:
+    """Another diffusers may load other classes: the engine is asked again."""
+    _publish(tmp_path, "org/vega")
+    source = _project(tmp_path, stub_python, TABLES)
+    assert gen_pull(source, "vega")
+    assert _checked(source, _illustrator("vega")) == {"vega": "ready"}
+    files = [Path(file) for file, *_ in json.loads(_agents_note(tmp_path).read_text())["files"]]
+    assert [f.parent.name for f in files if f.name == "__init__.py"] == ["diffusers"]
+
+
+@pytest.mark.parametrize("answered", [True, False])
+def test_the_library_is_asked_only_of_a_task_that_is_new(
+    tmp_path: Path, stub_python: str, monkeypatch: pytest.MonkeyPatch, answered: bool
+) -> None:
+    """Of the folder a note names: importing the library takes seconds, and
+    what it said of a task holds for another agent of that task."""
+    _publish(tmp_path, "org/vega")
+    source = _project(tmp_path, stub_python, TABLES)
+    assert gen_pull(source, "vega")
+    monkeypatch.setenv("HF_HUB_CACHE", str(tmp_path / "hf" / "hub"))
+    imported: list[Any] = []
+
+    def modules(host: Any) -> None:
+        imported.append(host)
+        engine._diffusers = SimpleNamespace()  # it has no class of the model's
+
+    engine = SimpleNamespace(_diffusers=None, _modules=modules)
+    job: Any = SimpleNamespace(_engine=engine, _host=SimpleNamespace(name="default"))
+    request = {
+        "what": "model", "remote": False, "name": "vega", "model": "org/vega", "kind": "image",
+        "folder": str(diffusers_tests._snapshot(tmp_path, "org/vega")), "token": None,
+        "table": {"variant": "fp16"}, "asks": [{"agent": "i", "inputs": ["text"], "options": {}}],
+        "answered": [{"inputs": ["text"]}] if answered else [],
+    }  # fmt: skip
+    assert driver.look(request, job)["folder"] == request["folder"]
+    assert len(imported) == (0 if answered else 1)
 
 
 def test_a_refused_check_gives_its_count_back_itself(tmp_path: Path, stub_python: str) -> None:
@@ -670,7 +716,7 @@ def test_allow_model_download_reads_the_hub_before_the_run(
 ) -> None:
     """The run may download what is missing: nothing is held back, and the
     check asks the model's host to read the hub's index and configs of it
-    (``hubLook``, no weight) before the firing downloads it."""
+    (no weight) before the firing downloads it."""
     source = _project(tmp_path, stub_python, TABLES)
     asked: list[Any] = []
     monkeypatch.setattr(_models_needed, "ask_hosts", lambda *a, **k: asked.append(a))
@@ -678,7 +724,7 @@ def test_allow_model_download_reads_the_hub_before_the_run(
     outputs = _run(_flow(_illustrator("absent")), tmp_path, source, allow_model_download=True)
     assert outputs["Image"]
     [(_needed, left, *_)] = asked
-    assert [(e.row["name"], e.request["hubLook"]) for e in left] == [("absent", True)]
+    assert [(e.row["name"], e.look.remote) for e in left] == [("absent", True)]
 
 
 def test_a_check_that_could_not_be_made_refuses_nothing(
@@ -1172,7 +1218,7 @@ def _stopped_at(proc: subprocess.Popen[str], reached: Path) -> tuple[str, str]:
 
 
 def _dry_folders(tmp_path: Path) -> list[str]:
-    return sorted(p.name for p in (tmp_path / "tmp").glob("wfpy-dry-look-*"))
+    return sorted(p.name for p in (tmp_path / "tmp").glob("wfpy-scratch-*"))
 
 
 def test_a_pull_stopped_after_the_index_leaves_a_folder_said_as_not_cached(
@@ -1248,7 +1294,6 @@ def test_a_pull_stopped_after_the_index_leaves_a_folder_said_as_not_cached(
     assert _cli(monkeypatch, "models", "pull", "absent") == 0
     capsys.readouterr()
     assert list((repo / "snapshots").rglob("*.safetensors"))
-    assert list(repo.glob("wfpy-ready.*.json"))
 
 
 @pytest.mark.parametrize("folder", ["none", "unfinished"])
@@ -1281,8 +1326,6 @@ def test_a_dry_look_asks_through_a_cache_of_its_own_only_where_the_model_has_no_
         blob = weights.resolve()
         weights.unlink()
         blob.unlink()
-        for note in repo.glob("wfpy-ready.*.json"):
-            note.unlink()
     status, said, err = _needed(monkeypatch, capsys, source, "--json", "--sizes")
     assert status == 1, err
     absent = {r["name"]: r for r in said["needed"]}["absent"]
@@ -1295,7 +1338,7 @@ def test_a_dry_look_asks_through_a_cache_of_its_own_only_where_the_model_has_no_
         # Through a cache of its own: model_index.json, fetched there first,
         # is what it holds; nothing of the model in the person's cache.
         assert not repo.exists()
-        assert "/wfpy-dry-look-" in look["repo"], look
+        assert "/wfpy-scratch-" in look["repo"], look
         assert look["cached"] == ["model_index.json"]
     else:
         # In the person's cache: what is left is one file.
