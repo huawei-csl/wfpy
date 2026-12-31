@@ -992,8 +992,8 @@ process.
 Every request that names an engine carries `engine`: its `name`, the real path
 of its `folder`, its `contract`, `version`, `python`, `packages`, `answers`,
 the `defaults` of its options, the `extensions` it writes, `writesSound` (its
-`writes`), `takes` (the names of its options and table keys, for the advice of
-an error), and the `files` of the model where the data file lists them. The
+`writes`), `takes` (the names of its options and table keys) and `dtypes` (the
+values of its table's `dtype`), both for the advice of an error, and the `files` of the model where the data file lists them. The
 host needs no table of engines of its own, and its first greeting (`hello`)
 does not change. A model's process is started as
 `_model_host.py --worker <folder> <host pid>`, one for each model, as today.

@@ -305,10 +305,9 @@ def test_a_sound_that_runs_out_of_memory_releases_its_model(
             host.request(_sound_request(tmp_path, folder, {"steps": 2}), timeout=60)
     assert err.value.code == "out-of-memory"
     assert err.value.released
-    # Of a sound: no size is one of its options.
+    # Of a sound: no size is one of its options, and it runs in float16.
     assert str(err.value).endswith(
-        "Give the host more memory, ask for fewer seconds, set an offload in "
-        "[models.m], or set a smaller dtype in [models.m]."
+        "Give the host more memory, ask for fewer seconds, or set an offload in [models.m]."
     ), str(err.value)
 
 

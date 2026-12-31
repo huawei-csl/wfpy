@@ -4563,6 +4563,8 @@ class _EngineModel:
         #: generation's peak is no figure of the model.
         self.offload = "none"
         self.described: dict[str, Any] = {}
+        #: What its load was given as its table.
+        self.table: dict[str, Any] = {}
 
 
 #: The most characters of one note of an engine's, and the most bytes of all
@@ -4934,7 +4936,7 @@ class _EngineJob:
         down at its dtype, for which float32 is the cure."""
         said = getattr(self._model, "described", {})
         dtype = str(said.get("dtype") or "")
-        may = "dtype" in (self._engine.about.get("takes") or []) and dtype != "float32"
+        may = "float32" in (self._engine.about.get("dtypes") or []) and dtype != "float32"
         float32 = f'dtype = "float32" in {self._table()}.'
         cure = "Try another prompt or seed."
         if not sound.finite and dtype:
@@ -5288,8 +5290,13 @@ class FolderEngine(Engine):
         )
 
     def _advice(self, name: str, job: _EngineJob) -> str:
-        """What makes what a ``job`` was asked fit, of what this engine takes."""
+        """What makes what a ``job`` was asked fit, of what this engine takes
+        and the model's table does not have yet."""
         takes, kind = self.about.get("takes") or [], str(job._asked.get("kind") or "")
+        table = job._asked["table"] if job._model is None else job._model.table
+        offload, dtype = table.get("offload", "none"), table.get("dtype")
+        dtype = dtype.get("default") if isinstance(dtype, dict) else dtype
+        halves = {"float16", "bfloat16"} & {*(self.about.get("dtypes") or [])}
         ways = ["give the host more memory"]
         if kind == "video":
             # Its decode takes the most: 32 GB is not enough for one of some
@@ -5299,8 +5306,10 @@ class FolderEngine(Engine):
             ways += ["ask for fewer frames"] if "frames" in takes else []
         ways += ["ask for a smaller size"] if "size" in takes and kind != "audio" else []
         ways += ["ask for fewer seconds"] if "seconds" in takes and kind == "audio" else []
-        ways += [f"set an offload in [models.{name}]"] if "offload" in takes else []
-        ways += [f"set a smaller dtype in [models.{name}]"] if "dtype" in takes else []
+        if "offload" in takes and offload == "none":
+            ways.append(f"set an offload in [models.{name}]")
+        if halves and dtype == "float32":
+            ways.append(f"set a smaller dtype in [models.{name}]")
         said = ways[0] if len(ways) == 1 else f"{', '.join(ways[:-1])}, or {ways[-1]}"
         return f"{said[:1].upper()}{said[1:]}."
 
@@ -5614,6 +5623,7 @@ class FolderEngine(Engine):
             raise Cancelled()
         value = self._call("load", asked, door)
         model = _EngineModel(value, asked["name"], host, door.device, door.call_mb)
+        model.table = asked["table"]
         model.offload = "model" if weights == 0 else "none"
         figure = weights if door.weights_mb is None else door.weights_mb
         if figure is None and self._torch is not None:

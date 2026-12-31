@@ -863,6 +863,22 @@ def test_how_a_generation_of_an_engine_fails(
 
 
 @pytest.mark.parametrize(
+    ("dtypes", "told"),
+    [(["float16", "float32"], True), (["float16", "bfloat16"], False), ([], False)],
+)
+def test_a_silent_sound_names_float32_where_its_engine_has_it(
+    tmp_path: Path, host: ModelHost, dtypes: list[str], told: bool
+) -> None:
+    data = DATA + (f"\n[table]\ndtype = {{ values = {json.dumps(dtypes)} }}\n" if dtypes else "")
+    folder = _engine(tmp_path / "e", CODE.replace("    tone(job, request)\n", f"    {_SILENCE}\n"),
+                     data)  # fmt: skip
+    host.request(_load(folder), timeout=30)
+    with pytest.raises(ModelHostError, match="Try another prompt or seed.") as err:
+        host.request(_generate(tmp_path), timeout=30)
+    assert ('set dtype = "float32" in [models.' in str(err.value)) is told, str(err.value)
+
+
+@pytest.mark.parametrize(
     ("does", "file", "function"),
     [
         ("raise ValueError('no')  # here", "engine.py", "generate"),

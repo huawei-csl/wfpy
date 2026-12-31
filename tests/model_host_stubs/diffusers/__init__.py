@@ -709,10 +709,12 @@ class DiffusionPipeline:
         do; black and of one colour where the numbers were not finite: a
         multistep scheduler given Karras sigmas over flow sigmas (as a real
         one computes them), or a prompt that holds ``WFPY_STUB_NONFINITE`` (a
-        model overflowing in float16 on some inputs)."""
+        model overflowing in float16 on some inputs), or the seed
+        ``WFPY_STUB_NONFINITE_SEED`` (on some noise)."""
         config = self.scheduler.config if self.scheduler is not None else {}
         broken = bool(config.get("use_flow_sigmas") and config.get("use_karras_sigmas"))
         overflow = stub.setting("NONFINITE")
+        broken = broken or stub.setting("NONFINITE_SEED") == str(generator.seed)
         if broken or (overflow and overflow in str(self._prompt)):
             return Image.new("RGB", (width, height), (0, 0, 0))
         if grey:

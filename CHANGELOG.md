@@ -85,12 +85,14 @@ and Claude Code a turn as well.
   is made, where each had its own name as soon as it was written: a viewer that
   watches the folder shows no file of a firing that then failed, and such a firing
   leaves neither name. An agent that ran out of memory is told what makes its kind
-  fit: fewer seconds of a sound, fewer frames of a video, a smaller dtype. Five
-  refusals of the engine are one `Error:` line, where they were a traceback: a
-  kind, a `dtype`, an `offload` or a search's `task` that it does not have, and a
-  LoRA's weight that is no number (`bad-options`; they were `bad-request`, the code
-  of a mistake of wfpy's own). A LoRA that is not here is said before its model is
-  loaded. Each generated file has its `sizeBytes` in the run's record and events.
+  fit: fewer seconds of a sound, fewer frames of a video, an offload or a smaller
+  dtype where the model's table has none. A LoRA that is not here is said before its
+  model is loaded. Each generated file has its `sizeBytes` in the run's record and
+  events. For whoever writes an engine or reads a record: a kind, a `dtype`, an
+  `offload` or a search's `task` that the engine does not have, and a LoRA's weight
+  that is no number, have the code `bad-options`, where they had `bad-request`, the
+  code of a mistake of wfpy's own. wfpy refuses each of them before it asks the
+  engine, in the words it had.
   The commands, their lines and their JSON stay, and
   `wfpy models list --check --json` now gives the folder of a model of the hub that
   is here (`path`). One that a run could not check is now said too (`not checked, and

@@ -225,6 +225,7 @@ class Engine:
             ],
             "writesSound": bool(self.data["makes"].get("audio", {}).get("writes")),
             "takes": [*self.data["options"], *self.data["table"]],
+            "dtypes": self.data["table"].get("dtype", {}).get("values", []),
             "files": {name: self.data["files"][name] for name in entry.get("files", [])},
         }
 
