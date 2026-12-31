@@ -3358,7 +3358,7 @@ def device_and_offload(request: dict[str, Any], job: Any) -> tuple[str, str]:
     table, kind = request["table"], request["kind"]
     if kind not in KIND_EXTS:
         raise HostError("bad-request", f"kind {kind!r} is none of {', '.join(KIND_EXTS)}")
-    device = job.torch_device(torch)
+    device = job.device or job.torch_device(torch)
     offload = str(table.get("offload") or "none")
     if offload not in _OFFLOADS:
         raise HostError("bad-request", f"offload {offload!r} is none of {', '.join(_OFFLOADS)}")
