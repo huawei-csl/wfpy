@@ -1004,9 +1004,8 @@ def test_a_pipeline_that_does_not_say_its_guidance_is_not_said_to_drop_anything(
         def do_classifier_free_guidance(self) -> bool:
             raise RuntimeError("no unet")
 
-    request = {"negativePrompt": "fog"}
-    assert driver._negative_prompt_unused(Plain(), request) is None
-    assert driver._negative_prompt_unused(Raising(), request) is None
+    assert driver._negative_prompt_unused(Plain(), "fog") is None
+    assert driver._negative_prompt_unused(Raising(), "fog") is None
 
 
 # ── The sampler ─────────────────────────────────────────────────────────
@@ -1481,6 +1480,22 @@ def test_the_estimate_says_why_a_model_has_no_figure_before_its_folder(
     with pytest.raises(ModelHostError, match="needs a CUDA GPU"):
         _run(_flow(_illustrator("a"), _illustrator("b")), tmp_path, source)
     assert "local models: a (offload = 'model' needs a CUDA GPU, and" in capsys.readouterr().out
+
+
+def test_a_first_run_says_the_room_of_models_that_are_all_to_be_downloaded(
+    tmp_path: Path, stub_python: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """None of them has a figure yet; the device has, and each load is held to
+    it, where the line said that nothing is checked."""
+    for name in ("org/vega", "org/lyra"):
+        _publish(tmp_path, name)
+    tables = VEGA + VEGA.replace("vega", "lyra")
+    source = _project(tmp_path, stub_python, tables, download=True, WFPY_STUB_FREE_MB=30000)
+    _run(_flow(_illustrator("vega"), _illustrator("lyra")), tmp_path, source)
+    out = capsys.readouterr().out
+    [line] = [line for line in out.splitlines() if "the run's local models:" in line]
+    assert "model host 'default' (cuda:0), the run's local models: vega (" in line
+    assert "; room 27,952 MB (30,000 MB free on the device" in line
 
 
 def test_vae_tiling_acts_and_is_part_of_the_load_key(tmp_path: Path, stub_python: str) -> None:
@@ -7730,6 +7745,8 @@ def _video_generate(
         "op": "generate",
         "key": str(folder),
         "label": "a",
+        "name": "m",
+        "kind": "video",
         "prompt": "waves on a shore",
         "options": options,
         "outputs": [
@@ -7893,9 +7910,10 @@ def test_a_frame_count_rule_is_said_only_where_it_holds(tmp_path: Path, stub_pyt
             _video_generate(tmp_path, ltx, {"steps": 1, "frames": 9, "size": "64x64"}),
             timeout=60,
         )
-    assert reply["framesAsked"] == 10 and reply["outputs"][0]["frames"] == 9
-    assert reply["framesRule"].startswith("WanPipeline gives back as asked a count that is 4")
-    assert "framesRule" not in plain and "framesAsked" not in plain
+    facts = reply["record"]
+    assert facts["framesAsked"] == 10 and reply["outputs"][0]["frames"] == 9
+    assert facts["framesRule"].startswith("WanPipeline gives back as asked a count that is 4")
+    assert plain["record"] == {"steps": 1, "vaeTiling": True}
 
 
 @pytest.mark.parametrize(
@@ -7926,8 +7944,8 @@ def test_each_video_pipeline_is_given_its_own_arguments(
     (call,) = _events(tmp_path, "pipe.call")
     assert (call["frames_asked"], call["frames"], call["frame_rate"]) == (frames, made, rate)
     assert reply["outputs"][0]["frames"] == made and reply["outputs"][0]["fps"] == 12
-    assert reply.get("framesAsked") == (frames if made != frames else None)
-    assert reply["pipeline"] == cls and argument
+    assert reply["record"].get("framesAsked") == (frames if made != frames else None)
+    assert call["pipeline"] == cls and argument
     # Sana Video's call bins its size by default, and would make 624 by 624
     # of 64 by 64 (refused by its own check): the engine turns it off.
     assert call["binned"] is None
@@ -7967,7 +7985,7 @@ def test_the_vae_tiles_a_video_unless_the_agent_turns_it_off(
     """Tiling is the call's: on by default (an untiled decode of
     CogVideoX-2b's defaults runs out of a GPU of 32 GB), off when the agent
     says ``vae_tiling: false``, and the VAE as the load left it after each.
-    An out-of-memory error of a video names the two settings to try."""
+    An out-of-memory error of a video names what makes one fit."""
     folder = _video_pipeline(tmp_path / "models" / "v")
     with _stub_host(tmp_path, stub_python, WFPY_STUB_UNTILED_DECODE="oom") as host:
         host.request(_video_load(folder), timeout=60)
@@ -7975,7 +7993,7 @@ def test_the_vae_tiles_a_video_unless_the_agent_turns_it_off(
         with pytest.raises(ModelHostError) as err:
             off = {"steps": 1, "vae_tiling": False}
             host.request(_video_generate(tmp_path, folder, off), timeout=60)
-    assert tiled["vaeTiling"] is True
+    assert tiled["record"]["vaeTiling"] is True
     assert [c["tiling"] for c in _events(tmp_path, "pipe.call")] == [True, False]
     # Each call's tiling is undone after it: the load left the VAE untiled.
     assert [e["event"] for e in _log(tmp_path) if e["event"].startswith("vae.")] == [
@@ -7985,10 +8003,36 @@ def test_the_vae_tiles_a_video_unless_the_agent_turns_it_off(
         "vae.disable_tiling",
     ]
     assert err.value.code == "out-of-memory"
-    assert "options['vae_tiling'], on unless the agent turns it off" in str(err.value)
-    assert 'an offload in [models.m] (offload = "model", then "sequential")' in str(err.value)
+    assert str(err.value).endswith(
+        "Give the host more memory, set options['vae_tiling'] to true, ask for fewer frames, ask "
+        "for a smaller size, set an offload in [models.m], or set a smaller dtype in [models.m]."
+    ), str(err.value)
+    # Where it is on, nobody is told to turn it on.
+    with _stub_host(tmp_path, stub_python, WFPY_STUB_OOM="generate") as host:
+        host.request(_video_load(folder), timeout=60)
+        with pytest.raises(ModelHostError, match="out of memory") as tiling:
+            host.request(_video_generate(tmp_path, folder, {"steps": 1}), timeout=60)
+    assert "Give the host more memory, ask for fewer frames, ask for" in str(tiling.value)
     # Raised by the pipeline's own call: it is not called again.
     assert err.value.released
+
+
+def test_a_vae_the_table_tiles_is_tiled_again_after_an_agent_turned_it_off(
+    tmp_path: Path, stub_python: str
+) -> None:
+    folder = _video_pipeline(tmp_path / "models" / "v")
+    with _stub_host(tmp_path, stub_python) as host:
+        host.request(_video_load(folder, vae_tiling=True), timeout=60)
+        for options in ({"steps": 1, "vae_tiling": False}, {"steps": 1}):
+            host.request(_video_generate(tmp_path, folder, options), timeout=60)
+    assert [c["tiling"] for c in _events(tmp_path, "pipe.call")] == [False, True]
+    assert [e["event"] for e in _log(tmp_path) if e["event"].startswith("vae.")] == [
+        "vae.enable_tiling",  # the load's
+        "vae.disable_tiling",
+        "vae.enable_tiling",  # back to the load's
+        "vae.enable_tiling",
+        "vae.enable_tiling",
+    ]
 
 
 def test_vae_tiling_on_a_vae_that_cannot_tile(tmp_path: Path, stub_python: str) -> None:
@@ -8006,7 +8050,7 @@ def test_vae_tiling_on_a_vae_that_cannot_tile(tmp_path: Path, stub_python: str) 
     assert loaded["notes"] == [
         "vae_tiling: StubVideoPipelineWithoutTiling has no VAE that tiles; it is not tiled"
     ]
-    assert reply["vaeTiling"] is False and reply["outputs"]
+    assert reply["record"]["vaeTiling"] is False and reply["outputs"]
     assert reply["notes"] == [
         "vae_tiling: StubVideoPipelineWithoutTiling has no VAE that tiles; it was not tiled"
     ]
@@ -8128,7 +8172,7 @@ def test_a_text_to_video_model_makes_image_to_video_where_its_configs_say_it_can
     with _stub_host(tmp_path, stub_python) as host:
         host.request(_video_load(ti2v, dtype="float16"), timeout=60)
         plain = _video_generate(tmp_path, ti2v, {"steps": 1, "size": "64x64", "frames": 9})
-        first = host.request({**plain, "inputs": {"reference": picture}}, timeout=60)
+        host.request({**plain, "inputs": {"reference": picture}}, timeout=60)
         host.request(plain, timeout=60)
         host.request({**plain, "inputs": {"reference": picture}}, timeout=60)
         for folder in (t2v, embeds):
@@ -8138,7 +8182,6 @@ def test_a_text_to_video_model_makes_image_to_video_where_its_configs_say_it_can
                 host.request({**request, "inputs": {"reference": picture}}, timeout=60)
             refused[folder.name] = error.value
             host.request(request, timeout=60)
-    assert first["pipeline"] == "WanImageToVideoPipeline"
     assert [e["path"] for e in _events(tmp_path, "from_pretrained")] == [
         str(ti2v), str(t2v), str(embeds)
     ]  # fmt: skip
@@ -8967,8 +9010,9 @@ def test_a_video_shift_is_its_calls_and_wans_frames_rule_is_said(
         ("UniPCMultistepScheduler", 8.0), ("UniPCMultistepScheduler", 8.0),
         ("UniPCMultistepScheduler", 3.0),
     ]  # fmt: skip
-    assert shifted["framesAsked"] == 8 and shifted["outputs"][0]["framesMade"] == 9
-    assert shifted["framesRule"] == (
+    facts = shifted["record"]
+    assert facts["framesAsked"] == 8 and shifted["outputs"][0]["framesMade"] == 9
+    assert facts["framesRule"] == (
         "WanPipeline gives back as asked a count that is 4 times a whole number plus one "
         "(1, 5, 9, 13, ..., 81), and makes n // 4 * 4 + 1 of any other"
     )
@@ -9121,19 +9165,18 @@ def test_an_image_agent_on_a_video_model_is_told_so(tmp_path: Path, stub_python:
     assert says in str(err.value)
 
 
-def test_a_video_refuses_a_sampler_a_lora_and_the_engine_s_own_arguments(
+def test_a_video_refuses_a_sampler_and_the_engine_s_own_arguments(
     tmp_path: Path, stub_python: str
 ) -> None:
-    """Refused by the host as by the decorator: a sampler (no scheduler of
-    wfpy's table fits a video model's), a LoRA (loaded into image models
-    only in this version), and in ``extra`` an argument the engine sets."""
+    """Refused by the engine as by the decorator: a sampler (no scheduler of
+    wfpy's table fits a video model's), and in ``extra`` an argument the
+    engine sets."""
     folder = _video_pipeline(tmp_path / "models" / "v")
     errors = {}
     with _stub_host(tmp_path, stub_python) as host:
         host.request(_video_load(folder), timeout=60)
         for name, change in {
             "sampler": {"options": {"sampler": "euler"}},
-            "lora": {"loras": [{"name": "style", "path": "/x.safetensors", "weight": 1.0}]},
             "num_frames": {"options": {"extra": {"num_frames": 9}}},
             "videos": {"options": {"extra": {"num_videos_per_prompt": 2}}},
         }.items():
@@ -9141,20 +9184,62 @@ def test_a_video_refuses_a_sampler_a_lora_and_the_engine_s_own_arguments(
                 host.request({**_video_generate(tmp_path, folder, {}), **change}, timeout=60)
             errors[name] = err.value
     assert {e.code for e in errors.values()} == {"bad-options"}
-    assert "a video model takes no sampler of wfpy's table in this version" in str(
-        errors["sampler"]
-    )
-    assert str(errors["lora"]).startswith(
-        "the engine loads LoRAs into image models only in this version: its check that a LoRA "
-        "is taken whole (the layers its file has weights for, counted against the layers that "
-        "took it) is held to image pipelines, and to no video model's transformer: remove "
-        "options['loras'] from the video agent"
+    assert str(errors["sampler"]).startswith(
+        "the diffusers engine takes no option sampler for a video; it takes size, steps, "
     )
     assert "options['extra'] gives num_frames, which the engine sets itself" in str(
         errors["num_frames"]
     )
     assert "gives num_videos_per_prompt, which the engine sets itself" in str(errors["videos"])
     assert _events(tmp_path, "pipe.call") == []
+
+
+def test_a_video_has_no_name_of_its_own_before_every_video_is_made(
+    tmp_path: Path, stub_python: str
+) -> None:
+    """While the second port's call is held, the first port's video is under a
+    hidden name with the ending of its own; both have their names once both
+    are made, and each says the time of its own call."""
+    folder = _video_pipeline(tmp_path / "models" / "v")
+    gate, out = tmp_path / "gate", tmp_path / "out"
+    gate.mkdir()
+    out.mkdir()
+
+    def names() -> list[str]:
+        return sorted(path.name for path in out.iterdir())
+
+    held = {"WFPY_STUB_GATE": gate, "WFPY_STUB_GATED": "call-2"}
+    with _stub_host(tmp_path, stub_python, **held) as host:
+        host.request(_video_load(folder), timeout=60)
+        request = _video_generate(out, folder, {"steps": 1}, (".mp4", ".gif"))
+        making = host.submit(request)
+        assert _until(lambda: (gate / "call-2.reached").exists())
+        assert names() == [".v0.part.mp4"]
+        (gate / "call-2.open").touch()
+        reply = host.wait(making, 60)
+        host.forget(making)
+    assert names() == ["v0.mp4", "v1.gif"]
+    assert [item["path"] for item in reply["outputs"]] == [o["path"] for o in request["outputs"]]
+    assert all(type(item["ms"]) is int for item in reply["outputs"])
+
+
+def test_a_video_that_the_disk_refuses_leaves_none_and_keeps_its_model(
+    tmp_path: Path, stub_python: str
+) -> None:
+    """The second port's folder takes no file: the first port's video, written
+    well, is not left either, and the model is not loaded again."""
+    folder = _video_pipeline(tmp_path / "models" / "v")
+    request = _video_generate(tmp_path, folder, {"steps": 1}, (".gif", ".gif"))
+    (tmp_path / "shut").mkdir(mode=0o500)
+    request["outputs"][1]["path"] = str(tmp_path / "shut" / "v1.gif")
+    with _stub_host(tmp_path, stub_python) as host:
+        host.request(_video_load(folder), timeout=60)
+        with pytest.raises(ModelHostError, match="PermissionError") as err:
+            host.request(request, timeout=60)
+        left = [path.name for path in tmp_path.iterdir() if path.suffix == ".gif"]
+        host.request(_video_generate(tmp_path, folder, {"steps": 1}), timeout=60)
+    assert (err.value.code, err.value.released, left) == ("failed", False, [])
+    assert len(_events(tmp_path, "from_pretrained")) == 1
 
 
 def test_a_negative_prompt_cogvideox_drops_is_said(tmp_path: Path, stub_python: str) -> None:
@@ -9167,8 +9252,12 @@ def test_a_negative_prompt_cogvideox_drops_is_said(tmp_path: Path, stub_python: 
         default = host.request(request, timeout=60)
         unguided = {**request, "options": {"steps": 1, "guidance": 1.0}}
         dropped = host.request(unguided, timeout=60)
-    assert "negativePromptUnused" not in default
-    assert dropped["negativePromptUnused"] == {"pipeline": "CogVideoXPipeline", "guidance": 1.0}
+    assert "notes" not in default
+    [said] = dropped["notes"]
+    assert said.startswith(
+        "the negative prompt was not used: CogVideoXPipeline ran without classifier-free guidance "
+        "at guidance 1, "
+    ), said
     assert [c["negative_prompt"] for c in _events(tmp_path, "pipe.call")] == ["blur", "blur"]
 
 
@@ -9232,6 +9321,29 @@ def test_a_video_pipeline_that_raised_is_released_and_loaded_again(
     assert err.value.released
     assert len(_events(tmp_path, "from_pretrained")) == 2
     assert reply["outputs"][0]["frames"] == 9
+
+
+@pytest.mark.parametrize("fails", ["oom", "error"])
+def test_an_error_as_a_video_is_written_keeps_the_model(
+    tmp_path: Path, stub_python: str, fails: str
+) -> None:
+    """It is none of the pipeline's, which has ended its call: memory, as a
+    frame is made for the encoder, and an error of the encoder's own."""
+    folder = _video_pipeline(tmp_path / "models" / "v")
+    with _stub_host(tmp_path, stub_python, WFPY_STUB_WRITE_FAILS=fails) as host:
+        host.request(_video_load(folder), timeout=60)
+        with pytest.raises(ModelHostError) as err:
+            host.request(_video_generate(tmp_path, folder, {"steps": 1}), timeout=60)
+        assert not list(tmp_path.glob("v*.mp4")) and not list(tmp_path.glob(".v*"))
+        assert host.request(_video_generate(tmp_path, folder, {"steps": 1}), timeout=60)["outputs"]
+    assert not err.value.released
+    if fails == "oom":
+        assert err.value.code == "out-of-memory"
+        assert "ran out of memory generating with" in str(err.value)
+    else:
+        assert err.value.code == "failed"
+        assert str(err.value).startswith("RuntimeError: the stand-in's encoder failed")
+    assert len(_events(tmp_path, "from_pretrained")) == 1
 
 
 def test_a_video_pipeline_s_refusal_before_a_step_keeps_the_model(

@@ -1336,6 +1336,7 @@ class _VideoPipeline(DiffusionPipeline):
             dtype=repr(self.dtype),
             vae_dtype=repr(self.vae.dtype),
         )
+        stub.gate_call()
         fails = stub.setting("VIDEO_FAILS")
         if not (fails and frames > stub.number("VIDEO_FAILS_ABOVE", 0)):
             fails = ""
@@ -2021,6 +2022,7 @@ class _Waveform:
         return self._map(float, "float32")
 
     def cpu(self) -> _Waveform:
+        stub.writes()
         return self
 
     def isfinite(self) -> _Waveform:
@@ -2216,6 +2218,7 @@ class StableAudioPipeline(DiffusionPipeline):
             callback_steps=callback_steps,
             dtype=repr(self.dtype),
         )
+        stub.gate_call()
         if audio_end_in_s - start > max_audio_length_in_s:
             raise ValueError(
                 f"The total audio length requested ({audio_end_in_s - start}s) is longer than "
@@ -2258,6 +2261,8 @@ class StableAudioPipeline(DiffusionPipeline):
         pitch = 220.0 + (int(seed or 0) * 7919) % 661
         count = int(self.vae.config.get("audio_channels", 2))
         kind = stub.setting("SOUND")
+        if kind == "value":
+            raise ValueError("the decode of the sound failed")
         length = max(0, waveform_end - waveform_start)
         rows = []
         for channel in range(count):

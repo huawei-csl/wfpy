@@ -80,7 +80,10 @@ and Claude Code a turn as well.
   `weights_mb`, `load`, `release`, `search`, `inspect`), in the
   model's own process and in the download's: no engine's code runs in wfpy or in
   its model host. A run that downloads a model first says that it is loading
-  once the files are here, and no more before it too. The commands, their lines and their JSON stay, and
+  once the files are here, and no more before it too. A sound or a video it makes
+  is under a hidden name until every output of the firing is made, and one that
+  ran out of memory is told what makes its kind fit: fewer seconds of a sound,
+  fewer frames of a video. The commands, their lines and their JSON stay, and
   `wfpy models list --check --json` now gives the folder of a model of the hub that
   is here (`path`). One that a run could not check is now said too (`not checked, and
   the run starts all the same`). wfpy reads its old notes in the Hugging Face cache
@@ -699,9 +702,9 @@ and Claude Code a turn as well.
   - A negative prompt the pipeline did not use is said: at a guidance of 1
     or below, diffusers turns classifier-free guidance off and drops the
     negative prompt without a word. Read from the pipeline after the call
-    (`do_classifier_free_guidance`), it is put in the reply
-    (`negativePromptUnused`), and the run prints one line naming the agent
-    and the guidance, and what to do. Not a refusal.
+    (`do_classifier_free_guidance`), it is one of the reply's `notes`, and
+    the run prints that line, which names the agent and the guidance, and
+    what to do. Not a refusal.
   - `options["sampler"]` on `local`: one of ten samplers of wfpy's table
     (`euler`, `euler-a`, `heun`, `dpm++-2m` and `dpm++-2m-sde`, each also
     `-karras`, `unipc`, `ddim`, `lcm`), made from the model's own scheduler's
@@ -943,7 +946,8 @@ and Claude Code a turn as well.
   own seed. The VAE tiles a video's frames unless
   `options={"vae_tiling": False}`; the model table's `vae_tiling = false`
   has no effect on a video agent. An out-of-memory error names
-  `vae_tiling` and the offloads. A `sampler` or a LoRA on a video agent is
+  what makes a video fit: `vae_tiling` where it is off, fewer frames, a
+  smaller size, an offload or a smaller `dtype`. A `sampler` or a LoRA on a video agent is
   refused. A new extra, `wfpy[video]` (`imageio`, `imageio-ffmpeg`), writes
   `.mp4`; without it the host says so before the first step. The `local`
   extra gains `sentencepiece` and `protobuf`, which CogVideoX's tokenizer

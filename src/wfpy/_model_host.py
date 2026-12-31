@@ -1409,13 +1409,10 @@ def _oom_message(
     exc: BaseException,
     model: Any = None,
     *,
-    video: bool = False,
     advice: str = "",
 ) -> str:
     """The message of an out-of-memory error; what is loaded besides
-    ``model``, which the host releases. A video's names the two settings to
-    try: the VAE's tiling, which its decode needs on a GPU of 32 GB, and an
-    offload."""
+    ``model``, which the host releases."""
     loaded = [entry for entry in host.loaded_entries() if entry.model is not model]
     head = (
         f"host '{host.name}' ({device}) ran out of memory {doing} '{name}': {_first_line(exc)}. "
@@ -1423,12 +1420,6 @@ def _oom_message(
     )
     if advice:
         return head + advice
-    if video:
-        return head + (
-            "Two settings make a video fit: the VAE's tiling (options['vae_tiling'], on unless "
-            f'the agent turns it off), and an offload in [models.{name}] (offload = "model", '
-            'then "sequential"); fewer frames or a smaller size fit too.'
-        )
     return head + (
         f"Give the host more memory, ask for a smaller size, or set an offload in [models.{name}]."
     )
@@ -3448,9 +3439,8 @@ def _generate_in_the_worker(
     try:
         reply = engine.generate(model, request, cancel, step)
     except _oom_of(engine) as exc:
-        video = getattr(model, "kind", "") == "video"
         host: Any = whost
-        said = _oom_message(host, device, "generating with", whost.label, exc, model, video=video)
+        said = _oom_message(host, device, "generating with", whost.label, exc, model)
         # Only the engine knows whether its pipeline raised it.
         untrusted = bool(getattr(exc, "untrusted", False))
         if not untrusted:
@@ -4392,6 +4382,10 @@ class WorkerEngine(Engine):
                 # As after a load: its code raised, and its next load is in a
                 # process of its own.
                 host.end_worker(worker, "", kill=True)
+            elif worker is not None:
+                # A model with no figure, as one still to be downloaded: the
+                # run's line says the device and its room all the same.
+                host.estimate_device(worker)
             code = {} if exc.engine_code is None else {"engineCode": exc.engine_code}
             return {"weightsMb": None, "why": exc.message, **code}
         finally:
@@ -4682,6 +4676,9 @@ class _EngineJob:
         self.notes_once: list[str] = []
         self.facts: dict[str, Any] = {}
         self.written: dict[str, dict[str, Any]] = {}
+        #: What wfpy knows of each file it wrote itself (`write_sound`), and
+        #: which file that was.
+        self._of_wfpy: dict[str, tuple[dict[str, Any], Any]] = {}
         #: What was said and not read, and what there is still room for.
         self._left_out: list[str] = []
         self._room_left = SAID_BYTES
@@ -4869,17 +4866,30 @@ class _EngineJob:
         ]
 
     def steps_asked(self) -> int | None:
-        """The steps of one output, where the engine takes the option: what
-        `step` counts is all of them together."""
-        steps = self.option("steps")
-        return steps if isinstance(steps, int) and not isinstance(steps, bool) else None
+        """The steps of one output, as the engine said them (`record`), else as
+        the agent asks for them: what `step` counts is all of them together."""
+        for steps in (self.facts.get("steps"), self.option("steps")):
+            if isinstance(steps, int) and not isinstance(steps, bool):
+                return steps
+        return None
 
     def wrote(self, output: dict[str, Any], **facts: Any) -> None:
         port = str(output.get("port") if isinstance(output, dict) else _text_of(output))
+        if self._is_output(port):
+            self.written.setdefault(port, {}).update(self._read(facts, f" of output {port!r}"))
+
+    def _is_output(self, port: str) -> bool:
         if port in {o["port"] for o in self._asked.get("outputs") or []}:
-            self.written[port] = self._read(facts, f" of output {port!r}")
-        else:
-            self._leave_out(f"what it wrote for {port!r}, which is no output of this agent")
+            return True
+        self._leave_out(f"what it wrote for {port!r}, which is no output of this agent")
+        return False
+
+    def _said_of_file(self, port: str, path: str) -> dict[str, Any]:
+        """What the record says of the file at ``path``: what the engine said,
+        over what wfpy knows of the file it wrote, where it is still that file
+        and the engine wrote no other in its place."""
+        known, was = self._of_wfpy.get(port, ({}, None))
+        return {**(known if was == _which_file(path) else {}), **self.written.get(port, {})}
 
     def write_sound(self, output: dict[str, Any], samples: Any, rate: int) -> None:
         port = output["port"]
@@ -4889,23 +4899,58 @@ class _EngineJob:
         else:
             sound = _sound_of_numbers(samples, port)
         if not sound.finite or sound.loudest <= SILENT:
-            what = "only silence" if sound.finite else "a sound whose samples are no numbers"
-            cure = "Try another prompt or seed."
-            if not sound.finite and "dtype" in (self._engine.about.get("takes") or []):
-                cure += f' If it happens every time, set dtype = "float32" in {self._table()}.'
-            raise HostError(
-                "blank-output",
-                f"the model made {what} for output {port!r}, so nothing was saved. {cure} The "
-                "model stays loaded.",
-            )
-        made = _write_sound(
-            sound, int(rate), output, self._asked["_message"], self._asked["options"],
-            str(self._asked["name"]), self.steps_asked(), self._cancel.cancelled.is_set,
-        )  # fmt: skip
-        self.wrote(output, **{k: v for k, v in made.items() if k not in ("port", "path", "bytes")})
+            raise HostError("blank-output", self._nothing_heard(sound, port, rate))
+        try:
+            made = _write_sound(
+                sound, int(rate), output, self._asked["_message"], self._asked["options"],
+                str(getattr(self._model, "label", "")), self.steps_asked(),
+                self._cancel.cancelled.is_set,
+            )  # fmt: skip
+        except OSError as exc:
+            # The disk's, and none of the model's, which stays loaded.
+            raise HostError("failed", _error_words(exc)) from None
+        if self._is_output(port):
+            known = {k: v for k, v in made.items() if k not in ("port", "path")}
+            before = self.written.get(port, {})
+            self.written[port] = {k: v for k, v in before.items() if k not in known}
+            self._of_wfpy[port] = known, _which_file(output["path"])
+
+    def _nothing_heard(self, sound: _Sound, port: Any, rate: int) -> str:
+        """What is wrong with a ``sound`` of silence, or whose samples are not
+        finite: a prompt or a seed that gives nothing, or a model that broke
+        down at its dtype, for which float32 is the cure."""
+        said = getattr(self._model, "described", {})
+        dtype = str(said.get("dtype") or "")
+        may = "dtype" in (self._engine.about.get("takes") or []) and dtype != "float32"
+        float32 = f'dtype = "float32" in {self._table()}.'
+        cure = "Try another prompt or seed."
+        if not sound.finite and dtype:
+            what = f"the model broke down at {dtype}"
+            cure = f"Set {float32}" if may else cure
+        else:
+            made = "only silence" if sound.finite else "a sound whose samples are no numbers"
+            what = f"the model made {made}"
+            cure += f" If it happens every time, set {float32}" if may else ""
+        detail = (
+            f"Detail: {said.get('pipeline') or 'the engine'} made {sound.channels} channels of "
+            f"{sound.length / rate:g} s at {rate} Hz, the loudest sample {sound.loudest:g}"
+        )
+        return (
+            f"{what} for output {port!r}, so nothing was saved. {cure} The model stays loaded. "
+            f"{detail}{f', at {dtype}' if dtype else ''}"
+        )
 
     def _table(self) -> str:
         return f"[models.{self._asked.get('name')}]"
+
+
+def _which_file(path: Any) -> tuple[int, ...] | None:
+    """What tells the file at ``path`` from another written there."""
+    try:
+        now = os.stat(path)
+    except OSError:
+        return None
+    return now.st_dev, now.st_ino, now.st_size, now.st_mtime_ns
 
 
 def _sound_of_numbers(samples: Any, port: Any) -> _Sound:
@@ -5158,14 +5203,14 @@ class FolderEngine(Engine):
                 raise
             failed = self._fault("the engine raised job.Cancelled, and nothing was stopped", exc)
         except BaseException as exc:  # noqa: BLE001 - answered, never left without a reply
-            failed = self._said(function, exc)
+            failed = self._said(function, exc, given[-1])
         finally:
             given[-1]._left()
         # Once the handler has ended: the error held the call's frames, and
         # the tensors in them.
         raise failed
 
-    def _said(self, function: str, exc: BaseException) -> HostError:
+    def _said(self, function: str, exc: BaseException, job: _EngineJob) -> HostError:
         given: dict[str, Any] = {}
         for name in ("code", "message", "lora", "untrusted"):
             try:
@@ -5188,9 +5233,14 @@ class FolderEngine(Engine):
             label, model = getattr(host, "label", ""), getattr(host, "model", None)
             in_host: Any = host
             said = _oom_message(
-                in_host, self._device, doing, label, exc, model, advice=self._advice(label)
+                in_host, self._device, doing, label, exc, model, advice=self._advice(label, job)
             )
-            return HostError("out-of-memory", said, untrusted=True)
+            # The model goes, unless the engine says that the error came from
+            # beside it (`untrusted` false on the error it lets through).
+            kept = given["untrusted"] is False
+            if kept:
+                traceback.print_exc()
+            return HostError("out-of-memory", said, untrusted=not kept)
         traceback.print_exc()
         if isinstance(exc, SystemExit):
             said = f"the engine's code called sys.exit({_text_of(exc.code)}), "
@@ -5227,12 +5277,18 @@ class FolderEngine(Engine):
             f"Detail: {function} returned {said}, of type {type(answer).__name__}"
         )
 
-    def _advice(self, name: str) -> str:
-        """What makes a model fit, of what this engine takes."""
-        takes = self.about.get("takes") or []
+    def _advice(self, name: str, job: _EngineJob) -> str:
+        """What makes what a ``job`` was asked fit, of what this engine takes."""
+        takes, kind = self.about.get("takes") or [], str(job._asked.get("kind") or "")
         ways = ["give the host more memory"]
-        ways += ["ask for a smaller size"] if "size" in takes else []
-        ways += ["ask for fewer seconds"] if "seconds" in takes else []
+        if kind == "video":
+            # Its decode takes the most: 32 GB is not enough for one of some
+            # models where the VAE does not tile.
+            if "vae_tiling" in takes and not job.option("vae_tiling"):
+                ways.append("set options['vae_tiling'] to true")
+            ways += ["ask for fewer frames"] if "frames" in takes else []
+        ways += ["ask for a smaller size"] if "size" in takes and kind != "audio" else []
+        ways += ["ask for fewer seconds"] if "seconds" in takes and kind == "audio" else []
         ways += [f"set an offload in [models.{name}]"] if "offload" in takes else []
         ways += [f"set a smaller dtype in [models.{name}]"] if "dtype" in takes else []
         said = ways[0] if len(ways) == 1 else f"{', '.join(ways[:-1])}, or {ways[-1]}"
@@ -5850,9 +5906,10 @@ class FolderEngine(Engine):
                     )
             written = []
             for o, to in zip(outputs, request["outputs"]):
+                said_of_it = door._said_of_file(o["port"], o["path"])
                 os.replace(o["path"], str(to["path"]))
                 written.append({
-                    **door.written.get(o["port"], {}), "port": to.get("port"), "path": to["path"],
+                    **said_of_it, "port": to.get("port"), "path": to["path"],
                     "sizeBytes": os.path.getsize(str(to["path"])),
                 })  # fmt: skip
         finally:

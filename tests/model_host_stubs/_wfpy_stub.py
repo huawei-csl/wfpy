@@ -66,6 +66,35 @@ def gate(point: str) -> None:
         time.sleep(0.05)
 
 
+_written = 0
+
+
+def writes() -> None:
+    """The writing of a video or a sound: this process's first one raises as
+    ``WFPY_STUB_WRITE_FAILS`` says (``oom``: PyTorch's error, ``error``: one
+    of the encoder's own)."""
+    global _written
+    _written += 1
+    fails = setting("WRITE_FAILS")
+    if not fails or _written > 1:
+        return
+    if fails == "oom":
+        import torch
+
+        raise torch.OutOfMemoryError("CUDA out of memory. Tried to allocate 64.00 MiB")
+    raise RuntimeError("the stand-in's encoder failed")
+
+
+_calls = 0
+
+
+def gate_call() -> None:
+    """The gate of this process's nth call of a pipeline: ``call-1``, ``call-2``."""
+    global _calls
+    _calls += 1
+    gate(f"call-{_calls}")
+
+
 # ── The state a build of modules sets for the whole process ─────────────
 #
 # diffusers' from_pretrained builds each model's modules under accelerate's

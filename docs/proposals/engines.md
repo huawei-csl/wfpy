@@ -791,10 +791,10 @@ of the three engines need it, or if the driver could not be moved without it.
 | `job.torch_device(torch)` | the device of the host's table (`"cuda:0"`, `"mps"`, `"cpu"`), checked to run this build of PyTorch, with the host's `threads` set. From then on wfpy measures the process itself. wfpy calls it itself before the room of a load, for an engine that lists `torch` and has not |
 | `job.holds(weights_mb=, call_mb=)` | what the model takes in all, for an engine without PyTorch, or after `generate` added a LoRA to it. In a `generate` the measured peak begins anew here, so that what was added is not counted twice |
 | `job.room(mb, what, advice="")` | asks for room in the middle of a generation (a LoRA), or refuses with `no-memory`, `advice` at its end |
-| `job.wrote(output, **facts)` | says an output is written, with what the run prints and records of it: `width`, `height`, `frames`, `fps`, `seconds`, `sampleRate`, `channels`. Of a video, say `frames` and `fps`, or `seconds`: without its length an editor shows it as a picture |
-| `job.write_sound(output, samples, rate)` | writes `.wav`, `.flac`, `.mp3` or `.ogg`, 16 bits a sample, with the prompt, the seed and the agent's `steps` in the file (of one output, not the total `job.step` counts); refuses silence and samples that are no numbers (`blank-output`), and says `wrote`. `samples` is `(channels, samples)`, or `(samples,)` for one channel: a tensor on any device and of any float type, or an array, or a list. Its range is -1 to 1, and what is past it is cut there |
+| `job.wrote(output, **facts)` | says an output is written, with what the run prints and records of it: `width`, `height`, `frames`, `fps`, `seconds`, `sampleRate`, `channels`. Of a video, say `frames` and `fps`, or `seconds`: without its length an editor shows it as a picture. `ms` is the time of its own call, where each output has one. Said again of one output, the facts are added. What wfpy knows of a sound it wrote (`write_sound`) is said only while the file is that one: an engine that writes another in its place says what that one is |
+| `job.write_sound(output, samples, rate)` | writes `.wav`, `.flac`, `.mp3` or `.ogg`, 16 bits a sample, with the model, the prompt, the seed and the `steps` in the file (of one output, not the total `job.step` counts: those `job.record` said, else the agent's); refuses silence and samples that are no numbers (`blank-output`, with a larger `dtype` to try where the engine takes one), and says `wrote`. `samples` is `(channels, samples)`, or `(samples,)` for one channel: a tensor on any device and of any float type, or an array, or a list. Its range is -1 to 1, and what is past it is cut there |
 | `job.note(text, once=False)` | one line under the agent's name in the run's log: a line break in it becomes a space, a control character is shown and not run, and past 2,000 characters it is cut; with `once`, one time a run for each agent |
-| `job.record(**facts)` | facts for the run's record: `pipeline`, `dtype`. A name by which a run reads a chat model's reply (`usage`, its tokens) is kept as `engineUsage`. One name has a meaning: the `loadMs` of each of `adaptersLoaded` is taken off the generation's time |
+| `job.record(**facts)` | facts for the run's record: `pipeline`, `dtype`, and `steps`, those of one output. A name by which a run reads a chat model's reply (`usage`, its tokens) is kept as `engineUsage`. One name has a meaning: the `loadMs` of each of `adaptersLoaded` is taken off the generation's time |
 | `job.host` | `name`, `device`, `threads`, `memory_mb`, `headroom_mb` of the host's table |
 | `job.scratch()` | a folder to work in. One for each call of a function, the same one at each ask of that call; it is removed when the function has returned. Where the process ended first, the host removes it, and wfpy where the host was killed. It is left only where wfpy and the host are both killed outright, in the temporary folder as `wfpy-scratch-*` |
 | `job.partials(folder, remove=, keep=)` | `fetch` only, for an engine whose `look` could not say it: where its unfinished files are (The download). It returns when the host knows |
@@ -820,8 +820,12 @@ therefore reads the exception and not its class:
   first, or neither is said as what it is.
 - PyTorch's out-of-memory error becomes `out-of-memory`. Its advice names what
   the engine lists: `offload` and a smaller `dtype` where they are in
-  `[table]`, a smaller `size` or `seconds` where they are in `[options]`. The
-  model's process is ended, since the error can leave tensors on the device.
+  `[table]`, a smaller `size` of a picture or a video, a video's `vae_tiling`
+  where it was off and fewer `frames`, and fewer `seconds` of a sound, where
+  they are in `[options]`. The model's process is ended, since the error can
+  leave tensors on the device. An engine that knows that the error came from
+  beside its model (the writing of a file) sets `untrusted = False` on it and
+  lets it through: the model is kept, and PyTorch's cache is given back.
 - **Any other exception is `failed`**, `SystemExit` and `KeyboardInterrupt`
   included, which command-line code reused as a library raises. So are a
   `job.Cancelled` where nothing was cancelled, and a code the contract does not

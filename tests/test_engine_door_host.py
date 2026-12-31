@@ -281,6 +281,35 @@ def test_a_fact_wfpy_cannot_read_is_left_out_and_said(
     assert "record" not in reply and "adaptersLoaded" not in reply
 
 
+_SOUND = "job.write_sound(out, [0.5, -0.5] * 4000, 8000)"
+
+
+@pytest.mark.parametrize(
+    ("then", "facts"),
+    [
+        # Of the file `write_sound` wrote: what it knows, and what is added.
+        ("job.wrote(out, ms=3)", {"seconds": 1.0, "sampleRate": 8000, "channels": 1, "ms": 3}),
+        ("job.wrote(out, seconds=0.9)", {"seconds": 0.9, "sampleRate": 8000, "channels": 1}),
+        # Of another file in its place: what the engine says of that one.
+        (_FILE + "; job.wrote(out, seconds=2.5, sampleRate=9)", {"seconds": 2.5, "sampleRate": 9}),
+        (_FILE, {}),
+        # Written by wfpy after all.
+        ("job.wrote(out, seconds=7, ms=3); " + _SOUND, {"seconds": 1.0, "channels": 1, "ms": 3}),
+    ],
+)
+def test_what_wfpy_knows_of_a_sound_is_of_the_file_it_wrote(
+    tmp_path: Path, host: ModelHost, then: str, facts: dict[str, Any]
+) -> None:
+    """An engine may write another file in the place of `write_sound`'s: its
+    length, its channels and its size are not those of the first."""
+    reply = _bad(host, tmp_path, "out = request['outputs'][0]", _SOUND, then)
+    output = reply["outputs"][0]
+    assert {k: v for k, v in output.items() if k in facts} == facts
+    of_wfpy = {"channels", "samples", "bytes", "format"} & set(output)
+    assert of_wfpy == ({"channels", "samples", "bytes", "format"} if "channels" in facts else set())
+    assert output["sizeBytes"] == output.get("bytes", 9)
+
+
 def test_a_note_is_one_line_and_runs_nothing(tmp_path: Path, host: ModelHost) -> None:
     reply = _bad(
         host, tmp_path, "tone(job, request)",

@@ -281,9 +281,9 @@ other file: one that you write beside them stays in the person's folder.
 | `job.option(name)` | what the agent wrote, or the default in `engine.toml`, or `None` |
 | `job.error(code, message)` | what to raise to say no, and keep the model |
 | `job.write_sound(output, samples, rate)` | writes the sound, in the kind of file its `ext` says. It refuses silence |
-| `job.wrote(output, **facts)` | for a file you wrote yourself, what it is: `width`, `height`, `frames` and `fps` of a video, the first two of a picture, `seconds`, `sampleRate` and `channels` of a sound. The run says them. A number of numpy's or PyTorch's will do |
+| `job.wrote(output, **facts)` | for a file you wrote yourself, what it is: `width`, `height`, `frames` and `fps` of a video, the first two of a picture, `seconds`, `sampleRate` and `channels` of a sound. The run says them. A number of numpy's or PyTorch's will do. After `write_sound`, or said again, it adds: `ms`, how long that output took. What wfpy knows of the sound it wrote holds until you write another in its place |
 | `job.note(text, once=False)` | a line in the run's log, below the agent |
-| `job.record(**facts)` | facts for the run's record, as `dtype` |
+| `job.record(**facts)` | facts for the run's record, as `dtype`, or the `steps` of one output |
 | `job.torch_device(torch)` | the device to use, and from then on wfpy measures PyTorch's memory |
 | `job.holds(weights_mb=, call_mb=)` | what the model takes, for an engine without PyTorch |
 | `job.room(mb, what, advice="")` | asks for room in the middle of a generation |
@@ -320,6 +320,8 @@ person is not told the code. `wfpy engines check` tells you, and so does
 
 Any other exception is a fault: wfpy says its class and its words, and ends the
 model's process. PyTorch's out-of-memory error is said as one, with what to do.
+Where it came from beside your model, as you wrote a file, set `error.untrusted =
+False` on it and raise it again: the model stays.
 `sys.exit` in a library is a fault too.
 
 ## A stop
