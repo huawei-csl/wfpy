@@ -509,6 +509,10 @@ def test_a_projects_engine_called_diffusers_has_nothing_of_the_hubs(tones_projec
     assert _engines.engine_of(hum()).host_said("a/b")["folder"] == os.path.realpath(folder)
     assert _generation_runtime.lora_host(str(tones_project)).name == "default"
     assert "--host" not in _models_needed.pull_argv(str(tones_project), lora="ink")
+    # A model that an agent names by its id, with no table, is run by it too.
+    asked = types.SimpleNamespace(model="c/d")
+    named = _generation_runtime.resolve(asked, {"source_path": str(tones_project)}).model
+    assert _engines.engine_of(named).folder == os.path.realpath(folder)
 
 
 @pytest.mark.parametrize("said", [{}, {"name": "diffusers"}, {"folder": None}, {"folder": "tones"}])
