@@ -6,18 +6,22 @@ No test here imports a model's library: the engines are a few lines each."""
 
 from __future__ import annotations
 
+import gc
 import hashlib
+import inspect
 import json
 import os
 import py_compile
 import re
+import shlex
 import shutil
 import subprocess
 import sys
+import traceback
 import types
 import wave
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
 
 import pytest
 
@@ -147,6 +151,34 @@ def _no_connectors_of_this_machine(tmp_path: Path, monkeypatch: pytest.MonkeyPat
         (DATA + "[options.steps]\nmax = 0x1ffffffffffffffff\n", "max has a number of more than 64"),
         (f"# {'x' * 1_000_000}\n" + DATA, "It is larger than 1 MB, the most wfpy reads of it."),
         (DATA + '[[packages]]\nmodule = "numpy"\n', "[[packages]] numpy: say how to install it"),
+        (
+            DATA + '[[packages]]\nmodule = "numpy"\npip = "numpy"\npython = "3.11"\n',
+            '[[packages]] numpy: python must be the oldest one it needs, as ">=3.11", not',
+        ),
+        (
+            DATA + '[[packages]]\nmodule = "numpy"\npip = "numpy"\nfor = true\n',
+            "[[packages]] numpy: for must be a text, not True.",
+        ),
+        *(
+            (
+                DATA + f'[[packages]]\nmodule = "hum"\npip = "{pip}"\n',
+                "[[packages]] hum: pip is one package, by its name or at an address, and no "
+                f"option of pip's, not {pip!r}. For any other, write say in its place, with the "
+                "command to run.",
+            )
+            for pip in ("--index-url=https://hum.example", " -r x", "hum --pre", "hum ear")
+        ),
+        *(
+            (
+                DATA + f'[[packages]]\nmodule = "hum"\n{how}{key} = "a\\nb"\n',
+                f"[[packages]] hum: {key} must be on one line, not 'a\\nb'.",
+            )
+            for key, how in (("pip", ""), ("say", ""), ("for", 'pip = "hum"\n'))
+        ),
+        (
+            DATA + '[[packages]]\nmodule = "hum"\nsay = """a\n"""\n',
+            "[[packages]] hum: say must be on one line, not 'a\\n'.",
+        ),
         ('answers = ["fetch"]\n' + DATA, "answers has 'fetch' and no 'look'"),
         ('answers = ["train"]\n' + DATA, "answers has 'train'. It takes look, fetch"),
         ('look_reads = ["steps"]\n' + DATA, "look_reads has 'steps', which is no option"),
@@ -964,9 +996,22 @@ _NO_PACKAGE = '[[packages]]\nmodule = "no_such_pkg"\npip = "no-such-pkg>=2"\n'
         (
             CODE,
             DATA + _NO_PACKAGE,
-            ["needs no_such_pkg, which the model host", " -m pip install 'no-such-pkg>=2'"],
+            ["needs no-such-pkg, which the model host", " -m pip install 'no-such-pkg>=2'"],
+        ),
+        # Python's own name of it too, where that is another.
+        (
+            CODE,
+            DATA + _NO_PACKAGE.replace("no-such-pkg", "Pillow"),
+            ["needs Pillow (no_such_pkg), which the model host", "install 'Pillow>=2'"],
         ),
         (CODE, 'python = ">=3.99"\n' + DATA, ["needs Python 3.99 or newer", "python ="]),
+        # A package that is not here and cannot be installed for this Python.
+        (
+            CODE,
+            DATA + _NO_PACKAGE + 'python = ">=3.99"\n',
+            ["needs Python 3.99 or newer, and the model host",
+             "Name one that has no-such-pkg>=2 in [hosts."],
+        ),
     ],
 )
 def test_an_engine_that_cannot_start_says_what_to_do(
@@ -987,6 +1032,71 @@ def test_an_engine_that_cannot_start_says_what_to_do(
     # Mended, it loads on the same host.
     _engine(folder)
     assert host.request(_load(folder), timeout=30)["pid"]
+
+
+def test_a_package_that_is_here_runs_whatever_python_it_is_said_to_need(
+    tmp_path: Path, host: ModelHost
+) -> None:
+    here = _NO_PACKAGE.replace("no_such_pkg", "sqlite3") + 'python = ">=3.99"\n'
+    assert host.request(_load(_engine(tmp_path / "e", data=DATA + here)), timeout=30)["pid"]
+    # wfpy's own says it so: a host of Python 3.10 that has the libraries runs.
+    data = _engines.driver().data
+    assert not data["python"] and any(one.get("python") for one in data["packages"])
+
+
+def test_what_only_some_models_need_stops_nothing_and_comes_with_the_rest(
+    tmp_path: Path, host: ModelHost
+) -> None:
+    """One that is there already, or that this Python cannot have, is not in
+    the command, which is one that a shell runs as printed."""
+
+    def some(module: str, python: str = "") -> str:
+        more = f'python = "{python}"\n' if python else ""
+        return f'[[packages]]\nmodule = "{module}"\npip = "{module}>=1"\nfor = "a hum"\n{more}'
+
+    data = DATA + some("no_hum") + some("sqlite3") + some("no_new", ">=3.99")
+    assert host.request(_load(_engine(tmp_path / "a", data=data)), timeout=30)["pid"]
+    with pytest.raises(ModelHostError) as err:
+        request = {**_load(_engine(tmp_path / "b", data=data + _NO_PACKAGE)), "key": "b"}
+        host.request(request, timeout=30)
+    command = f"{sys.executable} -m pip install 'no-such-pkg>=2' 'no_hum>=1'"
+    assert str(err.value).splitlines()[-1] == (
+        f"  To install it, and what only some models need: {command}"
+    )
+    assert err.value.parts["packages"] == ["no-such-pkg>=2"]
+    assert err.value.parts["command"] == command
+
+
+@pytest.mark.parametrize(
+    ("pips", "needs", "line", "offered"),
+    [
+        (["hum @ git+https://hum.example/hum.git@9"], "hum (no_hum_0)",
+         "To install it, from an address that the engine 'tones' gives and wfpy does not know: ",
+         False),
+        # An address alone has no name: the package is known by what is imported.
+        (["git+https://hum.example/hum", "ear>=2"], "no_hum_0, ear (no_hum_1)",
+         "To install them, one or more from an address that the engine 'tones' gives and wfpy "
+         "does not know: ", False),
+        (["ear>=2", "hum >= 1.0; python_version > '3'"], "ear (no_hum_0), hum (no_hum_1)",
+         "To install them: ", True),
+    ],
+    ids=["an-address", "one-of-two", "by-name"],
+)  # fmt: skip
+def test_a_package_at_an_address_is_the_engines_own_word(
+    tmp_path: Path, host: ModelHost, pips: list[str], needs: str, line: str, offered: bool
+) -> None:
+    """The line has the whole command, and says whose the address is. An editor
+    is given a command to offer only where each package is by its name."""
+    data = DATA + "".join(
+        f'[[packages]]\nmodule = "no_hum_{n}"\npip = "{pip}"\n' for n, pip in enumerate(pips)
+    )
+    with pytest.raises(ModelHostError) as err:
+        host.request(_load(_engine(tmp_path / "e", data=data)), timeout=30)
+    command = shlex.join([sys.executable, "-m", "pip", "install", *pips])
+    assert str(err.value).splitlines()[-1] == f"  {line}{command}"
+    assert err.value.parts["packages"] == pips
+    assert err.value.parts.get("command") == (command if offered else None)
+    assert str(err.value).startswith(f"the engine 'tones' needs {needs}, which the model host")
 
 
 def test_start_runs_once_and_its_time_is_not_the_loads(tmp_path: Path, host: ModelHost) -> None:
@@ -1076,9 +1186,14 @@ FULL = (
         ["failed = job.error('failed', 'No.')", "raise failed"],
         ["try:", "    of_a_library()", "except torch.OutOfMemoryError as error:",
          "    raise job.error('out-of-memory', 'generating with', cause=error)"],
+        ["for _ in steps(job): pass"],
+        ["for _ in through(job): pass"],
+        ["import asyncio", "asyncio.run(awaited(job))"],
+        ["raise job.error('failed', 'No.') from next(gives(job))"],
     ],
     ids=["the-disk", "out-of-memory", "the-computers-memory", "an-error-with-a-name",
-         "a-cause-with-a-name"],
+         "a-cause-with-a-name", "that-ends-a-generator", "below-a-yield-from",
+         "that-ends-a-coroutine", "of-a-generator-that-nothing-keeps"],
 )  # fmt: skip
 def test_a_firing_that_failed_leaves_nothing_of_it_on_the_device(
     tmp_path: Path, host: ModelHost, fails: list[str]
@@ -1101,6 +1216,13 @@ def test_a_firing_that_failed_leaves_nothing_of_it_on_the_device(
     code += FULL + "\nclass Many(list):\n    def tolist(self):\n        raise MemoryError\n"
     code += "\ndef of_a_library():\n    its = torch.cuda._Memory(700)\n"
     code += "    failed = torch.OutOfMemoryError('CUDA out of memory')\n    raise failed\n"
+    ends = "    its = torch.cuda._Memory(700)\n    failed = job.error('failed', 'No.')\n"
+    code += f"\ndef steps(job):\n    yield\n{ends}    raise failed\n"
+    code += "\ndef through(job):\n    yield from steps(job)\n"
+    code += f"\nasync def awaited(job):\n{ends}    raise failed\n"
+    code += "\ndef gives(job):\n    its = torch.cuda._Memory(700)\n    try:\n"
+    code += "        raise ValueError('No.')\n    except ValueError as error:\n"
+    code += "        kept = error\n    yield kept\n"
     folder = _engine(tmp_path / "e", code)
     host.request(_load(folder), timeout=30)
     with pytest.raises(ModelHostError) as err:
@@ -1108,6 +1230,136 @@ def test_a_firing_that_failed_leaves_nothing_of_it_on_the_device(
     assert not err.value.released
     host.request(_generate(tmp_path), timeout=30)
     assert [entry["mb"] for entry in _log(folder, "device")] == [1000, 1000]
+
+
+@pytest.mark.parametrize(
+    "kept, next_of",
+    [
+        ("def steps():\n    while True:\n        yield failure()", "next(model[0])"),
+        ("class Pause:\n    def __await__(self):\n        yield self.said\n"
+         "async def steps():\n    while True:\n        pause = Pause()\n"
+         "        pause.said = failure()\n        await pause", "model[0].send(None)"),
+        ("async def steps():\n    while True:\n        yield failure()", "of_async(model[0])"),
+        ("def steps():\n    yield from inner()\n\ndef inner():\n    while True:\n"
+         "        yield failure()", "next(model[0])"),
+    ],
+    ids=["a-generator", "a-coroutine", "an-async-generator", "a-yield-from"],
+)  # fmt: skip
+def test_what_an_engine_keeps_for_its_next_call_goes_on_after_an_error(
+    tmp_path: Path, host: ModelHost, kept: str, next_of: str
+) -> None:
+    """Its loop gives an error, whose traceback has the loop's own frame. Up to
+    Python 3.12 the end of that frame is the loop's."""
+    error = (
+        "\n        try:\n            raise ValueError('No sound.')\n"
+        "        except ValueError as error:\n            kept = error\n        "
+    )
+    kept = kept.replace("\n        pause.said = failure()", f"{error}pause.said = kept")
+    kept = kept.replace("\n        yield failure()", f"{error}yield kept")
+    code = CODE.replace("    return {}\n", "    return [steps()]\n").replace(
+        "    tone(job, request)\n",
+        f"    got = {next_of}\n    if request['prompt'] == 'bad':\n"
+        "        raise job.error('bad-options', str(got)) from got\n    tone(job, request)\n",
+    )
+    code += f"\n{kept}\n\ndef of_async(steps):\n    try:\n        steps.__anext__().send(None)\n"
+    code += "    except StopIteration as got:\n        return got.value\n"
+    host.request(_load(_engine(tmp_path / "e", code)), timeout=30)
+    for _ in range(2):
+        with pytest.raises(ModelHostError) as err:
+            host.request(_generate(tmp_path, prompt="bad"), timeout=30)
+        assert (str(err.value), err.value.released) == ("No sound.", False)
+    assert host.request(_generate(tmp_path), timeout=30)["outputs"]
+
+
+def _raises(said: Exception) -> Exception:
+    try:
+        raise said
+    except Exception as error:  # noqa: BLE001 - with its traceback
+        return error
+
+
+def _gives() -> Iterator[Any]:
+    while True:
+        try:
+            raise ValueError("no")
+        except ValueError as error:
+            kept = error
+        yield kept
+
+
+def _ends(at_once: bool = False) -> Iterator[Any]:
+    yield
+    if not at_once:
+        failed = ValueError("no")
+        raise failed
+
+
+def _through(loop: Iterator[Any]) -> Iterator[Any]:
+    yield from loop
+
+
+def _error_of(loop: Iterator[Any], thrown: Exception | None = None) -> BaseException:
+    """The error that a loop gives, or that ends it, ``thrown`` into it where
+    it stands."""
+    first = next(loop)
+    if isinstance(first, ValueError):
+        return first
+    try:
+        loop.throw(thrown) if thrown else next(loop)  # type: ignore[attr-defined]
+    except ValueError as error:
+        return error
+    raise AssertionError("it goes on")
+
+
+@pytest.mark.parametrize(
+    ("make", "thrown", "goes_on"),
+    [
+        (_gives, None, True),
+        (lambda: _through(_gives()), None, True),
+        (_ends, None, False),
+        (lambda: _through(_ends()), None, False),
+        # It ends where it stands at a `yield`, as one that waits does.
+        (lambda: _ends(True), ValueError("no"), False),
+        (lambda: _through(_ends(True)), ValueError("no"), False),
+    ],
+    ids=["gives", "gives-through", "ends", "ends-through", "thrown", "thrown-through"],
+)
+def test_a_loop_that_can_go_on_is_told_from_one_that_ended(
+    make: Callable[[], Any], thrown: Exception | None, goes_on: bool
+) -> None:
+    """As its own state says, on each Python: a loop that ended has no frame."""
+    loop = make()
+    error = _error_of(loop, thrown)
+    found = [
+        frame
+        for frame, _ in traceback.walk_tb(error.__traceback__)
+        if inspect.isgeneratorfunction(globals().get(frame.f_code.co_name))
+    ]
+    assert found and (loop.gi_frame is not None) is goes_on
+    host_program._empty_its_frames(error)
+    if goes_on:  # its next step is what it was
+        assert isinstance(next(loop), ValueError)
+    del loop  # nothing keeps it now
+    host_program._empty_its_frames(error)
+    assert not any(frame.f_locals for frame in found)
+
+
+def test_the_loops_of_an_error_are_looked_for_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Such a look reads every object of the process, millions of them beside
+    a model: one for an error, however many loops it came through, and none
+    where a loop's frame says itself that it can go on (Python 3.13)."""
+    looks: list[str] = []
+    for name in ("get_referrers", "get_objects"):
+        asked = getattr(gc, name)
+        monkeypatch.setattr(gc, name, lambda *a, n=name, f=asked: looks.append(n) or f(*a))
+    loop = _ends()
+    for _ in range(10):
+        loop = _through(loop)
+    host_program._empty_its_frames(_error_of(loop))
+    assert len(looks) == (0 if sys.version_info >= (3, 13) else 1), looks
+    looks.clear()
+    host_program._empty_its_frames(_raises(ValueError("no")))
+    assert not looks
 
 
 @pytest.mark.parametrize(
@@ -1137,6 +1389,104 @@ def test_out_of_memory_reads_whole_where_the_engine_chose_no_device(
     assert (err.value.code, err.value.released) == ("out-of-memory", released)
     assert f"ran out of memory generating with 'm': {why}. " in str(err.value)
     assert "()" not in str(err.value) and "ask for fewer seconds" in str(err.value)
+
+
+#: Each function that an engine may have, which runs out of memory where it is
+#: the one named: ``raises("...")``.
+EACH_FUNCTION = """
+def raises(function, job):
+    if function == {function!r}:
+        error = torch.OutOfMemoryError('CUDA out of memory')
+        raise {error}
+
+def start(job): job.torch_device(torch); raises('start', job)
+def weights_mb(request, job): raises('weights_mb', job)
+def look(request, job):
+    raises('a far look' if request['remote'] else 'look', job)
+    here = {function!r} in ('weights_mb', 'load', 'generate')
+    return {{'folder': '/'}} if here else {{'why': 'It is away.'}}
+def fetch(request, job): raises('fetch', job)
+def discard(request, job): raises('discard', job)
+def search(request, job): raises('search', job)
+def inspect(request, job): raises('inspect', job)
+_load, _generate = load, generate
+def load(request, job): raises('load', job); return _load(request, job)
+def generate(model, request, job): raises('generate', job); return _generate(model, request, job)
+"""
+
+
+_MORE = "Give the host more memory."
+_OFFLOAD = "Give the host more memory, or set an offload in [models.m]."
+_SIZE = "Give the host more memory, ask for a smaller size, or set an offload in [models.m]."
+
+
+@pytest.mark.parametrize("raised", [True, False], ids=["raised", "job.error"])
+@pytest.mark.parametrize(
+    "function, asks, doing, ways",
+    [
+        ("start", {}, "start 'm'", _SIZE),
+        ("look", {}, "look 'm'", _SIZE),
+        ("weights_mb", {}, "weights_mb 'm'", _SIZE),
+        ("load", {}, "loading 'm'", _SIZE),
+        ("generate", {}, "generating with 'm'", _SIZE),
+        ("discard", {"op": "pull", "discard": True, "kind": None}, "discard 'm'", _OFFLOAD),
+        ("inspect", {"op": "inspect"}, "inspect 'm'", _SIZE),
+        ("search", {"op": "search", "words": ["x"], "name": None}, "searching", _MORE),
+        # In the process of a download.
+        ("fetch", {"op": "pull", "download": True, "kind": None}, "downloading 'm'", _OFFLOAD),
+        ("fetch", {"op": "pull", "download": True, "kind": "lora"}, "downloading 'm'", _MORE),
+        ("a far look", {"op": "pull", "hubLook": True, "sizes": True}, "look 'm'", _SIZE),
+    ],
+)  # fmt: skip
+def test_out_of_memory_is_said_whole_whichever_function_and_process_met_it(
+    tmp_path: Path, host: ModelHost, function: str, asks: dict[str, Any], doing: str, ways: str,
+    raised: bool,
+) -> None:  # fmt: skip
+    """What ran out, of what, and what to do. A search is of no model, a LoRA
+    has no table to set, and a download's process does not know what is
+    loaded: none of the three is said. The device is, where `start` chose it."""
+    error = "error"
+    if not raised:
+        error = "job.error('out-of-memory', 'at work on', cause=error)"
+        doing = "at work on 'm'" if "'m'" in doing else "at work on"
+    answers = 'answers = ["look", "fetch", "discard", "search", "inspect"]\n'
+    data = DATA.replace("audio", "image").replace(".wav", ".png")
+    data += "[options]\nsize = {}\n[table]\noffload = {}\n"
+    code = WITH_TORCH + EACH_FUNCTION.format(function=function, error=error)
+    request = {**_load(_engine(tmp_path / "e", code, answers + data)), "kind": "image", **asks}
+    makes = _generate(tmp_path, kind="image")
+    makes["outputs"][0].update(ext=".png", path=str(tmp_path / "out" / "a.png"))
+    loaded = "" if function in ("fetch", "a far look") else "Loaded: nothing. "
+    on = "" if "op" in asks else " (cuda:0)"
+    said = f"host '{host.spec.name}'{on} ran out of memory {doing}: CUDA out of memory. "
+    said += f"{loaded}{ways}"
+    if function == "a far look":
+        found = host.request(request, timeout=30)
+        assert (found["refusedUnreadCode"], found["refusedUnread"]) == ("out-of-memory", said)
+        return
+    with pytest.raises(ModelHostError) as err:
+        host.request(request, timeout=30)
+        host.request(makes, timeout=30)
+    assert err.value.code == "out-of-memory", str(err.value)
+    said = said.replace("Loaded:", "Loaded besides it:") if function == "generate" else said
+    assert str(err.value) == (f"m: {said}" if function == "fetch" else said)
+
+
+def test_the_device_that_start_chose_is_said_of_each_load_after_it(
+    tmp_path: Path, host: ModelHost
+) -> None:
+    """`start` runs once a process, and a model may load again in it."""
+    code = WITH_TORCH.replace(
+        "    return {}\n",
+        "    if LOADS:\n        raise torch.OutOfMemoryError('CUDA out of memory')\n"
+        "    LOADS.append(1)\n    return {}\n",
+    )
+    code += "\nLOADS = []\n\ndef start(job):\n    job.torch_device(torch)\n"
+    request = _load(_engine(tmp_path / "e", code))
+    host.request(request, timeout=30)
+    host.request({"op": "release", "key": "m"}, timeout=30)
+    with pytest.raises(ModelHostError, match=r"\(cuda:0\) ran out of memory loading 'm': CUDA"):
+        host.request(request, timeout=30)
 
 
 def test_a_sound_that_is_not_made_yet_is_refused(tmp_path: Path, host: ModelHost) -> None:

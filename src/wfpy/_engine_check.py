@@ -116,7 +116,7 @@ def target(what: str, workspace: str) -> Target:
             table = tables[what]
             source = "project" if table.source == "workspace" else "user"
             return Target(what, Path(table.path), source, table.origin)
-        if what == "fake":
+        if what in (_engines.DEFAULT, "fake"):
             return Target(what, _engines.OWN_FOLDER / what, "wfpy", "wfpy's own")
         shipped = _engines._shipped().get(what)
         if shipped and what != _engines.DEFAULT:
@@ -128,12 +128,7 @@ def target(what: str, workspace: str) -> Target:
             if Path(os.path.realpath(table.path)) == real:
                 return Target(name, real, "project", table.origin)
         return Target(real.name, real, "project", "")
-    if what == _engines.DEFAULT:
-        raise NotFound(
-            f"'{what}' is still a part of wfpy, with no folder of its own to check. "
-            "wfpy models list --check looks at its models."
-        )
-    names = listed(sorted({*tables, *_engines._shipped(), "fake"} - {_engines.DEFAULT}))
+    names = listed(sorted({*tables, *_engines._shipped(), _engines.DEFAULT, "fake"}))
     raise NotFound(
         f"There is no engine or folder '{what}'. The engines here are {names}. "
         "wfpy engines list says more."
@@ -331,9 +326,16 @@ def _code_checks(aim: Target, engine: Engine | None, spec: HostSpec) -> Iterator
     if engine is not None and engine.data["packages"]:
         if said["packages"]:
             yield failed("packages", sentence(said["packages"]))
-        else:
-            names = listed([package["module"] for package in engine.data["packages"]])
-            yield passed("packages", f"Its Python has {names}.")
+        absent = [f"{one['module']} (for {one['for']})" for one in said["absent"]]
+        there = [p["module"] for p in engine.data["packages"] if p not in said["absent"]]
+        if there and not said["packages"]:
+            yield passed("packages", f"Its Python has {listed(there)}.")
+        if absent:
+            yield unchecked(
+                "packages",
+                f"Its Python does not have {listed(absent)}. wfpy stops nothing for that: where a "
+                f"model needs {_it(absent)}, your engine says so, with job.error.",
+            )
 
 
 class _NoAnswer(Exception):

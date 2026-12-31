@@ -833,10 +833,10 @@ read, put the model in a host rather than in the wfpy process:
    checkpoint is written.
 
 **The host is a file of wfpy, run by its path.** `src/wfpy/_model_host.py`
-imports only the standard library. The code of diffusers is a file beside it,
-`engines/diffusers/driver.py`, which it loads by its path in the processes that
-need it, and which imports what it needs (torch, diffusers, Pillow) when it is
-first used. wfpy starts the host as
+imports only the standard library. The code of diffusers is an engine's, as
+anybody's is (`engines/diffusers/engine.py`): the file loads it by its path in the
+processes that need it, and it imports what it needs (torch, diffusers, Pillow)
+when it is first used. wfpy starts the host as
 
 ```
 <python> -I <path of wfpy/_model_host.py>
@@ -852,10 +852,9 @@ and not as `python -m wfpy.model_host`, for two reasons:
 `-I` keeps the working directory, the user's site directory and the `PYTHON*`
 variables out of the host's imports. The file is limited to Python 3.10
 syntax, since the `fake` engine runs on wfpy's own interpreter. It holds no
-engine. The diffusers engine is `engines/diffusers/driver.py`; every other one is
-a folder of two files, which the model's process loads by its path
-(docs/proposals/engines.md), wfpy's own `fake` one included
-(`src/wfpy/engines/fake`). All of them are read from their source, and a host
+engine. Every engine is a folder of two files, which the model's process loads by
+its path (docs/proposals/engines.md), wfpy's own two included
+(`src/wfpy/engines/diffusers`, `src/wfpy/engines/fake`). All of them are read from their source, and a host
 writes no file into wfpy's folder.
 
 A host that is shut in (a container, `bwrap`) has to see wfpy's whole folder, not
@@ -868,22 +867,28 @@ load is said with its path and what to do.
 2. the variable `WFPY_MODEL_PYTHON`;
 3. wfpy's own interpreter (`sys.executable`).
 
-The host reports its Python version when it starts. An engine reports its
-packages and the device when it is first used. A mismatch is reported then,
-with the interpreter's path:
+The host reports its Python version when it starts. What an engine needs of a
+Python is in its data file, and wfpy looks for it in the model's process before
+the engine's code is loaded. What is missing is said there, in one sentence for
+every engine:
 
 ```
-host 'default' (/usr/bin/python3.10, Python 3.10): the diffusers engine needs
-Python 3.11 or newer, and this host runs on Python 3.10, without torch,
-diffusers, transformers, accelerate, safetensors, Pillow. Name, in
-[hosts.default] python =, an interpreter of Python 3.11 or newer with diffusers
-and the PyTorch build for this GPU
+the engine 'diffusers' needs torch, diffusers, which the model host 'default' does not have.
+  If another Python has them, name that one in [hosts.default] python =
+  First, torch: PyTorch, the build for your card: https://pytorch.org
+  Then install the other, and what only some models need: /home/me/flow/.venv/bin/python -m pip install 'diffusers>=0.43' 'peft>=0.22'
 ```
 
-On Python 3.11 and newer, the message ends instead with the two ways out:
-name such an interpreter, or install PyTorch and then `wfpy[local]` for this
-one. A package that is installed and fails to import is said as such, with
-its error.
+```
+the engine 'diffusers' needs Python 3.11 or newer, and the model host 'default' runs Python 3.10
+(/usr/bin/python3.10). Name one that has torch, diffusers>=0.43 in [hosts.default] python =
+```
+
+The command brings what the `local` extra has and the host lacks: a LoRA, a T5
+tokenizer or Wan's prompts then need no second one. Its versions are those of
+the engine's data file, which `tests/test_dependency_docs.py` holds to the extra.
+
+A package that is installed and fails to import is said as such, with its error.
 
 On CUDA, the engine compares the device's compute capability with
 `torch.cuda.get_arch_list()`. It refuses a build that has no kernels for the
@@ -4200,8 +4205,8 @@ gave no `vae_tiling`, and the reply says so; a `true` the agent wrote is
 refused; an error of the VAE's own as its tiling is turned on or off is said
 as the VAE's (`failed`), and the pipeline is not called. An out-of-memory
 error of a video names what makes one fit: `vae_tiling` where it is off, fewer
-frames, a smaller size, and an offload or a smaller dtype where the model's table has
-none. The MP4 of
+frames, a smaller size, an offload where the model's table has none, and a
+smaller dtype where its dtype is `float32`. The MP4 of
 the tiled run is 152 KB (h264, yuv420p, 720 by 480, 8 fps, 49 frames, 6.1 s),
 written in 0.85 s; its GIF is 6.9 MB, written in 5.4 s.
 

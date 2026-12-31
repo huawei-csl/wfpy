@@ -201,7 +201,7 @@ does not take. So list what your code reads, and no more.
 | `[options]` | the options of wfpy it reads, of those below, each with the `min`, `max`, `values`, `default` and `note` of your model |
 | `[extra]` | options of your own, each with a `type` (`int`, `number`, `str`, `bool` or `table`). An agent writes them in `options["extra"]` |
 | `[table]` | what a `[models.*]` table may set: wfpy's `dtype`, or keys of your own, each with a `type` |
-| `[[packages]]` | `module`, what a program imports, with `pip`, what to install, or `say`, how to get it. One block for each. The run's record says the version of each, and its line of a load that of the first two |
+| `[[packages]]` | `module`, what a program imports, with `pip`, one package by its name or at an address, as `"hum @ git+https://..."`, or `say`, one line on how to get it, and `python`, the oldest one it installs on, as `">=3.11"`, where that is newer than your code's. One block for each. Where only some models need it, say for what, as `for = "a LoRA"`: a model runs without it, and wfpy's command installs it with the others. The run's record says the version of each, and its line of a load that of the first two |
 | `[models.NAME]`, `[files."NAME"]` | the models you know and their files |
 
 The files `wfpy engines new` writes show each of these. Those you do not need
@@ -216,7 +216,7 @@ agent writes the same word for every engine:
 | `guidance` | all | how closely it follows the text |
 | `negative_prompt` | all | what should not be in it. `generate` finds it in `request["negative_prompt"]` |
 | `shift` | all | how a flow-matching model spreads its steps |
-| `revision`, `variant` | all | which commit, and which kind, of a hub's model. `load` finds them in `request["table"]` |
+| `revision`, `variant` | all | which commit, and which kind, of a hub's model. `load` finds them in `request["table"]`. One written as `""` is left out, or given as `""` where your `engine.toml` has a `default` for it |
 | `size` | picture, video | `"WIDTHxHEIGHT"` |
 | `strength` | picture, video | how far it may go from the picture it is given, from 0 to 1 |
 | `sampler` | picture | the name of a sampler |
@@ -235,7 +235,7 @@ accepted and does nothing, and nobody is told: leave it out.
 |---|---|
 | `load(request, job)` | once for a model. What it returns is given back to the others |
 | `generate(model, request, job)` | at each firing |
-| `start(job)` | once, before the first load: slow imports, so that they are not counted as the load's time. Optional |
+| `start(job)` | once, before all else of the first load: slow imports, so that they are not counted as the load's time. The model may not be here yet: read none of its files. Optional |
 | `weights_mb(request, job)` | before the load: how much memory the model will take. Optional; see Memory |
 | `release(model, job)` | when the memory is needed for another model. Optional |
 | `look(request, job)` | before a run, by `wfpy models needed` and `wfpy models list --check`, and before the load: is the model on this computer? Only where you do not list its files. Optional; see An engine that looks for its files |
@@ -279,7 +279,7 @@ other file: one that you write beside them stays in the person's folder.
 |---|---|
 | `job.step(done, total)` | says a step has ended: how many so far, of how many for all the outputs. A stop ends the work here |
 | `job.option(name)` | what the agent wrote, or the default in `engine.toml`, or `None` |
-| `job.error(code, message, cause=None)` | what to raise to say no, and keep the model |
+| `job.error(code, message, cause=None)` | what to raise to say no, and keep the model. For what it takes beside the message, see Saying no |
 | `job.write_sound(output, samples, rate)` | writes the sound, in the kind of file its `ext` says. It takes a tensor, an array or a list, not a generator, and it refuses silence |
 | `job.wrote(output, **facts)` | for a file you wrote yourself, what it is: `width`, `height`, `frames` and `fps` of a video, the first two of a picture, `seconds`, `sampleRate` and `channels` of a sound. The run says them. A number of numpy's or PyTorch's will do. After `write_sound`, or said again, it adds: `ms`, how long that output took. What wfpy knows of the sound it wrote holds while the file is as `write_sound` left it. Once you write to it, tag it or put another in its place, say all of it again. wfpy sees that by the file's size and time, so it misses a file of the same size whose time you set back |
 | `job.note(text, once=False)` | a line in the run's log, below the agent |
@@ -289,7 +289,7 @@ other file: one that you write beside them stays in the person's folder.
 | `job.room(mb, what, advice="")` | asks for room in the middle of a generation |
 | `job.scratch()` | a folder to work in, the same one at each ask of a call. wfpy removes it when the function has returned, or its process has ended |
 | `job.partials(folder, remove=, keep=)` | in `fetch` only: where its unfinished files are, where your `look` could not say it |
-| `job.progress(files=, files_done=, files_here=, bytes_total=, bytes_done=, bytes_here=)` | in `fetch` only: how far the download is |
+| `job.progress(files=, files_done=, files_here=, bytes_total=, bytes_done=, bytes_here=)` | in `fetch` only: how far the download is. For a download that goes on from what it kept, see An engine that downloads its files |
 | `job.cancelled(wait=0)` | whether a stop was asked. With `wait`, it waits that many seconds for one |
 | `job.Cancelled` | what `job.step` raises at a stop. Let it pass |
 | `job.host` | `name`, `device`, `threads`, `memory_mb` and `headroom_mb` of the host |
@@ -313,13 +313,38 @@ engine, model and host it was. The codes you will use:
 | `not-on-the-hub` | a model that its server does not have |
 | `unsafe-model` | weights that could run code when they are read |
 
-Use these codes and no word of your own. A code that wfpy does not have, as
+An editor shows what is wrong apart from what to do. Give it the two, and the
+message with both:
+
+```python
+raise job.error(
+    "device-unsupported",
+    "This model runs on a card of NVIDIA alone. Name one in the host's device.",
+    reason="This model runs on a card of NVIDIA alone.",
+    fix="Name one in the host's device.",
+)
+```
+
+| Beside the message | What it is |
+|---|---|
+| `reason` | what is wrong: a part of the message, word for word |
+| `fix` | what to do. wfpy puts it after a message that does not say it |
+| `detail` | what only somebody who looks for the cause wants, as a library's own words. The same |
+| `command` | what the person can run, whole. wfpy puts it after the message, as your engine's word, so do not write it in the message too |
+| `page` | the address of a page to open |
+| `packages` | with `engine-missing`: what `pip` installs, as `["mmaudio>=1.0"]`. wfpy writes the command, for the Python of the model's host. Give each by its name, as `"hum[sound]>=1.0,<2"`, or at an address, as `"hum @ git+https://..."`, which the line says is yours; none is an option of `pip`: where it needs one, give the whole line in `command`. List in `[[packages]]` what every model needs; this is for what one model needs more |
+| `case` | one word of yours for this kind of mistake, for a program that reads the record. Not `libraries`, `python-too-old`, `engine-code`, `sound-writer` or `wfpy-file`, which wfpy says itself |
+| `lora` | the name of the LoRA that is at fault |
+| `untrusted` | `True` where the model can no longer be relied on: its process is ended |
+
+Give only what you have. Use these codes and no word of your own. A code that wfpy does not have, as
 `job.error("bad-text", ...)`, is taken for a fault, and ends the process. The
 person is not told the code. `wfpy engines check` tells you, and so does
 `wfpy run --verbose`.
 
 Any other exception is a fault: wfpy says its class and its words, and ends the
-model's process. PyTorch's out-of-memory error is said as one, with what to do.
+model's process. PyTorch's out-of-memory error is said as one, with what to do, whichever
+function it leaves, `fetch` too.
 Where it did not come from your model, as when you write a file, catch it and
 raise `job.error("out-of-memory", "generating with", cause=error)`: the person
 reads the same, and the model stays. With a `cause`, your message is only what
@@ -524,6 +549,11 @@ It returns one of three answers:
 Return one of the three, and no other key: `{"why": ""}` or a key written wrong
 is a mistake that wfpy says, not a yes. Leave `why` out where nothing is missing.
 
+Two more may stand beside any of them, where the table's name does not say enough:
+`called`, what a person calls the model, and `where`, the place you looked in. With
+`{"why": "2 of 9 files are missing", "called": "org/hum", "where": "their store"}` a
+run says "org/hum is not in their store: 2 of 9 files are missing".
+
 `refusals`, beside any of them, is what the model cannot do for an agent. Each has
 a `reason`, a `fix` and the `agent`; without an `agent` it is about every one. The
 run is then refused before it starts, with your words.
@@ -542,6 +572,7 @@ run is then refused before it starts, with your words.
   `load_timeout_s` of the host where that is less. Past it, or where `look` raises,
   the run goes on, wfpy says that the model was not checked, and the model's
   process is ended. `start` was not called yet: import no large library here.
+  At a load it was: `request["loading"]` is `True` there, and `False` in a check.
 - `request["asks"]` has the agents of the run that use the model: all of them, or
   those with something new where wfpy has a note of the others. For `wfpy
   models list --check`, which has no agents, it has one whose `agent` is `None`,
@@ -629,6 +660,19 @@ the download lives: a download that says nothing new for the host's
 figures are of the whole: `bytes_done` and `files_done` count what was here before
 the download began too. Say how much that was in `bytes_here` and `files_here`:
 the person reads it as "here already", and it is left out of the speed.
+
+A download that goes on from what it kept, or that reads its files for their hash,
+can say so. All are of the whole too, but for the last three:
+
+| `job.progress(...)` | What it is |
+|---|---|
+| `bytes_kept=`, `files_kept=` | how much of a stopped download it went on from, and of how many files. `bytes_done` counts it too |
+| `bytes_received=` | what came over the network, where that is not what was written |
+| `bytes_in_flight=` | how much of the files is not whole yet |
+| `sizes_unknown=` | how many of the files have no known size. The person then sees no percentage |
+| `checking=(name, bytes, read)` | the file whose hash is being made: its size, and how much was read. Say it as it goes on: it counts as life |
+| `restarted=(name, why)` | a file that is fetched again from its start. The last reason of each file is kept |
+| `largest_left=(name, bytes)` | the largest file that is still to come; `None` for a size you do not know |
 
 The person's token is in the variable that `request["token"]` names. Write
 `token_env = {}` in `[table]`. wfpy gives you the name only where the person's own
@@ -801,7 +845,9 @@ the same name comes first, and `wfpy engines list` says so.
 With `--real` it loads the model and uses it as a run does. It asks only for what
 your `engine.toml` allows: the fewest steps, and values within your bounds. It
 gives your engine a picture, a short video or a sound that it makes itself;
-`--input video=FILE` gives yours in its place. `--model NAME` says which model.
+`--input video=FILE` gives yours in its place. `--model NAME` says which model. An
+engine that makes two kinds of file is asked for both: where the model makes only
+one, the check says so, and you run it again with a model that makes the other.
 
 It then looks at what this page asks of an engine:
 

@@ -2,7 +2,7 @@
 generation-agents.md: Engines, Downloads, Safety, Configuration).
 
 CI has no diffusers, no PyTorch, no GPU and no network. The engine's own
-code (``driver.DiffusersEngine``) runs here in a real host process, on
+code (``engines/diffusers/engine.py``) runs here in a real host process, on
 an interpreter whose site-packages hold stand-ins of torch, diffusers,
 Pillow and the Hugging Face hub (``tests/model_host_stubs``): a virtual
 environment made once for the module, with no package installed, whose
@@ -22,6 +22,7 @@ bound seconds wider than the time expected.
 from __future__ import annotations
 
 import contextlib
+import functools
 import hashlib
 import io
 import json
@@ -45,6 +46,7 @@ from typing import Any, Callable, Iterator
 
 import pytest
 
+import diffusers_engine
 import fake_engine
 import wfpy
 from wfpy import (
@@ -78,7 +80,7 @@ from wfpy._model_host_client import (
 from wfpy._run_event_stream import RunEventStream
 from wfpy.connectors import SettingRefused
 
-driver = host_program._driver()
+driver = diffusers_engine.code
 
 STUBS = Path(__file__).resolve().parent / "model_host_stubs"
 #: macOS's libproc and waitid, answered on Linux (``macos_fakes``).
@@ -1343,7 +1345,7 @@ def test_an_image_is_of_one_colour_only_when_every_band_is() -> None:
     def blank(extrema: Any) -> bool:
         try:
             driver._check_not_blank(Picture(extrema), {"port": "Image"}, {}, Model(), "P", "m")
-        except host_program.HostError as exc:
+        except driver.Refused as exc:
             return exc.code == "blank-output"
         return False
 
@@ -2334,16 +2336,17 @@ def test_an_interpreter_without_diffusers_is_engine_missing(
         _run(_flow(_illustrator()), tmp_path, source)
     assert err.value.code == "engine-missing"
     message = str(err.value)
-    assert message.startswith("i: the diffusers engine needs ")
-    assert " This was the engine 'diffusers' with the model 'm', on the host 'default' (" in message
-    names = "torch, diffusers, transformers, accelerate, safetensors, Pillow"
-    assert names in message
+    assert message.startswith("i: the engine 'diffusers' needs ")
+    assert "This was the engine 'diffusers' with the model 'm', on the host 'default'" in message
     assert "[hosts.default] python =" in message
     if sys.version_info < (3, 11):
-        assert "this host runs on Python 3.10, without torch" in message
+        assert "needs Python 3.11 or newer, and the model host 'default' runs Python 3" in message
     else:
-        assert f"needs {names}, which are not installed for this interpreter" in message
-        assert "then wfpy[local]" in message
+        names = "torch, diffusers, transformers, accelerate, safetensors, Pillow (PIL)"
+        assert f"needs {names}, which the model host 'default' does not have." in message
+        assert "First, torch: PyTorch, the build for your card: https://pytorch.org" in message
+        command = f"{bare_python} -m pip install 'diffusers>="
+        assert f"Then install the others, and what only some models need: {command}" in message
 
 
 @pytest.mark.parametrize(
@@ -3028,7 +3031,7 @@ def test_a_hub_that_cannot_be_asked_is_called_as_it_is() -> None:
     def old_snapshot_download(repo_id: str, *, revision: str | None = None) -> str:
         return "folder"
 
-    tally = driver._Tally({"model": "org/vega"}, lambda line: None)
+    tally = driver._Tally({"model": "org/vega"}, lambda **far: None)
     assert tally.planned(old_snapshot_download) is old_snapshot_download
     assert tally.state() is None
 
@@ -3409,7 +3412,7 @@ def _planned_calls() -> tuple[list[dict[str, Any]], Any]:
 def test_a_look_into_the_cache_is_asked_no_plan() -> None:
     """``local_files_only`` (diffusers' look into the cache, before and
     after a download) makes no dry run: a look asks the hub nothing."""
-    tally = driver._Tally({"model": "org/vega"}, lambda line: None)
+    tally = driver._Tally({"model": "org/vega"}, lambda **far: None)
     calls, snapshot_download = _planned_calls()
     planned = tally.planned(snapshot_download)
     assert planned("org/vega", local_files_only=True) == "folder"
@@ -3419,11 +3422,39 @@ def test_a_look_into_the_cache_is_asked_no_plan() -> None:
     assert [(c["dry_run"], c["bars"] is tally.bar) for c in calls] == [(True, False), (False, True)]
 
 
+class _Told:
+    """What a download told ``job.progress``, as the host reads it."""
+
+    def __init__(self) -> None:
+        self.states: list[dict[str, Any]] = []
+        send = lambda line: self.states.append(line["progress"])  # noqa: E731
+        fetching = host_program._Fetching(send, io.BytesIO(), [])
+        job = types.SimpleNamespace(_of_a_fetch=lambda member: fetching)
+        self._tell = functools.partial(host_program._EngineJob.progress, job)
+        self._say = fetching._say
+        self.tally: Any = None
+
+    def __call__(self, **far: Any) -> None:
+        self._tell(**far)
+
+    def state(self) -> dict[str, Any]:
+        """As it is now, and not as its last sample was."""
+        self._tell(**((self.tally and self.tally.state()) or {}))
+        self._say()
+        return self.states[-1]
+
+    @property
+    def restarted(self) -> list[dict[str, str]]:
+        restarted: list[dict[str, str]] = self.state()["restarted"]
+        return restarted
+
+
 def _planned_tally(tmp_path: Path, request: dict[str, Any]) -> Any:
     cache = tmp_path / "hub"
     folder = Path(driver._repo_folder(str(cache), str(request["model"])))
     (folder / "snapshots" / "c").mkdir(parents=True)
-    tally = driver._Tally(request, lambda line: None)
+    tally = driver._Tally(request, _Told())
+    tally.tell.tally = tally
     tally.cache = str(cache)
     info = types.SimpleNamespace(
         filename="a.safetensors",
@@ -3704,32 +3735,33 @@ def test_a_continued_file_held_to_its_hash_says_how_far_the_check_is(
     def watched(path: str, size: Any, etag: Any, read: Any = None) -> bool:
         def counted(n: int) -> None:
             read(n)
-            seen.append(dict(tally.state() or {}))
+            seen.append(tally.tell.state())
 
         return matches(path, size, etag, counted)
 
     monkeypatch.setattr(driver, "_matches", watched)
+    monkeypatch.setattr(driver, "HASH_BLOCK", 200_000)
     download(**args)
     assert blob.read_bytes() == data
-    checking = {"name": "a.safetensors", "bytes": len(data), "bytesChecked": len(data)}
-    assert seen and seen[-1]["checking"] == checking and seen[-1]["checked"] == len(data)
-    # Over: no file being checked, the bytes checked kept.
-    after = tally.state()
-    assert after is not None and (after["checking"], after["checked"]) == (None, len(data))
-    fields = host_program._progress_fields(seen[-1], None)
-    assert (fields["bytesChecked"], fields["checking"]) == (len(data), checking)
+    checking = {"name": "a.safetensors", "bytes": len(data), "bytesChecked": 200_000}
+    assert seen and seen[0]["checking"] == checking and seen[0]["checked"] == 200_000
+    # Over once it is read: no file being checked, the bytes checked kept.
+    after = tally.tell.state()
+    assert (after["checking"], after["checked"]) == (None, len(data))
+    fields = host_program._progress_fields(seen[0], None)
+    assert (fields["bytesChecked"], fields["checking"]) == (200_000, checking)
     assert host_program._progress_fields(after, None)["checking"] is None
     # Another file of its size still to come: no time left is made of a speed
     # that falls because this one is being read.
     more = {"written": 120_000, "bytesTotal": 600_000}
     left = [
         host_program._progress_fields({**state, **more}, 1000.0)["secondsLeft"]
-        for state in (seen[-1], after)
+        for state in (seen[0], after)
     ]
     assert left == [None, 300]
     said = gen.download_progress_said(fields)
-    size = gen._size(len(data))
-    assert said.endswith(f"; checking a.safetensors against its hash: {size} of {size}"), said
+    read, size = gen._size(200_000), gen._size(len(data))
+    assert said.endswith(f"; checking a.safetensors against its hash: {read} of {size}"), said
 
 
 def test_a_kept_part_that_is_not_the_file_is_fetched_again_once(tmp_path: Path) -> None:
@@ -3748,7 +3780,7 @@ def test_a_kept_part_that_is_not_the_file_is_fetched_again_once(tmp_path: Path) 
     )  # fmt: skip
     download(**args)
     assert calls == [100_000, 0] and blob.read_bytes() == data
-    assert [r["name"] for r in tally.state()["restarted"]] == ["a.safetensors"]
+    assert [r["name"] for r in tally.tell.restarted] == ["a.safetensors"]
     # A server whose file is not the one its etag names: no blob.
     other, _ = _blob_of(folder, b"x")
     bad = {**args, "destination_path": other, "etag": hashlib.sha256(b"y").hexdigest()}
@@ -6274,7 +6306,10 @@ def test_models_list_check_says_whether_each_model_would_load(
     assert _cli(monkeypatch, "models", "list", "--check") == 1
     said = capsys.readouterr().out
     assert "in the cache, and refused: org/pickled: the weights of unet " in said
-    assert "not checked: its engine cannot be used: host 'bare'" in said
+    assert "not checked: its engine cannot be used: the engine 'diffusers' needs " in said
+    # Its Python, where that is older than what the missing libraries take.
+    lacks = "runs Python 3.10" if sys.version_info < (3, 11) else "does not have."
+    assert re.search(rf"the model host 'bare' {lacks}", said), said
     assert "not checked: its host cannot start: model host 'lost' cannot start" in said
     # wfpy's words, as the fast path says them; never the hub's advice to
     # its caller ("pass 'local_files_only=False'").
@@ -8141,6 +8176,7 @@ def test_a_firing_of_the_driver_says_where_it_is(
     assert kinds == [
         "message.start",
         # Its process was started by the run's check of its models, before it.
+        "generation.starting",
         "generation.loading",
         "generation.loaded",
         "generation.started",
@@ -8635,12 +8671,10 @@ def test_a_check_a_load_and_an_estimate_refuse_a_model_alike(
 
 def test_the_driver_works_by_the_functions_every_engine_has() -> None:
     """What a load, a generation and a release do is in the driver's functions
-    of the contract, which the door calls; its class has none of them."""
+    of the contract, which the door calls; it has no class of its own there."""
     functions = ("start", "weights_mb", "load", "generate", "release")
     assert all(callable(getattr(driver, name)) for name in functions)
-    its = {"load", "generate", "estimate", "release", "describe", "loras_missing", "fetch_loras",
-           "_found", "_lora_here"}  # fmt: skip
-    assert not its & set(vars(driver.DiffusersEngine))
+    assert type(host_program._engine_in(host_program.DRIVER_FOLDER)) is host_program.FolderEngine
 
 
 def test_a_run_that_gives_a_model_a_reference_it_cannot_take_is_refused_before_it_starts(
@@ -9338,7 +9372,7 @@ def test_the_image_form_rule_is_the_librarys(tmp_path: Path, stub_python: str) -
         "import diffusers\n"
         "sys.path.insert(0, sys.argv[2])\n"
         "import _model_host\n"
-        "h = _model_host._driver()\n"
+        "h = _model_host.FolderEngine(_model_host.DRIVER_FOLDER)._load_code()\n"
         "from PIL import Image\n"
         "said = {}\n"
         "for name, folder in json.loads(sys.argv[1]).items():\n"
@@ -11603,7 +11637,7 @@ def _revision_download(
     folder = Path(driver._repo_folder(str(cache), str(asked["model"])))
     (folder / "snapshots" / revision).mkdir(parents=True, exist_ok=True)
     (folder / "blobs").mkdir(exist_ok=True)
-    tally = driver._Tally(asked, lambda line: None)
+    tally = driver._Tally(asked, _Told())
     tally.start(str(cache))
     tally.stop()
     info = types.SimpleNamespace(
@@ -11648,12 +11682,12 @@ def test_a_pull_of_another_revision_leaves_the_others_partial(tmp_path: Path) ->
     second, _calls, tally, _ = _revision_download(tmp_path, two, "r2")
     second(**_args_of(folder, two))
     assert kept.stat().st_size == 120_000
-    assert tally.restarted == []
+    assert tally.tell.restarted == []
     assert len(_notes_in(folder)) == 2
     again, calls, tally, _ = _revision_download(tmp_path, one, "r1")
     again(**_args_of(folder, one))
     assert calls == [120_000] and _blob_of(folder, one)[0].read_bytes() == one
-    assert tally.restarted == []
+    assert tally.tell.restarted == []
 
 
 def test_a_changed_files_partial_is_removed_only_where_no_download_holds_it(
@@ -11677,14 +11711,14 @@ def test_a_changed_files_partial_is_removed_only_where_no_download_holds_it(
         fcntl.flock(held, fcntl.LOCK_EX)
         changed, _calls, tally, _ = _revision_download(tmp_path, new, "main")
         changed(**_args_of(folder, new))
-        assert partial.exists() and tally.restarted == []
+        assert partial.exists() and tally.tell.restarted == []
     finally:
         os.close(held)
     newer = os.urandom(100_000)
     changed, _calls, tally, _ = _revision_download(tmp_path, newer, "main")
     changed(**_args_of(folder, newer))
     assert not partial.exists()
-    assert [r["why"] for r in tally.restarted] == [
+    assert [r["why"] for r in tally.tell.restarted] == [
         "changed on the server since the last download: fetched from its start"
     ]
 
@@ -11704,7 +11738,8 @@ def test_a_whole_partial_of_a_size_the_hub_did_not_give_is_held_to_its_hash(
     download(**_args_of(folder, data, size=None))
     assert calls == [80_000] and blob.read_bytes() == data
     # Nothing written by this download, the part kept counted as kept.
-    assert (_tally.state()["written"], _tally.resumed) == (0, 0)
+    _tally.stop()
+    assert (_tally.tell.state()["written"], _tally.resumed) == (0, 0)
 
 
 def test_a_part_kept_that_cannot_be_gone_on_from_is_said(tmp_path: Path) -> None:
@@ -11719,7 +11754,7 @@ def test_a_part_kept_that_cannot_be_gone_on_from_is_said(tmp_path: Path) -> None
     partial.write_bytes(data + b"more")
     download(**_args_of(folder, data))
     assert calls == [0] and blob.read_bytes() == data
-    assert [r["why"] for r in tally.restarted] == [
+    assert [r["why"] for r in tally.tell.restarted] == [
         "the part kept is longer than the file: fetched from its start"
     ]
     # No hash to hold it to: not gone on from.
@@ -11728,7 +11763,7 @@ def test_a_part_kept_that_cannot_be_gone_on_from_is_said(tmp_path: Path) -> None
     partial.write_bytes(data[:30_000])
     download(**_args_of(folder, data, etag='W/"not-a-hash"'))
     assert calls == [0] and blob.read_bytes() == data
-    assert [r["why"] for r in tally.restarted] == [
+    assert [r["why"] for r in tally.tell.restarted] == [
         "the hub gives no hash to hold the part kept to: fetched from its start"
     ]
     # The whole file for a range: the hub wrote it from its start.
@@ -11737,7 +11772,7 @@ def test_a_part_kept_that_cannot_be_gone_on_from_is_said(tmp_path: Path) -> None
     partial.write_bytes(data[:30_000])
     download(**_args_of(folder, data))
     assert calls == [30_000] and blob.read_bytes() == data
-    assert [r["why"] for r in tally.restarted] == [
+    assert [r["why"] for r in tally.tell.restarted] == [
         "the server sent the whole file, not the bytes after the part kept: fetched from its start"
     ]
     assert (tally.kept["a.safetensors"], tally.resumed) == (0, 0)
@@ -11751,7 +11786,7 @@ def test_a_plan_with_a_kept_part_longer_than_its_file_keeps_none_of_it(tmp_path:
     partial = Path(str(_blob_of(folder, data)[0]) + driver.PARTIAL_SUFFIX)
     partial.write_bytes(os.urandom(20_000))
     _download, _calls, tally, _ = _revision_download(tmp_path, data, "main")
-    assert tally.state()["bytesKept"] == 0
+    assert tally.state()["bytes_kept"] == 0
 
 
 def test_a_discard_removes_a_partial_under_its_files_lock_only(tmp_path: Path) -> None:
@@ -11922,7 +11957,7 @@ def test_a_discard_is_of_its_own_model_or_lora_file_alone(
     monkeypatch.setattr(driver, "_hub_cache", lambda: cache)
     request = {**_ONE_REPOSITORY[discarded], "revision": "main"}
     said: set[tuple[str, str]] = set()
-    tally = driver._Tally(request, lambda line: None, lambda p: said.add(os.path.split(p)))
+    tally = driver._Tally(request, lambda **far: None, lambda p: said.add(os.path.split(p)))
     tally.start(cache)
     tally.stop()
     assert cli._kept_on_disk({"keeps": said}) == (10_000, 1)
@@ -12011,8 +12046,7 @@ def test_a_video_model_that_makes_sound_says_its_mp4_is_silent(
 
     # The words are the engine's, said in the model's process: wfpy's own loads
     # no driver for them.
-    monkeypatch.delitem(sys.modules, f"{host_program.__name__}.driver")
-    monkeypatch.setattr(host_program, "DRIVER_FILE", "/nowhere/driver.py")
+    monkeypatch.setattr(host_program, "DRIVER_FOLDER", "/nowhere")
     assert len(_run(film, tmp_path, source)["Video"]) == 2
     assert capsys.readouterr().out.count(line) == 1
 

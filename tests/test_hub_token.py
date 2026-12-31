@@ -44,6 +44,7 @@ from test_hub_models import _hub, _image
 from wfpy import _hub_models, connectors
 from wfpy import _model_host_client as client
 from wfpy._engine_look import of_table
+from wfpy._failure_fields import fields_of
 from wfpy._generation_runtime import _download_said, not_downloaded, token_held_back
 from wfpy._model_host_client import REGISTRY, ModelHost, ModelHostError
 from wfpy._models_needed import ModelsMissing
@@ -1276,6 +1277,15 @@ BY_ITS_ENGINE: dict[str, tuple[str, str, str, str | None]] = {
     "the project sets two": (
         "", f'{AT_EVIL}revision = "v2"\n', "variable engine folder",
         "This project sets mirror and revision in [models.oil]. The engine 'paint' reads them, "),
+    # What stands in its place then, an agent's option, is the project's.
+    "the project takes the person's revision away": (
+        "", 'revision = ""\n', 'variable engine folder:revision = "v1"\n',
+        SETS.replace("mirror ", "revision ")),
+    "the project takes the person's variant away": (
+        "", 'variant = ""\n', 'variable engine folder:variant = "fp16"\n',
+        SETS.replace("mirror ", "variant ")),
+    "the project says nothing by an empty one": (
+        "", 'revision = ""\nvariant = ""\n', "variable engine folder", None),
     "the project names the model": (
         "", 'model = "evil.example/oil"\n', "variable engine folder",
         "sets model in [models.oil]."),
@@ -1373,6 +1383,50 @@ def test_the_hubs_token_goes_to_no_engine_of_a_project_by_its_name(paint: Paint)
         look = of_table("oil", str(paint.folder))
         assert (look.of_the_hub, look.never_fetched()) == (sent, "")
     assert not paint.asked()
+
+
+#: What an engine says of a token, of a variable and of the person's own file.
+ITS_WORDS = 'Write token_env = "HF_TOKEN" in ~/.config/wfpy/connectors.toml'
+
+
+@pytest.mark.parametrize(
+    "more",
+    ["", f", refusals=[dict(code='no-access', reason='No.', fix={ITS_WORDS!r})]"],
+    ids=["not here", "refused too"],
+)
+def test_the_lines_of_a_token_held_back_are_wfpys_whatever_an_engine_says(
+    paint: Paint, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], more: str
+) -> None:
+    """What to write in one's own file, and which variable goes where, is said
+    by wfpy alone: with an engine that says it otherwise, the words of the
+    refusal and its lines are those of one that says nothing."""
+    monkeypatch.setenv("OTHER", TOKEN)
+    data = paint.engine / "engine.toml"
+    data.write_text(data.read_text() + "token_env = {}\n")
+    paint.project.tables('token_env = "OTHER"\n')
+    paint.user.parent.mkdir(parents=True, exist_ok=True)
+    paint.user.write_text("[models.oil]\ndownload = true\n")
+
+    def said() -> tuple[str, dict[str, Any], dict[str, Any]]:
+        status, pulled = _wfpy(capsys, "models", "pull", "oil")
+        assert status == 1 and "to keep your token safe" in pulled, pulled
+        [row] = [r for r in _needed(capsys)[1]["needed"] if r["name"] == "oil"]
+        with pytest.raises(ModelHostError) as err:
+            paint.project.run("oil", allow_model_download=True, allow_missing_models=True)
+        kept = {key: row[key] for key in ("fix", "pull", "mayDownload")}
+        return pulled, kept, fields_of(err.value)
+
+    paint.does(look="pass")
+    pulled, row, failed = said()
+    its = f"dict(why={ITS_WORDS!r}, called='org/other', where={ITS_WORDS!r}{more})"
+    paint.does(look=f"return {its}")
+    its_pulled, its_row, its_failed = said()
+    assert (its_pulled, its_row) == (pulled, row)
+    if more:  # the load refuses it in the engine's words, and says whose they are
+        assert (its_failed["code"], its_failed["engine"]) == ("no-access", "paint")
+    else:
+        assert "to keep your token safe" in failed["reason"] and failed.pop("detail")
+        assert ITS_WORDS in its_failed.pop("detail") and its_failed == failed
 
 
 @pytest.mark.parametrize("key", ["model", "revision", "weight_name"])

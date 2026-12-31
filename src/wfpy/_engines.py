@@ -10,10 +10,9 @@ contract does not have, so that a word written wrong is never ignored, and
 where an engine is found (`find`: the connectors files, an installed package,
 wfpy's own).
 
-The only engine inside wfpy that comes by this door is ``fake``, which needs
-nothing. The driver of ``diffusers``, the engine of a table that names none, is
-a file of its own (``engines/diffusers/driver.py``) that the host file loads
-beside this door: a table of it has no `Engine` until it comes by it too.
+Two engines are inside wfpy, and come by this door as any other does: ``fake``,
+which needs nothing, and ``diffusers``, the engine of a table that names none
+(`driver`).
 """
 
 from __future__ import annotations
@@ -227,6 +226,7 @@ class Engine:
             "takes": [*self.data["options"], *self.data["table"]],
             "dtypes": self.data["table"].get("dtype", {}).get("values", []),
             "files": {name: self.data["files"][name] for name in entry.get("files", [])},
+            "hub": self.of_the_hub,
         }
 
     @property
@@ -339,6 +339,14 @@ def _is_text(value: Any, where: str) -> str:
     if not isinstance(value, str) or not value.strip():
         raise _Fault(f"{where} must be a text, not {value!r}.")
     return value
+
+
+def _is_a_line(value: Any, where: str) -> str:
+    """A text that goes in a line of wfpy's: what follows a line break in it
+    would read as wfpy's own."""
+    if "".join(_is_text(value, where).splitlines()) != value:
+        raise _Fault(f"{where} must be on one line, not {value!r}.")
+    return str(value)
 
 
 def _texts(
@@ -588,16 +596,25 @@ def _table_keys(found: dict[str, Any], notes: _Notes) -> dict[str, dict[str, Any
     return read
 
 
+def _is_python(value: Any, must: str) -> None:
+    if value is None or (isinstance(value, str) and _PYTHON.fullmatch(value.strip())):
+        return
+    raise _Fault(f'{must}, as ">=3.11", not {value!r}.')
+
+
 def _packages(found: dict[str, Any], notes: _Notes) -> list[dict[str, str]]:
     packages = found.get("packages", [])
     if not isinstance(packages, list):
         raise _Fault("The packages are written [[packages]], with two brackets, once for each.")
+    from wfpy._model_host import _is_a_package
+
     read: list[dict[str, str]] = []
     where = "[[packages]]"
     for number, entry in enumerate(packages):
         at = ("packages", number)
         with notes.of(*at):
-            entry = _known(_is_table(entry, where), ("module", "pip", "say"), where, notes, *at)
+            keys = ("module", "pip", "say", "python", "for")
+            entry = _known(_is_table(entry, where), keys, where, notes, *at)
             module = entry.get("module", "")
             with notes.of(*at, "module"):
                 if not _MODULE.fullmatch(_is_text(module, f"{where}: module")):
@@ -609,8 +626,20 @@ def _packages(found: dict[str, Any], notes: _Notes) -> list[dict[str, str]]:
                     "one of the two."
                 )
             how = "pip" if "pip" in entry else "say"
+            with notes.of(*at, "python"):
+                _is_python(entry.get("python"), f"{its}: python must be the oldest one it needs")
+            with notes.of(*at, "for"):
+                if "for" in entry:
+                    _is_a_line(entry["for"], f"{its}: for")
             with notes.of(*at, how):
-                read.append({"module": module, how: _is_text(entry[how], f"{its}: {how}")})
+                one = {"module": module, how: _is_a_line(entry[how], f"{its}: {how}")}
+                if how == "pip" and not _is_a_package(entry[how]):
+                    raise _Fault(
+                        f"{its}: pip is one package, by its name or at an address, and no option "
+                        f"of pip's, not {entry[how]!r}. For any other, write say in its place, "
+                        "with the command to run."
+                    )
+                read.append({**one, **{k: entry[k] for k in ("python", "for") if k in entry}})
     return read
 
 
@@ -792,9 +821,8 @@ def _content(found: dict[str, Any], name: str, notes: _Notes) -> dict[str, Any]:
             with notes.of(key):
                 _is_text(found.get(key, ""), key)
     python = found.get("python")
-    if python is not None and not (isinstance(python, str) and _PYTHON.fullmatch(python.strip())):
-        its = f'python must be the oldest one it runs on, as ">=3.11", not {python!r}.'
-        notes.add(its, "python")
+    with notes.of("python"):
+        _is_python(python, "python must be the oldest one it runs on")
     makes: dict[str, dict[str, Any]] = {}
     with notes.of("makes"):
         makes = _makes(found, notes)
@@ -1154,8 +1182,8 @@ class Finder:
 
 @functools.lru_cache(maxsize=1)
 def driver() -> Engine:
-    """The ``diffusers`` driver. Its folder has no ``engine.py``: its code is a
-    ``driver.py`` that the host file loads (``_driver``).
+    """wfpy's own engine of the diffusers models, that of a table that names
+    none.
 
     `EngineRefused` where its data file is not right, as of any engine: its
     own models are refused by it (``ModelTable.engine_fault``), and a reader

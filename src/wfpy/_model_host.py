@@ -9,8 +9,7 @@ it keeps both ends of the protocol at one version. It holds itself to the
 standard library and to the syntax of Python 3.10, wfpy's oldest: the fake
 engine runs on wfpy's own interpreter. An engine is a file apart, loaded by its
 path in the process that needs it, and imports what it needs (torch, diffusers)
-when it is first used: the driver of diffusers is
-``engines/diffusers/driver.py`` (``_driver``).
+when it is first used: that of diffusers is ``engines/diffusers/engine.py``.
 
 The protocol is one JSON object per line: requests on stdin, replies and
 events on stdout. Every request has an ``id`` (an integer or a string) and
@@ -100,6 +99,8 @@ from __future__ import annotations
 
 import array
 import collections
+import contextlib
+import gc
 import importlib.util
 import io
 import json
@@ -118,6 +119,8 @@ import sys
 import threading
 import time
 import traceback
+import types
+import weakref
 from typing import IO, Any, Callable, Iterable, NamedTuple
 
 PROTOCOL = 1
@@ -197,6 +200,8 @@ _EARLY_CANCELS = 256
 DOWNLOAD_REPORT_S = 1.0
 #: How often a download process says how far an engine's own ``fetch`` is.
 FETCH_SAMPLE_S = 0.5
+#: The longest name of a file, or command, that is said.
+MOST_FILE_CHARS = 1000
 #: The name of the folder a host makes for what its engines work in
 #: (``job.scratch``), in the temporary folder, with a random end.
 SCRATCH_NAME = "wfpy-scratch-"
@@ -1410,13 +1415,15 @@ def _oom_message(
     advice: str = "",
 ) -> str:
     """The message of an out-of-memory error; what is loaded besides
-    ``model``, which the host releases."""
-    loaded = [entry for entry in host.loaded_entries() if entry.model is not model]
+    ``model``, which the host releases. A download's process knows none of what
+    is loaded, and a search is of no model, so neither is said."""
     on = f" ({device})" if device else ""  # of an engine that chose none by wfpy
-    head = (
-        f"host '{host.name}'{on} ran out of memory {doing} '{name}': {_first_line(exc)}. "
-        f"Loaded{' besides it' if model is not None else ''}: {_loaded_listing(loaded)}. "
-    )
+    what = f"{doing} '{name}'" if name else doing
+    head = f"host '{host.name}'{on} ran out of memory {what}: {_first_line(exc)}. "
+    entries = host.loaded_entries()
+    if entries is not None:
+        loaded = [entry for entry in entries if entry.model is not model]
+        head += f"Loaded{' besides it' if model is not None else ''}: {_loaded_listing(loaded)}. "
     if advice:
         return head + advice
     return head + (
@@ -1933,31 +1940,36 @@ def _run_download(
 
     def added() -> int:
         """What the download has added on disk."""
-        return int((said.state or said.checks or {}).get("written") or 0)
+        return int((said.state or {}).get("written") or 0)
 
     told: dict[str, Any] | None = None
+
+    def planned() -> dict[str, Any] | None:
+        """How far it is; of a hub's download only once the hub has said what
+        it will fetch."""
+        state = said.state
+        if state is not None and request.get("hub") and state.get("filesTotal") is None:
+            return None
+        return state
 
     def report() -> None:
         nonlocal told
         now = time.monotonic()
-        state = told = said.state
+        told, state = said.state, planned()
         if state is None and listed:
             return  # its process starts: it asks no one what it will fetch
         if state is not None:
             rate.add(now, int(state.get("written") or 0))
-        checks = said.checks if state is None else None
+        # With no plan, a hub's hash checks: progress all the same.
+        checks = state is None and told and (told.get("checked") or told.get("checking"))
         job.send(
             "downloading",
             bytes=added(),
             seconds=round(now - started, 1),
             **_progress_fields(state, rate.per_second(), rate.seen()),
-            # With no plan, a hub's hash checks: progress all the same.
             **(
-                {
-                    "bytesChecked": int(checks.get("checked") or 0),
-                    "checking": checks.get("checking"),
-                }
-                if checks and "checked" in checks
+                {"bytesChecked": told["checked"], "checking": told["checking"]}
+                if told and checks
                 else {}
             ),
             **of,
@@ -1988,7 +2000,7 @@ def _run_download(
         except OSError:
             pass  # it ended at once: its status says how
         next_report = started + DOWNLOAD_REPORT_S
-        planned = False
+        plan_said = False
         while proc.poll() is None:
             if job.cancel.cancelled.wait(_POLL_S):
                 raise Cancelled()
@@ -1996,9 +2008,9 @@ def _run_download(
                 # Its worker is gone: the download is ended, its partial files
                 # removed (``download.end``), and the load answered.
                 raise asker._gone("download")
-            if not planned and said.state is not None:
+            if not plan_said and planned() is not None:
                 # What the download will fetch is said before its first byte.
-                planned = True
+                plan_said = True
                 report()
             elif time.monotonic() >= next_report:
                 report()
@@ -2054,7 +2066,7 @@ def _run_download(
         bytes=added(),
         seconds=round(seconds, 1),
         path=answer.get("path"),
-        **_downloaded_fields(said.state, seconds),
+        **_downloaded_fields(planned(), seconds),
         **download.left,
         **of,
     )
@@ -2087,20 +2099,17 @@ def left_said(left: dict[str, Any]) -> str:
 class _DownloadSaid:
     """What a download process says on its stdout, read on a thread of its
     own: a ``progress`` line every ``DOWNLOAD_SAMPLE_S`` once it knows what
-    it will fetch (``state``, the last one), where a hub does not say it a
-    ``check`` line of the bytes written and the hash checks (``checks``), and
-    its answer, the last line. A ``partials`` line of an engine's ``fetch``
-    goes to ``told_where``, and each unfinished file it opens is in
-    ``opened`` before it does. ``whole`` is set once a download whose host is
-    gone has said all of them in one line, to the process that ends it
-    (`_end_from_outside`)."""
+    it will fetch (``state``, the last one), and its answer, the last line. A
+    ``partials`` line of an engine's ``fetch`` goes to ``told_where``, and
+    each unfinished file it opens is in ``opened`` before it does. ``whole``
+    is set once a download whose host is gone has said all of them in one
+    line, to the process that ends it (`_end_from_outside`)."""
 
     def __init__(
         self, stream: IO[bytes], told_where: Callable[[dict[str, Any]], None] | None = None
     ) -> None:
         self._told_where = told_where
         self.state: dict[str, Any] | None = None
-        self.checks: dict[str, Any] | None = None
         self.answer: dict[str, Any] = {}
         self.opened: list[str] = []
         self.whole = threading.Event()
@@ -2120,8 +2129,6 @@ class _DownloadSaid:
                     continue
                 if isinstance(line.get("progress"), dict):
                     self.state = line["progress"]
-                elif isinstance(line.get("check"), dict):
-                    self.checks = line["check"]
                 elif isinstance(line.get("partials"), dict) and self._told_where is not None:
                     self._told_where(line["partials"])
                 elif isinstance(line.get("opened"), str):
@@ -2255,8 +2262,8 @@ class _Download:
     (``_end_downloads``), whichever comes first. A host that ends leaves no
     download to be killed with its process group, which would leave the
     partial file of each file in progress for good (the hub never reuses
-    one's name). The folder it works in (``scratch``: a dry look's cache of
-    its own, `_dry_look`, or ``job.scratch``'s) is removed with it: the host's
+    one's name). The folder it works in (``scratch``: ``job.scratch``'s, of a
+    ``fetch`` or of a look at a hub) is removed with it: the host's
     end, which a Ctrl-C of ``models needed --sizes`` brings at once, ends the
     look's thread with the process."""
 
@@ -2921,6 +2928,10 @@ def _fetch_listed(
     return {"ok": True, "path": made["folder"], **listed_files.said()}
 
 
+#: The figures of `job.progress` that say what a fetch will fetch.
+_TOTALS = ("files", "bytes_total")
+
+
 class _Fetching:
     """What an engine's ``fetch`` says as it goes, in the download process, on
     its way to the host: where its unfinished files are, and how far it is."""
@@ -2928,15 +2939,23 @@ class _Fetching:
     def __init__(
         self, send: Callable[[dict[str, Any]], None], asked: IO[bytes], caches: list[PartialFiles]
     ) -> None:
-        #: A line as the host reads it: wfpy's own driver says more of its
-        #: files than ``progress`` takes.
         self.send = send
         self._asked, self._caches = asked, caches
         self._asking = threading.Lock()
         self._guard = threading.Lock()
         self._figures: dict[str, int] = {}
+        #: The files fetched again from their start, each with the last reason,
+        #: and the largest one left.
+        self._restarted: dict[str, str] = {}
+        self._largest: dict[str, Any] | None = None
+        #: The files held to their hash, the last one said at the end: two may
+        #: be read at once. And the bytes of a reading that began again.
+        self._checks: dict[str, dict[str, Any]] = {}
+        self._read_before = 0
         self._sent_at = -math.inf
         self._unsent = False
+        #: Says what the period held back, where no figure comes after it.
+        self._later: threading.Timer | None = None
 
     def partials(self, where: dict[str, str]) -> None:
         """Returns once the host knows, and has told wfpy: no file is open
@@ -2947,16 +2966,48 @@ class _Fetching:
             if not self._asked.readline():
                 raise HostError("download-failed", "the model host ended")
 
-    def progress(self, figures: dict[str, int]) -> None:
+    def progress(
+        self,
+        figures: dict[str, int],
+        checking: tuple[str, int, int] | None = None,
+        restarted: tuple[str, str] | None = None,
+        largest_left: tuple[str, int | None] | None = None,
+    ) -> None:
         with self._guard:
+            # What it will fetch is said at once.
+            first = any(name in figures and name not in self._figures for name in _TOTALS)
             self._figures.update(figures)
+            if checking is not None:
+                name, size, done = checking
+                was = self._checks.pop(name, {"bytesChecked": 0})["bytesChecked"]
+                if was > done:
+                    self._read_before += was
+                self._checks[name] = {"name": name, "bytes": size, "bytesChecked": done}
+            if restarted is not None:
+                name, why = restarted
+                self._restarted[name] = why
+                # What was read of it was read, and it is held to its hash no more.
+                given_up = self._checks.pop(name, {"bytesChecked": 0})
+                self._read_before += given_up["bytesChecked"]
+            if largest_left is not None:
+                self._largest = dict(zip(("name", "bytes"), largest_left))
             self._unsent = True
-            if time.monotonic() - self._sent_at >= FETCH_SAMPLE_S:
+            wait = self._sent_at + FETCH_SAMPLE_S - time.monotonic()
+            if first or wait <= 0:
                 self._say()
+            elif self._later is None:
+                later = threading.Timer(wait, self.last)
+                later.daemon = True
+                try:
+                    later.start()
+                except RuntimeError:
+                    return  # no thread to be had: the next figure says it
+                self._later = later
 
     def last(self) -> None:
         """Its last figures, said whenever the ones before them were."""
         with self._guard:
+            self._later = None
             if self._unsent:
                 self._say()
 
@@ -2964,17 +3015,29 @@ class _Fetching:
         now = self._figures
         files, size = now.get("files"), now.get("bytes_total")
         here, done = now.get("bytes_here", 0), now.get("files_here", 0)
+        kept, checks = now.get("bytes_kept", 0), list(self._checks.values())
+        checked = self._read_before + sum(one["bytesChecked"] for one in checks)
+        reading = [one for one in checks if one["bytesChecked"] < one["bytes"]]
+        largest = None if files is not None and now.get("files_done") == files else self._largest
         self._sent_at, self._unsent = time.monotonic(), False
         self.send({"progress": {
             "filesTotal": files,
             "filesCached": None if files is None else done,
             "filesDone": now.get("files_done", None if files is None else done),
             "bytesTotal": size or 0,
-            "sizesUnknown": (files or 1) if size is None else 0,
+            "sizesUnknown": now.get("sizes_unknown", (files or 1) if size is None else 0),
             # What was here before it began, where the engine says so: its
             # first figure may be of a file that is fetched already.
             "bytesCached": here,
-            "written": max(0, now.get("bytes_done", 0) - here),
+            "written": max(0, now.get("bytes_done", 0) - here - kept),
+            "received": now.get("bytes_received", 0),
+            "bytesKept": kept,
+            "partialsKept": now.get("files_kept", 0),
+            "inFlight": now.get("bytes_in_flight", 0),
+            "restarted": [{"name": name, "why": why} for name, why in self._restarted.items()],
+            "largestLeft": largest,
+            "checked": checked,
+            "checking": reading[-1] if reading else None,
         }})  # fmt: skip
 
 
@@ -2989,6 +3052,9 @@ class _EnginesHost:
         self.headroom_mb = float(said.get("headroomMb") or 0)
         self.scratch = scratch
         self.looks = True
+
+    def loaded_entries(self) -> None:
+        """The models of the host, which this process does not know."""
 
 
 def _fetch_by_its_engine(
@@ -3017,8 +3083,10 @@ def _fetch_by_its_engine(
             found = engine._looked(given, door, str(given["what"]), remote=True, sizes=sizes)
             return {"ok": True, "found": found}
         assert fetching is not None
-        path = engine._call("fetch", given, door)
-        fetching.last()
+        try:
+            path = engine._call("fetch", given, door)
+        finally:
+            fetching.last()
         return {"ok": True, "path": path if isinstance(path, str) else None}
     finally:
         for note in door.notes + door.notes_once:
@@ -3648,6 +3716,152 @@ def _shown(text: Any, lines: bool = False) -> str:
     parts = [part.strip() for part in re.split(r"[\r\n]+", _text_of(text))]
     said = ("\n  " if lines else " ").join(part for part in parts if part)
     return _CONTROLS.sub(lambda m: m.group().encode("unicode_escape").decode(), said)
+
+
+#: What an engine may say apart of an error's message (`_in_its_parts`): its
+#: sentences, and what an editor uses as it is.
+_SENTENCES = ("reason", "fix", "detail")
+_PARTS = (*_SENTENCES, "command", "page", "packages", "case")
+#: A package by its name, with extras, versions and a marker.
+_BY_NAME = re.compile(
+    r"[A-Z0-9][\w.\-]*\s*(\[[\w.\-,\s]*\])?\s*([<>=!~][\w.*+\-,<>=!~\s]*)?(;.*)?",
+    re.ASCII | re.IGNORECASE,
+)
+#: How a package that is none of these is said, which `wfpy engines check` reads.
+NOT_INSTALLED = "wfpy has no command for "
+#: What wfpy alone says that a host lacks. Every other word of
+#: docs/model-downloads.md an engine may say of its own.
+_OWN_CASES = ("libraries", "python-too-old", "engine-code", "sound-writer", "wfpy-file")
+
+
+def _is_a_package(text: str) -> bool:
+    """Whether ``pip install`` takes it as one package, by its name or at an
+    address, and not as an option of its own. A data file's ``pip`` is held to
+    it too."""
+    if re.search(r"(?:^|\s)-", text) or _shown(text) != text:
+        return False
+    return bool(_BY_NAME.fullmatch(text) or re.search("[/:]", text))
+
+
+def _in_its_parts(
+    message: str, given: dict[str, Any], code: str, engine: str
+) -> tuple[str, dict[str, Any] | None]:
+    """An engine's message as a person reads it, and the parts of it that an
+    editor shows apart, which the engine gave beside it. The line and the parts
+    say the same words: a ``fix`` or a ``detail`` that the message has not is
+    put after it, and a ``reason`` that it has not is not read. With no
+    ``reason``, what comes before the first of the two is it.
+
+    What installs the ``packages`` of an ``engine-missing`` is wfpy's to say,
+    in one sentence whoever the engine is (`_to_install`), and is the only
+    ``command`` of the parts, which an editor offers as wfpy's advice: one of
+    the engine's own is said in the ``fix``, and to be the engine's. Where one
+    of the ``packages`` is none (an option of pip), there is no command of
+    wfpy's, and the ``fix`` says which."""
+
+    def text_of(name: str) -> str:
+        text = given.get(name)
+        return "" if text is None else _text_of(text).strip()  # `in_reply` has the bound
+
+    parts = {name: text_of(name) for name in _SENTENCES}
+    # To be used as it is: one that a bound would cut, or that has a control
+    # character, is none.
+    whole = {name: _text_of(given.get(name) or "").strip() for name in ("command", "page", "case")}
+    whole = {n: "" if len(t) > MOST_FILE_CHARS or _shown(t) != t else t for n, t in whole.items()}
+    if whole["case"] in _OWN_CASES:
+        whole["case"] = ""
+    its, whole["command"], packages = whole["command"], "", given.get("packages")
+    more = f"The engine '{engine}' says to run: {its}" if its else ""
+    if code != "engine-missing" or not isinstance(packages, (list, tuple)):
+        packages = []
+    named = [name for name in (_text_of(package).strip() for package in packages) if name]
+    packages = [name for name in named if _is_a_package(name)]
+    left = [_shown(name) for name in named if name not in packages]
+    if left and not its:
+        more = f"{NOT_INSTALLED}{_some_of(left)}: ask who wrote the engine '{engine}' for one."
+        if packages:
+            more += f" {_to_install(packages, engine, others=True)[0]}"
+    elif packages and not left:
+        more, command = _to_install(packages, engine)
+        whole["command"] = command or ""
+        if command and command in f"{message} {parts['fix']}":
+            more = ""
+    said = {name: text for name, text in parts.items() if text}
+    before = message
+    for name, joined in (("fix", " "), ("detail", " Detail: ")):
+        text = said.get(name)
+        if text and text in message:
+            before = min(before, message[: message.index(text)], key=len)
+        elif text and more and name == "detail":
+            message = f"{message}\n{joined.strip()} {text}"  # a command ends its line
+        elif text:
+            message = f"{_ended(message)}{joined}{text}"
+        if more and name == "fix":
+            message = f"{_ended(message)} {more}"
+            said["fix"] = f"{text}\n{more}" if text else more
+    if said and said.get("reason", "") not in message:
+        del said["reason"]
+    if said:
+        said.setdefault("reason", before.strip() or message)
+    shown: dict[str, Any] = {
+        name: _shown(text, lines=True).replace("\n  ", "\n") for name, text in said.items()
+    }
+    shown.update({name: text for name, text in whole.items() if text})
+    if packages and not left:
+        shown["packages"] = packages
+    if shown and code == "engine-missing":
+        shown["python"] = _this_python()
+    return _shown(message, lines=True), shown or None
+
+
+def _ended(sentence: str) -> str:
+    """With its full stop, where another sentence follows it."""
+    sentence = sentence.rstrip()
+    return sentence if sentence.endswith((".", "!", "?", ":")) or not sentence else f"{sentence}."
+
+
+def _known_as(package: dict[str, Any]) -> str:
+    """What a person knows a package of a data file by: what pip installs,
+    without its version, and what Python calls it where that is another name:
+    ``Pillow (PIL)``."""
+    module = str(package["module"])
+    # An address alone, ``git+https://...``, has no name.
+    named = re.match(r"[A-Za-z0-9][\w.\-]*(?![\w.\-+:/])", str(package.get("pip") or ""), re.ASCII)
+    if named is None:
+        return module
+    same = re.sub(r"[-_.]+", "-", named.group()).lower() == re.sub(r"[-_.]+", "-", module).lower()
+    return named.group() if same else f"{named.group()} ({module})"
+
+
+def _to_install(
+    packages: list[str], engine: str, others: bool = False, lead: str = "To", some: Any = ()
+) -> tuple[str, str | None]:
+    """The sentence that installs ``packages`` with this Python, and its command
+    where an editor may offer it: where one is at an address, that is the
+    engine's own word, which the sentence says, and there is none.
+    ``others``: beside some that pip does not install, said before. ``some``:
+    what only some models need, which the command brings too."""
+    one, many = ("the other", "the others") if others else ("it", "them")
+    them = one if len(packages) == 1 else many
+    every = [*packages, *some]
+    command, whose = _pip(every), ""
+    known = all(_BY_NAME.fullmatch(name) for name in every)
+    if not known:
+        among = "" if len(every) == 1 else "one or more "
+        whose = f", {among}from an address that the engine '{engine}' gives and wfpy does not know"
+    also = ", and what only some models need" if some else ""
+    return f"{lead} install {them}{also}{whose}: {command}", command if known else None
+
+
+def _some_of(names: list[str]) -> str:
+    """The first five, each cut where it is long."""
+    more = f" and {len(names) - 5} more" if len(names) > 5 else ""
+    return ", ".join(_start_of(name, 200) for name in names[:5]) + more
+
+
+def _oldest(needs: Any) -> int:
+    """The ``11`` of the ``>=3.11`` that an engine or a package says it needs."""
+    return max([int(minor) for minor in re.findall(r"3\.(\d+)", str(needs or ""))], default=0)
 
 
 def _start_of(text: str, most: int) -> str:
@@ -4640,6 +4854,22 @@ def _loras_said(value: Any) -> list[dict[str, Any]]:
     return said
 
 
+def _not_taken(name: str, given: Any, takes: str) -> ValueError:
+    said = _start_of(_shown(repr(given)), 80)
+    return ValueError(f"job.progress was given {name} = {said}, and it takes {takes}")
+
+
+def _figure(name: str, given: Any) -> int:
+    """A figure of ``job.progress``: a whole number, whatever its class."""
+    try:
+        figure = int(_number(given))
+    except _NotRead:
+        figure = -1
+    if figure < 0:
+        raise _not_taken(name, given, "a number, 0 or more")
+    return figure
+
+
 class _EngineJob:
     """What an engine's functions are handed, in place of an import."""
 
@@ -4698,19 +4928,24 @@ class _EngineJob:
 
     def error(
         self, code: str, message: str, *, untrusted: bool = False, lora: str | None = None,
-        cause: BaseException | None = None,
+        cause: BaseException | None = None, reason: str | None = None, fix: str | None = None,
+        detail: str | None = None, command: str | None = None, page: str | None = None,
+        packages: Any = None, case: str | None = None,
     ) -> HostError:  # fmt: skip
+        given = {"reason": reason, "fix": fix, "detail": detail, "command": command,
+                 "page": page, "packages": packages, "case": case}  # fmt: skip
         said = "" if message is None else _text_of(message)
         # With a ``cause`` the message is what was being done: any other error
         # of memory that the engine says so (the computer's) reads whole too.
         said_so = code == "out-of-memory" and cause is not None
         if cause is not None and (said_so or isinstance(cause, self._engine._memory_errors())):
-            name = str(self._asked.get("name") or "")
+            name = str(self._asked.get("name") or getattr(self._model, "label", ""))
             said = _oom_message(
-                self._host, self.device, said, name, cause, self._model,
+                self._host, self.device or self._engine._device, said, name, cause, self._model,
                 advice=self._engine._advice(name, self),
             )  # fmt: skip
-        return HostError(str(code), said, untrusted=untrusted, lora=lora)
+        said, parts = _in_its_parts(said, given, code, self._engine.name)
+        return HostError(str(code), said, untrusted=untrusted, lora=lora, parts=parts)
 
     def option(self, name: str) -> Any:
         options = self._asked.get("options") or {}
@@ -4720,12 +4955,13 @@ class _EngineJob:
         return None
 
     def torch_device(self, torch: Any) -> str:
-        device = _torch_device(torch, self._host)
-        if self._host.threads:
-            torch.set_num_threads(int(self._host.threads))
-        self._engine._torch, self._engine._device = torch, device
-        self.device = device
-        return device
+        # Each function of an engine may ask: one load chooses it once.
+        if not self.device:
+            self.device = _torch_device(torch, self._host)
+            if self._host.threads:
+                torch.set_num_threads(int(self._host.threads))
+            self._engine._torch, self._engine._device = torch, self.device
+        return self.device
 
     def holds(self, weights_mb: int | None = None, call_mb: int | None = None) -> None:
         if weights_mb is not None:
@@ -4782,25 +5018,48 @@ class _EngineJob:
         bytes_done: Any = None,
         files_here: Any = None,
         bytes_here: Any = None,
+        *,
+        files_kept: Any = None,
+        bytes_kept: Any = None,
+        bytes_received: Any = None,
+        bytes_in_flight: Any = None,
+        sizes_unknown: Any = None,
+        checking: Any = None,
+        restarted: Any = None,
+        largest_left: Any = None,
     ) -> None:
         fetching = self._of_a_fetch("progress")
         figures: dict[str, int] = {}
         for name, given in (("files", files), ("files_done", files_done),
                             ("bytes_total", bytes_total), ("bytes_done", bytes_done),
-                            ("files_here", files_here), ("bytes_here", bytes_here)):  # fmt: skip
-            if given is None:
+                            ("files_here", files_here), ("bytes_here", bytes_here),
+                            ("files_kept", files_kept), ("bytes_kept", bytes_kept),
+                            ("bytes_received", bytes_received),
+                            ("bytes_in_flight", bytes_in_flight),
+                            ("sizes_unknown", sizes_unknown)):  # fmt: skip
+            if given is not None:
+                figures[name] = _figure(name, given)
+        said: dict[str, Any] = {}
+        for name, value, takes in (
+            ("checking", checking, "a file's name, its bytes, and those that were read"),
+            ("restarted", restarted, "a file's name, and why"),
+            ("largest_left", largest_left, "a file's name, and its bytes"),
+        ):
+            if value is None:
                 continue
-            try:
-                figures[name] = int(_number(given))
-            except _NotRead:
-                figures[name] = -1
-            if figures[name] < 0:
-                raise ValueError(
-                    f"job.progress was given {name} = {_start_of(_shown(repr(given)), 80)}, and it "
-                    "takes a number, 0 or more"
-                )
-        if figures:
-            fetching.progress(figures)
+            numbers = name != "restarted"
+            whole = {"checking": 3}.get(name, 2)
+            if not isinstance(value, (list, tuple)) or len(value) != whole:
+                raise _not_taken(name, value, takes)
+            named, *rest = value
+            said[name] = (
+                _start_of(_shown(named), MOST_FILE_CHARS),
+                # The size of the largest file left may be known to nobody.
+                *(None if n is None and name == "largest_left" else _figure(name, n)
+                  if numbers else _cut(_shown(n)) for n in rest),
+            )  # fmt: skip
+        if figures or said:
+            fetching.progress(figures, **said)
 
     def _of_a_fetch(self, member: str) -> _Fetching:
         if self._fetching is None:
@@ -5018,6 +5277,8 @@ _LOOKED = {"folder": "here", "file": "here", "files": "here", "why": "not here",
            "unknown": "not known"}  # fmt: skip
 #: Its two texts, and what each says. One that says nothing would read as a yes.
 _SAYS_WHY = {"why": "what is missing", "unknown": "why look cannot tell"}
+#: What may stand beside any answer of a ``look``, for the sentences wfpy makes.
+_NAMED = {"called": "how a person knows the model", "where": "the place it was looked for"}
 #: What a refusal of a ``look`` says, beside its ``facts``, each a text.
 _REFUSAL = ("kind", "agent", "reason", "fix", "command", "check", "detail", "message", "code",
             "head")  # fmt: skip
@@ -5029,6 +5290,11 @@ _UNFINISHED = {"files": "filesHave", "of_files": "filesTotal", "no_size": "sizes
 
 #: What a command calls a model that is not here (`cli._CHECK_SAID`).
 NOT_IN_CACHE = "not in the cache"
+
+
+def _because(found: dict[str, Any]) -> str:
+    """The reason of a look, behind a sentence that says the state already."""
+    return "" if found["why"] == NOT_IN_CACHE else f": {found['why']}"
 
 
 def _say_files(job: Job, files: list[str]) -> None:
@@ -5107,21 +5373,66 @@ def _inspect_takes(found: dict[str, Any]) -> str:
     return ""
 
 
+#: What an engine that ran out of memory was doing, by its function.
+_DOING = {
+    "load": "loading", "generate": "generating with", "fetch": "downloading",
+    "search": "searching",
+}  # fmt: skip
+#: What a loop that gives its work step by step is, and its frame while it can
+#: go on.
+_LOOPS = {
+    types.GeneratorType: "gi_frame",
+    types.CoroutineType: "cr_frame",
+    types.AsyncGeneratorType: "ag_frame",
+}
+
+
 def _empty_its_frames(exc: BaseException) -> None:
     """The frames of the engine's that ``exc``, and each error it was raised
     in, holds by its traceback: emptied, and the tensors in them go. A frame
     that has a name for its own error (``failed = ...``, ``raise failed``, or
     ``kept = error``) is held by it as it holds it, and the two would stay on
-    the device until Python's collector runs. What is still running is left.
+    the device until Python's collector runs. What is still running is left,
+    and so is a loop that the engine keeps for its next call. From Python 3.13
+    its frame says so itself. Before it the end of the frame would be the
+    loop's own, so the loops are looked for, once for the whole error, and one
+    that is still kept when the other frames are empty is left.
     Called once the error is said: its place is read from these."""
     seen: set[int] = set()
     left: list[BaseException | None] = [exc]
+    loops: list[Any] = []
     while left:
         one = left.pop()
         if one is not None and id(one) not in seen:
             seen.add(id(one))
             left += [one.__context__, one.__cause__]
-            traceback.clear_frames(one.__traceback__)
+            for frame, _ in traceback.walk_tb(one.__traceback__):
+                # The code of one of the three.
+                if sys.version_info < (3, 13) and frame.f_code.co_flags & 0x2A0:
+                    loops.append(frame)
+                else:
+                    _empty(frame)
+    kept = _loops_by_frame() if loops else {}
+    for frame in loops:
+        loop = kept.get(id(frame))
+        if loop is None or loop() is None:
+            _empty(frame)
+
+
+def _empty(frame: Any) -> None:
+    with contextlib.suppress(RuntimeError):  # still running, or it can go on
+        frame.clear()
+
+
+def _loops_by_frame() -> dict[int, Any]:
+    """Each generator and coroutine of the process that has not ended, held
+    weakly, by its frame. It reads every object of the process, millions of
+    them beside a model."""
+    return {
+        id(getattr(one, _LOOPS[type(one)])): weakref.ref(one)
+        for one in gc.get_objects()
+        if type(one) in _LOOPS
+    }
 
 
 class FolderEngine(Engine):
@@ -5160,31 +5471,44 @@ class FolderEngine(Engine):
     def start(self, host: Host) -> None:
         """Its packages looked for and its code loaded: the process's start."""
         self.name = str(self.about.get("name") or self.name)
-        needed = re.search(r"3\.(\d+)", str(self.about.get("python") or ""))
+        absent = [p for p in self.about.get("packages") or [] if not _found(str(p["module"]))]
+        # What only some models need stops nothing: wfpy's command brings it.
+        missing = [p for p in absent if not p.get("for")]
+        lacks = [str(p.get("pip") or p["module"]) for p in missing]
+        # Its own, and that of a package to install: one that is here runs.
+        needed = max(_oldest(one.get("python")) for one in (self.about, *missing))
         version = ".".join(str(part) for part in sys.version_info[:2])
-        if needed is not None and sys.version_info[:2] < (3, int(needed.group(1))):
+        if sys.version_info[:2] < (3, needed):
             said = InParts(
-                ("reason", f"the engine '{self.name}' needs Python 3.{needed.group(1)} or newer, "
+                ("reason", f"the engine '{self.name}' needs Python 3.{needed} or newer, "
                  f"and the model host '{host.name}' runs Python {version} ({sys.executable})."),
                 ("", " "),
-                ("fix", f"Name another one in [hosts.{host.name}] python ="),
-                case="python-too-old", python=_this_python(),
+                ("fix", f"Name {'one that has ' + ', '.join(lacks) if lacks else 'another one'} "
+                 f"in [hosts.{host.name}] python ="),
+                case="python-too-old", packages=lacks or None, python=_this_python(),
             )  # fmt: skip
             raise HostError("engine-missing", said)
-        missing = [p for p in self.about.get("packages") or [] if not _found(str(p["module"]))]
         if missing:
-            names = ", ".join(str(p["module"]) for p in missing)
+            names = ", ".join(_known_as(p) for p in missing)
             pips = [str(p["pip"]) for p in missing if p.get("pip")]
-            command = _pip(pips) if pips else None
-            how = [f"{p['module']}: {p['say']}" for p in missing if p.get("say")]
-            if command:
-                how.append(f"To install {'it' if len(missing) == 1 else 'them'}: {command}")
+            some = [p for p in absent if p.get("for") and p.get("pip")]
+            more = [str(p["pip"]) for p in some if _oldest(p.get("python")) <= sys.version_info[1]]
+            by_hand = [f"{p['module']}: {p['say']}" for p in missing if p.get("say")]
+            them = "it" if len(missing) == 1 else "them"
+            here = f"[hosts.{host.name}] python ="
+            how = [f"If another Python has {them}, name that one in {here}"]
+            how += [f"First, {said}" if pips else said for said in by_hand]
+            command = None
+            if pips:
+                lead = "Then" if by_hand else "To"
+                line, command = _to_install(pips, self.name, bool(by_hand), lead, more)
+                how.append(line)
             said = InParts(
                 ("reason", f"the engine '{self.name}' needs {names}, which the model host "
                  f"'{host.name}' does not have."),
                 *(("fix", f"\n  {line}") for line in how),
-                case="libraries", packages=[str(p.get("pip") or p["module"]) for p in missing],
-                python=_this_python(), command=command,
+                case="libraries", packages=lacks, python=_this_python(),
+                command=None if by_hand else command,
             )  # fmt: skip
             raise HostError("engine-missing", said)
         if self.about.get("files"):
@@ -5210,8 +5534,12 @@ class FolderEngine(Engine):
             spec.loader.exec_module(module)
         except BaseException as exc:  # noqa: BLE001 - said, whatever its code raises
             traceback.print_exc()
+            not_read = isinstance(exc, OSError) and exc.filename == file
+            if isinstance(exc, Exception) and (not_read or self._of_wfpy()):
+                raise self._file_refused(file, exc) from None
             where, place = _where_it_failed(exc, self.folder), _place_in(self.folder, exc)
         else:
+            _trace_a_load(self.folder)
             for called in ("load", "generate", *(self.about.get("answers") or [])):
                 if not callable(getattr(module, str(called), None)):
                     where = f"{file} has no function {called}"
@@ -5230,6 +5558,18 @@ class FolderEngine(Engine):
             )  # fmt: skip
             raise HostError("engine-missing", said, where=place)
         return module
+
+    def _of_wfpy(self) -> bool:
+        return self.folder.startswith(_WFPY_FOLDER + os.sep)
+
+    def _file_refused(self, file: str, exc: Exception) -> HostError:
+        """A file wfpy has and its host cannot read, or of wfpy's own that does
+        not load: a host may be shown less of a folder than wfpy has."""
+        if self._of_wfpy():
+            return _own_file_refused(file, exc)
+        whose = f"the file {file} of the engine '{self.name}'"
+        return _own_file_refused(file, exc, whose, f"the engine's folder, {self.folder}",
+                                 f"install the engine '{self.name}' again")  # fmt: skip
 
     def _call(self, function: str, *given: Any) -> Any:
         """Call one of its functions. Whatever it raises is said as the
@@ -5254,7 +5594,7 @@ class FolderEngine(Engine):
 
     def _said(self, function: str, exc: BaseException, job: _EngineJob) -> HostError:
         given: dict[str, Any] = {}
-        for name in ("code", "message", "lora", "untrusted"):
+        for name in ("code", "message", "lora", "untrusted", *_PARTS):
             try:
                 given[name] = getattr(exc, name, None)
             except Exception:  # noqa: BLE001 - a property of its class
@@ -5262,24 +5602,22 @@ class FolderEngine(Engine):
         code, message, lora = given["code"], given["message"], given["lora"]
         if isinstance(code, str) and code in ERROR_CODES and isinstance(message, str):
             untrusted = given["untrusted"] is True
-            message = _shown(message, lines=True) or self._no_words()
             if code in self.hosts_codes:
                 code, untrusted = "failed", True
+            if isinstance(exc, HostError):  # `job.error`, or wfpy's own of a member
+                message, parts = _shown(message, lines=True), exc.parts
+            else:
+                message, parts = _in_its_parts(message, given, code, self.name)
             return HostError(
-                code, message, untrusted=untrusted, lora=lora if isinstance(lora, str) else None,
+                code, message or self._no_words(), untrusted=untrusted, parts=parts,
+                lora=lora if isinstance(lora, str) else None,
                 where=_place_in(self.folder, exc) if code == "failed" else None,
             )  # fmt: skip
-        host = _WORKER_HOST
         if isinstance(exc, self._memory_errors()):
-            doing = {"load": "loading", "generate": "generating with"}.get(function, function)
-            label, model = getattr(host, "label", ""), getattr(host, "model", None)
-            in_host: Any = host
-            said = _oom_message(
-                in_host, self._device, doing, label, exc, model, advice=self._advice(label, job)
-            )
             # The model goes: an engine that knows the error to be from beside
             # it raises `job.error` with it as its `cause`.
-            return HostError("out-of-memory", said, untrusted=True)
+            doing = _DOING.get(function, function)
+            return job.error("out-of-memory", doing, untrusted=True, cause=exc)
         traceback.print_exc()
         if isinstance(exc, SystemExit):
             said = f"the engine's code called sys.exit({_text_of(exc.code)}), "
@@ -5327,7 +5665,9 @@ class FolderEngine(Engine):
         """What makes what a ``job`` was asked fit, of what this engine takes
         and the model's table does not have yet."""
         takes, kind = self.about.get("takes") or [], str(job._asked.get("kind") or "")
-        table = job._asked["table"] if job._model is None else job._model.table
+        # A search is of no model, and a LoRA has no table of a model's.
+        of_a_model = bool(name) and job._asked.get("what") != "lora"
+        table = (job._asked.get("table") or {}) if job._model is None else job._model.table
         offload, dtype = table.get("offload", "none"), table.get("dtype")
         dtype = dtype.get("default") if isinstance(dtype, dict) else dtype
         halves = {"float16", "bfloat16"} & {*(self.about.get("dtypes") or [])}
@@ -5338,11 +5678,11 @@ class FolderEngine(Engine):
             if "vae_tiling" in takes and not job.option("vae_tiling"):
                 ways.append("set options['vae_tiling'] to true")
             ways += ["ask for fewer frames"] if "frames" in takes else []
-        ways += ["ask for a smaller size"] if "size" in takes and kind != "audio" else []
+        ways += ["ask for a smaller size"] if "size" in takes and kind not in ("", "audio") else []
         ways += ["ask for fewer seconds"] if "seconds" in takes and kind == "audio" else []
-        if "offload" in takes and offload == "none":
+        if "offload" in takes and offload == "none" and of_a_model:
             ways.append(f"set an offload in [models.{name}]")
-        if halves and dtype == "float32":
+        if halves and dtype == "float32" and of_a_model:
             ways.append(f"set a smaller dtype in [models.{name}]")
         said = ways[0] if len(ways) == 1 else f"{', '.join(ways[:-1])}, or {ways[-1]}"
         return f"{said[:1].upper()}{said[1:]}."
@@ -5439,19 +5779,19 @@ class FolderEngine(Engine):
         first where it is not here and may be, for the load's ``job``; what
         refuses the load is raised, before a byte is fetched for it."""
         lora = asked["name"] if what == "lora" else None
-        found = self._refused(self._looked(asked, door, what), lora)
+        found = self._refused(self._looked(asked, door, what, loading=True), lora)
         if found["why"] and job is not None and may_fetch and self._fetches(asked):
             try:
                 self._fetch(asked, job, what, found)
             except HostError as exc:
                 exc.looked = True  # its look has said that it is not here
                 raise
-            found = self._refused(self._looked(asked, door, what), lora)
+            found = self._refused(self._looked(asked, door, what, loading=True), lora)
             if found["why"]:
-                said = self._not_fetched(asked, what, found["why"])
+                said = self._not_fetched(asked, what, found)
                 raise HostError("download-failed", said, lora=lora, looked=True)
         if found["why"]:
-            said = self._not_cached(asked, what, found["why"], door._host)
+            said = self._not_cached(asked, what, found)
             raise HostError("not-cached", said, lora=lora, looked=True)
         return found
 
@@ -5474,23 +5814,29 @@ class FolderEngine(Engine):
         """Whether it can download this: never what is a folder of the person's."""
         return self._answers("fetch") and not os.path.isabs(asked["model"])
 
-    def _called(self, asked: dict[str, Any], what: str) -> dict[str, Any]:
-        """What a download of it is called where the name of its table is not
-        enough (``label``)."""
-        return {}
+    def _not_cached(self, asked: dict[str, Any], what: str, found: dict[str, Any]) -> str:
+        """What a load is told of what its ``look`` does not find: ``why`` in
+        the look's words, after what is not where, for one that names both."""
+        if not (found["called"] and found["where"]):
+            return str(found["why"])
+        return f"{self._named(asked, what, found)} is not in {found['where']}{_because(found)}"
 
-    def _not_cached(self, asked: dict[str, Any], what: str, why: str, host: Host) -> str:
-        """What a load is told of what its ``look`` does not find, ``why`` in
-        the look's words."""
-        return why
-
-    def _not_fetched(self, asked: dict[str, Any], what: str, why: str) -> str:
+    def _not_fetched(self, asked: dict[str, Any], what: str, found: dict[str, Any]) -> str:
         """Its ``fetch`` returned, and its ``look`` finds nothing."""
+        if found["called"] and found["where"]:
+            named = self._named(asked, what, found)
+            return (
+                f"{named} is still not in {found['where']} after its download{_because(found)}"
+            )
         named = f"the {'LoRA' if what == 'lora' else 'model'} '{asked['name']}'"
         return (
-            f"{named} is not here after its download: {why.rstrip('.')}. The engine "
+            f"{named} is not here after its download: {found['why'].rstrip('.')}. The engine "
             f"'{self.name}' said that the download was done"
         )
+
+    def _named(self, asked: dict[str, Any], what: str, found: dict[str, Any]) -> str:
+        called = str(found["called"])
+        return f"LoRA '{asked['name']}' ({called})" if what == "lora" else called
 
     def _fetch(
         self, asked: dict[str, Any], job: Job, what: str, found: dict[str, Any], dry: bool = False,
@@ -5505,7 +5851,10 @@ class FolderEngine(Engine):
             "name": asked["name"], "model": asked["model"],
             "revision": asked.get("revision") or asked["table"].get("revision"),
             "weightName": asked.get("weight_name"), "tokenEnv": asked["token"],
-            **({"dryRun": True, "sizes": sizes} if dry else {}), **self._called(asked, what),
+            **({"dryRun": True, "sizes": sizes} if dry else {}),
+            # What it is called where the name of its table is not enough.
+            **({"label": found["called"]} if found.get("called") else {}),
+            **({"hub": True} if self.about.get("hub") else {}),
         }  # fmt: skip
         answer: dict[str, Any] = job.host.download(
             wanted, job, where.get("folder", ""), where.get("remove", ""), where.get("keep", "")
@@ -5514,16 +5863,18 @@ class FolderEngine(Engine):
 
     def _looked(
         self, asked: dict[str, Any], job: _EngineJob, what: str = "model", remote: bool = False,
-        sizes: bool = False,
+        sizes: bool = False, loading: bool = False,
     ) -> dict[str, Any]:  # fmt: skip
         """Its own look, with no word to its hub but for a ``remote`` one, in
         the download process, and its answer held to the contract's shape
         (docs/proposals/engines.md, "`look`"), each key there:
         ``folder`` or a LoRA's ``file``, and the ``files`` it rests on, where
         it is here; ``why``, ``unfinished``, ``to_fetch`` and ``partials``
-        where it is not; ``unknown`` where the look cannot tell; ``refusals``
-        beside any of them."""
-        its = {"what": what, "remote": remote, **({"sizes": sizes} if remote else {})}
+        where it is not; ``unknown`` where the look cannot tell; ``refusals``,
+        ``called`` and ``where`` beside any of them. ``loading``: a load asks it,
+        or a generation for a LoRA, and not a check."""
+        its = {"what": what, "remote": remote, "loading": loading,
+               **({"sizes": sizes} if remote else {})}  # fmt: skip
         self._looked_at = time.time()
         answer = self._call("look", {**asked, **its}, job)
 
@@ -5546,8 +5897,8 @@ class FolderEngine(Engine):
 
         must(isinstance(answer, dict), "It must return a dict.")
         given: dict[str, Any] = {k: v for k, v in answer.items() if v is not None or k in _SAYS_WHY}
-        keys(given, (*_LOOKED, "refusals"), "An answer of look")
-        says = {_LOOKED[key] for key in given if key != "refusals"}
+        keys(given, (*_LOOKED, *_NAMED, "refusals"), "An answer of look")
+        says = {_LOOKED[key] for key in given if key in _LOOKED}
         must(
             len(says) < 2,
             "It must say one thing: the model is here (folder, file, files), it is not (why), or "
@@ -5568,6 +5919,10 @@ class FolderEngine(Engine):
                 f"Its {key} must be a text that says {says_what}.",
             )
             found[key] = _cut(_shown(said, lines=True))
+        for key, says_what in _NAMED.items():
+            said = given.get(key, "")
+            must(isinstance(said, str), f"Its {key} must be a text: {says_what}.")
+            found[key] = _cut(_shown(said))
         unfinished = given.get("unfinished")
         counts = "Its unfinished must be a dict with bytes and of, two whole numbers."
         for key in ("unfinished", "to_fetch", "partials"):
@@ -5643,12 +5998,14 @@ class FolderEngine(Engine):
             wanted = {**_listed_request(self.name, request, files), **more}
             host.download(wanted, job, *host.listed_files.partials())
 
-        self._find(asked, door, bool(request.get("download")), download, job)
-        self.fetch_loras(request, job)
-        asked["loras"] = self._loras_found(request)
+        # Its library first: one that does not import, or a device it does not
+        # run on, is said before a byte is fetched for it.
         if not self._started and callable(getattr(self._module, "start", None)):
             job.send("starting")
         self._start_once(door)
+        self._find(asked, door, bool(request.get("download")), download, job)
+        self.fetch_loras(request, job)
+        asked["loras"] = self._loras_found(request)
         job.send("building")
         weights = self._weights(asked, door)
         if weights:
@@ -5718,7 +6075,7 @@ class FolderEngine(Engine):
         what = "lora" if request.get("kind") == "lora" else "model"
         asked = self._asked({**request, "kind": None} if what == "lora" else request)
         if what == "lora":
-            asked.update(_lora_asked(request))
+            asked.update(_lora_asked(request), what=what)
         door = _EngineJob(self, job.host, job.cancel, asked)
         if request.get("discard"):
             return self._discard({**asked, "what": what}, door)
@@ -5738,7 +6095,7 @@ class FolderEngine(Engine):
             found = self._looked(asked, door, what)
             reply["downloaded"] = True
             if found["why"]:
-                said = self._not_fetched(asked, what, found["why"])
+                said = self._not_fetched(asked, what, found)
                 raise HostError("download-failed", said)
         elif found["why"] and (request.get("hubLook") or request.get("sizes")):
             # Said before its hub is asked, which may never answer.
@@ -5862,7 +6219,8 @@ class FolderEngine(Engine):
             cancel = Request(_this_request(host), "look")
             asked, door = self._asked_of_a_lora(request, lora, host, cancel)
             try:
-                found = self._refused(self._looked(asked, door, "lora"), asked["name"])
+                found = self._looked(asked, door, "lora", loading=True)
+                self._refused(found, asked["name"])
             except HostError as exc:
                 if exc.untrusted:
                     # Its process is not used again: said by the load's own
@@ -5879,7 +6237,7 @@ class FolderEngine(Engine):
     ) -> tuple[dict[str, Any], _EngineJob]:
         asked = self._asked({"table": request.get("table"), "asks": request.get("asks"),
                              "tokenEnv": lora.get("tokenEnv")})  # fmt: skip
-        asked.update(_lora_asked(lora))
+        asked.update(_lora_asked(lora), what="lora")
         return asked, _EngineJob(self, host, cancel, asked)
 
     def fetch_loras(self, request: dict[str, Any], job: Job) -> None:
@@ -6173,16 +6531,15 @@ class _ListedFiles:
             raise HostError(exc.code, exc.message, parts=exc.facts) from None
 
 
-def _own_file(name: str, file: str, **given: Any) -> Any:
+def _own_file(name: str, file: str) -> Any:
     """The module ``name`` of a ``file`` of wfpy's beside this one, loaded by
-    its path, from its source, with the names ``given`` in it. One that is
-    not there, cannot be read or does not load is said to the person: a host
-    may be shown less of wfpy's folder than wfpy has."""
+    its path, from its source. One that is not there, cannot be read or does
+    not load is said to the person: a host may be shown less of wfpy's folder
+    than wfpy has."""
     loader = _source_loader(importlib.import_module("importlib.machinery"))
     spec = importlib.util.spec_from_file_location(name, file, loader=loader(name, file))
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
-    vars(module).update(given)
     try:
         spec.loader.exec_module(module)
     except Exception as exc:  # noqa: BLE001 - said, whatever it is
@@ -6192,24 +6549,41 @@ def _own_file(name: str, file: str, **given: Any) -> Any:
     return module
 
 
-def _own_file_refused(file: str, exc: Exception) -> HostError:
-    """Why a file of wfpy's did not load, then what to do."""
+def _trace_a_load(folder: str) -> None:
+    """A line for each engine's code this process loads, in the file that
+    ``WFPY_ENGINE_TRACE`` names: which engine, and what the process is."""
+    trace = os.environ.get("WFPY_ENGINE_TRACE")
+    if trace:
+        roles = {WORKER_ARG: "worker", DOWNLOAD_ARG: "download"}
+        role = roles.get("".join(sys.argv[1:2]), "host") if __name__ == "__main__" else "wfpy"
+        said = {"engine": os.path.basename(folder), "process": role, "pid": os.getpid()}
+        with open(trace, "a", encoding="utf-8") as lines:
+            lines.write(json.dumps(said) + "\n")
+
+
+def _own_file_refused(
+    file: str, exc: Exception, whose: str = "", folder: str = "", again: str = "install wfpy again"
+) -> HostError:
+    """Why a file of wfpy's, or ``whose`` it is, did not load, then what to
+    do."""
+    whose = whose or f"wfpy's file {file}"
+    folder = folder or f"wfpy's whole folder, {_WFPY_FOLDER}, not _model_host.py alone"
     place = None
     if isinstance(exc, OSError) and exc.filename == file:
         gone = isinstance(exc, FileNotFoundError)
         said = "is not there" if gone else f"cannot be read: {exc.strerror}"
         fix = (
-            f"If this model host is shut in (a container, bwrap), let it see wfpy's whole "
-            f"folder, {_WFPY_FOLDER}, not _model_host.py alone. Otherwise, install wfpy again."
+            f"If this model host is shut in (a container, bwrap), let it see {folder}. "
+            f"Otherwise, {again}."
         )
     else:
         place = _place_in(os.path.dirname(file), exc)
         line = f"line {place['line']}: " if place and place["line"] else ""
         words = str(exc.msg) if isinstance(exc, SyntaxError) else _error_words(exc)
         said = f"does not load: {line}{_shown(words, lines=True)}"
-        fix = "Install wfpy again."
+        fix = f"{again[0].upper()}{again[1:]}."
     parts = InParts(
-        ("reason", f"wfpy's file {file} {said}."),
+        ("reason", f"{whose} {said}."),
         ("", "\n  "),
         ("fix", fix),
         case="wfpy-file", python=_this_python(),
@@ -6444,37 +6818,10 @@ class _FakeCues(FolderEngine):
 #: The folder of wfpy's own engine, beside this file, and its code: the one
 #: engine a request gives no folder of (`_folder_said`).
 DRIVER_FOLDER = os.path.join(os.path.dirname(_FAKE_FOLDER), "diffusers")
-DRIVER_FILE = os.path.join(DRIVER_FOLDER, "driver.py")
 
 
 def _engine_in(folder: str) -> FolderEngine:
-    if folder == DRIVER_FOLDER:
-        its: FolderEngine = _driver().DiffusersEngine()
-        return its
     return _FakeCues(folder) if folder == _FAKE_FOLDER else FolderEngine(folder)
-
-
-def _driver() -> Any:
-    """The driver of diffusers, loaded by its path the first time this
-    process asks for it: a model's process that runs it, and a download from
-    the hub, or a look there. Nothing else does, neither the host nor wfpy,
-    and nothing of another engine's model. It reads this file's names from ``_host``,
-    this module itself. A driver that does not load is a `HostError`
-    (`_own_file`), in a host's process the answer of its request. A file that
-    ``WFPY_DRIVER_TRACE`` names gets a line for each load: its process and
-    its pid."""
-    name = f"{__name__}.driver"
-    if name not in sys.modules:
-        module = _own_file(name, DRIVER_FILE, _host=sys.modules[__name__])
-        trace = os.environ.get("WFPY_DRIVER_TRACE")
-        if trace:
-            roles = {WORKER_ARG: "worker", DOWNLOAD_ARG: "download"}
-            role = roles.get("".join(sys.argv[1:2]), "host") if __name__ == "__main__" else "wfpy"
-            with open(trace, "a", encoding="utf-8") as lines:
-                lines.write(json.dumps({"process": role, "pid": os.getpid()}) + "\n")
-        # Of two threads that load it at once, the first to finish has it.
-        sys.modules.setdefault(name, module)
-    return sys.modules[name]
 
 
 def _cues_in(folder: str) -> Engine:

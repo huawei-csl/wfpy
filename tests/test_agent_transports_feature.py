@@ -23,14 +23,14 @@ from typing import Any
 
 import pytest
 
+import diffusers_engine
 from wfpy import File, Port, _engines, agent
 from wfpy import _generation_runtime as gen
-from wfpy import _model_host as host_program
 from wfpy._agent_cli_runtime import TRANSPORT_ALIASES, _normalize_cli_tools_mode
 from wfpy.core import AgentSpec
 from wfpy.sidecar import FEATURES, _handle_request, features
 
-driver = host_program._driver()
+driver = diffusers_engine.code
 
 FEATURE = gen.agent_transports()
 LOCAL = FEATURE["transports"]["local"]

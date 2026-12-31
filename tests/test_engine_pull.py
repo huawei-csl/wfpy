@@ -1891,9 +1891,7 @@ def test_a_run_says_where_its_listed_files_are_as_it_says_a_hubs(
         going.join(LONG)
     assert ended and ended[0]["Sound"]
     stages = [s for n, s in enumerate(_stages(events, "hum")) if s != "downloading" or not n]
-    assert stages[:7] == [
-        "start", "starting", "starting", "downloaded", "loading", "starting", "loading",
-    ]  # fmt: skip
+    assert stages[:6] == ["start", "starting", "starting", "downloaded", "loading", "loaded"]
     assert _of(events, "loading")[-1]["seconds"] < 1.0
     assert not [shown for shown in screen.lines() if "1 MB of" in shown], screen.lines()
     end = "hum: downloaded hum: 3 MB in" if does == "fetches" else "hum: checked 3 MB in"

@@ -85,8 +85,9 @@ and Claude Code a turn as well.
   is made, where each had its own name as soon as it was written: a viewer that
   watches the folder shows no file of a firing that then failed, and such a firing
   leaves neither name. An agent that ran out of memory, as its LoRAs are turned on
-  too, is told what makes its kind fit: fewer seconds of a sound, fewer frames of a video, an offload or a smaller
-  dtype where the model's table has none. A LoRA that is not here is said before its
+  too, is told what makes its kind fit: fewer seconds of a sound, fewer frames of a
+  video, an offload where the model's table has none, or a smaller dtype where its
+  dtype is `float32`. A LoRA that is not here is said before its
   model is loaded. Each generated file has its `sizeBytes` in the run's record and
   events. For whoever writes an engine or reads a record: a kind, a `dtype`, an
   `offload` or a search's `task` that the engine does not have, and a LoRA's weight
@@ -99,6 +100,18 @@ and Claude Code a turn as well.
   the run starts all the same`). wfpy reads its old notes in the Hugging Face cache
   (`wfpy-ready.*.json`) no more, and leaves them there. An engine can name the options its look reads by kind (`look_reads`),
   and keep one unfinished file by its name (`job.partials(folder, keep=NAME)`).
+- **An engine can say more of what went wrong.** Beside its message, `job.error`
+  takes `reason`, `fix`, `detail`, `command`, `page`, `packages` and `case`, each a
+  field of the run's record. wfpy makes the install command of the `packages`, for the
+  host's Python, and one of the engine's own is in `fix`, as its word. Its look can say
+  what a person calls the model and where it looked (`called`, `where`), and
+  `job.progress` which files there are, which one is being checked, and what was kept
+  from the last download. `start` is called before the model is looked for, so that a
+  library that does not import is said before a download. A library or a Python that a
+  host lacks is one sentence for every engine, with the command that installs
+  it and what only some models need (`for` in a `[[packages]]` block). And wfpy's
+  own diffusers engine is now a folder like any other: `engine.toml` and
+  `engine.py`, which asks nothing of wfpy that the guide does not name.
 - **`wfpy models search` and `inspect` say the models of any engine**, with
   `--engine NAME`. For an engine that lists its models' files they answer from its
   `engine.toml` and start nothing. Another one can answer with a `search` and an
