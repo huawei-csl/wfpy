@@ -7338,7 +7338,8 @@ def test_a_generation_reads_the_lora_file_that_its_load_found(
         with pytest.raises(ModelHostError) as err:
             host.request(drawn, timeout=60)
         where = f"the Hugging Face cache of host '{host.spec.name}' ("
-        assert err.value.code == "not-cached"
+        # The LoRA by its name: the command that fetches it is its own, not the model's.
+        assert (err.value.code, err.value.lora) == ("not-cached", "style")
         assert str(err.value).startswith("LoRA 'style' (org/style") and where in str(err.value)
         assert host.request(_load(folder, loras=[lora]), timeout=60)["loadMs"] == 0
         host.request(drawn, timeout=60)
