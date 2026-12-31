@@ -15,6 +15,7 @@ from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
+import libcst as cst
 import pytest
 
 from wfpy import _node_ports, rewrite
@@ -131,6 +132,9 @@ HELPERS = {
     "fill_with": "def fill_with(xs, *, one):\n    xs.append(one)\n",
     "fit": "def fit(holder):\n    holder.x = Take()\n",
     "kept": "@functools.lru_cache(maxsize=None)\ndef kept():\n    return Take()\n",
+    "listed": (
+        "def as_it_is(fn):\n    return fn\n\n\n@as_it_is\ndef listed():\n    return Take()\n"
+    ),
     "LISTED": "LISTED = []\n",
     "SHARED": "SHARED = None\n",
     "KEPT": "KEPT = Empty()\n",
@@ -182,6 +186,7 @@ FOLLOWED = {
         "x = Other()\n\nclass Join:\n    x, y = Take(), 1\n    connect(m.A, x.Plain)\n"
     ),
     "a function whose calls are kept": "x = kept()\n" + C,
+    "a function that a decorator gives back": "x = listed()\n" + C,
     "getattr by a second name": "x = Take()\nget = getattr\nconnect(m.A, get(x, 'Plain'))\n",
     "getattr of builtins": "x = Take()\nconnect(m.A, builtins.getattr(x, 'Plain'))\n",
     "the method that getattr calls": "x = Take()\nconnect(m.A, x.__getattr__('Plain'))\n",
@@ -222,6 +227,9 @@ SAID = {
     "a lambda that makes it": "make = lambda: Take()\nx = make()\n" + C,
     "a loop over a function's": "for x in each():\n    connect(m.A, x.Plain)\n",
     "a loop over names": ("x, y = Take(), Take()\nfor n in (x, y):\n    connect(m.A, n.Plain)\n"),
+    "a comprehension over names": (
+        "x, y = Take(), Take()\n[connect(m.A, n.Plain) for n in (x, y)]\n"
+    ),
     "a function of any number": "x = Take()\nwire_all(m, x)\n",
     "a function given a list of ends": "ends = (m, Take())\nwire(*ends)\n",
     "a function that makes it for want of one": "wire_or(m)\n",
@@ -1669,6 +1677,43 @@ def test_an_index_that_only_draws_keeps_what_it_reads_to_itself(tmp_path: Path) 
     assert drawn.binding(path, "made") == Definition(path.resolve(), "made")
     assert index.binding(path, "made") == External("wfpy", "task")
     assert drawn.binding(path, "made") == Definition(path.resolve(), "made")
+
+
+def test_a_name_an_edit_binds_to_another_is_no_connect(tmp_path: Path) -> None:
+    """What the name stands for is kept for the text it was read in alone."""
+    path = _write(tmp_path, "x = Take()\nlink(m.A, x.Plain)\n", top="link = connect\n")
+    module, text, _revision = load_module(str(path))
+    engine = RewriteEngine(str(path), module, text)
+    line = _connecting(path)
+    assert engine._unread_reader().is_connect("link", line)
+
+    for value, wfpys in (("print", False), ("connect", True)):
+        text = engine.module.code
+        engine._set_module(cst.parse_module(re.sub("link = .*", f"link = {value}", text)))
+        assert engine._unread_reader().is_connect("link", line) is wfpys
+
+
+def test_a_name_is_what_it_was_given_at_its_line(tmp_path: Path) -> None:
+    """`connect` is wfpy's at the first of these lines, and not at the last."""
+    top = "first = connect\nconnect = print\nlast = connect\n"
+    path = _write(tmp_path, "x = Take()\nfirst(m.A, x.Plain)\nlast(m.A, x.Second)\n", top=top)
+    module, text, _revision = load_module(str(path))
+    reader = RewriteEngine(str(path), module, text)._unread_reader()
+    line = _connecting(path)
+
+    assert reader.is_connect("first", line) is True
+    assert reader.is_connect("last", line + 1) is False
+
+
+@pytest.mark.xfail(strict=True, reason="deleteNode reads the connect() calls, not a helper's")
+def test_a_deleted_node_that_a_function_is_given_is_said(tmp_path: Path) -> None:
+    """The file is left with `wire(m, x)` and no `x`: the next run stops there."""
+    path = _write(tmp_path, "x = Take()\nwire(m, x)\n")
+
+    request = {"workflow": "flow", "name": "x"}
+    answer = _handle_request({"file": str(path), "op": "wfpy.deleteNode", "args": request})
+
+    assert answer.status == "error" or (answer.diagnostic or {}).get("warnings")
 
 
 def test_an_attribute_that_is_no_port_is_left_in_another_file(
