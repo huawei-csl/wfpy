@@ -40,7 +40,7 @@ BOOT = (
 TWO = """\
 import os, time
 from pathlib import Path
-from wfpy import Port, action, connect, task, workflow
+from wfpy import Port, action, connect, guard, task, workflow
 
 MARKS = Path(os.environ["MARKS"])
 
@@ -60,9 +60,8 @@ class Fails:
         Out = Port[int](direction="out")
 
     @action(consumes={}, produces={"Out": 1})
+    @guard(lambda self: not self._done)
     def go(self):
-        if self._done:
-            return None
         self._done = True
         hold("fails")
         raise RuntimeError("the failing firing")
@@ -76,9 +75,8 @@ class Holds:
         Out = Port[int](direction="out")
 
     @action(consumes={}, produces={"Out": 1})
+    @guard(lambda self: not self._done)
     def go(self):
-        if self._done:
-            return None
         self._done = True
         hold("holds")
         return 1
@@ -344,7 +342,7 @@ def test_the_stream_s_discovery_file_is_never_seen_half_written(
 TEAM = """\
 import os, time
 from pathlib import Path
-from wfpy import File, Port, action, agent, connect, task, workflow
+from wfpy import File, Port, action, agent, connect, guard, task, workflow
 
 MARKS = Path(os.environ["MARKS"])
 
@@ -369,9 +367,8 @@ class Holds:
         Out = Port[int](direction="out")
 
     @action(consumes={}, produces={"Out": 1})
+    @guard(lambda self: not self._done)
     def go(self):
-        if self._done:
-            return None
         self._done = True
         (MARKS / "holds.began").write_text("1")
         deadline = time.monotonic() + 60

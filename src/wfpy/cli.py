@@ -445,6 +445,9 @@ def cmd_run(args: argparse.Namespace) -> None:
         sys.exit(1)
     except KeyboardInterrupt as exc:
         _interrupted(args, exc, f"wfpy: interrupted while importing {args.file}; nothing ran")
+    except Exception as exc:
+        _end_if_told(exc, getattr(args, "verbose", False))
+        raise
     workflows = _find_workflows(module)
 
     if not workflows:
@@ -516,27 +519,33 @@ def cmd_run(args: argparse.Namespace) -> None:
     except KeyboardInterrupt as exc:
         _interrupted(args, exc, "wfpy: interrupted before the run started; nothing ran")
     except Exception as exc:
-        from wfpy._model_host_client import ModelHostError
-        from wfpy._validation_runtime import told_to_the_person
-
-        # wfpy's message to the person (a refusal of the command, a setting,
-        # a model's answer): that message, and no traceback but with
-        # --verbose. Any other error (a fault of a task, of wfpy) keeps its
-        # traceback.
-        said = told_to_the_person(exc)
-        if said is None:
-            raise
-        # What the run printed on stdout, a line not ended included, comes
-        # before the error, in a log of both.
-        flush_stdout()
-        if args.verbose:
-            traceback.print_exception(type(exc), exc, exc.__traceback__, file=sys.stderr)
-            # A mistake for whoever writes the engine, not for the person.
-            its_code = exc.code_said() if isinstance(exc, ModelHostError) else ""
-            said += f" {its_code}" if its_code else ""
-        print(f"Error: {said}", file=sys.stderr, flush=True)
-        sys.exit(1)
+        _end_if_told(exc, args.verbose)
+        raise
     _print_outputs(outputs, process.viewer_files)
+
+
+def _end_if_told(exc: Exception, verbose: bool) -> None:
+    """End the command by ``Error: <message>`` and exit 1 where *exc* is
+    wfpy's message to the person (a refusal of the command, a setting, a
+    model's answer, a node that breaks a rule), with no traceback but under
+    ``--verbose``. Any other error (a fault of a task, of wfpy) is the
+    caller's to raise, and keeps its traceback."""
+    from wfpy._model_host_client import ModelHostError
+    from wfpy._validation_runtime import told_to_the_person
+
+    said = told_to_the_person(exc)
+    if said is None:
+        return
+    # What the run printed on stdout, a line not ended included, comes
+    # before the error, in a log of both.
+    flush_stdout()
+    if verbose:
+        traceback.print_exception(type(exc), exc, exc.__traceback__, file=sys.stderr)
+        # A mistake for whoever writes the engine, not for the person.
+        its_code = exc.code_said() if isinstance(exc, ModelHostError) else ""
+        said += f" {its_code}" if its_code else ""
+    print(f"Error: {said}", file=sys.stderr, flush=True)
+    sys.exit(1)
 
 
 def _print_outputs(outputs: dict[str, Any], viewer_files: ViewerFiles | None) -> None:
@@ -2407,16 +2416,14 @@ def cmd_templates(args: argparse.Namespace) -> None:
 
 
 def cmd_plan(args: argparse.Namespace) -> None:
-    """Execute the 'plan' sub-command — export plan JSON. A workflow refused
-    for its wiring is one ``Error:`` line and exit 1, as ``wfpy run`` says
-    it, where it is not drawn with the error on it (``--best-effort``)."""
-    from wfpy.graph import ConnectionRefused, TwoSources
-
+    """Execute the 'plan' sub-command — export plan JSON. A workflow wfpy
+    refuses is one ``Error:`` line and exit 1, as ``wfpy run`` says it, where
+    it is not drawn with the error on it (``--best-effort``)."""
     try:
         _plan(args)
-    except (ConnectionRefused, TwoSources) as exc:
-        print(f"Error: {exc}", file=sys.stderr)
-        sys.exit(1)
+    except Exception as exc:
+        _end_if_told(exc, getattr(args, "verbose", False))
+        raise
 
 
 def _plan(args: argparse.Namespace) -> None:

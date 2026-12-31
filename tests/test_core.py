@@ -77,8 +77,8 @@ class TestTaskDecorator:
             class Ports:
                 In = Port[int]()
 
-            def action(self, x: int) -> int:
-                return x
+            def action(self, x: int) -> None:
+                return None
 
         try:
             NeedsParam()
@@ -95,8 +95,8 @@ class TestTaskDecorator:
             class Ports:
                 In = Port[int]()
 
-            def action(self, x: int) -> int:
-                return x * self.factor
+            def action(self, x: int) -> None:
+                return None
 
         try:
             NeedsParam(factor=2, typo=3)
@@ -166,6 +166,7 @@ class TestMultiAction:
                 Out = Port[int]()
 
             @action(consumes={}, produces={"Out": 1})
+            @guard(lambda self: True)
             def emit(self) -> int:
                 return 1
 
@@ -188,7 +189,9 @@ class TestMultiAction:
         meta: TaskMeta = ImplicitInferred._wfpy_meta
         assert len(meta.actions) == 1
         assert meta.actions[0].consumes is None
-        assert meta.actions[0].produces is None
+        # What it sends is read from its return type, as a method named
+        # `action` is read.
+        assert meta.actions[0].produces == {"Out": 1}
 
     def test_subclass_inherits_and_overrides_actions_in_mro_order(self):
 

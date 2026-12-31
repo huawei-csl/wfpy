@@ -131,7 +131,7 @@ def _in_a_terminal(
 TOOL_FLOW = """\
 import json
 
-from wfpy import Port, action, connect, task, tool, workflow
+from wfpy import Port, action, connect, guard, task, tool, workflow
 
 CMD = {cmd!r}
 
@@ -148,9 +148,8 @@ class Step:
         Out = Port[str](direction="out")
 
     @action(consumes={{}}, produces={{"Out": 1}})
+    @guard(lambda self: not self._done)
     def go(self):
-        if self._done:
-            return None
         self._done = True
         done = run_it()
         return json.dumps([done.returncode, done.stdout, done.stderr])
@@ -355,7 +354,7 @@ def test_a_tool_node_ended_by_sigint_was_stopped_only_by_a_ctrl_c_wfpy_had(
 FACTS_TOOL = """\
 import sys
 
-from wfpy import Port, action, connect, task, tool, workflow
+from wfpy import Port, action, connect, guard, task, tool, workflow
 
 
 @tool(cmd=sys.executable, args=[{facts!r}], inherit_stdio={inherit}, timeout=30)
@@ -370,9 +369,8 @@ class Step:
         Out = Port[int](direction="out")
 
     @action(consumes={{}}, produces={{"Out": 1}})
+    @guard(lambda self: not self._done)
     def go(self):
-        if self._done:
-            return None
         self._done = True
         return look().returncode
 

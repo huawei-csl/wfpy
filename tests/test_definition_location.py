@@ -34,7 +34,7 @@ class Source:  # class Source
         Out = Port[int](direction="out")
 
     def action(self) -> int:
-        return 1
+        raise NotImplementedError  # planned, never run
 
 
 @task

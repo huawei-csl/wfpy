@@ -10,7 +10,20 @@ from typing import Any
 
 import pytest
 
-from wfpy import File, Port, Resource, action, agent, config, connect, run, task, viewer, workflow
+from wfpy import (
+    File,
+    Port,
+    Resource,
+    action,
+    agent,
+    config,
+    connect,
+    guard,
+    run,
+    task,
+    viewer,
+    workflow,
+)
 from wfpy.cli import cmd_plan
 from wfpy.graph import export_graph_json
 from wfpy.runner import _build_workflow_graph, build_plan
@@ -390,9 +403,8 @@ def test_sibling_workflow_outputs_keep_their_own_files(tmp_path: Path) -> None:
         class Ports:
             Out = Port[int]()
 
-        def action(self) -> int | None:
-            if self._done:
-                return None
+        @guard(lambda self: not self._done)
+        def action(self) -> int:
             self._done = True
             return 1
 
@@ -463,7 +475,7 @@ def test_a_workflow_without_inputs_fires_once(tmp_path: Path) -> None:
     (tmp_path / "closed_wf.py").write_text(
         textwrap.dedent(
             """
-            from wfpy import Port, action, connect, task, workflow
+            from wfpy import Port, action, connect, guard, task, workflow
 
 
             @task
@@ -473,9 +485,8 @@ def test_a_workflow_without_inputs_fires_once(tmp_path: Path) -> None:
                 class Ports:
                     Out = Port[int]()
 
-                def action(self) -> int | None:
-                    if self._done:
-                        return None
+                @guard(lambda self: not self._done)
+                def action(self) -> int:
                     self._done = True
                     return 7
 
@@ -530,9 +541,8 @@ def test_folder_output_is_handed_on(tmp_path: Path) -> None:
         class Ports:
             Out = Port[Resource(kind="folder")](direction="out")
 
-        def action(self) -> str | None:
-            if self._done:
-                return None
+        @guard(lambda self: not self._done)
+        def action(self) -> str:
             self._done = True
             hdl.mkdir()
             (hdl / "top.vhd").write_text("--")

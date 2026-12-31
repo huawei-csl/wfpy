@@ -224,11 +224,11 @@ reasons (a slower candidate, and one that failed to build) give each its own bud
 bound the total deliberately (`rounds × repairs`).
 
 A node with **no input port at all** is a cycle too: nothing has to arrive for it to fire,
-so nothing stops it. A `@task` action with `consumes={}` and no guard fires until the
-process is killed. Give it a latch, as `@source` does for you: a `Schedule` with one
-transition out of its initial state fires the action once. An `@agent` with no input port
-has the latch built in: it fires once, or as many times as `fireable_without_input` in its
-decorator says (see `wfpy-agent-nodes`).
+so nothing stops it. A `@task` action with `consumes={}` and no guard would fire for ever,
+and is refused before the run. Give it a guard that stops it, or a latch, as `@source` does
+for you: a `Schedule` with one transition out of its initial state fires the action once. An
+`@agent` with no input port has the latch built in: it fires once, or as many times as
+`fireable_without_input` in its decorator says (see `wfpy-agent-nodes`).
 
 Make every exit route to a node that **writes something**. A loop whose exit leads nowhere
 reaches quiescence with no report, which looks exactly like a hang.

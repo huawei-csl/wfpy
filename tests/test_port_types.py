@@ -11,6 +11,7 @@ import decimal
 import enum
 import fractions
 import inspect
+import io
 import numbers
 import pathlib
 import sys
@@ -219,6 +220,10 @@ READ: dict[str, tuple[Any, Any, str]] = {
     # What is not known is said so, by itself.
     "a protocol": (Speaks, UNREAD, "Speaks"),
     "a list of a protocol": (list[Speaks], (CONTAINER, list, UNREAD), "list[Speaks]"),
+    "an open file of typing's": (typing.TextIO, UNREAD, "TextIO"),
+    "typing's IO of a text": (typing.IO[str], UNREAD, "IO"),
+    "an open file of typing's, as text": ("BinaryIO", UNREAD, "BinaryIO"),
+    "typing's protocol of a number": (typing.SupportsInt, UNREAD, "SupportsInt"),
     "two types given for one": ((str, int), UNREAD, "(<class 'str'>, <class 'int'>)"),
     "a number": (3, UNREAD, "3"),
     "a bare Union": (Union, UNREAD, "Union"),
@@ -542,6 +547,11 @@ TAKES: dict[str, tuple[Any, list[Any], list[Any]]] = {
     "no type": (None, [None, 1, "a", []], []),
     "object": (object, [None, 1, "a", []], []),
     "a protocol": (Speaks, [None, 1, "a"], []),
+    # No open file is an instance of these classes of typing's.
+    "TextIO": (typing.TextIO, [io.StringIO(), io.TextIOWrapper(io.BytesIO())], []),
+    "IO[str]": (typing.IO[str], [io.StringIO()], []),
+    "BinaryIO": (typing.BinaryIO, [io.BytesIO()], []),
+    "SupportsInt": (typing.SupportsInt, [1, 0.5], []),
     "int": (int, [0, -3, Level.LOW], [True, False, 1.0, "1", None, [1], decimal.Decimal(1)]),
     "float": (
         float,
