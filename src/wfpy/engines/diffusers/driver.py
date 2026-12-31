@@ -38,6 +38,7 @@ Engine = _host.Engine
 FolderEngine = _host.FolderEngine
 _lora_asked = _host._lora_asked
 no_network_said = _host.no_network_said
+_error_words = _host._error_words
 _first_line = _host._first_line
 _found = _host._found
 Host = _host.Host
@@ -3514,7 +3515,14 @@ def look(request: dict[str, Any], job: Any) -> dict[str, Any]:
         return _look_on_the_hub(asked, request, job)
     cache = hub_cache_of(os.environ)
     if request["what"] == "lora":
-        file, lacks = _lora_file(asked)
+        try:
+            file, lacks = _lora_file(asked)
+        except HostError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - said: a folder that may not be read
+            traceback.print_exc()
+            # A loaded model has no part in it, and is used on.
+            raise job._engine._fault(_error_words(exc), exc, untrusted=False) from None
         if file is None:
             repo = _repo_folder(cache, asked["model"])
             if not lacks and not os.path.isdir(repo):

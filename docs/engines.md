@@ -550,7 +550,8 @@ run is then refused before it starts, with your words.
   It asks you again before the next one.
 - For a LoRA, `request["what"]` is `"lora"`, and `name`, `model`, `revision` and
   `weight_name` are the LoRA's. Return its `file` in place of a folder: `load` and
-  `generate` find it in their `loras`. For a model `what` is `"model"`.
+  `generate` find it in their `loras`. For a model `what` is `"model"`. wfpy may
+  ask it of a LoRA while the model generates for another agent.
 
 ### An engine that downloads its files
 

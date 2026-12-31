@@ -1699,16 +1699,19 @@ def test_a_lora_of_a_loaded_model_is_looked_for_as_it_is_first_asked(
     paint: Paint, capsys: pytest.CaptureFixture[str]
 ) -> None:
     """Agents of one model, the first with no LoRA, the next with one, the
-    last with that one and another: each is looked for, and fetched, once,
-    before the first generation that names it."""
+    third with that one and another: each is looked for, and fetched, once,
+    before the first generation that names it. The last one's is here."""
     _with_a_lora(paint)
     file = paint.folder / ".wfpy" / "connectors.toml"
-    file.write_text(file.read_text() + '[loras.pen]\nmodel = "org/pen"\n')
+    tables = '[loras.pen]\nmodel = "org/pen"\n[loras.nib]\nmodel = "org/nib"\n'
+    file.write_text(file.read_text() + tables)
+    (paint.home / "nib").write_bytes(b"n")
     ink, pen = {"loras": {"ink": 0.5}}, {"loras": {"ink": 0.5, "pen": 0.5}}
-    paint.project.agents(oil=[{}, ink, pen])
+    paint.project.agents(oil=[{}, ink, pen, {"loras": {"nib": 0.5}}])
     fetched = []
+    agents = {"oil": [], "oil2": ["ink"], "oil3": ["ink", "pen"], "oil4": ["nib"]}
     with _kept_hosts():
-        for agent, loras in (("oil", []), ("oil2", ["ink"]), ("oil3", ["ink", "pen"])):
+        for agent, loras in agents.items():
             assert paint.project.run(agent, allow_missing_models=True, allow_model_download=True)
             asked = paint.asked()
             assert ("load" in [x["function"] for x in asked]) == (agent == "oil")
@@ -1717,7 +1720,9 @@ def test_a_lora_of_a_loaded_model_is_looked_for_as_it_is_first_asked(
             fetched.append([x["name"] for x in asked if x["function"] == "fetch"])
             if agent == "oil3":  # the first is known by its file, and no one asks again
                 assert {x["name"] for x in asked if x["function"] == "look"} == {"pen"}
-    assert fetched == [[], ["ink"], ["pen"]]
+            if agent == "oil4":
+                assert [x["name"] for x in asked if x["function"] == "look"] == ["nib"]
+    assert fetched == [[], ["ink"], ["pen"], []]
 
 
 @pytest.mark.parametrize("beside", [False, True], ids=["alone", "beside-a-generation"])
