@@ -3590,7 +3590,7 @@ def test_a_kept_part_that_is_not_the_file_is_fetched_again_once(tmp_path: Path) 
     download, calls, tally, folder = _continuing(tmp_path, data)
     blob, tag = _blob_of(folder, data)
     partial = Path(str(blob) + driver.PARTIAL_SUFFIX)
-    partial.write_bytes(data[:100_000][:-1] + b"\0")
+    partial.write_bytes(data[:99_999] + bytes([data[99_999] ^ 1]))
     args = dict(
         incomplete_path=Path(str(blob) + ".incomplete"), destination_path=blob,
         url_to_download="u", headers={}, expected_size=len(data), filename="a.safetensors",
