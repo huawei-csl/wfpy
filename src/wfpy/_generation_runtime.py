@@ -3124,24 +3124,24 @@ def _ended_empty(ended: dict[str, Any], name: str) -> str:
 
 
 def _load_details(loaded: dict[str, Any]) -> str:
-    """What a load reply says of the model beyond its time: its pipeline,
-    device and packages, from the diffusers engine."""
+    """What a load reply says of the model beyond its time: its pipeline, its
+    dtype and device, and the first two of the packages its engine names."""
     details = []
+    loaded = {**(loaded.get("record") or {}), **loaded}
     if loaded.get("pipeline"):
         details.append(str(loaded["pipeline"]))
     if loaded.get("device"):
-        offload = loaded.get("offload")
-        parts = loaded.get("dtypeParts") or {}
-        dtypes = str(loaded.get("dtype")) + "".join(
-            f", {part} at {dtype}" for part, dtype in sorted(parts.items())
-        )
-        placed = f"{dtypes} on {loaded['device']}"
+        offload, parts = loaded.get("offload"), loaded.get("dtypeParts")
+        dtypes = str(loaded.get("dtype") or "")
+        if isinstance(parts, dict):
+            dtypes += "".join(f", {part} at {dtype}" for part, dtype in sorted(parts.items()))
+        placed = f"{dtypes} on {loaded['device']}".strip()
         details.append(placed + (f", offload {offload}" if offload not in (None, "none") else ""))
     if loaded.get("weightsMb"):
         details.append(f"{int(loaded['weightsMb']):,} MB of weights")
-    packages = loaded.get("packages") or {}
+    packages = list((loaded.get("packages") or {}).items())[:2]
     if packages:
-        details.append(", ".join(f"{k} {v}" for k, v in packages.items()))
+        details.append(", ".join(f"{k} {v}" for k, v in packages))
     return f" ({'; '.join(details)})" if details else ""
 
 

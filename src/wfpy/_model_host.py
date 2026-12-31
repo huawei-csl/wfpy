@@ -4564,6 +4564,8 @@ class _EngineModel:
         self, value: Any, label: str, host: Any, device: str, call_mb: int | None
     ) -> None:
         self.value, self.label, self.host, self.device = value, label, host, device
+        #: The model of its table, with its revision, as a file says it.
+        self.of = label
         self.device_weights_mb = 0
         self.call_mb = call_mb
         #: ``weights_mb`` said 0: its weights are kept off the device, and a
@@ -4698,9 +4700,17 @@ class _EngineJob:
             raise Cancelled()
 
     def error(
-        self, code: str, message: str, *, untrusted: bool = False, lora: str | None = None
-    ) -> HostError:
+        self, code: str, message: str, *, untrusted: bool = False, lora: str | None = None,
+        cause: BaseException | None = None,
+    ) -> HostError:  # fmt: skip
         said = "" if message is None else _text_of(message)
+        torch = self._engine._torch
+        if torch is not None and isinstance(cause, _oom_types(torch)):
+            name = str(self._asked.get("name") or "")
+            said = _oom_message(
+                self._host, self.device, said, name, cause, self._model,
+                advice=self._engine._advice(name, self),
+            )  # fmt: skip
         return HostError(str(code), said, untrusted=untrusted, lora=lora)
 
     def option(self, name: str) -> Any:
@@ -4885,7 +4895,7 @@ class _EngineJob:
         try:
             made = _write_sound(
                 sound, int(rate), output, self._asked["_message"], self._asked["options"],
-                str(getattr(self._model, "label", "")), self.steps_asked(),
+                str(getattr(self._model, "of", "")), self.steps_asked(),
                 self._cancel.cancelled.is_set,
             )  # fmt: skip
         except OSError as exc:
@@ -5343,15 +5353,15 @@ class FolderEngine(Engine):
         asked["folder"] = found["folder"] or asked["folder"]
 
     def _found(
-        self, asked: dict[str, Any], door: _EngineJob, job: Job, may_fetch: bool,
+        self, asked: dict[str, Any], door: _EngineJob, job: Job | None, may_fetch: bool,
         what: str = "model",
     ) -> dict[str, Any]:  # fmt: skip
         """What the look of a load says of the model or of a LoRA, fetched
-        first where it is not here and may be; what refuses the load is
-        raised, before a byte is fetched for it."""
+        first where it is not here and may be, for the load's ``job``; what
+        refuses the load is raised, before a byte is fetched for it."""
         lora = asked["name"] if what == "lora" else None
         found = self._refused(self._looked(asked, door, what), lora)
-        if found["why"] and may_fetch and self._fetches(asked):
+        if found["why"] and job is not None and may_fetch and self._fetches(asked):
             try:
                 self._fetch(asked, job, what, found)
             except HostError as exc:
@@ -5362,7 +5372,7 @@ class FolderEngine(Engine):
                 said = self._not_fetched(asked, what, found["why"])
                 raise HostError("download-failed", said, lora=lora, looked=True)
         if found["why"]:
-            said = self._not_cached(asked, what, found["why"], job.host)
+            said = self._not_cached(asked, what, found["why"], door._host)
             raise HostError("not-cached", said, lora=lora, looked=True)
         return found
 
@@ -5573,13 +5583,19 @@ class FolderEngine(Engine):
         if figure is None and self._torch is not None:
             figure = (_process_memory(self._torch, door.device) or (0, 0))[1] // _MIB
         model.device_weights_mb = int(figure or 0)
+        revision = asked["table"].get("revision")
+        model.of = _model_label({"model": asked["model"], "revision": revision})
+        taken = model.device_weights_mb or door.facts.get("weightsMb")
         notes = door.notes + door.notes_once + door._left_out_said()
         links = _links_in(asked["folder"])
+        packages = _versions_of(self.about.get("packages") or [])
         model.described = {
             **({"linksIn": links} if links else {}),
-            **({"weightsMb": model.device_weights_mb} if model.device_weights_mb else {}),
+            # Of a model kept off the device, what its engine says they are.
+            **({"weightsMb": taken} if taken else {}),
             **({"device": door.device} if door.device else {}),
             **{k: _shown(door.facts[k]) for k in ("pipeline", "dtype") if door.facts.get(k)},
+            **({"packages": packages} if packages else {}),
             **({"notes": notes} if notes else {}),
             **({"record": door.facts} if door.facts else {}),
         }
@@ -5789,12 +5805,19 @@ class FolderEngine(Engine):
     def fetch_loras(self, request: dict[str, Any], job: Job) -> None:
         """The file of each LoRA of a load's, found by the engine's look, and
         fetched first where it is not here and may be."""
+        self._find_loras(request, job.host, job.cancel, job)
+
+    def _find_loras(
+        self, request: dict[str, Any], host: Host, cancel: Request, job: Job | None = None
+    ) -> None:
+        """Those with no file yet, or whose file is gone since. A generation,
+        which has no ``job``, downloads nothing."""
         if not self._answers("look"):
             return
         for lora in request.get("loras") or []:
             if self._lora_here(lora):
                 continue
-            asked, door = self._asked_of_a_lora(request, lora, job.host, job.cancel)
+            asked, door = self._asked_of_a_lora(request, lora, host, cancel)
             found = self._found(asked, door, job, bool(lora.get("download")), "lora")
             self._loras[_lora_key(lora)] = found["file"] or ""
 
@@ -5828,6 +5851,7 @@ class FolderEngine(Engine):
             }
             for o in request.get("outputs") or []
         ]
+        self._find_loras(request, model.host, cancel)
         said = request.get("parameters") or {}
         asked = {
             "name": str(request.get("name") or model.label),
@@ -5913,6 +5937,16 @@ class FolderEngine(Engine):
             request = Request(_this_request(model.host), "release")
             job = _EngineJob(self, model.host, request, {}, None, model)
             self._call("release", value, job)
+
+
+def _versions_of(packages: list[dict[str, Any]]) -> dict[str, str]:
+    """The version of each of an engine's packages that a load imported."""
+    said = {}
+    for name in (str(package.get("module")) for package in packages):
+        version = getattr(sys.modules.get(name), "__version__", None)
+        if version is not None:
+            said[name] = _start_of(_shown(version), 100)
+    return said
 
 
 def _this_request(host: Any) -> Any:

@@ -201,7 +201,7 @@ does not take. So list what your code reads, and no more.
 | `[options]` | the options of wfpy it reads, of those below, each with the `min`, `max`, `values`, `default` and `note` of your model |
 | `[extra]` | options of your own, each with a `type` (`int`, `number`, `str`, `bool` or `table`). An agent writes them in `options["extra"]` |
 | `[table]` | what a `[models.*]` table may set: wfpy's `dtype`, or keys of your own, each with a `type` |
-| `[[packages]]` | `module`, what a program imports, with `pip`, what to install, or `say`, how to get it. One block for each |
+| `[[packages]]` | `module`, what a program imports, with `pip`, what to install, or `say`, how to get it. One block for each. The run's record says the version of each, and its line of a load that of the first two |
 | `[models.NAME]`, `[files."NAME"]` | the models you know and their files |
 
 The files `wfpy engines new` writes show each of these. Those you do not need
@@ -283,7 +283,7 @@ other file: one that you write beside them stays in the person's folder.
 | `job.write_sound(output, samples, rate)` | writes the sound, in the kind of file its `ext` says. It refuses silence |
 | `job.wrote(output, **facts)` | for a file you wrote yourself, what it is: `width`, `height`, `frames` and `fps` of a video, the first two of a picture, `seconds`, `sampleRate` and `channels` of a sound. The run says them. A number of numpy's or PyTorch's will do. After `write_sound`, or said again, it adds: `ms`, how long that output took |
 | `job.note(text, once=False)` | a line in the run's log, below the agent |
-| `job.record(**facts)` | facts for the run's record, as `dtype`, or the `steps` of one output |
+| `job.record(**facts)` | facts for the run's record, as `dtype`, or the `steps` of one output. In `load`, `weightsMb` says what a model that you keep off the card takes of the computer's memory |
 | `job.torch_device(torch)` | the device to use, and from then on wfpy measures PyTorch's memory |
 | `job.holds(weights_mb=, call_mb=)` | what the model takes, for an engine without PyTorch |
 | `job.room(mb, what, advice="")` | asks for room in the middle of a generation |

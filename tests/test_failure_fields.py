@@ -242,10 +242,10 @@ def test_the_cause_of_a_stop_is_the_firing_that_failed_with_its_fields(
 
 
 def _peft(folder: Path) -> Any:
-    engine = driver.DiffusersEngine()
     pipe = SimpleNamespace(load_lora_weights=lambda *_: None)
-    model: Any = SimpleNamespace(adapters={}, host=HOST)
-    engine._attach(model, pipe, {"name": "ink", "model": "org/ink"}, str(folder / "ink"))
+    lora = {"name": "ink", "model": "org/ink", "file": str(folder / "ink")}
+    job: Any = SimpleNamespace(host={"name": HOST.name})
+    driver._load_lora(SimpleNamespace(adapters={}), pipe, lora, "wfpy_ink", "m", job)
 
 
 def _gated(token: str | None, **request: Any) -> Callable[[Path], Any]:
