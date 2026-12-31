@@ -660,6 +660,19 @@ for _case, _layout, _leave in (
         p.run(flow, allow_missing_models=True)
 
 
+for _case, _table, _env in (
+    ("offload-on-the-cpu", 'offload = "model"\n', {"host": 'device = "cpu"'}),
+    ("with-no-cuda", "", {"host": 'device = "cuda"', "WFPY_STUB_CUDA": 0}),
+):
+
+    @request(f"model-of-the-hub-{_case}")
+    def _hub_model_refused(p: Place, table: str = _table, env: Any = _env) -> None:
+        """One that its host cannot run, and that the run may download."""
+        p.t._publish(p.work, "org/m")
+        p.project(f'[models.m]\nmodel = "org/m"\nvariant = "fp16"\n{table}', download=True, **env)
+        p.run(p.t._flow(p.t._illustrator(options=SMALL)))
+
+
 @request("model-in-a-folder-that-is-none")
 def _no_folder(p: Place) -> None:
     empty = p.work / "models" / "empty"

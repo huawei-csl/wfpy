@@ -510,10 +510,12 @@ class DiffusersEngine(FolderEngine):
         download: Callable[[dict[str, Any]], None], job: Job,
     ) -> None:  # fmt: skip
         """The library first, so that its start is not the time of a load: the
-        look of one asks it what the standard library cannot say."""
+        look of one asks it what the standard library cannot say. And what this
+        host cannot do, so that no byte is fetched for a model it cannot run."""
         if not self._started:
             job.send("starting")
             self._start_once(door)
+        self._call("device_and_offload", asked, door)
         super()._find(asked, door, may_fetch, download, job)
 
     def _refused(self, found: dict[str, Any], lora: str | None) -> dict[str, Any]:
@@ -3348,6 +3350,30 @@ def start(job: Any) -> None:
     job._engine._modules(job._host)
 
 
+def device_and_offload(request: dict[str, Any], job: Any) -> tuple[str, str]:
+    """Where a load puts its model. What this host cannot do, whatever is in
+    the model's files, is refused here: its device, an offload, a dtype. A load
+    asks it before its look, after which the model may be downloaded."""
+    torch, _ = job._engine._modules(job._host)
+    table, kind = request["table"], request["kind"]
+    if kind not in KIND_EXTS:
+        raise HostError("bad-request", f"kind {kind!r} is none of {', '.join(KIND_EXTS)}")
+    device = job.torch_device(torch)
+    offload = str(table.get("offload") or "none")
+    if offload not in _OFFLOADS:
+        raise HostError("bad-request", f"offload {offload!r} is none of {', '.join(_OFFLOADS)}")
+    if offload != "none" and not device.startswith("cuda"):
+        label = _model_label(_in_a_loads_words({**request, "what": "model"}))
+        raise HostError(
+            "bad-options",
+            f"{label}: offload = {offload!r} needs a CUDA GPU, and host '{job._host.name}' runs "
+            f'on {device}. Set offload = "none" in [models.{request["name"]}], or name a CUDA '
+            "host for it",
+        )
+    _dtypes(table, device)
+    return device, offload
+
+
 def weights_mb(request: dict[str, Any], job: Any) -> float:
     """The weights a load puts on the device, read from the headers of the
     model's files at the dtype it loads at; 0 with an offload, which keeps
@@ -3355,23 +3381,10 @@ def weights_mb(request: dict[str, Any], job: Any) -> float:
     or this host cannot do for the agents is refused, by the look's own
     function (`refused_before_load`) in a load's words."""
     engine, host = job._engine, job._host
-    torch, diffusers = engine._modules(host)
-    device = job.torch_device(torch)
+    device, offload = device_and_offload(request, job)
+    _, diffusers = engine._modules(host)
     asked = _in_a_loads_words({**request, "what": "model"})
     kind, label = request["kind"], _model_label(asked)
-    if kind not in KIND_EXTS:
-        raise HostError("bad-request", f"kind {kind!r} is none of {', '.join(KIND_EXTS)}")
-    offload = str(request["table"].get("offload") or "none")
-    if offload not in _OFFLOADS:
-        raise HostError("bad-request", f"offload {offload!r} is none of {', '.join(_OFFLOADS)}")
-    if offload != "none" and not device.startswith("cuda"):
-        raise HostError(
-            "bad-options",
-            f"{label}: offload = {offload!r} needs a CUDA GPU, and host '{host.name}' runs "
-            f'on {device}. Set offload = "none" in [models.{request["name"]}], or name a CUDA '
-            "host for it",
-        )
-    _dtypes(request["table"], device)
     folder = request["folder"]
     if folder is None:
         # The run's estimate, which asks no look.
