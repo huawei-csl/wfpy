@@ -1171,6 +1171,92 @@ and Claude Code a turn as well.
     its limits.
 
 ### Changed
+- **A node that breaks a rule of the model stops the run.** Each of these ran
+  with a wrong result, and with one line, one warning or no word; each is now an
+  error that says what is wrong, the line, and what to write. `wfpy run` prints
+  it as `Error: ...` with exit 1, and `run()` raises it, a `TypeError`. The run's
+  record and the firing's `agent.message.end` have the place whole in
+  `location` (`file`, `line`). What the class alone tells is refused before
+  anything runs, and the sidecar's graph and `wfpy plan --best-effort` say the
+  same words on the node as an error (codes `node_rule` and `action_key`), or as
+  a warning where a run may not make the node. A firing that fails gives its
+  tokens back and sends nothing, and a resume fires it again. What it wrote in
+  the fields of its node before it failed stays, as when an action raises. A
+  run of an earlier wfpy that left a port without a value can be resumed, and
+  the resume says which node and port: the value is not there, and
+  `--at-step=0` runs the whole again.
+  - An action sends a value on every port of its `produces`, at every firing. A
+    dict without one of the ports, or a tuple of another length, fails the
+    firing: the node waiting for that value waited for ever. For a source that has
+    no more to send, give the action a guard (`@guard(lambda self: self.sent <
+    self.n)`), or use `@source`. For an outcome with two exits, write an action
+    for each, with a guard, as `examples/12_repair_loop.py` and
+    `17_writer_critic.py` now do. So must a node of a loop whose one action has
+    the ports of a round and the last one in its `produces`, and returns the one
+    or the other: where only its own work says which, let that action keep the
+    outcome in a field and send nothing, and send it from two more.
+  - `None` is a value, and never says that nothing is sent. An action that returns
+    `None` for a port sends a token whose value is `None`, which fires the node
+    that waits for it, where the port's type takes one (`Port[str | None]`,
+    `Port[object]`, `Port[Any]`). It sent nothing. A port of any other type
+    refuses `None`, and the error says what to declare if `None` is meant. An
+    action that comes to its end returned `None` too, so one whose code returns
+    nothing at all, for a port that takes no `None`, is refused before the run. A
+    source that ended by returning `None` does not end by it now, and on a port
+    that takes `None` sends one at every firing: give it a guard that turns
+    `False` after its last value (`@guard(lambda self: self.sent < self.n)`). One
+    `None` returned for several ports goes to each, as any one value does. On a
+    workflow's output of files a `None` stays `None` in the run's outputs, where
+    a file named `None` was looked for.
+  - An action that reads no port has a guard, or a schedule that leaves the state
+    it fires in. With neither it would fire for ever, and is refused before the
+    run. One that sets a field and returns nothing fired once if its class had an
+    output port, and for ever if it had none. A source that is to go on until
+    Ctrl-C needs a guard now, `@guard(lambda self: True)`. So does one that ends
+    by what it calls, `next(self.items)` or a helper that raises: only a `raise`,
+    an `assert` or an `exit` in the action's own code is seen.
+  - An action returns no value that it has no port for: one with no `produces=`
+    that returns a value, a method named `action` with no return type, a dict with
+    a key that is none of the ports it sends on. With no `produces=` the value went
+    out on every output port.
+  - A value is of the type its port declares: text on a `Port[int]`, or 42 on a
+    `Port[File]`, fails the firing. An `int` may go on a `Port[float]`, and a
+    `bool` is no number. The items of a list are not looked at. A type wfpy
+    cannot read is not checked, nor one in quotes (`Port["str"]`) in a class made
+    inside a function, which may bind the name itself, nor a Python value given
+    to `run(inputs=...)`.
+  - An agent's reply is held to the types too. The model is told what did not
+    fit and asked again, twice at most, as for a reply that does not parse, and
+    then the firing fails; a wrong value in `mock_outputs` fails it at once. The
+    prompt now tells the model the type of a port that takes no text (`Score
+    (type: int)`), and a reply is read by it: `42` and `"42"` are a number, a
+    list in a code fence is a list, and an object given for a `File(ext=".json")`
+    is the file, one like `{"a": 1}` too.
+  - An agent's output port of a class of your own (`Port[Article]`) is refused
+    before the run, since no reply can be one: declare `dict`, and build the
+    `Article` in a task.
+  - A guard answers `True` or `False`. Any other answer (`None`, a list, a text)
+    fails the run; it was read as Python's `if` reads it.
+  - A guard that raises fails the run with that error and its traceback. It
+    counted as false, so a mistake in a guard gave a run that ended with nothing.
+  - A guard changes nothing: one that gives a field of its node another value
+    fails the run. A change inside a list or a dict is not caught.
+  - An action writes no parameter (`self.k = 3`): a parameter keeps the value the
+    node is made with. One written from the workflow's body is not caught.
+  - `consumes` and `produces` name ports of the node's class, on their own side.
+    A key that names none was a warning.
+  - A count in `consumes` is a whole number from 1, and one in `produces` is 1.
+  - A schedule's `initial` is a state that a transition starts from.
+  - A `@viewer` has no output port.
+  - A `@task` with ports has an action. The sidecar's `createTaskType` writes one
+    that hands on what it is given.
+  - Three things are as they were: a `@tool`'s output port is given the path of
+    the file the command wrote, whatever its type says (`Port[int]`); a key of
+    `mock_outputs` that names no port is not refused on an agent with one output
+    port; and an agent leaves an output port without a value by a `null` for it.
+  - The `out` of a `loop` still sends `None` at the loop's end. A node that hands
+    it on sends it, on a port that takes `None`, and fails on one that does not. It
+    sent nothing.
 - **A value that cannot be copied stops the run where it is sent on a port**: a
   generator, an open file, a lock, a socket, a database connection, or an
   object that holds one. Each node has its own copy of a token now (see Fixed),
@@ -1406,10 +1492,6 @@ and Claude Code a turn as well.
 - The sidecar's drawing of a large workflow is much faster: it read the workflow
   again for each connection. A chain of 50 nodes took 10.7 s of processor time
   and takes 0.5 s.
-- An action with one output port that returns a dict with no key of that
-  port prints one line the first time each action of a node does it in a
-  run, naming the node (by its path in a sub-workflow), the action, the
-  port and the dict's keys. It still emits nothing.
 - A nested workflow's output port has no queue in the plan (see Fixed):
   `run.wf-queues.json`, `run.wf-journal.jsonl` and `run.wf-checkpoint.json`
   name no `b.Out-->WF.Out` inside the child, and the journal entry of the
@@ -1901,18 +1983,6 @@ and Claude Code a turn as well.
   `consumes={"A": 1}` for `A = Port[str](direction="in", name="X")`. Only the
   name `X` was read, and with `A` the action never fired, without a word. The
   same holds for `produces` and for the keys of a dict the action returns.
-  - A node with an action that reads a port its class does not have is warned
-    of, once a class, at the action's line: `Up.go can never fire: Up has no
-    port 'Inn'. Its input port is 'In'.` Nothing said so before. The run goes on
-    as it did, and the node's other actions fire: a class may have such an
-    action from a mixin, or from a base that has more ports. An action that
-    reads a port declared `direction="out"` never fires either, and is warned of
-    too.
-  - A key of `produces` that names no output port of the node's class is warned
-    of. The action still fires, as before.
-  - The sidecar's graph, and the drawing of a file that does not import, say
-    both as a warning on the node (`action_key`), of a class the source wholly
-    tells.
   - `deleteEntityPort` and `renamePort` find the port an action's key names by
     the same rule.
 - `deleteEdge` takes the ends of a connection as `connect` does: by the ids of
@@ -2404,12 +2474,11 @@ and Claude Code a turn as well.
   happened (its output queued, its input consumed); it is not listed, and
   the write's error is the run's error at the firing's node (a stop's
   `cause`).
-- Lines of a run printed with `print` (a dict returned with no key of its
-  port, a dropped value, an input path with nothing there, a model left out
-  of the room or an empty worker ended for it, a `.wfpy` not read, the stop
-  at once's lines of a record not written) are written by `say`, so a
-  library caller whose stream is closed loses the line, not the firing or
-  the stop. A stop of `wfpy run`, first or at once, with stdout, stderr or
+- Lines of a run printed with `print` (an input path with nothing there, a
+  model left out of the room or an empty worker ended for it, a `.wfpy` not
+  read, the stop at once's lines of a record not written) are written by
+  `say`, so a library caller whose stream is closed loses the line, not the
+  firing or the stop. A stop of `wfpy run`, first or at once, with stdout, stderr or
   both closed, writes its record, trace and (first stop) checkpoint as with
   a reader, ends by SIGINT, and resumes by its record.
 - A run resumed from a checkpoint and stopped at once printed a line that
@@ -2547,25 +2616,13 @@ and Claude Code a turn as well.
   gone: SIGTERM, then SIGKILL 2 s later. On Windows such a child is in a
   process group of its own, out of the console's Ctrl-C, with stdin `NUL`,
   and keeps the console; nothing of it is tested there.
-- An inferred action without a return annotation dropped its value with
-  no word, and so did other shapes of a returned value.
-  A task whose only action is the one wfpy infers from a method named
-  `action` with no return annotation, and which has an output port, is
-  warned of where the class is made, at the method's line (a
-  `UserWarning` naming the class, its ports and the two remedies, `-> T`
-  or `@action(consumes=..., produces=...)`), and the sidecar's graph
-  carries the same words on the node (`inferred_action_without_output`);
-  its rates are as before. So are a `produces` count other than 1 (a
-  firing sends one token a port), a plain method named `action` on a
-  `@source` and any action of a `@viewer` (neither is ever called). At a
-  firing, the first time an action of a node does it in a run, one
-  `[wfpy][task]` line says a value returned by an action that produces
-  nothing, a dict's keys that name no port the action produces, a tuple or
-  a list of another length than its ports, and a guard's return that is
-  true whatever it holds (a coroutine, a generator, a function not called,
-  a plain object: its type says no truth of its own), which fires the
-  action every time; a guard is read by its truth, as Python's `if` reads
-  it, so any other value (a list, a number, None) is not said.
+- A task whose only action is the one wfpy infers from a method named
+  `action` with no return type, and which has an output port, is warned of
+  where the class is made, at the method's line (a `UserWarning` naming the
+  class, its port and what to write, `-> T` or `@action(consumes=...,
+  produces=...)`), and the sidecar's graph carries the same words on the node
+  (`inferred_action_without_output`). So are a plain method named `action` on
+  a `@source` and any action of a `@viewer`: neither is ever called.
 - A Ctrl-C to the process group could start a firing after it: the signal
   ended the firing's own child at once, and on a loaded machine the
   scheduler started the next firing before the main thread ran SIGINT's

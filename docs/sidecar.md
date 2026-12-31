@@ -399,30 +399,46 @@ tell them apart, and wfpy refuses the class where it is made. The graph is
 `port_name_shared`, in its `errors` and on each node of the class. Each of the
 two is still drawn, with an id and the edges of its own.
 
-An action of a node may name a port its class does not have. With such a key in
-`consumes` the action can never fire; with one in `produces` its value goes
-nowhere. A run warns of either and goes on, and the node says the run's words as
-a warning, code `action_key`, at the action. The graph is not `partial` for it.
-Only a node is held to this: a class with `@task` may name ports that its
-subclasses declare. The graph says nothing of a class the source does not wholly
-tell: one with a decorator that is not wfpy's, with a metaclass, with several
-bases or one from another package, or one that another line changes; and nothing
-of an action whose keys are written by a name.
+A node is held to what its class declares, and the graph says each rule it breaks
+as an error, in the words a run refuses the workflow with, at the action or the
+class, in its `errors` and on each node of the class. The graph is `partial` then,
+and the node is still drawn, with its edges. A node that a run may not make (its
+helper may return before it, or give another; the body may end above it) has the
+same words as a warning, and the graph has no error for it. Two codes:
 
-The codes of a graph's warnings: `port_without_direction`,
-`name_withheld`, `name_not_sure`, `block_not_read`, `type_not_read`, `end_not_read`,
-`action_key`, and, for a class whose `action` wfpy infers,
-`inferred_action_without_output` (what it returns goes nowhere) and
-`inferred_action_reads_less` (it has fewer parameters than the class has inputs,
-so it never reads some of them), `no_source` (an `if_` or a `loop` that
-nothing feeds), and `port_never_the_same` (a port asked whether it is True, False
-or another value or port, by the word "is": it runs, and has one answer whatever
-is sent; on the construct the statement makes, else on the port's node). The
-codes of its errors: `syntax_error`, `port_name_shared`, `node_not_port`,
-`not_a_port`, `wrong_arguments`, `not_iterable`, `two_sources` (a warning where
-the value written may be `None`), `port_not_a_value` (a port compared, tested or
-computed with in a workflow's body; on the construct the statement makes, else
-on the port's node), and those of a refused connection above.
+- `action_key`: a key of `consumes` or `produces` that names no port of the class,
+  or one of the other side;
+- `node_rule`: an action that returns a value and sends on no port, or that returns
+  nothing for a port that takes no `None`, one that reads no port and that nothing
+  could stop, a count of `consumes` below 1 or of `produces` that is not 1, a
+  schedule whose `initial` no transition starts from, a `@viewer` with an output
+  port, a task with ports and no action, a port of an agent that takes a class of
+  the project's own, which no reply can be.
+
+Only a node is held to a rule its subclasses may meet: a class with `@task` may
+name ports that its subclasses declare, or leave its action to them. The graph says
+nothing of a class the source does not wholly tell: one with a decorator that is
+not wfpy's, with a metaclass, with several bases or one from another package, or
+one that another line changes; and nothing of an action whose keys are written by a
+name. What only a firing can tell (a value of the wrong type, a port left without
+one, what a guard answers) is the run's to say.
+
+A class whose one method named `action` says no return type sends nothing: the node
+says it as a warning, code `inferred_action_without_output`.
+
+The codes of a graph's warnings: `port_without_direction`, `name_withheld`,
+`name_not_sure`, `block_not_read`, `type_not_read`, `end_not_read`, for a class whose `action` wfpy
+infers, `inferred_action_without_output` (it says no return type, so its outputs
+are never written) and `inferred_action_reads_less` (it has fewer parameters than
+the class has inputs, so it never reads some of them), `no_source` (an `if_` or a
+`loop` that nothing feeds), and `port_never_the_same` (a port asked whether it is
+True, False or another value or port, by the word "is": it runs, and has one answer
+whatever is sent; on the construct the statement makes, else on the port's node).
+The codes of its errors: `syntax_error`, `port_name_shared`, `node_not_port`,
+`not_a_port`, `wrong_arguments`, `action_key`, `node_rule`, `not_iterable`,
+`two_sources` (a warning where the value written may be `None`), `port_not_a_value`
+(a port compared, tested or computed with in a workflow's body; on the construct the
+statement makes, else on the port's node), and those of a refused connection above.
 
 A nested workflow's node says the `*args` and `**kwargs` its body ran with in
 `meta.variadicParameters` (`name`, `variadic`: `positional` or `keyword`,

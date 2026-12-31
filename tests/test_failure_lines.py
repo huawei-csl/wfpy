@@ -202,9 +202,8 @@ class Holds:
         Out = Port[int](direction="out")
 
     @action(consumes={}, produces={"Out": 1})
+    @guard(lambda self: not self._done)
     def work(self):
-        if self._done:
-            return None
         self._done = True
         ends = time.monotonic() + 60
         while not Path("go").exists() and time.monotonic() < ends:
@@ -225,7 +224,7 @@ def test_an_engine_that_failed_as_a_stop_came_is_its_cause_with_its_code(tmp_pat
     project = tmp_path / "project"
     flow = (project / "flow.py").read_text()
     flow = flow.replace("import sys\n", "import time\nfrom pathlib import Path\n")
-    flow = flow.replace("import File,", "import File, action, task,")
+    flow = flow.replace("import File,", "import File, action, guard, task,")
     head, body = flow.split("\n\n@workflow")
     (project / "flow.py").write_text(head + HOLDS + body.split("def flow():\n")[1])
     # A pytest run in the background ignores SIGINT, and its children with it.

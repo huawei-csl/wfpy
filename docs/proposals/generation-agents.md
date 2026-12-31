@@ -551,7 +551,7 @@ Each output port is a `File` port with an image extension (`.png`, `.jpg`,
 (`generated Sound: 1.5 s, 16000 Hz, mono, seed ...`). One firing puts one
 token on each port, as every firing in wfpy does
 (`tests/test_shipped_skill_claims.py`,
-`test_one_firing_is_one_token_whatever_produces_counts`).
+`test_one_firing_is_one_token_so_a_count_of_produces_is_one`).
 
 - Two images per firing are two ports, each with its own seed.
 - Four images from one prompt are four firings, or four ports.

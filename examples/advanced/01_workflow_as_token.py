@@ -116,7 +116,7 @@ class Read:
         record = json.loads((Path(str(run_dir)) / "child" / "run.wf-run.json").read_text())
         answer = record["outputs"]["Answer"][0]  # every output is a list of tokens
         # Named by its port: a returned dict is read as {port: value}, so a child
-        # whose answer is a dict would otherwise emit nothing here, with no error.
+        # whose answer is a dict would otherwise fail this firing.
         return {"Answer": answer}
 
 

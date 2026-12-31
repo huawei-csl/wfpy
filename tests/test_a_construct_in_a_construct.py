@@ -22,7 +22,7 @@ import pytest
 
 import wfpy._checkpoint_runtime as checkpoints
 import wfpy.runner as runner
-from wfpy import Port, action, connect, if_, loop, run, task, workflow
+from wfpy import Port, action, connect, guard, if_, loop, run, task, workflow
 
 #: The firings of the run, `name:value`, and the one that fails.
 FIRED: list[str] = []
@@ -77,10 +77,17 @@ class Sort:
         Odd = Port[int](direction="out")
         Even = Port[int](direction="out")
 
-    @action(consumes={"In": 1}, produces={"IsOdd": 1, "Odd": 1, "Even": 1})
-    def sort(self, value: int) -> dict[str, object]:
+    @action(consumes={"In": 1}, produces={"IsOdd": 1, "Odd": 1})
+    @guard(lambda self, value: value % 2 == 1)
+    def odd(self, value: int) -> tuple[bool, int]:
         _fire(f"sort:{value}")
-        return {"IsOdd": value % 2 == 1, "Odd" if value % 2 else "Even": value}
+        return True, value
+
+    @action(consumes={"In": 1}, produces={"IsOdd": 1, "Even": 1})
+    @guard(lambda self, value: value % 2 == 0)
+    def even(self, value: int) -> tuple[bool, int]:
+        _fire(f"sort:{value}")
+        return False, value
 
 
 def _branches(c: Any, then: Any, else_: Any) -> None:
@@ -401,8 +408,17 @@ def test_what_an_earlier_wfpy_left_out_of_an_ended_loop_is_done(tmp_path: Path) 
     """The failure comes after the loop ended, so nothing is running: its
     checkpoint looks as this wfpy's would."""
 
+    @task
+    class Last:
+        class Ports:
+            In = Port[object](direction="in")
+
+        @action(consumes={"In": 1})
+        def end(self, value: object) -> None:
+            _fire(f"last:{value}")
+
     def flow() -> None:
-        n = Say(name="last")
+        n = Last()
         connect(written_loop().out, n.In)
 
     made = workflow(outputs={"Then": object, "Else": object})(flow)

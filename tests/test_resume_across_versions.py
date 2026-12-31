@@ -17,7 +17,7 @@ from typing import Any
 import pytest
 
 import wfpy
-from wfpy import Port, action, connect, run, task, workflow
+from wfpy import Port, action, connect, guard, run, task, workflow
 from wfpy._checkpoint_runtime import GRAPH_SCHEME, graph_fingerprint
 from wfpy.runner import _build_workflow_graph, build_plan
 
@@ -33,10 +33,9 @@ class Count:
     class Ports:
         Out = Port[int](direction="out")
 
+    @guard(lambda self: not self._sent)
     @action(consumes={}, produces={"Out": 1})
-    def go(self) -> int | None:
-        if self._sent:
-            return None
+    def go(self) -> int:
         self._sent = True
         return 2
 
@@ -217,3 +216,131 @@ def test_a_run_records_the_scheme_of_its_graph(tmp_path: Path) -> None:
     checkpoint = json.loads((run_dir / "run.wf-checkpoint.json").read_text())
     head = json.loads((run_dir / "run.wf-journal.jsonl").read_text().splitlines()[0])["header"]
     assert checkpoint["graphScheme"] == head["graphScheme"] == GRAPH_SCHEME == 3
+
+
+@task
+class Split:
+    class Ports:
+        In = Port[int](direction="in")
+        A = Port[int](direction="out")
+        B = Port[str](direction="out")
+
+    @action(consumes={"In": 1}, produces={"A": 1, "B": 1})
+    def go(self, n: int) -> Any:
+        return n, str(n)
+
+
+@workflow(inputs={"In": int}, outputs={"A": int, "B": str})
+def split() -> None:
+    s = Split()
+    connect("In", s.In)
+    connect(s.A, "A")
+    connect(s.B, "B")
+
+
+@workflow(inputs={"In": int}, outputs={"Out": int, "B": str})
+def splits() -> None:
+    c, g = split(), Gate()
+    connect("In", c.In)
+    connect(c.A, g.In)
+    connect(g.Out, "Out")
+    connect(c.B, "B")
+
+
+@pytest.mark.parametrize("how", ["checkpoint", "journal", "at step 1", "at step 0"])
+def test_what_an_earlier_run_left_out_is_said_at_its_resume(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], how: str
+) -> None:
+    """wfpy let a firing leave a port of its `produces` without a value, and
+    the run stopped later: what it carries on with has no such value. The
+    journal of a run that could not do so says so in its header."""
+    monkeypatch.setattr(_Broken, "on", True)
+    with pytest.raises(ValueError, match="gate is broken"):
+        run(splits, {"In": 2}, out_dir=tmp_path, run_id="old")
+    old = tmp_path / "old"
+    monkeypatch.setattr(_Broken, "on", False)
+    resumed = {"at step 1": {"at_step": 1}, "at step 0": {"at_step": 0}}.get(how, {})
+    whole = run(splits, resume_from=old, out_dir=tmp_path / "whole", **resumed)
+    assert whole == {"Out": [2], "B": ["2"]}
+    assert "sent nothing" not in capsys.readouterr().err
+
+    # As the wfpy before made it: no value on `c/s.B`, and no word of it.
+    checkpoint, journal = old / "run.wf-checkpoint.json", old / "run.wf-journal.jsonl"
+    state = json.loads(checkpoint.read_text())
+    (kept,) = [q for q in state["plan"]["queues"] if q["id"] == "c.B-->WF.B"]
+    kept["tokens"] = []
+    checkpoint.write_text(json.dumps(state))
+    header, *entries = [json.loads(line) for line in journal.read_text().splitlines()]
+    assert header["header"].pop("sendsOnEveryPort") is True
+    (fired,) = [entry for entry in entries if entry["actor"] == "c/s"]
+    fired["produced"] = [sent for sent in fired["produced"] if "B" not in sent[0]]
+    assert len(fired["produced"]) == 1
+    journal.write_text("".join(json.dumps(line) + "\n" for line in [header, *entries]))
+    if how == "journal":
+        checkpoint.unlink()
+
+    result = run(splits, resume_from=old, out_dir=tmp_path / "new", **resumed)
+    said = [line for line in capsys.readouterr().err.splitlines() if "sent nothing" in line]
+    if how == "at step 0":
+        assert (result, said) == ({"Out": [2], "B": ["2"]}, []), "every firing runs again"
+        return
+    assert result == {"Out": [2], "B": None}
+    assert said == [
+        'wfpy: c/s sent nothing on its port "B" at 1 firing of the run this one carries on from, '
+        "and what waits for those values gets none. A run refuses that now: mend the node, and "
+        "run that run again from its start (--at-step=0) to have them."
+    ]
+
+
+@task
+class Route:
+    class Ports:
+        In = Port[int](direction="in")
+        Low = Port[int](direction="out")
+        High = Port[int](direction="out")
+
+    @action(consumes={"In": 1}, produces={"Low": 1})
+    @guard(lambda self, n: n < 5)
+    def low(self, n: int) -> int:
+        return n
+
+    @action(consumes={"In": 1}, produces={"High": 1})
+    @guard(lambda self, n: n >= 5)
+    def high(self, n: int) -> int:
+        return n
+
+
+@workflow(inputs={"In": int}, outputs={"Out": int, "High": int})
+def routes() -> None:
+    r, g = Route(), Gate()
+    connect("In", r.In)
+    connect(r.Low, g.In)
+    connect(g.Out, "Out")
+    connect(r.High, "High")
+
+
+@pytest.mark.parametrize("flow_of", [routes, splits], ids=["another action", "a run of this wfpy"])
+def test_a_firing_that_left_nothing_out_is_not_said_to(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    flow_of: Any,
+) -> None:
+    """One that sent on the port of the action it was, where another action of
+    the node reads the same and sends elsewhere; and each firing of a run that
+    says in its header that they all sent."""
+    monkeypatch.setattr(_Broken, "on", True)
+    with pytest.raises(ValueError, match="gate is broken"):
+        run(flow_of, {"In": 2}, out_dir=tmp_path, run_id="old")
+    journal = tmp_path / "old" / "run.wf-journal.jsonl"
+    header, *entries = [json.loads(line) for line in journal.read_text().splitlines()]
+    if flow_of is routes:
+        del header["header"]["sendsOnEveryPort"]
+    else:
+        for entry in entries:
+            entry["produced"] = []
+    journal.write_text("".join(json.dumps(line) + "\n" for line in [header, *entries]))
+    monkeypatch.setattr(_Broken, "on", False)
+    result = run(flow_of, resume_from=tmp_path / "old", out_dir=tmp_path / "new")
+    assert result["Out"] == [2]
+    assert "sent nothing" not in capsys.readouterr().err

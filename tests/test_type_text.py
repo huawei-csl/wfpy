@@ -98,7 +98,7 @@ def test_two_ports_of_one_type_compare_alike_whatever_quotes_they_use(tmp_path) 
 
     from wfpy.rewrite import RewriteEngine
 
-    text = """from wfpy import File, Port, connect, task, workflow
+    text = """from wfpy import File, Port, action, connect, guard, task, workflow
 
 
 @task
@@ -106,11 +106,20 @@ class A:
     class Ports:
         Out = Port[File(ext='.md')](direction="out")
 
+    @action(consumes={}, produces={"Out": 1})
+    @guard(lambda self: False)
+    def go(self):
+        return "a.md"
+
 
 @task
 class B:
     class Ports:
         In = Port[File(ext=".md")](direction="in")
+
+    @action(consumes={"In": 1})
+    def go(self, doc):
+        pass
 
 
 @workflow()

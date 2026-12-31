@@ -13,7 +13,7 @@ from pathlib import Path
 
 import pytest
 
-from wfpy import Port, Resource, streamblocks
+from wfpy import Port, Resource, action, streamblocks
 from wfpy.core import TaskMeta
 from wfpy._step_streamblocks_runtime import (
     CALPY_COMMAND_ENV,
@@ -451,6 +451,10 @@ class TestExport:
                 back = Port[str](direction="in", name="net")
                 net = Port[str](direction="out", name="Network")
                 log = Port[str](direction="out", name="Log")
+
+            @action(consumes={"Design": 1}, produces={"Network": 1})
+            def write(self, spec):
+                return spec
 
         def build(connect):
             d = Design()

@@ -61,7 +61,7 @@ class Join:
     def join(self, left, right) -> dict:
         return {"Out": left + right}
 """,
-    "compile/other/text.py": '''from wfpy import Port, connect, task, workflow
+    "compile/other/text.py": '''from wfpy import Port, connect, guard, task, workflow
 
 
 @task
@@ -70,6 +70,10 @@ class Text:
 
     class Ports:
         Out = Port[str](direction="out")
+
+    @guard(lambda self: True)
+    def action(self) -> str:
+        return "other"
 
 
 @workflow(outputs={"Out": str})
@@ -390,7 +394,11 @@ def test_create_task_type_says_each_ports_direction(project: Path) -> None:
     assert 'In = Port[Any](direction="in")' in after
     assert 'Out = Port[Any](direction="out")' in after
     assert "\n\n\n@task\nclass Splitter:\n" in after
-    assert '        Out = Port[Any](direction="out")\n\n\n@workflow(' in after
+    # It hands on what it is given: a task with no action is refused.
+    assert (
+        '        Out = Port[Any](direction="out")\n\n'
+        "    def action(self, value: Any) -> Any:\n        return value\n\n\n@workflow("
+    ) in after
     # The imports where imports are: `typing` beside `os`, after the docstring's blank line.
     assert after.startswith(
         '"""A flow, run by hand."""\n\nimport os\nfrom typing import Any\n\nfrom wfpy import Port, connect, task, workflow\n'
@@ -1748,6 +1756,9 @@ class A:
         In = Port[Any](direction="in")
         Out = Port[Any](direction="out")
 
+    def action(self, value: Any) -> Any:
+        return value
+
 
 @workflow(
     inputs={"x": Any},
@@ -1884,7 +1895,7 @@ def test_rename_port_follows_usedIn_naming_a_shared_name(tmp_path: Path) -> None
 # ── An edit that answers ok leaves every workflow building ────────────
 
 
-STAGES = """from wfpy import Port, action, connect, task, workflow
+STAGES = """from wfpy import Port, action, connect, guard, task, workflow
 
 NAME = "n.txt"
 
@@ -1895,6 +1906,7 @@ class Reader:
         Out = Port[str](direction="out")
 
     @action(consumes={}, produces={"Out": 1})
+    @guard(lambda self: True)
     def emit(self) -> dict:
         return {"Out": "x"}
 
@@ -1907,6 +1919,7 @@ class Source:
         Out = Port[str](direction="out")
 
     @action(consumes={}, produces={"Out": 1})
+    @guard(lambda self: True)
     def emit(self) -> dict:
         return {"Out": self.path}
 
@@ -1918,6 +1931,7 @@ class Fan:
         Extra = Port[str](direction="out")
 
     @action(consumes={}, produces={"Out": 1})
+    @guard(lambda self: True)
     def emit(self) -> dict:
         return {"Out": "x"}
 
@@ -2230,7 +2244,7 @@ def test_a_workflow_port_named_through_a_variable_is_not_edited(
     assert src.read_text(encoding="utf-8") == text
 
 
-PORT_OF_AN_INSTANCE = """from wfpy import Port, action, connect, task, workflow
+PORT_OF_AN_INSTANCE = """from wfpy import Port, action, connect, guard, task, workflow
 
 
 @task
@@ -2239,6 +2253,7 @@ class Reader:
         result = Port[str](direction="out")
 
     @action(consumes={}, produces={"result": 1})
+    @guard(lambda self: True)
     def emit(self) -> dict:
         return {"result": "x"}
 
@@ -2280,7 +2295,7 @@ def test_rename_a_class_port_a_variable_of_the_class_names_is_refused(tmp_path: 
         "code": "port_used_by_name",
         "entityType": "Reader",
         "port": "Out",
-        "line": 13,
+        "line": 14,
     }, answer
     assert src.read_text(encoding="utf-8") == text
 

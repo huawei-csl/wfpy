@@ -52,8 +52,7 @@ from wfpy.graph import (
     two_sources_message,
     value_beside_message,
 )
-from wfpy._action_keys import CODE as ACTION_KEY
-from wfpy._action_keys import port_of_key, rows_declared, static_key_faults
+from wfpy._action_keys import port_of_key, rows_declared
 from wfpy._connection_rules import (
     CROSS_SCOPE,
     DUPLICATE,
@@ -70,6 +69,7 @@ from wfpy._connection_rules import (
     refusal,
     type_written,
 )
+from wfpy._node_rules import static_faults, static_warnings
 from wfpy._port_types import Form, feeds, said_apart
 from wfpy._source_text import python_literal, writable_between
 from wfpy._sure_names import (
@@ -3106,6 +3106,13 @@ def _touches(edge: dict[str, Any], names: set[str]) -> bool:
     )
 
 
+def _place_in(shown: str, here: str, at: tuple[str, int]) -> dict[str, Any]:
+    """The place ``at`` as a graph says one: the file ``here`` by the path
+    ``shown`` that its other places give, another by its resolved one."""
+    file = str(Path(at[0]).resolve())
+    return {"file": shown if file == here else file, "line": at[1]}
+
+
 def _may_hide_its_ports(klass: ast.ClassDef, name: str) -> bool:
     """Whether ``x.name`` of an instance of ``klass`` may be another thing than
     its port: the body gives it an attribute ``name``, or answers for its
@@ -3995,6 +4002,9 @@ class RewriteEngine:
         # The blocks each node of a reading is in (`_blocks_inside`), by the
         # node's `id()`, beside the node: None where they are not known.
         self._blocks_of: dict[int, tuple[dict[str, Any], tuple[str, ...] | None]] = {}
+        # The nodes of a reading that a run may not make, by their `id()`
+        # (`_surely_makes`): a rule their class breaks is a warning there.
+        self._doubted: dict[int, dict[str, Any]] = {}
         self._read_origins: tuple[str, Origins] | None = None
         self._read_workflows: tuple[cst.Module, list[cst.FunctionDef]] | None = None
         self._read_once: tuple[cst.Module, dict[tuple[str, int, str], Any]] | None = None
@@ -6063,6 +6073,8 @@ class RewriteEngine:
         # for the export to say (`export_workflow_graph`).
         self.__dict__["_unread_blocks"] = flow.unread
         into = _Body(flow, positions or {}, workflow_fn, self.file_path)
+        if workflow_fn is not None:
+            flow.reach = self._unread_reader().connects(self._line_of(workflow_fn))
         try:
             self._read_body(body, into)
             self._name_nodes(into.nodes, into.edges, into.types, flow, workflow_fn)
@@ -6724,10 +6736,12 @@ class RewriteEngine:
             self._say_call_not_read(call, into, ["nodes"])
             return _Held(lost=True)
         left_out: Collection[str] = ()
+        # Whether the call names the node's class, no function that makes one.
+        direct = helper is None
         given = _given_to_control(call)
         if makes and helper is None and (factory := self._factory_named(callee)) is not None:
             # A decorated one: its node is drawn, its connections are said.
-            left_out, given = self._unread_reader().called(callee), None
+            left_out, given, direct = self._unread_reader().called(callee), None, False
             if (made := self._made_by_a_factory(factory)) is not None:
                 callee = _expr_to_code(made.func)
                 if self._control_kind(callee) is not None and _names_a_port(_given_to_control(made)):
@@ -6778,6 +6792,8 @@ class RewriteEngine:
         node["_at"] = flow.call_site or into.place(call)
         flow.made[key] = node
         self._blocks_of[id(node)] = (node, into.blocks)
+        if not (direct and self._surely_makes(call, into)):
+            self._doubted[id(node)] = node
         self._say_type_not_read(node, why)
         # A call a helper returns is written in the helper, not in the
         # workflow: its text is the helper's (the runtime's says none either).
@@ -6788,6 +6804,14 @@ class RewriteEngine:
         if "connections" in left_out:
             self._say_call_not_read(call, into, left_out, gives=key)
         return _Held(key=key)
+
+    def _surely_makes(self, call: cst.Call, into: _Body) -> bool:
+        """Whether every run makes the node of ``call``, which names its class:
+        one that comes to the line, and in a helper to the helper's call."""
+        flow = into.flow
+        line = (into.place(call) or (0,))[0]
+        called = (flow.call_site or (line,))[0]
+        return flow.sure and line in flow.reach and called in flow.root.reach
 
     def _read_factory(self, call: cst.Call, into: _Body) -> None:
         """The call of what makes a node's type (`factory(...)` of
@@ -9199,40 +9223,33 @@ class RewriteEngine:
             # A name the workflow binds itself is not the module's class.
             whole = whole and ref.split("(")[0].split(".")[0].strip() not in the_workflows
             if whole and reads_every_port(index, self.file_path, ref):
-                # A key of an action that names no port of the class: a run
-                # warns of it in these words (`_action_keys.check_node`).
-                for wrong, written_in, line in static_key_faults(
+                # A rule the class breaks: a run refuses it in these words, as
+                # the class is made or as a node of it joins the graph. Of a
+                # node that a run may not make, it is a warning.
+                doubted = id(node) in self._doubted
+                for rule in static_faults(
                     index, defined[ref][1], defined[ref][0], declared_by_ref[ref]
                 ):
-                    of_file = str(Path(written_in).resolve())
-                    notices.append(
-                        {
-                            "severity": "warning",
-                            "code": ACTION_KEY,
-                            "message": wrong,
-                            "location": {
-                                "file": self.file_path if of_file == here else of_file,
-                                "line": line,
-                            },
-                        }
-                    )
-            if defined[ref] is not None:
-                # The runtime warns of a class whose inferred action drops
-                # what it returns, or reads not every input, when it is made
-                # (`_dropped_values.say_of_the_class`): the same words here.
-                from wfpy._dropped_values import static_inferred_action
-
-                about = (index, defined[ref][1], defined[ref][0], declared_by_ref[ref])
-                at = str(Path(defined[ref][1].file).resolve())
-                notices.extend(
-                    {
-                        "severity": "warning",
-                        "code": code,
-                        "message": message,
-                        "location": {"file": self.file_path if at == here else at, "line": line},
+                    broken: dict[str, Any] = {
+                        "severity": "warning" if doubted else "error",
+                        "code": rule.code,
+                        "message": rule.said,
                     }
-                    for code, message, line in static_inferred_action(*about)
-                )
+                    if rule.at is not None:
+                        broken["location"] = _place_in(self.file_path, here, rule.at)
+                    notices.append(broken)
+                    if not doubted:
+                        refusals.setdefault(rule.said, copy.deepcopy(broken))
+            if defined[ref] is not None:
+                # The runtime warns of a class whose inferred action says no
+                # return type, or reads not every input, when it is made
+                # (`_node_rules.check_class`): the same words here.
+                about = (index, defined[ref][1], defined[ref][0], declared_by_ref[ref])
+                for doubt in static_warnings(*about):
+                    notice = {"severity": "warning", "code": doubt.code, "message": doubt.said}
+                    if doubt.at is not None:
+                        notice["location"] = _place_in(self.file_path, here, doubt.at)
+                    notices.append(notice)
             if any(entry.get("control") for entry in declared_by_ref[ref]) and name not in unknown:
                 control_kind = str(declared_by_ref[ref][0]["control"])
                 alone = self._no_source_notice(fn, node, control_kind, edges)
@@ -9567,6 +9584,15 @@ class RewriteEngine:
             ]))
             ports_class = ports_class.with_changes(leading_lines=[cst.EmptyLine(indent=False)])
             class_body[1] = ports_class
+        elif kind == "task" or (kind == "streamblocks" and facade == "design"):
+            # A node of ports and no action is refused as it joins a graph:
+            # this one runs as written, and passes on what it is given.
+            class_body.append(
+                cst.ensure_type(
+                    cst.parse_statement("def action(self, value: Any) -> Any:\n    return value\n"),
+                    cst.FunctionDef,
+                ).with_changes(leading_lines=[cst.EmptyLine(indent=False)])
+            )
         class_def = cst.ClassDef(
             name=cst.Name(name),
             decorators=[cst.Decorator(decorator=decorator)],

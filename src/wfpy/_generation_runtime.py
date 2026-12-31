@@ -1245,8 +1245,10 @@ def _image_paths(payload: dict[str, Any], roles: dict[str, str]) -> dict[str, st
         entry = files.get(port)
         path = entry.get("path") if isinstance(entry, dict) else None
         if not path:
-            what = role if role in FILE_ROLES else "image"
-            raise InputRefused(_no_file(f"the {what} input {port!r}", inputs.get(port)))
+            the_input = f"the {role if role in FILE_ROLES else 'image'} input {port!r}"
+            if port not in inputs:
+                raise InputRefused(f"no token reached {the_input}")
+            raise InputRefused(_no_file(the_input, inputs[port]))
         paths[role] = str(Path(str(path)).resolve())
     return paths
 
@@ -1255,8 +1257,6 @@ def _no_file(the_input: str, value: Any) -> str:
     """Why the staging gave ``the_input`` no file: the token is no path, or
     its path is missing, a directory, or a file that cannot be read. The path
     last, for it can hide what is wrong."""
-    if value is None:
-        return f"no token reached {the_input}"
     path = value.get("path") if isinstance(value, dict) else value
     if not isinstance(path, str) or not path:
         said = repr(value)
