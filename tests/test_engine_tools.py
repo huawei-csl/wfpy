@@ -788,7 +788,8 @@ def test_a_fault_a_run_would_meet_is_found(
         # A number of a library's own class, and steps of no known total.
         (CODE.replace(", len(outputs) * steps)", ")") + "        import fractions\n"
          "        job.wrote(output, channels=fractions.Fraction(1))\n", DATA,
-         "The number of channels it reports is that of the file.",
+         # Said again of the file, it adds to what `write_sound` said.
+         "number of channels it reports are those of the file.",
          "A number of numpy's or PyTorch's will do"),
     ],
     ids=_short,
