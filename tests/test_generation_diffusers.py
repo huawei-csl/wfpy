@@ -6878,6 +6878,8 @@ def test_a_lora_not_in_the_cache_is_not_downloaded_without_leave(
     assert err.value.code == "not-cached" and err.value.lora == "style"
     message = str(err.value)
     assert "LoRA 'style' (org/style) is not in the Hugging Face cache of host 'default'" in message
+    absent = tmp_path / "hf" / "hub" / "models--org--style"
+    assert f"): the cache has no folder of it ({absent})" in message
     assert "wfpy models pull --lora style" in message
     assert "download = true in [loras.style] of" in message
     fields = fields_of(err.value)
@@ -7366,6 +7368,98 @@ def test_a_lora_file_that_goes_from_a_folder_is_looked_for_again(
     assert err.value.code == "failed"
     loaded = [entry["weight_name"] for entry in _events(tmp_path, "pipe.load_lora")]
     assert loaded == ["a.safetensors", "b.safetensors"]
+
+
+def _lora_in_the_cache(tmp_path: Path, repo: str, commit: str, *files: str) -> None:
+    """A LoRA's repository in the hub's cache, whole; ``main`` is at COMMIT."""
+    root = tmp_path / "hf" / "hub" / f"models--{repo.replace('/', '--')}"
+    for file in files:
+        _lora(root / "snapshots" / commit / file)
+    for folder in ("trees", "refs"):
+        (root / folder).mkdir(exist_ok=True)
+    (root / "trees" / f"{commit}.json").write_text(json.dumps(files))
+    (root / "refs" / "main").write_text(COMMIT)
+
+
+def test_a_lora_that_is_here_does_not_wait_for_another_agents_download(
+    tmp_path: Path, stub_python: str
+) -> None:
+    """Three agents of one loaded model. While the LoRA of the first is
+    fetched, the second, whose LoRA is here, generates, and nothing says that
+    a model is loading; and the third is told at once what its LoRA lacks."""
+    _publish_lora(tmp_path, "org/style")
+    _lora_in_the_cache(tmp_path, "org/ink", COMMIT, "a.safetensors")
+    folder = _pipeline(tmp_path / "models" / "m")
+    for name in ("a.safetensors", "b.safetensors"):
+        _lora(tmp_path / "loras" / name)
+    ink = {"name": "ink", "model": "org/ink"}
+    two = {"name": "two", "model": str(tmp_path / "loras")}
+    gate = tmp_path / "gate"
+    gate.mkdir()
+    held = {"WFPY_STUB_GATE": gate, "WFPY_STUB_GATED": "download-piece"}
+    with _stub_host(tmp_path, stub_python, None, **held) as host:
+        host.request(_load(folder), timeout=60)
+        fetching = host.submit(_load(folder, loras=[_REVIEW_STYLE]))
+        assert _until(lambda: (gate / "download-piece.reached").exists())
+        events: list[dict[str, Any]] = []
+        load = _load(folder, loras=[ink])
+        assert host.request(load, timeout=60, on_event=events.append)["loadMs"] == 0
+        assert events == []
+        drawn = {**_generate(tmp_path, folder, 1), "loras": [{**ink, "weight": 1.0}]}
+        host.request(drawn, timeout=60)
+        with pytest.raises(ModelHostError, match="has 2 .safetensors files at its top"):
+            host.request(_load(folder, loras=[two]), timeout=60)
+        assert not [*_snapshot(tmp_path, "org/style").glob("*.safetensors")]
+        (gate / "download-piece.open").touch()
+        assert host.wait(fetching, 60)["loadMs"] == 0
+        host.forget(fetching)
+        drawn["loras"] = [{**_REVIEW_STYLE, "weight": 1.0}]
+        host.request(drawn, timeout=60)
+    assert len(_loras(tmp_path)) == 2 and all(_loras(tmp_path))
+
+
+@pytest.mark.parametrize(
+    "of", [{"weightName": "b.safetensors"}, {"revision": "a" * 40}], ids=["file", "revision"]
+)
+def test_two_loras_of_one_repository_are_two(
+    tmp_path: Path, stub_python: str, of: dict[str, Any]
+) -> None:
+    """Two agents of one loaded model, each with a LoRA of its own from one
+    repository, by the name of its file or by its revision."""
+    _lora_in_the_cache(tmp_path, "org/ink", COMMIT, "a.safetensors", "b.safetensors")
+    _lora_in_the_cache(tmp_path, "org/ink", "a" * 40, "a.safetensors")
+    folder = _pipeline(tmp_path / "models" / "m")
+    first = {"name": "ink", "model": "org/ink", "weightName": "a.safetensors", "revision": None}
+    with _stub_host(tmp_path, stub_python, None) as host:
+        for lora in (first, {**first, **of}, first):
+            host.request(_load(folder, loras=[lora]), timeout=60)
+            drawn = {**_generate(tmp_path, folder, 1), "loras": [{**lora, "weight": 1.0}]}
+            host.request(drawn, timeout=60)
+    ran = [tuple(call) for call in _loras(tmp_path)]
+    assert len(set(ran)) == 2 and ran[0] == ran[2], ran
+
+
+@pytest.mark.skipif(
+    hasattr(os, "geteuid") and os.geteuid() == 0, reason="root may look into any folder"
+)
+def test_a_loras_folder_that_may_not_be_read_leaves_the_loaded_model(
+    tmp_path: Path, stub_python: str
+) -> None:
+    """That firing fails, and the next agent generates with the model."""
+    folder = _pipeline(tmp_path / "models" / "m")
+    shut = _lora(tmp_path / "loras" / "a.safetensors").parent
+    own = {"name": "own", "model": str(shut)}
+    shut.chmod(0)
+    try:
+        with _stub_host(tmp_path, stub_python, None) as host:
+            host.request(_load(folder), timeout=60)
+            with pytest.raises(ModelHostError, match="PermissionError: .*Permission denied") as err:
+                host.request(_load(folder, loras=[own]), timeout=60)
+            host.request(_generate(tmp_path, folder, 1), timeout=60)
+    finally:
+        shut.chmod(0o700)
+    assert err.value.code == "failed"
+    assert len(_events(tmp_path, "from_pretrained")) == 1
 
 
 def test_the_driver_finds_and_fetches_a_lora_as_any_engine_does() -> None:
