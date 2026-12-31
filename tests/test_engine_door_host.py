@@ -376,7 +376,15 @@ def test_a_note_is_one_line_and_runs_nothing(tmp_path: Path, host: ModelHost) ->
             "the engine raised job.Cancelled, and nothing was stopped",
             False,
         ),
-        # None of the model's: the computer's memory as wfpy reads a sound.
+        # None of the model's: the disk as wfpy writes a sound, and the
+        # computer's memory as it reads one.
+        (
+            "job.write_sound({**request['outputs'][0], 'path': '/no/such/folder.wav'}, "
+            "[0.5, -0.5] * 4000, 8000)",
+            "failed",
+            "FileNotFoundError: ",
+            True,
+        ),
         (
             "job.write_sound(request['outputs'][0], "
             "type('Long', (), {'tolist': lambda s: [0.5] * 2**60})(), 8000)",
