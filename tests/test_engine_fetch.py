@@ -10,6 +10,7 @@ stops where a test holds it, at a file the test makes: never for a time."""
 from __future__ import annotations
 
 import contextlib
+import itertools
 import json
 import os
 import re
@@ -20,6 +21,7 @@ import threading
 import time
 from collections.abc import Iterable, Iterator
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -189,6 +191,40 @@ def test_a_pull_has_the_engine_download_and_a_second_one_does_not(
     assert [x["function"] for x in paint.asked()] == ["look"]
 
 
+@pytest.mark.parametrize("granted", [False, True])
+@pytest.mark.parametrize(
+    ("look", "offered"),
+    [
+        ("raise RuntimeError('it needs the package hummer')", False),
+        ("return {'here': 1}", False),
+        ("raise job.error('engine-missing', 'it needs the package hummer')", False),
+        ("return {'unknown': 'its hub is away'}", True),
+        (_PARTIALS, True),
+    ],
+)
+def test_a_download_is_offered_only_where_the_look_answers(
+    paint: Paint, capsys: pytest.CaptureFixture[str], look: str, offered: bool, granted: bool
+) -> None:
+    """A pull asks the look first, and so does a run that may download: where
+    the look failed they fail with its words, so neither is said to help."""
+    paint.does(look)
+    if granted:
+        paint.allows()
+    status, said = _wfpy(capsys, "models", "needed", "flow.py", "--json")
+    [row] = json.loads(said)["needed"]
+    assert (row["pull"] is not None, row["mayDownload"]["allowed"]) == (
+        offered,
+        offered and granted,
+    ), row
+    said = _wfpy(capsys, "models", "needed", "flow.py")[1]
+    assert ("    fetch it: wfpy models pull oil" in said) is (offered and not granted), said
+    assert ("    a run may download it (grant: " in said) is (offered and granted), said
+    if not offered:
+        assert "hummer" in row["reason"] or "'here'" in row["reason"], row
+        status, said = _wfpy(capsys, "models", "pull", "oil")
+        assert status == 1 and ("hummer" in said or "'here'" in said), said
+
+
 def test_a_pull_says_what_the_engine_says_of_how_far_it_is(
     paint: Paint, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -250,23 +286,28 @@ def test_an_engine_leaves_out_what_it_does_not_know(
     monkeypatch.setattr(gen, "PROGRESS_LINE_S", 0.0)
     paint.does(fetch=f"job.progress({gives})\n    open(HOME + '/holding', 'w'); _wait('go')")
     events: list[dict[str, Any]] = []
+    held: list[dict[str, Any]] = []
     lines: list[str] = []
+    says = re.compile(rf"{re.escape(line)}(,|$)")
     table = connectors.load_models(str(paint.folder))["oil"]
     said = gen._DownloadLines("", table, "default", say_line=lines.append, in_place=False)
 
     def progress(one: dict[str, Any]) -> None:
         events.append(one)
         said.event(one)
-        # An event a second: one after the engine has said its figures.
-        if len([e for e in events if e["event"] == "downloading"]) == (3 if gives else 2):
-            (paint.home / "go").touch()
+        # An event a second: until they say it, or ten since the engine did.
+        if one["event"] == "downloading" and (paint.home / "holding").exists():
+            held.append(one)
+            its = {key: one.get(key) for key in event} == event
+            if (its and says.search(lines[-1])) or len(held) == 10:
+                (paint.home / "go").touch()
 
     gen.pull_model("oil", workspace=str(paint.folder), progress=progress)
     last = [one for one in events if one["event"] == "downloading"][-1]
     assert last["engine"] == "paint" and {key: last.get(key) for key in event} == event
-    planned, *more = lines[1:-1]
-    assert (planned == f"  {plan}") if plan else not more, lines
-    assert re.search(rf"{re.escape(line)}(,|$)", (more or [planned])[-1]), lines
+    # Said until its first figure, which a slow machine gives after a second.
+    begun = [one for one in lines[1:-1] if not one.endswith("has not said how far it is")]
+    assert begun[:1] == ([f"  {plan}"] if plan else []) and says.search(lines[-2]), lines
     # What the hub's downloader does with a file is no news of this one.
     assert gen.ON_DISK_NOTE not in "".join(lines)
 
@@ -851,11 +892,12 @@ def test_a_folder_of_many_files_does_not_hold_the_end_of_a_download(
     """What it left is looked for within a bound: the folder is the engine's
     word, and may hold everything the person has."""
     (tmp_path / "a.part").touch()
-    end = time.monotonic() + 20
+    # Each look at the clock is a millisecond of it, whatever the machine does.
+    clock = itertools.count(0.0, 0.001)
+    monkeypatch.setattr(host_program, "time", SimpleNamespace(monotonic=lambda: next(clock)))
 
     def on(name: str) -> Iterator[str]:
-        while time.monotonic() < end:
-            yield name
+        yield from itertools.repeat(name, 100_000)
         raise AssertionError("it read on")
 
     def endless(folder: str) -> Iterator[tuple[str, list[str], Iterable[str]]]:
@@ -868,7 +910,7 @@ def test_a_folder_of_many_files_does_not_hold_the_end_of_a_download(
     late = many.startswith("past")
     monkeypatch.setattr(host_program, "LEFT_LOOK_S", 600.0 if late else 0.1)
     places = [host_program.PartialFiles(str(tmp_path), "*.part")]
-    by = [time.monotonic() + 0.1] if late else []
+    by = [0.1] if late else []
     left = host_program._left_by_a_download(places, 0.0, *by)
     assert left == {"left": [str(tmp_path / "a.part")], "leftCount": 1}
 
@@ -1249,12 +1291,15 @@ def test_a_look_of_a_pull_has_the_limit_of_a_look(
         _with_a_lora(paint)
     hangs = "" if when == "before" else "if os.path.exists(HOME + '/fetched'): "
     paint.does(f"{hangs}_wait('never')", "open(HOME + '/fetched', 'w').close(); return")
-    monkeypatch.setattr(_engine_look, "LOOK_S", 1.0)
+    # The one after the download: the one before it answers within the same
+    # bound, the start of its process counted.
+    most = 1 if when == "before" else 5
+    monkeypatch.setattr(_engine_look, "LOOK_S", float(most))
     pull = ("--lora", "ink", "--model", "oil") if lora else ("oil",)
     status, said = _wfpy(capsys, "models", "pull", *pull)
     what = "LoRA 'ink'" if lora else "model 'oil'"
     says = f"the engine 'paint' did not say whether the {what} is here, and wfpy stopped it after"
-    assert status == 1 and f"{says} 1 s" in said and "load_timeout_s" not in said, said
+    assert status == 1 and f"{says} {most} s" in said and "load_timeout_s" not in said, said
     assert (paint.home / "fetched").exists() == (when == "after")
 
 
@@ -1472,14 +1517,15 @@ def test_a_hub_that_hangs_leaves_what_is_known(
     from wfpy import _engine_look
 
     paint.does(look=f"{_PARTIALS}\n    if remote: _wait('never')")
-    monkeypatch.setattr(_engine_look, "LOOK_S", 1.0)
+    # The look on this machine answers within it, the start of both processes counted.
+    monkeypatch.setattr(_engine_look, "LOOK_S", 5.0)
     status, needed = _needed(capsys, "--sizes")
     (row,) = needed["needed"]
     assert (status, row["state"], needed["missing"]) == (1, "not-cached", ["oil"])
     assert row["reason"] == f"no weights in {paint.home}"
     assert row["refusedUnread"] == (
         "the engine 'paint' had no answer from its hub about the model 'oil', and wfpy stopped "
-        "it after 1 s"
+        "it after 5 s"
     )
     assert [x["remote"] for x in paint.asked()] == [False, True]
 

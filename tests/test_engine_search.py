@@ -569,6 +569,11 @@ def test_the_verdict_on_a_model_of_an_engine(
         (["inspect", "x", "--engine", "fake", "--token-env", "MINE"],
          "The engine 'fake' takes no token. Run the command without --token-env."),
         (["search", "--task", "sing"], "--task 'sing' is none of text-to-image,"),
+        # A script's variable that is empty is a mistake to say, and no default.
+        (["search", "--task", ""], "--task '' is none of text-to-image,"),
+        (["inspect", "org/low", "--task", ""], "--task '' is none of text-to-image,"),
+        (["search", "--engine", "tones", "--task", ""], "--task is empty. Name a task, or leave "),
+        (["inspect", "x", "--engine", "tones", "--task", " "], "--task is empty. Name a task, or"),
     ],
 )  # fmt: skip
 def test_a_question_that_is_not_asked(

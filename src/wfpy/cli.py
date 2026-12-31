@@ -1515,7 +1515,7 @@ def _needed_said(needed: Any) -> None:
         if not row.get("ready"):
             if may["allowed"]:
                 print(f"    a run may download it ({may['by']}: {may['file']})")
-            elif row["pull"] and row.get("state") not in _NO_PULL:
+            elif row["pull"]:
                 print(f"    fetch it: {shlex.join(row['pull'])}")
             for line in row.get("fix") or []:
                 print(f"    {line}")
@@ -1684,7 +1684,7 @@ def _models_hub(args: argparse.Namespace) -> None:
         elif args.models_command == "search":
             found = _hub_models.search(
                 args.words,
-                task=args.task or "text-to-image",
+                task="text-to-image" if args.task is None else args.task,
                 limit=args.limit,
                 workspace=args.workspace,
                 host=args.host,
@@ -2187,9 +2187,6 @@ _CHECK_SAID = {
     "unreachable": "the server cannot be reached",
     "no-key": "no key",
 }
-
-#: The states in which a pull would fail for the reason the check did.
-_NO_PULL = ("no-host", "no-engine")
 
 #: The states of a LoRA's folder or file (`_models_needed.lora_on_disk`).
 _FOUND_SAID = {"ready": "found", "not-cached": "not found", "refused": "found, and refused"}

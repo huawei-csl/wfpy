@@ -625,9 +625,11 @@ types and the widest bounds of today: `size`, `seed`, `steps`, `guidance`,
   to one engine.
 
 `_USED`, `_FORCED`, `_IGNORED` and `_REFUSED` stay as they are. They are about
-fields of `@agent`, not about engines. `SAMPLERS` and `OWNED_ARGUMENTS` become
-the driver's data file. `_ONE_KIND_WHY` stays with the closed list, its words
-no longer naming models of one library.
+fields of `@agent`, not about engines. The names of the samplers, the arguments
+of a call that an agent may not give and the value of an option in force
+without one are the driver's data file's: wfpy reads them there and has no list
+of its own. `_ONE_KIND_WHY` stays with the closed list, its words no longer
+naming models of one library.
 
 ### The inputs an agent can have
 
@@ -1095,6 +1097,12 @@ engine cannot give it.
 - **No file has to change.** The shared words keep their names, their meaning,
   and their kind in `TABLE_KEYS`: the user's file may limit a project's model
   by `dtype` as it does now.
+- **`dtype` and `offload` take words**, which mean the same for every engine:
+  `auto`, `float16`, `bfloat16` and `float32`; `none`, `model`, `sequential`
+  and `group`. wfpy has them in one place (`_engines.SHARED_WORDS`). An
+  engine's `values` are those it takes, and may be no others; without `values`
+  it takes them all. A table that only limits a model names no engine, and is
+  held to the words alone.
 - **An engine's own key** is of the kind `own`: only the file that defines the
   model may give it.
 - **A key the engine does not read is refused**, naming the file, the table and

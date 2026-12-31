@@ -21,7 +21,9 @@ and Claude Code a turn as well.
   model's table), or an installed package gives it by an entry point of the
   group `wfpy.engines`. A model whose engine is not there, or whose
   `engine.toml` has a mistake, is refused before the run, with what to write;
-  the other models of the file are read. A package an engine needs and the
+  the other models of the file are read. So it is of wfpy's own `diffusers`
+  engine, in an installation whose copy of its `engine.toml` is broken or not
+  there. A package an engine needs and the
   host lacks is named with the command that installs it. An engine that cannot
   be used stops nothing but the models that name it, and `[engines.fake]` is
   refused, since `fake` is wfpy's own. A project's engine that takes the place

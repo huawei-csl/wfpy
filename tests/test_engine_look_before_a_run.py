@@ -795,7 +795,17 @@ def test_a_look_that_fails_fails_its_own_models_check_alone(
     fault: str,
 ) -> None:
     does, says = _FAULTS[fault]
-    monkeypatch.setattr(_engine_look, "LOOK_S", 1.0 if fault == "hangs" else 60.0)
+    most = _engine_look.Look._most
+
+    def bound(look: _engine_look.Look) -> tuple[float, str]:
+        """Short for the look that hangs alone: it counts the start of the
+        model's process, and the other look has to answer within its own."""
+        with pytest.MonkeyPatch.context() as patched:
+            if fault == "hangs" and look.request["name"] == "bad":
+                patched.setattr(_engine_look, "LOOK_S", 1.0)
+            return most(look)
+
+    monkeypatch.setattr(_engine_look.Look, "_most", bound)
     project.tables('[models.bad]\nengine = "paint"\n')
     project.does(f"if name == 'bad': {does}", "return here")
     project.agents(bad={}, oil={})

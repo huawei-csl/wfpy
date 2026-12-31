@@ -598,7 +598,10 @@ def ask_hosts(
     own process, or a check of files placed by hand, which says how far it is,
     on stdout as a run's lines or by ``say_line``. The caller holds a count of
     runs. ``on_entry`` is told each as it is asked, and None as such a check
-    begins, whose own lines say it."""
+    begins, whose own lines say it.
+
+    Where no answer came a pull and a run's download ask the same and fail as
+    the check did, whatever allows them: neither is offered."""
     from wfpy._model_host_client import Generations
 
     gens = generations if generations is not None else Generations()
@@ -608,12 +611,16 @@ def ask_hosts(
         row = entry.row
         if entry.look is not None:
             entry.take(entry.look.asked(gens, sizes))
+            if entry.look.failed:
+                row.update(_held_back())
             continue
         name = str(row["name"])
         entry.take(
             placed_checked(entry.table, entry.host, gens, say_line=say_line,
                            prefix=name if say_line else f"[wfpy] {name}")
         )  # fmt: skip
+        if row["state"] not in ("ready", NOT_HERE):
+            row.update(_held_back())
 
 
 def refusal(needed: Needed, source: str) -> str:
