@@ -2344,7 +2344,9 @@ def test_an_interpreter_without_diffusers_is_engine_missing(
     else:
         names = "torch, diffusers, transformers, accelerate, safetensors, Pillow (PIL)"
         assert f"needs {names}, which the model host 'default' does not have." in message
-        assert f"To install the others: {bare_python} -m pip install 'diffusers>=" in message
+        assert "First, torch: PyTorch, the build for your card: https://pytorch.org" in message
+        command = f"{bare_python} -m pip install 'diffusers>="
+        assert f"Then install the others, and what only some models need: {command}" in message
 
 
 @pytest.mark.parametrize(
