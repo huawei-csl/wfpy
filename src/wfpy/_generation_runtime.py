@@ -170,9 +170,7 @@ LORA_WEIGHTS = (-4.0, 4.0)
 _HUB_ID = HUB_ID
 
 #: Why an option is not for a kind, by kind, where the kind alone does not
-#: say it: the decorator's refusal adds it (`_check_options`), and the model
-#: host refuses a video's ``sampler`` and ``loras`` in the same words
-#: (``driver._NO_SAMPLER``, ``driver._NO_VIDEO_LORA``).
+#: say it: the decorator's refusal adds it (`_check_options`).
 _ONE_KIND_WHY: dict[str, dict[str, str]] = {"video": {
     "sampler": (
         "a video model takes no sampler of wfpy's table in this version: Wan's, LTX's and "
@@ -2330,12 +2328,12 @@ def invoke_generation(
                 f"{_seconds(adapter.get('loadMs'))} ({int(adapter.get('weightsMb') or 0):,} MB)"
             )
         written = {str(item["port"]): item for item in reply.get("outputs") or []}
-        asked = reply.get("framesAsked")
+        facts = reply.get("record") or {}  # what its engine says of it
         for port in output_ports:
             item = written.get(port) or {}
             frames = ""
             if medium == "video":
-                frames = _video_figures(item, asked, reply.get("framesRule"))
+                frames = _video_figures(item, facts.get("framesAsked"), facts.get("framesRule"))
             # A video's each port is a call of its own, with its own time.
             took = item.get("ms", reply.get("inferenceMs", 0))
             if table.runs_on is not None and _SAID_FIRST[medium] not in item:
@@ -2365,16 +2363,13 @@ def invoke_generation(
                 debug_meta[field] = loaded[field]
         # What an engine of a folder says for the record (``job.record``), under
         # a name of its own or one of those above, never over what wfpy says.
-        for facts in (loaded.get("record"), reply.get("record")):
-            for field, value in (facts or {}).items():
+        for said_of in (loaded.get("record") or {}, facts):
+            for field, value in said_of.items():
                 if field in RUNNERS_FACTS:
                     field = f"engine{field[:1].upper()}{field[1:]}"
                 debug_meta.setdefault(str(field), value)
         if "peakMb" in reply:
             debug_meta["peakMb"] = reply["peakMb"]
-        for field in ("vaeTiling", "framesAsked"):
-            if field in reply:
-                debug_meta[field] = reply[field]
         for note in reply.get("notes") or []:
             say(f"[wfpy][agent] {instance}: {note}")
         for note in reply.get("notesOnce") or []:
@@ -2397,16 +2392,6 @@ def invoke_generation(
                 f"({resolved.residency_said()}){now}"
             )
             debug_meta["releasedAfter"] = after
-        dropped = reply.get("soundDropped")
-        if isinstance(dropped, dict):
-            words = dropped.pop("said", "")
-            # Once a run for each agent: every firing would say the same.
-            said_once = getattr(generations, "said_once", None)
-            if said_once is None or ("soundDropped", instance) not in said_once:
-                say(f"[wfpy][agent] {instance}: {words}")
-                if said_once is not None:
-                    said_once.add(("soundDropped", instance))
-            debug_meta["soundDropped"] = dropped
         response = {"outputs": {port: str(written[port]["path"]) for port in written}}
         return json.dumps(response), [], None, debug_meta
     except Exception as exc:  # noqa: BLE001 - the 4-tuple carries it

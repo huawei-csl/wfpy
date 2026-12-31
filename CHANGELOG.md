@@ -80,10 +80,10 @@ and Claude Code a turn as well.
   `weights_mb`, `load`, `release`, `search`, `inspect`), in the
   model's own process and in the download's: no engine's code runs in wfpy or in
   its model host. A run that downloads a model first says that it is loading
-  once the files are here, and no more before it too. A sound it makes is under a
-  hidden name until every output of the firing is made, and one that ran out of
-  memory is told what makes a sound fit: fewer seconds, an offload, a smaller
-  dtype. The commands, their lines and their JSON stay, and
+  once the files are here, and no more before it too. A sound or a video it makes
+  is under a hidden name until every output of the firing is made, and one that
+  ran out of memory is told what makes its kind fit: fewer seconds of a sound,
+  fewer frames of a video. The commands, their lines and their JSON stay, and
   `wfpy models list --check --json` now gives the folder of a model of the hub that
   is here (`path`). One that a run could not check is now said too (`not checked, and
   the run starts all the same`). wfpy reads its old notes in the Hugging Face cache

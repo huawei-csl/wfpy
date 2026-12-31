@@ -1409,13 +1409,10 @@ def _oom_message(
     exc: BaseException,
     model: Any = None,
     *,
-    video: bool = False,
     advice: str = "",
 ) -> str:
     """The message of an out-of-memory error; what is loaded besides
-    ``model``, which the host releases. A video's names the two settings to
-    try: the VAE's tiling, which its decode needs on a GPU of 32 GB, and an
-    offload."""
+    ``model``, which the host releases."""
     loaded = [entry for entry in host.loaded_entries() if entry.model is not model]
     head = (
         f"host '{host.name}' ({device}) ran out of memory {doing} '{name}': {_first_line(exc)}. "
@@ -1423,12 +1420,6 @@ def _oom_message(
     )
     if advice:
         return head + advice
-    if video:
-        return head + (
-            "Two settings make a video fit: the VAE's tiling (options['vae_tiling'], on unless "
-            f'the agent turns it off), and an offload in [models.{name}] (offload = "model", '
-            'then "sequential"); fewer frames or a smaller size fit too.'
-        )
     return head + (
         f"Give the host more memory, ask for a smaller size, or set an offload in [models.{name}]."
     )
@@ -3448,9 +3439,8 @@ def _generate_in_the_worker(
     try:
         reply = engine.generate(model, request, cancel, step)
     except _oom_of(engine) as exc:
-        video = getattr(model, "kind", "") == "video"
         host: Any = whost
-        said = _oom_message(host, device, "generating with", whost.label, exc, model, video=video)
+        said = _oom_message(host, device, "generating with", whost.label, exc, model)
         # Only the engine knows whether its pipeline raised it.
         untrusted = bool(getattr(exc, "untrusted", False))
         if not untrusted:
@@ -5182,14 +5172,14 @@ class FolderEngine(Engine):
                 raise
             failed = self._fault("the engine raised job.Cancelled, and nothing was stopped", exc)
         except BaseException as exc:  # noqa: BLE001 - answered, never left without a reply
-            failed = self._said(function, exc, str(given[-1]._asked.get("kind") or ""))
+            failed = self._said(function, exc, given[-1])
         finally:
             given[-1]._left()
         # Once the handler has ended: the error held the call's frames, and
         # the tensors in them.
         raise failed
 
-    def _said(self, function: str, exc: BaseException, kind: str) -> HostError:
+    def _said(self, function: str, exc: BaseException, job: _EngineJob) -> HostError:
         given: dict[str, Any] = {}
         for name in ("code", "message", "lora", "untrusted"):
             try:
@@ -5212,7 +5202,7 @@ class FolderEngine(Engine):
             label, model = getattr(host, "label", ""), getattr(host, "model", None)
             in_host: Any = host
             said = _oom_message(
-                in_host, self._device, doing, label, exc, model, advice=self._advice(label, kind)
+                in_host, self._device, doing, label, exc, model, advice=self._advice(label, job)
             )
             return HostError("out-of-memory", said, untrusted=True)
         traceback.print_exc()
@@ -5251,10 +5241,16 @@ class FolderEngine(Engine):
             f"Detail: {function} returned {said}, of type {type(answer).__name__}"
         )
 
-    def _advice(self, name: str, kind: str) -> str:
-        """What makes a model of the ``kind`` fit, of what this engine takes."""
-        takes = self.about.get("takes") or []
+    def _advice(self, name: str, job: _EngineJob) -> str:
+        """What makes what a ``job`` was asked fit, of what this engine takes."""
+        takes, kind = self.about.get("takes") or [], str(job._asked.get("kind") or "")
         ways = ["give the host more memory"]
+        if kind == "video":
+            # Its decode takes the most: 32 GB is not enough for one of some
+            # models where the VAE does not tile.
+            if "vae_tiling" in takes and not job.option("vae_tiling"):
+                ways.append("set options['vae_tiling'] to true")
+            ways += ["ask for fewer frames"] if "frames" in takes else []
         ways += ["ask for a smaller size"] if "size" in takes and kind != "audio" else []
         ways += ["ask for fewer seconds"] if "seconds" in takes and kind == "audio" else []
         ways += [f"set an offload in [models.{name}]"] if "offload" in takes else []

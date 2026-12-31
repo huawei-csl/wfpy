@@ -494,8 +494,6 @@ def test_a_sampler_is_for_images_and_its_refusal_on_a_video_says_why() -> None:
         "flow matching, and CogVideoX's shifts its noise schedule (snr_shift_scale), which "
         "every scheduler of the table drops"
     )
-    # The host refuses one in the same words.
-    assert gen._ONE_KIND_WHY["video"]["sampler"] == driver._NO_SAMPLER
 
 
 def test_loras_on_a_video_are_refused_with_the_reason() -> None:
@@ -507,7 +505,6 @@ def test_loras_on_a_video_are_refused_with_the_reason() -> None:
         "layers its file has weights for, counted against the layers that took it) is held to "
         "image pipelines, and to no video model's transformer"
     )
-    assert gen._ONE_KIND_WHY["video"]["loras"] == driver._NO_VIDEO_LORA
 
 
 @pytest.mark.parametrize(

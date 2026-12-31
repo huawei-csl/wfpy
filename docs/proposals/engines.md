@@ -820,9 +820,10 @@ therefore reads the exception and not its class:
   first, or neither is said as what it is.
 - PyTorch's out-of-memory error becomes `out-of-memory`. Its advice names what
   the engine lists: `offload` and a smaller `dtype` where they are in
-  `[table]`, a smaller `size` of a picture or a video and fewer `seconds` of a
-  sound where they are in `[options]`. The
-  model's process is ended, since the error can leave tensors on the device.
+  `[table]`, a smaller `size` of a picture or a video, a video's `vae_tiling`
+  where it was off and fewer `frames`, and fewer `seconds` of a sound, where
+  they are in `[options]`. The model's process is ended, since the error can
+  leave tensors on the device.
 - **Any other exception is `failed`**, `SystemExit` and `KeyboardInterrupt`
   included, which command-line code reused as a library raises. So are a
   `job.Cancelled` where nothing was cancelled, and a code the contract does not

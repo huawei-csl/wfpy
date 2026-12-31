@@ -10,6 +10,7 @@ library are imported when they are first used.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import importlib.util
 import inspect as python_inspect
@@ -25,6 +26,7 @@ import tempfile
 import threading
 import time
 import traceback
+from collections.abc import Iterator
 from typing import TYPE_CHECKING, Any, Callable
 
 if TYPE_CHECKING:
@@ -121,24 +123,10 @@ _FROM_PIPE = {
 _IMAGE_OPTIONS = ("size", "steps", "guidance", "strength", "sampler", "shift", "extra")
 #: The options the engine maps onto a video pipeline's call, the frame rate
 #: of the file, and the VAE's tiling of the call (on unless the agent turns
-#: it off). A video model takes no sampler of wfpy's table (``_NO_SAMPLER``).
+#: it off). A video model takes no sampler of wfpy's table.
 _VIDEO_OPTIONS = (
     "size", "steps", "guidance", "frames", "fps", "strength", "vae_tiling", "shift", "extra"
 )  # fmt: skip
-#: Why a video agent takes no ``sampler``: refused by the decorator as by the
-#: host, in these words.
-_NO_SAMPLER = (
-    "a video model takes no sampler of wfpy's table in this version: Wan's, LTX's and Sana's "
-    "schedulers are of flow matching, and CogVideoX's shifts its noise schedule "
-    "(snr_shift_scale), which every scheduler of the table drops"
-)
-#: Why a video agent takes no ``loras``: refused by the decorator as by the
-#: host, in these words.
-_NO_VIDEO_LORA = (
-    "the engine loads LoRAs into image models only in this version: its check that a LoRA is "
-    "taken whole (the layers its file has weights for, counted against the layers that took "
-    "it) is held to image pipelines, and to no video model's transformer"
-)
 #: The frame rate a family's video is made to be played at, where the
 #: agent gives no ``fps`` and the call takes no ``frame_rate``: the rate
 #: diffusers 0.43.0's own example of the pipeline writes its video at (the
@@ -388,9 +376,9 @@ class DiffusersEngine(FolderEngine):
         self._modules(host)  # its worker may have been started for a look
         return super().room_device(host)
 
-    def _said(self, function: str, exc: BaseException, kind: str) -> HostError:
+    def _said(self, function: str, exc: BaseException, job: Any) -> HostError:
         # Its errors are the host's own already, with their pieces.
-        return exc if isinstance(exc, HostError) else super()._said(function, exc, kind)
+        return exc if isinstance(exc, HostError) else super()._said(function, exc, job)
 
     def _modules(self, host: Host) -> tuple[Any, Any]:
         with self._guard:
@@ -536,9 +524,7 @@ class DiffusersEngine(FolderEngine):
         cancel: Request,
         on_step: Callable[[int, int], None],
     ) -> dict[str, Any]:
-        if model.kind == "video":
-            return self._generate_video(model, request, cancel, on_step)
-        if model.kind == "audio":
+        if model.kind != "image":
             return super().generate(model, request, cancel, on_step)
         torch = self._torch
         inputs = {str(role): str(path) for role, path in (request.get("inputs") or {}).items()}
@@ -671,193 +657,6 @@ class DiffusersEngine(FolderEngine):
         unused = _negative_prompt_unused(pipe, request.get("negativePrompt"))
         if unused is not None:
             reply["notes"] = [unused]
-        return reply
-
-    def _generate_video(
-        self,
-        model: DiffusersModel,
-        request: dict[str, Any],
-        cancel: Request,
-        on_step: Callable[[int, int], None],
-    ) -> dict[str, Any]:
-        """A video for each output port, each a call of the pipeline the model
-        names, with the port's seed: text to video, or image to video from
-        the reference where the pipeline's call takes an image. A cancel ends
-        the generation at the end of a step, or between two ports."""
-        torch = self._torch
-        inputs = {str(role): str(path) for role, path in (request.get("inputs") or {}).items()}
-        pipe = model.pipelines[model.base]
-        if set(inputs) - {"reference"}:
-            raise HostError(
-                "bad-options",
-                "the diffusers engine takes one image input for a video, its reference (the first "
-                f"frame of an image-to-video model), not {', '.join(sorted(inputs))}",
-            )
-        if inputs and "image" not in _call_parameters(pipe):
-            # A text-to-video model given a reference: its image-to-video
-            # form, made of the same modules where its configs allow it.
-            pipe = model.pipeline(self._diffusers, "image-to-video")
-        name = type(pipe).__name__
-        params = _call_parameters(pipe)
-        image = params.get("image")
-        if image is not None and image.default is python_inspect.Parameter.empty and not inputs:
-            raise HostError(
-                "bad-options",
-                f"{name} makes a video from an image: give the agent an image input, the video's "
-                "first frame",
-            )
-        if request.get("loras"):
-            raise HostError(
-                "bad-options", f"{_NO_VIDEO_LORA}: remove options['loras'] from the video agent"
-            )
-        options = dict(request.get("options") or {})
-        if "sampler" in options:
-            raise HostError("bad-options", f"{_NO_SAMPLER}: remove options['sampler']")
-        unknown = sorted(set(options) - set(_VIDEO_OPTIONS))
-        if unknown:
-            raise HostError(
-                "bad-options",
-                f"the diffusers engine takes no option {', '.join(unknown)} for a video; it "
-                f"takes {', '.join(_VIDEO_OPTIONS)}",
-            )
-        outputs = list(request.get("outputs") or [])
-        if any(str(o.get("ext") or "").lower() == ".mp4" for o in outputs):
-            _check_mp4_writer(model.host)
-        utils = importlib.import_module("diffusers.utils")
-        pil = importlib.import_module("PIL.Image")
-        ops = importlib.import_module("PIL.ImageOps")
-        images = {role: _open_image(pil, ops, role, path) for role, path in inputs.items()}
-        # Every call is made, and so checked, before the first runs.
-        calls = [
-            _video_call(pipe, request, options, images, output, model.device, torch)
-            for output in outputs
-        ]
-        _check_size(pipe, options, "frames")
-        vae = getattr(pipe, "vae", None)
-        tiles = _tiles(vae)
-        wanted = bool(options.get("vae_tiling", True))
-        if wanted and not tiles and "vae_tiling" in options:
-            raise HostError(
-                "bad-options",
-                f"{name} has no VAE that tiles: remove options['vae_tiling']",
-            )
-        tiled = wanted and tiles
-        oom = _oom_types(torch)
-        count = len(outputs)
-        written: list[dict[str, Any]] = []
-        sound_dropped = False
-        steps: Any = None
-        # The VAE's tiling and the shift's scheduler are this call's: the
-        # load's state is back after it.
-        held = bool(getattr(vae, "use_tiling", False)) if tiles else False
-        shifted = _shifted(pipe, options)
-        own = pipe.scheduler if shifted is not None else None
-        try:
-            _set_tiling(vae, tiles, tiled, name)
-            if shifted is not None:
-                pipe.scheduler = shifted
-            for index, (output, (call, fps, origin)) in enumerate(zip(outputs, calls)):
-                if cancel.cancelled.is_set():
-                    # Between two ports, as at the end of a step.
-                    raise Cancelled()
-                began = time.monotonic()
-                stepped = [False]
-
-                def step_end(
-                    pipeline: Any,
-                    step: int,
-                    timestep: Any,
-                    tensors: dict[str, Any],
-                    index: int = index,
-                    call: dict[str, Any] = call,
-                    stepped: list[bool] = stepped,
-                ) -> Any:
-                    stepped[0] = True
-                    total = int(
-                        getattr(pipeline, "num_timesteps", None)
-                        or call.get("num_inference_steps")
-                        or 0
-                    )
-                    on_step(index * total + int(step) + 1, total * count)
-                    return tensors
-
-                call["callback_on_step_end"] = step_end
-                failed: HostError | None = None
-                try:
-                    result = pipe(**call)
-                except (Cancelled, HostError):
-                    raise
-                except oom as exc:
-                    _not_called_again(exc)
-                    raise
-                except ValueError as exc:
-                    if stepped[0]:
-                        failed = HostError(
-                            "failed", f"{name} raised ValueError: {exc}", untrusted=True
-                        )
-                    else:
-                        failed = HostError("bad-options", f"{name} refused the options: {exc}")
-                except Exception as exc:  # noqa: BLE001 - the pipeline is not called again
-                    traceback.print_exc()
-                    said = f"{name} raised {type(exc).__name__}: {exc}"
-                    failed = HostError("failed", said, untrusted=True)
-                if failed is not None:
-                    # Raised once the handler has ended (the traceback holds
-                    # the call's frames and the tensors in them).
-                    raise failed
-                frames = list((getattr(result, "frames", None) or [[]])[0])
-                if getattr(result, "audio", None) is not None:
-                    # LTX-2's call gives the sound it made with the video
-                    # (`LTX2PipelineOutput.audio`): not kept, and said.
-                    sound_dropped = True
-                del result
-                if not frames:
-                    raise HostError("failed", f"{name} made no frame for output {output['port']!r}")
-                _check_not_blank_video(frames, output, model, name)
-                steps = getattr(pipe, "num_timesteps", None) or call.get("num_inference_steps")
-                item = _write_video(utils, pil, frames, output, fps)
-                item["fpsFrom"] = origin
-                item["ms"] = int((time.monotonic() - began) * 1000)
-                written.append(item)
-                del frames
-        except BaseException:
-            # A generation that ends without its every video delivers none:
-            # the files of the ports before are taken away.
-            for item in written:
-                try:
-                    os.remove(item["path"])
-                except OSError:
-                    pass
-            raise
-        finally:
-            _set_tiling(vae, tiles, held, name)
-            if shifted is not None:
-                pipe.scheduler = own
-        agent = (request.get("parameters") or {}).get("instance") or request.get("label")
-        reply: dict[str, Any] = {
-            **(
-                {"soundDropped": {"pipeline": name, "said": _sound_dropped(name, f"{agent}'s")}}
-                if sound_dropped
-                else {}
-            ),
-            "outputs": written,
-            "steps": steps,
-            "pipeline": name,
-            "vaeTiling": tiled,
-        }
-        notes = []
-        if not tiles and wanted:
-            notes.append(f"vae_tiling: {name} has no VAE that tiles; it was not tiled")
-        asked = options.get("frames")
-        if asked is not None and any(item["framesMade"] != asked for item in written):
-            reply["framesAsked"] = int(asked)
-            rule = _frames_rule(pipe)
-            if rule:
-                reply["framesRule"] = rule
-        unused = _negative_prompt_unused(pipe, request.get("negativePrompt"), calls[0][0])
-        notes += [unused] if unused is not None else []
-        if notes:
-            reply["notes"] = notes
         return reply
 
     def _lora_path(self, model: DiffusersModel, lora: dict[str, Any]) -> str:
@@ -2257,8 +2056,8 @@ def _video_call(
             raise HostError("bad-options", f"{name} takes no {arg}, which {given_by} gives")
         call[arg] = value
 
-    if request.get("negativePrompt") is not None:
-        put("negative_prompt", str(request["negativePrompt"]), "the negative prompt")
+    if request["negative_prompt"] is not None:
+        put("negative_prompt", str(request["negative_prompt"]), "the negative prompt")
     if options.get("size"):
         call["width"], call["height"] = _size(options, (0, 0))
     if "frames" in options:
@@ -3331,31 +3130,103 @@ def release(model: DiffusersModel, job: Any) -> None:
 
 
 def generate(model: DiffusersModel, request: dict[str, Any], job: Any) -> None:
-    """A sound for each output, each a call of the pipeline the model names
-    with the output's seed: its length ``options["seconds"]`` (the pipeline's
-    own where not given), written from the waveform the call gives at the
-    rate its VAE says. A cancel ends it at the end of a step, or between two
-    outputs."""
-    torch, pipe = job._engine._torch, model.pipelines[model.base]
-    options, outputs, name = request["options"], request["outputs"], type(pipe).__name__
-    unknown = sorted(set(options) - set(_AUDIO_OPTIONS))
-    if unknown:
+    """A file for each output, each a call of the pipeline with the output's
+    seed. Every call is made, and so checked, before the first runs; a cancel
+    ends the generation at the end of a step, or between two outputs."""
+    makes = {"video": _videos, "audio": _sounds}
+    negative = makes[request["kind"]](model, request, job)
+    if negative is not None:
+        job.note(negative)
+
+
+def _videos(model: DiffusersModel, request: dict[str, Any], job: Any) -> str | None:
+    """Text to video, or image to video from the reference: by the pipeline
+    the model names where its call takes an image, else by its image-to-video
+    form, made of the same modules where its configs allow it."""
+    torch, options, outputs = job._engine._torch, request["options"], request["outputs"]
+    if set(request["inputs"]) - {"reference"}:
         raise HostError(
             "bad-options",
-            f"the diffusers engine takes no option {', '.join(unknown)} for a sound; it "
-            f"takes {', '.join(_AUDIO_OPTIONS)}",
+            "the diffusers engine takes one image input for a video, its reference (the first "
+            f"frame of an image-to-video model), not {', '.join(sorted(request['inputs']))}",
         )
-    # Every call is made, and so checked, before the first runs.
+    pipe = model.pipelines[model.base]
+    if request["inputs"] and "image" not in _call_parameters(pipe):
+        pipe = model.pipeline(job._engine._diffusers, "image-to-video")
+    name, image = type(pipe).__name__, _call_parameters(pipe).get("image")
+    must = image is not None and image.default is python_inspect.Parameter.empty
+    if must and not request["inputs"]:
+        raise HostError(
+            "bad-options",
+            f"{name} makes a video from an image: give the agent an image input, the video's "
+            "first frame",
+        )
+    _takes_only(options, _VIDEO_OPTIONS, "a video")
+    if any(output["ext"] == ".mp4" for output in outputs):
+        _check_mp4_writer(model.host)
+    utils, pil = importlib.import_module("diffusers.utils"), importlib.import_module("PIL.Image")
+    ops = importlib.import_module("PIL.ImageOps")
+    images = {role: _open_image(pil, ops, role, path) for role, path in request["inputs"].items()}
+    calls = [
+        _video_call(pipe, request, options, images, output, model.device, torch)
+        for output in outputs
+    ]
+    _check_size(pipe, options, "frames")
+    vae = getattr(pipe, "vae", None)
+    tiles, wanted = _tiles(vae), bool(options.get("vae_tiling", True))
+    if wanted and not tiles:
+        if "vae_tiling" in options:
+            said = f"{name} has no VAE that tiles: remove options['vae_tiling']"
+            raise HostError("bad-options", said)
+        job.note(f"vae_tiling: {name} has no VAE that tiles; it was not tiled")
+    # The VAE's tiling is this generation's: the load's is back after it.
+    held = bool(getattr(vae, "use_tiling", False)) if tiles else False
+    asked, made, sound = options.get("frames"), set(), False
+    with _its_scheduler(pipe, _shifted(pipe, options)):
+        try:
+            _set_tiling(vae, tiles, wanted, name)
+            for index, (output, (call, fps, origin)) in enumerate(zip(outputs, calls)):
+                if job.cancelled():
+                    raise Cancelled()
+                began = time.monotonic()
+                result = _called(pipe, call, torch, job, index, len(outputs))
+                frames = list((getattr(result, "frames", None) or [[]])[0])
+                sound = sound or getattr(result, "audio", None) is not None
+                del result
+                if not frames:
+                    raise HostError("failed", f"{name} made no frame for output {output['port']!r}")
+                _check_not_blank_video(frames, output, model, name)
+                made.add(len(frames))
+                with _writing():
+                    facts = _write_video(utils, pil, frames, output, fps)
+                del frames
+                ms = int((time.monotonic() - began) * 1000)
+                job.wrote(output, **facts, fpsFrom=origin, ms=ms)
+        finally:
+            _set_tiling(vae, tiles, held, name)
+    job.record(steps=_steps_of(pipe, calls[0][0]) or None, vaeTiling=wanted and tiles)
+    if asked is not None and made != {asked}:
+        rule = _frames_rule(pipe)
+        job.record(framesAsked=int(asked), **({"framesRule": rule} if rule else {}))
+    if sound:
+        # LTX-2's call gives the sound it made with the video
+        # (`LTX2PipelineOutput.audio`): not kept, and said.
+        job.note(_sound_dropped(name, f"{request['agent']}'s"), once=True)
+        job.record(soundDropped={"pipeline": name})
+    return _negative_prompt_unused(pipe, request["negative_prompt"], calls[0][0])
+
+
+def _sounds(model: DiffusersModel, request: dict[str, Any], job: Any) -> str | None:
+    """Each of the length ``options["seconds"]`` (the pipeline's own where not
+    given), written from the waveform the call gives at the rate its VAE
+    says."""
+    torch, pipe = job._engine._torch, model.pipelines[model.base]
+    options, outputs, name = request["options"], request["outputs"], type(pipe).__name__
+    _takes_only(options, _AUDIO_OPTIONS, "a sound")
     calls = [_audio_call(pipe, request, options, output, model.device, torch) for output in outputs]
     _check_sound_length(pipe, name, options)
     rate = _sampling_rate(pipe)
-    # The shift's scheduler is this generation's: the model's own comes back
-    # after it, however it ends.
-    shifted = _shifted(pipe, options)
-    own = pipe.scheduler if shifted is not None else None
-    try:
-        if shifted is not None:
-            pipe.scheduler = shifted
+    with _its_scheduler(pipe, _shifted(pipe, options)):
         for index, (output, call) in enumerate(zip(outputs, calls)):
             if job.cancelled():
                 raise Cancelled()
@@ -3367,12 +3238,43 @@ def generate(model: DiffusersModel, request: dict[str, Any], job: Any) -> None:
             job.write_sound(output, audios[0], rate)
             del audios
             job.wrote(output, ms=int((time.monotonic() - began) * 1000))
+    return _negative_prompt_unused(pipe, request["negative_prompt"], calls[0])
+
+
+def _takes_only(options: dict[str, Any], takes: tuple[str, ...], what: str) -> None:
+    """No option is dropped without a word: wfpy lets through those that
+    ``engine.toml`` lists."""
+    unknown = sorted(set(options) - set(takes))
+    if unknown:
+        raise HostError(
+            "bad-options",
+            f"the diffusers engine takes no option {', '.join(unknown)} for {what}; it takes "
+            f"{', '.join(takes)}",
+        )
+
+
+@contextlib.contextmanager
+def _writing() -> Iterator[None]:
+    """An error of the disk as a file is written: none of the model's, which
+    stays loaded."""
+    try:
+        yield
+    except OSError as exc:
+        raise HostError("failed", _error_words(exc)) from None
+
+
+@contextlib.contextmanager
+def _its_scheduler(pipe: Any, scheduler: Any) -> Iterator[None]:
+    """The ``scheduler`` of one generation, None for the model's own, which is
+    back after it, however it ends."""
+    own = pipe.scheduler if scheduler is not None else None
+    try:
+        if scheduler is not None:
+            pipe.scheduler = scheduler
+        yield
     finally:
-        if shifted is not None:
+        if scheduler is not None:
             pipe.scheduler = own
-    unused = _negative_prompt_unused(pipe, request["negative_prompt"], calls[0])
-    if unused is not None:
-        job.note(unused)
 
 
 def _steps_of(pipe: Any, call: dict[str, Any]) -> int:
@@ -3997,15 +3899,14 @@ def _write_video(
     """Write one video at the path the request gives, in the format of its
     extension: an .mp4 through diffusers' ``export_to_video`` (imageio's
     ffmpeg, libx264), a .gif through ``export_to_gif`` (Pillow). Its
-    figures are the file's: a GIF's frame count is read back (Pillow merges
-    a frame equal to the one before it, its time added to that one's), and
-    its rate is the one its frame time in hundredths of a second gives
-    (``export_to_gif`` writes ``1000 // fps`` ms, which Pillow truncates)."""
+    figures, which it gives, are the file's: a GIF's frame count is read back
+    (Pillow merges a frame equal to the one before it, its time added to that
+    one's), and its rate is the one its frame time in hundredths of a second
+    gives (``export_to_gif`` writes ``1000 // fps`` ms, which Pillow
+    truncates)."""
     path = str(output["path"])
     width, height = frames[0].size
     item: dict[str, Any] = {
-        "port": output.get("port"),
-        "path": path,
         "width": width,
         "height": height,
         "frames": len(frames),

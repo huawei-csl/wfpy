@@ -4056,8 +4056,8 @@ patching.
 
 **Frame counts are said, never silent.** A pipeline may make another count
 than the one asked, and the reply gives the frames written beside the count
-asked (`framesAsked`), with a rule (`framesRule`) only where wfpy knows one
-that holds for every count. CogVideoX's is such a rule. Its call makes
+asked (`framesAsked` of its `record`), with a rule (`framesRule`) only where
+the engine knows one that holds for every count. CogVideoX's is such a rule. Its call makes
 `latent_frames = (num_frames - 1) // vae_scale_factor_temporal + 1` latent
 frames, and its VAE decodes them two at a time, the first three together when
 their count is odd (`AutoencoderKLCogVideoX._decode`,
@@ -4074,7 +4074,7 @@ the count written, and no rule.
 
 **A video model's own sound.** LTX-2's call gives the sound it made with the
 frames (`LTX2PipelineOutput.audio`, from its `audio_vae` and `vocoder`). A
-video agent keeps only the frames: the reply says `soundDropped`
+video agent keeps only the frames: the reply's `record` says `soundDropped`
 (`{"pipeline": ...}`), the run prints one line once a run for each agent
 (`f: this model makes sound with its video, but a video agent keeps only the
 picture, so f's .mp4 has no sound. Detail: LTX2Pipeline gives its sound as
@@ -4199,8 +4199,9 @@ tiles where it holds `use_tiling`: every VAE of diffusers has `enable_tiling`
 attribute, not the method. A VAE that cannot tile runs untiled where the agent
 gave no `vae_tiling`, and the reply says so; a `true` the agent wrote is
 refused; an error of the VAE's own as its tiling is turned on or off is said
-as the VAE's (`failed`), and the pipeline is not called. An out-of-memory error of a video names the two
-settings to try: `vae_tiling`, and an offload in the model's table. The MP4 of
+as the VAE's (`failed`), and the pipeline is not called. An out-of-memory
+error of a video names what makes one fit: `vae_tiling` where it is off, fewer
+frames, a smaller size, an offload or a smaller dtype in the model's table. The MP4 of
 the tiled run is 152 KB (h264, yuv420p, 720 by 480, 8 fps, 49 frames, 6.1 s),
 written in 0.85 s; its GIF is 6.9 MB, written in 5.4 s.
 
