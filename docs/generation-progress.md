@@ -121,6 +121,9 @@ An object of `generated` has the output's `port`, its file's `path`, and:
 | a video | `width`, `height`, `seconds` (how long the file plays), `frames` (in the file), `fps` (asked). `framesMade` where it is known: a GIF merges a frame equal to the one before it, so its `frames` can be fewer. `fileFps` where a GIF's own rate is not the one asked |
 | a sound | `seconds`, `sampleRate`, `channels` |
 
+Each has `sizeBytes` too, the size of the file, but for a picture of the
+diffusers engine and a file of `http-media`.
+
 `seconds` beside `width` is a video, `seconds` beside `sampleRate` a sound.
 wfpy's own drivers say all of them, and more beside (`seed`, `ms`).
 An engine of a project says these facts itself (`job.wrote`), so any of them can
@@ -129,7 +132,7 @@ be missing: for a video, wfpy works `seconds` out where the engine said
 extension of `path` says what it is.
 
 ```json
-{"port": "Clip", "path": "/runs/r1/work/generated/clip.mp4", "width": 832, "height": 480, "frames": 81, "framesMade": 81, "fps": 16, "seconds": 5.062}
+{"port": "Clip", "path": "/runs/r1/work/generated/clip.mp4", "width": 832, "height": 480, "frames": 81, "framesMade": 81, "fps": 16, "seconds": 5.062, "sizeBytes": 1482231}
 ```
 
 The run's record lists the same objects in its own `generated`.

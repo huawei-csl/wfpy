@@ -785,6 +785,15 @@ def test_a_fault_a_run_would_meet_is_found(
          DATA.replace('[".wav"]', '[".wav", ".ogg"]\nwrites = true'),
          "number of channels it reports are those of the file. Not read: the .ogg file.",
          "`writes = true` where your code writes the file itself and not `job.write_sound`"),
+        # A file of its own in the place of the one `write_sound` wrote, of which
+        # it says less: what wfpy knew of the first is not held to the second.
+        (CODE.replace(WRITES, WRITES + "        import wave\n"
+                      "        with wave.open(output['path'], 'wb') as own:\n"
+                      "            own.setparams((2, 2, 8000, 0, 'NONE', ''))\n"
+                      "            own.writeframes(bytes([0, 40 + output['seed'] % 80]) * 32000)\n"
+                      "        job.wrote(output, seconds=2, sampleRate=8000)\n"), DATA,
+         "The length and rate it reports are those of the file.",
+         "until you write another in its place"),
         # A number of a library's own class, and steps of no known total.
         (CODE.replace(", len(outputs) * steps)", ")") + "        import fractions\n"
          "        job.wrote(output, channels=fractions.Fraction(1))\n", DATA,

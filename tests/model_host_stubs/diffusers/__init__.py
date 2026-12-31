@@ -2022,6 +2022,7 @@ class _Waveform:
         return self._map(float, "float32")
 
     def cpu(self) -> _Waveform:
+        stub.writes()
         return self
 
     def isfinite(self) -> _Waveform:

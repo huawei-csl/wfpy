@@ -4672,6 +4672,9 @@ class _EngineJob:
         self.notes_once: list[str] = []
         self.facts: dict[str, Any] = {}
         self.written: dict[str, dict[str, Any]] = {}
+        #: What wfpy knows of each file it wrote itself (`write_sound`), and
+        #: which file that was.
+        self._of_wfpy: dict[str, tuple[dict[str, Any], Any]] = {}
         #: What was said and not read, and what there is still room for.
         self._left_out: list[str] = []
         self._room_left = SAID_BYTES
@@ -4868,10 +4871,21 @@ class _EngineJob:
 
     def wrote(self, output: dict[str, Any], **facts: Any) -> None:
         port = str(output.get("port") if isinstance(output, dict) else _text_of(output))
-        if port in {o["port"] for o in self._asked.get("outputs") or []}:
+        if self._is_output(port):
             self.written.setdefault(port, {}).update(self._read(facts, f" of output {port!r}"))
-        else:
-            self._leave_out(f"what it wrote for {port!r}, which is no output of this agent")
+
+    def _is_output(self, port: str) -> bool:
+        if port in {o["port"] for o in self._asked.get("outputs") or []}:
+            return True
+        self._leave_out(f"what it wrote for {port!r}, which is no output of this agent")
+        return False
+
+    def said_of(self, port: str, path: str) -> dict[str, Any]:
+        """What the record says of the file at ``path``: what the engine said,
+        over what wfpy knows of the file it wrote, where it is still that file
+        and the engine wrote no other in its place."""
+        known, was = self._of_wfpy.get(port, ({}, None))
+        return {**(known if was == _which_file(path) else {}), **self.written.get(port, {})}
 
     def write_sound(self, output: dict[str, Any], samples: Any, rate: int) -> None:
         port = output["port"]
@@ -4891,7 +4905,11 @@ class _EngineJob:
         except OSError as exc:
             # The disk's, and none of the model's, which stays loaded.
             raise HostError("failed", _error_words(exc)) from None
-        self.wrote(output, **{k: v for k, v in made.items() if k not in ("port", "path")})
+        if self._is_output(port):
+            known = {k: v for k, v in made.items() if k not in ("port", "path")}
+            before = self.written.get(port, {})
+            self.written[port] = {k: v for k, v in before.items() if k not in known}
+            self._of_wfpy[port] = known, _which_file(output["path"])
 
     def _nothing_heard(self, sound: _Sound, port: Any, rate: int) -> str:
         """What is wrong with a ``sound`` of silence, or whose samples are not
@@ -4920,6 +4938,15 @@ class _EngineJob:
 
     def _table(self) -> str:
         return f"[models.{self._asked.get('name')}]"
+
+
+def _which_file(path: Any) -> tuple[int, ...] | None:
+    """What tells the file at ``path`` from another written there."""
+    try:
+        now = os.stat(path)
+    except OSError:
+        return None
+    return now.st_dev, now.st_ino, now.st_size, now.st_mtime_ns
 
 
 def _sound_of_numbers(samples: Any, port: Any) -> _Sound:
@@ -5204,7 +5231,12 @@ class FolderEngine(Engine):
             said = _oom_message(
                 in_host, self._device, doing, label, exc, model, advice=self._advice(label, job)
             )
-            return HostError("out-of-memory", said, untrusted=True)
+            # The model goes, unless the engine says that the error came from
+            # beside it (`untrusted` false on the error it lets through).
+            kept = given["untrusted"] is False
+            if kept:
+                traceback.print_exc()
+            return HostError("out-of-memory", said, untrusted=not kept)
         traceback.print_exc()
         if isinstance(exc, SystemExit):
             said = f"the engine's code called sys.exit({_text_of(exc.code)}), "
@@ -5870,9 +5902,10 @@ class FolderEngine(Engine):
                     )
             written = []
             for o, to in zip(outputs, request["outputs"]):
+                said_of_it = door.said_of(o["port"], o["path"])
                 os.replace(o["path"], str(to["path"]))
                 written.append({
-                    **door.written.get(o["port"], {}), "port": to.get("port"), "path": to["path"],
+                    **said_of_it, "port": to.get("port"), "path": to["path"],
                     "sizeBytes": os.path.getsize(str(to["path"])),
                 })  # fmt: skip
         finally:
