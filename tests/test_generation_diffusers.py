@@ -1422,6 +1422,7 @@ def test_device_dtype_and_offload_act_on_the_load(
     env: dict[str, str],
     dtype: str,
     placed: tuple[str, str],
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     source = _project(tmp_path, stub_python, _folder_model(tmp_path, table=model), host=host, **env)
     _run(_flow(_illustrator()), tmp_path, source)
@@ -1433,23 +1434,52 @@ def test_device_dtype_and_offload_act_on_the_load(
     else:
         (offload,) = _events(tmp_path, "pipe.offload")
         assert (offload["kind"], offload["device"]) == (how, device)
+        assert f"; {dtype} on {device}, offload {how}; " in capsys.readouterr().out
         assert _events(tmp_path, "pipe.to") == []
     (call,) = _events(tmp_path, "pipe.call")
     assert call["generator_devices"] == [device]
 
 
-def test_an_offload_off_cuda_is_refused(tmp_path: Path, stub_python: str) -> None:
-    source = _project(
-        tmp_path,
-        stub_python,
-        _folder_model(tmp_path, table='offload = "model"'),
-        host='device = "cpu"',
-    )
+#: A model of the hub that is not here, and that the run may download.
+VEGA = '[models.vega]\nmodel = "org/vega"\nvariant = "fp16"\n'
+
+
+def test_an_offload_off_cuda_is_refused_with_nothing_downloaded(
+    tmp_path: Path, stub_python: str
+) -> None:
+    _publish(tmp_path, "org/vega")
+    table = VEGA + 'offload = "model"\n'
+    source = _project(tmp_path, stub_python, table, host='device = "cpu"', download=True)
     with pytest.raises(ModelHostError) as err:
-        _run(_flow(_illustrator()), tmp_path, source)
+        _run(_flow(_illustrator("vega")), tmp_path, source)
     assert err.value.code == "bad-options"
     assert "offload = 'model'" in str(err.value) and "runs on cpu" in str(err.value)
-    assert _events(tmp_path, "from_pretrained") == []
+    assert _events(tmp_path, "download.files") == _events(tmp_path, "from_pretrained") == []
+
+
+def test_what_the_request_alone_refuses_is_said_with_nothing_downloaded(
+    tmp_path: Path, stub_python: str
+) -> None:
+    _publish(tmp_path, "org/vega")
+    said = {"dtype": "int3", "offload": "disk", "kind": "scent"}
+    with _stub_host(tmp_path, stub_python) as host:
+        for key, value in said.items():
+            load = _load(Path("org/vega"), download=True, **{key: value})
+            with pytest.raises(ModelHostError, match=f"{key} '{value}' is none of"):
+                host.request(load, timeout=60)
+    assert _events(tmp_path, "download.files") == []
+
+
+def test_the_estimate_says_why_a_model_has_no_figure_before_its_folder(
+    tmp_path: Path, stub_python: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Its table has named the model: the reason comes next."""
+    folder = json.dumps(str(_pipeline(tmp_path / "models" / "m")))
+    tables = f'[models.a]\nmodel = {folder}\noffload = "model"\n[models.b]\nmodel = {folder}\n'
+    source = _project(tmp_path, stub_python, tables, host='device = "cpu"')
+    with pytest.raises(ModelHostError, match="needs a CUDA GPU"):
+        _run(_flow(_illustrator("a"), _illustrator("b")), tmp_path, source)
+    assert "local models: a (offload = 'model' needs a CUDA GPU, and" in capsys.readouterr().out
 
 
 def test_vae_tiling_acts_and_is_part_of_the_load_key(tmp_path: Path, stub_python: str) -> None:
@@ -2060,11 +2090,14 @@ def test_a_firing_says_when_its_model_is_loaded_again(
 def test_a_device_the_build_cannot_run_on_is_refused(
     tmp_path: Path, stub_python: str, host: str, env: dict[str, str], said: str
 ) -> None:
-    source = _project(tmp_path, stub_python, _folder_model(tmp_path), host=host, **env)
+    """At once: its model, which this run may download, is not fetched."""
+    _publish(tmp_path, "org/vega")
+    source = _project(tmp_path, stub_python, VEGA, host=host, download=True, **env)
     with pytest.raises(ModelHostError) as err:
-        _run(_flow(_illustrator()), tmp_path, source)
+        _run(_flow(_illustrator("vega")), tmp_path, source)
     assert err.value.code == "device-unsupported"
     assert said in str(err.value)
+    assert _events(tmp_path, "download.files") == []
 
 
 def test_a_newer_device_runs_on_kernels_of_its_major(tmp_path: Path, stub_python: str) -> None:
@@ -8139,7 +8172,7 @@ def test_a_text_to_video_model_makes_image_to_video_where_its_configs_say_it_can
 
 
 #: What a load, an estimate and a check are told of an agent that gives
-#: its video model a reference (`_generation_runtime.load_forms`).
+#: its video model a reference (`_generation_runtime.ask_of`).
 REFERENCE = {"asks": [{"agent": "f", "inputs": ["text", "reference"], "options": {}}]}
 #: The end of each refusal of a reference, the generation's words.
 CANNOT_TAKE = {
