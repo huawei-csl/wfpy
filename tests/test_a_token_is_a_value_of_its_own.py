@@ -59,6 +59,7 @@ from wfpy import (
     workflow,
 )
 from wfpy._checkpoint_runtime import decode
+from wfpy._node_rules import NodeRuleBroken
 from wfpy._step_streamblocks_runtime import CALPY_COMMAND_ENV
 
 # ── The nodes ────────────────────────────────────────────────────────────
@@ -664,13 +665,6 @@ def takes_a_permit(self: Any, value: Any) -> bool:
     return True
 
 
-def raises_twice(self: Any, value: Any) -> bool:
-    STATE["asked"] = STATE.get("asked", 0) + 1
-    if STATE["asked"] < 3:
-        raise ValueError("not yet")
-    return True
-
-
 def looks_elsewhere(self: Any, value: Any) -> bool:
     """It never reads the value, so it is given the token as it is."""
     STATE["asked"] = STATE.get("asked", 0) + 1
@@ -730,7 +724,6 @@ SHAPES: dict[str, Callable[[], Any]] = {
     "refuses": lambda: _waits_beside(refuses, 10),
     "at every other time": lambda: _waits_beside(at_every_other_time, 10),
     "takes a permit": lambda: _waits_beside(takes_a_permit, 10),
-    "raises twice": lambda: _waits_beside(raises_twice, 10),
     "looks elsewhere": lambda: _waits_beside(looks_elsewhere, 10, noted=False),
     "several actions": _several,
 }
@@ -768,7 +761,7 @@ def test_a_guard_is_asked_as_often_as_if_nothing_were_copied(
     out = json.loads(seen[0][0])["Out"]
     if shape == "several actions" and how == "run":
         assert out == [["alone", [1, [2]]], ["both", [1, [2]], 4], ["alone", [1, [2]]]]
-    elif shape in ("at every other time", "takes a permit", "raises twice", "looks elsewhere"):
+    elif shape in ("at every other time", "takes a permit", "looks elsewhere"):
         assert out == [[1, [2]]], "its token was read"
 
 
@@ -914,12 +907,6 @@ def test_a_guards_change_is_seen_whatever_it_changed(
     assert len(seen) > 5 and set(seen) == {str(look(make()))}
 
 
-def raises(self: Any, value: Any) -> bool:
-    ASKED.append(1)
-    raise ValueError("not yet")
-
-
-@pytest.mark.parametrize("guard", [refuses, raises])
 @pytest.mark.parametrize("cls", [Equal, Unequal])
 @pytest.mark.parametrize(
     "holds",
@@ -931,7 +918,6 @@ def raises(self: Any, value: Any) -> bool:
     ids=["a dict", "an object", "a ring"],
 )
 def test_a_guard_that_refuses_is_not_given_a_copy_at_each_step(
-    guard: Any,
     cls: type[Equal],
     holds: Callable[[Any], Any],
     tmp_path: Path,
@@ -942,7 +928,7 @@ def test_a_guard_that_refuses_is_not_given_a_copy_at_each_step(
     equals the token, an object of a class with no ``==`` by what it holds."""
     monkeypatch.setattr(Equal, "made", [])
     value = holds(cls([1]))
-    given = _run(_waits_beside(guard, 40), tmp_path, inputs={"In": value}, queue_trace=False)
+    given = _run(_waits_beside(refuses, 40), tmp_path, inputs={"In": value}, queue_trace=False)
     assert given["Out"] is None and len(given["Ticks"]) == 40
     assert len(ASKED) > 40
     assert len(Equal.made) == 2, "one at the send, one for the guard"
@@ -983,7 +969,6 @@ NEVER_READ: dict[str, Any] = {
     "a default": lambda self, value, more=0: never(self, None) or more > 0,
     "a call of the clock": lambda self, value: never(self, None) or time.monotonic() < 0,
     "a function in it": lambda self, value: any(never(self, one) for one in "ab"),
-    "a raise": lambda self, value: never(self, None) or self.no_such_name,
 }
 
 
@@ -1258,15 +1243,13 @@ def test_a_guard_given_other_code_while_its_token_waits_has_a_copy(
 
 
 @pytest.mark.parametrize("sent", [5, [5]], ids=["as it is", "a copy"])
-def test_a_guard_whose_answer_has_no_truth_stops_the_run(
-    sent: Any, tmp_path: Path, caplog: pytest.LogCaptureFixture
-) -> None:
+def test_a_guard_whose_answer_has_no_truth_stops_the_run(sent: Any, tmp_path: Path) -> None:
     """``x > 0`` of an array: neither a yes nor a refusal, so the token would
     wait with no word of it."""
     flow = _waits_beside(lambda self, value: Column([1]) > 0, 1)
-    with pytest.raises(ValueError, match="truth value of a Column is ambiguous"):
+    said = "^The guard of waits.go returned a Column, not True or False."
+    with pytest.raises(NodeRuleBroken, match=said):
         _run(flow, tmp_path, inputs={"In": sent})
-    assert "not fireable" not in caplog.text
 
 
 def test_a_guards_copy_goes_with_its_token(tmp_path: Path) -> None:
@@ -1300,7 +1283,7 @@ def test_a_guards_copy_goes_with_its_token(tmp_path: Path) -> None:
 def test_a_guards_copy_is_gone_as_its_action_starts(tmp_path: Path) -> None:
     """A picture is in memory as the token and as the action's copy, and not
     as what a guard looked at too: the one that refused, or the one that said
-    yes, whatever it answered with."""
+    yes."""
     living: weakref.WeakSet[Any] = weakref.WeakSet()
 
     class Picture:
@@ -1329,7 +1312,7 @@ def test_a_guards_copy_is_gone_as_its_action_starts(tmp_path: Path) -> None:
             return 0
 
         @action(consumes={"In": 1}, produces={"Out": 1})
-        @guard(lambda self, value: value)
+        @guard(lambda self, value: isinstance(value, Picture))
         def go(self, value: Any) -> int:
             return len(living)
 

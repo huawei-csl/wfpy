@@ -35,7 +35,7 @@ class Make:
 
     @action(produces={"X": 1})
     def go(self) -> str:
-        return "a"
+        raise NotImplementedError  # planned, never run
 
 
 @task
@@ -56,7 +56,7 @@ class Alike:
 
     @action(produces={"X": 1})
     def go(self) -> str:
-        return "a"
+        raise NotImplementedError  # planned, never run
 
 
 @task
@@ -66,7 +66,7 @@ class Computed:
 
     @action(produces={"X": 1})
     def go(self) -> str:
-        return "a"
+        raise NotImplementedError  # planned, never run
 
 
 @workflow(inputs={}, outputs={"X": str})
@@ -82,7 +82,7 @@ class Unlike:
 
     @action(produces={"X": 1})
     def go(self) -> str:
-        return "a"
+        raise NotImplementedError  # planned, never run
 
 
 def one():
@@ -162,7 +162,7 @@ class Far:
 
     @action(produces={"X": 1})
     def go(self) -> str:
-        return "a"
+        raise NotImplementedError  # planned, never run
 
 
 def both():
@@ -604,12 +604,18 @@ try:
         class Ports:
             Out = Port[str](direction="out")
             More = Port[str](direction="out")
+
+        def action(self) -> str:
+            raise NotImplementedError
 except ImportError:
 
     @task
     class T:
         class Ports:
             Out = Port[str](direction="out")
+
+        def action(self) -> str:
+            raise NotImplementedError
 """,
     "written-twice-in-an-if": """
 if "":
@@ -621,12 +627,18 @@ elif "a":
         class Ports:
             Out = Port[str](direction="out")
             More = Port[str](direction="out")
+
+        def action(self) -> str:
+            raise NotImplementedError
 else:
 
     @task
     class T:
         class Ports:
             Out = Port[str](direction="out")
+
+        def action(self) -> str:
+            raise NotImplementedError
 """,
     "a-decorator": """
 def wide(cls):
@@ -639,6 +651,9 @@ def wide(cls):
 class T:
     class Ports:
         Out = Port[str](direction="out")
+
+    def action(self) -> str:
+        raise NotImplementedError
 """,
     "a-base-that-changes-its-subclasses": """
 class Wide:
@@ -650,6 +665,9 @@ class Wide:
 class T(Wide):
     class Ports:
         Out = Port[str](direction="out")
+
+    def action(self) -> str:
+        raise NotImplementedError
 """,
     "a-metaclass": """
 class Wide(type):
@@ -662,6 +680,9 @@ class Wide(type):
 class T(metaclass=Wide):
     class Ports:
         Out = Port[str](direction="out")
+
+    def action(self) -> str:
+        raise NotImplementedError
 """,
 }
 

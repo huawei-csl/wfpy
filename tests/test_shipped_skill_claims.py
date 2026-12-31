@@ -41,6 +41,7 @@ from wfpy import (
     workflow,
 )
 from wfpy import _model_host as host_program
+from wfpy._node_rules import NodeRuleBroken
 from wfpy.cli import _load_module
 from wfpy.graph import export_graph_json
 from wfpy.runner import _build_workflow_graph
@@ -114,6 +115,12 @@ class TestFields:
         assert run(wf, {"A": "a", "B": "b"}, out_dir=tmp_path) == {"OutA": ["a"], "OutB": ["b"]}
 
 
+def _authoring() -> str:
+    """The text of `wfpy-actor-authoring`, on one line."""
+    skill = Path(wfpy.__file__).parent / "skills" / "wfpy-actor-authoring" / "SKILL.md"
+    return " ".join(skill.read_text(encoding="utf-8").split())
+
+
 @dataclass(frozen=True)
 class JobSpec:
     kernel: str
@@ -140,18 +147,14 @@ class TestWhatAnActionReturns:
 
         return run(wf, {"Kernel": "k"}, out_dir=tmp_path)["Out"]
 
-    def test_a_dict_without_the_port_emits_nothing_and_raises_nothing(self, tmp_path, capsys):
-        assert self.one_output(tmp_path, lambda k: {"kernel": k, "name": "x"}) is None
-        # It is said, in one line, and nothing more.
-        said = [line for line in capsys.readouterr().out.splitlines() if "no key" in line]
-        assert said == [
-            "[wfpy][task] prepare.prepare returned a dict with no key 'Job', its only output "
-            "port, so it emitted nothing (the dict's keys: 'kernel', 'name'). Return the "
-            "value itself, or {'Job': value}."
-        ]
+    def test_a_dict_without_the_port_fails_the_firing(self, tmp_path):
+        with pytest.raises(NodeRuleBroken) as refused:
+            self.one_output(tmp_path, lambda k: {"kernel": k, "name": "x"})
+        said = re.sub(r"See line \d+ of \S+\.py\.", "See line 12 of flow.py.", str(refused.value))
+        assert f"Error: {said}" in _authoring()
 
     @pytest.mark.parametrize("inferred", [False, True], ids=["action", "inferred"])
-    def test_a_dict_token_goes_through_the_port_map_only(self, tmp_path, capsys, inferred):
+    def test_a_dict_token_goes_through_the_port_map_only(self, tmp_path, inferred):
         @task
         class MakeDict:
             class Ports:
@@ -178,14 +181,9 @@ class TestWhatAnActionReturns:
             connect("In", m.In)
             connect(m.Out, "Out")
 
-        assert run(wf, {"In": "bare"}, out_dir=tmp_path / "a")["Out"] is None
-        said = [line for line in capsys.readouterr().out.splitlines() if "no key" in line]
         action_name = "action" if inferred else "go"
-        assert said == [
-            f"[wfpy][task] m.{action_name} returned a dict with no key 'Out', its only output "
-            "port, so it emitted nothing (the dict's keys: 'name'). To send a dict through "
-            "'Out', return {'Out': value}."
-        ]
+        with pytest.raises(NodeRuleBroken, match=f"^m.{action_name} returned a dict with no value"):
+            run(wf, {"In": "bare"}, out_dir=tmp_path / "a")
         assert run(wf, {"In": "x"}, out_dir=tmp_path / "b")["Out"] == [{"name": "x"}]
 
     def test_the_three_shapes_that_emit(self, tmp_path):
@@ -228,33 +226,121 @@ class TestWhatAnActionReturns:
 
         return run(wf, {"In": "k"}, out_dir=tmp_path)["Out"]
 
-    def test_a_port_left_out_of_the_dict_leaves_its_consumer_waiting(self, tmp_path):
+    def test_a_port_left_out_of_the_dict_fails_the_firing(self, tmp_path):
         assert self.two_outputs(tmp_path / "both", lambda v: {"A": v, "B": v.upper()}) == ["k+K"]
-        assert self.two_outputs(tmp_path / "one", lambda v: {"A": v}) is None
+        with pytest.raises(NodeRuleBroken, match='^split.go returned no value for its port "B"'):
+            self.two_outputs(tmp_path / "one", lambda v: {"A": v})
+
+    @pytest.mark.parametrize("none", [None, {"A": "x", "B": None}, ("x", None)])
+    def test_none_for_a_port_that_does_not_take_it_fails_the_firing(self, tmp_path, none):
+        with pytest.raises(NodeRuleBroken, match="^split.go returned None for its port .* str. "):
+            self.two_outputs(tmp_path, lambda v: none)
+
+    @pytest.mark.parametrize("more, sent", [(2, ["a", "b"]), (5, ["a", "b", None, None, None])])
+    def test_a_source_ends_by_its_guard_and_not_by_none(self, tmp_path, more, sent):
+        """The run ends when the guard turns False, however often None went."""
+
+        @task
+        class Read:
+            fired: int = 0
+
+            class Ports:
+                Out = Port[str | None](direction="out")
+
+            @action(consumes={}, produces={"Out": 1})
+            @guard(lambda self: self.fired < more)
+            def go(self) -> str | None:
+                self.fired += 1
+                return dict(enumerate("ab", 1)).get(self.fired)
+
+        @workflow(outputs={"Out": str | None})
+        def wf() -> None:
+            read = Read()
+            connect(read.Out, "Out")
+
+        assert run(wf, {}, out_dir=tmp_path) == {"Out": sent}
+        said = "Returning `None` does not end a source: on a port that takes it, a `None` goes out"
+        assert said in " ".join(_authoring().split())
+
+    def test_none_is_a_token_on_a_port_that_takes_it(self, tmp_path):
+        @task
+        class Look:
+            class Ports:
+                In = Port[str](direction="in")
+                Found = Port[str | None](direction="out")
+
+            @action(consumes={"In": 1}, produces={"Found": 1})
+            def go(self, key: str) -> str | None:
+                return {"a": "1"}.get(key)
+
+        @task
+        class Say:
+            class Ports:
+                In = Port[str | None](direction="in")
+                Out = Port[str](direction="out")
+
+            @action(consumes={"In": 1}, produces={"Out": 1})
+            def go(self, found: str | None) -> str:
+                return "nothing found" if found is None else found
+
+        @workflow(inputs={"In": str}, outputs={"Out": str})
+        def wf() -> None:
+            look, say = Look(), Say()
+            connect("In", look.In)
+            connect(look.Found, say.In)
+            connect(say.Out, "Out")
+
+        assert run(wf, {"In": "a"}, out_dir=tmp_path / "a") == {"Out": ["1"]}
+        assert run(wf, {"In": "b"}, out_dir=tmp_path / "b") == {"Out": ["nothing found"]}
 
     def test_a_tuple_goes_by_position_and_another_value_to_every_port(self, tmp_path):
         assert self.two_outputs(tmp_path / "tuple", lambda v: (v, v.upper())) == ["k+K"]
         assert self.two_outputs(tmp_path / "plain", lambda v: v) == ["k+k"]
 
-    def test_a_tuple_of_another_length_and_a_stray_key_are_said(self, tmp_path, capsys):
-        assert self.two_outputs(tmp_path / "long", lambda v: (v, v, v)) == ["k+k"]
-        assert self.two_outputs(tmp_path / "keys", lambda v: {"A": v, "B": v, "C": v}) == [
-            "k+k"
-        ]
-        said = [line for line in capsys.readouterr().out.splitlines() if "went nowhere" in line]
-        assert said == [
-            "[wfpy][task] split.go returned a tuple of 3 values for its 2 output ports "
-            "('A', 'B'), handed out by position, so the value past them went nowhere. "
-            "Return a dict keyed by port.",
-            "[wfpy][task] split.go returned a dict, which wfpy reads as a port map, and its "
-            "key 'C' names no port it produces ('A', 'B'), so its value went nowhere. Key "
-            "each value by the name of its port.",
-        ]
+    def test_a_tuple_of_another_length_and_a_stray_key_fail_the_firing(self, tmp_path):
+        with pytest.raises(NodeRuleBroken, match="^split.go returned 3 values for its 2 ports"):
+            self.two_outputs(tmp_path / "long", lambda v: (v, v, v))
+        with pytest.raises(NodeRuleBroken, match='^split.go returned a value for "C", which is no'):
+            self.two_outputs(tmp_path / "keys", lambda v: {"A": v, "B": v, "C": v})
 
-    def test_a_method_named_action_without_its_return_type_emits_nothing(
-        self, tmp_path, capsys
-    ):
-        with pytest.warns(UserWarning, match=r"Show\.action has no return annotation") as warned:
+    def test_an_action_whose_code_returns_nothing_is_refused_before_the_run(self):
+        with pytest.raises(NodeRuleBroken, match='^Split.go returns None for its port "A", which'):
+
+            @task
+            class Split:
+                class Ports:
+                    In = Port[str](direction="in")
+                    A = Port[str](direction="out")
+                    B = Port[str](direction="out")
+
+                @action(consumes={"In": 1}, produces={"A": 1, "B": 1})
+                def go(self, value):
+                    self.seen = value
+
+    def test_an_action_that_nothing_stops_is_refused_before_the_run(self):
+        @task
+        class Tick:
+            n: int = 0
+
+            class Ports:
+                Out = Port[int](direction="out")
+
+            @action(consumes={}, produces={"Out": 1})
+            def go(self):
+                self.n += 1
+                return self.n
+
+        @workflow(outputs={"Out": int})
+        def wf() -> None:
+            connect(Tick().Out, "Out")
+
+        with pytest.raises(NodeRuleBroken, match="^Tick.go would never stop firing") as caught:
+            _build_workflow_graph(wf._wfpy_workflow)
+        begun = str(caught.value).split(" See line")[0]
+        assert f"(`{begun} ...`)" in " ".join(_authoring().split())
+
+    def test_a_method_named_action_without_its_return_type_sends_nothing(self, tmp_path):
+        with pytest.warns(UserWarning, match="^Show.action says no return type") as warned:
 
             @task
             class Show:
@@ -265,8 +351,9 @@ class TestWhatAnActionReturns:
                 def action(self, In):
                     return In.upper()
 
-        assert "@action(consumes={\"In\": 1}, produces={\"Out\": 1})" in str(warned[0].message)
-        assert [a.produces for a in Show._wfpy_meta.actions] == [{}]
+        words = str(warned[0].message)
+        assert '@action(consumes={"In": 1}, produces={"Out": 1})' in words
+        assert f"(`{words.split(' A firing')[0]} ...`)" in _authoring()
 
         @workflow(inputs={"In": str}, outputs={"Out": str})
         def wf() -> None:
@@ -274,12 +361,22 @@ class TestWhatAnActionReturns:
             connect("In", show.In)
             connect(show.Out, "Out")
 
-        assert run(wf, {"In": "k"}, out_dir=tmp_path)["Out"] is None
-        assert "show.action returned a value, and emitted nothing" in capsys.readouterr().out
+        with pytest.raises(NodeRuleBroken, match="^show.action returns a value, and sends on no"):
+            run(wf, {"In": "k"}, out_dir=tmp_path)
 
-    def test_one_firing_is_one_token_whatever_produces_counts(self, tmp_path):
-        # A count of 2 on purpose: wfpy warns of it where the class is made.
-        with pytest.warns(UserWarning, match=r"asks for 2 tokens on Out at each firing"):
+        with pytest.raises(NodeRuleBroken, match="^Told.action returns a value, and sends on no"):
+
+            @task
+            class Told:
+                class Ports:
+                    In = Port[str](direction="in")
+                    Out = Port[object](direction="out")
+
+                def action(self, In):
+                    return [In]
+
+    def test_one_firing_is_one_token_so_a_count_of_produces_is_one(self):
+        with pytest.raises(NodeRuleBroken, match='^Emit.go produces 2 on "Out", and a firing'):
 
             @task
             class Emit:
@@ -291,22 +388,125 @@ class TestWhatAnActionReturns:
                 def go(self, value: str) -> list[str]:
                     return [value, value + "2"]
 
-        @workflow(inputs={"In": str}, outputs={"O1": str, "O2": str})
-        def wf() -> None:
-            emit, one, two = Emit(), Upper(tag="a"), Upper(tag="b")
-            connect("In", emit.In)
-            connect(emit.Out, one.In)  # an output port broadcasts
-            connect(emit.Out, two.In)
-            connect(one.Out, "O1")
-            connect(two.Out, "O2")
+    def test_an_action_writes_no_parameter(self, tmp_path):
+        @task
+        class Prepare:
+            run_mode: str
+            paths: list
 
-        assert run(wf, {"In": "k"}, out_dir=tmp_path) == {
-            "O1": ["a:['k', 'k2']"],
-            "O2": ["b:['k', 'k2']"],
-        }
+            class Ports:
+                In = Port[str](direction="in")
+                Out = Port[str](direction="out")
+
+            @action(consumes={"In": 1}, produces={"Out": 1})
+            def run(self, value: str) -> str:
+                self.paths.append(value)  # not caught: the list is the same one
+                if value == "write":
+                    self.run_mode = "hw"
+                return ",".join(self.paths)
+
+        @workflow(inputs={"In": str}, outputs={"Out": str})
+        def wf() -> None:
+            prepare = Prepare(run_mode="sim", paths=[])
+            connect("In", prepare.In)
+            connect(prepare.Out, "Out")
+
+        assert run(wf, {"In": "keep"}, out_dir=tmp_path / "a") == {"Out": ["keep"]}
+        with pytest.raises(NodeRuleBroken) as refused:
+            run(wf, {"In": "write"}, out_dir=tmp_path / "b")
+        first = str(refused.value).split(" See line")[0]
+        assert first == "prepare.run changed self.run_mode, a parameter of the node."
+        assert f"{first} ..." in _authoring()
+
+        @workflow(inputs={"In": str}, outputs={"Out": str})
+        def from_the_body() -> None:
+            prepare = Prepare(run_mode="sim", paths=[])
+            prepare.run_mode = "hw"  # not caught either
+            connect("In", prepare.In)
+            connect(prepare.Out, "Out")
+
+        assert run(from_the_body, {"In": "keep"}, out_dir=tmp_path / "c") == {"Out": ["keep"]}
 
 
 class TestPorts:
+    def value(self, folder: Path, declared: Any, value: Any) -> Any:
+        @task
+        class Count:
+            class Ports:
+                In = Port[str](direction="in")
+                Out = Port[declared](direction="out")
+
+            @action(consumes={"In": 1}, produces={"Out": 1})
+            def add(self, _value: str) -> Any:
+                return value
+
+        @workflow(inputs={"In": str}, outputs={"Out": object})
+        def wf() -> None:
+            count = Count()
+            connect("In", count.In)
+            connect(count.Out, "Out")
+
+        return run(wf, {"In": "x"}, out_dir=folder)["Out"]
+
+    def test_a_value_is_of_the_type_its_port_declares(self, tmp_path):
+        for at, (declared, value) in enumerate(
+            [(float, 4), (object, 4), (Any, "x"), (list[int], ["not looked at"])]
+        ):
+            assert self.value(tmp_path / str(at), declared, value) == [value]
+        there = tmp_path / "there.txt"
+        there.write_text("x")
+        for at, path in enumerate([str(there), there, File(str(there)), "/not/there.txt"]):
+            assert self.value(tmp_path / f"file{at}", File, path) is not None
+        with pytest.raises(NodeRuleBroken) as refused:
+            self.value(tmp_path / "text", int, "4")
+        first = str(refused.value).split(" See line")[0]
+        assert f"(`{first} ...`)" in _authoring()
+        for declared, value in [(File, 42), (int, True), (float, True), (list[int], "x")]:
+            with pytest.raises(NodeRuleBroken, match="^count.Out takes "):
+                self.value(tmp_path / "wrong", declared, value)
+
+    def test_a_python_value_given_to_run_goes_in_as_it_is(self, tmp_path):
+        @workflow(inputs={"In": int}, outputs={"Out": object})
+        def wf() -> None:
+            connect("In", "Out")
+
+        for at, (given, goes_in) in enumerate([([1], [1]), (2.5, 2.5), ("4", 4)]):
+            assert run(wf, {"In": given}, out_dir=tmp_path / str(at)) == {"Out": [goes_in]}
+
+    def test_a_key_names_a_port_of_the_node(self):
+        @task
+        class Count:
+            class Ports:
+                In = Port[str](direction="in")
+
+            @action(consumes={"Inn": 1})
+            def add(self, value: str) -> None:
+                print(value)
+
+        @workflow(inputs={"In": str})
+        def wf() -> None:
+            count = Count()
+            connect("In", count.In)
+
+        with pytest.raises(NodeRuleBroken) as refused:
+            _build_workflow_graph(wf._wfpy_workflow)
+        said = re.sub(r"See line \d+ of \S+\.py\.", "See line 9 of flow.py.", str(refused.value))
+        assert f"(`{said}`)" in _authoring()
+
+    def test_a_task_with_ports_and_no_action_is_refused_as_a_node(self):
+        @task
+        class Base:
+            class Ports:
+                In = Port[str](direction="in")
+
+        @workflow(inputs={"In": str})
+        def wf() -> None:
+            base = Base()
+            connect("In", base.In)
+
+        with pytest.raises(NodeRuleBroken, match="^Base has ports and no action"):
+            _build_workflow_graph(wf._wfpy_workflow)
+
     def test_a_port_with_no_direction_is_classified_by_its_name(self):
         with pytest.warns(FutureWarning) as warned:
 
@@ -664,19 +864,53 @@ class TestGuards:
 
         assert self.route(tmp_path, Route) == ["anything"]
 
-    def test_a_guard_that_raises_counts_as_false_and_the_run_ends_without_an_error(self, tmp_path):
+    def guarded(self, tmp_path: Path, test: Any) -> Any:
         @task
-        class Typo:
+        class Gate:
+            _rounds: int = 0
+            _seen: list = []
+
             class Ports:
                 In = Port[int](direction="in")
                 Out = Port[str](direction="out")
 
             @action(consumes={"In": 1}, produces={"Out": 1})
-            @guard(lambda self, value: value.okay)
-            def go(self, value: int) -> str:
+            @guard(test)
+            def passes(self, value: int) -> str:
                 return "went"
 
-        assert self.route(tmp_path, Typo) is None
+        @workflow(inputs={"In": int}, outputs={"Out": str})
+        def wf() -> None:
+            gate = Gate()
+            connect("In", gate.In)
+            connect(gate.Out, "Out")
+
+        return run(wf, {"In": 7}, out_dir=tmp_path)["Out"]
+
+    def test_a_guard_that_raises_fails_the_run_with_its_error(self, tmp_path):
+        with pytest.raises(AttributeError, match="has no attribute 'okay'"):
+            self.guarded(tmp_path, lambda self, value: value.okay)
+
+    def test_a_guard_returns_true_or_false(self, tmp_path):
+        with pytest.raises(NodeRuleBroken) as refused:
+            self.guarded(tmp_path / "list", lambda self, value: [value])
+        first = str(refused.value).split(" See line")[0]
+        assert f"(`{first} ...`)" in _authoring()
+        assert self.guarded(tmp_path / "bool", lambda self, value: len([value]) > 0) == ["went"]
+
+    def test_a_guard_changes_nothing(self, tmp_path):
+        def counts(self: Any, value: int) -> bool:
+            self._rounds += 1
+            return True
+
+        with pytest.raises(NodeRuleBroken) as refused:
+            self.guarded(tmp_path / "field", counts)
+        first = str(refused.value).split(" See line")[0]
+        assert f"(`{first} ...`)" in _authoring()
+        # Not caught: the list is the same one.
+        assert self.guarded(tmp_path / "in", lambda self, v: self._seen.append(v) is None) == [
+            "went"
+        ]
 
     def test_a_guard_is_called_again_while_its_token_waits(self, tmp_path):
         calls: list[str] = []
@@ -850,9 +1084,9 @@ class TestSchedulesAndPriorities:
         cls = self.scheduled([("ready", "go", "raedy")])
         assert self.tokens(cls, [1, 2, 3]) == (["went:1"], "raedy")
 
-    def test_an_initial_state_with_no_transition_is_accepted_and_never_fires(self):
-        cls = self.scheduled([("ready", "go", "ready")], first="nowhere")
-        assert self.tokens(cls, [1]) == (None, "nowhere")
+    def test_an_initial_state_with_no_transition_is_refused(self):
+        with pytest.raises(NodeRuleBroken, match='^Scheduled.Schedule starts in "nowhere", which'):
+            self.scheduled([("ready", "go", "ready")], first="nowhere")
 
     @pytest.mark.parametrize(
         ("transitions", "message"),
@@ -1009,10 +1243,9 @@ class TestTheOtherDecorators:
 
             _done: bool = False
 
+            @guard(lambda self: not self._done)
             @action(consumes={}, produces={"Out": 1})
-            def go(self) -> str | None:
-                if self._done:
-                    return None
+            def go(self) -> str:
                 self._done = True
                 done = plain()
                 return f"{done.stdout.strip()}|{done.returncode}"
@@ -1238,9 +1471,11 @@ class TestWiring:
         path = tmp_path / "wf.py"
         path.write_text(
             "from pathlib import Path\n"
-            "from wfpy import File, Port, connect, if_, loop, task, workflow\n\n\n"
+            "from wfpy import File, Port, action, connect, if_, loop, task, workflow\n\n\n"
             f"@task\nclass Any:\n    class Ports:\n{ports}"
-            "        Either = Port[str](direction='inout')\n\n\n"
+            "        Either = Port[str](direction='inout')\n\n"
+            "    @action(consumes={'Text': 1}, produces={'OutText': 1})\n"
+            "    def go(self, value):\n        return value\n\n\n"
             "@workflow(inputs={'Kernel': str})\ndef wf():\n"
             "    a, b, i, x, y = Any(), Any(), if_(True), loop([1]), loop([2])\n"
             "    with i.then:\n        yes = Any()\n    with i.else_:\n        no = Any()\n"
@@ -2117,7 +2352,7 @@ def items_through(agent_class: Any, out_dir: Path, items: list[str], **run_kw: A
             self._sent += 1
             return items[self._sent - 1]
 
-    @workflow(outputs={"Out": str})
+    @workflow(outputs={"Out": object})
     def wf() -> None:
         feed, node = Feed(), agent_class()
         connect(feed.Out, node.In)
@@ -2537,6 +2772,63 @@ class TestAnHttpAgentSaysAnEmptyOrCutReply:
         assert ("cut at the token limit" in line) is (finish == "length")
         # Whose limit it was: the server's, as wfpy's request sets none.
         assert ("the limit is the server's" in line) is (finish == "length")
+
+
+class Verdict:
+    """What a judge says, as a class of the person's own."""
+
+
+class TestAReplyIsOfTheTypesOfThePorts:
+    """The section of the same name of wfpy-agent-nodes."""
+
+    @staticmethod
+    def through(port_type: Any, out_dir: Path, **how: Any) -> Any:
+        @agent(prompt="Count.", use_skill=False, **(how or {"transport": "http", "model": "m"}))
+        class Count:
+            class Ports:
+                In = Port[str](direction="in")
+                Out = Port[port_type](direction="out")
+
+        return items_through(Count, out_dir, ["question"])["Out"]
+
+    @staticmethod
+    def answers(monkeypatch, *texts: str) -> list[str]:
+        """A model that answers with *texts* in turn, and what it is asked."""
+        asked: list[str] = []
+
+        def model(_spec: Any, payload: str, _verbose: bool, **_options: Any) -> Any:
+            asked.append(payload)
+            return texts[min(len(asked), len(texts)) - 1], [], None, {}
+
+        monkeypatch.setattr("wfpy.runner._invoke_agent", model)
+        return asked
+
+    def test_a_plain_reply_is_read_by_the_type(self, tmp_path, monkeypatch):
+        asked = self.answers(monkeypatch, "42")
+        assert self.through(int, tmp_path) == [42]
+        assert len(asked) == 1
+
+    def test_the_model_is_told_and_asked_again_twice_then_the_firing_fails(
+        self, tmp_path, monkeypatch
+    ):
+        asked = self.answers(monkeypatch, "about 42", "42")
+        assert self.through(int, tmp_path / "mended") == [42]
+        assert '"Out" takes int, and your reply gave it the text "about 42"' in asked[1]
+
+        asked = self.answers(monkeypatch, "about 42")
+        with pytest.raises(NodeRuleBroken, match="Out takes int, and the agent gave it the text"):
+            self.through(int, tmp_path / "never")
+        assert len(asked) == 3
+
+    def test_a_port_of_a_persons_own_class_is_refused_before_the_run(self, tmp_path, monkeypatch):
+        asked = self.answers(monkeypatch, "guilty")
+        with pytest.raises(NodeRuleBroken, match="no agent's reply can be.*Declare dict"):
+            self.through(Verdict, tmp_path)
+        assert not asked
+
+    def test_a_mocks_value_is_of_its_ports_type(self, tmp_path):
+        with pytest.raises(NodeRuleBroken, match="takes int, and mock_outputs gives it the text"):
+            self.through(int, tmp_path, transport="mock", mock_outputs={"Out": "many"})
 
 
 # ── wfpy-workflow-builder ──────────────────────────────────────────────────

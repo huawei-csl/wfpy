@@ -1,9 +1,4 @@
-"""A mistake that runs as written and is said, and the names a wiring is said by.
-
-An action with one output port that returns a dict with no key of that port:
-wfpy reads the dict as a port map, so nothing is emitted. The run prints one
-line, the first time each action of a node does it. It changes nothing that
-runs; before, it was silent.
+"""What is one queue and one node of a wiring, and the names it is said by.
 
 What a wiring may not be is an error: `tests/test_a_port_has_one_producer.py`
 and `tests/test_a_connection_is_held_to_its_ports.py`.
@@ -12,102 +7,12 @@ and `tests/test_a_connection_is_held_to_its_ports.py`.
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any
 
 import pytest
 
 from wfpy import Port, action, connect, run, task, workflow
 from wfpy.cli import _load_module
 from wfpy.sidecar import _handle_request
-
-# --- a dict with no key of the only output port ----------------------------
-
-
-@task
-class Prepare:
-    class Ports:
-        Kernel = Port[str](direction="in")
-        Job = Port[object](direction="out")
-
-    @action(consumes={"Kernel": 1}, produces={"Job": 1})
-    def prepare(self, kernel: str) -> Any:
-        return {"kernel": kernel, "name": "x"}
-
-
-@task
-class Keyed:
-    class Ports:
-        Kernel = Port[str](direction="in")
-        Job = Port[object](direction="out")
-
-    @action(consumes={"Kernel": 1}, produces={"Job": 1})
-    def prepare(self, kernel: str) -> Any:
-        return {"Job": None} if kernel == "none" else None
-
-
-@task
-class Quiet:
-    class Ports:
-        Kernel = Port[str](direction="in")
-
-    @action(consumes={"Kernel": 1}, produces={})
-    def note(self, kernel: str) -> Any:
-        return {"kernel": kernel}
-
-
-def _said(out: str) -> list[str]:
-    return [line for line in out.splitlines() if "no key" in line]
-
-
-def test_said_once_for_each_node_and_action_in_a_run(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    @workflow(inputs={"K": str}, outputs={})
-    def inner() -> None:
-        p = Prepare()
-        connect("K", p.Kernel)
-
-    @workflow(inputs={"K": str, "L": str}, outputs={})
-    def flow() -> None:
-        p, q, c = Prepare(), Prepare(), inner()
-        connect("K", p.Kernel)
-        connect("L", q.Kernel)
-        connect("K", c.K)
-
-    from wfpy.runner import _build_workflow_graph, build_plan, execute_plan
-
-    plan = build_plan(_build_workflow_graph(flow._wfpy_workflow), flow._wfpy_workflow)
-    for kernels in (["k1", "k2"], ["k3"]):
-        for kernel in kernels:
-            execute_plan(plan, out_dir=tmp_path, inputs={"K": kernel, "L": kernel})
-    said = _said(capsys.readouterr().out)
-    assert sorted(line.split(" returned")[0] for line in said) == [
-        "[wfpy][task] c/p.prepare",
-        "[wfpy][task] p.prepare",
-        "[wfpy][task] q.prepare",
-    ]
-
-    # Another run says it again.
-    run(flow, {"K": "k", "L": "l"}, out_dir=tmp_path / "again")
-    assert len(_said(capsys.readouterr().out)) == 3
-
-
-def test_not_said_of_none_of_a_keyed_dict_or_of_an_action_with_no_output(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    @workflow(inputs={"K": str}, outputs={"Out": object})
-    def flow() -> None:
-        keyed, quiet = Keyed(), Quiet()
-        connect("K", keyed.Kernel)
-        connect("K", quiet.Kernel)
-        connect(keyed.Job, "Out")
-
-    for kernel in ("none", "other"):
-        assert run(flow, {"K": kernel}, out_dir=tmp_path / kernel) == {"Out": None}
-    assert _said(capsys.readouterr().out) == []
-
-
-# --- what is one queue, and one node, and how each is named ------------------
 
 
 def test_two_pairs_that_would_share_a_queue_id_are_refused() -> None:
@@ -136,7 +41,7 @@ def test_two_pairs_that_would_share_a_queue_id_are_refused() -> None:
 
 
 MORE = """\
-from wfpy import Port, action, connect, if_, loop, task, workflow
+from wfpy import Port, action, connect, guard, if_, loop, task, workflow
 
 
 @task
@@ -147,8 +52,9 @@ class Src:
         Out = Port[int](direction="out")
 
     @action(consumes={}, produces={"Out": 1})
+    @guard(lambda self: False)
     def go(self):
-        return None
+        return self.value
 
 
 @task

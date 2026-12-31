@@ -11,10 +11,12 @@ from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import Any
 
-from wfpy._action_keys import name_in
+from wfpy import _port_types
+from wfpy._action_keys import name_in, quoted
 from wfpy._agent_tools_runtime import _resolve_api_key
 from wfpy._agent_validation_runtime import _is_resource_type
 from wfpy._file_names import name_part, output_file
+from wfpy._node_rules import form_of, shown
 from wfpy._stdio_runtime import say
 
 logger = logging.getLogger("wfpy")
@@ -380,6 +382,15 @@ def _read_agent_config(preferred_provider: str | None = None) -> dict[str, str |
     }
 
 
+def _type_to_say(desc: Any) -> str:
+    """The type a model is told of a port, which its reply is held to: none
+    for a text, a file or a port that takes any value."""
+    if desc is None or _is_resource_type(desc.port_type):
+        return ""
+    form = form_of(desc)
+    return "" if _port_types.takes(form, "") else form.text
+
+
 def _build_agent_runtime_instruction(
     output_ports: dict[str, Any] | None = None,
     extra_rules: list[str] | None = None,
@@ -391,8 +402,11 @@ def _build_agent_runtime_instruction(
         port_descs = []
         for port_name, desc in output_ports.items():
             ext = desc.ext if desc and desc.ext else ""
+            type_text = _type_to_say(desc)
             if ext:
                 port_descs.append(f"{port_name} (format: {ext.lstrip('.')})")
+            elif type_text:
+                port_descs.append(f"{port_name} (type: {type_text})")
             else:
                 port_descs.append(port_name)
         names = ", ".join(port_descs)
@@ -747,21 +761,158 @@ def _find_first_cpp_code_line_start(text: str) -> int | None:
     return None
 
 
-def _single_output_plain_text_fallback_allowed(output_ports: dict[str, Any]) -> bool:
+class ReplyNotOfPort(ValueError):
+    """An agent's reply gives a port a value of another type than the port
+    takes. The message is for the model, which is asked again with it; the
+    person reads `_node_rules.reply_refused`."""
+
+    def __init__(self, port: str, desc: Any, value: Any) -> None:
+        self.port = port
+        self.form = form_of(desc)
+        self.value = value
+        super().__init__(
+            f"Output port {quoted(port)} takes {self.form.text}, "
+            f"and your reply gave it {shown(value)}."
+        )
+
+
+def _held_to_types(outputs: dict[str, Any], output_ports: dict[str, Any]) -> dict[str, Any]:
+    """``outputs``, the values of a reply by port, each as its port takes it
+    (`_as_taken`); one that it takes in no way is `ReplyNotOfPort`. A null
+    sends nothing on its port."""
+    held = dict(outputs)
+    for name, value in outputs.items():
+        desc = output_ports.get(name)
+        if desc is None or value is None:
+            continue
+        held[name] = _as_taken(value, name, desc)
+        if held[name] is _NOT_READ:
+            raise ReplyNotOfPort(name, desc, value)
+    return held
+
+
+#: No value was read.
+_NOT_READ: Any = object()
+
+
+def _as_taken(value: Any, port: str, desc: Any) -> Any:
+    """``value``, of a reply's JSON, as the port takes it: itself; else what
+    JSON has no other word for (a list for a tuple, ``42.0`` for an int); else
+    its JSON for a port of texts or a file; else what its text is read as for
+    the port (``"42"`` for an int, as a reply of a plain ``42`` is).
+    `_NOT_READ` where it is none of them."""
+    a_file = _is_resource_type(desc.port_type)
+    if a_file and isinstance(value, (str, dict, list, os.PathLike)):
+        return value
+    form = form_of(desc)
+    if not a_file:
+        if _port_types.takes(form, value):
+            return value
+        if isinstance(value, list) and _port_types.takes(form, tuple(value)):
+            return tuple(value)
+        if isinstance(value, float) and value.is_integer() and _port_types.takes(form, int(value)):
+            return int(value)
+    if isinstance(value, str):
+        return _read_plain_text(value, port, desc)
+    if not isinstance(value, (bool, int, float, list, dict)):
+        return _NOT_READ  # a mock's, which is Python's
+    try:
+        text = json.dumps(value, ensure_ascii=False)
+    except (TypeError, ValueError):
+        return _NOT_READ
+    if a_file or _port_types.takes(form, text):
+        return text
+    return _NOT_READ if isinstance(value, (list, dict)) else _read_plain_text(text, port, desc)
+
+
+def _outputs_of_values(
+    values: dict[str, Any], output_ports: dict[str, Any], *, required_ports: set[str] | None = None
+) -> dict[str, Any]:
+    """The outputs of a mock whose values are Python's, not JSON's, held to
+    the ports as those of a reply are."""
+    return _held_to_types(
+        _validate_agent_output_keys(values, output_ports, required_ports=required_ports),
+        output_ports,
+    )
+
+
+def _read_plain_text(text: str, port: str, desc: Any) -> Any:
+    """The value that ``text``, which is no JSON object, gives a port of a
+    type that takes no text: read as a workflow's input of that type is
+    (`_validation_runtime.read_input_text`), a JSON string as what it holds."""
+    from wfpy._validation_runtime import read_input_text
+
+    text = text.strip()
+    if not text or _is_resource_type(desc.port_type):
+        return _NOT_READ
+    form = form_of(desc)
+    if _port_types.takes(form, ""):
+        return _NOT_READ  # a text's port: the reply as it is
+    if text.startswith('"'):
+        try:
+            text = str(json.loads(text)).strip()
+        except ValueError:
+            pass
+    if _port_types.takes(form, text):
+        return text  # one of the texts of a `Literal`
+    try:
+        value = read_input_text(port, text, _port_types.type_of(form))
+    except ValueError:
+        return _NOT_READ
+    return value if value is None or _port_types.takes(form, value) else _NOT_READ
+
+
+#: A block of a Markdown text; its closing fence may have been taken off
+#: (`_normalize_agent_response_text`).
+_RE_FENCED = re.compile(r"^[ \t]*```[^\n`]*\n(.*?)(?:^[ \t]*```|\Z)", re.DOTALL | re.MULTILINE)
+
+
+def _unfenced(text: str) -> str:
+    """What the one fenced block of ``text`` holds; ``text`` where it has none,
+    or several."""
+    blocks = _RE_FENCED.findall(text)
+    return str(blocks[0]) if len(blocks) == 1 else text
+
+
+def _value_of_object(parsed: dict[str, Any], text: str, desc: Any) -> Any:
+    """What a reply that is a JSON object naming no port gives the agent's one
+    port: its one value, or the object, or the text of it, the first of them
+    that the port takes. For a ``.json`` file it is the file, but where its one
+    value is a file's whole JSON itself."""
+    inner = next(iter(parsed.values())) if len(parsed) == 1 else parsed
+    if _is_resource_type(desc.port_type):
+        if str(desc.ext or "").strip().lower() != ".json" or isinstance(inner, (dict, list)):
+            return inner
+        try:
+            json.loads(inner)
+        except (TypeError, ValueError):
+            return parsed
+        return inner
+    form = form_of(desc)
+    return next(
+        (value for value in (inner, parsed, text) if _port_types.takes(form, value)), inner
+    )
+
+
+def _single_output_plain_text_fallback_allowed(
+    output_ports: dict[str, Any], exc: Exception | None = None
+) -> bool:
     """Return whether a single File output may fall back to raw text.
 
-    Single-output non-file values and text artifacts such as ``.cpp`` and
+    Single-output text values and text artifacts such as ``.cpp`` and
     ``.md`` still accept raw text when the agent skips the wrapper. Structured
     ``.json`` file outputs do not, because falling back to raw text bypasses
-    parse-repair and writes malformed JSON directly to disk.
+    parse-repair and writes malformed JSON directly to disk; nor does a port
+    of a type that takes no text, nor a reply that gave the port a value of
+    another type (``exc``).
     """
 
-    if len(output_ports) != 1:
+    if len(output_ports) != 1 or isinstance(exc, ReplyNotOfPort):
         return False
     port_name, desc = next(iter(output_ports.items()))
     del port_name
     if not _is_resource_type(desc.port_type):
-        return True
+        return _port_types.takes(form_of(desc), "")
     ext = str(getattr(desc, "ext", "") or "").strip().lower()
     return ext != ".json"
 
@@ -777,20 +928,26 @@ def _sample_agent_output_value(desc: Any) -> Any:
     if ext in {".cpp", ".cc", ".cxx", ".c", ".h", ".hpp"}:
         return "// Replace with real content\n"
 
-    port_type = getattr(desc, "port_type", None)
-    if port_type is dict:
-        return {"replace_with_real_output": True}
-    if port_type is list:
-        return ["replace_with_real_output"]
-    if port_type is bool:
-        return True
-    if port_type is int:
-        return 0
-    if port_type is float:
-        return 0.0
-    if _is_resource_type(port_type):
+    if _is_resource_type(getattr(desc, "port_type", None)):
         return "<replace with real content>"
-    return "<replace with real value>"
+    form = form_of(desc)
+    if _port_types.takes(form, ""):
+        return "<replace with real value>"
+    literal = [value for one in form.members() for value in one.values]
+    if literal:
+        return f"<replace with one of {', '.join(map(json.dumps, literal))}>"
+    samples: tuple[Any, ...] = (
+        True,
+        0,
+        0.0,
+        {"replace_with_real_output": True},
+        ["replace_with_real_output"],
+        ("replace_with_real_output",),
+    )
+    return next(
+        (sample for sample in samples if _port_types.takes(form, sample)),
+        "<replace with real value>",
+    )
 
 
 def _matches_repair_example_outputs(
@@ -858,6 +1015,9 @@ def _parse_agent_outputs(
     4. Whole parsed object as value (single output)
     5. Top-level keys intersecting declared names (multi output)
     Fallback A: plain text -> single File-typed output
+
+    Each value is held to its port's type (`ReplyNotOfPort`), and a plain text
+    is read as the type of the agent's one port (`_read_plain_text`).
     """
 
     declared = list(output_ports.keys())
@@ -866,6 +1026,10 @@ def _parse_agent_outputs(
     normalized = _normalize_agent_response_text(content, output_ports)
     content_text = "" if normalized is None else str(normalized)
 
+    if single and not content_text.lstrip().startswith("{"):
+        value = _read_plain_text(_unfenced(content_text), single, output_ports[single])
+        if value is not _NOT_READ:
+            return {single: value}
     try:
         parsed = _parse_json_from_text(content_text, "agent response")
     except ValueError:
@@ -874,18 +1038,25 @@ def _parse_agent_outputs(
             if extracted is not None:
                 return {single: extracted}
             return {single: content_text}
+        if single and content_text.strip() and _type_to_say(output_ports[single]):
+            raise ReplyNotOfPort(single, output_ports[single], content_text.strip()) from None
         raise
 
     outputs_val = parsed.get("outputs")
     if isinstance(outputs_val, dict):
-        out = _validate_agent_output_keys(outputs_val, output_ports, required_ports=required_ports)
+        named = any(name_in(key, output_ports) in declared_set for key in outputs_val)
+        if single and len(outputs_val) == 1 and not named:
+            text = json.dumps(outputs_val, ensure_ascii=False)
+            out = {single: _value_of_object(outputs_val, text, output_ports[single])}
+        else:
+            out = _validate_agent_output_keys(
+                outputs_val, output_ports, required_ports=required_ports
+            )
     elif single:
         if single in parsed:
-            return {single: parsed[single]}
-        top = list(parsed.keys())
-        if len(top) == 1:
-            return {single: parsed[top[0]]}
-        return {single: parsed}
+            out = {single: parsed[single]}
+        else:
+            out = {single: _value_of_object(parsed, content_text, output_ports[single])}
     else:
         if any(key in declared_set for key in parsed):
             out = _validate_agent_output_keys(parsed, output_ports, required_ports=required_ports)
@@ -894,7 +1065,7 @@ def _parse_agent_outputs(
                 "Agent response must contain top-level 'outputs' or "
                 f"keys matching declared ports ({', '.join(declared)})."
             )
-    return out
+    return _held_to_types(out, output_ports)
 
 
 def _extract_agent_context_patch(response_text: str) -> dict[str, Any] | None:

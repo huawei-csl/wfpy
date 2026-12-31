@@ -326,10 +326,10 @@ pip install "agent-client-protocol<1"
 
 ## Skills for building workflows
 
-wfpy ships Agent Skills that describe how to build a wfpy workflow: the rules
-that fail silently rather than raise. `wfpy skills install` links them where a
-tool looks for them, so they reach an `@agent` in a graph and your own editor
-alike.
+wfpy ships Agent Skills that describe how to build a wfpy workflow: what a run
+refuses, and what fails silently rather than raise. `wfpy skills install` links
+them where a tool looks for them, so they reach an `@agent` in a graph and your
+own editor alike.
 
 ```bash
 wfpy skills list                     # what is shipped

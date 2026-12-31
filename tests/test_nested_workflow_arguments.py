@@ -14,7 +14,7 @@ from typing import Any
 
 import pytest
 
-from wfpy import Port, action, connect, run, task, workflow
+from wfpy import Port, action, connect, guard, run, task, workflow
 from wfpy.graph import export_graph_json
 from wfpy.runner import _build_workflow_graph, build_plan
 
@@ -308,10 +308,9 @@ class Once:
     class Ports:
         Out = Port[int](direction="out")
 
+    @guard(lambda self: not self._fired)
     @action(consumes={}, produces={"Out": 1})
-    def go(self) -> int | None:
-        if self._fired:
-            return None
+    def go(self) -> int:
         self._fired = True
         return 4
 

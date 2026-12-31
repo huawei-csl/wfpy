@@ -37,7 +37,7 @@ from functools import partial
 from types import SimpleNamespace
 from typing import NamedTuple
 
-from wfpy import Port, action, connect, if_, task, workflow
+from wfpy import Port, action, connect, guard, if_, task, workflow
 
 YES = True
 NO = False
@@ -49,8 +49,12 @@ class Make:
         A = Port[str](direction="out")
         Plain = Port[str](direction="out")
 
+    _sent: bool = False
+
+    @guard(lambda self: not self._sent)
     @action(produces={"A": 1})
     def go(self) -> str:
+        self._sent = True
         return "a"
 
 

@@ -235,8 +235,11 @@ def _class(cls: type, arguments: list[Form | None]) -> Form:
         return _resource(cls, getattr(cls, "kind", ""), getattr(cls, "ext", ""), text)
     if issubclass(cls, pathlib.PurePath):
         return Form(RESOURCE, _with_its_module(cls, cls.__name__), cls=cls)
+    if cls.__module__ == "typing":
+        # `TextIO`, `IO`, `SupportsInt`: they describe a value. No open file is
+        # an instance of the first two.
+        return Form(UNREAD, cls.__name__)
     if getattr(cls, "_is_protocol", False) and cls.__module__ not in (
-        "typing",
         "collections.abc",
         "_collections_abc",
     ):
@@ -562,6 +565,23 @@ def _called(node: ast.Call, names: Names) -> Form | None:
         return None
     made = cls(*arguments, **keywords)
     return _resource(cls, made.kind, made.ext, _with_its_module(cls, made.as_type()))
+
+
+def type_of(form: Form) -> Any:
+    """The type ``form`` stands for, in Python, with no part of it a text:
+    ``list[int]`` of ``Port["list[int]"]``. ``Any`` for one that is not read."""
+    if form.kind in (OPEN, UNREAD):
+        return Any
+    if form.kind == NONE:
+        return type(None)
+    if form.kind == LITERAL:
+        return typing.Literal[form.values]
+    items = tuple(type_of(item) for item in form.items)
+    if form.kind == UNION:
+        return typing.Union[items]
+    if not items:
+        return form.cls
+    return types.GenericAlias(form.cls, (*items, ...) if form.any_length else items)
 
 
 # --- the rule of a firing -----------------------------------------------------

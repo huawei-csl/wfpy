@@ -65,7 +65,12 @@ from wfpy._generation_runtime import cancelled_by_an_interrupt as generation_can
 from wfpy._elicitation_runtime import ElicitationCancelled
 from wfpy._failure_fields import fields_of
 from wfpy import _agent_firing_events
+from wfpy._action_keys import listed, name_in, quoted
+from wfpy._agent_io_runtime import ReplyNotOfPort
+from wfpy._agent_text import AgentText, secret_values
+from wfpy._mock_agent_runtime import MOCK_TRANSPORT, MOCK_VALUES
 from wfpy._node_names import function_of
+from wfpy._node_rules import NodeRuleBroken, mock_refused, node_name, reply_refused
 import wfpy._step_external_runtime as _ext_runtime
 from wfpy._step_streamblocks_runtime import _step_streamblocks_instance
 from wfpy._workflow_instance import UnresolvedWorkflowInstance
@@ -1388,7 +1393,7 @@ def _streamed_output_path(
     is. *copied*, the firing's copies (`_stop_runtime.Copies`)."""
 
     port_desc = plan.wf_output_ports.get(port_name)
-    if isinstance(value, Resource):
+    if value is None or isinstance(value, Resource):
         return value
     locator = str(value)
     resource_kind = infer_resource_kind(locator)
@@ -2875,6 +2880,7 @@ def _step_agent(
         )
 
     # Parse structured outputs (with repair re-prompts)
+    mock_values = response_debug_meta.pop(MOCK_VALUES, None)
     parse_error: Exception | None = None
     parsed_outputs: dict[str, Any] = {}
     required_output_ports = {
@@ -2886,6 +2892,10 @@ def _step_agent(
         try:
             if is_generation:
                 parsed_outputs = dict(parse_generation_reply(response_text, meta.output_ports))
+            elif mock_values is not None:
+                parsed_outputs = _agent_io_runtime._outputs_of_values(
+                    mock_values, meta.output_ports, required_ports=required_output_ports
+                )
             else:
                 parsed_outputs = _parse_agent_outputs(
                     response_text,
@@ -2900,8 +2910,11 @@ def _step_agent(
             # parse is its fault, and the fallback would write it into a .png.
             if is_generation:
                 break
+            # A mock says the same again: a value of another type fails at once.
+            if transport_mode == MOCK_TRANSPORT and isinstance(exc, ReplyNotOfPort):
+                break
             # Fallback: only plain-text single-file outputs bypass parse repair.
-            if _single_output_plain_text_fallback_allowed(meta.output_ports):
+            if _single_output_plain_text_fallback_allowed(meta.output_ports, exc):
                 single_port = next(iter(meta.output_ports))
                 parsed_outputs = {single_port: response_text}
                 parse_error = None
@@ -2990,6 +3003,10 @@ def _step_agent(
                     repair_msgs,
                     verbose=verbose,
                 )
+    if isinstance(parse_error, ReplyNotOfPort):
+        raise _reply_refused(
+            actor, agent_spec, plan, parse_error, _reply_end_note(), transport_mode
+        ) from None
     if parse_error is not None:
         if last_reply_end is not None and parse_error.args and isinstance(parse_error.args[0], str):
             # The same error, of the same type, saying that the reply was
@@ -3084,8 +3101,8 @@ def _step_agent(
                     meta.output_ports,
                     required_ports=required_output_ports,
                 )
-            except (ValueError, json.JSONDecodeError):
-                if _single_output_plain_text_fallback_allowed(meta.output_ports):
+            except (ValueError, json.JSONDecodeError) as exc:
+                if _single_output_plain_text_fallback_allowed(meta.output_ports, exc):
                     single_port = next(iter(meta.output_ports))
                     parsed_outputs = {single_port: response_text}
                 else:
@@ -3255,8 +3272,8 @@ def _step_agent(
                         meta.output_ports,
                         required_ports=required_output_ports,
                     )
-                except (ValueError, json.JSONDecodeError):
-                    if _single_output_plain_text_fallback_allowed(meta.output_ports):
+                except (ValueError, json.JSONDecodeError) as exc:
+                    if _single_output_plain_text_fallback_allowed(meta.output_ports, exc):
                         single_port = next(iter(meta.output_ports))
                         parsed_outputs = {single_port: response_text}
                     else:
@@ -3331,8 +3348,8 @@ def _step_agent(
                         meta.output_ports,
                         required_ports=required_output_ports,
                     )
-                except (ValueError, json.JSONDecodeError):
-                    if _single_output_plain_text_fallback_allowed(meta.output_ports):
+                except (ValueError, json.JSONDecodeError) as exc:
+                    if _single_output_plain_text_fallback_allowed(meta.output_ports, exc):
                         single_port = next(iter(meta.output_ports))
                         parsed_outputs = {single_port: response_text}
                     else:
@@ -3505,6 +3522,31 @@ def _step_agent(
 
     actor.fire_count += 1
     return True
+
+
+def _reply_refused(
+    actor: "RuntimeActor",
+    agent_spec: AgentSpec,
+    plan: FifoPlan,
+    exc: ReplyNotOfPort,
+    note: str,
+    transport: str,
+) -> NodeRuleBroken:
+    """The run's error for a reply whose value a port does not take."""
+    where = f"{node_name(actor, plan)}.{exc.port}"
+    if transport == MOCK_TRANSPORT:
+        names = [name_in(word, actor.meta.output_ports) for word in agent_spec.mock_outputs or {}]
+        given_there = exc.port in names
+        return mock_refused(where, exc.port, exc.form, exc.value, given_there, actor.meta.cls)
+    value = exc.value
+    if isinstance(value, str):
+        # The model's text: no secret of the agent's environment is shown.
+        wf_env = plan.options.get("_wf_env")
+        given = wf_env if isinstance(wf_env, dict) else {}
+        secrets = secret_values({**_run_folder.environ(), **given}, given)
+        value = AgentText(secrets).masked(value)
+    asked = AGENT_MAX_OUTPUT_REPAIR_ATTEMPTS
+    return reply_refused(where, exc.form, value, note, asked, actor.meta.cls)
 
 
 def _agent_files_dir(plan: FifoPlan, out_dir: Path) -> Path:
@@ -3866,6 +3908,30 @@ def _journal_of(
     if plan.journal is None:
         raise ValueError("a resume from a run's journal needs the queue trace (queue_trace=True)")
     return header, entries
+
+
+def _say_what_was_left_out(plan: FifoPlan, run_dir: Path, replays: bool) -> None:
+    """One line where the run in *run_dir* that this one carries on from had
+    firings that sent less than their action sends (`_journal_runtime
+    .left_out`): each is kept as it ended, and what waits for the value gets
+    none."""
+    replayed = plan.journal.to_replay if replays and plan.journal is not None else None
+    found = _journal_runtime.left_out(plan, run_dir, replayed)
+    if not found:
+        return
+
+    def said(of: tuple[tuple[str, str], int]) -> str:
+        (node, port), times = of
+        where = f"on its port {quoted(port)}" if port else "on a port it sends on"
+        return f"{node} sent nothing {where} at {times} firing{'' if times == 1 else 's'}"
+
+    say(
+        f"wfpy: {listed(found.items(), show=said)} of the run this one carries on from, and what "
+        "waits for those values gets none. A run refuses that now: mend the node, and run that "
+        "run again from its start (--at-step=0) to have them.",
+        file=sys.stderr,
+        flush=True,
+    )
 
 
 def _replay_from_step(plan: FifoPlan, workflow_name: str, source: Path, step: int) -> Any:
@@ -4382,6 +4448,7 @@ def run(
             _drop_unstarted_run(run_out_dir, plan.journal, wdir)
             raise _val_runtime.refused(exc)
         resumed_run = _run_folder_of(Path(resume_from))
+        _say_what_was_left_out(plan, resumed_run, at_step is not None or continued)
         if at_step is not None or continued:
             resumed_from = resumed_run.name
             # The run's folder, resolved: its journal and trace are what a

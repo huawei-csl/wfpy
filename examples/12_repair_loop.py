@@ -2,14 +2,16 @@
 
 The pattern people most want from agent orchestration: produce a candidate,
 check it, and if it falls short, send it back for another pass — a feedback
-loop. This is the convergence-loop shape from 07 (two input ports, two actions,
-a feedback edge), now driven by an agent.
+loop. This is the feedback edge from 08, now seeded by an agent.
 
 A `Drafter` agent proposes an initial candidate (here, a quality score). The
-`Refine` task loops: while the score is below the bar it raises it and feeds it
-back; once the bar is met it emits the result. The loop **self-terminates**
-(08: no backpressure, so it must), because the score strictly rises to the
-target.
+`Refine` task takes it into the loop, and each pass has two exits, an action
+for each with a guard (04) that says which one it is: below the bar, `improve`
+raises the score and feeds it back; once the bar is met, `finish` emits the
+result. An action sends a value on every port it produces, so what goes one
+way or the other is two actions, never one that returns nothing for a port.
+The loop **self-terminates** (08: no backpressure, so it must), because the
+score strictly rises to the target.
 
 The agent seeds the loop; the refinement step here is a deterministic task so
 the example is reproducible. In a real workflow the refiner is itself an
@@ -34,7 +36,7 @@ with an agent on both sides.
 Next: 13_nested_workflows.py — a workflow as a node of another workflow.
 """
 
-from wfpy import Port, action, agent, connect, run, task, workflow
+from wfpy import Port, action, agent, connect, guard, run, task, workflow
 
 
 @agent(prompt="Draft an answer to the brief and rate its quality from 1 to 10.",
@@ -47,7 +49,7 @@ class Drafter:
 
 @task
 class Refine:
-    """Raise the score until it meets `target`, then finish (07's loop shape)."""
+    """Raise the score until it meets `target`, then finish."""
 
     target: int  # parameter
 
@@ -57,13 +59,19 @@ class Refine:
         Again = Port[int](direction="out")  # wired back into Back
         Final = Port[int](direction="out")
 
-    @action(consumes={"Start": 1}, produces={"Again": 1, "Final": 1})
-    def begin(self, score: int):
-        return {"Final": score} if score >= self.target else {"Again": score + 1}
+    @action(consumes={"Start": 1}, produces={"Again": 1})
+    def begin(self, score: int) -> int:
+        return score  # into the loop, where the guards decide
 
-    @action(consumes={"Back": 1}, produces={"Again": 1, "Final": 1})
-    def step(self, score: int):
-        return {"Final": score} if score >= self.target else {"Again": score + 1}
+    @action(consumes={"Back": 1}, produces={"Again": 1})
+    @guard(lambda self, score: score < self.target)
+    def improve(self, score: int) -> int:
+        return score + 1
+
+    @action(consumes={"Back": 1}, produces={"Final": 1})
+    @guard(lambda self, score: score >= self.target)
+    def finish(self, score: int) -> int:
+        return score
 
 
 @workflow(inputs={"Brief": str}, outputs={"Final": int})
