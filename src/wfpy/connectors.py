@@ -903,13 +903,13 @@ def _dtype_parts_of(value: Any) -> dict[str, Any]:
 def _words(key: str, engine: Engine | None) -> tuple[str, ...]:
     """The words a table may give for ``key`` (``dtype``, ``offload``): of
     wfpy's own those that the data file of ``engine`` lists, or all of them
-    where the table's engine is not known."""
+    where that file has no such key, or the table's engine is not known."""
     from wfpy import _engines
 
     words = _engines.SHARED_WORDS[key]
     if engine is None:
         return words
-    taken = engine.data["table"][key]["values"]
+    taken = engine.data["table"].get(key, {}).get("values", words)
     return tuple(word for word in words if word in taken)
 
 
