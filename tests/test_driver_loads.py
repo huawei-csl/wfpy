@@ -3,9 +3,8 @@
 wfpy runs with no driver for a model of any other engine: its run, the check
 before it, `wfpy models needed`, `models list --check`, `models pull` and
 `wfpy engines check` load the driver's text in no process, wfpy's own
-included. A model of the driver loads it in its own process, in a download
-from the hub, in wfpy for the notes of its cache, and in the host for a check
-that those notes answer.
+included. A model of the driver loads it in its own process and in a download
+from the hub: in wfpy and in the host never, as no engine's code runs there.
 
 Each command runs in a wfpy of its own, and the driver's loader says each load
 itself (``WFPY_DRIVER_TRACE``): a test's process may hold the driver already.
@@ -16,6 +15,7 @@ disk: nothing.
 
 from __future__ import annotations
 
+import ast
 import collections
 import json
 import os
@@ -37,7 +37,6 @@ from test_listed_files import new_server as new_server
 from test_listed_files import server as server
 from test_listed_files import stalls_after, until
 from wfpy import _model_host as host_program
-from wfpy import _models_needed
 from wfpy._listed_files import _size
 
 pytestmark = pytest.mark.skipif(os.name != "posix", reason="a virtual environment's bin/python")
@@ -167,8 +166,7 @@ def test_files_an_engine_lists_are_fetched_with_the_driver_in_no_process(
 def test_a_model_of_the_driver_loads_it_where_it_is_asked_and_nowhere_else(
     tmp_path: Path, stub_python: str
 ) -> None:
-    """The host loads it for a check of the cache's notes alone: never for a
-    load, a generation, a pull or a question to the hub."""
+    """In the model's process and in a download: never in wfpy nor in the host."""
     _publish(tmp_path, "org/vega")
     _publish(tmp_path, "org/new")
     source = _project(
@@ -179,31 +177,32 @@ def test_a_model_of_the_driver_loads_it_where_it_is_asked_and_nowhere_else(
     )
     Path(source).write_text(FLOW.replace("MODEL", "m").replace("EXT", ".png"))
     assert _loads(tmp_path, source, "models", "list") == {}
-    # Not in the cache: wfpy's look at the notes, then the host's.
+    # Not in the cache: its own look says so.
     needed = ["models", "needed", source]
-    assert _loads(tmp_path, source, *needed, status=1) == {"wfpy": 1, "host": 1}
+    assert _loads(tmp_path, source, *needed, status=1) == {"worker": 1}
     assert _loads(tmp_path, source, "models", "pull", "m") == {"worker": 1, "download": 1}
-    # Noted now: wfpy's own look answers, with no host.
-    assert _loads(tmp_path, source, *needed) == {"wfpy": 1}
+    assert _loads(tmp_path, source, *needed) == {"worker": 1}
+    # Noted now: wfpy's note answers, with no host.
+    assert _loads(tmp_path, source, *needed) == {}
     out = tmp_path / "out"
-    assert _loads(tmp_path, source, *_run_argv(source, out)) == {"wfpy": 1, "worker": 1}
+    assert _loads(tmp_path, source, *_run_argv(source, out)) == {"worker": 1}
     assert len(_made(out, ".png")) == 1
-    # A run that may fetch its model, whose check asks the host for what the
-    # hub says of it: the download is a process of its own.
+    # A run that may fetch its model, whose check asks its look for what the
+    # hub says of it: that is a process of its own, and so is the download.
     Path(source).write_text(FLOW.replace("MODEL", "new").replace("EXT", ".png"))
     out = tmp_path / "fetched"
     fetching = [*_run_argv(source, out), "--allow-model-download"]
-    each = {"wfpy": 1, "host": 1, "worker": 1, "download": 1}
+    each = {"worker": 1, "download": 2}
     assert _loads(tmp_path, source, *fetching) == each
     assert len(_made(out, ".png")) == 1
-    # A host asked of a model that is noted answers with no process of the
-    # model's: two models, a host each.
-    assert _loads(tmp_path, source, "models", "list", "--check") == {"host": 2}
+    # A table is no agent: its question is another, asked once of each model.
+    assert _loads(tmp_path, source, "models", "list", "--check") == {"worker": 2}
+    assert _loads(tmp_path, source, "models", "list", "--check") == {}
     inspect = ["models", "inspect", "org/vega", "--json"]
     assert _loads(tmp_path, source, *inspect) == {"worker": 1, "download": 1}
 
 
-def test_a_token_held_back_loads_the_driver_in_wfpy_alone(tmp_path: Path, stub_python: str) -> None:
+def test_a_token_held_back_loads_the_driver_in_no_process(tmp_path: Path, stub_python: str) -> None:
     """A project names a variable of the person's for a model of the hub
     (`wfpy._secret_pairs`): wfpy sees by itself that the cache has nothing of
     it, or its index alone, and starts no host to refuse it."""
@@ -216,11 +215,11 @@ def test_a_token_held_back_loads_the_driver_in_wfpy_alone(tmp_path: Path, stub_p
         ["models", "pull", "m"],
         [*_run_argv(source, tmp_path / "out"), "--allow-model-download"],
     ):
-        assert _loads(tmp_path, source, *argv, status=1) == {"wfpy": 1}, argv
+        assert _loads(tmp_path, source, *argv, status=1) == {}, argv
     index = tmp_path / "hf" / "hub" / "models--org--vega" / "snapshots" / "abc" / "model_index.json"
     index.parent.mkdir(parents=True)
     index.write_text("{}")
-    assert _loads(tmp_path, source, "models", "pull", "m", status=1) == {"wfpy": 1}
+    assert _loads(tmp_path, source, "models", "pull", "m", status=1) == {}
 
 
 def test_a_token_held_back_of_listed_files_loads_the_driver_in_no_process(
@@ -414,7 +413,8 @@ def test_each_process_of_a_host_answers_why_and_where(
         setup = {"id": 1, "op": "setup", "host": "default"}
         error = _answer(copy, host_program.WORKER_ARG, setup, "diffusers")["error"]
     else:
-        error = _answer(copy, host_program.DOWNLOAD_ARG, {"model": "org/vega"})
+        request = {"fetch": {"what": "model"}, "engine": {"name": "diffusers"}}
+        error = _answer(copy, host_program.DOWNLOAD_ARG, request)
         assert error["ok"] is False
     assert error["code"] == "engine-missing" and error["message"].startswith(why)
     if fault == "broken":
@@ -475,23 +475,6 @@ def test_a_store_that_does_not_load_stops_only_the_models_that_need_it(
             asks()
         seen.append(refused.value)
     assert len({id(each) for each in seen}) == 3 and ours.said() == {}
-
-
-def test_wfpy_asks_the_host_where_the_driver_does_not_load_in_its_own_process(
-    monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]
-) -> None:
-    monkeypatch.delitem(sys.modules, f"{host_program.__name__}.driver", raising=False)
-    monkeypatch.setattr(host_program, "DRIVER_FILE", "/nowhere/driver.py")
-    assert _models_needed.driver_here() is None
-    entry = _models_needed.Entry(row={}, request=None, host=None, asks={"tasks": {}})
-    assert entry.asks_the_load
-    assert not _models_needed._refused_here({}, "/nowhere", {"model": "org/vega"})
-    # What a host answered is said without it.
-    for task, wanted in {"inpainting": "pictures", "image-to-video": "videos"}.items():
-        facts = {"case": "makes", "task": task, "makes": "audio"}
-        said, _fix, _check = _models_needed._task_said(facts, "oil")
-        assert said == f"This model makes sounds, and the outputs of 'oil' are {wanted}."
-    assert capfd.readouterr() == ("", "")
 
 
 def test_a_host_writes_no_file_into_wfpys_folder(tmp_path: Path, stub_python: str) -> None:
@@ -555,3 +538,19 @@ def test_the_code_that_runs_is_the_files(tmp_path: Path, file: str, loads: str) 
     os.utime(copy / file, ns=(at, at))
     assert loaded() == "NEW"
     assert sorted(copy.rglob("*")) == before
+
+
+def test_the_check_with_the_real_libraries_asks_for_names_the_driver_has() -> None:
+    """`tests/manual/check_real_model.py` is run by hand, so nothing else says
+    that a change of the driver took a name away from it."""
+    manual = Path(__file__).parent / "manual" / "check_real_model.py"
+    asked = {
+        node.attr
+        for node in ast.walk(ast.parse(manual.read_text(encoding="utf-8")))
+        if isinstance(node, ast.Attribute)
+        and isinstance(node.value, ast.Name)
+        and node.value.id == "driver"
+    }
+    assert len(asked) > 20
+    driver = host_program._driver()
+    assert [name for name in sorted(asked) if not hasattr(driver, name)] == []

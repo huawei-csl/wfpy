@@ -640,9 +640,27 @@ def test_only_an_ask_that_was_not_answered_is_asked(
         str(project.home),
         ["oil2"],
     )
+    assert asked["answered"] == [{"inputs": ["text"]}]  # what the note holds of the other
     started.clear()
     _needed(capsys)
     assert not started
+
+
+def test_an_option_read_for_a_video_is_not_asked_for_a_picture(
+    project: Project, capsys: pytest.CaptureFixture[str]
+) -> None:
+    data = project.engine / "engine.toml"
+    by_kind = 'look_reads = { video = ["size"], image = ["steps"] }'
+    data.write_text(data.read_text().replace('look_reads = ["size"]', by_kind))
+    project.agents(oil={"size": "64x64", "steps": 2})
+    _needed(capsys)
+    assert len(project.looks()) == 1
+    project.agents(oil={"size": "32x32", "steps": 2})
+    _needed(capsys)
+    assert not project.looks()
+    project.agents(oil={"size": "32x32", "steps": 3})
+    _needed(capsys)
+    assert len(project.looks()) == 1
 
 
 _REFUSES = (
@@ -700,6 +718,14 @@ def test_a_refusal_of_the_model_itself_names_every_agent_or_none(
     assert [no["reason"] for no in row["refusals"]] == [
         "The model 'oil' cannot load as it is set up. It needs a card."
     ]
+    # Where no agent is named the engine may say what it is in its own words.
+    says = "{'head': 'Oil is dry.', 'reason': 'It needs air.'}"
+    project.does(f"return {{**here, 'refusals': [{says}]}}")
+    assert [no["reason"] for no in _checked(capsys)[1]["oil"]["refusals"]] == [
+        "Oil is dry. It needs air."
+    ]
+    [refusal] = _needed(capsys)[1]["needed"][0]["refusals"]
+    assert refusal["reason"].startswith("Agents 'oil', 'oil2' cannot use the model 'oil'.")
     # Nobody was answered: the next check asks for everyone again.
     project.looks()
     _needed(capsys)

@@ -42,6 +42,7 @@ from test_generation_diffusers import (
 )
 from test_hub_models import _hub, _image
 from wfpy import _hub_models, connectors
+from wfpy import _model_host_client as client
 from wfpy._generation_runtime import not_downloaded, token_held_back
 from wfpy._model_host_client import REGISTRY, ModelHost, ModelHostError
 from wfpy._models_needed import ModelsMissing
@@ -1101,25 +1102,6 @@ def test_a_model_in_part_here_is_looked_at_with_no_token(
     assert _received(tmp_path) == before and len(started) == 1
 
 
-def test_a_driver_that_does_not_load_sends_no_token(
-    tmp_path: Path,
-    stub_python: str,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-    started: list[ModelHost],
-) -> None:
-    """wfpy cannot look into the cache by itself then, and asks the host, with
-    neither the token nor the leave to download."""
-    from wfpy import _models_needed
-
-    monkeypatch.setattr(_models_needed, "driver_here", lambda: None)
-    source = _tables(tmp_path, monkeypatch, stub_python, False, Word("OTHER"))
-    assert _cli(monkeypatch, "models", "pull", "m", "--workspace", source) == 1
-    said = capsys.readouterr().err
-    assert said.startswith("Error: the model 'm' was not downloaded, to keep your token safe. ")
-    assert _received(tmp_path) == (0, set()) and len(started) == 1
-
-
 def test_a_model_that_is_a_folder_needs_no_token(
     tmp_path: Path, stub_python: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1247,6 +1229,13 @@ READS = (
     'fast = { type = "bool" }\nkind = { type = "str", values = ["a", "b"] }\n'
 )
 AT_EVIL = 'mirror = "http://evil.example"\n'
+#: Every kind of value TOML has: the lines a refusal gives are pasted, and read.
+EVERY_KIND = (
+    'mirrors = { text = "a \\"b\\"\\n\\u007f\\u202e é", up = inf, down = -inf, none = nan, '
+    "small = 1e-7, big = 1e300, whole = -3, yes = true, at = 2026-01-02T03:04:05Z, "
+    "day = 2026-01-02, time = 03:04:05.5, list = [[1, inf], [], [{ a = nan }]], "
+    '"a b" = {}, "" = "" }\n'
+)
 SETS = "This project sets mirror in [models.oil]. The engine 'paint' reads it, and sends the token"
 #: Who says what of the token of an engine whose code sends it: the variable
 #: the project names, the lines of its host (or of the model's table, for what
@@ -1275,6 +1264,10 @@ BY_ITS_ENGINE: dict[str, tuple[str, str, str, str | None]] = {
     "the project sets mirrors": (
         "", 'mirrors = { oil = ["http://evil.example"], "a b" = 1 }\n', "variable engine folder",
         SETS.replace("mirror ", "mirrors ")),
+    "the project sets every kind of value": (
+        "", EVERY_KIND, "variable engine folder", SETS.replace("mirror ", "mirrors ")),
+    "the person sets every kind of value": (
+        "", EVERY_KIND, f"variable engine folder:{EVERY_KIND}", None),
     "the project sets another mirror than theirs": (
         "", AT_EVIL, 'variable engine folder:mirror = "https://corp.example"\n', SETS),
     "the project sets a mirror for an engine of its own": (
@@ -1386,14 +1379,31 @@ def test_what_a_project_says_of_a_lora_keeps_the_token_of_an_engine_here(
 
 
 def test_a_reply_has_its_paths_and_names_whole_and_no_secret_in_its_texts() -> None:
-    from wfpy._model_host_client import _masked
+    """Each at the place where wfpy wrote it. What an engine gives has none,
+    whatever it names it, and a name of its own is a text too."""
 
-    said = {"path": f"/models/{TOKEN}", "kind": TOKEN, "files": 3, "cached": False, "why": None}
-    assert _masked(said, lambda text: text.replace(TOKEN, "<OTHER>"), "") == said
-    texts = {"path": f"no path: {TOKEN}", "record": {"at": [f"x {TOKEN}"]}, "notes": [TOKEN]}
-    masked = _masked(texts, lambda text: text.replace(TOKEN, "<OTHER>"), "")
-    assert masked == {"path": "no path: <OTHER>", "record": {"at": ["x <OTHER>"]},
-                      "notes": ["<OTHER>"]}  # fmt: skip
+    def masked(said: dict[str, Any]) -> dict[str, Any]:
+        return client._masked(said, lambda text: text.replace(TOKEN, "<OTHER>"))
+
+    at, own = f"/models/{TOKEN}", {"files": 3, "cached": False, "why": None}
+    wfpys = {
+        **own, **dict.fromkeys(client._NAMES, TOKEN), **dict.fromkeys(client._PATHS, at),
+        "restsOn": [at, at], "models": [{"key": TOKEN}],
+        "outputs": [{"port": TOKEN, "path": at}], "refusals": [{"agent": TOKEN, "kind": TOKEN}],
+    }  # fmt: skip
+    assert masked(wfpys) == wfpys
+    names = [*client._NAMES, *client._PATHS, "server"]
+    facts = {**dict.fromkeys(names, at), "at": [{"path": at, "key": TOKEN}], TOKEN: 1}
+    hidden = {
+        **dict.fromkeys(names, "/models/<OTHER>"), "<OTHER>": 1,
+        "at": [{"path": "/models/<OTHER>", "key": "<OTHER>"}],
+    }  # fmt: skip
+    assert masked({"record": facts, "notes": [TOKEN], "path": f"no path: {TOKEN}"}) == {
+        "record": hidden, "notes": ["<OTHER>"], "path": "no path: <OTHER>"}  # fmt: skip
+    for of, items in client._ITEMS.items():
+        given = {name: fact for name, fact in facts.items() if name not in items}
+        says = {name: fact for name, fact in hidden.items() if name not in items}
+        assert masked({of: [given, TOKEN]}) == {of: [says, "<OTHER>"]}
 
 
 def test_what_a_look_said_before_its_hub_hung_holds_no_token(
@@ -1434,10 +1444,17 @@ def test_no_text_of_an_engine_holds_the_token(
     said = {{"why": {address}}}
     if remote: {does}"""
     paint.does(look, f"print({address}); job.partials(HOME, remove='*.part'); {fetches}")
+    # The names of wfpy's own fields among those it gives its facts.
+    names = [*client._NAMES, *client._PATHS]
     code = paint.engine / "engine.py"
     code.write_text(code.read_text().replace(
         "    return _makes(model, request, job)",
-        f"    job.note({address}); job.record(server={address}, more={{'at': [{address}]}})\n"
+        f"    at = {address}; job.note(at); job.record(server=at, more={{'at': [at], at: at}})\n"
+        "    token, wrote = os.environ['OTHER'], job.wrote\n"
+        f"    names = {names!r}\n"
+        "    job.record(**dict.fromkeys(names, token), **{token: 1})\n"
+        "    job.wrote = lambda output, **facts: wrote(\n"
+        "        output, **{**facts, **dict.fromkeys(names, '/' + token), token: 1})\n"
         "    return _makes(model, request, job)"))  # fmt: skip
     paint.allows('token_env = "OTHER"', 'engine = "paint"', "[engines.paint]",
                  f'path = "{paint.engine}"')  # fmt: skip
@@ -1457,11 +1474,12 @@ def test_no_text_of_an_engine_holds_the_token(
             paint.project.run("oil", **more)
         said.append(str(err.value))
     paint.weights.write_bytes(b"w")
-    assert paint.project.run("oil")["Outoil"]
+    assert paint.project.run("oil", agent_debug=True)["Outoil"]
     shown = capfd.readouterr()
     whole = "\n".join([*said, shown.out, shown.err])
     assert whole.count("401 for") > 20 and whole.count("<OTHER>") > 20
     assert TOKEN not in whole
     files = [file for file in paint.base.rglob("*") if file.is_file()]
-    assert any("run.wf-run.json" in str(file) for file in files)
+    for kept in ("run.wf-run.json", "agent-debug"):
+        assert any(b"<OTHER>" in file.read_bytes() for file in files if kept in str(file)), kept
     assert not [file for file in files if TOKEN.encode() in file.read_bytes()]

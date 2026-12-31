@@ -47,7 +47,7 @@ import pytest
 
 import fake_engine
 import wfpy
-from wfpy import File, Port, action, agent, connect, guard, run, task, workflow
+from wfpy import File, Port, _ready_notes, action, agent, connect, guard, run, task, workflow
 from wfpy import _generation_runtime as gen
 from wfpy import _model_host as host_program
 from wfpy import _model_host_client as _client_module
@@ -2325,15 +2325,15 @@ def test_every_look_and_download_asks_for_safetensors_and_no_code(
     # In the host and in its download process.
     assert len({entry["pid"] for entry in asked}) == 2
     assert all(e["disabled"] == {"implicit_token": "1", "telemetry": "1"} for e in asked)
-    # The run's check before it starts looks into the cache (the model is
-    # not there: it reads the hub's index and configs, no weight), then the
-    # load: a look into the cache, the download, and the look after it.
+    # The run's check before it starts finds no folder of the model in the
+    # cache, with no library (it reads the hub's index and configs, no
+    # weight), then the load: a look into the cache, the download, and the
+    # look after it.
     assert [entry["local_files_only"] for entry in asked if "local_files_only" in entry] == [
         True,
         True,
-        True,
     ]
-    assert len(asked) == 4
+    assert len(asked) == 3
     for entry in asked:
         assert entry["use_safetensors"] is True and entry["trust_remote_code"] is False
         assert entry["token"] is False and entry["variant"] == "fp16"
@@ -3424,8 +3424,6 @@ def test_a_long_hash_check_of_a_continued_file_is_progress_whatever_the_hub(
     link.unlink()
     blob.unlink()
     Path(str(blob) + driver.PARTIAL_SUFFIX).write_bytes(data[: len(data) // 2])
-    for note in blob.parent.parent.glob("wfpy-ready.*.json"):
-        note.unlink()
     _project(
         tmp_path,
         stub_python,
@@ -4244,8 +4242,9 @@ sent = {}
 def interrupt():
     while not hosts:
         time.sleep(0.01)
-    # The start of the download, and a first report of how far it is.
-    hosts[0].wait_for_event("downloading", 2, timeout=60)
+    # That of the look the check before the run asks of the hub (``dryRun``),
+    # the start of the download, and a first report of how far it is.
+    hosts[0].wait_for_event("downloading", 3, timeout=60)
     sent["children"] = children_of(hosts[0].pid)
     sent["at"] = time.monotonic()
     os.kill(os.getpid(), signal.SIGINT)
@@ -4874,8 +4873,8 @@ def test_a_download_of_many_threads_is_stopped_whole_before_its_files_are_read(
 #: signal ends that wait, nor stops the thread in it (state ``D``). It is the
 #: wait of a ``vfork``, whose child shares the download's descriptors and
 #: opens the partial file, here a FIFO, which has its descriptor once the test
-#: opens the other end. The child is in a group of its own, which no stop of
-#: the download reaches. Says the child's pid.
+#: opens the other end. The child is in a group of its own, which no stop
+#: reaches before the download's files are read. Says the child's pid.
 _HELD_IN_AN_OPEN = """
 import ctypes, os, sys, threading, time
 libc = ctypes.CDLL(None, use_errno=True)
@@ -5026,7 +5025,8 @@ def test_a_removal_held_past_the_stops_deadline_is_followed_by_a_read(
     with _held_in_an_open(tmp_path) as (proc, opened, waited_for, let_go):
         _stop_or_end("host", proc, tmp_path, 0.3)
         assert proc.wait(timeout=30) == -signal.SIGKILL
-    assert removed == [["a.incomplete"], ["b.incomplete"]]
+    # The child that stands for the disk is asked for its files too: none.
+    assert [names for names in removed if names] == [["a.incomplete"], ["b.incomplete"]]
     assert (opened.exists(), waited_for.exists()) == (False, False)
 
 
@@ -5851,24 +5851,40 @@ def test_a_host_that_reads_no_more_is_no_error_of_the_fetch(tmp_path: Path) -> N
 #: A download, and the process that ends it, which a disk holds in its work.
 _HELD_IN_ITS_END = """
 import importlib.util, os, subprocess, sys, time
-if len(sys.argv) == 3:
+if len(sys.argv) == 4:
     subprocess.Popen([*sys.orig_argv, "ends"])
     time.sleep(600)
 spec = importlib.util.spec_from_file_location("the_host_file", sys.argv[1])
 host = importlib.util.module_from_spec(spec)
 sys.modules["the_host_file"] = host
 spec.loader.exec_module(host)
-host.DOWNLOAD_END_S = host.END_LATE_S = 0.1
+host.DOWNLOAD_END_S = 0.1
 host._stop_download = lambda *held: time.sleep(600)
-host._end_download_main(os.getppid(), host.PartialFiles(sys.argv[2]))
+if sys.argv[3] == "its removal too":
+    host._remove_scratch = lambda *held: time.sleep(600)
+if sys.argv[3] == "its kill too":
+    def waits(self, seconds):
+        time.sleep(seconds)
+        raise subprocess.TimeoutExpired("the download", seconds)
+    host._Starter.wait = waits
+folder, scratch = sys.argv[2], sys.argv[2] + "/scratch"
+os.mkdir(scratch)
+open(folder + "/closed.x", "w").close()
+said, says = os.pipe()
+os.write(says, ('{"opened": ["%s/closed.x"]}\\n' % folder).encode())
+os.dup2(said, 0)
+host._end_download_main(os.getppid(), host.PartialFiles(folder, "*.x"), scratch=scratch)
 """
 
 
-def test_what_ends_a_download_from_outside_has_a_bound(tmp_path: Path) -> None:
+@pytest.mark.parametrize("held", ["its stop", "its kill too", "its removal too"])
+def test_what_ends_a_download_from_outside_has_a_bound(tmp_path: Path, held: str) -> None:
     """It may have stopped the download when a disk holds it: past its bound
-    it kills the download, which nobody else would continue, and ends."""
+    it kills the download, which nobody else would continue, and ends. What
+    the download had closed goes all the same, and its folder to work in."""
+    argv = [str(host_program.__file__), str(tmp_path), held]
     download = subprocess.Popen(
-        [sys.executable, "-I", "-c", _HELD_IN_ITS_END, str(host_program.__file__), str(tmp_path)],
+        [sys.executable, "-I", "-c", _HELD_IN_ITS_END, *argv],
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         start_new_session=True,
@@ -5878,6 +5894,57 @@ def test_what_ends_a_download_from_outside_has_a_bound(tmp_path: Path) -> None:
         said, _ = download.communicate(timeout=60)
         assert (download.returncode, said) == (-signal.SIGKILL, b"")
         assert _until_none_in_the_group_of(download.pid) == {}
+        assert os.listdir(tmp_path) == (["scratch"] if held == "its removal too" else [])
+    finally:
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(download.pid, signal.SIGKILL)
+        download.wait(timeout=30)
+
+
+#: A download whose host is gone. The process that it starts to end it is
+#: ``argv[2]``, which reads nothing, as one that a disk holds; what it has to
+#: say is more than a pipe holds.
+_NOBODY_READS = """
+import importlib.util, os, sys
+spec = importlib.util.spec_from_file_location("the_host_file", sys.argv[1])
+host = importlib.util.module_from_spec(spec)
+sys.modules["the_host_file"] = host
+spec.loader.exec_module(host)
+host.__file__, host.END_FROM_OUTSIDE_S = sys.argv[2], 0.3
+folder = sys.argv[3]
+opened = [f"{folder}/{n}{'long' * 50}.x" for n in range(600)]
+for name in opened:
+    open(name, "w").close()
+held = open(folder + "/held.x", "w")
+def say_to(pipe):
+    text = "".join(opened).encode()
+    try:
+        while text:
+            text = text[os.write(pipe, text):]
+    except BrokenPipeError:
+        pass  # its reader is ended
+host._end_from_outside([host.PartialFiles(folder, "*.x")], opened, "", say_to)
+print("ended", end="", flush=True)
+os._exit(0)
+"""
+
+
+def test_a_download_ends_itself_where_nobody_reads_what_it_opened(tmp_path: Path) -> None:
+    """Within the bound it has on the process that is to end it, which it then
+    ends, and with its files."""
+    reads_nothing, folder = tmp_path / "ends.py", tmp_path / "here"
+    reads_nothing.write_text("import time; time.sleep(600)")
+    folder.mkdir()
+    argv = [str(host_program.__file__), str(reads_nothing), str(folder)]
+    download = subprocess.Popen(
+        [sys.executable, "-I", "-c", _NOBODY_READS, *argv],
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True,
+    )  # fmt: skip
+    try:
+        said, _ = download.communicate(timeout=60)
+        assert (download.returncode, said) == (0, b"ended")
+        assert _until_none_in_the_group_of(download.pid) == {}
+        assert os.listdir(folder) == []
     finally:
         with contextlib.suppress(ProcessLookupError):
             os.killpg(download.pid, signal.SIGKILL)
@@ -7511,6 +7578,8 @@ def test_the_load_goes_on_after_its_download(
         if kind.startswith("agent.generation.") and kinds[-1:] != [kind.rpartition(".")[2]]:
             kinds.append(kind.rpartition(".")[2])
     assert kinds == [
+        # The check found no folder of the model, and imported no library.
+        "starting",
         "loading",
         "downloading",
         "downloaded",
@@ -7991,9 +8060,13 @@ def test_list_check_reads_what_a_load_refuses_with_no_process_of_a_model(
         + _video_model(tmp_path, "folder", cls="WanPipeline", **WAN_T2V)
     )
     source = _project(tmp_path, stub_python, tables)
+    notes = Path(str(_ready_notes.notes_folder(os.environ)))
+    before = set(notes.glob("*.json"))
     for name in ("vega", "cog", "wan"):
         assert _cli(monkeypatch, "models", "pull", name, "--workspace", source) == 0
     capsys.readouterr()
+    # Each pull ended with its note: without one its look imports the library.
+    assert len(set(notes.glob("*.json")) - before) == 3
     imported = len(_events(tmp_path, "diffusers.imported"))
     monkeypatch.chdir(Path(source).parent)
     assert _cli(monkeypatch, "models", "list", "--check", "--json") == 0
@@ -11073,8 +11146,11 @@ def test_a_discard_is_of_its_own_model_or_lora_file_alone(
     cache = str(tmp_path / "hub")
     monkeypatch.setattr(driver, "_hub_cache", lambda: cache)
     request = {**_ONE_REPOSITORY[discarded], "revision": "main"}
-    where = {"cache": cache, **request}
-    assert cli._kept_on_disk(where) == (10_000, 1)
+    said: set[tuple[str, str]] = set()
+    tally = driver._Tally(request, lambda line: None, lambda p: said.add(os.path.split(p)))
+    tally.start(cache)
+    tally.stop()
+    assert cli._kept_on_disk({"keeps": said}) == (10_000, 1)
     locks = tmp_path / "hub" / ".locks" / "models--org--m"
     locks.mkdir(parents=True, exist_ok=True)
     held = []
@@ -11084,7 +11160,7 @@ def test_a_discard_is_of_its_own_model_or_lora_file_alone(
             if which != discarded:
                 held.append(os.open(locks / f"{tag}.lock", os.O_RDWR | os.O_CREAT))
                 fcntl.flock(held[-1], fcntl.LOCK_EX)
-        gone = driver._discard(request, discarded)["discarded"]
+        gone = driver._drop_kept(cache, request, discarded)
     finally:
         for fd in held:
             os.close(fd)
@@ -11159,12 +11235,11 @@ def test_a_video_model_that_makes_sound_says_its_mp4_is_silent(
     )
     assert printed.count(line) == 1, printed
 
-    # A driver that does not load in wfpy's own process costs the words of the
-    # line, never the video its host made.
+    # The words are the engine's, said in the model's process: wfpy's own loads
+    # no driver for them.
     monkeypatch.delitem(sys.modules, f"{host_program.__name__}.driver")
     monkeypatch.setattr(host_program, "DRIVER_FILE", "/nowhere/driver.py")
     assert len(_run(film, tmp_path, source)["Video"]) == 2
-    line = "f: a video agent keeps only the picture, so its .mp4 has no sound.\n"
     assert capsys.readouterr().out.count(line) == 1
 
 

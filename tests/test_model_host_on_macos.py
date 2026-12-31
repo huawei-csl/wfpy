@@ -615,13 +615,14 @@ def test_an_unfinished_file_that_a_process_holds_is_not_what_a_download_left(
     with _holding(files[1]):
         left = host_program._opened_partials(said, places)
         assert [path for path, *_ in left] == [str(files[0])]
-        assert host_program._left_by_a_download(places, began) == [str(files[0])]
+        left_said = {"left": [str(files[0])], "leftCount": 1}
+        assert host_program._left_by_a_download(places, began) == left_said
 
 
 #: What a host does last (``group``), or a download whose host is gone: a
 #: program it started, with an unfinished file, is ended.
 _LEADER = """
-import importlib.util, os, subprocess, sys
+import importlib.util, os, subprocess, sys, time
 host_file, fakes, folder, system, whose = sys.argv[1:]
 if system == "macos":
     sys.path.insert(0, fakes)
@@ -635,7 +636,12 @@ group = whose == "group"
 with open(folder + "/a.part", "wb") as held:
     program = subprocess.Popen(["sleep", "600"], stdout=held, start_new_session=not group)
 print(program.pid, flush=True)
-host._end_programs(lambda: [host.PartialFiles(folder, "*.part")], of_the_group=group)
+host._PLACES.add(host.PartialFiles(folder, "*.part"))
+if group:
+    host._end_the_group()
+else:
+    by = time.monotonic() + 30
+    host._end_programs(lambda: host._started_by(os.getpid()), host._PLACES, by)
 print(program.wait(30), flush=True)
 """
 
