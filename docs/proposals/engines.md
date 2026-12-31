@@ -378,7 +378,7 @@ other than a line break or a tab is refused: a terminal would run it.
 | `version` | yes | the engine's own version, a text. It is in the run's record |
 | `about` | no | one sentence for a person |
 | `python` | no | the Python the host needs, `">=3.11"` |
-| `answers` | no | which of `look`, `fetch`, `discard`, `search`, `inspect` `engine.py` has, so that wfpy knows what it may ask without running it. wfpy calls the ones of `_engines.CALLED` of any engine, and `search` and `inspect` of its own alone until their commands take `--engine`; `engines check` says so |
+| `answers` | no | which of `look`, `fetch`, `discard`, `search`, `inspect` `engine.py` has, so that wfpy knows what it may ask without running it. |
 | `look_reads` | no | the options a look reads of an agent, such as `["size", "seconds"]`, or a table of them by kind, `{ video = ["size"], audio = ["seconds"] }`. An edit of any other option asks nothing anew. The inputs and the table always count |
 | `cache_env` | no | the environment variables that say where the engine's cache is. A note holds only while they are the same |
 | `tasks` | no | the words `wfpy models search --task` takes for this engine; any, where it is left out |
@@ -417,7 +417,6 @@ nothing from it:
 
 | Part | Comes with |
 | --- | --- |
-| `search` and `inspect` of an engine | 6 |
 | the driver as an engine of a folder, and an installed package in its place | 5 to 8 |
 
 ### The fake engine's
@@ -749,7 +748,9 @@ A plain dict. For every function but `generate`, `start` and `release`:
 
 `search` gets `words`, `task` and `limit` instead, and `token`. `inspect` gets
 the first rows, `table` made of the command's flags, and `prefer_variant`: true
-where the variant is a wish and not a demand.
+where the variant is a wish and not a demand (`diffusers` alone is asked so, for
+`fp16`). Both return a dict of what JSON holds, in the shape that the host holds
+it to (`_search_takes`, `_inspect_takes`; docs/engines.md, Finding a model).
 
 For `generate`: `name`, `model`, `kind`; `agent`, `fire` (which firing of the
 agent, from 0) and `attempt` (from 0); `prompt`, a text, empty where the agent gives
@@ -1420,9 +1421,15 @@ engine's `fetch`.
 | `models inspect large_44k_v2 --engine mmaudio` | kinds, inputs, options, files, sizes, the table's lines | `inspect` |
 
 `search --task` takes the words of the engine's `tasks`. Without `--engine`,
-`search` and `inspect` ask `diffusers`, as today. Their
-JSON keeps its fields. An engine leaves out what it cannot say. Where an engine
-has no answer, the command says `The engine 'x' has no search.`
+`search` and `inspect` ask `diffusers`, as today: a project's own engine of that
+name, where it has one. Their JSON keeps its fields. An engine leaves out what it
+cannot say, and its options are read in its data file. Where an engine
+has no answer, the command says `The engine 'x' has no search.` The lines to
+write, in the project's file and in the person's own, are wfpy's: none that an
+engine answers are passed on. An `inspect` with `--token-env` asks nothing of an
+engine whose folder the project holds, until the person's own file names it: the
+command line is their word on the variable and on the engine's name, and not on
+whose code that is.
 
 ## For whoever writes an engine
 
@@ -1702,7 +1709,6 @@ it:
 
 | Left | Today | Goes with |
 | --- | --- | --- |
-| `models search` and `inspect` of an engine | they say only that this wfpy cannot do it yet, or read its model's name as a hub's | 6 |
 | an agent that both the engine and the model's class refuse | a run says the engine's refusal alone, and `needed --sizes` says both: the class is the look's to know | 6 |
 | a real download by a run | tested with a server on this machine. `wfpy models pull` fetched MMAudio's seven files for real, stopped once and gone on with, by the same path | 7, in its check of the real model |
 

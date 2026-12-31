@@ -1127,16 +1127,23 @@ def test_every_line_of_the_hub_commands_is_said_through_the_door() -> None:
     import ast
     import inspect as inspect_module
 
-    from wfpy import cli
+    from wfpy import _engine_search, cli
 
-    tree = ast.parse(inspect_module.getsource(_hub_models))
-    said = [f for f in tree.body if isinstance(f, ast.FunctionDef) and f.name.endswith("_said")]
-    assert {f.name for f in said} >= {"search_said", "inspect_said", "_licence_said"}
+    trees = [ast.parse(inspect_module.getsource(m)) for m in (_engine_search, _hub_models)]
+    tree = trees[1]
+    said = [
+        f for one in trees for f in one.body
+        if isinstance(f, ast.FunctionDef) and f.name.endswith("_said")
+    ]  # fmt: skip
+    names = [f.name for f in said]
+    assert {*names} >= {"search_said", "inspect_said", "_licence_said", "_tables_said"}
+    assert (names.count("search_said"), names.count("inspect_said")) == (2, 2)
     for function in said:
         if function.name.startswith("_"):
             continue  # called with what a door has already passed
         first = [s for s in function.body if not isinstance(s, (ast.Expr, ast.ImportFrom))][0]
-        assert ast.unparse(first) == "found = _shown_all(found)", function.name
+        door = ast.unparse(first).replace("hub.", "")
+        assert door == "found = _shown_all(found)", function.name
     callers = [
         n for n in ast.walk(tree)
         if isinstance(n, ast.Call) and getattr(n.func, "id", "") == "_licence_said"

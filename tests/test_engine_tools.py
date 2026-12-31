@@ -490,16 +490,6 @@ def test_what_is_checked_is_what_was_named(
     assert status == 0 and said.startswith("The engine 'other': "), said
 
 
-def test_a_function_that_this_wfpy_does_not_call(
-    project: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    _engine(project, CODE + "\ndef search(request, job):\n    return []\n")
-    found = _checks(capsys)
-    assert found["ok"]
-    said = "This version of wfpy does not call search of your engine."
-    assert said in _said(found, "not checked")
-
-
 def test_a_model_that_is_not_there_is_refused_before_anything_starts(
     project: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1294,6 +1284,52 @@ def test_the_guides_download_does_what_the_guide_says(
     assert gives["token"] is None
 
 
+def test_the_guides_search_and_inspect_answer_as_the_guide_says(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    code = next(b for b in _blocks(GUIDE, "python") if b.startswith("def search("))
+    scope: dict[str, Any] = {}
+    exec(code, scope)
+    store: Any = types.ModuleType("their_store")
+    store.NoSuchModel = type("NoSuchModel", (Exception,), {})
+    has = [types.SimpleNamespace(name=n, pickled=n == "old", version="v2") for n in ("low", "old")]
+    store.find = lambda words, kind: [m for m in has if all(w in m.name for w in words)]
+
+    def info(name: str) -> Any:
+        for model in has:
+            if model.name == name:
+                return model
+        raise store.NoSuchModel
+
+    store.info = info
+    monkeypatch.setitem(sys.modules, "their_store", store)
+
+    class Job:
+        error = staticmethod(lambda code, message: ValueError(f"{code}: {message}"))
+
+    found = scope["search"]({"words": ["l"], "task": None, "limit": 1, "token": None}, Job())
+    assert found == {"models": [{"model": "low"}]} and not _model_host._search_takes(found)
+    runs, refused = (scope["inspect"]({"model": name}, Job()) for name in ("low", "old"))
+    assert runs == {"checks": {"verdict": "runs"}, "revision": "v2"}
+    assert refused["checks"]["code"] in _table("### Saying no")
+    assert not _model_host._inspect_takes(runs) and not _model_host._inspect_takes(refused)
+    with pytest.raises(ValueError, match="^(.+): ") as err:
+        scope["inspect"]({"model": "none"}, Job())
+    assert str(err.value).partition(":")[0] in _table("### Saying no")
+
+
+def test_the_guide_names_each_key_that_a_search_and_an_inspect_give() -> None:
+    """Those that wfpy reads, in the two tables of Finding a model."""
+    text = GUIDE.read_text(encoding="utf-8").partition("\n## Finding a model\n")[2]
+    keys = [
+        set(re.findall(r"^\| `(\w+)`(?:, `(\w+)`)? \|", table, re.M))
+        for table in re.findall(r"(?:^\|.*\n)+", text, re.M)[:2]
+    ]
+    rows, one = ({name for pair in found for name in pair if name} for found in keys)
+    assert rows == {"model", "verdict", "reason", "kinds"}
+    assert one == {"checks", "forms", "kind", "revision", "variant", "weights", "machine", "card"}
+
+
 def _lists_a_file(project: Path, server: Server, cache: Path) -> Path:
     """The engine ``mine`` with a model of one listed file, which ``server``
     has. Its memory and its load are of that file. The place of the file."""
@@ -1575,9 +1611,7 @@ def test_the_guide_names_what_this_wfpy_calls_and_gives() -> None:
     """Each function wfpy calls, each member of the job, each key it gives,
     each key of the data file, and each code: none left out, none promised."""
     host = (ROOT / "src/wfpy/_model_host.py").read_text(encoding="utf-8")
-    # A search and an inspect are asked of the driver alone.
-    of_the_driver = set(_engines.ANSWERS) - set(_engines.CALLED)
-    assert _table("## `engine.py`") == set(re.findall(r'_call\("(\w+)"', host)) - of_the_driver
+    assert _table("## `engine.py`") == set(re.findall(r'_call\("(\w+)"', host))
     members = {name for name in vars(_model_host._EngineJob) if name[0] != "_"}
     # What wfpy itself reads of the job, and no engine has a use for.
     assert _table("### `job`") == members - {"steps_asked"}

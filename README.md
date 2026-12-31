@@ -184,7 +184,8 @@ firings left need none); `--allow-missing-models` is the way past it.
 
 To choose such a model, `wfpy models search [WORDS] --task text-to-image`
 lists the hub's diffusers models for a task, most downloaded first, each
-with whether wfpy's engine runs its pipeline; `wfpy models inspect org/name`
+with whether wfpy's engine runs its pipeline (with `--engine NAME`, those of
+another engine); `wfpy models inspect org/name`
 says whether this machine runs one: the commit to pin, the load's own checks
 of its files, its licence and whether it is gated, what a pull would fetch,
 the memory its weights take once loaded here, the options its call takes,

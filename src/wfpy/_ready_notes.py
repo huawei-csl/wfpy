@@ -170,13 +170,14 @@ def write(
     changed after it, what the look read is not what is there now. An answer
     that names no file rests on nothing wfpy can hold it to, and is not noted.
     A note that holds is added to: it then rests on the files of both looks, and
-    has the asks of both. Whether a note was written."""
+    has the asks of both. Whether there is such a note now."""
     paths = [os.fspath(path) for path in answer.get("files") or []]
     folder, file = answer.get("folder"), answer.get("file")
     where = _path(asked, environ)
     if where is None or not asked.engine or not paths or len(paths) > MOST_FILES:
         return False
-    before = _note(asked, environ) if read(asked, environ) is not None else None
+    there = _note(asked, environ)
+    before = there if there is not None and read(asked, environ) is not None else None
     if before is not None and (before["folder"], before["file"]) == (folder, file):
         its = [entry[0] for entry in before["files"]]
         if len({*its, *paths}) <= MOST_FILES:
@@ -203,7 +204,9 @@ def write(
     if before is not None:
         answered = [*before["asks"], *answered]
     note["asks"] = list(dict.fromkeys(answered))[-MOST_ASKS:]
-    return _written(where, note)
+    # An ask that was refused is not noted, and is asked again at each check: a
+    # busy disk held the command for seconds in the rename of the same note.
+    return True if note == there else _written(where, note)
 
 
 def drop(asked: Question, environ: Mapping[str, str]) -> None:

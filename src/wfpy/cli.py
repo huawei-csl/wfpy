@@ -1515,7 +1515,7 @@ def _needed_said(needed: Any) -> None:
         if not row.get("ready"):
             if may["allowed"]:
                 print(f"    a run may download it ({may['by']}: {may['file']})")
-            elif row["pull"]:
+            elif row["pull"] and row.get("state") not in _NO_PULL:
                 print(f"    fetch it: {shlex.join(row['pull'])}")
             for line in row.get("fix") or []:
                 print(f"    {line}")
@@ -1645,20 +1645,46 @@ class _PullJson:
 
 
 def _models_hub(args: argparse.Namespace) -> None:
-    """``wfpy models search`` and ``inspect``: questions to the hub, asked of
-    a model host; an error that is the person's to act on (offline, no
-    network, no such repository, a bound passed) is one ``Error:`` line and
-    exit 1, a Ctrl-C ends as ``models pull``'s first stop does."""
+    """``wfpy models search`` and ``inspect``: questions to the hub, or to the
+    engine ``--engine`` names, asked of a model host; an error that is the
+    person's to act on (offline, no network, no such repository, a bound
+    passed) is one ``Error:`` line and exit 1, a Ctrl-C ends as ``models
+    pull``'s first stop does."""
     import json as _json
 
-    from wfpy import _hub_models, connectors
+    from wfpy import _engine_search, _hub_models, connectors
     from wfpy._validation_runtime import told_to_the_person
 
     try:
-        if args.models_command == "search":
-            found = _hub_models.search(
+        # A project may have an engine of its own in the place of wfpy's.
+        its = _engine_search.named(args.engine or connectors.DEFAULT_ENGINE, args.workspace)
+        if args.models_command == "search" and its is not None:
+            found = _engine_search.search(
+                its,
                 args.words,
                 task=args.task,
+                limit=args.limit,
+                workspace=args.workspace,
+                host=args.host,
+            )
+            said = _engine_search.search_said
+        elif its is not None:
+            found = _engine_search.inspect(
+                its,
+                args.repo,
+                revision=args.revision,
+                variant=args.variant,
+                task=args.task,
+                workspace=args.workspace,
+                host=args.host,
+                token_env=args.token_env,
+                dtype=args.dtype or [],
+            )
+            said = _engine_search.inspect_said
+        elif args.models_command == "search":
+            found = _hub_models.search(
+                args.words,
+                task=args.task or "text-to-image",
                 limit=args.limit,
                 workspace=args.workspace,
                 host=args.host,
@@ -1684,8 +1710,10 @@ def _models_hub(args: argparse.Namespace) -> None:
         if told is None:
             raise
         # The hub's words in it (an error of the hub's, a file's name) through
-        # the one door of the hub's text to a terminal; wfpy's own, a line each.
-        lines = told.split("\n") if own else [told]
+        # the one door of the hub's text to a terminal; wfpy's own, a line each,
+        # and the detail of an engine's fault (`_model_host._shown`) on its own.
+        first, mark, detail = told.partition("\n  Detail: ")
+        lines = told.split("\n") if own else [first, *([f"  Detail: {detail}"] if mark else [])]
         said_lines = "\n".join(_hub_models.shown(line, 2000) for line in lines)
         print(f"Error: {said_lines}", file=sys.stderr)
         sys.exit(1)
@@ -2160,7 +2188,10 @@ _CHECK_SAID = {
     "no-key": "no key",
 }
 
-#: The states of a LoRA's folder or file (``_lora_on_disk``).
+#: The states in which a pull would fail for the reason the check did.
+_NO_PULL = ("no-host", "no-engine")
+
+#: The states of a LoRA's folder or file (`_models_needed.lora_on_disk`).
 _FOUND_SAID = {"ready": "found", "not-cached": "not found", "refused": "found, and refused"}
 
 
@@ -2281,25 +2312,16 @@ def _unfinished_said(row: dict[str, Any]) -> str:
     )
 
 
-def _lora_on_disk(path: Path, weight_name: Any) -> tuple[str, str]:
-    """The state of a LoRA read where it is (`_models_needed.lora_on_disk`)."""
-    from wfpy._models_needed import lora_on_disk
-
-    return lora_on_disk(path, weight_name)
-
-
 def _lora_check(row: dict[str, Any], workspace: str) -> dict[str, Any]:
     """Whether a LoRA of `wfpy models list --check` is in the cache of the
     host `wfpy models pull --lora` fills (``_generation_runtime.lora_host``):
     the states of ``_model_check``."""
     from wfpy._generation_runtime import pull_lora
-    from wfpy._models_needed import asked
+    from wfpy._models_needed import asked, lora_said
 
     path = Path(str(row["model"]))
     if path.is_absolute():
-        state, reason = _lora_on_disk(path, row.get("weightName"))
-        return {"state": state, "ready": state == "ready", "cached": state != "not-cached",
-                "reason": reason}  # fmt: skip
+        return lora_said(path, row.get("weightName"))
     return asked(lambda: pull_lora(row["name"], workspace=workspace, download=False))
 
 
@@ -3032,7 +3054,8 @@ def main() -> None:
     models_search = models_sub.add_parser(
         "search",
         help="List the hub's diffusers models for some words and a task, most downloaded first, "
-        "each with whether wfpy's engine runs it (asks the hub; downloads nothing)",
+        "each with whether wfpy's engine runs it, or the models of another engine (downloads "
+        "nothing)",
         description="The Hugging Face hub's public listing of diffusers models for the words "
         "and the task, most downloaded first. Each row says its pipeline class, licence and "
         "whether it is gated, and wfpy's verdict: candidate (its pipeline is one the engine "
@@ -3040,13 +3063,17 @@ def main() -> None:
         "of a model host, as a run's model is; no weight is fetched, nothing is written "
         "(docs/model-downloads.md).",
     )
-    models_search.add_argument("words", nargs="*", help="Words the repository's name holds")
+    models_search.add_argument("words", nargs="*", help="Words the model's name holds")
+    engine_help = (
+        "The engine whose models these are (default: diffusers, wfpy's own, whose models are "
+        "on the hub); 'wfpy engines list' lists those of this project"
+    )
+    models_search.add_argument("--engine", default=None, help=engine_help)
     models_search.add_argument(
         "--task",
-        default="text-to-image",
-        choices=_HUB_TASKS,
-        help="What the agent makes (default: text-to-image); image-to-image and inpainting "
-        "run on a text-to-image model",
+        default=None,
+        help=f"What the agent makes: {', '.join(_HUB_TASKS)} (default: text-to-image; "
+        "image-to-image and inpainting run on a text-to-image model), or a task of --engine",
     )
     models_search.add_argument(
         "--limit", type=int, default=20, help="The most rows (default: 20, at most 100)"
@@ -3073,7 +3100,10 @@ def main() -> None:
         "and the exact [models.*] lines for .wfpy/connectors.toml. Nothing is written "
         "(docs/model-downloads.md).",
     )
-    models_inspect.add_argument("repo", help="A hub repository, org/name")
+    models_inspect.add_argument(
+        "repo", metavar="model", help="A hub repository, org/name, or a model of --engine"
+    )
+    models_inspect.add_argument("--engine", default=None, help=engine_help)
     models_inspect.add_argument(
         "--revision", default=None, help="A branch, tag or commit (default: main)"
     )
@@ -3083,8 +3113,8 @@ def main() -> None:
     models_inspect.add_argument(
         "--task",
         default=None,
-        choices=_HUB_TASKS,
-        help="The form the verdict is for (default: the first the model runs)",
+        help="The form the verdict is for (default: the first the model runs): "
+        f"{', '.join(_HUB_TASKS)}, or a task of --engine",
     )
     models_inspect.add_argument(
         "--token-env",
