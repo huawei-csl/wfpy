@@ -524,7 +524,9 @@ run is then refused before it starts, with your words.
   its check. Without `files` it asks before every run, and with more than 5,000
   too: it then says how many you named.
 - **Name in `look_reads` the options that you read** from `asks`. When an agent
-  changes one, wfpy asks again. It asks again for a new input too.
+  changes one, wfpy asks again. It asks again for a new input too. Where you read
+  another option for each kind, name them by kind:
+  `look_reads = { video = ["size"], audio = ["seconds"] }`.
 - **Name in `cache_env` the variables that move the store**, so that another
   store is another question.
 - **Be quick, and fetch nothing.** Before a run a look has 180 seconds, or the
@@ -578,10 +580,11 @@ download that failed. Where it cannot download, it raises `job.error`.
 
 It runs in a process of its own, which has no model and which wfpy ends when the
 person stops. `start` was not called there. Download in Python, not with a program
-that you start: wfpy ends this process alone and removes its files alone, and a
-program would go on until the model's host ends, wfpy itself killed too. Two
-workflows may download one model at once: give each its own unfinished file, or
-take a lock.
+that you start: wfpy ends such a program with this process where it stops the
+download, and removes the unfinished files that the program holds open then, but
+not those it had closed. One that goes on after `fetch` has returned or raised ends
+with the model's host. Two workflows may download one model at once: give each its
+own unfinished file, or take a lock.
 
 **Say what a stop leaves.** The `look` that says "not here" gives,
 beside `why`:
@@ -595,12 +598,16 @@ beside `why`:
   stop, wfpy itself killed. One that another download has open stays. Where wfpy has
   to kill a host that does not answer, only those still open are removed.
 - What a program or a library in C wrote, wfpy does not know as yours: it leaves
-  such a file, and says it, with its path, in the message of the download that
-  failed. `discard` is where you remove those. wfpy never calls it by itself.
+  such a file, and says it with its path, however the download ended: in the
+  message of one that failed or was stopped for its silence, after the last line
+  of one that ended well, and on a line of its own at a Ctrl-C. It says nothing
+  where it had to kill the model's host, or wfpy itself was killed. `discard` is
+  where you remove those. wfpy never calls it by itself.
 - `keep` is for the files that the next `fetch` goes on from. wfpy tells the person
   how much of them there is.
 - Each is `*.` and an ending that no file of a model has. One of the two may be
-  left out.
+  left out. `keep` may also be the name of one such file, where the others in the
+  folder are another download's.
 - Where only `fetch` knows the folder, call `job.partials(folder, remove="*.part")`
   in it, **before** you open such a file.
 
@@ -630,8 +637,9 @@ file of a download that still runs.
 A `look` may ask your model's server where `request["remote"]` is true, and
 nowhere else. It still fetches no weight. It is asked so before a run that will
 download, and by `wfpy models needed --sizes`: say there what the `load` would
-refuse, so that nobody waits for a model that cannot do it, and how much there is
-to fetch, in `"to_fetch": {"files": 2, "bytes": 5000000}` beside `why`.
+refuse, so that nobody waits for a model that cannot do it. Where
+`request["sizes"]` is true, say how much there is to fetch too, in
+`"to_fetch": {"files": 2, "bytes": 5000000}` beside `why`.
 
 ### Files that you list
 
@@ -835,5 +843,5 @@ status is 1, and the standard error says why.
 ## What this version does not call
 
 The contract, [proposals/engines.md](proposals/engines.md), names two functions
-more: `search` and `inspect`. This version of wfpy reads their names in `answers`
-and does not call them. Leave them out.
+more: `search` and `inspect`. This version of wfpy reads their names in `answers`,
+and calls them of its own engine `diffusers` alone. Leave them out.

@@ -496,7 +496,8 @@ def test_a_function_that_this_wfpy_does_not_call(
     _engine(project, CODE + "\ndef search(request, job):\n    return []\n")
     found = _checks(capsys)
     assert found["ok"]
-    assert "This version of wfpy does not call search." in _said(found, "not checked")
+    said = "This version of wfpy does not call search of your engine."
+    assert said in _said(found, "not checked")
 
 
 def test_a_model_that_is_not_there_is_refused_before_anything_starts(
@@ -1574,7 +1575,9 @@ def test_the_guide_names_what_this_wfpy_calls_and_gives() -> None:
     """Each function wfpy calls, each member of the job, each key it gives,
     each key of the data file, and each code: none left out, none promised."""
     host = (ROOT / "src/wfpy/_model_host.py").read_text(encoding="utf-8")
-    assert _table("## `engine.py`") == set(re.findall(r'_call\("(\w+)"', host))
+    # A search and an inspect are asked of the driver alone.
+    of_the_driver = set(_engines.ANSWERS) - set(_engines.CALLED)
+    assert _table("## `engine.py`") == set(re.findall(r'_call\("(\w+)"', host)) - of_the_driver
     members = {name for name in vars(_model_host._EngineJob) if name[0] != "_"}
     # What wfpy itself reads of the job, and no engine has a use for.
     assert _table("### `job`") == members - {"steps_asked"}

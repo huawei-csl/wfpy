@@ -1230,7 +1230,12 @@ the engine gives, `*.incomplete` for the Hugging Face hub's; for the files an
 engine lists the two are those of wfpy's own cache, where that pattern names
 only parts nobody can go on from; for a LoRA its `lora` name and `weightName`
 too), then every second with `bytes` and `seconds` so far,
-and `downloaded` at its end. Once the hub has said what the download will
+and `downloaded` at its end. What an engine's own download left of its
+unfinished files, and nobody removed, is in `left` (the paths of the first
+three) and `leftCount` of `downloaded`, or of the event `left` where the
+download was stopped, sent before the stop is over: wfpy says it in the
+message of the request, or by itself where an interrupt stopped the download
+and nobody waits for that message. Once the hub has said what the download will
 fetch (its `dry_run`, before the first byte), each `downloading` also has
 `filesTotal`, `filesCached`, `filesDone`, `bytesTotal`, `sizesUnknown`,
 `bytesCached`, `bytesDone`, `percent`, `bytesPerSecond` (over the last
@@ -2560,11 +2565,15 @@ place more, about 0.2 s to start), which stops the download, reads and removes
 its files and kills it by the host's own code (`_Download.end`), within the same
 3 s. That process reads what the download says in the host's place: first each
 unfinished file that an engine's own `fetch` has opened, before the stop, then
-each that it opens yet, so that one it had closed is removed too. It removes the
-folder the engine works in (`<scratch>`, empty where there is none). It loads
-no library, is in the host's process group, which wfpy ends whole when only the
-host died, and ends with the download: past 5 s (`END_LATE_S` more) it kills the download as it is and
-ends. Nobody has to wait for it: both are orphans, which the system reaps.
+each that it opens yet, so that one it had closed is removed too. The download
+says them on a thread of its own, so that a process that reads nothing does not
+hold it past the 10 s below. It ends the programs that the `fetch` started, and
+removes the folder the engine works in (`<scratch>`, empty where there is none).
+It loads no library, is in the host's process group, which wfpy ends whole when
+only the host died, and ends with the download: past 5 s (`END_LATE_S` more) it
+kills the download as it is, removes what the download had closed and that
+folder, for 2 s at most (`END_LATE_S`), and ends. Nobody has to wait for it: both
+are orphans, which the system reaps.
 Its command line holds the path of the cache's folder, which any user of the
 computer can read in `ps` while it runs (about 0.2 s, 5 s at most once it
 runs). Of the download's environment it is given only what a Python needs to
@@ -2572,8 +2581,9 @@ start (`END_DOWNLOAD_ENV`: where its libraries are, and the locale): the rest
 holds the person's secrets, the token of the download's server among them, and
 it asks no server.
 Where no process can be started, or that one has not ended the download within
-10 s (`END_FROM_OUTSIDE_S`), the download removes the same files itself and
-ends, and a file that another of its threads opens in between stays.
+10 s (`END_FROM_OUTSIDE_S`), the download ends its programs and that process,
+removes the same files itself and ends, and a file that another of its threads
+opens in between stays.
 Until it is ended, the lines it writes for its host have no reader, which its
 fetch is not told: the error of such a write was read as the server's
 connection, dropped, and the server was asked again.
@@ -3343,13 +3353,12 @@ classes, no weight and no config, and refuses a class:
 The second is refused as `inputs`, the others as `task`.
 An image agent's call is the auto class's, so Kandinsky 2.2's, Wuerstchen's
 and Stable Cascade's combined pipelines, which take a prompt alone, are not
-refused for what their decoders need. The rule needs the library, so a look
-without it (wfpy's own, or the host's with no worker) knows the answer only
-from the model's note: the library's look notes the tasks its class runs
-(`tasks` of `wfpy-ready.<hex>.json`), and a task not there, a note without
-them or a folder is asked of the library, in the model's own worker, which
-its first load then uses. `list --check`, which names no agent, does not ask
-it of a folder, so that a folder starts no process there.
+refused for what their decoders need. The rule needs the library, so what the
+standard library reads of the cache cannot say it: the library's look does, in
+the model's own worker, which its first load then uses, and wfpy's note keeps
+which asks were answered (docs/model-downloads.md, "The note of a model found
+whole"). `list --check`, which names no agent, does not ask it of a folder, so
+that a folder starts no process there.
 
 One table holds what the signature does not say, a default of None without
 which the call raises whatever else it is given (`NEVER_GIVEN`):

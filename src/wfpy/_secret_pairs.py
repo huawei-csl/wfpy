@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import math
 import os
 import re
 import shlex
@@ -422,8 +423,16 @@ def _read_by_its_engine(
         (kind, name, f"{_key(key)} = {_value(value)}")
         for kind, name, said in found
         for key, value in said.items()
-        if value and value != users.table(kind, name).get(key)
+        if value and _given(value) != _given(users.table(kind, name).get(key))
     ]
+
+
+def _given(value: Any) -> str:
+    """A value as an engine is given it: a date is a text there, and one nan
+    is as another."""
+    from wfpy._engines import table_as_text
+
+    return table_as_text({"": value})
 
 
 def _tables_of(lines: list[_Line]) -> list[tuple[str, str]]:
@@ -438,12 +447,17 @@ def _and(words: list[str]) -> str:
 
 
 def _value(value: Any) -> str:
-    """A value of a table as TOML writes it, on one line."""
+    """A value of a table, as an engine is given it (`table_as_text`), as TOML
+    writes it on one line."""
     if isinstance(value, dict):
         return f"{{ {', '.join(f'{_key(k)} = {_value(v)}' for k, v in value.items())} }}"
     if isinstance(value, list):
         return f"[{', '.join(map(_value, value))}]"
-    return _toml(value) if isinstance(value, str) else json.dumps(value)
+    if isinstance(value, str):
+        return _toml(value)
+    if isinstance(value, float) and not math.isfinite(value):
+        return str(value)  # inf, -inf and nan: JSON has other words
+    return json.dumps(value)
 
 
 def _toml(text: str) -> str:
