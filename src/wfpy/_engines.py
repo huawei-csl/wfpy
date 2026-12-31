@@ -238,9 +238,16 @@ class Engine:
 
     def table_with_defaults(self, values: Mapping[str, Any]) -> dict[str, Any]:
         """What a table gives the keys of ``[table]``, and the ``default`` of
-        each that it does not set."""
-        rules = self.data["table"].items()
-        return {**{key: r["default"] for key, r in rules if "default" in r}, **values}
+        each that it does not set. A ``dtype`` by part has one too, and one of
+        that alone is a text, so that what is one load is written in one way:
+        two tables of it share a model."""
+        rules = self.data["table"]
+        whole = {key: rule["default"] for key, rule in rules.items() if "default" in rule}
+        dtype = values.get("dtype")
+        if isinstance(dtype, dict):
+            parts = {**({"default": whole["dtype"]} if "dtype" in whole else {}), **dtype}
+            values = {**values, "dtype": parts["default"] if [*parts] == ["default"] else parts}
+        return {**whole, **values}
 
     def refused_extra(self) -> dict[str, str]:
         """The names of ``options["extra"]`` that the engine sets itself, each

@@ -2781,6 +2781,8 @@ def test_two_tables_of_one_load_share_a_model_however_they_are_written(tmp_path:
         "same1": 'dtype = "float16"\noffload = "none"\nvae_tiling = false',
         "same2": 'dtype = { default = "float16" }',
         "parts": 'dtype = { default = "float16", vae = "float32" }',
+        "auto1": 'dtype = { default = "auto", vae = "float32" }',
+        "auto2": 'dtype = { vae = "float32" }',
         "moved": 'dtype = "float16"\noffload = "model"',
         "tiled": 'dtype = "float16"\nvae_tiling = true',
     }
@@ -2788,7 +2790,8 @@ def test_two_tables_of_one_load_share_a_model_however_they_are_written(tmp_path:
     models = connectors.load_models(workspace=_tables(tmp_path, "", text)[1])
     keys = {name: gen._model_key(models[name], "video", None, None) for name in written}
     assert keys["plain"] == keys["same1"] == keys["same2"]
-    assert len({keys[name] for name in ("plain", "parts", "moved", "tiled")}) == 4
+    assert keys["auto1"] == keys["auto2"]
+    assert len({keys[name] for name in ("plain", "parts", "auto1", "moved", "tiled")}) == 5
 
 
 @pytest.mark.parametrize(
