@@ -15,6 +15,7 @@ import os
 import signal
 import subprocess
 import sys
+import threading
 import types
 import weakref
 from pathlib import Path
@@ -319,6 +320,35 @@ def test_a_device_the_engine_cannot_use_leaves_the_room_without_figures() -> Non
     with pytest.raises(host_program.HostError):
         host_program._torch_device(engine.torch(), host)
     assert host_program.Engine.room_device(engine, host) == (None, "")
+
+
+def test_the_room_of_an_estimate_is_not_taken_from_an_engine_without_a_device() -> None:
+    """Whichever of the run's models is looked at first: one whose engine has
+    no PyTorch says no device, and the next one is asked."""
+    asked: list[str] = []
+
+    def worker(name: str, **says: Any) -> Any:
+        def call(op: str, *_: Any, **__: Any) -> dict[str, Any]:
+            asked.append(name)
+            return says
+
+        return types.SimpleNamespace(call=call, cuda="", note=lambda said: None)
+
+    here: Any = types.SimpleNamespace(
+        _estimate_box={}, _estimate_lock=threading.Lock(),
+        _device_figures=lambda own: (30_000, 32_000, 0) if own is not None else None,
+    )  # fmt: skip
+    plain = worker("plain", free=None, device="")
+    card = worker("card", free=30_000, device="cuda:0", contextMb=300, contextFrom="nvml")
+    for one in (plain, card, plain):
+        host_program.Host.estimate_device(here, one)
+    assert here._estimate_box == {"figures": (30_000, 32_000, 0), "device": "cuda:0"}
+    assert asked == ["plain", "card"]
+    # A device that gives no figures is one: it is asked once.
+    here._estimate_box = {}
+    for one in (worker("cpu", free=None, device="cpu"), card):
+        host_program.Host.estimate_device(here, one)
+    assert here._estimate_box == {"figures": None, "device": "cpu"}
 
 
 # ── The pattern of an engine's unfinished downloads ──────────────────────

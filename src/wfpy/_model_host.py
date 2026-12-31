@@ -3439,13 +3439,12 @@ def _generate_in_the_worker(
     try:
         reply = engine.generate(model, request, cancel, step)
     except _oom_of(engine) as exc:
+        # Raised by none of the engine's functions (`FolderEngine._said` says
+        # theirs), so beside its model, which stays.
         host: Any = whost
+        traceback.print_exc()
         said = _oom_message(host, device, "generating with", whost.label, exc, model)
-        # Only the engine knows whether its pipeline raised it.
-        untrusted = bool(getattr(exc, "untrusted", False))
-        if not untrusted:
-            traceback.print_exc()
-        failed = HostError("out-of-memory", said, untrusted=untrusted)
+        failed = HostError("out-of-memory", said)
     except Exception as exc:  # noqa: BLE001 - raised below
         failed = _without_its_frames(exc)
     finally:
@@ -4902,6 +4901,31 @@ class _EngineJob:
         return {**(known if was == _which_file(path) else {}), **self.written.get(port, {})}
 
     def write_sound(self, output: dict[str, Any], samples: Any, rate: int) -> None:
+        # What fails here is none of the model's, which has made its sound: it
+        # stays loaded, and an engine has nothing to say of it.
+        torch = self._engine._torch
+        try:
+            made = self._sound_written(output, samples, rate)
+        except OSError as exc:
+            failed = HostError("failed", _error_words(exc))
+        except MemoryError:
+            traceback.print_exc()
+            said = "the computer has too little memory left to write this sound. "
+            failed = HostError("failed", said + "Close other programs, or make a shorter sound.")
+        except _oom_types(torch) if torch is not None else () as exc:
+            traceback.print_exc()
+            failed = self.error("out-of-memory", "generating with", cause=exc)
+        else:
+            port = output["port"]
+            if self._is_output(port):
+                known = {k: v for k, v in made.items() if k not in ("port", "path")}
+                before = self.written.get(port, {})
+                self.written[port] = {k: v for k, v in before.items() if k not in known}
+                self._of_wfpy[port] = known, _which_file(output["path"])
+            return
+        raise failed
+
+    def _sound_written(self, output: dict[str, Any], samples: Any, rate: int) -> dict[str, Any]:
         port = output["port"]
         if hasattr(samples, "numel"):
             torch = sys.modules["torch"]
@@ -4910,20 +4934,11 @@ class _EngineJob:
             sound = _sound_of_numbers(samples, port)
         if not sound.finite or sound.loudest <= SILENT:
             raise HostError("blank-output", self._nothing_heard(sound, port, rate))
-        try:
-            made = _write_sound(
-                sound, int(rate), output, self._asked["_message"], self._asked["options"],
-                str(getattr(self._model, "of", "")), self.steps_asked(),
-                self._cancel.cancelled.is_set,
-            )  # fmt: skip
-        except OSError as exc:
-            # The disk's, and none of the model's, which stays loaded.
-            raise HostError("failed", _error_words(exc)) from None
-        if self._is_output(port):
-            known = {k: v for k, v in made.items() if k not in ("port", "path")}
-            before = self.written.get(port, {})
-            self.written[port] = {k: v for k, v in before.items() if k not in known}
-            self._of_wfpy[port] = known, _which_file(output["path"])
+        return _write_sound(
+            sound, int(rate), output, self._asked["_message"], self._asked["options"],
+            str(getattr(self._model, "of", "")), self.steps_asked(),
+            self._cancel.cancelled.is_set,
+        )  # fmt: skip
 
     def _nothing_heard(self, sound: _Sound, port: Any, rate: int) -> str:
         """What is wrong with a ``sound`` of silence, or whose samples are not
@@ -5245,12 +5260,9 @@ class FolderEngine(Engine):
             said = _oom_message(
                 in_host, self._device, doing, label, exc, model, advice=self._advice(label, job)
             )
-            # The model goes, unless the engine says that the error came from
-            # beside it (`untrusted` false on the error it lets through).
-            kept = given["untrusted"] is False
-            if kept:
-                traceback.print_exc()
-            return HostError("out-of-memory", said, untrusted=not kept)
+            # The model goes: an engine that knows the error to be from beside
+            # it raises `job.error` with it as its `cause`.
+            return HostError("out-of-memory", said, untrusted=True)
         traceback.print_exc()
         if isinstance(exc, SystemExit):
             said = f"the engine's code called sys.exit({_text_of(exc.code)}), "
@@ -8022,7 +8034,10 @@ class Host:
             except (HostError, Cancelled):
                 return
             if said.get("free") is None:
-                box["figures"], box["device"] = None, str(said.get("device") or "")
+                # One that names no device has read none (an engine without
+                # PyTorch): the next worker is asked.
+                if said.get("device"):
+                    box["figures"], box["device"] = None, str(said["device"])
                 return
             worker.cuda = str(said.get("device") or "cuda")
             worker.note(

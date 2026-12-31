@@ -1498,6 +1498,23 @@ def test_a_first_run_says_the_room_of_models_that_are_all_to_be_downloaded(
     assert "; room 27,952 MB (30,000 MB free on the device" in line
 
 
+@pytest.mark.parametrize(
+    "says", ["raise job.error('bad-options', 'No such size.')", "return 40"], ids=["no", "figure"]
+)
+def test_the_estimate_has_the_room_beside_an_engine_without_pytorch(
+    tmp_path: Path, stub_python: str, says: str
+) -> None:
+    """The device is read by the model whose engine has one."""
+    from test_engine_door import CODE, _engine
+    from test_engine_door import _load as _load_of
+
+    plain = _engine(tmp_path / "e", CODE + f"\ndef weights_mb(request, job):\n    {says}\n")
+    models = [_load_of(plain, key="p"), _load(_pipeline(tmp_path / "models" / "m"))]
+    with _stub_host(tmp_path, stub_python, WFPY_STUB_FREE_MB=30000) as host:
+        reply = host.request({"op": "estimate", "models": models}, timeout=60)
+    assert (reply["device"], reply["capacityMb"]) == ("cuda:0", 27952)
+
+
 def test_vae_tiling_acts_and_is_part_of_the_load_key(tmp_path: Path, stub_python: str) -> None:
     folder = _pipeline(tmp_path / "models" / "m")
     tables = (
