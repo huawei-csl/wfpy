@@ -135,16 +135,15 @@ file that does not import. It is one a reader can draw:
   connect`, an import in the body), and wherever a statement makes it: `c =
   connect(...)`, `return connect(...)`, two of a tuple, a comprehension over a
   list written out. Where only a run says whether, or how often, a statement
-  makes it (`many and connect(...)`, a comprehension over a name, a helper of
-  another file), or whether the name is wfpy's, it is not drawn, and the graph
-  says so with a warning of code `block_not_read` at that line ("This drawing
-  may lack connections: only a run reads `wire(a, b)` at line 20."). The
-  connections of a workflow that the called function defines (`stage(3)()`) are
-  of that workflow's own graph, and are no reason to say it.
+  makes it (`many and connect(...)`, a comprehension over a name), or whether
+  the name is wfpy's, it is not drawn, and the graph says so with a warning of
+  code `block_not_read` at that line. The connections of a workflow that the
+  called function defines (`stage(3)()`) are of that workflow's own graph, and
+  are no reason to say it.
   `deleteEdge` and `deleteNode` refuse to take out one of the connections that
   one comprehension makes (code `edge_not_alone`).
 - Only the statements of the builder's own body are read (with a `with`
-  scope's and those of a helper function of the same file it calls), never a
+  scope's and those of a helper function of the project it calls), never a
   Python `if`, `for`, `while` or `try` block: a node made or a `connect()`
   written inside one is not in the graph, though a run makes it. Write the
   branches and loops of the graph with `if_()` and `loop()`, which are drawn.
@@ -244,9 +243,12 @@ for two ports connected twice: that edge is the marked one. A connection that
 breaks several of these rules is said once, by the first in the order a run
 asks: declared, direction, blocks, type, one producer.
 
-Only what the source shows is said: nothing of a `connect()` inside a helper
-function or in a block this reading does not read, nor of one below a `return`
-or a `raise`, which a run may not come to, and nothing of a port, a type or a
+One in a helper function is said at the line of the body's call of the helper,
+as the run says it.
+
+Only what the source shows is said: nothing of a `connect()` in a block or a
+helper this reading does not read, nor of one below a `return` or a `raise`,
+which a run may not come to, and nothing of a port, a type or a
 direction the source does not wholly tell (a class of an installed package, an
 extension written by a name, `inputs=INPUTS`). The run says those. The document
 of a file that imports (`wfpy plan --format graph --best-effort`) is the run's
@@ -278,8 +280,8 @@ body is not read) is a node of the graph.
 The body is read without running it, so some of its blocks are not read: the
 body of a `for` (its list and its target are), a `while`, an `if`, a `try`, a
 `match`, a `with` written on one line, and a `def` or a `class` written in the
-body. A `with` of an `if_` or a `loop` is read, and so is a helper function of
-the same file a statement calls (its own blocks the same way). Where a block
+body. A `with` of an `if_` or a `loop` is read, and so is a helper function a
+statement calls (its own blocks the same way; "Helper functions" below). Where a block
 that is not read writes anything of the graph (a `connect()`, an `if_()`, a
 `loop()`, or a call that may make a node, as below), the graph says so: one warning in its `errors` (`"severity":
 "warning"`, code `block_not_read`, at the block's line: "The connections
@@ -291,6 +293,72 @@ block that writes nothing of the graph says nothing. The runtime's graph,
 which runs the body, has none of these. The document of a file that does not
 import (`wfpy plan --format graph --best-effort`) says the same, in its
 `errors` and in the nodes' `meta.diagnostics`.
+
+**Helper functions.** A function of the project that the body calls
+(`wire(a, b)`) is read once for each call. Its parameters stand for what that
+call gives them, bound as Python binds them: by position, by keyword, a
+default where the call gives none. So the graph has an edge between the nodes
+of the body for each `connect()` a call makes, whatever the helper calls them:
+
+```python
+def wire(x, y):
+    connect(x.Out, y.In)
+
+@workflow
+def flow():
+    a, b, c, d = Src(), Dst(), Src(), Dst()
+    wire(a, b)          # a.Out -> b.In
+    wire(y=d, x=c)      # c.Out -> d.In
+```
+
+A helper may make nodes and return them, call another helper, be given a port
+(`wire(a.Out, "Out")`), an `if_` or a `loop`, and be a method, or a function
+of another file of the project. `line(locals())` is read too, with
+`n = SimpleNamespace(**nodes)` and `n.a.Out` in the helper. An `if_` or a
+`loop` that the helper makes is joined to the port the call gives it
+(`def choose(x): return if_(x)`, called `choose(p.Out)`). An edge's
+`location` is the helper's own `connect()`, `if_()` or `loop()`.
+
+A call that is not known is not guessed. Its connections are left out, and
+the graph says so with one warning, `block_not_read`, at the line of the
+body's call ("This drawing may lack the connections of `wire(...)` at line 20:
+they are not read without running the file."), and so do the nodes it is given
+("This node may lack connections: those of `wire(...)` at line 20 are not read
+without running the file."). So it is for:
+
+- a call with a spread (`wire(*pair)`), and one a run may not make (`many and
+  wire(a, b)`);
+- a helper that calls itself, is a context manager (`with wiring(a, b):`) or
+  is defined twice in the branches of an `if` or a `try`;
+- a helper under a decorator, but `functools.wraps(...)` and a function of the
+  project that gives back the function it is given (`return f`);
+- a helper of another file that makes a node;
+- a lambda, a class whose `__init__` connects (`Pair(a, b)`), `super().wire(...)`,
+  a function imported in the body, and a function that is given a helper, or
+  `connect`, to call (`partial(wire, a)`, `map(connect, ...)`);
+- a function or a method that the file may put another in the place of
+  (`kit.wire = other`, `setattr(...)`, `patch.object(...)`);
+- a node the helper takes from a list or gives a name in a block, and what a
+  helper writes below an `if` that may have returned, or in a
+  `with suppress(...)`;
+- a helper past the 1,000th that one workflow's body calls, through the
+  helpers it calls.
+
+A helper that may give `None` or the node it makes (`if n < 1: return None`,
+then `return Dst()`) is drawn with that node, and a decorated one with the
+node its own code makes; where several `return`s make one, it is the last.
+Where a name of the body holds what only a run says, a run may call one of
+the nodes by that name: the node says so (`name_not_sure`). A warning of a
+line in another file names the file ("at line 7 of kit.py").
+
+Three forms are left out with no warning, since the file's text shows no call
+of a function that connects: a property that connects (`kit.wired`), an
+operator (`a >> b`, by a class's `__rshift__`), and a name that `exec` makes.
+
+An end on what an object holds (`n.first.In`, `nodes[0].In`) is read only for
+such a `SimpleNamespace`, `dict(...)` or `locals()` that nothing changes.
+Otherwise the connection is left out with the warning `end_not_read`: which
+node it is, only a run says.
 
 A call of the body is a node of this reading only where it can make one,
 read without importing anything, from what its name is bound to
@@ -342,7 +410,7 @@ bases or one from another package, or one that another line changes; and nothing
 of an action whose keys are written by a name.
 
 The codes of a graph's warnings: `port_without_direction`,
-`name_withheld`, `block_not_read`, `type_not_read`, `end_not_read`,
+`name_withheld`, `name_not_sure`, `block_not_read`, `type_not_read`, `end_not_read`,
 `action_key`, and, for a class whose `action` wfpy infers,
 `inferred_action_without_output` (what it returns goes nowhere) and
 `inferred_action_reads_less` (it has fewer parameters than the class has inputs,
@@ -430,7 +498,8 @@ the `target` asked for, and:
   (`deleteEdge`), then `connect`;
 - for a connection the workflow already writes, the `line` of that `connect()`.
   Where a node's name is bound more than once, only the block the new
-  `connect()` goes in is read for it;
+  `connect()` goes in is read for it. For one that a helper function writes,
+  it is the line of the body's call;
 - for a wrong side, the `endpoint`, the end that stands on it;
 - for two blocks, `sourceScope` and `targetScope`;
 - for two types, `sourceType` and `targetType`, and for two extensions
@@ -486,7 +555,11 @@ else stands on its line stays, with the line's
 comments. An expression is read as a diagram's name too, and is refused where it
 may be either of two connections (`ambiguous_port`). A connection the wrong way round
 can be deleted. Ends that name no connection are `edge_not_found`, and so is an
-id that says a side its port does not have.
+id that says a side its port does not have. A connection that a helper
+function writes is not deleted, since other calls of the helper use the same
+line: it is refused with code `connection_elsewhere`, the line of the body's
+call in `line`, and the message `wire(...) at line 20 writes this connection:
+change it in the file, there or in the function it calls`.
 
 An end given by an id is the port that has that id, whatever its name holds.
 An end of a port that is declared on the other side is refused in every form of

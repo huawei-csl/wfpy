@@ -464,6 +464,12 @@ def _errored(nodes: list[dict[str, Any]], noted: str) -> dict[str, str]:
     }
 
 
+def _refusals(graph: dict[str, Any]) -> list[dict[str, Any]]:
+    """The errors of a graph, without what it only warns of (`with loop([1]):`,
+    whose construct it does not draw)."""
+    return [error for error in graph["errors"] if error.get("severity") != "warning"]
+
+
 def _refused_by_a_run(path: str) -> str | None:
     with pytest.raises(TypeError) as raised:
         _runtime(path)
@@ -504,7 +510,8 @@ def test_an_end_that_is_no_port_is_said_as_a_run_refuses_it(
     of_a_node = "is the node" in str(refusal)
 
     graph = _sidecar(path)
-    (said,) = graph["errors"]
+    # A `with loop([1]):` is a call that is not read: a warning beside it.
+    (said,) = [entry for entry in graph["errors"] if entry["severity"] == "error"]
     assert graph["partial"] is True
     assert (said["severity"], said["message"]) == ("error", refusal)
     assert said["code"] == ("node_not_port" if of_a_node else "not_a_port")
@@ -516,7 +523,7 @@ def test_an_end_that_is_no_port_is_said_as_a_run_refuses_it(
     node = "up_2" if node == "_hidden" else node
     assert _errored(graph["nodes"], "metadata") == ({node: refusal} if node else {})
     document = _static(path)
-    assert [e["message"] for e in document["errors"]][1:] == [refusal]
+    assert [e["message"] for e in _refusals(document)][1:] == [refusal]
     if node not in ("turns", "asked"):  # the document marks no `if_` or `loop`
         assert _errored(document["nodes"], "meta") == ({node: refusal} if node else {})
 
@@ -559,7 +566,7 @@ def test_a_connection_of_no_source_and_target_is_said_as_a_run_refuses_it(
     assert str(refusal).startswith("connect() ")
 
     graph = _sidecar(path)
-    (said,) = graph["errors"]
+    (said,) = _refusals(graph)
     assert graph["partial"] is True
     assert (said["severity"], said["message"]) == ("error", refusal)
     assert said["code"] == "wrong_arguments"
@@ -571,7 +578,7 @@ def test_a_connection_of_no_source_and_target_is_said_as_a_run_refuses_it(
     assert len(graph["edges"]) == 2
 
     document = _static(path)
-    assert [e["message"] for e in document["errors"]][1:] == [refusal]
+    assert [e["message"] for e in _refusals(document)][1:] == [refusal]
     flagged = dict.fromkeys(nodes, refusal)
     assert _errored(graph["nodes"], "metadata") == flagged
     assert _errored(document["nodes"], "meta") == flagged

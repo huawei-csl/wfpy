@@ -177,6 +177,14 @@ DRAWN: dict[str, Form] = {
     **IN_THE_BODY,
     **ELSEWHERE,
     "one-of-a-tuple": ("", "k, m = 1, connect(a.Out, b.In)"),
+    "put-there-by-a-function": (
+        "link = None\ndef setup():\n    global link\n    link = connect\nsetup()\n",
+        "link(a.Out, b.In)",
+    ),
+    "one-of-its-own-that-calls-the-first": (
+        "first = connect\n@functools.wraps(first)\ndef connect(x, y):\n    first(x, y)\n",
+        "connect(a.Out, b.In)",
+    ),
     "two-of-a-tuple": ("", "connect(a.Out, b.In), wfpy.connect(b.Out, c.In)"),
     "two-returned": ("", "return connect(a.Out, b.In), connect(b.Out, c.In)"),
     "a-list": ("", "k = [connect(a.Out, b.In), connect(b.Out, c.In)]"),
@@ -219,6 +227,12 @@ DRAWN: dict[str, Form] = {
         "def connect(x, y):\n    wfpy.connect(x, y)\n",
         "connect(a.Out, b.In)",
     ),
+    "another-file-s-helper": ("from joins import wire\n", "wire(a, b)"),
+    "another-file-s-helper-kept": ("from joins import wire\n", "k = wire(a, b)"),
+    "another-file-s-helper-called-connect": (
+        "from joins import wrapped as connect\n",
+        "connect(a.Out, b.In)",
+    ),
     # A port given to a construct is a connection too.
     "into-a-construct": ("", "i = if_()\n    k = wfpy.connect(a.Out, i.cond)"),
     "from-a-construct-made-there": ("", "k = wfpy.connect(loop(a.Out).out, b.In)"),
@@ -226,6 +240,10 @@ DRAWN: dict[str, Form] = {
     "construct-of-a-helper": (PICK, "i = pick(a.Out)"),
     "construct-of-a-helper-s-node": ("def pick(x):\n    return if_(x.Out)\n", "i = pick(a)"),
     "construct-of-a-helper-swapped": ("def pick(a, b):\n    return if_(a.Out)\n", "i = pick(b, a)"),
+    "construct-of-a-helper-s-name": (
+        "def pick(x):\n    o = x\n    return if_(o)\n",
+        "i = pick(a.Out)",
+    ),
     "construct-of-a-helper-s-helper": (
         PICK + "def on(y):\n    k = pick(y)\n    return k\n",
         "i = on(a.Out)",
@@ -268,33 +286,16 @@ SAID: dict[str, tuple[str, str, str]] = {
     "getattr": ("", "getattr(wfpy, 'connect')(a.Out, b.In)", BLOCK),
     "in-a-list": ("", "by = [connect]\n    by[0](a.Out, b.In)", BLOCK),
     "a-method": ("Up.join = staticmethod(connect)\n", "Up.join(a.Out, b.In)", BLOCK),
-    "another-file-s-helper": ("from joins import wire\n", "wire(a, b)", BLOCK),
-    "another-file-s-helper-kept": ("from joins import wire\n", "k = wire(a, b)", BLOCK),
-    "another-file-s-helper-called-connect": (
-        "from joins import wrapped as connect\n",
-        "connect(a.Out, b.In)",
-        BLOCK,
-    ),
     "a-try-s-import": (
         f"try:\n    {LINK}except ImportError:\n    def link(x, y):\n        connect(x, y)\n",
         "link(a.Out, b.In)",
         BLOCK,
     ),
     "deleted-and-imported-again": (LINK + "del link\n" + LINK, "link(a.Out, b.In)", BLOCK),
-    "put-there-by-a-function": (
-        "link = None\ndef setup():\n    global link\n    link = connect\nsetup()\n",
-        "link(a.Out, b.In)",
-        BLOCK,
-    ),
-    "construct-of-a-helper-s-name": (
-        "def pick(x):\n    o = x\n    return if_(o)\n",
-        "i = pick(a.Out)",
-        END,
-    ),
     "construct-of-a-helper-with-a-local-of-the-name": (
         "def pick(x):\n    o = 1\n    return if_(x)\n",
         "o = a.Out\n    i = pick(o)",
-        END,
+        BLOCK,
     ),
 }
 
@@ -348,12 +349,6 @@ FACTORIES: dict[str, Form] = {
 
 #: What makes a node's type, or a function, and connects `a` to `b` itself.
 CONNECTING: dict[str, Form] = {
-    "beside-the-type": (
-        FACTORY.replace("(k)", "(x, y)").replace(
-            "    return", "    connect(x.Out, y.In)\n    return"
-        ),
-        "s = staged(a, b)()",
-    ),
     "by-a-function-in-it": (
         "def staged(x, y):\n    def join():\n        connect(x.Out, y.In)\n\n"
         f"    join()\n    {STAGE}    return stage\n",
@@ -372,6 +367,11 @@ CONNECTING: dict[str, Form] = {
     "by-a-function-it-returns": (
         "def staged():\n    def join(x, y):\n        connect(x.Out, y.In)\n\n    return join\n",
         "staged()(a, b)",
+    ),
+    "under-a-decorator": (
+        "def one(f):\n    return lambda *nodes: f(*nodes)\n@one\ndef staged(x, y):\n"
+        "    connect(x.Out, y.In)\n    return Up\n",
+        "s = staged(a, b)()",
     ),
     "by-a-class-in-it": (
         "def staged(x, y):\n    class Join:\n        def __init__(self):\n"
@@ -400,8 +400,10 @@ NOT_WFPYS: dict[str, Form] = {
 def _joins(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     (tmp_path / "pyproject.toml").write_text("")
     (tmp_path / "joins.py").write_text(JOINS)
+    (tmp_path / "own.py").write_text("def connect(x, y):\n    return None\n")
     monkeypatch.setattr(sys, "path", list(sys.path))
-    monkeypatch.delitem(sys.modules, "joins", raising=False)
+    for name in ("joins", "own"):
+        monkeypatch.delitem(sys.modules, name, raising=False)
 
 
 def _file(folder: Path, above: str, lines: str) -> Path:
@@ -515,6 +517,15 @@ def test_a_node_s_type_made_by_a_call_is_no_connection(tmp_path: Path, form: str
     assert "diagnostics" not in (stage.get("metadata") or {})
 
 
+def test_a_factory_that_connects_what_it_is_given_is_read(tmp_path: Path) -> None:
+    connecting = "    connect(x.Out, y.In)\n    return"
+    above = FACTORY.replace("(k)", "(x, y)").replace("    return", connecting)
+    path = _file(tmp_path, above, "s = staged(a, b)()")
+    assert _run(path) == ["a.Out -> b.In"]
+    for graph in (_sidecar(path), _document(path)):
+        assert (_edges(graph), _said(graph)) == (["a.Out -> b.In"], [])
+
+
 @pytest.mark.parametrize("form", CONNECTING)
 def test_what_makes_a_type_and_connects_is_said(tmp_path: Path, form: str) -> None:
     path = _file(tmp_path, *CONNECTING[form])
@@ -549,6 +560,17 @@ def test_a_connect_of_somebody_else_s_is_no_connection(tmp_path: Path, form: str
             "    k()\n    link(a.Out, b.In)",
         ),
         ("", "link = connect\n    [link := print for _ in (1,)]\n    link(a.Out, b.In)"),
+        # `connect` itself: by the project's file, and by each binding of a body.
+        ("from own import *\n", "connect(a.Out, b.In)"),
+        ("import own\n", "connect = own.connect\n    connect(a.Out, b.In)"),
+        ("", "for connect in (print,):\n        pass\n    connect(a.Out, b.In)"),
+        ("", "def connect(x, y):\n        pass\n    connect(a.Out, b.In)"),
+        (
+            "import contextlib\n",
+            "with contextlib.nullcontext(print) as connect:\n        connect(a.Out, b.In)",
+        ),
+        # A `range` of the file's own goes round as it likes.
+        ("def range(n):\n    return ()\n", "[connect(a.Out, b.In) for _ in range(1)]"),
     ],
 )
 def test_a_name_that_is_given_another_value_too_is_not_drawn(
