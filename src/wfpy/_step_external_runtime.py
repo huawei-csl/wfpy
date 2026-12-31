@@ -18,12 +18,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from wfpy import _child_group, _run_folder
+from wfpy import _child_group, _run_folder, _tokens
 from wfpy._action_keys import name_in
 from wfpy._agent_validation_runtime import _is_resource_type
 from wfpy._context_runtime import _actor_context_policy, _apply_context_patch
 from wfpy._file_names import output_file
-from wfpy._run_artifacts import _record_edge_token
 from wfpy._stdio_runtime import say, terminal_given
 from wfpy._validation_runtime import run_port_validators
 from wfpy.core import TaskMeta
@@ -418,9 +417,7 @@ def _step_external(
 
     # Enqueue output values
     for port_name, file_path in output_values.items():
-        for q in actor.out_queues.get(port_name, []):
-            q.enqueue(file_path)
-            _record_edge_token(plan, q, file_path)
+        _tokens.send(plan, actor, port_name, file_path)
 
     _apply_context_patch(
         plan,

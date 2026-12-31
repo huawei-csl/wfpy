@@ -2940,19 +2940,18 @@ def test_an_op_that_raises_leaves_the_other_files_it_edited_as_they_were(
     path = tmp_path / "gen_lib.py"
     module, text, _revision = load_module(str(path))
     engine = RewriteEngine(str(path), module, text)
-    real = RewriteEngine.instance_port_mentions
+    real = RewriteEngine._set_module
     calls: list[str] = []
 
     def second_fails(self: RewriteEngine, *args: Any, **kwargs: Any) -> Any:
-        # The uses are found first (no new name), then renamed file by file.
-        renaming = len(args) > 3 or kwargs.get("new") is not None
-        if renaming:
+        # The class's own file first, then the others, one by one.
+        if self is not engine:
             calls.append(self.file_path)
             if len(calls) == 2:
                 raise RewriteError(message="the second file fails", diagnostic={"code": "test"})
         return real(self, *args, **kwargs)
 
-    monkeypatch.setattr(RewriteEngine, "instance_port_mentions", second_fails)
+    monkeypatch.setattr(RewriteEngine, "_set_module", second_fails)
     with pytest.raises(RewriteError):
         engine.rename_port(
             entity="Gen", portDirection="input", portName="Subject", newValue="Topic", usedIn=flows
@@ -2964,7 +2963,7 @@ def test_an_op_that_raises_leaves_the_other_files_it_edited_as_they_were(
     for companion in engine.__dict__.get("_companions", {}).values():
         assert companion.module.code == Path(companion.file_path).read_text(encoding="utf-8")
     # The next op reads them again, and renames.
-    monkeypatch.setattr(RewriteEngine, "instance_port_mentions", real)
+    monkeypatch.setattr(RewriteEngine, "_set_module", real)
     engine.rename_port(
         entity="Gen", portDirection="input", portName="Subject", newValue="Topic", usedIn=flows
     )
@@ -3010,23 +3009,22 @@ def test_an_op_that_raises_puts_back_the_files_an_earlier_op_edited(
     first = {Path(e.file_path).name: e.module.code for e in engine.changed_companions()}
     assert sorted(first) == ["flow_one.py", "flow_two.py"]
     assert all("g.Topic" in code for code in first.values())
-    real = RewriteEngine.instance_port_mentions
+    real = RewriteEngine._set_module
     calls: list[str] = []
 
     def second_fails(self: RewriteEngine, *args: Any, **kwargs: Any) -> Any:
-        renaming = len(args) > 3 or kwargs.get("new") is not None
-        if renaming:
+        if self is not engine:
             calls.append(self.file_path)
             if len(calls) == 2:
                 raise RewriteError(message="the second file fails", diagnostic={"code": "test"})
         return real(self, *args, **kwargs)
 
-    monkeypatch.setattr(RewriteEngine, "instance_port_mentions", second_fails)
+    monkeypatch.setattr(RewriteEngine, "_set_module", second_fails)
     with pytest.raises(RewriteError):
         engine.rename_port(
             entity="Gen", portDirection="input", portName="Topic", newValue="Theme", usedIn=flows
         )
-    monkeypatch.setattr(RewriteEngine, "instance_port_mentions", real)
+    monkeypatch.setattr(RewriteEngine, "_set_module", real)
     assert len(calls) == 2
     assert "Topic = Port[str]" in engine.module.code and "Theme" not in engine.module.code
     # Each other file as the first op left it, in the engine and as saved.
