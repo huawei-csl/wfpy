@@ -1032,6 +1032,90 @@ def test_a_run_draws_each_fault_of_a_class_as_one_error(tmp_path: Path) -> None:
     ]
 
 
+#: How a workflow comes to a node of a class that breaks a rule: the functions
+#: of the module, the body, and whether a run makes the node.
+COMES_TO_IT: dict[str, tuple[str, str, bool]] = {
+    "by a helper": ("def make():\n    return N()\n", "n = make()", True),
+    "by a helper of a helper": (
+        "def one():\n    made = N()\n    return made\n\n\ndef make():\n    return one()\n",
+        "n = make()",
+        True,
+    ),
+    "given to a helper": ("def same(node):\n    return node\n", "n = same(N())", True),
+    "one of two": ("def pair():\n    return N(), N()\n", "n, m = pair()", True),
+    "by a method": (
+        "class Kit:\n    def make(self):\n        return N()\n",
+        "n = Kit().make()",
+        True,
+    ),
+    "a helper that gives none": (
+        "def make(k):\n    if k:\n        return None\n    return N()\n",
+        "n = make(1)",
+        False,
+    ),
+    "a helper that gives another": (
+        "@task\nclass Right:\n    class Ports:\n        In = Port[str](direction='in')\n\n"
+        "    def action(self, x) -> None: ...\n\n\n"
+        "def make(k):\n    if k:\n        return Right()\n    return N()\n",
+        "n = make(1)",
+        False,
+    ),
+    "a helper that does not come to its helper": (
+        "def one():\n    return N()\n\n\ndef make(k):\n    if k:\n        return None\n"
+        "    return one()\n",
+        "n = make(1)",
+        False,
+    ),
+    "a helper that connects it, and gives none": (
+        "def make(k):\n    if k:\n        return None\n    made = N()\n"
+        "    connect(made.Out, made.In)\n    return made\n",
+        "n = make(1)",
+        False,
+    ),
+    "a helper that its decorator puts aside": (
+        "def aside(function):\n    return lambda: None\n\n\n@aside\ndef make():\n    return N()\n",
+        "n = make()",
+        False,
+    ),
+    "a method that gives none": (
+        "class Kit:\n    def make(self, k=1):\n        if k:\n            return None\n"
+        "        return N()\n",
+        "n = Kit().make()",
+        False,
+    ),
+    "below the end of the body": ("", "return\n    n = N()", False),
+    "by a helper, below the end of the body": (
+        "def make():\n    return N()\n",
+        "return\n    n = make()",
+        False,
+    ),
+}
+
+
+@pytest.mark.parametrize("form", COMES_TO_IT)
+def test_a_drawing_says_an_error_only_of_a_node_that_every_run_makes(
+    tmp_path: Path, form: str
+) -> None:
+    """A run refuses the class as a node of it joins the workflow: where a run
+    may make none, a drawing warns in the same words, and has no error."""
+    helpers, body, made = COMES_TO_IT[form]
+    flow = f"\n\n@workflow(inputs={{}}, outputs={{}})\ndef flow():\n    {body}\n"
+    path = _file(tmp_path, f"{_task('    pass')}\n\n\n{helpers}", flow)
+    refused = None
+    try:
+        _build_workflow_graph(_load_module(str(path)).flow._wfpy_workflow)
+    except NodeRuleBroken as error:
+        refused = str(error)
+    assert (refused is not None) is made
+    for graph, notes in _drawings(path):
+        ((severity, words, at),) = _said(graph, notes)
+        assert words.startswith("N has ports and no action, so it would never fire. ")
+        assert (severity, at) == ("error" if made else "warning", _line_of(path, "class N:"))
+        errors = [e["message"] for e in graph.get("errors") or () if "Import" not in e["message"]]
+        assert [said for said in errors if said.startswith("N has")] == [refused] * made
+        assert words == refused or not made
+
+
 def test_a_broken_node_and_a_construct_of_two_sources_are_each_drawn(tmp_path: Path) -> None:
     """A node its class refuses beside an `if_` that a value and a connection
     both feed (`graph.TwoSources`): a run raises the first of the two, and every

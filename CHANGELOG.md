@@ -1156,12 +1156,13 @@ and Claude Code a turn as well.
   record and the firing's `agent.message.end` have the place whole in
   `location` (`file`, `line`). What the class alone tells is refused before
   anything runs, and the sidecar's graph and `wfpy plan --best-effort` say the
-  same words on the node as an error (codes `node_rule` and `action_key`). A
-  firing that fails gives its tokens back and sends nothing, and a resume fires
-  it again. What it wrote in the fields of its node before it failed stays, as
-  when an action raises. A run of an earlier wfpy that left a port without a
-  value can be resumed, and the resume says which node and port: the value is
-  not there, and `--at-step=0` runs the whole again.
+  same words on the node as an error (codes `node_rule` and `action_key`), or as
+  a warning where a run may not make the node. A firing that fails gives its
+  tokens back and sends nothing, and a resume fires it again. What it wrote in
+  the fields of its node before it failed stays, as when an action raises. A
+  run of an earlier wfpy that left a port without a value can be resumed, and
+  the resume says which node and port: the value is not there, and
+  `--at-step=0` runs the whole again.
   - An action sends a value on every port of its `produces`, at every firing. A
     dict without one of the ports, or a tuple of another length, fails the
     firing: the node waiting for that value waited for ever. For a source that has

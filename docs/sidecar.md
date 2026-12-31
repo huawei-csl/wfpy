@@ -402,7 +402,9 @@ two is still drawn, with an id and the edges of its own.
 A node is held to what its class declares, and the graph says each rule it breaks
 as an error, in the words a run refuses the workflow with, at the action or the
 class, in its `errors` and on each node of the class. The graph is `partial` then,
-and the node is still drawn, with its edges. Two codes:
+and the node is still drawn, with its edges. A node that a run may not make (its
+helper may return before it, or give another; the body may end above it) has the
+same words as a warning, and the graph has no error for it. Two codes:
 
 - `action_key`: a key of `consumes` or `produces` that names no port of the class,
   or one of the other side;

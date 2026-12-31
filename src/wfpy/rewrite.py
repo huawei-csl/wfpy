@@ -4002,6 +4002,9 @@ class RewriteEngine:
         # The blocks each node of a reading is in (`_blocks_inside`), by the
         # node's `id()`, beside the node: None where they are not known.
         self._blocks_of: dict[int, tuple[dict[str, Any], tuple[str, ...] | None]] = {}
+        # The nodes of a reading that a run may not make, by their `id()`
+        # (`_surely_makes`): a rule their class breaks is a warning there.
+        self._doubted: dict[int, dict[str, Any]] = {}
         self._read_origins: tuple[str, Origins] | None = None
         self._read_workflows: tuple[cst.Module, list[cst.FunctionDef]] | None = None
         self._read_once: tuple[cst.Module, dict[tuple[str, int, str], Any]] | None = None
@@ -6070,6 +6073,8 @@ class RewriteEngine:
         # for the export to say (`export_workflow_graph`).
         self.__dict__["_unread_blocks"] = flow.unread
         into = _Body(flow, positions or {}, workflow_fn, self.file_path)
+        if workflow_fn is not None:
+            flow.reach = self._unread_reader().connects(self._line_of(workflow_fn))
         try:
             self._read_body(body, into)
             self._name_nodes(into.nodes, into.edges, into.types, flow, workflow_fn)
@@ -6731,10 +6736,12 @@ class RewriteEngine:
             self._say_call_not_read(call, into, ["nodes"])
             return _Held(lost=True)
         left_out: Collection[str] = ()
+        # Whether the call names the node's class, no function that makes one.
+        direct = helper is None
         given = _given_to_control(call)
         if makes and helper is None and (factory := self._factory_named(callee)) is not None:
             # A decorated one: its node is drawn, its connections are said.
-            left_out, given = self._unread_reader().called(callee), None
+            left_out, given, direct = self._unread_reader().called(callee), None, False
             if (made := self._made_by_a_factory(factory)) is not None:
                 callee = _expr_to_code(made.func)
                 if self._control_kind(callee) is not None and _names_a_port(_given_to_control(made)):
@@ -6785,6 +6792,8 @@ class RewriteEngine:
         node["_at"] = flow.call_site or into.place(call)
         flow.made[key] = node
         self._blocks_of[id(node)] = (node, into.blocks)
+        if not (direct and self._surely_makes(call, into)):
+            self._doubted[id(node)] = node
         self._say_type_not_read(node, why)
         # A call a helper returns is written in the helper, not in the
         # workflow: its text is the helper's (the runtime's says none either).
@@ -6795,6 +6804,14 @@ class RewriteEngine:
         if "connections" in left_out:
             self._say_call_not_read(call, into, left_out, gives=key)
         return _Held(key=key)
+
+    def _surely_makes(self, call: cst.Call, into: _Body) -> bool:
+        """Whether every run makes the node of ``call``, which names its class:
+        one that comes to the line, and in a helper to the helper's call."""
+        flow = into.flow
+        line = (into.place(call) or (0,))[0]
+        called = (flow.call_site or (line,))[0]
+        return flow.sure and line in flow.reach and called in flow.root.reach
 
     def _read_factory(self, call: cst.Call, into: _Body) -> None:
         """The call of what makes a node's type (`factory(...)` of
@@ -9207,19 +9224,22 @@ class RewriteEngine:
             whole = whole and ref.split("(")[0].split(".")[0].strip() not in the_workflows
             if whole and reads_every_port(index, self.file_path, ref):
                 # A rule the class breaks: a run refuses it in these words, as
-                # the class is made or as a node of it joins the graph.
+                # the class is made or as a node of it joins the graph. Of a
+                # node that a run may not make, it is a warning.
+                doubted = id(node) in self._doubted
                 for rule in static_faults(
                     index, defined[ref][1], defined[ref][0], declared_by_ref[ref]
                 ):
                     broken: dict[str, Any] = {
-                        "severity": "error",
+                        "severity": "warning" if doubted else "error",
                         "code": rule.code,
                         "message": rule.said,
                     }
                     if rule.at is not None:
                         broken["location"] = _place_in(self.file_path, here, rule.at)
                     notices.append(broken)
-                    refusals.setdefault(rule.said, copy.deepcopy(broken))
+                    if not doubted:
+                        refusals.setdefault(rule.said, copy.deepcopy(broken))
             if defined[ref] is not None:
                 # The runtime warns of a class whose inferred action says no
                 # return type, or reads not every input, when it is made
