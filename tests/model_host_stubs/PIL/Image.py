@@ -110,6 +110,7 @@ class Image:
         info = params.get("pnginfo")
         text = dict(info.text) if info is not None else {}
         stub.record("image.save", path=path, ext=ext, size=list(self.size), text=text)
+        stub.writes()
         if ext == ".png":
             data = _png(self.size, self.colour, text)
         elif ext in (".jpg", ".jpeg"):

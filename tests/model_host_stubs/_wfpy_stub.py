@@ -66,6 +66,25 @@ def gate(point: str) -> None:
         time.sleep(0.05)
 
 
+_written = 0
+
+
+def writes() -> None:
+    """The writing of a file: this process's first one raises as
+    ``WFPY_STUB_WRITE_FAILS`` says (``oom``: PyTorch's error, ``error``: one
+    of the encoder's own)."""
+    global _written
+    _written += 1
+    fails = setting("WRITE_FAILS")
+    if not fails or _written > 1:
+        return
+    if fails == "oom":
+        import torch
+
+        raise torch.OutOfMemoryError("CUDA out of memory. Tried to allocate 64.00 MiB")
+    raise RuntimeError("the stand-in's encoder failed")
+
+
 _calls = 0
 
 

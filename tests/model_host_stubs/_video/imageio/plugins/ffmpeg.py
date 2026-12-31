@@ -40,6 +40,7 @@ class _Writer:
         # A slow write (``WFPY_STUB_WRITE_S``): a test cancels during it.
         stub.record("video.writing", path=self.path)
         time.sleep(stub.number("WRITE_S", 0))
+        stub.writes()
         sizes = sorted({tuple(frame.size) for frame in self.frames})
         stub.record(
             "video.write",

@@ -956,7 +956,8 @@ def test_the_memory_of_an_engine_with_pytorch_is_measured_around_it(
 ) -> None:
     """On the tests' stand-in of PyTorch: a model's figures, what `holds`
     adds to it in a generation, and an engine out of memory, which says it
-    with what the engine takes."""
+    with what the engine takes: its model goes, unless the engine says that
+    the error came from beside it."""
     code = CODE.replace(
         "    return {}\n",
         "    job.torch_device(torch)\n    return [torch.cuda._Memory(1000)]\n",
@@ -968,8 +969,11 @@ def test_the_memory_of_an_engine_with_pytorch_is_measured_around_it(
         "    tone(job, request)\n",
         "    if request['prompt'] == 'adds':\n"
         "        model.append(torch.cuda._Memory(200))\n        job.holds(weights_mb=1200)\n"
-        "    if request['prompt'] == 'full':\n"
-        "        raise torch.OutOfMemoryError('CUDA out of memory')\n"
+        "    if request['prompt'] in ('full', 'beside'):\n"
+        "        error = torch.OutOfMemoryError('CUDA out of memory')\n"
+        "        if request['prompt'] == 'beside':\n"
+        "            error.untrusted = False\n"
+        "        raise error\n"
         "    call = torch.cuda._Memory(300)\n    job.step(1, 1)\n    tone(job, request)\n",
     )
     folder = _engine(tmp_path / "e", code, DATA + "[options]\nseconds = {}\n")
@@ -979,10 +983,12 @@ def test_the_memory_of_an_engine_with_pytorch_is_measured_around_it(
     # What was added to the model is its own, and counted once.
     assert host.request(_generate(tmp_path, prompt="adds"), timeout=30)["peakMb"] == 1500
     assert host.request(_generate(tmp_path), timeout=30)["peakMb"] == 1500
-    with pytest.raises(ModelHostError) as err:
-        host.request(_generate(tmp_path, prompt="full"), timeout=30)
-    assert err.value.code == "out-of-memory" and err.value.where is None
-    assert "ask for fewer seconds" in str(err.value) and "offload" not in str(err.value)
+    for prompt, released in (("beside", False), ("full", True)):
+        with pytest.raises(ModelHostError) as err:
+            host.request(_generate(tmp_path, prompt=prompt), timeout=30)
+        assert err.value.code == "out-of-memory" and err.value.where is None
+        assert "ask for fewer seconds" in str(err.value) and "offload" not in str(err.value)
+        assert err.value.released is released
     assert host.request(_load(folder), timeout=30)["pid"] != loaded["pid"]
 
 

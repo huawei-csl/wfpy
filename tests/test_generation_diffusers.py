@@ -7631,6 +7631,23 @@ def test_a_picture_that_the_disk_refuses_leaves_none_and_keeps_its_model(
     assert len(_events(tmp_path, "from_pretrained")) == 1
 
 
+@pytest.mark.parametrize("fails", ["oom", "error"])
+def test_an_error_as_a_picture_is_written_keeps_the_model(
+    tmp_path: Path, stub_python: str, fails: str
+) -> None:
+    """It is none of the pipeline's, which has ended its call."""
+    folder = _pipeline(tmp_path / "models" / "m")
+    with _stub_host(tmp_path, stub_python, WFPY_STUB_WRITE_FAILS=fails) as host:
+        host.request(_load(folder), timeout=60)
+        with pytest.raises(ModelHostError) as err:
+            host.request(_generate(tmp_path, folder, 1), timeout=60)
+        assert not [path for path in tmp_path.iterdir() if path.suffix == ".png"]
+        assert host.request(_generate(tmp_path, folder, 1), timeout=60)["outputs"]
+    assert err.value.code == ("out-of-memory" if fails == "oom" else "failed")
+    assert not err.value.released
+    assert len(_events(tmp_path, "from_pretrained")) == 1
+
+
 def test_review_a_first_lora_loaded_then_a_second_refused_leaves_the_next_call_plain(
     tmp_path: Path, stub_python: str
 ) -> None:
@@ -8119,6 +8136,24 @@ def test_the_vae_tiles_a_video_unless_the_agent_turns_it_off(
     assert "Give the host more memory, ask for fewer frames, ask for" in str(tiling.value)
     # Raised by the pipeline's own call: it is not called again.
     assert err.value.released
+
+
+def test_a_vae_the_table_tiles_is_tiled_again_after_an_agent_turned_it_off(
+    tmp_path: Path, stub_python: str
+) -> None:
+    folder = _video_pipeline(tmp_path / "models" / "v")
+    with _stub_host(tmp_path, stub_python) as host:
+        host.request(_video_load(folder, vae_tiling=True), timeout=60)
+        for options in ({"steps": 1, "vae_tiling": False}, {"steps": 1}):
+            host.request(_video_generate(tmp_path, folder, options), timeout=60)
+    assert [c["tiling"] for c in _events(tmp_path, "pipe.call")] == [False, True]
+    assert [e["event"] for e in _log(tmp_path) if e["event"].startswith("vae.")] == [
+        "vae.enable_tiling",  # the load's
+        "vae.disable_tiling",
+        "vae.enable_tiling",  # back to the load's
+        "vae.enable_tiling",
+        "vae.enable_tiling",
+    ]
 
 
 def test_vae_tiling_on_a_vae_that_cannot_tile(tmp_path: Path, stub_python: str) -> None:
@@ -9408,6 +9443,29 @@ def test_a_video_pipeline_that_raised_is_released_and_loaded_again(
     assert err.value.released
     assert len(_events(tmp_path, "from_pretrained")) == 2
     assert reply["outputs"][0]["frames"] == 9
+
+
+@pytest.mark.parametrize("fails", ["oom", "error"])
+def test_an_error_as_a_video_is_written_keeps_the_model(
+    tmp_path: Path, stub_python: str, fails: str
+) -> None:
+    """It is none of the pipeline's, which has ended its call: memory, as a
+    frame is made for the encoder, and an error of the encoder's own."""
+    folder = _video_pipeline(tmp_path / "models" / "v")
+    with _stub_host(tmp_path, stub_python, WFPY_STUB_WRITE_FAILS=fails) as host:
+        host.request(_video_load(folder), timeout=60)
+        with pytest.raises(ModelHostError) as err:
+            host.request(_video_generate(tmp_path, folder, {"steps": 1}), timeout=60)
+        assert not list(tmp_path.glob("v*.mp4")) and not list(tmp_path.glob(".v*"))
+        assert host.request(_video_generate(tmp_path, folder, {"steps": 1}), timeout=60)["outputs"]
+    assert not err.value.released
+    if fails == "oom":
+        assert err.value.code == "out-of-memory"
+        assert "ran out of memory generating with" in str(err.value)
+    else:
+        assert err.value.code == "failed"
+        assert str(err.value).startswith("RuntimeError: the stand-in's encoder failed")
+    assert len(_events(tmp_path, "from_pretrained")) == 1
 
 
 def test_a_video_pipeline_s_refusal_before_a_step_keeps_the_model(
