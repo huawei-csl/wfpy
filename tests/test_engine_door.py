@@ -374,7 +374,7 @@ def test_any_value_at_any_key_is_read_or_said() -> None:
 def test_the_answers_are_those_the_hosts_code_calls() -> None:
     code = Path(host_program.__file__).read_text(encoding="utf-8")
     called = set(re.findall(r'\._call\("(\w+)"', code))
-    assert called >= set(_engines.ANSWERS) >= set(_engines.CALLED)
+    assert called >= set(_engines.ANSWERS)
 
 
 def test_an_engine_written_for_a_newer_wfpy_is_refused_by_its_contract(tmp_path: Path) -> None:

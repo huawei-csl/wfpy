@@ -63,6 +63,8 @@ After each, `wfpy engines check NAME`. It loads no model, says every mistake of
    answer rests on, and wfpy asks it again only when one of them changes. Beside a `look`,
    `fetch` lets `wfpy models pull` download for a library with a store of its own: have it
    call `job.progress` often, and have the look say which unfinished files a stop leaves.
+   `wfpy models inspect MODEL --engine NAME` reads the listed files as they are; an engine
+   with a store of its own can answer it with `search` and `inspect`.
 
 Then ask before `wfpy engines check NAME --real`: it loads the model on their machine and
 makes about ten small files, with the fewest steps that `engine.toml` allows. It makes the

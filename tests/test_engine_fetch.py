@@ -768,6 +768,31 @@ def test_what_a_stopped_download_left_is_said_before_its_request_is_dropped(
     assert said.err.splitlines().count(f"wfpy: {_left_line(paint)}") == 1, said
 
 
+@pytest.mark.parametrize("last", ["its own", "its cache", "what it keeps"])
+def test_a_file_beside_a_downloads_own_folder_is_not_what_it_left(
+    tmp_path: Path, last: str
+) -> None:
+    """A look says the whole cache of a hub, where every program of the person
+    writes, and the fetch the model's own folder in it, and a file to keep."""
+    ours, theirs = tmp_path / "ours" / "blobs" / "a.part", tmp_path / "theirs" / "b.part"
+    for file in (ours, theirs):
+        file.parent.mkdir(parents=True)
+        file.touch()
+    at = {
+        "its cache": host_program.PartialFiles(str(tmp_path), "*.part"),
+        "its own": host_program.PartialFiles(str(tmp_path / "ours"), "*.part"),
+        "what it keeps": host_program.PartialFiles(str(ours.parent), ""),
+    }
+    places = [place for name, place in at.items() if name != last] + [at[last]]
+    said = {"left": [str(ours)], "leftCount": 1}
+    assert host_program._left_by_a_download(places, 0.0) == said
+    # One place, said twice, or two beside each other: each file there.
+    both = {"left": [str(ours), str(theirs)], "leftCount": 2}
+    assert host_program._left_by_a_download([at["its cache"]] * 2, 0.0) == both
+    beside = [at["its own"], host_program.PartialFiles(str(theirs.parent), "*.part")]
+    assert host_program._left_by_a_download(beside, 0.0) == both
+
+
 @_LINUX
 @pytest.mark.parametrize("by", ["pull", "run"])
 def test_a_download_that_is_stopped_for_its_silence_says_what_it_left(

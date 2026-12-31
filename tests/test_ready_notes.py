@@ -237,6 +237,19 @@ def test_the_asks_of_later_looks_are_added_while_the_note_holds(place: Place) ->
     assert noted is not None and noted.new([ASK, large], READS) == [large]
 
 
+def test_a_note_that_would_say_the_same_is_not_written_again(place: Place) -> None:
+    """An ask that was refused is not noted, so each check asks it again: the
+    rename of the same note waited for a busy disk."""
+    assert place.write(ASK)
+    written = place.note().stat()
+    assert place.write() and place.write(ASK)
+    assert place.note().stat() == written
+    other = {**ASK, "options": {"size": "64x64"}}
+    assert place.write(other) and place.note().stat() != written
+    noted = place.read()
+    assert noted is not None and noted.new([ASK, other], READS) == []
+
+
 def test_a_note_rests_on_the_files_of_each_look_it_has_the_answer_of(place: Place) -> None:
     """A larger picture may need one file more: neither look's answer takes the
     other's place, and each file holds the note."""

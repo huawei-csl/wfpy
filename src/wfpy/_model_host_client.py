@@ -2705,8 +2705,13 @@ def ask_hub(
             stopping.append(True)
             spec = host.spec
             ended = _stop(host, rid, spec.cancel_grace_s, spec.limit("cancel_grace_s"))
+            engine = request.get("engine") or {}
+            # wfpy's own engine, which has no folder here, asks the hub alone.
+            whose = "the hub's answer"
+            if engine.get("folder"):
+                whose = f"the answer of the engine '{engine['name']}'"
             raise ModelHostTimeout(
-                f"the hub's answer took longer than {HUB_ANSWER_S:g} s, wfpy's bound on {what}; "
+                f"{whose} took longer than {HUB_ANSWER_S:g} s, wfpy's bound on {what}; "
                 "the question was stopped"
                 + ("" if ended is not None else ", and the host with it")
                 + ". Nothing was fetched"

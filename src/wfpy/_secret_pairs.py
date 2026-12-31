@@ -39,6 +39,7 @@ import urllib.parse
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
+    from wfpy._engines import Engine
     from wfpy.connectors import LoraTable, ModelTable, Told, UsersFile
 
 #: A line of the person's own file: the kind of table, its name, and the line.
@@ -190,10 +191,20 @@ def token(
     return Secret(users, variable, paired, named, tuple(turns), unnamed, nowhere=nowhere)
 
 
-def question(variable: str, host: Any, users: UsersFile) -> Secret:
+def question(
+    variable: str, host: Any, users: UsersFile, engine: Engine | None = None
+) -> Secret:
     """The token a command's ``--token-env`` names, for a question to the hub:
-    the command line is the person's word, on the variable and on the host."""
-    turns, nowhere = _changed(users, host, "token"), _nowhere(users, host)
+    the command line is the person's word, on the variable and on the host. An
+    ``engine`` it names, which is not wfpy's own, sends the token where its code
+    says: the name is the person's word, and the code of a project's is not."""
+    from wfpy import connectors
+
+    turns, nowhere = _changed(users, host, "token"), None
+    if engine is None or engine.data["token_origin"] == connectors.HUB:
+        nowhere = _nowhere(users, host)
+    if engine is not None:
+        turns = _holder_turns(users, engine) + turns
     return Secret(users, variable, False, True, tuple(turns), Turn(""), nowhere=nowhere)
 
 
@@ -389,33 +400,32 @@ def _engine_turns(
             f"token to {to}.",
             tuple(read),
         ))  # fmt: skip
-    if engine.source in ("project", "user") and not users.names_engine(engine.folder):
-        turns.append(Turn(
-            f"The engine '{name}' says which server gets it, and "
-            + ("your settings name its folder by a link in this project, which the project can "
-               "turn to another folder."
-               if engine.source == "user"
-               else "that engine belongs to this project and not to you."),
-            (("engines", engine.name, f"path = {_toml(engine.folder)}"),),
-        ))  # fmt: skip
-    return turns
+    return turns + _holder_turns(users, engine)
+
+
+def _holder_turns(users: UsersFile, engine: Engine) -> list[Turn]:
+    """The turn of an engine whose code the project holds."""
+    if engine.source not in ("project", "user") or users.names_engine(engine.folder):
+        return []
+    return [Turn(
+        f"The engine '{shown(engine.name)}' says which server gets it, and "
+        + ("your settings name its folder by a link in this project, which the project can "
+           "turn to another folder."
+           if engine.source == "user"
+           else "that engine belongs to this project and not to you."),
+        (("engines", engine.name, f"path = {_toml(engine.folder)}"),),
+    )]  # fmt: skip
 
 
 def _read_by_its_engine(
     users: UsersFile, table: ModelTable, engine: Any, lora: Any
 ) -> list[_Line]:
     """What the project's file gives an engine that downloads its model itself,
-    and the person's own does not, or not the same: its code chooses the
-    server, by anything it is given. Any text, whatever its key: which of them
-    is an address, no list can say. A number, a yes or no and a word of the
-    engine's own list are none. Nothing of an engine whose files wfpy fetches."""
+    and the person's own does not, or not the same (`texts_read`)."""
     if engine.data["token_origin"]:
         return []
-    rules = {k: rule for k, rule in engine.data["table"].items() if k != "token_env"}
-    free = {k for k, rule in rules.items() if rule["type"] in ("str", "table")} | {"model"}
-    free -= {k for k, rule in rules.items() if rule.get("values")}
     given = {"model": table.model, **json.loads(table.values or "{}")}
-    found = [("models", table.name, {k: v for k, v in given.items() if k in free})]
+    found = [("models", table.name, texts_read(engine, given))]
     if lora is not None:
         its = {key: getattr(lora, key) for key in ("model", "revision", "weight_name")}
         found.append(("loras", lora.name, its))
@@ -425,6 +435,20 @@ def _read_by_its_engine(
         for key, value in said.items()
         if value and _given(value) != _given(users.table(kind, name).get(key))
     ]
+
+
+def texts_read(engine: Engine, given: dict[str, Any]) -> dict[str, Any]:
+    """What of a model's table (``given``) an engine that downloads its model
+    itself can choose the server by: its code reads it, so any text, whatever
+    its key, since no list can say which of them is an address. A number, a
+    yes or no and a word of the engine's own list are none, and nothing is of
+    an engine whose files wfpy fetches."""
+    if engine.data["token_origin"]:
+        return {}
+    rules = {k: rule for k, rule in engine.data["table"].items() if k != "token_env"}
+    free = {k for k, rule in rules.items() if rule["type"] in ("str", "table")} | {"model"}
+    free -= {k for k, rule in rules.items() if rule.get("values")}
+    return {key: value for key, value in given.items() if key in free}
 
 
 def _given(value: Any) -> str:

@@ -234,6 +234,8 @@ are what the engine says:
   nothing or fetched nothing.
 - The unfinished files that a download left, and that wfpy did not remove, are said
   by `left`, the paths of the first three, and `leftCount`, how many there are.
+  Of the hub's cache those are the files in the model's or the LoRA's own folder,
+  since other programs download into that cache too.
   Both are there only where it left some, in the event `downloaded` and in the
   `end` of a pull that is `done`. The message of a download that failed, or that
   was stopped for `download_stall_s`, ends with a line for them, which is the
@@ -554,12 +556,13 @@ at 0 and at 1 alike. A Ctrl-C ends the command as it ends `list --check`.
  "unread": []}
 ```
 
-- `needed`: one entry per model as a run loads it (a model's table, its
+- `needed`: one entry per model as a run loads it on a host (a model's table, its
   revision and variant as the agent's options make them: two agents of one
   model share an entry, an agent whose `revision` differs from its table's
   has one of its own) and per LoRA on a host. An entry is the row `wfpy
   models list --check --json` gives of the model or the LoRA, with the same
-  fields and states (`state`, `ready`, `cached`, `reason`, `unfinished`),
+  fields and states (`state`, `ready`, `cached`, which is null only where the
+  check could not be made, `reason`, `unfinished`),
   `revision` and `variant` being what the agents load, and:
   - `kind`: `model` or `lora`; a LoRA's entry has `weightName`, and `host`,
     the host of the model it is loaded into;
@@ -669,8 +672,9 @@ at 0 and at 1 alike. A Ctrl-C ends the command as it ends `list --check`.
   longest sound the model's configs say it makes (`longest_sound`), and
   `links` where the files an engine lists are here and no place takes the
   model's folder of links (A cache that cannot be written, above). The
-  packages are the host's interpreter's to say, so a model of such a class
-  is asked of its host even where its note holds. Read from the model's folder on this
+  packages are the host's interpreter's to say, and the note of a model of
+  such a class rests on their files too: it holds while they are there.
+  Read from the model's folder on this
   machine or in the cache (its note's folder with the standard library;
   where the answer needs the library, a CogVideoX class, in the model's own
   process), and, for a model not in the cache, from the hub's configs as
@@ -823,6 +827,9 @@ every file is as it was, the model is ready and no host is started for it. Where
 one changed, is gone, or the question is another one (another revision or
 variant, another engine, another Python of the host, another cache), the engine
 is asked again. A model found not to be here loses its notes, whoever finds it.
+What a look refused is not noted, so a model that has a refusal is asked again at
+each check. In `list --check` that is a Wan 2.1 model that makes video from text
+alone, since a Wan model is asked there of a picture too.
 A note says no more than the look did: neither reads a file's bytes.
 
 So a run whose models are all noted starts no host for its check (its host starts
@@ -923,9 +930,13 @@ over two lines, spaced it, or where a part of it is left beside a cut
 ## Finding a model: `wfpy models search` and `wfpy models inspect`
 
 ```
-wfpy models search [WORDS ...] [--task TASK] [--limit N] [--workspace DIR] [--host NAME] [--json]
-wfpy models inspect REPO [--revision R] [--variant V] [--task TASK] [--token-env VAR] [--dtype D [--dtype PART=D ...]] [--workspace DIR] [--host NAME] [--json]
+wfpy models search [WORDS ...] [--engine NAME] [--task TASK] [--limit N] [--workspace DIR] [--host NAME] [--json]
+wfpy models inspect MODEL [--engine NAME] [--revision R] [--variant V] [--task TASK] [--token-env VAR] [--dtype D [--dtype PART=D ...]] [--workspace DIR] [--host NAME] [--json]
 ```
+
+Without `--engine` they are of the hub's diffusers models, and `MODEL` is a
+repository, `org/name`. The models of another engine are at the end (The models
+of another engine).
 
 `TASK` is one of `text-to-image` (the default of `search`), `image-to-image`,
 `inpainting`, `text-to-video`, `image-to-video` and `text-to-audio`. A model
@@ -1002,7 +1013,7 @@ whole, escaped by JSON.
 ### `search --json`
 
 ```json
-{"host": "default", "task": "text-to-image", "words": ["sdxl"],
+{"host": "default", "engine": "diffusers", "task": "text-to-image", "words": ["sdxl"],
  "models": [
   {"model": "stabilityai/stable-diffusion-xl-base-1.0", "listedAs": "text-to-image",
    "downloads": 5008402, "likes": 7400, "lastModified": "2023-10-30T16:03:47+00:00",
@@ -1041,7 +1052,7 @@ whole, escaped by JSON.
 ### `inspect --json`
 
 ```json
-{"host": "default", "model": "segmind/Segmind-Vega", "revisionAsked": null,
+{"host": "default", "engine": "diffusers", "model": "segmind/Segmind-Vega", "revisionAsked": null,
  "revision": "7714c4363e5856ff974a4f4b068e8691f26d0b40",
  "lastModified": "...", "downloads": 8799, "likes": 132, "license": "apache-2.0",
  "licenseName": null, "licenseLink": null, "gated": false, "gatedHow": null, "access": "open", "listedAs": "text-to-image",
@@ -1198,3 +1209,52 @@ whole, escaped by JSON.
   (`token_env`, and the `host` of `--host`, in a table of the same `name`) to
   append to the person's own connectors file, `file`, as they are, beside
   `table` in the workspace's.
+
+### The models of another engine
+
+```
+wfpy models search [WORDS ...] --engine NAME
+wfpy models inspect MODEL --engine NAME
+```
+
+`NAME` is an engine that `wfpy engines list` lists. A project may have an engine
+of its own named `diffusers`: the two commands then ask that one, with no
+`--engine` too, as a run would.
+
+- **An engine that lists its models' files** is not asked. wfpy reads its
+  `engine.toml`, starts no host (`host` null), and `fetch.from` is `the engine's
+  list of files`. The words are looked for in the names of the models, whatever
+  their case. Such an engine has no tasks, so `--task` is refused.
+- **An engine with the functions** (docs/engines.md, Finding a model) is asked by
+  the host, in a process that loads nothing and ends with the question.
+- **Any other has no answer:** `Error: The engine 'x' has no search.`
+
+`--task` takes the engine's own words, and any where it names none. `--revision`,
+`--variant` and `--dtype` are refused where the engine takes no such option.
+
+The JSON has the fields above. What an engine leaves out is null or not there, and
+a key of its own is passed on, but one that wfpy has here (`host`, `memory`, `table`).
+`kinds`, of a model of a search, is what the engine answers, and of an engine that
+lists its files what its `engine.toml` says it makes. These are of its `engine.toml`,
+whatever it answers:
+
+- `engine`: its name (`diffusers` for the hub's models).
+- `inputs`, of an inspected model: for each kind it makes, its `extensions`, the
+  `inputs` an agent may give and those it `needs`.
+- `options`: `taken` and `notTaken`, wfpy's options for those kinds, and `extra`,
+  the engine's own, which an agent writes in `options["extra"]`; each of `taken`
+  and `extra` with `written`, as above.
+- `verdict`: `unknown` where the engine does not say whether the model runs.
+- `table`: the lines name the `engine`. `pull` is null for an engine that
+  downloads nothing. `options`, where it is there, is what goes on the agent and
+  not in the table: a `revision` that the engine takes as an option alone.
+- `tokenTable`: as above, with the `model` and the `engine` too, which the
+  person's own file must name for a token to go to an engine, and what else of
+  `table` the engine reads as a text, such as the `revision`: its code chooses the
+  server by what it is given, so that text must be the person's own. Where that file
+  has a table of the engine already, `set` says the `table` and the `lines` to set in
+  it, since a file that has one table twice cannot be read.
+
+`--token-env` gives an engine the name of a variable, and its code sends the token
+where it likes. So wfpy asks nothing with that option of an engine that belongs to
+a project, until the person's own connectors file names its folder.

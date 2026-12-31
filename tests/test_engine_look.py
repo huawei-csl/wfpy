@@ -221,6 +221,7 @@ def test_a_loras_file_is_said(tmp_path: Path, host: ModelHost) -> None:
         ("{'to_fetch': {'files': 1}}", "An answer with to_fetch must say why too."),
         ("{'why': 'no', 'to_fetch': 7}", "Its to_fetch must be a dict with files and bytes,"),
         ("{'why': 'no', 'to_fetch': {'files': -1}}", "Its to_fetch must be a dict with files"),
+        ("{'why': 'no', 'to_fetch': {'bytes': 1 << 63}}", "Its to_fetch must be a dict with files"),
         ("{'why': 'no', 'to_fetch': {'size': 1}}", "Its to_fetch has no 'size': it has files,"),
         ("{'partials': {'folder': '/m'}}", "An answer with partials must say why too."),
         ("{'why': 'no', 'partials': '/m'}", "Its partials must be a dict."),

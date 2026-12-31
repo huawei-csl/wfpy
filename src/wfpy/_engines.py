@@ -57,9 +57,6 @@ RESERVED = ("fake", "http")
 INPUTS = ("text", "reference", "mask", "video", "sound")
 #: The functions of ``engine.py`` a data file may say it has.
 ANSWERS = ("look", "fetch", "discard", "search", "inspect")
-#: Those that this wfpy asks of an engine of a project or a package: no command
-#: names one for a search or an inspect yet, which ask the driver's alone.
-CALLED = ("look", "fetch", "discard")
 
 _TOP = (
     "contract", "version", "about", "python", "answers", "look_reads", "cache_env", "tasks",
@@ -1109,7 +1106,9 @@ class Finder:
             else "An engine's name is letters, digits, _ and -."
         )
         return EngineRefused(
-            f"The model '{model}' needs the engine '{shown}', which this project does not have.",
+            f"The model '{model}' needs the engine '{shown}', which this project does not have."
+            if model
+            else f"This project has no engine '{shown}'.",
             f"The engines here are {_listed([printed(engine) for engine in sorted(here)])}.\n{add}",
         )
 
