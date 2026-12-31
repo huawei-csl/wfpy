@@ -480,7 +480,8 @@ def test_a_model_is_asked_for_in_one_form_whatever_its_engine(tmp_path: Path) ->
     )  # fmt: skip
     hum = connectors.ModelTable("hum", engine="foley", values='{"voice": "low"}',
                                 runs_on=_engine(tmp_path))  # fmt: skip
-    host, ask = HostSpec("default", sys.executable), _ask("video", ("text", "reference"), ".mp4", fps=8)
+    host = HostSpec("default", sys.executable)
+    ask = _ask("video", ("text", "reference"), ".mp4", fps=8)
     ours, theirs = (
         gen.load_request(gen.Resolved(table, host), "video", "r1", None, False, [ask])
         for table in (clip, hum)
