@@ -24,6 +24,7 @@ from typing import Any
 
 import pytest
 
+import diffusers_engine
 import test_generation_diffusers as diffusers_tests
 from test_generation_diffusers import (
     COMMIT,
@@ -40,9 +41,8 @@ from test_generation_diffusers import (
     _video_pipeline,
 )
 from wfpy import _hub_models, _model_host_client
-from wfpy import _model_host as host_program
 
-driver = host_program._driver()
+driver = diffusers_engine.code
 
 pytestmark = pytest.mark.skipif(os.name != "posix", reason="a virtual environment's bin/python")
 
@@ -1104,16 +1104,15 @@ def test_the_loads_words_show_a_models_names_with_their_escapes() -> None:
     run's error line in the same words."""
     import types
 
-    from wfpy import _model_host
 
     diffusers = types.SimpleNamespace(StableDiffusionXLPipeline=type("P", (), {}))
     index = {"_class_name": "StableDiffusionXLPipeline", f"x{ESCAPES}": [f"m{ESCAPES}", "C"]}
-    with pytest.raises(_model_host.HostError) as err:
+    with pytest.raises(driver.Refused) as err:
         driver._check_classes(index, "m", diffusers)
     assert not any(ch in err.value.message for ch in "\x1b\x07\u202e")
     assert "'m\\x1b]0;PWNED" in err.value.message
     # A name that prints is said as written, as before.
-    with pytest.raises(_model_host.HostError) as err:
+    with pytest.raises(driver.Refused) as err:
         driver._check_classes(
             {"_class_name": "StableDiffusionXLPipeline", "r": ["my_code", "R"]}, "m", diffusers
         )
@@ -1401,22 +1400,21 @@ def _in_process_search(monkeypatch: pytest.MonkeyPatch, hub: _FakeHub, limit: in
 
     monkeypatch.setitem(sys.modules, "huggingface_hub", hub)
     monkeypatch.setenv("HF_HUB_DISABLE_XET", "1")
-    engine = types.SimpleNamespace(_modules=lambda host: (None, types.SimpleNamespace()))
-    job = types.SimpleNamespace(host=types.SimpleNamespace(name="default"))
-    return driver._hub_search(engine, {"task": "text-to-image", "limit": limit}, job)
+    monkeypatch.setattr(driver, "_LIBRARIES", [None, types.SimpleNamespace()])
+    job = types.SimpleNamespace(host={"name": "default"})
+    return driver._hub_search({"task": "text-to-image", "limit": limit}, job)
 
 
 def test_a_search_asks_for_at_most_its_rows_and_waits_for_the_listing_at_most_its_bound(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from wfpy import _model_host
 
     hub = _FakeHub()
     _in_process_search(monkeypatch, hub, 500)
     assert hub.calls[0]["limit"] == driver.SEARCH_MOST
     assert hub.calls[0]["token"] is False
     monkeypatch.setattr(driver, "LISTING_S", 0.05)
-    with pytest.raises(_model_host.HostError) as err:
+    with pytest.raises(driver.Refused) as err:
         _in_process_search(monkeypatch, _FakeHub(wait=2.0), 5)
     assert err.value.code == "hub-unreachable"
     assert "did not answer within LISTING_S = 0.05 s" in err.value.message
@@ -1764,7 +1762,7 @@ def test_a_class_whose_call_needs_an_argument_no_agent_gives_is_refused_by_name(
         def __call__(self, image_embeds: Any, negative_image_embeds: Any) -> None:
             pass
 
-    with pytest.raises(host.HostError) as err:
+    with pytest.raises(driver.Refused) as err:
         driver._check_kind(WanAnimatePipeline, "video", "org/a")
     assert err.value.code == "unsupported-pipeline"
     assert err.value.message == (
@@ -1778,7 +1776,7 @@ def test_a_class_whose_call_needs_an_argument_no_agent_gives_is_refused_by_name(
                      num_frames: int = 9, callback_on_step_end: Any = None) -> None:  # fmt: skip
             pass
 
-    with pytest.raises(host.HostError) as err:
+    with pytest.raises(driver.Refused) as err:
         driver._check_kind(Cosmos2_5_TransferPipeline, "video", "org/x")
     assert err.value.message == (
         "org/x: This model needs 'controls'. wfpy's diffusers engine can give a model only a "

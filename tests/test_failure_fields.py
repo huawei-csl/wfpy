@@ -27,6 +27,7 @@ from typing import Any, Callable
 
 import pytest
 
+import diffusers_engine
 from test_failure_lines import (
     ENGINE_TOML,
     HOST,
@@ -51,7 +52,7 @@ from wfpy._model_host_client import (
 )
 from wfpy.connectors import HostTable, LoraTable, ModelTable, Told
 
-driver = host_program._driver()
+driver = diffusers_engine.code
 
 _no_connectors_of_this_machine = _no_connectors_of_this_machine
 
@@ -168,7 +169,8 @@ def test_what_an_engine_lacks_is_said_from_its_models_process(tmp_path: Path, mi
         assert error["command"] == f"{sys.executable} -m pip install 'not-here>=2'"
         assert error["fix"].splitlines() == [
             "nor_here: Ask for it at the desk.",
-            f"To install them: {error['command']}",
+            "If another Python has them, name that one in [hosts.default] python =",
+            f"To install the other: {error['command']}",
         ]
         assert error["reason"].endswith("which the model host 'default' does not have.")
     elif missing == "python":
@@ -254,7 +256,8 @@ def _gated(token: str | None, **request: Any) -> Callable[[Path], Any]:
 
     def ask(folder: Path) -> Any:
         given = {"model": "org/m", "tokenEnv": token, **request}
-        raise HostError(*driver._download_failure(GatedRepoError("403: ask for access"), given))
+        refused = GatedRepoError("403: ask for access")
+        raise driver.Refused(*driver._download_failure(refused, given))
 
     return ask
 
@@ -282,13 +285,15 @@ NO_FFMPEG = "the package imageio-ffmpeg is installed there, and gives no ffmpeg.
     ("ask", "installed", "facts", "reason", "fix"),
     [
         (_missing(3, 12), (),
-         {"case": "libraries", "packages": ["torch", "diffusers"], "command": None},
-         "the diffusers engine needs torch, diffusers, which are not installed for this "
-         "interpreter.", "Name an interpreter with diffusers and the PyTorch build for this GPU"),
+         {"case": "libraries", "packages": ["torch", "diffusers>=0.43"],
+          "command": _pip("diffusers>=0.43")},
+         "the engine 'diffusers' needs torch, diffusers, which the model host 'default' does not "
+         "have.", "torch: PyTorch, the build for your card: https://pytorch.org\nIf another Python "
+         "has them, name that one in [hosts.default] python =\nTo install the other: "),
         (_missing(3, 10), (),
-         {"case": "python-too-old", "packages": ["torch", "diffusers"], "command": None},
-         "the diffusers engine needs Python 3.11 or newer, and this host runs on Python 3.10, "
-         "without torch, diffusers.", "Name, in [hosts.default] python =, an interpreter of"),
+         {"case": "python-too-old", "packages": None, "command": None},
+         "the engine 'diffusers' needs Python 3.11 or newer, and the model host 'default' runs "
+         "Python 3.10 (", "Name another one in [hosts.default] python ="),
         (_tokenizer, (),
          {"case": "tokenizer", "packages": ["sentencepiece", "protobuf"],
           "command": _pip("sentencepiece", "protobuf")},
@@ -355,7 +360,7 @@ def _through(ask: Callable[[Path], Any], folder: Path) -> tuple[dict[str, Any], 
     """The fields and the line of a driver's failure, on its whole way: a
     model's process, its host, and wfpy, by the lines of the protocol."""
     with pytest.raises(HostError) as raised:
-        ask(folder)
+        diffusers_engine.as_its_process_says(ask, folder)
     sent = json.loads(json.dumps(host_program._error_said(raised.value)))
     sent = json.loads(json.dumps(host_program._error_of(sent).in_reply()))
     exc = ModelHostError(
@@ -510,7 +515,7 @@ def test_the_document_has_each_field_and_each_case() -> None:
     trees = [ast.parse(file.read_text(encoding="utf-8")) for file in files]
     written = {"package"}  # `packages_refused` has it from its facts
     for node in (node for tree in trees for node in ast.walk(tree)):
-        if isinstance(node, ast.Call) and getattr(node.func, "id", "") == "InParts":
+        if isinstance(node, ast.Call) and getattr(node.func, "id", "") in ("InParts", "Said"):
             for given in (k.value for k in node.keywords if k.arg == "case"):
                 ends = [given.body, given.orelse] if isinstance(given, ast.IfExp) else [given]
                 written |= {end.value for end in ends if isinstance(end, ast.Constant)}

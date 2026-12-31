@@ -1,11 +1,12 @@
-"""The driver of Hugging Face diffusers: the engine wfpy brings itself.
+"""The engine of the models that Hugging Face's diffusers runs: pictures,
+videos and sounds, from the hub or from a folder.
 
-`_model_host.py` loads this file by its path (`_driver`) and gives it its own
-names as `_host`, before it runs it: an error class, a helper or a table of the
-host is one object in both. It is run by the interpreter of a host, where wfpy
-need not be installed: at its top it imports the standard library only, it
-holds to the syntax of Python 3.10, and diffusers, PyTorch and the hub's
-library are imported when they are first used.
+An engine as `docs/engines.md` says one is written: wfpy reads `engine.toml`,
+and calls the functions below on the interpreter of a model's host, where wfpy
+need not be installed. This file asks nothing of wfpy but what the ``job`` it
+is handed gives. At its top it imports the standard library only, it holds to
+the syntax of Python 3.10, and diffusers, PyTorch and the hub's library are
+imported when they are first used.
 """
 
 from __future__ import annotations
@@ -19,6 +20,7 @@ import logging
 import math
 import os
 import re
+import shlex
 import shutil
 import struct
 import sys
@@ -27,52 +29,210 @@ import threading
 import time
 import traceback
 from collections.abc import Iterator
-from typing import TYPE_CHECKING, Any, Callable
+from typing import Any, Callable
 
-if TYPE_CHECKING:
-    from wfpy import _model_host as _host
+#: The kinds of agent and their outputs' extensions, as ``engine.toml`` says
+#: them (`tests/test_agent_and_its_engine.py` holds the two equal).
+AUDIO_EXTS = (".wav", ".flac", ".mp3", ".ogg")
+KIND_EXTS = {
+    "image": (".png", ".jpg", ".jpeg", ".webp"),
+    "video": (".mp4", ".gif"),
+    "audio": AUDIO_EXTS,
+}
+_MIB = 1024 * 1024
 
-#: The names of the host file this one reads, each the host's own object.
-AUDIO_EXTS = _host.AUDIO_EXTS
-Cancelled = _host.Cancelled
-Engine = _host.Engine
-FolderEngine = _host.FolderEngine
-_lora_asked = _host._lora_asked
-no_network_said = _host.no_network_said
-_error_words = _host._error_words
-_first_line = _host._first_line
-_found = _host._found
-Host = _host.Host
-HostError = _host.HostError
-hub_cache_of = _host.hub_cache_of
-_index_only = _host._index_only
-HUB_PARTIALS = _host.HUB_PARTIALS
-IMAGE_EXTS = _host.IMAGE_EXTS
-InParts = _host.InParts
-Job = _host.Job
-_lora_key = _host._lora_key
-_lora_label = _host._lora_label
-_lora_name = _host._lora_name
-_MIB = _host._MIB
-_model_label = _host._model_label
-_no_ffmpeg = _host._no_ffmpeg
-NOT_IN_CACHE = _host.NOT_IN_CACHE
-_oom_message = _host._oom_message
-_oom_types = _host._oom_types
-PartialFiles = _host.PartialFiles
-_pip = _host._pip
-PULL_NOTE = _host.PULL_NOTE
-_repo_folder = _host._repo_folder
-Request = _host.Request
-_start_of = _host._start_of
-_this_python = _host._this_python
-_torch_device = _host._torch_device
-VIDEO_EXTS = _host.VIDEO_EXTS
 
-#: The kinds of agent and their outputs' extensions, as
-#: ``_generation_runtime.KINDS`` says them (this file imports nothing of
-#: wfpy; `tests/test_agent_transports_feature.py` holds the two equal).
-KIND_EXTS = {"image": IMAGE_EXTS, "video": VIDEO_EXTS, "audio": AUDIO_EXTS}
+# ── What went wrong ──────────────────────────────────────────────────────
+
+
+class Said:
+    """What went wrong, for a person who reads a line and for an editor that
+    reads its parts, both made of the same pieces: ``(part, text)``, where the
+    part is ``reason``, ``fix``, ``detail``, or "" for what only the line says.
+    ``facts`` are the parts that are no sentences: ``case``, ``packages``,
+    ``command`` and ``page`` (docs/engines.md, "Saying no")."""
+
+    def __init__(self, *pieces: tuple[str, str], **facts: Any) -> None:
+        self.pieces = pieces
+        self.facts = {name: fact for name, fact in facts.items() if fact is not None}
+
+    def __str__(self) -> str:
+        return "".join(text for _, text in self.pieces)
+
+    def after(self, before: str) -> Said:
+        """The same, with ``before`` said first by the line alone."""
+        return Said(("", before), *self.pieces, **self.facts)
+
+    def with_detail(self, detail: str) -> Said:
+        return Said(*self.pieces, ("", " Detail: "), ("detail", detail), **self.facts)
+
+    def parts(self) -> dict[str, Any]:
+        said = {}
+        for name in ("reason", "fix", "detail"):
+            text = "".join(text for of, text in self.pieces if of == name).strip()
+            if text:
+                said[name] = text
+        return {**said, **self.facts}
+
+
+class Refused(Exception):
+    """What this engine says no with: wfpy reads its ``code``, its ``message``,
+    the LoRA it is of, whether the model can be used again (``untrusted``: it
+    can not) and the parts of its message, each by its name."""
+
+    def __init__(
+        self,
+        code: str,
+        message: str | Said,
+        *,
+        untrusted: bool = False,
+        lora: str | None = None,
+        parts: dict[str, Any] | None = None,
+    ) -> None:
+        super().__init__(str(message))
+        self.code, self.message = code, str(message)
+        self.untrusted, self.lora = untrusted, lora
+        self.parts = message.parts() if isinstance(message, Said) else dict(parts or {})
+        for name, part in self.parts.items():
+            setattr(self, name, part)
+
+
+def _says_no(exc: BaseException) -> bool:
+    """Whether an error is a refusal in words already, this engine's or one of
+    the ``job``'s, by the rule wfpy reads both."""
+    said = (getattr(exc, "code", None), getattr(exc, "message", None))
+    return all(isinstance(text, str) for text in said)
+
+
+def _error_words(exc: BaseException) -> str:
+    """The class and the words of an error nobody has a sentence for."""
+    return f"{type(exc).__name__}: {str(exc) or 'it gave no reason'}"
+
+
+def _first_line(exc: BaseException) -> str:
+    lines = str(exc).strip().splitlines()
+    return lines[0] if lines else type(exc).__name__
+
+
+def _start_of(text: str, most: int) -> str:
+    """The first ``most`` characters, a cut marked: by that mark wfpy masks a
+    secret that lies across it."""
+    return text if len(text) <= most else f"{text[:most]} [cut]"
+
+
+def _oom_types(torch: Any) -> tuple[type[BaseException], ...]:
+    found: list[type[BaseException]] = []
+    for owner in (torch, getattr(torch, "cuda", None)):
+        oom = getattr(owner, "OutOfMemoryError", None)
+        if isinstance(oom, type) and issubclass(oom, BaseException) and oom not in found:
+            found.append(oom)
+    return tuple(found) or (MemoryError,)
+
+
+def _found(module: str) -> bool:
+    """Whether ``module`` can be imported, a dotted name whose parent is
+    missing included."""
+    try:
+        return importlib.util.find_spec(module) is not None
+    except (ImportError, ValueError):
+        return False
+
+
+def _pip(packages: list[str]) -> str:
+    """The line that installs ``packages`` for this interpreter, as wfpy makes
+    it of a refusal's ``packages``."""
+    return shlex.join([sys.executable, "-m", "pip", "install", *packages])
+
+
+def _model_label(request: dict[str, Any]) -> str:
+    revision = str(request.get("revision") or "")
+    return str(request.get("model") or "") + (f" at {revision[:7]}" if revision else "")
+
+
+def _lora_label(lora: dict[str, Any]) -> str:
+    """A LoRA as a message names it: its repository or folder, its revision,
+    and its file when the table names one."""
+    label = _model_label(lora)
+    weight = lora.get("weightName")
+    return f"{label}, {weight}" if weight else label
+
+
+def _lora_name(lora: dict[str, Any]) -> str:
+    return str(lora.get("name") or lora.get("model") or "")
+
+
+# ── The hub's cache ──────────────────────────────────────────────────────
+#
+# wfpy reads a little of it too, with no engine: whether it has anything of a
+# model whose token wfpy holds back (`_model_host.never_fetched`). One test
+# holds the two to one answer (`tests/test_the_hubs_cache_twice.py`).
+
+#: What a cache says of a model it has not, where there is no more to say.
+NOT_IN_CACHE = "not in the cache"
+#: The unfinished files of the hub's library.
+HUB_PARTIALS = "*.incomplete"
+#: The note of a download, beside the model's files (`_Tally.note`).
+PULL_NOTE = "wfpy-pull.json"
+
+
+def hub_cache_of(environ: Any) -> str:
+    """The Hugging Face cache a process of ``environ`` reads, by the hub's
+    own rule (``huggingface_hub.constants``: ``HF_HUB_CACHE``, the older
+    ``HUGGINGFACE_HUB_CACHE``, ``HF_HOME``, ``XDG_CACHE_HOME``, each read as
+    ``os.getenv`` reads it, ``~`` and ``$VAR`` expanded), without importing
+    it; ``check_real_model.py --drift`` holds it to the hub's value."""
+
+    def expanded(path: str) -> str:
+        if path.startswith("~") and (path == "~" or path[1] == os.sep):
+            home = environ.get("HOME")
+            path = (home if home is not None else os.path.expanduser("~")) + path[1:]
+
+        def var(match: re.Match[str]) -> str:
+            name = match.group(1) or match.group(2)
+            value = environ.get(name)
+            return match.group(0) if value is None else value
+
+        return re.sub(r"\$(?:(\w+)|\{([^}]*)\})", var, path, flags=re.ASCII)
+
+    default_home = os.path.join(expanded("~"), ".cache")
+    home = expanded(
+        environ.get(
+            "HF_HOME", os.path.join(environ.get("XDG_CACHE_HOME", default_home), "huggingface")
+        )
+    )
+    legacy = environ.get("HUGGINGFACE_HUB_CACHE", os.path.join(home, "hub"))
+    return expanded(environ.get("HF_HUB_CACHE", legacy))
+
+
+def _repo_folder(cache: str, model: str) -> str:
+    return os.path.join(cache, "models--" + model.replace("/", "--"))
+
+
+def _index_only(folder: str) -> str | None:
+    """Why the model is not in the cache, where its folder holds only what
+    diffusers fetches before the snapshot (its ``model_index.json``, in a
+    snapshot or more) and no note of a download that did not finish: a pull
+    stopped before the hub's plan, or a look of another program. None
+    otherwise, the library's look then saying it."""
+    snapshots = os.path.join(folder, "snapshots")
+    try:
+        if any(n.startswith(PULL_NOTE[: -len(".json")]) for n in os.listdir(folder)):
+            return None
+        revisions = os.listdir(snapshots)
+    except OSError:
+        return None
+    held = []
+    for revision in revisions:
+        for root, _dirs, names in os.walk(os.path.join(snapshots, revision)):
+            held += [os.path.join(root, n) for n in names]
+    if not held or any(os.path.basename(p) != "model_index.json" for p in held):
+        return None
+    return (
+        f"the cache holds only its model_index.json, which diffusers fetches before the "
+        f"model's files ({folder}): the model was never fetched"
+    )
+
+
 #: How often a download process tells its host what it has written.
 DOWNLOAD_SAMPLE_S = 0.5
 #: The hash check of a continued file (`_matches`) reads 8 MiB at a time.
@@ -316,7 +476,7 @@ class DiffusersModel:
                 try:
                     made = auto.from_pipe(self.pipelines[self.base])
                 except ValueError as exc:
-                    raise HostError(
+                    raise Refused(
                         "unsupported-pipeline",
                         f"{self.label}: diffusers makes no {form} pipeline from "
                         f"{type(self.pipelines[self.base]).__name__}: {exc}",
@@ -327,206 +487,60 @@ class DiffusersModel:
         return self.pipelines[form]
 
 
-class DiffusersEngine(FolderEngine):
-    """The door's class for this file, whose functions load and generate as
-    any engine's. What it has of its own: its packages, imported at its first
-    use, so that a look with the standard library costs no import, and one
-    that lacks them says which PyTorch to install; and the words of the hub's
-    cache and of its download, by which a person knows them."""
+#: PyTorch and diffusers, once this process has imported them.
+_LIBRARIES: list[Any] = []
+_IMPORTING = threading.Lock()
 
-    name = "diffusers"
 
-    def __init__(self) -> None:
-        super().__init__(os.path.dirname(os.path.abspath(__file__)))
-        self._guard = threading.Lock()
-        self._diffusers: Any = None
-        self.packages: dict[str, str] = {}
-        #: This file, whose functions the calls of `FolderEngine` go to.
-        self._module = sys.modules[__name__]
+def _libraries(job: Any) -> tuple[Any, Any]:
+    """PyTorch and diffusers, imported at their first use here, so that a look
+    the standard library answers costs no import."""
+    with _IMPORTING:
+        if not _LIBRARIES:
+            try:
+                torch = importlib.import_module("torch")
+                _LIBRARIES[:] = [torch, importlib.import_module("diffusers")]
+            except Exception as exc:  # noqa: BLE001 - a broken install says why
+                traceback.print_exc()
+                said = Said(
+                    ("", f"host '{job.host['name']}' ({sys.executable}): "),
+                    ("reason", "the diffusers engine cannot start: the packages of the "
+                     "diffusers engine are installed and do not import: "
+                     f"{type(exc).__name__}: {exc}"),
+                    case="does-not-import",
+                )  # fmt: skip
+                raise Refused("engine-missing", said) from None
+        torch, diffusers = _LIBRARIES
+        return torch, diffusers
 
-    # The packages and the device ------------------------------------------
 
-    def torch(self) -> Any:
-        return self._torch
-
-    def start(self, host: Any) -> None:
-        """A worker's start: PyTorch and diffusers imported before its first
-        request, so that its load's time is the load's. A look imports them
-        where it needs them, which one of a model that is not here does not."""
-        if getattr(host, "looks", False):
-            self._packages_there(host)
-        else:
-            self._modules(host)
-
-    def _packages_there(self, host: Host) -> None:
-        missing = [dist for module, dist in _DIFFUSERS_NEEDS if not _found(module)]
-        if missing:
-            raise HostError("engine-missing", _missing_message(host, missing))
-
-    def room_device(self, host: Host) -> tuple[Any, str]:
-        self._modules(host)  # its worker may have been started for a look
-        return super().room_device(host)
-
-    def _said(self, function: str, exc: BaseException, job: Any) -> HostError:
-        # Its errors are the host's own already, with their pieces.
-        return exc if isinstance(exc, HostError) else super()._said(function, exc, job)
-
-    def _modules(self, host: Host) -> tuple[Any, Any]:
-        with self._guard:
-            if self._torch is None:
-                self._packages_there(host)
-                try:
-                    torch = importlib.import_module("torch")
-                    diffusers = importlib.import_module("diffusers")
-                except Exception as exc:  # noqa: BLE001 - a broken install says why
-                    traceback.print_exc()
-                    said = InParts(
-                        ("", f"host '{host.name}' ({sys.executable}): "),
-                        ("reason", "the diffusers engine cannot start: the packages of the "
-                         "diffusers engine are installed and do not import: "
-                         f"{type(exc).__name__}: {exc}"),
-                        case="does-not-import", python=_this_python(),
-                    )  # fmt: skip
-                    raise HostError("engine-missing", said) from None
-                self.packages = {
-                    "torch": str(getattr(torch, "__version__", "")),
-                    "diffusers": str(getattr(diffusers, "__version__", "")),
-                }
-                self._torch, self._diffusers, self._started = torch, diffusers, True
-            return self._torch, self._diffusers
-
-    # The cache and the download -------------------------------------------
-
-    def _cached(self, request: dict[str, Any]) -> tuple[str | None, str]:
-        """The model's folder in the Hugging Face cache, whole, or None and
-        why not. Nothing is downloaded: ``local_files_only``."""
-        kwargs = _hub_kwargs(request, token=False)
-        try:
-            folder = str(
-                self._diffusers.DiffusionPipeline.download(
-                    str(request.get("model")), local_files_only=True, **kwargs
-                )
+def _cached(request: dict[str, Any]) -> tuple[str | None, str]:
+    """The model's folder in the Hugging Face cache, whole, or None and why
+    not. Nothing is downloaded: ``local_files_only``."""
+    kwargs = _hub_kwargs(request, token=False)
+    diffusers = sys.modules["diffusers"]
+    try:
+        folder = str(
+            diffusers.DiffusionPipeline.download(
+                str(request.get("model")), local_files_only=True, **kwargs
             )
-        except Exception as exc:  # noqa: BLE001 - not cached, or not safe: said either way
-            code, message = _download_failure(exc)
-            if code == "unsafe-model":
-                raise HostError(code, f"{_model_label(request)}: {message}") from None
-            return None, _not_cached_said(exc, request)
-        try:
-            missing = _missing_weights(folder, _model_index(folder, _model_label(request)))
-        except HostError as exc:
-            return None, exc.message
-        if missing:
-            only = _index_only(_repo_folder(_hub_cache(), str(request.get("model"))))
-            lacks = ", ".join(map(_plain, missing))
-            return None, only or f"the copy in the cache lacks the weights of {lacks}"
-        # Whole: a note of a download that did not finish is no longer true.
-        _drop_pull_note(_hub_cache(), request)
-        return folder, ""
-
-    def _fetch(
-        self, asked: dict[str, Any], job: Job, what: str, found: dict[str, Any], dry: bool = False,
-        sizes: bool = False,
-    ) -> dict[str, Any]:
-        """As every engine's, but for what its host may forbid, said before
-        the download begins."""
-        if no_network_said(os.environ):
-            request, lora = _in_a_loads_words({**asked, "what": what}), what == "lora"
-            of, label = "LoRA" if lora else "model", self._called(asked, what)["label"]
-            offline = os.environ["HF_HUB_OFFLINE"]
-            raise HostError(
-                "download-failed",
-                f"HF_HUB_OFFLINE={offline} in the environment of host '{job.host.name}' forbids "
-                f"the download of the {of} {label}: remove it from the host's environment, or "
-                f"copy the {of}'s folder of the Hugging Face cache from a machine that has it",
-                lora=_lora_name(request) if lora else None,
-            )
-        answer: dict[str, Any] = super()._fetch(asked, job, what, found, dry, sizes)
-        return answer
-
-    def _called(self, asked: dict[str, Any], what: str) -> dict[str, Any]:
-        """By its repository, with the revision and the variant or the file;
-        and its download is the ``hub``'s, said as one."""
-        request = _in_a_loads_words({**asked, "what": what})
-        label = _lora_label(request) if what == "lora" else _model_label(request)
-        return {"label": label, "hub": True}
-
-    def _not_cached(self, asked: dict[str, Any], what: str, why: str, host: Host) -> str:
-        named, why = self._lacking(asked, what, why)
-        where = f"the Hugging Face cache of host '{host.name}' ({_hub_cache()})"
-        return f"{named} is not in {where}{why}"
-
-    def _not_fetched(self, asked: dict[str, Any], what: str, why: str) -> str:
-        named, why = self._lacking(asked, what, why)
-        return f"the Hugging Face cache still lacks {named} after its download{why}"
-
-    def _lacking(self, asked: dict[str, Any], what: str, why: str) -> tuple[str, str]:
-        """What is not in the cache, by its name, and its look's reason where
-        it says more than that."""
-        named = self._called(asked, what)["label"]
-        if what == "lora":
-            named = f"LoRA '{asked['name']}' ({named})"
-        return named, _because("" if why == NOT_IN_CACHE else why)
-
-    def pull(self, request: dict[str, Any], job: Job) -> dict[str, Any]:
-        return {**super().pull(request, job), "cache": hub_cache_of(os.environ)}
-
-    def _discard(self, asked: dict[str, Any], door: Any) -> dict[str, Any]:
-        """With what the download that did not finish had, and wanted."""
-        request = _in_a_loads_words(asked)
-        kept = _unfinished(hub_cache_of(os.environ), request, any_revision=True)
-        return {**super()._discard(asked, door), "discarded": kept}
-
-    # Its load, on the way through the door ---------------------------------
-
-    def _find(
-        self, asked: dict[str, Any], door: Any, may_fetch: bool,
-        download: Callable[[dict[str, Any]], None], job: Job,
-    ) -> None:  # fmt: skip
-        """The library first, so that its start is not the time of a load: the
-        look of one asks it what the standard library cannot say. And what this
-        host cannot do, so that no byte is fetched for a model it cannot run."""
-        if not self._started:
-            job.send("starting")
-            self._start_once(door)
-        self._call("device_and_offload", asked, door)
-        super()._find(asked, door, may_fetch, download, job)
-
-    def _refused(self, found: dict[str, Any], lora: str | None) -> dict[str, Any]:
-        """`weights_mb` says it, in the words a load has for it."""
-        return found
-
-
-def _missing_message(host: Host, missing: list[str]) -> InParts:
-    version = ".".join(str(part) for part in sys.version_info[:2])
-    names = ", ".join(missing)
-    are = "is" if len(missing) == 1 else "are"
-    who = f"host '{host.name}' ({sys.executable}, Python {version}): "
-    where = f"[hosts.{host.name}] python ="
-    if sys.version_info < (3, 11):
-        # Nothing to install here helps: the Python is the reason.
-        return InParts(
-            ("", who),
-            ("reason", "the diffusers engine needs Python 3.11 or newer, and this host runs on "
-             f"Python {version}, without {names}."),
-            ("", " "),
-            ("fix", f"Name, in {where}, an interpreter of Python 3.11 or newer with diffusers "
-             "and the PyTorch build for this GPU"),
-            case="python-too-old", packages=missing, python=_this_python(),
-        )  # fmt: skip
-    return InParts(
-        ("", who),
-        ("reason", f"the diffusers engine needs {names}, which {are} not installed for this "
-         "interpreter."),
-        ("", " "),
-        ("fix", f"Name an interpreter with diffusers and the PyTorch build for this GPU in {where} "
-         "(Python 3.11 or newer), or install them for this one: PyTorch from "
-         "https://pytorch.org, then wfpy[local] (or diffusers transformers accelerate "
-         "safetensors Pillow, where wfpy is not installed)"),
-        case="libraries", packages=missing, python=_this_python(),
-        # Which PyTorch depends on the GPU: no one line installs it.
-        command=None if "torch" in missing else _pip(missing),
-    )  # fmt: skip
+        )
+    except Exception as exc:  # noqa: BLE001 - not cached, or not safe: said either way
+        code, message = _download_failure(exc)
+        if code == "unsafe-model":
+            raise Refused(code, f"{_model_label(request)}: {message}") from None
+        return None, _not_cached_said(exc, request)
+    try:
+        missing = _missing_weights(folder, _model_index(folder, _model_label(request)))
+    except Refused as exc:
+        return None, exc.message
+    if missing:
+        only = _index_only(_repo_folder(_hub_cache(), str(request.get("model"))))
+        lacks = ", ".join(map(_plain, missing))
+        return None, only or f"the copy in the cache lacks the weights of {lacks}"
+    # Whole: a note of a download that did not finish is no longer true.
+    _drop_pull_note(_hub_cache(), request)
+    return folder, ""
 
 
 def _part_refusal(pipeline: str, part: str, name: str) -> str:
@@ -563,13 +577,13 @@ def _part_dtypes(
     resolved: dict[str, str] = {}
     for part, value in sorted(parts.items()):
         if components is not None and part not in components:
-            raise HostError(
+            raise Refused(
                 "bad-options",
                 f"{label}: the table sets a dtype for the part {part!r}, but this model has no "
                 f"part {part!r}. Its parts are: {', '.join(sorted(components))}.",
             )
         if part not in PART_DTYPES.get(pipeline, {}):
-            raise HostError("bad-options", f"{label}: {_part_refusal(pipeline, part, name)}")
+            raise Refused("bad-options", f"{label}: {_part_refusal(pipeline, part, name)}")
         resolved[part] = _dtype_name(str(value), device)
     return resolved
 
@@ -579,7 +593,7 @@ def _dtype_name(dtype: str, device: str) -> str:
     if dtype == "auto":
         return "float32" if device == "cpu" else "float16"
     if dtype not in _DTYPE_BYTES:
-        raise HostError(
+        raise Refused(
             "bad-options", f"dtype {dtype!r} is none of auto, {', '.join(_DTYPE_BYTES)}"
         )
     return dtype
@@ -610,7 +624,7 @@ _REMOTE_CODE = "Pass `trust_remote_code=True`"
 
 def _download_failure(
     exc: BaseException, request: dict[str, Any] | None = None
-) -> tuple[str, str | InParts]:
+) -> tuple[str, str | Said]:
     """The error code and message of a failed download or look into the
     cache: a model without safetensors weights, or one that asks for code of
     its own, is unsafe; a gated one whose files the hub refused is
@@ -696,10 +710,6 @@ def _not_cached_why(exc: BaseException, model: str, revision: Any, whose: str = 
     )
 
 
-def _because(why: str) -> str:
-    return f": {why}" if why else ""
-
-
 def _top_safetensors(folder: str) -> list[str]:
     try:
         names = sorted(os.listdir(folder))
@@ -720,7 +730,7 @@ def _lora_file(lora: dict[str, Any]) -> tuple[str | None, str]:
     if os.path.isabs(model):
         if os.path.isfile(model):
             if not model.endswith(".safetensors"):
-                raise HostError(
+                raise Refused(
                     "unsafe-model",
                     f"LoRA '{_lora_name(lora)}' is not a .safetensors file, and wfpy reads no "
                     f"other kind of weights: {model}",
@@ -728,7 +738,7 @@ def _lora_file(lora: dict[str, Any]) -> tuple[str | None, str]:
                 )
             return model, ""
         if not os.path.isdir(model):
-            raise HostError(
+            raise Refused(
                 "failed",
                 f"this host has no file or folder for LoRA '{_lora_name(lora)}': {model}",
                 lora=_lora_name(lora),
@@ -764,13 +774,13 @@ def _lora_in(folder: str, weight: Any, lora: dict[str, Any]) -> str:
     if weight:
         path = os.path.join(folder, str(weight))
         if not os.path.isfile(path):
-            raise HostError("failed", f"LoRA '{name}' has no file {weight} in {folder}", lora=name)
+            raise Refused("failed", f"LoRA '{name}' has no file {weight} in {folder}", lora=name)
         return path
     safe = _top_safetensors(folder)
     if len(safe) == 1:
         return os.path.join(folder, safe[0])
     if safe:
-        raise HostError(
+        raise Refused(
             "bad-options",
             f"LoRA '{name}' has {len(safe)} .safetensors files at its top ({', '.join(safe)}). "
             f"Name one with weight_name in its [loras.{name}] table. They are in {folder}",
@@ -778,13 +788,13 @@ def _lora_in(folder: str, weight: Any, lora: dict[str, Any]) -> str:
         )
     others = [n for n in sorted(os.listdir(folder)) if n.endswith(_WEIGHT_EXTS)]
     if others:
-        raise HostError(
+        raise Refused(
             "unsafe-model",
             f"LoRA '{name}' has no .safetensors file, and wfpy reads no other kind of weights. "
             f"{folder} holds {', '.join(others)}",
             lora=name,
         )
-    raise HostError(
+    raise Refused(
         "failed",
         f"LoRA '{name}' has no .safetensors file at its top. Name its file with weight_name in "
         f"its [loras.{name}] table. The folder is {folder}",
@@ -846,17 +856,17 @@ def _model_index(folder: str, label: str, where: str | None = None) -> dict[str,
     (``inspect`` reads a repository's through a folder of its own)."""
     where = where or folder
     if not os.path.isdir(folder):
-        raise HostError("failed", f"this host has no folder {folder}")
+        raise Refused("failed", f"this host has no folder {folder}")
     try:
         with open(os.path.join(folder, "model_index.json"), encoding="utf-8") as fp:
             index = json.load(fp)
     except (OSError, ValueError, RecursionError) as exc:
         why = "it nests deeper than JSON is read" if isinstance(exc, RecursionError) else exc
-        raise HostError(
+        raise Refused(
             "failed", f"{label}: no model_index.json can be read in {where}: {why}"
         ) from None
     if not isinstance(index, dict):
-        raise HostError("failed", f"{label}: model_index.json is not an object, in {where}")
+        raise Refused("failed", f"{label}: model_index.json is not an object, in {where}")
     return index
 
 
@@ -952,14 +962,14 @@ def _check_listing(
             unsafe.append(f"{_plain(component)} ({', '.join(_plain(o) for o in other)})")
             files += other
     if unsafe:
-        raise HostError(
+        raise Refused(
             "unsafe-model",
             f"{label}: the weights of {'; '.join(unsafe)} are not safetensors"
             + _not_safetensors(files),
         )
     missing = _missing_among(listing, index)
     if missing:
-        raise HostError(
+        raise Refused(
             "failed",
             f"{label}: weights are missing for {', '.join(map(_plain, missing))}, in {where}",
         )
@@ -999,7 +1009,7 @@ def _check_classes(index: dict[str, Any], label: str, diffusers: Any) -> dict[st
     pipeline = index.get("_class_name")
     version = getattr(diffusers, "__version__", "")
     if not isinstance(pipeline, str) or not isinstance(getattr(diffusers, pipeline, None), type):
-        raise HostError(
+        raise Refused(
             "unsafe-model",
             f"{label}: diffusers {version} has no pipeline {pipeline!r}, which the model's "
             "model_index.json names. wfpy runs no code that comes with a model "
@@ -1013,7 +1023,7 @@ def _check_classes(index: dict[str, Any], label: str, diffusers: Any) -> dict[st
         if not known or (
             library == "diffusers" and not isinstance(getattr(diffusers, str(cls), None), type)
         ):
-            raise HostError(
+            raise Refused(
                 "unsafe-model",
                 f"{label}: neither diffusers nor transformers has {_plain(f'{library}.{cls}')}, "
                 f"which the model's model_index.json names for {_plain(component)}. wfpy runs no "
@@ -1135,7 +1145,7 @@ def _header_bytes(header: dict[str, Any], itemsize: int) -> int:
     return int(total)
 
 
-class ClassRefused(HostError):
+class ClassRefused(Refused):
     """A load's refusal of the class a model names, for what an agent asks
     of it (`_check_class`), with what a check says of it: its ``kind``
     (``inputs``, ``task``) and its facts (``refusedAtLoadParts``), the
@@ -1443,7 +1453,7 @@ def _extra_gives(annotation: Any) -> bool:
 
 
 def _check_tokenizers(
-    host: Host, folder: str, index: dict[str, Any], label: str, listing: Listing | None = None
+    job: Any, folder: str, index: dict[str, Any], label: str, listing: Listing | None = None
 ) -> None:
     """Refuse (``engine-missing``), before any weight is read, a model with a
     tokenizer that ships only a SentencePiece file (``spiece.model`` and no
@@ -1465,19 +1475,19 @@ def _check_tokenizers(
         if not missing:
             continue
         are = "is" if len(missing) == 1 else "are"
-        said = InParts(
+        said = Said(
             ("", f"{label}: "),
             ("reason", f"this host cannot read the model's tokenizer: its {component} is a "
              f"SentencePiece file ({component}/{pieces[0]}) with no tokenizer.json, which "
              f"transformers reads only through {' and '.join(missing)}; "
              f"{'it' if len(missing) == 1 else 'they'} {are} not installed for the interpreter of "
-             f"host '{host.name}' ({sys.executable})"),
+             f"host '{job.host['name']}' ({sys.executable})"),
             ("", ": "),
             ("fix", f"install wfpy[local] in it (or {' '.join(missing)}, where wfpy is not "
              "installed)"),
-            case="tokenizer", packages=missing, python=_this_python(), command=_pip(missing),
+            case="tokenizer", packages=missing,
         )  # fmt: skip
-        raise HostError("engine-missing", said)
+        raise Refused("engine-missing", said)
 
 
 #: Pillow's modes of a 16-bit greyscale image (a 16-bit PNG), each value from
@@ -1496,10 +1506,10 @@ def _open_image(pil: Any, ops: Any, role: str, path: str) -> Any:
             if image.mode in (*_16_BIT_MODES, "I", "F"):
                 image = _to_8_bits(image, role, path)
             return image.convert("L" if role == "mask" else "RGB")
-    except HostError:
+    except Refused:
         raise
     except Exception as exc:  # noqa: BLE001 - whatever the library says of the file
-        raise HostError(
+        raise Refused(
             "bad-input",
             f"the {role} image cannot be read as an image: {path}. Detail: "
             f"{type(exc).__name__}: {exc}",
@@ -1516,7 +1526,7 @@ def _to_8_bits(image: Any, role: str, path: str) -> Any:
     convert = "save it as an 8-bit or 16-bit greyscale image, or as RGB"
     if image.mode == "F":
         low, high = image.getextrema()
-        raise HostError(
+        raise Refused(
             "bad-input",
             f"the {role} image is of floating-point values (Pillow's mode F, here from {low:g} "
             f"to {high:g}), and wfpy cannot know which value is white: {convert}. The image is "
@@ -1526,7 +1536,7 @@ def _to_8_bits(image: Any, role: str, path: str) -> Any:
         image = image.convert("I")
     low, high = image.getextrema()
     if low < 0 or high > 65535:
-        raise HostError(
+        raise Refused(
             "bad-input",
             f"the {role} image is of 32-bit integers from {low} to {high} (Pillow's mode I), "
             "beyond the 0 to 65535 of a 16-bit image, and wfpy cannot know which value is white: "
@@ -1578,7 +1588,7 @@ def _check_size(pipe: Any, options: dict[str, Any], made: str = "images") -> Non
     if width % factor == 0 and height % factor == 0:
         return
     takes = " or ".join(_sides_taken(width, height, factor))
-    raise HostError(
+    raise Refused(
         "bad-options",
         f"{type(pipe).__name__} makes {made} whose width and height divide by {factor}, and "
         f"size = {width}x{height} does not: give {takes}",
@@ -1604,7 +1614,7 @@ def _check_strength(pipe: Any, call: dict[str, Any], options: dict[str, Any]) ->
     if not isinstance(strength, (int, float)) or not isinstance(steps, int):
         return
     if not 0 < strength <= 1:
-        raise HostError(
+        raise Refused(
             "bad-options", f"{name} takes a strength above 0 and at most 1, not {strength:g}"
         )
     if int(steps * strength) >= 1:
@@ -1615,7 +1625,7 @@ def _check_strength(pipe: Any, call: dict[str, Any], options: dict[str, Any]) ->
     default = f" ({name}'s default)"
     steps_said = f"steps = {steps}" + ("" if "steps" in options else default)
     strength_said = f"strength = {strength:g}" + ("" if "strength" in options else default)
-    raise HostError(
+    raise Refused(
         "bad-options",
         f"{name} runs int(steps * strength) of its steps, and {steps_said} at {strength_said} "
         f"runs none: give steps = {least} or more at that strength, or a higher strength",
@@ -1639,7 +1649,7 @@ def _call_arguments(
 
     def put(arg: str, value: Any, given_by: str) -> None:
         if arg not in params:
-            raise HostError("bad-options", f"{name} takes no {arg}, which {given_by} gives")
+            raise Refused("bad-options", f"{name} takes no {arg}, which {given_by} gives")
         call[arg] = value
 
     if request["negative_prompt"] is not None:
@@ -1685,11 +1695,11 @@ def _put_extra(call: dict[str, Any], params: Any, name: str, options: dict[str, 
     named = {arg for arg, p in params.items() if p.kind not in (p.VAR_KEYWORD, p.VAR_POSITIONAL)}
     for arg, value in dict(options.get("extra") or {}).items():
         if arg in call or arg in _OWNED_ARGUMENTS:
-            raise HostError(
+            raise Refused(
                 "bad-options", f"options['extra'] gives {arg}, which the engine sets itself"
             )
         if arg not in named:
-            raise HostError("bad-options", f"{name} takes no {arg}, which options['extra'] gives")
+            raise Refused("bad-options", f"{name} takes no {arg}, which options['extra'] gives")
         call[arg] = value
 
 
@@ -1716,7 +1726,7 @@ def _video_call(
 
     def put(arg: str, value: Any, given_by: str) -> None:
         if arg not in params:
-            raise HostError("bad-options", f"{name} takes no {arg}, which {given_by} gives")
+            raise Refused("bad-options", f"{name} takes no {arg}, which {given_by} gives")
         call[arg] = value
 
     if request["negative_prompt"] is not None:
@@ -1738,7 +1748,7 @@ def _video_call(
     else:
         fps, origin = DEFAULT_FPS, "wfpy"
     if str(output.get("ext") or "").lower() == ".gif" and fps > GIF_MAX_FPS:
-        raise HostError(
+        raise Refused(
             "bad-options",
             f"a .gif holds a frame's time in hundredths of a second, so no rate above "
             f"{GIF_MAX_FPS} fps, and options['fps'] is {fps}: give a lower fps, or the output "
@@ -1758,7 +1768,7 @@ def _video_call(
     put("output_type", "pil", "the files")
     for arg in _VIDEO_OWNED_ARGUMENTS:
         if arg in dict(options.get("extra") or {}):
-            raise HostError(
+            raise Refused(
                 "bad-options", f"options['extra'] gives {arg}, which the engine sets itself"
             )
     if "use_resolution_binning" in params:
@@ -1796,7 +1806,7 @@ def _audio_call(
 
     def put(arg: str, value: Any, given_by: str) -> None:
         if arg not in params:
-            raise HostError("bad-options", f"{name} takes no {arg}, which {given_by} gives")
+            raise Refused("bad-options", f"{name} takes no {arg}, which {given_by} gives")
         call[arg] = value
 
     if request["negative_prompt"] is not None:
@@ -1804,7 +1814,7 @@ def _audio_call(
     if "seconds" in options:
         seconds = float(options["seconds"])
         if not 0 < seconds <= SOUND_MAX_SECONDS:
-            raise HostError(
+            raise Refused(
                 "bad-options",
                 f"the agent asks for {seconds:g} seconds of sound (options['seconds']). wfpy "
                 f"makes more than 0 and at most {SOUND_MAX_SECONDS}. Ask for "
@@ -1845,7 +1855,7 @@ def _check_sound_length(pipe: Any, name: str, options: dict[str, Any]) -> None:
     seconds = float(options["seconds"])
     if longest is not None and seconds > longest[0]:
         most = _seconds_said(longest[0])
-        raise HostError(
+        raise Refused(
             "bad-options",
             f"the model makes at most {most} seconds of sound, and the agent asks for "
             f"{seconds:g} (options['seconds']). Ask for {most} or less. Detail: {longest[1]}",
@@ -1876,7 +1886,7 @@ def _sampling_rate(pipe: Any) -> int:
                 rate = config.get("sampling_rate")
         if isinstance(rate, int) and rate > 0:
             return rate
-    raise HostError(
+    raise Refused(
         "unsupported-pipeline",
         f"{type(pipe).__name__} says no sampling rate (its vae's or vocoder's sampling_rate), so "
         "its sound could not be written",
@@ -2102,7 +2112,7 @@ def packages_needed(
 
 def packages_refused(
     classes: list[str], label: str, host_name: str, purpose: str = ""
-) -> InParts | None:
+) -> Said | None:
     """Why a load that makes ``classes`` on this interpreter, host
     ``host_name``'s, would fail at its first prompt for a package one of
     them calls unguarded (`CLASS_PACKAGES`), with the line that installs it;
@@ -2112,7 +2122,7 @@ def packages_refused(
         return None
     dists = facts["packages"]
     named = " and ".join(f"'{d}'" for d in dists)
-    return InParts(
+    return Said(
         ("", f"{label}: "),
         ("reason", f"model host '{host_name}' is missing the Python "
          f"package{'s' if len(dists) > 1 else ''} {named}, which this model needs{purpose}."),
@@ -2120,7 +2130,7 @@ def packages_refused(
         ("fix", f"Install it with: {facts['install']}"),
         ("", "  Detail: "),
         ("detail", facts["detail"]),
-        case=facts["case"], packages=dists, python=_this_python(), command=facts["install"],
+        case=facts["case"], packages=dists,
     )  # fmt: skip
 
 
@@ -2204,7 +2214,7 @@ def _import_classes(
             getattr(diffusers, cls, None)
         except Exception as exc:  # noqa: BLE001 - the library's words, said
             purpose = " make video from a picture" if cls != name else " load"
-            said = InParts(
+            said = Said(
                 ("", f"{label}: "),
                 ("reason", f"this model cannot{purpose} on model host '{host_name}': the library "
                  "could not import its code."),
@@ -2213,9 +2223,9 @@ def _import_classes(
                 ("", " Detail: "),
                 ("detail", f"diffusers.{cls} raised {type(exc).__name__}: "
                  f"{_start_of(' '.join(str(exc).split()), 500)}"),
-                case="does-not-import", python=_this_python(),
+                case="does-not-import",
             )  # fmt: skip
-            raise HostError("engine-missing", said) from None
+            raise Refused("engine-missing", said) from None
 
 
 #: The defaults of the configs `_image_form_refused` reads, as diffusers
@@ -2334,7 +2344,7 @@ def _reference_detail(label: str, name: str, why: str) -> str:
     return f"{label}: {name} takes no input image, and {why}"
 
 
-def _reference_refusal(label: str, name: str, why: str, agent: bool = True) -> HostError:
+def _reference_refusal(label: str, name: str, why: str, agent: bool = True) -> Refused:
     """A load refused for a reference image its model cannot take, or
     (``agent`` false, ``inspect``'s form) a model that makes no video from
     a picture: the person's words first, the facts after."""
@@ -2344,7 +2354,7 @@ def _reference_refusal(label: str, name: str, why: str, agent: bool = True) -> H
         if agent
         else "this model makes video from text only: it cannot make video from a picture."
     )
-    return HostError(
+    return Refused(
         "unsupported-pipeline", f"{label}: {said} Detail: {name} takes no input image, and {why}"
     )
 
@@ -2390,10 +2400,10 @@ class Refusals(dict):  # type: ignore[type-arg]
     def __init__(self) -> None:
         super().__init__()
         self.parts: dict[str, dict[str, Any]] = {}
-        self.errors: dict[str, HostError] = {}
+        self.errors: dict[str, Refused] = {}
 
     def add(
-        self, kind: str, message: str, error: HostError | None = None, **facts: Any
+        self, kind: str, message: str, error: Refused | None = None, **facts: Any
     ) -> None:
         """``message`` the load's words, and ``error`` as it raises them;
         ``facts`` its parts, whose ``detail`` (the technical facts alone) is,
@@ -2490,7 +2500,7 @@ def refused_before_load(
     components = list(_components(index))
     try:
         _part_dtypes(request, "cpu", name, components, label)
-    except HostError as exc:
+    except Refused as exc:
         parts = sorted(request.get("dtypeParts") or {})
         takes = sorted(PART_DTYPES.get(name, {}))
         absent = [p for p in parts if p not in components]
@@ -2512,7 +2522,7 @@ def refused_before_load(
         try:
             read = configs()
             factor = wan_size_factor(name, read[1], read[2])
-        except (ConfigNotRead, HostError):
+        except (ConfigNotRead, Refused):
             factor = None
         off = {}
         for agent, size in sorted(sizes.items()):
@@ -2538,7 +2548,7 @@ def refused_before_load(
         lacking = packages_lacking(own, host_name)
         if lacking is not None:
             refusal = packages_refused(own, label, host_name) or ""
-            error = HostError("engine-missing", refusal)
+            error = Refused("engine-missing", refusal)
             said.add("packages", str(refusal), error, **lacking)
     lengths = request.get("seconds")
     if isinstance(lengths, dict) and lengths:
@@ -2580,7 +2590,7 @@ def refused_before_load(
         lacking = packages_lacking([form], host_name)
         if lacking is not None:
             refusal = packages_refused([form], label, host_name, _TO_VIDEO_FROM_A_PICTURE) or ""
-            error = HostError("engine-missing", refusal)
+            error = Refused("engine-missing", refusal)
             said.add(IMAGE_TO_VIDEO, str(refusal), error, **lacking)
     return said
 
@@ -2596,14 +2606,14 @@ def _class_refusals(
     if tasks:
         try:
             _check_classes(index, label, diffusers)
-        except HostError as exc:
+        except Refused as exc:
             said.add("task", exc.message, exc, case="no-such-class",
                      agents={agent: {"case": "no-such-class"} for agent in tasks})  # fmt: skip
             return
     elif not isinstance(getattr(diffusers, name, None), type):
         return  # the look at its files says so
     refused: dict[str, dict[str, Any]] = {}
-    first: HostError | None = None
+    first: Refused | None = None
     for agent, task in sorted(tasks.items()) or [("", _own_task(getattr(diffusers, name)))]:
         try:
             _check_class(diffusers, name, task, label)
@@ -2633,26 +2643,26 @@ def _tasks_known(request: dict[str, Any], runs: list[str] | None) -> bool:
 
 
 def start(job: Any) -> None:
-    job._engine._modules(job._host)
+    _libraries(job)
 
 
 def device_and_offload(request: dict[str, Any], job: Any) -> tuple[str, str]:
     """Where a load puts its model. What this host cannot do, whatever is in
     the model's files, is refused here: its device, an offload, a dtype. A load
     asks it before its look, after which the model may be downloaded."""
-    torch, _ = job._engine._modules(job._host)
+    torch, _ = _libraries(job)
     table, kind = request["table"], request["kind"]
     if kind not in KIND_EXTS:
-        raise HostError("bad-options", f"kind {kind!r} is none of {', '.join(KIND_EXTS)}")
-    device = job.device or job.torch_device(torch)
+        raise Refused("bad-options", f"kind {kind!r} is none of {', '.join(KIND_EXTS)}")
+    device = job.torch_device(torch)
     offload = str(table.get("offload") or "none")
     if offload not in _OFFLOADS:
-        raise HostError("bad-options", f"offload {offload!r} is none of {', '.join(_OFFLOADS)}")
+        raise Refused("bad-options", f"offload {offload!r} is none of {', '.join(_OFFLOADS)}")
     if offload != "none" and not device.startswith("cuda"):
         label = _model_label(_in_a_loads_words({**request, "what": "model"}))
-        raise HostError(
+        raise Refused(
             "bad-options",
-            f"{label}: offload = {offload!r} needs a CUDA GPU, and host '{job._host.name}' runs "
+            f"{label}: offload = {offload!r} needs a CUDA GPU, and host '{job.host['name']}' runs "
             f'on {device}. Set offload = "none" in [models.{request["name"]}], or name a CUDA '
             "host for it",
         )
@@ -2666,27 +2676,27 @@ def weights_mb(request: dict[str, Any], job: Any) -> float:
     them in the computer's memory. Before any weight is read, what the model
     or this host cannot do for the agents is refused, by the look's own
     function (`refused_before_load`) in a load's words."""
-    engine, host = job._engine, job._host
+    host = job.host["name"]
     device, offload = device_and_offload(request, job)
-    _, diffusers = engine._modules(host)
+    _, diffusers = _libraries(job)
     asked = _in_a_loads_words({**request, "what": "model"})
     kind, label = request["kind"], _model_label(asked)
     folder = request["folder"]
     if folder is None:
         # The run's estimate, which asks no look.
-        folder, why = engine._cached(asked)
+        folder, why = _cached(asked)
         if folder is None:
-            raise HostError("not-cached", f"not in the host's Hugging Face cache ({why})")
+            raise Refused("not-cached", f"not in the host's Hugging Face cache ({why})")
     index = _model_index(folder, label)
     name = str(index.get("_class_name"))
     if not asked["tasks"]:
         # Of no agent: what its kind is, and no picture given to it.
         of_its_kind = {"image": "text-to-image", "audio": "text-to-audio"}.get(kind, IMAGE_TO_VIDEO)
         asked.update(tasks={"": of_its_kind}, forms=[])
-    _import_classes(diffusers, asked, name, label, host.name)
+    _import_classes(diffusers, asked, name, label, host)
     _check_folder(folder, index, label, diffusers)
     refused = refused_before_load(
-        diffusers, asked, index, lambda: _folder_configs(folder, index), label, host.name
+        diffusers, asked, index, lambda: _folder_configs(folder, index), label, host
     )
     errors = refused.errors if refused is not None else {}
     for of in ("inputs", "task", IMAGE_TO_VIDEO, "packages", "dtype"):
@@ -2720,8 +2730,9 @@ def load(request: dict[str, Any], job: Any) -> DiffusersModel:
     """The pipeline the model names, on the device or with its offload. It
     reads safetensors only, runs no code that comes with a model, and
     downloads nothing."""
-    torch, diffusers = job._engine._modules(job._host)
-    device, table, kind, folder = job.device, request["table"], request["kind"], request["folder"]
+    torch, diffusers = _libraries(job)
+    device, table = job.torch_device(torch), request["table"]
+    kind, folder = request["kind"], request["folder"]
     label = _model_label({"model": request["model"], "revision": table.get("revision")})
     offload = str(table.get("offload") or "none")
     dtype, parts = _dtypes(table, device)
@@ -2766,8 +2777,8 @@ def load(request: dict[str, Any], job: Any) -> DiffusersModel:
                 job.note(
                     f"vae_tiling: {type(pipe).__name__} has no VAE that tiles; it is not tiled"
                 )
-        failed: HostError | None = None
-    except HostError:
+        failed: Refused | None = None
+    except Refused:
         raise
     except _oom_types(torch) as exc:
         # The process holds no model yet, and is kept.
@@ -2776,13 +2787,13 @@ def load(request: dict[str, Any], job: Any) -> DiffusersModel:
         if kind == "image":
             # AutoPipelineForText2Image knows no text-to-image class for it.
             said = f"{label}: diffusers has no text-to-image pipeline for it: {exc}"
-            failed = HostError("unsupported-pipeline", said)
+            failed = Refused("unsupported-pipeline", said)
         else:
             traceback.print_exc()
-            failed = HostError("failed", f"{label}: the load raised ValueError: {exc}")
+            failed = Refused("failed", f"{label}: the load raised ValueError: {exc}")
     except Exception as exc:  # noqa: BLE001 - said, once the memory is given back
         traceback.print_exc()
-        failed = HostError("failed", f"{label}: the load raised {type(exc).__name__}: {exc}")
+        failed = Refused("failed", f"{label}: the load raised {type(exc).__name__}: {exc}")
     if failed is not None:
         # Here, once the handler has ended: the error's traceback held the
         # load's frames, and the tensors in them, which the process then
@@ -2815,7 +2826,7 @@ def generate(model: DiffusersModel, request: dict[str, Any], job: Any) -> None:
         if negative is not None:
             job.note(negative)
         return
-    except (Cancelled, HostError):
+    except job.Cancelled:
         raise
     # The pipeline's own errors are said by `_called`. Any other of a
     # generation, of memory or not, is beside it (the writing of an output), and
@@ -2824,8 +2835,10 @@ def generate(model: DiffusersModel, request: dict[str, Any], job: Any) -> None:
         traceback.print_exc()
         failed = job.error("out-of-memory", "generating with", cause=exc)
     except Exception as exc:  # noqa: BLE001 - said, with its type
+        if _says_no(exc):
+            raise
         traceback.print_exc()
-        failed = HostError("failed", _error_words(exc))
+        failed = Refused("failed", _error_words(exc))
     raise failed
 
 
@@ -2837,7 +2850,7 @@ def _pictures(model: DiffusersModel, request: dict[str, Any], job: Any) -> str |
     options, outputs = request["options"], request["outputs"]
     form = _FORMS.get(frozenset(request["inputs"]))
     if form is None:
-        raise HostError(
+        raise Refused(
             "bad-options",
             "the diffusers engine takes a reference image, or a reference and a mask, as its "
             f"image inputs, not {', '.join(sorted(request['inputs']))}",
@@ -2858,7 +2871,7 @@ def _pictures(model: DiffusersModel, request: dict[str, Any], job: Any) -> str |
         weight = lora.setdefault("weight", 1.0)
         if isinstance(weight, bool) or not isinstance(weight, (int, float)):
             said = f"LoRA '{lora['name']}': a weight is a number, not {weight!r}"
-            raise HostError("bad-options", said)
+            raise Refused("bad-options", said)
     _refuse_a_file_named_twice(loras, [lora["file"] for lora in loras])
     adapters = _attached(model, pipe, loras, request["name"], job)
     with _its_scheduler(pipe, scheduler), _its_loras(pipe, adapters, loras, job):
@@ -2866,7 +2879,7 @@ def _pictures(model: DiffusersModel, request: dict[str, Any], job: Any) -> str |
     pictures = list(getattr(result, "images", None) or [])
     if len(pictures) != len(outputs):
         said = f"{name} made {len(pictures)} images for {len(outputs)} outputs"
-        raise HostError("failed", said)
+        raise Refused("failed", said)
     for output, image in zip(outputs, pictures):
         _check_not_blank(image, output, options, model, name, request["name"])
     steps = _steps_of(pipe, call) or None
@@ -2890,7 +2903,7 @@ def _videos(model: DiffusersModel, request: dict[str, Any], job: Any) -> str | N
     form, made of the same modules where its configs allow it."""
     torch, options, outputs = sys.modules["torch"], request["options"], request["outputs"]
     if set(request["inputs"]) - {"reference"}:
-        raise HostError(
+        raise Refused(
             "bad-options",
             "the diffusers engine takes one image input for a video, its reference (the first "
             f"frame of an image-to-video model), not {', '.join(sorted(request['inputs']))}",
@@ -2901,14 +2914,14 @@ def _videos(model: DiffusersModel, request: dict[str, Any], job: Any) -> str | N
     name, image = type(pipe).__name__, _call_parameters(pipe).get("image")
     must = image is not None and image.default is python_inspect.Parameter.empty
     if must and not request["inputs"]:
-        raise HostError(
+        raise Refused(
             "bad-options",
             f"{name} makes a video from an image: give the agent an image input, the video's "
             "first frame",
         )
     _takes_only(options, _VIDEO_OPTIONS, "a video")
     if any(output["ext"] == ".mp4" for output in outputs):
-        _check_mp4_writer(job._host)
+        _check_mp4_writer(job)
     utils, pil = importlib.import_module("diffusers.utils"), importlib.import_module("PIL.Image")
     images = _images(request)
     calls = [
@@ -2921,7 +2934,7 @@ def _videos(model: DiffusersModel, request: dict[str, Any], job: Any) -> str | N
     if wanted and not tiles:
         if "vae_tiling" in options:
             said = f"{name} has no VAE that tiles: remove options['vae_tiling']"
-            raise HostError("bad-options", said)
+            raise Refused("bad-options", said)
         job.note(f"vae_tiling: {name} has no VAE that tiles; it was not tiled")
     # The VAE's tiling is this generation's: the load's is back after it.
     held = bool(getattr(vae, "use_tiling", False)) if tiles else False
@@ -2931,14 +2944,14 @@ def _videos(model: DiffusersModel, request: dict[str, Any], job: Any) -> str | N
             _set_tiling(vae, tiles, wanted, name)
             for index, (output, (call, fps, origin)) in enumerate(zip(outputs, calls)):
                 if job.cancelled():
-                    raise Cancelled()
+                    raise job.Cancelled()
                 began = time.monotonic()
                 result = _called(pipe, call, torch, job, index, len(outputs))
                 frames = list((getattr(result, "frames", None) or [[]])[0])
                 sound = sound or getattr(result, "audio", None) is not None
                 del result
                 if not frames:
-                    raise HostError("failed", f"{name} made no frame for output {output['port']!r}")
+                    raise Refused("failed", f"{name} made no frame for output {output['port']!r}")
                 _check_not_blank_video(frames, output, model, name, request["name"])
                 made.add(len(frames))
                 facts = _write_video(utils, pil, frames, output, fps)
@@ -2972,11 +2985,11 @@ def _sounds(model: DiffusersModel, request: dict[str, Any], job: Any) -> str | N
     with _its_scheduler(pipe, _shifted(pipe, options)):
         for index, (output, call) in enumerate(zip(outputs, calls)):
             if job.cancelled():
-                raise Cancelled()
+                raise job.Cancelled()
             began = time.monotonic()
             audios = getattr(_called(pipe, call, torch, job, index, len(outputs)), "audios", None)
             if audios is None or len(audios) < 1:
-                raise HostError("failed", f"{name} made no sound for output {output['port']!r}")
+                raise Refused("failed", f"{name} made no sound for output {output['port']!r}")
             job.record(steps=_steps_of(pipe, call) or None)
             job.write_sound(output, audios[0], rate)
             del audios
@@ -2989,7 +3002,7 @@ def _takes_only(options: dict[str, Any], takes: tuple[str, ...], what: str) -> N
     ``engine.toml`` lists."""
     unknown = sorted(set(options) - set(takes))
     if unknown:
-        raise HostError(
+        raise Refused(
             "bad-options",
             f"the diffusers engine takes no option {', '.join(unknown)} for {what}; it takes "
             f"{', '.join(takes)}",
@@ -3060,22 +3073,24 @@ def _called(
         call["callback_steps"] = 1
     try:
         return pipe(**call)
-    except (Cancelled, HostError):
+    except job.Cancelled:
         raise
     except _oom_types(torch) as exc:  # nor is the pipeline called again after it
         failed = job.error("out-of-memory", "generating with", untrusted=True, cause=exc)
     except ValueError as exc:
         if stepped:
-            failed = HostError("failed", f"{name} raised ValueError: {exc}", untrusted=True)
+            failed = Refused("failed", f"{name} raised ValueError: {exc}", untrusted=True)
         else:
             # Before its first step, a pipeline refuses the options it cannot
             # run, and nothing of the model has changed: it stays loaded. Were
             # it in a bad state all the same, its next call would fail with
             # another error, which releases it.
-            failed = HostError("bad-options", f"{name} refused the options: {exc}")
+            failed = Refused("bad-options", f"{name} refused the options: {exc}")
     except Exception as exc:  # noqa: BLE001 - the pipeline is not called again
+        if _says_no(exc):
+            raise
         traceback.print_exc()
-        failed = HostError("failed", f"{name} raised {type(exc).__name__}: {exc}", untrusted=True)
+        failed = Refused("failed", f"{name} raised {type(exc).__name__}: {exc}", untrusted=True)
     # Once the handler has ended: the error's traceback held the call's
     # frames, and the tensors in them.
     raise failed
@@ -3117,22 +3132,22 @@ def _load_lora(
     path, name, label = lora["file"], lora["name"], _lora_label(lora)
     host, of = job.host["name"], type(pipe).__name__
     if not callable(getattr(pipe, "load_lora_weights", None)):
-        raise HostError(
+        raise Refused(
             "unsupported-pipeline",
             f"{of} takes no LoRA: diffusers has no LoRA loader for it; remove options['loras']",
             lora=name,
         )
     if importlib.util.find_spec("peft") is None:
-        lacks = InParts(
+        lacks = Said(
             ("", f"host '{host}' ({sys.executable}): "),
             ("reason", "diffusers loads a LoRA through peft, which is not installed for this "
              "interpreter"),
             ("", ": "),
             ("fix", "install peft (wfpy is tested with peft 0.22) in it, or remove "
              "options['loras']"),
-            case="lora", packages=["peft"], python=_this_python(), command=_pip(["peft"]),
+            case="lora", packages=["peft"],
         )  # fmt: skip
-        raise HostError("engine-missing", lacks)
+        raise Refused("engine-missing", lacks)
     mb = _tensor_bytes(path, _DTYPE_BYTES.get(model.dtype, 4)) // _MIB
     if model.offload == "none":
         # Inside the model's own generation: an idle model may be released for
@@ -3168,14 +3183,14 @@ def _load_lora(
         else:
             why = f"diffusers refused it with {type(exc).__name__}: {_refusal(exc)}"
         said_so = f"{misfit}: {why.rstrip('.')}. The LoRA is {label}"
-        failed = HostError("lora-mismatch", said_so, lora=name)
+        failed = Refused("lora-mismatch", said_so, lora=name)
     if failed is None and _holds(pipe, adapter):
         # Every layer the file has weights for must have taken them: diffusers
         # loads the layers whose names the model has, and only warns of the
         # others (a LoRA of another model of the family).
         layers, placed = _lora_layers(path), _layers_holding(pipe, adapter)
         if placed < layers or said.unplaced or said.unfilled:
-            failed = HostError(
+            failed = Refused(
                 "lora-mismatch",
                 f"{misfit} whole: {_placed(placed, layers, said)}, so it would act in part; it "
                 f"is a LoRA of another model. The LoRA is {label}",
@@ -3183,7 +3198,7 @@ def _load_lora(
             )
     elif failed is None:
         keys = f" (diffusers found no key of its {' or '.join(said.parts)})" if said.parts else ""
-        failed = HostError(
+        failed = Refused(
             "lora-mismatch",
             f"{misfit}: no layer of the model takes a weight of it{keys}, so it is a LoRA of "
             f"another kind of model. The LoRA is {label}",
@@ -3221,31 +3236,37 @@ def look(request: dict[str, Any], job: Any) -> dict[str, Any]:
     asked = _in_a_loads_words(request)
     if request["remote"]:
         return _look_on_the_hub(asked, request, job)
-    cache = hub_cache_of(os.environ)
+    cache, host = hub_cache_of(os.environ), job.host["name"]
+    named_by = {
+        "called": _known_as(asked),
+        "where": f"the Hugging Face cache of host '{host}' ({cache})",
+    }
     if request["what"] == "lora":
         try:
             file, lacks = _lora_file(asked)
-        except HostError:
+        except Refused:
             raise
         except Exception as exc:  # noqa: BLE001 - said: a folder that may not be read
             traceback.print_exc()
             # A loaded model has no part in it, and is used on.
-            raise job._engine._fault(_error_words(exc), exc, untrusted=False) from None
+            raise Refused("failed", _error_words(exc)) from None
         if file is None:
             repo = _repo_folder(cache, asked["model"])
             if not lacks and not os.path.isdir(repo):
                 lacks = f"the cache has no folder of it ({repo})"
-            return _not_here(cache, asked, lacks or NOT_IN_CACHE)
+            return {**_not_here(cache, asked, lacks or NOT_IN_CACHE), **named_by}
         return {"file": file, "files": [file, *_ref_file(cache, asked)]}
-    engine, host, label = job._engine, job._host, _model_label(asked)
+    if request["loading"]:
+        device_and_offload(request, job)  # before a byte is fetched for it
+    label = _model_label(asked)
     named = str(asked["name"])  # a refusal is of a table, which a person knows by its name
     folder = request["folder"]
 
     def library() -> Any:
         """diffusers, where it can make the classes of this model."""
-        engine._modules(host)
-        _import_classes(engine._diffusers, asked, str(index.get("_class_name")), label, host.name)
-        return engine._diffusers
+        _, diffusers = _libraries(job)
+        _import_classes(diffusers, asked, str(index.get("_class_name")), label, host)
+        return diffusers
 
     if folder is None:
         repo = _repo_folder(cache, asked["model"])
@@ -3255,33 +3276,60 @@ def look(request: dict[str, Any], job: Any) -> dict[str, Any]:
         elif _read_ref(repo, str(asked["revision"] or "main")):
             why = _index_only(repo)  # else the library says which revision it holds
         if why is None:
-            engine._modules(host)
-            folder, why = engine._cached(asked)
+            _libraries(job)
+            folder, why = _cached(asked)
         if folder is None:
-            return _not_here(cache, asked, why)
+            return {**_not_here(cache, asked, why), **named_by}
         index = _model_index(folder, label)
         _check_folder(folder, index, label, library())
     else:
         index = _model_index(folder, label)
-    _check_tokenizers(host, folder, index, label)
+    _check_tokenizers(job, folder, index, label)
 
     def configs() -> tuple[Any, list[Any], Any]:
         return _folder_configs(folder, index)
 
+    here = [folder] if not os.path.isabs(asked["model"]) else []
+    files = _rests_on(folder, asked, index) + (_ref_file(cache, asked) if here else [])
+    if request["loading"]:
+        # What it refuses of the agents `weights_mb` says next, in a load's words.
+        return {"folder": folder, "files": files}
     refused = None
-    if engine._diffusers is None:
+    if not _LIBRARIES:
         # What the library said of the asks that were answered of this folder
         # holds: it is asked only of a task that is new.
         runs = [_task_of(request["kind"], ask["inputs"]) for ask in request.get("answered") or []]
-        refused = refused_before_load(None, asked, index, configs, named, host.name, runs or None)
+        refused = refused_before_load(None, asked, index, configs, named, host, runs or None)
     if refused is None:
-        refused = refused_before_load(library(), asked, index, configs, named, host.name)
-    here = [folder] if not os.path.isabs(asked["model"]) else []
+        refused = refused_before_load(library(), asked, index, configs, named, host)
     return {
         "folder": folder,
-        "files": _rests_on(folder, asked, index) + (_ref_file(cache, asked) if here else []),
+        "files": files,
         "refusals": _refusals_said(refused or Refusals(), request),
     }
+
+
+def _known_as(asked: dict[str, Any]) -> str:
+    """How a person knows a model or a LoRA of the hub: its repository, with
+    its revision, and a LoRA's file."""
+    return _lora_label(asked) if asked.get("kind") == "lora" else _model_label(asked)
+
+
+def _refuse_no_network(asked: dict[str, Any], job: Any) -> None:
+    """Before the hub's library is asked for a file that it may not fetch."""
+    offline = os.environ.get("HF_HUB_OFFLINE", "").strip()
+    if offline.lower() not in ("1", "on", "yes", "true"):  # as the library reads it
+        return
+    lora = asked.get("kind") == "lora"
+    of = "LoRA" if lora else "model"
+    raise Refused(
+        "download-failed",
+        f"HF_HUB_OFFLINE={os.environ['HF_HUB_OFFLINE']} in the environment of host "
+        f"'{job.host['name']}' forbids the download of the {of} {_known_as(asked)}: remove it from "
+        f"the host's environment, or copy the {of}'s folder of the Hugging Face cache from a "
+        "machine that has it",
+        lora=_lora_name(asked) if lora else None,
+    )
 
 
 def fetch(request: dict[str, Any], job: Any) -> str:
@@ -3289,6 +3337,7 @@ def fetch(request: dict[str, Any], job: Any) -> str:
     library. What a stop keeps is wfpy's partial files (`_continued`), which
     the next download goes on from."""
     asked = _in_a_loads_words(request)
+    _refuse_no_network(asked, job)
     job.partials(_repo_folder(hub_cache_of(os.environ), asked["model"]), remove=HUB_PARTIALS)
 
     def keeps(partial: str) -> None:
@@ -3296,7 +3345,7 @@ def fetch(request: dict[str, Any], job: Any) -> str:
         # downloads, another LoRA's or the model's.
         job.partials(os.path.dirname(partial), keep=os.path.basename(partial))
 
-    path: str = _hub_download(asked, job._fetching.send, keeps)["path"]
+    path: str = _hub_download(asked, job.progress, keeps)["path"]
     return path
 
 
@@ -3304,10 +3353,9 @@ def discard(request: dict[str, Any], job: Any) -> dict[str, int]:
     """Remove what the downloads of a model or a LoRA that did not finish kept
     (their partial files, their notes), of every revision, for a download
     nobody will go on with; refused while one of its files is being fetched."""
-    label = job._engine._called(request, request["what"])["label"]
-    if request["what"] == "lora":
-        label = f"LoRA {label}"
-    kept = _drop_kept(hub_cache_of(os.environ), _in_a_loads_words(request), label) or {}
+    asked = _in_a_loads_words(request)
+    label = f"LoRA {_known_as(asked)}" if request["what"] == "lora" else _known_as(asked)
+    kept = _drop_kept(hub_cache_of(os.environ), asked, label) or {}
     return {"files": kept.get("partialsKept", 0), "bytes": kept.get("bytesKept", 0)}
 
 
@@ -3316,7 +3364,7 @@ def _drop_kept(cache: str, asked: dict[str, Any], label: str) -> dict[str, Any] 
     removed: of this model, or of this LoRA, alone."""
     busy = _partials_in_flight(cache, asked)
     if busy:
-        raise HostError(
+        raise Refused(
             "in-flight",
             f"{label}: a download of it is in flight ({busy[0]} is being fetched): "
             "nothing removed. Stop that pull, or let it finish, then discard",
@@ -3326,7 +3374,7 @@ def _drop_kept(cache: str, asked: dict[str, Any], label: str) -> dict[str, Any] 
     kept = _unfinished(cache, asked, any_revision=True)
     busy = _drop_pull_note(cache, asked, any_revision=True)
     if busy:
-        raise HostError(
+        raise Refused(
             "in-flight",
             f"{label}: a download of it began while it was discarded ({busy[0]} is "
             "being fetched): that file and its note left. Stop that pull, or let it "
@@ -3337,7 +3385,7 @@ def _drop_kept(cache: str, asked: dict[str, Any], label: str) -> dict[str, Any] 
 
 def search(request: dict[str, Any], job: Any) -> dict[str, Any]:
     """The hub's diffusers models for the words and the task."""
-    return _hub_search(job._engine, request, job._host)
+    return _hub_search(request, job)
 
 
 def inspect(request: dict[str, Any], job: Any) -> dict[str, Any]:
@@ -3350,7 +3398,7 @@ def inspect(request: dict[str, Any], job: Any) -> dict[str, Any]:
     if request["prefer_variant"]:
         # The variant is a wish: it is taken where the repository has it.
         asked.update(preferVariant=asked["variant"], variant=None)
-    return _hub_inspect(job._engine, asked, job._host)
+    return _hub_inspect(asked, job)
 
 
 def _task_of(kind: str, inputs: Any) -> str:
@@ -3449,22 +3497,22 @@ def _look_on_the_hub(asked: dict[str, Any], request: dict[str, Any], job: Any) -
     folder in the cache everything goes through a cache of its own: the look of
     diffusers writes ``model_index.json``, which would leave a folder of the
     model that reads as a copy that lacks its weights."""
-    engine, host, label = job._engine, job._host, _model_label(asked)
+    _refuse_no_network(asked, job)
     if not os.path.isdir(_repo_folder(hub_cache_of(os.environ), asked["model"])):
         os.environ["HF_HUB_CACHE"] = job.scratch()
     sizes_alone = request["what"] == "lora" or not request["kind"]
-    judge = None if sizes_alone else _hub_refusals(asked, host, label)
+    judge = None if sizes_alone else _hub_refusals(asked, job, _model_label(asked))
     # Before diffusers is imported, whose download it has stop at the plan.
     planned = None
     if request["sizes"]:
-        planned = _hub_download({**asked, "dryRun": True}, lambda line: None).get("planned")
+        planned = _hub_download({**asked, "dryRun": True}, lambda **far: None).get("planned")
     said: dict[str, Any] = {"why": "it is not in the cache"}
-    if planned and planned.get("filesTotal") is not None:
-        size = None if planned.get("sizesUnknown") else planned.get("bytesTotal")
-        said["to_fetch"] = {"files": planned["filesTotal"], "bytes": size}
+    if planned:
+        size = None if planned["sizes_unknown"] else planned["bytes_total"]
+        said["to_fetch"] = {"files": planned["files"], "bytes": size}
     if judge is not None:
-        engine._modules(host)
-        said["refusals"] = _refusals_said(judge(engine._diffusers), request)
+        _, diffusers = _libraries(job)
+        said["refusals"] = _refusals_said(judge(diffusers), request)
     return said
 
 
@@ -3670,7 +3718,7 @@ def _image_form_of(diffusers: Any, pipe: Any, label: str) -> Any:
     try:
         made = _made_of_its_modules(getattr(diffusers, form), pipe)
     except (TypeError, ValueError) as exc:
-        raise HostError(
+        raise Refused(
             "unsupported-pipeline", f"{label}: diffusers makes no {form} from {name}: {exc}"
         ) from None
     return made
@@ -3724,7 +3772,23 @@ def _made_of_its_modules(cls: Any, pipe: Any) -> Any:
 _MP4_NEEDS = (("imageio", "imageio"), ("imageio_ffmpeg", "imageio-ffmpeg"))
 
 
-def _check_mp4_writer(host: Host) -> None:
+def _no_ffmpeg(cannot: str, instead: str, why: str) -> Said:
+    """A video that is not written for want of an ffmpeg, though the package
+    that brings one is installed: to install the package again would not mend
+    it, and no command is given."""
+    return Said(
+        ("reason", f"{cannot}: the package imageio-ffmpeg is installed there, and gives no "
+         "ffmpeg."),
+        ("", " "),
+        ("fix", "Install ffmpeg on that machine, or name one with IMAGEIO_FFMPEG_EXE in the "
+         f"host's env, or {instead}."),
+        ("", " Detail: "),
+        ("detail", why),
+        case="no-ffmpeg",
+    )  # fmt: skip
+
+
+def _check_mp4_writer(job: Any) -> None:
     """Refuse (``engine-missing``), before any step, an .mp4 output on an
     interpreter that cannot write one: ``export_to_video`` falls back to
     OpenCV without imageio, and raises after the generation with imageio
@@ -3737,21 +3801,21 @@ def _check_mp4_writer(host: Host) -> None:
             return
         except Exception as exc:  # noqa: BLE001 - said as the detail
             why = f"{type(exc).__name__}: {_first_line(exc)}"
-        cannot = f"model host '{host.name}' cannot write an .mp4 file"
+        cannot = f"model host '{job.host['name']}' cannot write an .mp4 file"
         instead = "give the output port the extension .gif"
-        raise HostError("engine-missing", _no_ffmpeg(cannot, instead, why))
+        raise Refused("engine-missing", _no_ffmpeg(cannot, instead, why))
     are = "is" if len(missing) == 1 else "are"
-    said = InParts(
-        ("", f"host '{host.name}' ({sys.executable}): "),
+    said = Said(
+        ("", f"host '{job.host['name']}' ({sys.executable}): "),
         ("reason", "this host cannot write the video: an .mp4 file is written through imageio's "
          f"ffmpeg, and it needs {' and '.join(missing)}, which {are} not installed for this "
          "interpreter"),
         ("", ": "),
         ("fix", "install wfpy[video] in it (or imageio imageio-ffmpeg, where wfpy is not "
          "installed), or give the output port the extension .gif"),
-        case="video-writer", packages=missing, python=_this_python(), command=_pip(missing),
+        case="video-writer", packages=missing,
     )  # fmt: skip
-    raise HostError("engine-missing", said)
+    raise Refused("engine-missing", said)
 
 
 #: The components a video pipeline's index names that make sound with its
@@ -3866,7 +3930,7 @@ def _refuse_a_file_named_twice(loras: list[dict[str, Any]], files: list[str]) ->
             first = seen[real]
             one, two = loras[first], loras[index]
             same = path if files[first] == path else f"{files[first]} and {path}"
-            raise HostError(
+            raise Refused(
                 "bad-options",
                 f"options['loras'] names one LoRA file twice: '{_lora_name(one)}' "
                 f"({_lora_label(one)}) and '{_lora_name(two)}' ({_lora_label(two)}) are both "
@@ -3909,7 +3973,7 @@ def _turn_on(pipe: Any, adapters: list[str], loras: list[dict[str, Any]], job: A
     except Exception as exc:  # noqa: BLE001 - the pipeline is not called again
         traceback.print_exc()
         _turn_off(pipe)
-        raise HostError(
+        raise Refused(
             "failed",
             f"{type(pipe).__name__} could not turn its LoRAs on: {type(exc).__name__}: {exc}",
             untrusted=True,
@@ -3923,7 +3987,7 @@ def _turn_off(pipe: Any) -> None:
         pipe.disable_lora()
     except Exception as exc:  # noqa: BLE001 - a pipeline left with a LoRA on is not trusted
         traceback.print_exc()
-        raise HostError(
+        raise Refused(
             "failed",
             f"{type(pipe).__name__} could not turn its LoRAs off: {type(exc).__name__}: {exc}",
             untrusted=True,
@@ -4045,7 +4109,7 @@ def _check_not_blank(
     value = ", ".join(str(low) for low, _ in bands)
     given = [f"options['{key}']" for key in ("sampler", "extra") if options.get(key)]
     suits = " or ".join(given) if given else "an option of the agent"
-    raise HostError(
+    raise Refused(
         "blank-output",
         f"{pipeline} made an image of one colour for output {output.get('port')!r} (every pixel "
         f"{value}), and it was not delivered. Either the model's numbers were not finite at "
@@ -4085,7 +4149,7 @@ def _set_tiling(vae: Any, tiles: bool, on: bool, name: str) -> None:
         else:
             vae.disable_tiling()
     except Exception as exc:  # noqa: BLE001 - said, with its type
-        raise HostError(
+        raise Refused(
             "failed",
             f"{name}'s VAE ({type(vae).__name__}) refused to turn its tiling "
             f"{'on' if on else 'off'}: {type(exc).__name__}: {exc}",
@@ -4107,7 +4171,7 @@ def _check_not_blank_video(
     extrema = frames[0].getextrema()
     bands = extrema if isinstance(extrema[0], tuple) else (extrema,)
     value = ", ".join(str(low) for low, _ in bands)
-    raise HostError(
+    raise Refused(
         "blank-output",
         f"{name} made a video whose {len(frames)} frames are each of one colour for output "
         f"{output.get('port')!r} (the first every pixel {value}), and it was not delivered: the "
@@ -4131,20 +4195,20 @@ def _sampler(diffusers: Any, pipe: Any, options: dict[str, Any]) -> Any:
     name = type(pipe).__name__
     entry = SAMPLERS.get(str(chosen))
     if entry is None:
-        raise HostError(
+        raise Refused(
             "bad-options", f"no sampler {chosen!r}; the samplers are {', '.join(SAMPLERS)}"
         )
     own = getattr(pipe, "scheduler", None)
     compatibles = getattr(own, "compatibles", None)
     if own is None or compatibles is None:
-        raise HostError(
+        raise Refused(
             "bad-options",
             f"{name} has no scheduler that lists the schedulers it can be replaced by, so it "
             "takes no sampler: remove options['sampler']",
         )
     flow = _flow_matching(own)
     if flow:
-        raise HostError(
+        raise Refused(
             "bad-options",
             f"{name} runs a flow-matching model ({type(own).__name__} with {flow}), and a "
             f"flow-matching model takes no sampler of wfpy's table, {chosen!r} included: it "
@@ -4160,7 +4224,7 @@ def _sampler(diffusers: Any, pipe: Any, options: dict[str, Any]) -> Any:
         listed.add("LCMScheduler")
     if entry[0] not in listed:
         taken = [key for key, (cls, _) in SAMPLERS.items() if cls in listed]
-        raise HostError(
+        raise Refused(
             "bad-options",
             f"{name} runs {type(own).__name__}, and sampler {chosen!r} ({entry[0]}) is not "
             f"among the schedulers it can be replaced by; the samplers this model takes are "
@@ -4260,7 +4324,7 @@ def _shifted(pipe: Any, options: dict[str, Any]) -> Any:
     value = options["shift"]
     name = type(pipe).__name__
     if isinstance(value, bool) or not isinstance(value, (int, float)) or not value > 0:
-        raise HostError("bad-options", f"shift must be a number more than 0, not {value!r}")
+        raise Refused("bad-options", f"shift must be a number more than 0, not {value!r}")
     own: Any = getattr(pipe, "scheduler", None)
     cls = type(own).__name__
     why = (
@@ -4269,7 +4333,7 @@ def _shifted(pipe: Any, options: dict[str, Any]) -> Any:
         else "it has no scheduler"
     )
     if why is not None:
-        raise HostError(
+        raise Refused(
             "bad-options",
             f"this model cannot take options['shift']: its noise schedule has no shift to set. "
             f"Remove options['shift'] from the agent. Detail: {name} takes no shift: {why}.",
@@ -4403,12 +4467,12 @@ def _lora_fact(lora: dict[str, Any]) -> dict[str, Any]:
 
 def _hub_download(
     request: dict[str, Any],
-    send: Callable[[dict[str, Any]], None],
+    tell: Callable[..., None],
     keeps: Callable[[str], None] = lambda partial: None,
 ) -> dict[str, Any]:
     """In the download process: a model's or a LoRA's files from the Hugging
     Face hub into its cache, and their ``path``; with ``dryRun`` what it would
-    fetch (``planned``), and nothing fetched. How far it is goes to ``send``,
+    fetch (``planned``), and nothing fetched. How far it is goes to ``tell``,
     and each partial file a stop leaves for the next download to ``keeps``."""
     tally: _Tally | None = None
     try:
@@ -4423,7 +4487,7 @@ def _hub_download(
         # The hub first, and its snapshot download made one that says what
         # it will fetch, before diffusers binds it by name at its import.
         hub = importlib.import_module("huggingface_hub")
-        tally = _Tally(request, send, keeps)
+        tally = _Tally(request, tell, keeps)
         setattr(hub, "snapshot_download", tally.planned(hub.snapshot_download))  # noqa: B010
         _install_continuation(tally)
         diffusers = importlib.import_module("diffusers")
@@ -4456,15 +4520,11 @@ def _hub_download(
         return {"path": "", "planned": tally.state() if tally else None}
     except BaseException as exc:  # noqa: BLE001 - said to the host, whatever it is
         traceback.print_exc()
-        raise HostError(*_download_failure(exc, request)) from None
+        raise Refused(*_download_failure(exc, request)) from None
     finally:
-        try:
-            # The last state: the host's figures at the end are the download's
-            # whole.
-            if tally is not None:
-                tally.stop()
-        except (OSError, ValueError):
-            pass  # the host is gone: no one reads them
+        # The last state: the host's figures at the end are the download's whole.
+        if tally is not None:
+            tally.stop()
 
 
 def _blob_bytes(folder: str) -> int:
@@ -4493,8 +4553,8 @@ class _PlannedOnly(BaseException):
 
 
 class _Tally:
-    """What a download process will fetch and has written, said to its host
-    as a ``progress`` line every ``DOWNLOAD_SAMPLE_S`` once known.
+    """What a download will fetch and has written, told to ``job.progress``
+    every ``DOWNLOAD_SAMPLE_S`` once known.
 
     What it will fetch is the hub's own answer, asked before the download by
     the same call with ``dry_run=True`` (huggingface_hub 1.x and 2.x): each
@@ -4508,11 +4568,11 @@ class _Tally:
     def __init__(
         self,
         request: dict[str, Any],
-        send: Callable[[dict[str, Any]], None],
+        tell: Callable[..., None],
         keeps: Callable[[str], None] = lambda partial: None,
     ) -> None:
         self.request = request
-        self.send, self.keeps = send, keeps
+        self.tell, self.keeps = tell, keeps
         self.lock = threading.Lock()
         self.files: dict[str, dict[str, Any]] = {}
         self.bars: list[Any] = []
@@ -4522,7 +4582,6 @@ class _Tally:
         self.started_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
         self._stopped = threading.Event()
         self._last: dict[str, Any] | None = None
-        self._last_checks: dict[str, Any] | None = None
         #: The bytes of the model's files in the cache as the download began.
         self.before = 0
         #: This download's partial files, by file name (`partial`): what
@@ -4542,15 +4601,9 @@ class _Tally:
         self.kept: dict[str, int] = {}
         #: The kept bytes the bars were given as their start (``initial``).
         self.resumed = 0
-        self.restarted: list[dict[str, str]] = []
         #: A dry look (``wfpy models needed --sizes``): the plan, and no
         #: byte fetched nor note written after it.
         self.dry = bool(request.get("dryRun"))
-        #: The bytes of continued files held to their hash so far (`_matches`),
-        #: all files together, and the file being held now: a long check
-        #: at the end of a large file is said, and is progress.
-        self.checked = 0
-        self.checking: dict[str, Any] | None = None
 
     def planned(self, download: Callable[..., Any]) -> Callable[..., Any]:
         """``download`` (the hub's ``snapshot_download`` or
@@ -4681,8 +4734,7 @@ class _Tally:
 
     def from_its_start(self, name: str, had: int, why: str) -> None:
         """A file whose kept bytes were given up (``had`` of them, which the
-        bars were given as their start: the server sent the whole file),
-        said in ``restarted``."""
+        bars were given as their start: the server sent the whole file)."""
         with self.lock:
             self.kept[name] = 0
             self.resumed -= had
@@ -4694,8 +4746,7 @@ class _Tally:
         self.note(again=True)
 
     def say_restarted(self, name: str, why: str) -> None:
-        with self.lock:
-            self.restarted.append({"name": name, "why": why})
+        self.tell(restarted=(name, why))
 
     def stop(self) -> None:
         self._stopped.set()
@@ -4708,31 +4759,17 @@ class _Tally:
     def _say(self) -> None:
         state = self.state()
         if state is None:
-            # A hub that gives no plan: the bytes written are those on disk,
-            # and the hash check of a continued file is said all the same,
-            # since no byte arrives during it and the client counts it as
-            # progress (`bytesChecked`).
-            if not self.cache or self.dry:
-                return
-            written = max(0, _blob_bytes(self._blobs()) - self.before)
-            checks = {"written": written, **(self.checks() or {})}
-            if checks != self._last_checks:
-                self._last_checks = checks
-                try:
-                    self.send({"check": checks})
-                except (OSError, ValueError):
-                    pass
+            # A hub that gives no plan: the bytes written are those on disk.
+            if self.cache and not self.dry:
+                self.tell(bytes_done=max(0, _blob_bytes(self._blobs()) - self.before))
             return
-        if state == self._last:
-            return
-        self._last = state
-        self.note()
-        try:
-            self.send({"progress": state})
-        except (OSError, ValueError):
-            pass
+        if state != self._last:
+            self._last = state
+            self.note()
+            self.tell(**state)
 
     def state(self) -> dict[str, Any] | None:
+        """How far it is, in the words of ``job.progress``."""
         with self.lock:
             if not self.files:
                 return None
@@ -4740,60 +4777,38 @@ class _Tally:
             written = sum(bar.n for bar in self.bars if bar.counts == "written") - self.resumed
             received = sum(bar.n for bar in self.bars if bar.counts == "received")
             kept = {name: n for name, n in self.kept.items() if n}
-            restarted = list(self.restarted)
             in_flight = [entry["path"] for entry in self.partials.values()]
-            checked = self.checked
-            checking = dict(self.checking) if self.checking else None
         left = [f for f in files if not f["cached"] and not os.path.lexists(f["path"])]
         largest = max(left, key=lambda f: f["bytes"] or -1, default=None)
+        here = sum(f["bytes"] or 0 for f in files if f["cached"])
         return {
-            "filesTotal": len(files),
-            "filesCached": sum(1 for f in files if f["cached"]),
-            "filesDone": len(files) - len(left),
-            "bytesTotal": sum(f["bytes"] or 0 for f in files),
-            "sizesUnknown": sum(1 for f in files if f["bytes"] is None),
-            "bytesCached": sum(f["bytes"] or 0 for f in files if f["cached"]),
-            "written": int(written),
-            "received": int(received),
-            "bytesKept": sum(kept.values()),
-            "partialsKept": len(kept),
-            "inFlight": sum(_size_of(path) or 0 for path in in_flight),
-            "restarted": restarted,
-            "largestLeft": (
-                {"name": largest["name"], "bytes": largest["bytes"]} if largest else None
-            ),
-            "checked": checked,
-            "checking": checking,
+            "files": len(files),
+            "files_here": sum(1 for f in files if f["cached"]),
+            "files_done": len(files) - len(left),
+            "bytes_total": sum(f["bytes"] or 0 for f in files),
+            "sizes_unknown": sum(1 for f in files if f["bytes"] is None),
+            "bytes_here": here,
+            "files_kept": len(kept),
+            "bytes_kept": sum(kept.values()),
+            "bytes_done": here + sum(kept.values()) + max(0, int(written)),
+            "bytes_received": int(received),
+            "bytes_in_flight": sum(_size_of(path) or 0 for path in in_flight),
+            "largest_left": (largest["name"], largest["bytes"]) if largest else None,
         }
 
     def check(self, name: str, size: int) -> Callable[[int], None]:
         """A continued file ``name`` of ``size`` bytes being held to its hash:
-        the count `_matches` calls after each block it read."""
-        with self.lock:
-            self.checking = {"name": name, "bytes": size, "bytesChecked": 0}
+        the count `_matches` calls after each block it read. A long check at
+        the end of a large file is said, and is progress: no byte arrives
+        during it."""
+        done = 0
 
         def read(n: int) -> None:
-            with self.lock:
-                self.checked += n
-                if self.checking is not None:
-                    self.checking["bytesChecked"] += n
+            nonlocal done
+            done += n
+            self.tell(checking=(name, size, done))
 
         return read
-
-    def checked_all(self) -> None:
-        with self.lock:
-            self.checking = None
-
-    def checks(self) -> dict[str, Any] | None:
-        """The hash checks so far (``checked``, ``checking``), or None before
-        the first: what is said of them where the hub gave no plan."""
-        with self.lock:
-            if not self.checked and self.checking is None:
-                return None
-            return {
-                "checked": self.checked,
-                "checking": dict(self.checking) if self.checking else None,
-            }
 
     def note(self, again: bool = False) -> None:
         """Write the note of this download in the model's folder of the
@@ -4990,14 +5005,9 @@ def _continued(
                 break
             # The whole file is read for its hash, a long time for a large
             # one: said, so that a download stopped by no byte arriving is
-            # not stopped for it (`_progress_fields`' ``bytesChecked``).
-            try:
-                same = _matches(
-                    partial, expected_size, etag, tally.check(filename, _size_of(partial))
-                )
-            finally:
-                tally.checked_all()
-            if same:
+            # not stopped for it.
+            read = tally.check(filename, _size_of(partial) or 0)
+            if _matches(partial, expected_size, etag, read):
                 break
             if attempt == 2:
                 raise OSError(
@@ -5389,7 +5399,7 @@ def _drop_pull_note(cache: str, request: dict[str, Any], any_revision: bool = Fa
 # repository's file listing as the hub gives them. Nothing is written into
 # the person's cache here: a small file (``model_index.json``, the card) is
 # read through a cache of its own, removed after (`_hub_file`); what a pull
-# would fetch is the dry look of ``models needed --sizes`` (`_dry_look`), a
+# would fetch is the look of ``models needed --sizes`` (`_look_on_the_hub`), in a
 # download process that fetches no weight. The token is the library's to
 # find, as for a download: wfpy gives none.
 
@@ -5491,7 +5501,7 @@ def _gated(exc: BaseException | None) -> bool:
 
 def gated_said(
     model: str, token_env: Any, option: bool = False, request: dict[str, Any] | None = None
-) -> InParts:
+) -> Said:
     """What a person reads when the hub refused a gated model's files: the
     model first, then what to do, in the order it is done; with ``option``,
     the variable is named by ``--token-env`` (``inspect``, ``search``), else
@@ -5504,7 +5514,7 @@ def gated_said(
     kind = "loras" if lora else "models"
     table = f"[{kind}.{table_name}]" if table_name else f"the {'LoRA' if lora else 'model'}'s table"
     if token_env:
-        return InParts(
+        return Said(
             ("reason", f"The hub refused the token in {token_env} for the model {model}. The "
              "account that token belongs to has not accepted the model's licence, or the token "
              "cannot read it."),
@@ -5518,7 +5528,7 @@ def gated_said(
         if option
         else f'name that variable in {table}: token_env = "HF_TOKEN"'
     )
-    return InParts(
+    return Said(
         ("reason", f"The model {model} is gated: the hub gives its files only to an account that "
          "accepted its licence, and wfpy sent no token."),
         ("", " "),
@@ -5529,7 +5539,7 @@ def gated_said(
     )  # fmt: skip
 
 
-def _hub_token(request: dict[str, Any], host: Any, label: str) -> Any:
+def _hub_token(request: dict[str, Any], job: Any, label: str) -> Any:
     """The token ``inspect`` gives the hub, as a pull does: the value of the
     variable ``tokenEnv`` names (``--token-env``, a table's ``token_env``),
     else ``False``, none: a token in ``HF_TOKEN`` or the hub's token file is
@@ -5539,18 +5549,18 @@ def _hub_token(request: dict[str, Any], host: Any, label: str) -> Any:
         return False
     value = os.environ.get(str(token_env))
     if not value:
-        raise HostError(
+        raise Refused(
             "bad-options",
             f"{label}: --token-env names {token_env}, which is not set in the environment of "
-            f"host '{host.name}': set it there (the environment wfpy runs in, or the host's "
+            f"host '{job.host['name']}': set it there (the environment wfpy runs in, or the host's "
             f"env), or leave --token-env out",
         )
     return value
 
 
 def _hub_failure(
-    exc: BaseException, what: str, host: Any, request: dict[str, Any] | None = None
-) -> HostError:
+    exc: BaseException, what: str, job: Any, request: dict[str, Any] | None = None
+) -> Refused:
     """A question to the hub that failed, as an error the person reads in
     one line: ``hub-unreachable`` (offline, no network, a timeout),
     ``no-access`` (a gated repository whose files the hub refused, said
@@ -5564,25 +5574,25 @@ def _hub_failure(
         token_env = (request or {}).get("tokenEnv")
         # `search` and `inspect` ask: the variable is named by --token-env.
         said = gated_said(model, token_env, option=True)
-        return HostError("no-access", said.with_detail(first))
+        return Refused("no-access", said.with_detail(first))
     if "OfflineModeIsEnabled" in names:
-        return HostError(
+        return Refused(
             "hub-unreachable",
             f"{what}: the hub is not asked, since HF_HUB_OFFLINE is set for host "
-            f"'{host.name}': unset it to ask the hub",
+            f"'{job.host['name']}': unset it to ask the hub",
         )
     if "RevisionNotFoundError" in names:
-        return HostError("not-on-the-hub", f"{what}: the hub has no such revision ({first})")
+        return Refused("not-on-the-hub", f"{what}: the hub has no such revision ({first})")
     if "RepositoryNotFoundError" in names:
-        return HostError(
+        return Refused(
             "not-on-the-hub",
             f"{what}: the hub has no such repository, or none this machine may see ({first})",
         )
     if any(name in _UNREACHED for name in names) or (
         "LocalEntryNotFoundError" in names and exc.__cause__ is not None
     ):
-        return HostError("hub-unreachable", f"{what}: the hub could not be reached: {first}")
-    return HostError("failed", f"{what}: the hub answered {type(exc).__name__}: {first}")
+        return Refused("hub-unreachable", f"{what}: the hub could not be reached: {first}")
+    return Refused("failed", f"{what}: the hub answered {type(exc).__name__}: {first}")
 
 
 def _bounded(call: Callable[[], Any], seconds: float, bound: str, what: str) -> Any:
@@ -5603,7 +5613,7 @@ def _bounded(call: Callable[[], Any], seconds: float, bound: str, what: str) -> 
 
     threading.Thread(target=run, name=f"wfpy-hub-{bound}", daemon=True).start()
     if not ended.wait(seconds):
-        raise HostError(
+        raise Refused(
             "hub-unreachable", f"{what}: the hub did not answer within {bound} = {seconds:g} s"
         )
     if "error" in done:
@@ -5698,7 +5708,7 @@ def _form_verdict(
             if why is not None:
                 raise _reference_refusal(label, named.__name__, why, agent=False)
             called = getattr(diffusers, made_of)
-    except HostError as exc:
+    except Refused as exc:
         return {"verdict": "refused", "code": exc.code, "reason": exc.message}
     params = _call_parameters(called)
     taken = sorted(
@@ -5822,7 +5832,7 @@ def _hub_shift(
 
 
 def _hub_refusals(
-    request: dict[str, Any], host: Any, label: str
+    request: dict[str, Any], job: Any, label: str
 ) -> Callable[[Any], Refusals]:
     """`refused_before_load` of a model not in the cache, from its
     repository's ``model_index.json`` and configs on the hub, as ``inspect``
@@ -5834,7 +5844,7 @@ def _hub_refusals(
     model = str(request.get("model") or "")
     revision = str(request.get("revision") or "") or None
     try:
-        token = _hub_token(request, host, label)
+        token = _hub_token(request, job, label)
         info = _bounded(
             lambda: hub.HfApi().model_info(
                 model, revision=revision, files_metadata=True, token=token, timeout=INFO_S
@@ -5849,16 +5859,16 @@ def _hub_refusals(
             for s in getattr(info, "siblings", None) or []
         }
         index = _hub_index(hub, model, commit, token, label)
-    except HostError as exc:
+    except Refused as exc:
         why = f"the hub's files were not read: {exc.message}"
-        raise HostError(exc.code, why, parts=exc.parts) from None
+        raise Refused(exc.code, why, parts=exc.parts) from None
     except Exception as exc:  # noqa: BLE001 - not read, said
         if _gated(exc):
             said = gated_said(model, request.get("tokenEnv"), request=request)
             said = said.after("the hub's files were not read. ").with_detail(_first_line(exc))
-            raise HostError("no-access", said) from None
-        code = _hub_failure(exc, model, host, request).code
-        raise HostError(code, f"the hub's files were not read: {_first_line(exc)}") from None
+            raise Refused("no-access", said) from None
+        code = _hub_failure(exc, model, job, request).code
+        raise Refused(code, f"the hub's files were not read: {_first_line(exc)}") from None
 
     def configs() -> tuple[Any, list[Any], Any]:
         read = _hub_configs(hub, model, commit, token, index, sizes)
@@ -5868,7 +5878,7 @@ def _hub_refusals(
 
     def judged(diffusers: Any) -> Refusals:
         named = str(request["name"])  # the table, as in `look`
-        refused = refused_before_load(diffusers, request, index, configs, named, host.name)
+        refused = refused_before_load(diffusers, request, index, configs, named, job.host["name"])
         return refused or Refusals()
 
     return judged
@@ -6057,17 +6067,17 @@ def _machine_memory() -> int | None:
         return None
 
 
-def _hub_search(engine: Any, request: dict[str, Any], host: Any) -> dict[str, Any]:
+def _hub_search(request: dict[str, Any], job: Any) -> dict[str, Any]:
     """``wfpy models search``: the hub's listing of diffusers models for
     the words and the form, most downloaded first, each with the engine's
     verdict on the class the listing names."""
     _keep_off_xet()
-    _torch, diffusers = engine._modules(host)
+    _torch, diffusers = _libraries(job)
     hub = importlib.import_module("huggingface_hub")
     _keep_off_xet()
     form = str(request.get("task") or "text-to-image")
     if form not in HUB_TASKS:
-        raise HostError("bad-options", f"task {form!r} is none of {', '.join(HUB_TASKS)}")
+        raise Refused("bad-options", f"task {form!r} is none of {', '.join(HUB_TASKS)}")
     words = " ".join(str(w) for w in request.get("words") or []) or None
     limit = max(1, min(int(request.get("limit") or 20), SEARCH_MOST))
     try:
@@ -6087,10 +6097,10 @@ def _hub_search(engine: Any, request: dict[str, Any], host: Any) -> dict[str, An
             "LISTING_S",
             "the hub's listing",
         )
-    except HostError:
+    except Refused:
         raise
     except Exception as exc:  # noqa: BLE001 - said in one line
-        raise _hub_failure(exc, "the hub's listing", host, request) from None
+        raise _hub_failure(exc, "the hub's listing", job, request) from None
     rows = []
     for info in listed:
         name = _listed_class(info)
@@ -6136,19 +6146,19 @@ def _hub_search(engine: Any, request: dict[str, Any], host: Any) -> dict[str, An
     return {"task": form, "words": request.get("words") or [], "models": rows}
 
 
-def _hub_inspect(engine: Any, request: dict[str, Any], host: Any) -> dict[str, Any]:
+def _hub_inspect(request: dict[str, Any], job: Any) -> dict[str, Any]:
     """``wfpy models inspect``: one repository's facts, and the engine's
     verdict on it, from its listing, its ``model_index.json`` and its card;
     no weight is fetched."""
     _keep_off_xet()
-    torch, diffusers = engine._modules(host)
+    torch, diffusers = _libraries(job)
     hub = importlib.import_module("huggingface_hub")
     _keep_off_xet()
     model = str(request.get("model") or "")
     revision = str(request.get("revision") or "") or None
     variant = str(request.get("variant") or "") or None
     label = model
-    token = _hub_token(request, host, label)
+    token = _hub_token(request, job, label)
     try:
         info = _bounded(
             lambda: hub.HfApi().model_info(
@@ -6158,14 +6168,14 @@ def _hub_inspect(engine: Any, request: dict[str, Any], host: Any) -> dict[str, A
             "INFO_S",
             model,
         )
-    except HostError:
+    except Refused:
         raise
     except Exception as exc:  # noqa: BLE001 - said in one line
         if any("Timeout" in name for name in _class_names(exc)):
-            raise HostError(
+            raise Refused(
                 "hub-unreachable", f"{model}: the hub did not answer within INFO_S = {INFO_S:g} s"
             ) from None
-        raise _hub_failure(exc, model, host, request) from None
+        raise _hub_failure(exc, model, job, request) from None
     commit = str(getattr(info, "sha", "") or "") or None
     sizes = {
         str(s.rfilename): getattr(s, "size", None) for s in getattr(info, "siblings", None) or []
@@ -6193,10 +6203,10 @@ def _hub_inspect(engine: Any, request: dict[str, Any], host: Any) -> dict[str, A
     index_why = ""
     # A repository the load refuses for its model_index.json: none, one that
     # is not JSON or not an object (`_model_index`, the load's words).
-    index_refused: HostError | None = None
+    index_refused: Refused | None = None
     index_size = sizes.get("model_index.json")
     if "model_index.json" not in sizes:
-        index_refused = HostError("failed", _no_index(label))
+        index_refused = Refused("failed", _no_index(label))
     elif not isinstance(index_size, int) or index_size > HUB_FILE_MOST:
         index_why = (
             f"its model_index.json is {index_size} bytes, more than the HUB_FILE_MOST = "
@@ -6208,14 +6218,14 @@ def _hub_inspect(engine: Any, request: dict[str, Any], host: Any) -> dict[str, A
     else:
         try:
             index = _hub_index(hub, model, commit or "main", token, label)
-        except HostError as exc:
+        except Refused as exc:
             index_refused = exc
         except Exception as exc:  # noqa: BLE001 - gated, or the hub gone: said
             if "GatedRepoError" in _class_names(exc):
                 index_why = str(gated_said(model, request.get("tokenEnv"), option=True))
                 reply["access"] = "refused"
             else:
-                raise _hub_failure(exc, model, host, request) from None
+                raise _hub_failure(exc, model, job, request) from None
     pipeline = index.get("_class_name") if index is not None else _listed_class(info)
     reply["pipeline"] = pipeline if isinstance(pipeline, str) else None
     reply["pipelineFrom"] = (
@@ -6239,14 +6249,14 @@ def _hub_inspect(engine: Any, request: dict[str, Any], host: Any) -> dict[str, A
     else:
         try:
             components = _check_listing(listing, index, label, diffusers, "the repository")
-            _check_tokenizers(host, "", index, label, listing)
-        except HostError as exc:
+            _check_tokenizers(job, "", index, label, listing)
+        except Refused as exc:
             checked = {"verdict": "refused", "code": exc.code, "reason": exc.message}
     if index is None and index_refused is None and isinstance(pipeline, str):
         # What the class alone says, for a model whose files are not read.
         try:
             _check_classes({"_class_name": pipeline}, label, diffusers)
-        except HostError as exc:
+        except Refused as exc:
             checked = {"verdict": "refused", "code": exc.code, "reason": exc.message}
     kind = None
     forms: dict[str, Any] = {}
@@ -6286,7 +6296,7 @@ def _hub_inspect(engine: Any, request: dict[str, Any], host: Any) -> dict[str, A
             }
             for n in needs
         ]
-        lacking = packages_refused([pipeline, *component_classes], label, host.name)
+        lacking = packages_refused([pipeline, *component_classes], label, job.host["name"])
         if lacking is not None and checked["verdict"] == "runs":
             checked = {"verdict": "refused", "code": "engine-missing", "reason": str(lacking)}
         # A form is refused as its load is: by its own class's packages, and
@@ -6296,7 +6306,7 @@ def _hub_inspect(engine: Any, request: dict[str, Any], host: Any) -> dict[str, A
                 continue
             made = str(verdict.get("class") or pipeline)
             said = lacking or (
-                packages_refused([made], label, host.name, _TO_VIDEO_FROM_A_PICTURE)
+                packages_refused([made], label, job.host["name"], _TO_VIDEO_FROM_A_PICTURE)
                 if made != pipeline
                 else None
             )
@@ -6378,7 +6388,7 @@ def _hub_inspect(engine: Any, request: dict[str, Any], host: Any) -> dict[str, A
     # This machine: the host's device and its memory.
     machine: dict[str, Any] = {"device": None, "memoryBytes": None, "memoryOf": None}
     try:
-        device = _torch_device(torch, host)
+        device = job.torch_device(torch)
         total, of = _memory_of(torch, device)
         machine.update(
             device=device,
@@ -6387,10 +6397,9 @@ def _hub_inspect(engine: Any, request: dict[str, Any], host: Any) -> dict[str, A
             ramBytes=_machine_memory(),
             loadDtype=_dtype_name("auto", device),
         )
-    except HostError as exc:
-        machine["why"] = exc.message
     except Exception as exc:  # noqa: BLE001 - the memory unknown, said
-        machine["why"] = f"{type(exc).__name__}: {exc}"
+        words = f"{type(exc).__name__}: {exc}"
+        machine["why"] = str(getattr(exc, "message", words)) if _says_no(exc) else words
     reply["machine"] = machine
     # The parts of its pipeline a table may give a dtype of their own
     # (`PART_DTYPES`), among those it has.

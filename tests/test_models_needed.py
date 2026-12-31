@@ -27,6 +27,7 @@ from typing import Any
 
 import pytest
 
+import diffusers_engine
 import test_generation_diffusers as diffusers_tests
 from test_generation_diffusers import (
     _child_env,
@@ -41,13 +42,12 @@ from test_generation_diffusers import (
     _publish_lora,
     _run,
 )
-from wfpy import _model_host as host_program
 from wfpy import _models_needed, connect, workflow
 from wfpy._model_host_client import REGISTRY, ModelHostError
 from wfpy._models_needed import ModelsMissing
 from wfpy._validation_runtime import told_to_the_person
 
-driver = host_program._driver()
+driver = diffusers_engine.code
 
 pytestmark = pytest.mark.skipif(os.name != "posix", reason="a virtual environment's bin/python")
 
@@ -730,14 +730,16 @@ def test_the_library_is_asked_only_of_a_task_that_is_new(
     monkeypatch.setenv("HF_HUB_CACHE", str(tmp_path / "hf" / "hub"))
     imported: list[Any] = []
 
-    def modules(host: Any) -> None:
-        imported.append(host)
-        engine._diffusers = SimpleNamespace()  # it has no class of the model's
+    def libraries(job: Any) -> tuple[Any, Any]:
+        imported.append(job)
+        return None, SimpleNamespace()  # it has no class of the model's
 
-    engine = SimpleNamespace(_diffusers=None, _modules=modules)
-    job: Any = SimpleNamespace(_engine=engine, _host=SimpleNamespace(name="default"))
+    monkeypatch.setattr(driver, "_LIBRARIES", [])
+    monkeypatch.setattr(driver, "_libraries", libraries)
+    job: Any = SimpleNamespace(host={"name": "default"})
     request = {
-        "what": "model", "remote": False, "name": "vega", "model": "org/vega", "kind": "image",
+        "what": "model", "remote": False, "loading": False,
+        "name": "vega", "model": "org/vega", "kind": "image",
         "folder": str(diffusers_tests._snapshot(tmp_path, "org/vega")), "token": None,
         "table": {"variant": "fp16"}, "asks": [{"agent": "i", "inputs": ["text"], "options": {}}],
         "answered": [{"inputs": ["text"]}] if answered else [],

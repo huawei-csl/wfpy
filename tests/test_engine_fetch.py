@@ -10,6 +10,7 @@ stops where a test holds it, at a file the test makes: never for a time."""
 from __future__ import annotations
 
 import contextlib
+import io
 import itertools
 import json
 import os
@@ -104,6 +105,8 @@ def generate(model, request, job):
     return _makes(model, request, job)
 """
 _PARTIALS = "said['partials'] = {'folder': HOME, 'remove': '*.part', 'keep': '*.half'}"
+#: What the request of a look has, and that of a fetch has not.
+ASKED_OF_A_LOOK = ("remote", "loading")
 #: A download that is held, with an unfinished file of each kind open.
 _HELD = """part, half = open(HOME + "/a.part", "wb"), open(HOME + "/a.half", "wb")
     half.write(b"h" * 4096); half.flush(); part.write(b"p" * 100); part.flush()
@@ -180,9 +183,10 @@ def test_a_pull_has_the_engine_download_and_a_second_one_does_not(
     # and it is given what the look was.
     assert host_program.DOWNLOAD_ARG in fetch["argv"] and fetch["pid"] != look["pid"]
     assert look["pid"] == again["pid"] and host_program.WORKER_ARG in look["argv"]
-    given = {k: v for k, v in look.items() if k not in ("function", "pid", "argv", "remote")}
+    of_a_look = ("function", "pid", "argv", *ASKED_OF_A_LOOK)
+    given = {key: value for key, value in look.items() if key not in of_a_look}
     assert {key: fetch[key] for key in given} == given and given["what"] == "model"
-    assert set(given) == {*_table(GIVEN), "what"} and "remote" not in fetch
+    assert set(given) == {*_table(GIVEN), "what"} and not {*ASKED_OF_A_LOOK} & set(fetch)
     # Its folder to work in: its own, one a call, gone by now.
     assert fetch["mode"] == 0o700 and fetch["same"] and not os.path.exists(fetch["scratch"])
     assert Path(fetch["scratch"]).parent.parent.parent == paint.temp
@@ -257,6 +261,95 @@ def test_a_pull_says_what_the_engine_says_of_how_far_it_is(
     ]
 
 
+def test_a_figure_is_held_back_no_longer_than_the_period() -> None:
+    """The one before a long silence too: it is progress, and a download that
+    says none is stopped. What will be fetched waits for nothing."""
+    said: list[dict[str, Any]] = []
+    fetching = host_program._Fetching(lambda line: said.append(line["progress"]), io.BytesIO(), [])
+    fetching.progress({"bytes_done": 1})
+    fetching.progress({"bytes_done": 2, "bytes_total": 9})
+    assert [(state["written"], state["bytesTotal"]) for state in said] == [(1, 0), (2, 9)]
+    fetching.progress({"bytes_done": 3})
+    for done in (4, 5):
+        fetching.progress({"bytes_done": done})
+        until(lambda done=done: said[-1]["written"] == done)
+    fetching.last()
+    assert [state["written"] for state in said] == [1, 2, 4, 5]
+
+
+def test_what_a_fetch_fetched_is_counted_from_what_it_says(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """What was here, and what the last download kept, was not fetched. With
+    every file there none is left, whichever was the largest."""
+    monkeypatch.setattr(host_program, "FETCH_SAMPLE_S", 0.0)
+    said: list[dict[str, Any]] = []
+    fetching = host_program._Fetching(lambda line: said.append(line["progress"]), io.BytesIO(), [])
+    fetching.progress({"files": 2, "bytes_here": 1, "bytes_kept": 2, "bytes_done": 3})
+    fetching.progress({"bytes_done": 8, "files_done": 1}, largest_left=("b", 5))
+    assert [(state["written"], state["bytesKept"]) for state in said] == [(0, 2), (5, 2)]
+    assert said[-1]["largestLeft"] == {"name": "b", "bytes": 5}
+    fetching.progress({"files_done": 2})
+    assert said[-1]["largestLeft"] is None
+
+
+def test_what_a_hubs_download_will_fetch_is_said_as_soon_as_the_hub_has_said_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A figure that comes before the plan does not take its place: the plan
+    waits for no period."""
+    process = tmp_path / "process.py"
+    process.write_text(
+        "import json, os, sys, time\n"
+        "def say(**line): print(json.dumps(line), flush=True)\n"
+        "say(progress={'written': 5, 'filesTotal': None})\n"
+        f"while not os.path.exists({str(tmp_path / 'go')!r}): time.sleep(0.01)\n"
+        "say(progress={'written': 5, 'filesTotal': 2, 'filesDone': 0, 'bytesTotal': 9})\n"
+        f"while not os.path.exists({str(tmp_path / 'end')!r}): time.sleep(0.01)\n"
+        "say(ok=True)\n"
+    )
+    monkeypatch.setattr(host_program, "__file__", str(process))
+    monkeypatch.setattr(host_program, "DOWNLOAD_REPORT_S", 3600.0)
+    events: list[dict[str, Any]] = []
+    job: Any = SimpleNamespace(
+        host=SimpleNamespace(name="default", worker_settings=dict),
+        cancel=SimpleNamespace(cancelled=threading.Event()),
+        send=lambda event, **fields: events.append({"event": event, **fields}),
+    )
+    seen: list[Any] = []
+
+    class Said(host_program._DownloadSaid):
+        """It notes each figure the host looks at."""
+
+        last: Any = None
+
+        @property
+        def state(self) -> Any:  # type: ignore[override]
+            seen.extend([self.last] if self.last else [])
+            return self.last
+
+        @state.setter
+        def state(self, said: Any) -> None:
+            self.last = said
+
+    monkeypatch.setattr(host_program, "_DownloadSaid", Said)
+    request = {"model": "org/m", "hub": True, "engine": {"name": "e"}, "fetch": {"what": "model"}}
+    partials = host_program.PartialFiles("", "")
+    running = threading.Thread(target=host_program._run_download, args=(request, job, partials))
+    running.start()
+    try:
+        until(lambda: len(seen) >= 3)
+        assert [event["event"] for event in events] == ["downloading"]
+        (tmp_path / "go").touch()
+        until(lambda: len(events) == 2)
+        assert (events[1]["filesTotal"], events[1]["bytesTotal"]) == (2, 9)
+    finally:
+        (tmp_path / "go").touch()
+        (tmp_path / "end").touch()
+        running.join(30)
+    assert events[-1]["event"] == "downloaded"
+
+
 @pytest.mark.parametrize(
     "gives, plan, line, event",
     [
@@ -276,8 +369,28 @@ def test_a_pull_says_what_the_engine_says_of_how_far_it_is(
         ("files_done=1", "the engine does not say how much", "1 file",
          {"filesTotal": None, "filesDone": 1}),
         ("files=1, files_done=0", "1 file", "0 of 1 file", {"filesTotal": 1, "filesDone": 0}),
+        # What a download says that goes on from what it kept.
+        ("files=2, files_done=0, bytes_total=4 << 20, bytes_done=3 << 20, bytes_kept=2 << 20, "
+         "files_kept=1", "2 files, 4 MB; 2 MB of 1 file in flight kept from the last download",
+         "3 MB of 4 MB (75.0%), 0 of 2 files",
+         {"bytesKept": 2 << 20, "partialsKept": 1, "bytesDone": 3 << 20, "percent": 75.0}),
+        ("bytes_total=4 << 20, bytes_done=3 << 20, bytes_received=5 << 20, "
+         "bytes_in_flight=1 << 20, largest_left=('a.bin', 7)", "4 MB", "3 MB of 4 MB (75.0%)",
+         {"bytesReceived": 5 << 20, "bytesInFlight": 1 << 20,
+          "largestLeft": {"name": "a.bin", "bytes": 7}}),
+        ("files=2, bytes_done=3 << 20, sizes_unknown=1, largest_left=('a.bin', None)",
+         "2 files", "3 MB, 0 of 2 files", {"sizesUnknown": 1, "percent": None,
+         "largestLeft": {"name": "a.bin", "bytes": None}}),
+        ("files=1, files_done=1, bytes_total=1, bytes_done=1, largest_left=('a.bin', 1)",
+         "1 file, 1 KB", "1 KB of 1 KB (100.0%), 1 of 1 file",
+         {"largestLeft": None, "percent": 100.0}),
+        ("bytes_total=4 << 20, checking=('a.bin', 4 << 20, 1 << 20)", "4 MB",
+         "; checking a.bin against its hash: 1 MB of 4 MB",
+         {"checking": {"name": "a.bin", "bytes": 4 << 20, "bytesChecked": 1 << 20},
+          "bytesChecked": 1 << 20, "secondsLeft": None}),
     ],
-    ids=["nothing", "bytes", "here", "of-bytes", "files", "files-done", "one-done", "one-file"],
+    ids=["nothing", "bytes", "here", "of-bytes", "files", "files-done", "one-done", "one-file",
+         "kept", "received", "sizes-unknown", "nothing-left", "checking"],
 )  # fmt: skip
 def test_an_engine_leaves_out_what_it_does_not_know(
     paint: Paint, monkeypatch: pytest.MonkeyPatch, gives: str, plan: str, line: str, event: Any
@@ -368,6 +481,8 @@ def test_a_slow_reader_gets_one_line_however_often_an_engine_names_its_files(
         ("files='three'", "files = 'three'"),
         ("bytes_total=float('nan')", "bytes_total = nan"),
         ("files_done=[1]", "files_done = [1]"),
+        ("bytes_kept=-1", "bytes_kept = -1"),
+        ("checking=('a', 9, 'x')", "checking = 'x'"),
     ],
 )
 def test_a_figure_that_is_none_is_said_with_its_line(paint: Paint, gives: str, takes: str) -> None:
@@ -379,6 +494,61 @@ def test_a_figure_that_is_none_is_said_with_its_line(paint: Paint, gives: str, t
     code = (paint.engine / "engine.py").read_text().splitlines()
     line = 1 + next(n for n, text in enumerate(code) if "job.progress(" in text)
     assert err.value.where == {"file": "engine.py", "line": line, "function": "fetch"}
+
+
+@pytest.mark.parametrize(
+    "gives, takes",
+    [
+        ("checking=('a', 9)", "checking = ('a', 9), and it takes a file's name, its bytes, and "
+         "those that were read"),
+        ("restarted='a.bin'", "restarted = 'a.bin', and it takes a file's name, and why"),
+        ("largest_left=9", "largest_left = 9, and it takes a file's name, and its bytes"),
+    ],
+)  # fmt: skip
+def test_a_file_that_is_said_otherwise_is_a_fault(paint: Paint, gives: str, takes: str) -> None:
+    paint.does(fetch=f"job.progress({gives})")
+    with pytest.raises(ModelHostError) as err:
+        gen.pull_model("oil", workspace=str(paint.folder), progress=lambda event: None)
+    assert f"job.progress was given {takes}" in str(err.value), str(err.value)
+
+
+@pytest.mark.parametrize(
+    ("read", "checked"),
+    [
+        ("('a', 9), ('b', 4), ('b', 9), ('b', 9)", 18),
+        # The same file, once more from its start.
+        ("('a', 9), ('a', 2), ('a', 9)", 18),
+    ],
+)
+def test_what_is_read_for_a_hash_is_counted_file_by_file(
+    paint: Paint, read: str, checked: int
+) -> None:
+    paint.does(
+        fetch="job.progress(bytes_total=9)\n"
+        f"    for name, read in ({read}):\n        job.progress(checking=(name, 9, read))"
+    )
+    events: list[dict[str, Any]] = []
+    gen.pull_model("oil", workspace=str(paint.folder), progress=events.append)
+    last = [one for one in events if "bytesChecked" in one][-1]
+    assert (last["bytesChecked"], last.get("checking")) == (checked, None)
+
+
+def test_a_file_fetched_again_is_said_once_with_its_reason(
+    paint: Paint, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Also one of a download that is over at once, with no figure after it."""
+    paint.does(
+        fetch="job.progress(bytes_total=1 << 20)\n"
+        "    job.progress(restarted=('a.bin', 'its part \x1b was not the file\\'s'))\n"
+        "    job.progress(bytes_done=1 << 20, restarted=('b.bin', 'the same'))"
+    )
+    status, said = _wfpy(capsys, "models", "pull", "oil")
+    assert status == 0
+    for line in ("  a.bin: its part \\x1b was not the file's", "  b.bin: the same"):
+        assert said.splitlines().count(line) == 1, said
+    paint.weights.unlink()
+    status, said = _wfpy(capsys, "models", "pull", "oil", "--json-lines")
+    assert [one["name"] for one in _lines(said)[-1]["restarted"]] == ["a.bin", "b.bin"]
 
 
 @pytest.mark.parametrize(

@@ -395,7 +395,7 @@ def drift() -> int:
         ("cached_folder = snapshot_download(", "diffusers.pipelines.pipeline_utils"),
         # The model's model_index.json is fetched into the cache before the
         # snapshot, so a dry run of the snapshot leaves it there
-        # (``driver._dry_look`` asks through a cache of its own).
+        # (``driver._look_on_the_hub`` asks through a cache of its own).
         ("config_file = hf_hub_download(", "diffusers.pipelines.pipeline_utils"),
         # ``wfpy models search`` and ``inspect`` (``driver._form_verdict``):
         # the class each auto pipeline makes is diffusers' own look-up, which
@@ -995,7 +995,7 @@ def _tasks_run(driver: Any, diffusers: Any, cls: type) -> list[str]:
         if kind == driver._medium_of(cls):
             try:
                 driver._check_class(diffusers, cls.__name__, task, "")
-            except driver.HostError:
+            except driver.Refused:
                 continue
             runs.append(task)
     return runs
@@ -1480,7 +1480,7 @@ def _driver_module() -> Any:
     assert spec is not None and spec.loader is not None
     module = sys.modules[spec.name] = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    return module._driver()
+    return module.FolderEngine(module.DRIVER_FOLDER)._load_code()
 
 
 # ── The runs (on wfpy's python) ──────────────────────────────────────────

@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Iterator, Mapping
 
 from wfpy import _engines
-from wfpy._engine_check import FAILED, Check, failed, passed, sentence, unchecked
+from wfpy._engine_check import FAILED, NOT_CHECKED, Check, failed, passed, sentence, unchecked
 from wfpy._engine_outputs import (
     MEASURED,
     content,
@@ -64,6 +64,8 @@ SHOWN = {
     "size": "of the same size",
     "frames": "with the same number of frames",
 }
+#: How an engine says that a model does not make a picture, a video or a sound.
+NOT_ITS_KIND = ("bad-options", "unsupported-pipeline")
 #: Options that no small generation can try: they name a file on a hub, or a
 #: sampler, or a LoRA.
 UNTRIED = ("revision", "variant", "sampler", "loras")
@@ -234,10 +236,15 @@ class Trial:
             yield found
             if found.outcome == FAILED:
                 return
+        refused: list[Check] = []
         for kind in self.engine.data["makes"]:
             self.kind = kind
             for one in self._one_kind():
+                if one.name == "load" and one.outcome == NOT_CHECKED:
+                    refused.append(one)
                 yield dataclasses.replace(one, kind=kind)
+        if len(refused) == len(self.engine.data["makes"]):
+            yield failed("load", "The model does not load, whatever it is asked to make.")
 
     # Its files ----------------------------------------------------------
 
@@ -271,7 +278,13 @@ class Trial:
             first = str(reply["said"]).splitlines()[0]
             yield passed("missing", f'{what}: the engine says so, and loads nothing. "{first}"')
         elif "code" in reply:
-            yield failed("missing", f"{what}: the engine says something else. {reply['said']}")
+            said = f"{what}: the engine says something else. {reply['said']}"
+            if reply["in"] == "start":
+                said += (
+                    "\nwfpy calls start before it looks for the model, which may not be here yet: "
+                    "read the model's files in load."
+                )
+            yield failed("missing", said)
         else:  # Of its own look: wfpy finds a listed file missing itself.
             yield failed(
                 "missing",
@@ -438,7 +451,7 @@ class Trial:
             found: dict[str, Any] = host.result(rid)
             return found
         except ModelHostError as exc:
-            return {"code": exc.code, "said": _said(exc)}
+            return {"code": exc.code, "said": _said(exc), "in": (exc.where or {}).get("function")}
         finally:
             host.forget(rid)
             self.log.behind = host
@@ -583,8 +596,19 @@ class Trial:
 
     def _one_kind(self) -> Iterator[Check]:
         thing, self.peak = ONE[self.kind], 0
-        yield from self._weights()
+        weights = list(self._weights())
+        self.log.keep()
         loaded = self._load()
+        if loaded.get("code") in NOT_ITS_KIND and len(self.engine.data["makes"]) > 1:
+            # An engine of several kinds may have a model for each.
+            self.log.kept.clear()
+            yield unchecked(
+                "load",
+                f"This model makes no {thing}, its engine says. To check that, name another "
+                f"model with --model. {sentence(loaded['said'])}",
+            )
+            return
+        yield from weights
         if "code" in loaded:
             yield failed("load", f"The model does not load. {sentence(loaded['said'])}")
             return
@@ -1208,10 +1232,19 @@ class _Log:
         self.behind: Any = None
         self._tail: list[str] = []
         self._said: set[str] = set()
+        #: What was read for a check that is said after more was asked.
+        self.kept: list[tuple[str, ...]] = []
+
+    def keep(self) -> None:
+        """The lines so far are the next check's, whatever is printed until it
+        is said."""
+        self.kept.append(self.taken())
 
     def taken(self) -> tuple[str, ...]:
         """The lines not said yet. Reading them waits for the log's own pipe,
         so it is done once a check, and in no time that a check says."""
+        if self.kept:
+            return self.kept.pop()
         if self.behind is None:
             return ()
         was, self._tail = self._tail, self.behind.log_tail()

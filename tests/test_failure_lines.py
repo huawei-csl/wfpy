@@ -23,12 +23,13 @@ from unittest import mock
 
 import pytest
 
-from wfpy import _generation_runtime
+import diffusers_engine
+from wfpy import _engines, _generation_runtime
 from wfpy import _model_host as host_program
 from wfpy._model_host import HostError
 from wfpy.connectors import LoraTable, ModelTable
 
-driver = host_program._driver()
+driver = diffusers_engine.code
 
 #: What is seen of a failure where there is little room.
 SEEN = 65
@@ -291,7 +292,8 @@ def _torch(*, sees: int = 0, arches: tuple[str, ...] = ()) -> Any:
 
 
 def _on(device: str, torch: Any) -> Callable[[Path], Any]:
-    return lambda path: driver._torch_device(torch, SimpleNamespace(name="default", device=device))
+    host = SimpleNamespace(name="default", device=device)
+    return lambda path: host_program._torch_device(torch, host)
 
 
 def _lora(*files: str, weight: str | None = None) -> Callable[[Path], Any]:
@@ -312,7 +314,8 @@ def _listing(index: dict[str, Any], files: dict[str, list[str]]) -> Callable[[Pa
 
 #: The repository of the model of these rows, as a host's message has it.
 LABEL = "segmind/Segmind-Vega at 7714c43"
-HOST: Any = SimpleNamespace(name="default")
+#: As a host is, and as the ``job`` an engine is given.
+HOST: Any = SimpleNamespace(name="default", host={"name": "default"})
 
 
 def _tokenizer(folder: Path) -> Any:
@@ -323,9 +326,14 @@ def _tokenizer(folder: Path) -> Any:
 
 def _missing(*python: int) -> Callable[[Path], Any]:
     def ask(folder: Path) -> Any:
-        with mock.patch.object(sys, "version_info", python):
-            said = driver._missing_message(HOST, ["torch", "diffusers"])
-        raise HostError("engine-missing", said)
+        engine = host_program.FolderEngine(host_program.DRIVER_FOLDER)
+        engine.about = _engines.driver().host_said("")
+        lacks = ("torch", "diffusers")
+        with (
+            mock.patch.object(sys, "version_info", python),
+            mock.patch.object(host_program, "_found", lambda module: module not in lacks),
+        ):
+            engine.start(HOST)
 
     return ask
 
@@ -334,9 +342,9 @@ def _missing(*python: int) -> Callable[[Path], Any]:
     ("ask", "code", "seen"),
     [
         (_missing(3, 12), "engine-missing",
-         "the diffusers engine needs torch, diffusers, which are"),
+         "the engine 'diffusers' needs torch, diffusers, which the"),
         (_missing(3, 10), "engine-missing",
-         "the diffusers engine needs Python 3.11 or newer, and"),
+         "the engine 'diffusers' needs Python 3.11 or newer, and"),
         (_tokenizer, "engine-missing", "this host cannot read the model's tokenizer: its"),
         (lambda _: driver._check_mp4_writer(HOST), "engine-missing",
          "this host cannot write the video: an .mp4 file is"),
@@ -374,7 +382,7 @@ def test_the_drivers_reason_is_seen(
     with its interpreter. All of it is still said, behind the reason."""
     monkeypatch.setattr(driver, "_found", lambda module: False)
     with pytest.raises(HostError) as err:
-        ask(tmp_path)
+        diffusers_engine.as_its_process_says(ask, tmp_path)
     said = _said(str(err.value))
     assert err.value.code == code
     assert said[:SEEN].startswith(f"painter: {seen}"), said
@@ -413,7 +421,7 @@ def _of_kind(made: str, kind: str) -> Callable[[Path], Any]:
 
 def _download(error: str) -> Callable[[Path], Any]:
     def ask(_: Path) -> Any:
-        raise HostError(*driver._download_failure(ValueError(error), {"model": "org/m"}))
+        raise driver.Refused(*driver._download_failure(ValueError(error), {"model": "org/m"}))
 
     return ask
 
@@ -506,8 +514,8 @@ def test_what_a_message_has_before_its_reason_is_said_behind_it(message: str, sa
 @pytest.mark.parametrize(
     ("ask", "reads"),
     [
-        (_missing(3, 12), r"the diffusers engine needs (torch, diffusers), which are not "
-         r"installed for this interpreter"),
+        (_missing(3, 12), r"the engine 'diffusers' needs (torch, diffusers), which the model "
+         r"host 'default' does not have"),
         (_tokenizer, r"reads only through (sentencepiece and protobuf); they are not installed"),
         (lambda _: driver._check_mp4_writer(HOST), r"an \.mp4 file is written through imageio's "
          r"ffmpeg, and it needs (imageio and imageio-ffmpeg), which are not installed"),
@@ -520,5 +528,5 @@ def test_the_words_an_ide_reads_go_through_whole(
     words of a run's record: change one here and there together."""
     monkeypatch.setattr(driver, "_found", lambda module: False)
     with pytest.raises(HostError) as err:
-        ask(tmp_path)
+        diffusers_engine.as_its_process_says(ask, tmp_path)
     assert re.search(reads, _said(str(err.value)))

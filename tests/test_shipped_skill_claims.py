@@ -24,6 +24,7 @@ from typing import Any
 
 import pytest
 
+import diffusers_engine
 import wfpy
 from wfpy import (
     File,
@@ -40,13 +41,12 @@ from wfpy import (
     tool,
     workflow,
 )
-from wfpy import _model_host as host_program
 from wfpy._node_rules import NodeRuleBroken
 from wfpy.cli import _load_module
 from wfpy.graph import export_graph_json
 from wfpy.runner import _build_workflow_graph
 
-driver = host_program._driver()
+driver = diffusers_engine.code
 
 
 def leftovers(out_dir: Path, run_id: str) -> list[dict[str, Any]]:
@@ -3324,7 +3324,6 @@ class TestGenerationModels:
         the hub could not say; `existing`; the card `"by": "publisher"`."""
         from test_generation_diffusers import COMMIT, _publish
         from test_hub_models import _hub, _image, _workspace
-        from wfpy import _model_host
 
         _image(tmp_path, "org/vega", 9)
         (tmp_path / "hub" / "org--odd" / "files").mkdir(parents=True)
@@ -3340,7 +3339,7 @@ class TestGenerationModels:
         )
         folder = tmp_path / "empty"
         folder.mkdir()
-        with pytest.raises(_model_host.HostError) as load:
+        with pytest.raises(driver.Refused) as load:
             driver._model_index(str(folder), "org/odd", "the repository")
         assert (odd["verdict"], odd["table"]) == ("refused", None)
         assert odd["reason"].split(": ")[:2] == load.value.message.split(": ")[:2]

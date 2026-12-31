@@ -1,4 +1,5 @@
-"""Which processes load the driver of diffusers (`engines/diffusers/driver.py`).
+"""Which processes load the code of the diffusers engine, wfpy's driver of
+those models (`engines/diffusers/engine.py`).
 
 wfpy runs with no driver for a model of any other engine: its run, the check
 before it, `wfpy models needed`, `models list --check`, `models pull` and
@@ -6,8 +7,9 @@ before it, `wfpy models needed`, `models list --check`, `models pull` and
 included. A model of the driver loads it in its own process and in a download
 from the hub: in wfpy and in the host never, as no engine's code runs there.
 
-Each command runs in a wfpy of its own, and the driver's loader says each load
-itself (``WFPY_DRIVER_TRACE``): a test's process may hold the driver already.
+Each command runs in a wfpy of its own, and each load of an engine's code is
+said by the process that makes it (``WFPY_ENGINE_TRACE``): a test's process may
+hold the driver already.
 
 And what is said of a driver that does not load, and what a load leaves on the
 disk: nothing.
@@ -17,9 +19,11 @@ from __future__ import annotations
 
 import ast
 import collections
+import contextlib
 import importlib.util
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -29,14 +33,16 @@ from typing import Any
 
 import pytest
 
+import diffusers_engine
 import test_generation_diffusers as diffusers_tests
 from test_engine_door import _engine
 from test_engine_pull import NET, PART, Project, _data
 from test_engine_pull import project as project
-from test_generation_diffusers import _child_env, _project, _publish
+from test_generation_diffusers import _child_env, _folder_model, _project, _publish
 from test_listed_files import new_server as new_server
 from test_listed_files import server as server
 from test_listed_files import stalls_after, until
+from wfpy import _engine_trial, cli
 from wfpy import _model_host as host_program
 from wfpy._listed_files import _size
 
@@ -47,6 +53,8 @@ _no_host_interpreter_from_the_tester = diffusers_tests._no_host_interpreter_from
 
 #: The check with the real libraries, which is run by hand, on a card.
 MANUAL = Path(__file__).parent / "manual" / "check_real_model.py"
+REPO = Path(__file__).resolve().parent.parent
+ENGINE = Path(host_program.DRIVER_FOLDER) / "engine.py"
 
 #: A workflow of one agent, which makes a file of ``EXT`` with ``MODEL``.
 FLOW = """
@@ -68,6 +76,11 @@ def flow():
 """
 
 
+def _driver_loads(trace: Path) -> list[dict[str, Any]]:
+    lines = [json.loads(line) for line in trace.read_text().splitlines()] if trace.exists() else []
+    return [line for line in lines if line["engine"] == "diffusers"]
+
+
 def _loads(tmp_path: Path, source: str, *argv: str, status: int = 0) -> collections.Counter[str]:
     """The processes that loaded the driver while ``wfpy <argv>`` ran, by
     what each is; no process loads it twice."""
@@ -76,7 +89,7 @@ def _loads(tmp_path: Path, source: str, *argv: str, status: int = 0) -> collecti
     done = subprocess.run(
         [sys.executable, "-c", "from wfpy.cli import main; main()", *argv],
         cwd=Path(source).parent,
-        env={**_child_env(tmp_path), "WFPY_DRIVER_TRACE": str(trace)},
+        env={**_child_env(tmp_path), "WFPY_ENGINE_TRACE": str(trace)},
         stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
@@ -84,7 +97,7 @@ def _loads(tmp_path: Path, source: str, *argv: str, status: int = 0) -> collecti
         check=False,
     )
     assert done.returncode == status, (argv, done.stdout, done.stderr)
-    lines = [json.loads(line) for line in trace.read_text().splitlines()] if trace.exists() else []
+    lines = _driver_loads(trace)
     pids = collections.Counter(line["pid"] for line in lines)
     assert all(times == 1 for times in pids.values()), lines
     return collections.Counter(line["process"] for line in lines)
@@ -159,11 +172,11 @@ def test_files_an_engine_lists_are_fetched_with_the_driver_in_no_process(
     shutil.rmtree(project.cache)
     project.server.answers["/net"] = [stalls_after(PART)]
     trace = tmp_path / "stopped.jsonl"
-    proc = project.start("models", "pull", "hum", WFPY_DRIVER_TRACE=str(trace))
+    proc = project.start("models", "pull", "hum", WFPY_ENGINE_TRACE=str(trace))
     until(lambda: proc.poll() is not None or _size(project.part()) == PART)
     proc.send_signal(signal.SIGINT)
     _, said = proc.communicate(timeout=60)
-    assert (proc.returncode, trace.exists()) == (-signal.SIGINT, False), said
+    assert (proc.returncode, _driver_loads(trace)) == (-signal.SIGINT, []), said
     assert "with 1 MB of 1 file in flight" in said
 
 
@@ -243,23 +256,28 @@ def test_a_token_held_back_of_listed_files_loads_the_driver_in_no_process(
     assert project.server.ranges_asked("/net") == []
 
 
-def test_the_drivers_names_of_the_host_are_the_hosts_own() -> None:
-    """One copy of each error class and helper, whichever file is asked."""
-    driver = host_program._driver()
-    assert driver is host_program._driver()
-    assert driver is not host_program
-    shared = [
-        name
-        for name, value in vars(driver).items()
-        if not name.startswith("__")
-        and name in vars(host_program)
-        and getattr(value, "__module__", None) == host_program.__name__
-    ]
-    assert {"HostError", "Cancelled", "Engine", "PartialFiles"} <= set(shared)
-    assert all(vars(driver)[name] is vars(host_program)[name] for name in shared)
-    # Nor is another name in both files with two things behind it.
-    both = {name for name in vars(driver) if name in vars(host_program) and name[:2] != "__"}
-    assert [n for n in both if vars(driver)[n] is not vars(host_program)[n]] == []
+def test_the_driver_asks_nothing_of_wfpy_but_what_the_guide_says_a_job_has() -> None:
+    """It is written as anybody's engine is: no name of the host file's, and no
+    member of the ``job`` that is wfpy's own."""
+    tree = ast.parse(ENGINE.read_text(encoding="utf-8"))
+    names = {node.id for node in ast.walk(tree) if isinstance(node, ast.Name)}
+    imported = {
+        str(alias.name if isinstance(node, ast.Import) else node.module).split(".")[0]
+        for node in ast.walk(tree)
+        if isinstance(node, (ast.Import, ast.ImportFrom))
+        for alias in node.names
+    }
+    assert "_host" not in names and imported <= sys.stdlib_module_names, imported
+    asked = {
+        node.attr
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Attribute)
+        and isinstance(node.value, ast.Name)
+        and node.value.id == "job"
+    }
+    guide = (REPO / "docs" / "engines.md").read_text(encoding="utf-8")
+    assert len(asked) > 10
+    assert [name for name in sorted(asked) if not re.search(rf"`job\.{name}\b", guide)] == []
 
 
 def test_the_driver_imports_the_standard_library_alone_when_it_is_loaded() -> None:
@@ -271,7 +289,7 @@ def test_the_driver_imports_the_standard_library_alone_when_it_is_loaded() -> No
         "spec = importlib.util.spec_from_file_location('h', sys.argv[1])\n"
         "host = sys.modules['h'] = importlib.util.module_from_spec(spec)\n"
         "spec.loader.exec_module(host)\n"
-        "host._driver()\n"
+        "host.FolderEngine(host.DRIVER_FOLDER)._load_code()\n"
         "print(json.dumps(sorted({m.split('.')[0] for m in set(sys.modules) - before})))\n"
     )
     done = subprocess.run(
@@ -281,7 +299,7 @@ def test_the_driver_imports_the_standard_library_alone_when_it_is_loaded() -> No
         timeout=60,
         check=True,
     )
-    names = set(json.loads(done.stdout)) - {"h"}
+    names = set(json.loads(done.stdout)) - {"h", "wfpy_engine"}
     assert names <= set(sys.stdlib_module_names), names - set(sys.stdlib_module_names)
 
 
@@ -317,7 +335,7 @@ _FAULTS = ["absent", "unreadable", "broken", "shut in"]
 
 def _break(copy: Path, fault: str) -> str:
     """Do ``fault`` to the driver of ``copy``: what is said of its file."""
-    file = copy / "engines" / "diffusers" / "driver.py"
+    file = copy / "engines" / "diffusers" / "engine.py"
     if fault == "unreadable":
         if os.geteuid() == 0:
             pytest.skip("root reads every file")
@@ -344,7 +362,7 @@ def test_a_driver_that_does_not_load_is_said_with_its_reason(
     copy = _copy_of_wfpy(tmp_path)
     python = _shut_in(tmp_path, copy, stub_python) if fault == "shut in" else stub_python
     seen = tmp_path / "alone" if fault == "shut in" else copy
-    why = f"wfpy's file {seen / 'engines' / 'diffusers' / 'driver.py'} {_break(copy, fault)}"
+    why = f"wfpy's file {seen / 'engines' / 'diffusers' / 'engine.py'} {_break(copy, fault)}"
     fix = "Install wfpy again."
     if fault != "broken":
         fix = (
@@ -412,19 +430,22 @@ def test_each_process_of_a_host_answers_why_and_where(
 ) -> None:
     """A status alone says no reason. The line is for whoever changed it."""
     copy = _copy_of_wfpy(tmp_path)
-    why = f"wfpy's file {copy / 'engines' / 'diffusers' / 'driver.py'} {_break(copy, fault)}\n"
+    why = f"wfpy's file {copy / 'engines' / 'diffusers' / 'engine.py'} {_break(copy, fault)}\n"
     if process == "model":
         setup = {"id": 1, "op": "setup", "host": "default"}
         folder = str(copy / "engines" / "diffusers")
         error = _answer(copy, host_program.WORKER_ARG, setup, folder)["error"]
     else:
         # As wfpy says its own engine: with no folder.
-        request = {"fetch": {"what": "model"}, "engine": {"name": "diffusers", "folder": ""}}
+        request = {
+            "fetch": {"what": "model"}, "host": {"host": "default"},
+            "engine": {"name": "diffusers", "folder": ""},
+        }  # fmt: skip
         error = _answer(copy, host_program.DOWNLOAD_ARG, request)
         assert error["ok"] is False
     assert error["code"] == "engine-missing" and error["message"].startswith(why)
     if fault == "broken":
-        assert error["where"] == {"file": "driver.py", "line": int(why.split()[-3][:-1])}
+        assert error["where"] == {"file": "engine.py", "line": int(why.split()[-3][:-1])}
     else:
         assert "where" not in error
 
@@ -513,7 +534,10 @@ def test_a_host_writes_no_file_into_wfpys_folder(tmp_path: Path, stub_python: st
 
 @pytest.mark.parametrize(
     ("file", "loads"),
-    [("engines/diffusers/driver.py", "_driver()"), ("_listed_files.py", "_ListedFiles().store")],
+    [
+        ("engines/diffusers/engine.py", "FolderEngine(DRIVER_FOLDER)._load_code()"),
+        ("_listed_files.py", "_ListedFiles().store"),
+    ],
 )
 def test_the_code_that_runs_is_the_files(tmp_path: Path, file: str, loads: str) -> None:
     """An edit of the same size, within the same second as the last load: the
@@ -557,7 +581,7 @@ def test_the_check_with_the_real_libraries_asks_for_names_the_driver_has() -> No
         and node.value.id == "driver"
     }
     assert len(asked) > 20
-    driver = host_program._driver()
+    driver = diffusers_engine.code
     assert [name for name in sorted(asked) if not hasattr(driver, name)] == []
 
 
@@ -592,3 +616,27 @@ def test_the_check_with_the_real_libraries_asks_a_host_as_a_run_does(
     ):
         assert set(loads) == set(load) and set(asks) == set(request)
         assert loads["kind"] == asks["kind"] == kind and loads["model"] == asks["model"]
+
+
+def test_the_driver_is_held_to_what_the_check_holds_every_engine_to(
+    tmp_path: Path, stub_python: str, monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:  # fmt: skip
+    """``wfpy engines check diffusers --real``, a model of pictures loaded and
+    used: nothing it asks of an engine fails."""
+    source = _project(tmp_path, stub_python, _folder_model(tmp_path))
+    monkeypatch.chdir(Path(source).parent)
+    monkeypatch.setattr(_engine_trial, "on_the_card", lambda pid: None)
+    argv = ["wfpy", "engines", "check", "diffusers", "--real", "--model", "m", "--json"]
+    monkeypatch.setattr(sys, "argv", argv)
+    capsys.readouterr()
+    with contextlib.suppress(SystemExit):
+        cli.main()
+    checks = json.JSONDecoder().raw_decode(capsys.readouterr().out)[0]["checks"]
+    said = {outcome: [one["said"] for one in checks if one["outcome"] == outcome]
+            for outcome in ("passed", "failed", "not checked")}  # fmt: skip
+    assert not said["failed"], said["failed"]
+    assert any(line.startswith("It makes a .png file") for line in said["passed"])
+    assert [kind for kind in ("video", "sound")
+            if any(line.startswith(f"This model makes no {kind}") for line in said["not checked"])
+            ] == ["video", "sound"]  # fmt: skip

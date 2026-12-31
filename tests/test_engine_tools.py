@@ -501,6 +501,38 @@ def test_a_model_that_is_not_there_is_refused_before_anything_starts(
     assert "  Its models here: m.\n" in said and 'with engine = "mine", in' in said
 
 
+@pytest.mark.parametrize(
+    ("refuses", "code", "failed"),
+    [("video", "bad-options", 0), ("video", "unsupported-pipeline", 0), ("video", "bad-input", 1),
+     ("video image", "bad-options", 1)],
+)  # fmt: skip
+def test_a_model_that_makes_one_kind_of_its_engines_two(
+    project: Path, capsys: pytest.CaptureFixture[str], refuses: str, code: str, failed: int
+) -> None:
+    """An engine may have a model for each kind it makes: what this one does
+    not make is not checked, in the engine's words, and is no fault of the
+    engine; that it makes nothing at all is one."""
+    data = (_engines.OWN_FOLDER / "fake" / "engine.toml").read_text(encoding="utf-8")
+    data = re.sub(r"(?ms)^\[makes\.audio\]$.*?(?=^\[)", "", data)
+    source = (_engines.OWN_FOLDER / "fake" / "engine.py").read_text(encoding="utf-8")
+    source = source.replace("\ndef load(", "\ndef its_load(") + f"""
+
+def load(request, job):
+    if request["kind"] in {refuses.split()}:
+        raise job.error("{code}", "This model makes no such file.")
+    return its_load(request, job)
+"""
+    _engine(project, code=source, data=data)
+    found = _checks(capsys, "--real")
+    fails = [one["said"] for one in found["checks"] if one["outcome"] == "failed"]
+    assert len(fails) == failed, fails
+    if code != "bad-input":
+        said = _said(found, "not checked")
+        assert "This model makes no video, its engine says. To check that, name another" in said
+        assert said.count("This model makes no such file.") == len(refuses.split())
+    assert ("It makes a .png file" in _said(found, "passed")) is ("image" not in refuses)
+
+
 @pytest.mark.parametrize("model", ["m", "org/name", "FOLDER"])
 def test_a_model_may_be_named_by_its_table_its_model_or_its_folder(
     project: Path, capsys: pytest.CaptureFixture[str], model: str
@@ -516,8 +548,8 @@ def test_a_model_may_be_named_by_its_table_its_model_or_its_folder(
 @pytest.mark.parametrize(
     ("argv", "says"),
     [
-        (["nobody"], "There is no engine or folder 'nobody'. The engines here are fake and mine."),
-        (["diffusers"], "'diffusers' is still a part of wfpy"),
+        (["nobody"], "There is no engine or folder 'nobody'. The engines here are diffusers, fake "
+         "and mine."),
         (["mine", "--real", "--model", "other"], "The model 'other' runs on the engine 'fake'"),
         (["mine", "--host", "none"], "There is no table [hosts.none] in"),
         (["mine", "--input", "clip.mp4"], "--input clip.mp4: write it as ROLE=FILE, with ROLE"),
@@ -976,9 +1008,11 @@ def test_what_an_engine_prints_is_shown(project: Path, capsys: pytest.CaptureFix
     code = CODE.replace("return {}", "print('it loads'); return {}").replace(
         READ, READ + "    print('it works')\n    request['prompt'].split()[0]\n"
     )
+    code += "\ndef weights_mb(request, job):\n    print('it weighs')\n    return 1\n"
     _engine(project, code)
     found = _checks(capsys, "--real")
     assert [(one["name"], one["printed"]) for one in found["checks"] if one["printed"]] == [
+        ("weights", ["it weighs"]),
         ("load", ["it loads"]),
         ("make", ["it works"]),
     ], found
@@ -1140,6 +1174,10 @@ def look(request, job):
         return {"why": "The weights are not here."}
     return {}
 """
+STARTS_FROM_ITS_FILES = """
+def start(job):
+    open(os.path.join(os.environ["MY_CACHE"], "weights")).close()
+"""
 
 
 @pytest.mark.parametrize(
@@ -1151,6 +1189,10 @@ def look(request, job):
          "with MY_CACHE at an empty folder, look did not say that the model is missing, and it was "
          "loaded. Name in cache_env every variable"),
         (LOOK, "", "not checked", 'cache_env = ["HF_HOME"]'),
+        # `start` is called with no model there.
+        (LOOK + STARTS_FROM_ITS_FILES, 'cache_env = ["MY_CACHE"]\n', "failed",
+         "wfpy calls start before it looks for the model, which may not be here yet: read the "
+         "model's files in load."),
     ],
 )  # fmt: skip
 def test_a_model_that_is_not_there_is_asked_for(
@@ -1633,6 +1675,35 @@ def test_the_guide_names_what_this_wfpy_calls_and_gives() -> None:
     keys = set(re.findall(r"`(\w+)`", "".join(r.split("|")[1] for r in given[0].splitlines())))
     assert keys == {"prompt", "negative_prompt", "inputs", "options", "outputs", "loras", "agent",
                     "fire", "attempt"}  # fmt: skip
+
+
+def test_the_guide_names_what_an_error_and_a_download_may_say() -> None:
+    """Each argument of `job.error` and of `job.progress`, and each key of a
+    look's answer: in the guide and in the contract, none promised."""
+    import inspect
+
+    guide = GUIDE.read_text(encoding="utf-8")
+    contract = (ROOT / "docs/proposals/engines.md").read_text(encoding="utf-8")
+    job = _model_host._EngineJob
+    error, progress = (
+        set(inspect.signature(member).parameters) - {"self"} for member in (job.error, job.progress)
+    )
+    beside = guide.partition("| Beside the message |")[2].partition("\n\n")[0]
+    apart = set(re.findall(r"^\| `(\w+)` \|", beside, re.M))
+    assert {"code", "message", "cause"} | apart == error
+    assert error >= set(_model_host._PARTS)
+    says = contract.partition("**The parts of")[2][:400]
+    assert [name for name in _model_host._PARTS if f"`{name}`" not in says] == []
+    (row,) = re.findall(r"^\| `job\.progress\(([^).]+)\)`", guide, re.M)
+    more = guide.partition("| `job.progress(...)` |")[2].partition("\n\n")[0]
+    row += "".join(line.split("|")[1] for line in more.splitlines()[2:])
+    said = re.findall(r"(\w+)=", row)
+    assert sorted(said) == sorted(progress)
+    whole = contract.partition("| `job.progress(")[2].partition("\n")[0]
+    assert sorted(re.findall(r"(\w+)=", whole)) == sorted(progress)
+    for name in (*_model_host._NAMED, "loading"):
+        assert re.search(rf"`(request\[\")?{name}(\"\])?`", guide), name
+        assert f"`{name}`" in contract, name
 
 
 def test_an_engine_is_given_what_the_guide_says(

@@ -18,6 +18,7 @@ from typing import Any
 
 import pytest
 
+import diffusers_engine
 import test_generation_diffusers as diffusers_tests
 from test_generation_diffusers import (
     COMMIT,
@@ -36,11 +37,10 @@ from test_generation_diffusers import (
 )
 from wfpy import File, Port, agent, connect, workflow
 from wfpy import _generation_runtime as gen
-from wfpy import _model_host as host_program
 from wfpy._failure_fields import fields_of
 from wfpy._model_host_client import ModelHostError
 
-driver = host_program._driver()
+driver = diffusers_engine.code
 
 stub_python = diffusers_tests.stub_python
 _user_connectors_file = diffusers_tests._user_connectors_file
@@ -841,13 +841,12 @@ def test_a_sound_class_that_cannot_be_cancelled_is_refused_where_it_is_named() -
     """``inspect`` and ``search`` ask `_check_kind` of the class the model
     names: a sound pipeline that takes no callback at its steps cannot be
     stopped part way, and is refused in words that say so."""
-    from wfpy import _model_host as host
 
     class EndlessSoundPipeline:
         def __call__(self, prompt: str, audio_length_in_s: float = 10.0) -> None:
             pass
 
-    with pytest.raises(host.HostError) as err:
+    with pytest.raises(driver.Refused) as err:
         driver._check_kind(EndlessSoundPipeline, "audio", "org/x")
     assert err.value.code == "unsupported-pipeline"
     assert err.value.message == (
@@ -866,7 +865,6 @@ def test_a_sound_model_no_agent_can_use_is_refused_before_its_download(
     makes (``length``) refuse the run before any download, each in a sound
     agent's words; Stable Audio's own class, asked for what it makes, is not
     refused and is downloaded."""
-    from wfpy import _model_host as host
 
     for name in ("inpaint", "long", "sao"):
         repo = tmp_path / "hub" / f"org--{name}"
@@ -916,7 +914,7 @@ def test_a_sound_model_no_agent_can_use_is_refused_before_its_download(
         def __call__(self, prompt: Any = None, audio: Any = None, duration: float = 1.0) -> None:
             pass
 
-    with pytest.raises(host.HostError) as err:
+    with pytest.raises(driver.Refused) as err:
         driver._check_inputs_given(
             StableAudio3AudioToAudioPipeline, "StableAudio3AudioToAudioPipeline", "org/x"
         )
@@ -933,7 +931,6 @@ def test_a_sound_class_that_needs_a_sound_is_refused_by_name_and_a_mismatch_firs
     it needs, and to a picture agent for making sounds; a video class
     whose call needs more is refused to a sound agent for making videos. A sound
     agent gives no picture, so a sound call that needs one is refused."""
-    from wfpy import _model_host as host
 
     class StableAudio3InpaintPipeline:
         def __call__(self, prompt: Any = None, duration: float = 10.0, audio: Any = None,
@@ -955,7 +952,7 @@ def test_a_sound_class_that_needs_a_sound_is_refused_by_name_and_a_mismatch_firs
         (WanAnimatePipeline, "audio", "but this is a video model"),
         (WanAnimatePipeline, "video", "This model needs 'pose_video' and"),
     ):
-        with pytest.raises(host.HostError) as err:
+        with pytest.raises(driver.Refused) as err:
             driver._check_kind(cls, kind, "org/x")
         assert words in err.value.message, (cls, kind, err.value.message)
     assert driver._arguments_never_given(PictureToSound) == ["image"]

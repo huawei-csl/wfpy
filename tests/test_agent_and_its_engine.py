@@ -16,9 +16,9 @@ from typing import Any
 
 import pytest
 
+import diffusers_engine
 from wfpy import File, Port, _engines, agent, cli, connect, connectors, run, workflow
 from wfpy import _generation_runtime as gen
-from wfpy._model_host import _driver
 from wfpy._model_host_client import REGISTRY, HostSpec, ModelHostError
 from wfpy.runner import _build_workflow_graph, build_plan
 
@@ -177,7 +177,7 @@ def test_an_agents_ask_names_its_task(
     meta = _agent(inputs, out, options={"roles": roles} if roles else {})._wfpy_meta
     engine = _engines.driver()
     ask = gen.ask_of("bark", meta.agent_spec, meta.input_ports, meta.output_ports, engine)
-    assert ask.task == task and task in _driver().HUB_TASKS
+    assert ask.task == task and task in diffusers_engine.code.HUB_TASKS
 
 
 _ANOTHER = "choose another model for 'bark'"
@@ -301,7 +301,7 @@ def test_the_four_refusals_of_the_driver_are_made_before_the_run(ask: Any, said:
 def test_the_drivers_data_file_says_what_its_code_and_wfpy_hold() -> None:
     """The data file's lists are those of the driver's code, and its options
     have the types and the bounds of wfpy's closed list."""
-    data, driver = _engines.driver().data, _driver()
+    data, driver = _engines.driver().data, diffusers_engine.code
     options = gen._option_schema("local")
     for name, rule in data["options"].items():
         theirs = {k: v for k, v in rule.items() if k in options[name]}
@@ -309,6 +309,8 @@ def test_the_drivers_data_file_says_what_its_code_and_wfpy_hold() -> None:
         assert (name, theirs) == (name, ours)
     assert set(options) - set(data["options"]) == {"seed", "roles", "extra"}
     assert options["sampler"]["values"] == list(driver.SAMPLERS)
+    makes = _engines.driver().data["makes"]
+    assert {kind: tuple(made["extensions"]) for kind, made in makes.items()} == driver.KIND_EXTS
     assert options["extra"]["refusedKeys"] == list(driver._OWNED_ARGUMENTS)
     kinds = {k: rule["kinds"] for k, rule in data["extra"].items() if "kinds" in rule}
     assert {k for k, of in kinds.items() if of == ["video"]} == {
@@ -467,7 +469,7 @@ def test_the_tasks_of_the_default_engine_are_one_list() -> None:
     from wfpy import _hub_models
 
     said = _engines.driver().data["tasks"]
-    assert (said, said) == (list(_hub_models.TASKS), list(_driver().HUB_TASKS))
+    assert (said, said) == (list(_hub_models.TASKS), list(diffusers_engine.code.HUB_TASKS))
 
 
 # ── The default engine's data file is not right ───────────────────────────

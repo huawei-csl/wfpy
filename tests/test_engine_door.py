@@ -147,6 +147,10 @@ def _no_connectors_of_this_machine(tmp_path: Path, monkeypatch: pytest.MonkeyPat
         (DATA + "[options.steps]\nmax = 0x1ffffffffffffffff\n", "max has a number of more than 64"),
         (f"# {'x' * 1_000_000}\n" + DATA, "It is larger than 1 MB, the most wfpy reads of it."),
         (DATA + '[[packages]]\nmodule = "numpy"\n', "[[packages]] numpy: say how to install it"),
+        (
+            DATA + '[[packages]]\nmodule = "numpy"\npip = "numpy"\npython = "3.11"\n',
+            '[[packages]] numpy: python must be the oldest one it needs, as ">=3.11", not',
+        ),
         ('answers = ["fetch"]\n' + DATA, "answers has 'fetch' and no 'look'"),
         ('answers = ["train"]\n' + DATA, "answers has 'train'. It takes look, fetch"),
         ('look_reads = ["steps"]\n' + DATA, "look_reads has 'steps', which is no option"),
@@ -960,9 +964,21 @@ _NO_PACKAGE = '[[packages]]\nmodule = "no_such_pkg"\npip = "no-such-pkg>=2"\n'
         (
             CODE,
             DATA + _NO_PACKAGE,
-            ["needs no_such_pkg, which the model host", " -m pip install 'no-such-pkg>=2'"],
+            ["needs no-such-pkg, which the model host", " -m pip install 'no-such-pkg>=2'"],
+        ),
+        # Python's own name of it too, where that is another.
+        (
+            CODE,
+            DATA + _NO_PACKAGE.replace("no-such-pkg", "Pillow"),
+            ["needs Pillow (no_such_pkg), which the model host", "install 'Pillow>=2'"],
         ),
         (CODE, 'python = ">=3.99"\n' + DATA, ["needs Python 3.99 or newer", "python ="]),
+        # A package that is not here and cannot be installed for this Python.
+        (
+            CODE,
+            DATA + _NO_PACKAGE + 'python = ">=3.99"\n',
+            ["needs Python 3.99 or newer, and the model host", "Name another one in [hosts."],
+        ),
     ],
 )
 def test_an_engine_that_cannot_start_says_what_to_do(
@@ -983,6 +999,16 @@ def test_an_engine_that_cannot_start_says_what_to_do(
     # Mended, it loads on the same host.
     _engine(folder)
     assert host.request(_load(folder), timeout=30)["pid"]
+
+
+def test_a_package_that_is_here_runs_whatever_python_it_is_said_to_need(
+    tmp_path: Path, host: ModelHost
+) -> None:
+    here = _NO_PACKAGE.replace("no_such_pkg", "sqlite3") + 'python = ">=3.99"\n'
+    assert host.request(_load(_engine(tmp_path / "e", data=DATA + here)), timeout=30)["pid"]
+    # wfpy's own says it so: a host of Python 3.10 that has the libraries runs.
+    data = _engines.driver().data
+    assert not data["python"] and any(one.get("python") for one in data["packages"])
 
 
 def test_start_runs_once_and_its_time_is_not_the_loads(tmp_path: Path, host: ModelHost) -> None:

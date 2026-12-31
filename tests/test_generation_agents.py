@@ -32,6 +32,7 @@ from typing import Any, Callable, Iterator
 
 import pytest
 
+import diffusers_engine
 import fake_engine
 import wfpy
 from wfpy import File, Port, action, agent, connect, guard, if_, loop, run, task, workflow
@@ -52,7 +53,7 @@ from wfpy._model_host_client import (
     host_python,
 )
 
-driver = host_program._driver()
+driver = diffusers_engine.code
 
 # ── No host outlives the tests ──────────────────────────────────────────
 

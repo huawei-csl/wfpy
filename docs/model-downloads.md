@@ -225,8 +225,10 @@ are what the engine says:
   nothing. `filesTotal`, `filesCached` and `filesDone` are null where it does not
   say its files. `sizesUnknown` is not 0 where it does not say the whole size, and
   `bytesTotal` says nothing then. `bytesCached` and `filesCached` are what it says
-  was here before it began, 0 where it does not say. `bytesKept`, `restarted`,
-  `largestLeft` and what is read for a hash have nothing in them.
+  was here before it began, 0 where it does not say. `bytesKept`, `partialsKept`,
+  `bytesReceived`, `bytesInFlight`, `restarted`, `largestLeft`, `bytesChecked` and
+  `checking` are what it says too, and have nothing in them where it does not
+  (`job.progress`, docs/engines.md).
 - A download is stopped where the engine says no more than before for
   `download_stall_s`.
 - `bytesKept` of a stopped pull's `end` is read from the disk, by `keep`.
@@ -919,7 +921,7 @@ package that is there already.
 | `video-writer` | the packages that write an `.mp4` file |
 | `no-ffmpeg` | ffmpeg, though the package that brings it is there: `fix` says how to give the host one |
 | `engine-code` | nothing: the engine's own code cannot be loaded, and `detail` says why |
-| `wfpy-file` | a file of wfpy's own, which the host does not find, cannot read or cannot load: `reason` names it and says why |
+| `wfpy-file` | a file of wfpy's own or of the engine, which the host does not find, cannot read or cannot load: `reason` names it and says why |
 
 More codes and cases may come: a reader shows `reason` and `fix` of one it does
 not know. A text of more than 4,000 characters keeps its start and its end; a

@@ -2763,16 +2763,20 @@ def download_plan_said(event: dict[str, Any], listed: bool = False) -> str:
             f"{_size(total)} for the others"
         )
     cached = int(event.get("filesCached") or 0)
-    kept, partials = int(event.get("bytesKept") or 0), int(event.get("partialsKept") or 0)
     if cached:
         said += f"; {cached} of them, {_size(event.get('bytesCached'))}, in the cache already"
-    if kept:
-        said += (
-            f"; {_size(kept)} of {partials} file{'s' if partials != 1 else ''} in flight kept "
-            "from the last download"
-        )
-    left = max(0, total - int(event.get("bytesCached") or 0) - kept)
+    said += _kept_said(event)
+    left = max(0, total - int(event.get("bytesCached") or 0) - int(event.get("bytesKept") or 0))
     return said + f"; {'at least ' if unknown else ''}{_size(left)} to fetch"
+
+
+def _kept_said(event: dict[str, Any]) -> str:
+    """What a download goes on from, behind what else its first line says."""
+    kept, partials = int(event.get("bytesKept") or 0), int(event.get("partialsKept") or 0)
+    if not kept:
+        return ""
+    of = f" of {partials} file{'s' if partials != 1 else ''} in flight" if partials else ""
+    return f"; {_size(kept)}{of} kept from the last download"
 
 
 def _engines_plan_said(event: dict[str, Any]) -> str:
@@ -2785,7 +2789,7 @@ def _engines_plan_said(event: dict[str, Any]) -> str:
     said = [", ".join(said) or "the engine does not say how much"]
     if here:
         said.append(f"{_size(here)} here already")
-    return "; ".join(said)
+    return "; ".join(said) + _kept_said(event)
 
 
 def _engines_progress_said(event: dict[str, Any]) -> str:
@@ -2808,7 +2812,19 @@ def _engines_progress_said(event: dict[str, Any]) -> str:
         said.append(_speed(event["bytesPerSecond"]))
     if event.get("secondsLeft") is not None:
         said.append(f"{_duration(event['secondsLeft'])} left")
-    return ", ".join(said) or f"{_duration(event.get('seconds'))} so far"
+    whole = ", ".join(said) or f"{_duration(event.get('seconds'))} so far"
+    checking = event.get("checking")
+    return whole + (_checking_said(checking) if isinstance(checking, dict) else "")
+
+
+def _checking_said(checking: dict[str, Any]) -> str:
+    """A file continued from the last download, read whole for its hash before
+    it is used: no byte arrives meanwhile."""
+    return f"; checking {checking.get('name')} against its hash: {_read_said(checking)}"
+
+
+def _read_said(checking: dict[str, Any]) -> str:
+    return f"{_size(checking.get('bytesChecked'))} of {_size(checking.get('bytes'))}"
 
 
 def download_progress_said(event: dict[str, Any]) -> str:
@@ -2829,13 +2845,11 @@ def download_progress_said(event: dict[str, Any]) -> str:
         said += f", {_duration(event['secondsLeft'])} left"
     checking, waiting = event.get("checking"), event.get("waiting")
     if isinstance(checking, dict):
-        # A file continued from the last download, read whole for its hash
-        # before it becomes the cache's: no byte arrives meanwhile.
-        read = f"{_size(checking.get('bytesChecked'))} of {_size(checking.get('bytes'))}"
         said += (
-            f"; another wfpy is checking {waiting} ({read}), and this one waits for it"
+            f"; another wfpy is checking {waiting} ({_read_said(checking)}), and this one waits "
+            "for it"
             if waiting
-            else f"; checking {checking.get('name')} against its hash: {read}"
+            else _checking_said(checking)
         )
     if event.get("saving"):
         said += f"; the disk is writing {event['saving']}"
