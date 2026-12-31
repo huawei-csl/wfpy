@@ -122,8 +122,6 @@ An object of `generated` has the output's `port`, its file's `path`, for a
 | a video | `width`, `height`, `seconds` (how long the file plays), `frames` (in the file), `fps` (asked). `framesMade` where it is known: a GIF merges a frame equal to the one before it, so its `frames` can be fewer. `fileFps` where a GIF's own rate is not the one asked |
 | a sound | `seconds`, `sampleRate`, `channels` |
 
-Each has `sizeBytes` too, the size of the file, but for one of `http-media`.
-
 `seconds` beside `width` is a video, `seconds` beside `sampleRate` a sound.
 wfpy's own drivers say all of them, and more beside (`seed`, `ms`).
 An engine of a project says these facts itself (`job.wrote`), so any of them can
