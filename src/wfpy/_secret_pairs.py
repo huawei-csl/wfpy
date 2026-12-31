@@ -105,7 +105,10 @@ class HeldBack:
             ]
             return
         self.fix = [line for turn in turns for line in turn.fix]
-        self.fix += _own_lines(users, [line for turn in turns for line in turn.lines])
+        # A turn with both is mended by either, and who does both loses their value.
+        either = any(turn.fix and turn.lines for turn in turns)
+        lead = "Or, if you trust this" if either else "If you trust this"
+        self.fix += _own_lines(users, [line for turn in turns for line in turn.lines], lead)
         if self.command:
             self.fix += ["If you trust this, name the host yourself:", f"  {self.command}"]
 
@@ -410,14 +413,14 @@ def _engine_turns(
 
 
 def _to_take_out(users: UsersFile, read: list[_Line]) -> tuple[str, ...]:
-    """What keeps the person's own value where the project's empty one takes it
-    away: the lines for their own file would take it away there too."""
-    empty = (_value(""), _value([]), _value({}))
+    """What keeps the person's own value of a key that the project sets
+    otherwise, an empty one that takes theirs away included: the lines for
+    their own file would put the project's in its place."""
     return tuple(
         f"To keep your own {line.partition(' = ')[0]}, take the line {line} out of the table "
         f"{head(kind, name)} of {_of_the_project(users)}."
         for kind, name, line in read
-        if line.partition(" = ")[2] in empty
+        if line.partition(" = ")[0] in {_key(k) for k, v in users.table(kind, name).items() if v}
     )
 
 
@@ -494,7 +497,7 @@ def _and(words: list[str]) -> str:
 def _value(value: Any) -> str:
     """A value of a table, as an engine is given it (`table_as_text`), as TOML
     writes it on one line."""
-    if isinstance(value, dict):
+    if isinstance(value, dict) and value:
         return f"{{ {', '.join(f'{_key(k)} = {_value(v)}' for k, v in value.items())} }}"
     if isinstance(value, list):
         return f"[{', '.join(map(_value, value))}]"

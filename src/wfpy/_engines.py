@@ -127,10 +127,13 @@ class EngineRefused(Told):
 
 class NotInstalled(EngineRefused):
     """The engine of a table that names none is not here: `not_installed`
-    makes it, for the ``models`` that need it."""
+    makes it, for the ``models`` that need it. ``package`` is what installs
+    it. The one that brings the libraries would bring PyPI's PyTorch, so
+    where wfpy's own Python has none, PyTorch comes first and there is no
+    ``command``: a single one does not do it (as of a host's `libraries`)."""
 
-    def __init__(self, models: tuple[str, ...], command: str) -> None:
-        self.models = models
+    def __init__(self, models: tuple[str, ...], package: str) -> None:
+        self.models, self.package = models, package
         said = [f"'{printed(model)}'" for model in models]
         need = f"The engine '{DEFAULT}' is not installed."
         if said:
@@ -138,7 +141,12 @@ class NotInstalled(EngineRefused):
             if len(said) > 1:
                 who = f"The models {_listed(said)} need"
             need = f"{who} the engine '{DEFAULT}', which is not installed."
-        super().__init__(need, "To install it:", command=command)
+        command = shlex.join([sys.executable, "-m", "pip", "install", package])
+        if package == DEFAULT_EXTRA and not _has_pytorch():
+            first = "First, PyTorch, the build for your card: https://pytorch.org"
+            super().__init__(need, f"{first}\nThen, to install the engine:\n{command}")
+        else:
+            super().__init__(need, "To install it:", command=command)
 
     def also(self, other: NotInstalled | None) -> NotInstalled:
         """The one refusal of both: the line that brings the libraries too
@@ -146,8 +154,8 @@ class NotInstalled(EngineRefused):
         if other is None:
             return self
         models = tuple(dict.fromkeys([*other.models, *self.models]))
-        whole = other if DEFAULT_EXTRA in str(other.command) else self
-        return NotInstalled(models, str(whole.command))
+        whole = other if other.package == DEFAULT_EXTRA else self
+        return NotInstalled(models, whole.package)
 
 
 def not_installed(*models: str, python: str = "") -> NotInstalled:
@@ -155,19 +163,25 @@ def not_installed(*models: str, python: str = "") -> NotInstalled:
     that installs it for the Python wfpy runs on, which is where wfpy looks for
     an engine. ``python`` is that of the host of the ``models``: where it is
     wfpy's own, the line brings the libraries too."""
-    package = DEFAULT_EXTRA if _is_this_python(python or sys.executable) else DEFAULT_PACKAGE
-    command = shlex.join([sys.executable, "-m", "pip", "install", package])
-    return NotInstalled(models, command)
+    here = _is_this_python(python or sys.executable)
+    return NotInstalled(models, DEFAULT_EXTRA if here else DEFAULT_PACKAGE)
+
+
+def _has_pytorch() -> bool:
+    """Whether wfpy's own Python has it. It is looked for, never imported."""
+    from wfpy._model_host import _found
+
+    return _found("torch")
 
 
 def _is_this_python(python: str) -> bool:
     """Whether ``python`` runs in wfpy's own environment: one file by another
-    of its names (``python3``) in the same folder. Two environments may share
-    the file their links lead to."""
+    of its names (``python3``) in the same folder, by any path to that folder.
+    Two environments may share the file their links lead to."""
 
     def where(path: str) -> tuple[str, str]:
         path = os.path.abspath(shutil.which(path) or path)
-        return os.path.dirname(path), os.path.realpath(path)
+        return os.path.realpath(os.path.dirname(path)), os.path.realpath(path)
 
     return where(python) == where(sys.executable)
 

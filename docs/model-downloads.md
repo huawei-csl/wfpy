@@ -776,8 +776,11 @@ and refuses nothing; nor does a model in the cache that the check refuses
 A model whose engine cannot be used is no entry of `needed`: its agents are in
 `unread`, and refuse the run. `wfpy models list --json` has `engineMissing: true`
 on its row, with or without `--check`, `reason`, the text a person reads, and
-`install`, the command that installs or updates the engine (null where no command
-does). With `--check` its state is `no-engine`, and so is that of a LoRA of the
+`install`, the one command that mends it: what installs the engine, or what
+updates wfpy for an engine that was written for a newer one. It is null where no
+one command does: for a mistake in the engine's files, and where wfpy's own Python
+has no PyTorch, whose build depends on the card, so that `reason` says to install
+that first and then has the command. With `--check` its state is `no-engine`, and so is that of a LoRA of the
 hub where the `diffusers` engine is not installed.
 
 ### The same before a run

@@ -3724,9 +3724,10 @@ _SENTENCES = ("reason", "fix", "detail")
 _PARTS = (*_SENTENCES, "command", "page", "packages", "case")
 #: A package by its name, with extras, versions and a marker, as pip reads it.
 _A_VERSION = r"(?:[<>!=~]=|===|[<>])\s*[\w.*+!\-]+"
+_A_MARKERS = r"\w\s.<>=!~()"  # between its quotes a `,`, a `+` and a `-` too
 _BY_NAME = re.compile(
     rf"[A-Z0-9][\w.\-]*\s*(\[[\w.\-,\s]*\])?\s*({_A_VERSION}(\s*,\s*{_A_VERSION})*)?"
-    r"\s*(;[\w\s.<>=!~'\"()]*)?",
+    rf"\s*(;(?:[{_A_MARKERS}]|'[{_A_MARKERS},+\-]*'|\"[{_A_MARKERS},+\-]*\")*)?",
     re.ASCII | re.IGNORECASE,
 )
 #: What pip opens as a file of the folder it is run in, and as no name.

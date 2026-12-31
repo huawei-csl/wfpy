@@ -16,7 +16,19 @@ from typing import Any
 
 import pytest
 
-from wfpy import File, Port, _engines, agent, cli, connect, connectors, run, sidecar, workflow
+from wfpy import (
+    File,
+    Port,
+    _engines,
+    _secret_pairs,
+    agent,
+    cli,
+    connect,
+    connectors,
+    run,
+    sidecar,
+    workflow,
+)
 from wfpy import _generation_runtime as gen
 from wfpy._model_host_client import REGISTRY
 from wfpy.runner import _build_workflow_graph, build_plan, execute_plan
@@ -71,7 +83,9 @@ def plain():
 
 @pytest.fixture
 def project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    """A project in an installation with no ``diffusers`` engine."""
+    """A project in an installation with no ``diffusers`` engine, on a Python
+    that has PyTorch."""
+    monkeypatch.setattr(_engines, "_has_pytorch", lambda: True)
     own = tmp_path / "wfpys-engines"
     own.mkdir()
     (own / "fake").symlink_to(_engines.OWN_FOLDER / "fake")
@@ -183,6 +197,50 @@ def test_needed_says_it_once_and_of_each_agent(
     assert refusals["a"]["reason"] == _VEGA[0].upper() + _VEGA[1:]
 
 
+#: Where wfpy's own Python has no PyTorch.
+FIRST = (
+    "First, PyTorch, the build for your card: https://pytorch.org\n"
+    f"Then, to install the engine:\n{LOCAL}"
+)
+
+
+def test_pytorch_comes_first_where_wfpys_python_has_none(
+    project: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The libraries would bring PyPI's build. Then no command is offered,
+    since one alone does not do it. The engine for a host on another Python
+    brings no library, and its line is as it was."""
+    monkeypatch.setattr(_engines, "_has_pytorch", lambda: False)
+    first = "".join(f"  {line}\n" for line in FIRST.splitlines())
+    started = ["-i", "In=x", "--out-dir", "out"]
+    # Said for all where one of them needs the libraries, in whatever order.
+    for name, who in (("three", _ALL), ("two", _TWO)):
+        argv = ["run", "flow.py", "--workflow", name, *started]
+        assert _wfpy(monkeypatch, capsys, *argv) == (1, "", f"Error: {who}\n{first}")
+    argv = ["run", "flow.py", "--workflow", "far", *started]
+    assert _wfpy(monkeypatch, capsys, *argv)[2].endswith(f"  To install it:\n  {ALONE}\n")
+    argv = ["models", "needed", "flow.py", "--workflow", "three", "--json"]
+    unread = json.loads(_wfpy(monkeypatch, capsys, *argv)[1])["unread"]
+    refusals = [one["refusal"] for one in unread]
+    assert [(one["fix"], one["command"]) for one in refusals] == [
+        (FIRST, None), ("To install it:", ALONE), (FIRST, None),
+    ]  # fmt: skip
+    rows = json.loads(_wfpy(monkeypatch, capsys, "models", "list", "--json")[1])["models"]
+    vega, far = (next(row for row in rows if row["name"] == name) for name in ("vega", "far"))
+    assert (vega["install"], far["install"]) == (None, ALONE)
+    assert vega["reason"] == f"{_VEGA}\n{first}".rstrip()
+
+
+def test_pytorch_is_looked_for_and_not_imported(monkeypatch: pytest.MonkeyPatch) -> None:
+    if "torch" in sys.modules:
+        pytest.skip("another test imported it")
+    with monkeypatch.context() as patched:
+        patched.setattr(sys, "path", [])
+        assert not _engines._has_pytorch()
+    monkeypatch.syspath_prepend(str(Path(__file__).parent / "model_host_stubs"))
+    assert _engines._has_pytorch() and "torch" not in sys.modules
+
+
 def test_the_list_says_it_of_the_models_that_need_it_alone(
     project: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -228,6 +286,35 @@ def test_the_feature_and_the_list_of_engines_say_it(
     assert f"\n    {LOCAL}\n" in out
     status, _, err = _wfpy(monkeypatch, capsys, "engines", "check", "nobody")
     assert status == 1 and "'nobody'. The only engine here is fake. wfpy engines list" in err
+
+
+def test_the_check_says_each_mistake_of_wfpys_own_engine(
+    project: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """One that is there and has mistakes is checked as any other is, each with
+    its line. And it stops nothing that is said of the others: the sidecar's
+    answer has it in its place."""
+    folder = _engines.OWN_FOLDER / "diffusers"
+    folder.mkdir()
+    (folder / "engine.toml").write_text('contract = 1\nversion = 1\nnobody = "x"\n')
+    status, out, _ = _wfpy(monkeypatch, capsys, "engines", "check", "diffusers", "--json")
+    said = [one["said"] for one in json.loads(out)["checks"] if one["outcome"] == "failed"]
+    for line in (2, 3):
+        assert any(f"engine.toml, line {line}: " in one for one in said), said
+    assert status == 1
+    engines = sidecar.features()["agentTransports"]["engines"]
+    assert "has a mistake in its engine.toml" in engines["diffusers"]["fault"]
+    assert "fault" not in engines["fake"]
+
+
+def test_an_engine_that_wfpy_does_not_look_for_is_not_among_those_here(
+    project: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A package may register one by any name."""
+    theirs = [_engines._Shipped("someones", "1.0", str(project))]
+    monkeypatch.setattr(_engines, "_shipped", lambda: {"diffusers": theirs, "hum": theirs})
+    status, _, err = _wfpy(monkeypatch, capsys, "engines", "check", "nobody")
+    assert status == 1 and "The engines here are fake and hum." in err
 
 
 def test_every_other_engine_works(project: Path, tmp_path: Path) -> None:
@@ -280,6 +367,34 @@ def test_a_projects_own_engine_of_that_name_needs_no_other(project: Path) -> Non
     assert Path(table.runs_on.folder) == folder and not table.runs_on.replaces
 
 
+def test_no_engine_in_the_place_of_the_missing_one_is_given_the_hubs_token(
+    project: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The hub's own pair is of wfpy's engine, never of the name: a project's
+    folder called ``diffusers`` has it as little when wfpy's is not here, and
+    one that a package registers is not found."""
+    monkeypatch.setenv("HF_TOKEN", "hf_made_up")
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    shipped = {"diffusers": [_engines._Shipped("someones", "1.0", str(tmp_path / "theirs"))]}
+    monkeypatch.setattr(_engines, "_shipped", lambda: shipped)
+    file = project / ".wfpy" / "connectors.toml"
+    model = 'model = "org/vega"\n'
+    file.write_text(file.read_text().replace(model, f'{model}token_env = "HF_TOKEN"\n'))
+    vega = connectors.load_models(project)["vega"]
+    assert isinstance(vega.engine_fault, _engines.NotInstalled) and not vega.of_the_hub
+    text = (_engines.OWN_FOLDER / "fake" / "engine.toml").read_text()
+    folder = project / "engines" / "mine"
+    folder.mkdir(parents=True)
+    (folder / "engine.toml").write_text(text + "token_env = {}\n")
+    (folder / "engine.py").write_text("def load(job): ...\ndef generate(job, model): ...\n")
+    with file.open("a") as more:
+        more.write('[engines.diffusers]\npath = "engines/mine"\n')
+    vega = connectors.load_models(project)["vega"]
+    secret = _secret_pairs.token(vega, gen._host_spec(connectors.HostTable(name="default")))
+    assert vega.engine_fault is None and not vega.of_the_hub
+    assert secret is not None and not secret.paired and _secret_pairs.held_back(secret)
+
+
 def test_the_line_knows_wfpys_own_python_by_any_of_its_names(
     project: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -299,6 +414,10 @@ def test_the_line_knows_wfpys_own_python_by_any_of_its_names(
     assert [str(command).rsplit(" ", 1)[1] for command in said.values()] == [
         "'wfpy[local]'", "'wfpy[local]'", "wfpy-diffusers", "wfpy-diffusers",
     ]  # fmt: skip
+    # A folder that a link leads to is that folder, whichever of the two is said.
+    (tmp_path / "linked").symlink_to(tmp_path / "env")
+    linked = str(tmp_path / "linked" / "bin" / "python3")
+    assert str(_engines.not_installed("vega", python=linked).command).endswith("'wfpy[local]'")
     # The variable that moves the hosts of no table counts as their Python.
     monkeypatch.setenv("WFPY_MODEL_PYTHON", str(tmp_path / "other" / "bin" / "python"))
     fault = connectors.load_models(project)["vega"].engine_fault

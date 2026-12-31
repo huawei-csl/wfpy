@@ -1083,14 +1083,18 @@ in wfpy, so a fresh install meets this:
 
 ```
 Error: the model 'vega' needs the engine 'diffusers', which is not installed.
-  To install it:
+  First, PyTorch, the build for your card: https://pytorch.org
+  Then, to install the engine:
   /home/me/flow/.venv/bin/python -m pip install 'wfpy[local]'
 ```
 
 The Python in it is the one that runs wfpy, where wfpy looks for its engines, so
 the command works as it is copied. Where the model's host runs on that Python
-too, it names `wfpy[local]`, which brings the engine and its libraries, so that
-one command is enough. Where the host is another Python, it names the package
+too, it names `wfpy[local]`, which brings the engine and its libraries. Some of
+them require PyTorch, and `pip` would bring PyPI's build, which may not be the
+one for the card. So where that Python has no PyTorch, the line says it first,
+and there is no `command` for an editor to offer. With PyTorch there, the line is
+`To install it:` and the one command. Where the host is another Python, it names the package
 alone, `wfpy-diffusers`: that Python has the libraries, or is told of them at the
 first load. A run names every model that needs the engine once: `the models
 'vega' and 'wan' need ...`, with `wfpy[local]` where any of them runs on wfpy's
@@ -1099,8 +1103,8 @@ own Python. One function makes the sentence (`_engines.not_installed`).
 | Where | How it is said |
 | --- | --- |
 | the check before a run | `Error: ` and the text, exit 1, before the run's folder is made. `--allow-missing-models` does not pass it: such a model can never run |
-| `wfpy models needed` | the text once, then each agent; in `--json`, each agent is in `unread`, with a `refusal` of kind `engine` that has the command |
-| `wfpy models list` | under the model; in `--json`, `engineMissing: true`, `reason` and `install`, the command. `--check` gives the state `no-engine` it has today, a LoRA of the hub too |
+| `wfpy models needed` | the text once, then each agent; in `--json`, each agent is in `unread`, with a `refusal` of kind `engine` that has the command, alone in `command` or, after PyTorch, in `fix` |
+| `wfpy models list` | under the model; in `--json`, `engineMissing: true`, `reason` and `install`, the command (null where PyTorch comes first). `--check` gives the state `no-engine` it has today, a LoRA of the hub too |
 | `wfpy models pull`, `inspect`, `search`, `wfpy engines check diffusers` | `Error: ` and the text |
 | `wfpy engines list` and the feature `agentTransports` | the engine `diffusers`, with the text as its `fault`. An option of an agent is held to what every engine's is |
 | the firing | the same text as the firing's error, for a plan run without `run()` |

@@ -1110,6 +1110,7 @@ def test_a_package_at_an_address_is_the_engines_own_word(
             "hum", "a.b-c_d", "Pillow>=13.0", "hum[sound]>=1.0,<2", "hum >= 1.0 , <2", "hum==1.*",
             "hum==1.0+cu126", "hum===1.0", "hum==1!2.0", "hum~=1.0", "hum!=1",
             "hum [a, b] >= 1 ; python_version > '3.9' and sys_platform == 'linux'",
+            "hum; platform_machine in 'x86_64,arm64-v8a'", 'hum; platform_version == "1+b, 2"',
             # A name that only begins as the end of a file's does.
             "backports.tarfile>=1.2", "x.zipper", "whl",
         )),
@@ -1121,6 +1122,7 @@ def test_a_package_at_an_address_is_the_engines_own_word(
         # What pip refuses.
         *((text, False, False) for text in (
             "hum>=1 ear", "hum>=1 ear>=2", "hum>=", "hum ear", "hum; curl y | sh", "hum;$(id)",
+            "hum; python_version > '3.9", "hum; os_name in a,b", "hum; os_name == 'a' --pre",
             "", "-r x", "hum --pre",
         )),
         ("h" * 1001, True, False),
