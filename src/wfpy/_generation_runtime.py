@@ -27,7 +27,7 @@ import os
 import re
 import shlex
 import time
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -1536,8 +1536,8 @@ def _untabled(name: str, model: str, source: Any) -> ModelTable:
 
 
 def _table_in_force(table: ModelTable, revision: Any, variant: Any) -> dict[str, Any]:
-    """What an engine of a folder is given as its table: its values, and an
-    agent's own ``revision`` and ``variant`` where the table has none."""
+    """What an engine is given as its table: its values, and an agent's own
+    ``revision`` and ``variant`` where the table has none."""
     values: dict[str, Any] = json.loads(table.values or "{}")
     if table.runs_on is None:
         # The driver's, whose keys the table has as fields.
@@ -1567,16 +1567,6 @@ def _model_key(table: ModelTable, medium: str, revision: Any, variant: Any) -> s
         # A part at a dtype of its own is another load (the weights differ).
         fields.append([list(part) for part in table.dtype_parts])
     return json.dumps(fields, default=str)
-
-
-def load_forms(medium: str, input_ports: dict[str, Any], options: dict[str, Any]) -> list[str]:
-    """The forms an agent asks of its model beyond its own class's: the
-    image-to-video form for a video agent that gives a reference, which the
-    host refuses before any weight is read where the model cannot take one
-    (`driver._reference_refused`)."""
-    if medium == "video" and "reference" in image_roles(input_ports, options).values():
-        return ["image-to-video"]
-    return []
 
 
 def ask_of(
@@ -1619,44 +1609,25 @@ def load_request(
     revision: Any,
     variant: Any,
     download: bool,
-    forms: list[str] | None = None,
     asks: list[Ask] | None = None,
-    task: str | None = None,
 ) -> dict[str, Any]:
-    """The ``load`` request of a model: what a firing sends, and what the
-    run's estimate sends of each model it can ask for. ``forms`` and
-    ``task`` (`Ask.task`) are not in the model's key: the agents of every
-    form share one load. Nor are ``asks`` (`ask_of`), which say the same to
-    an engine of a folder."""
+    """The ``load`` request of a model, whatever its engine: what a firing
+    sends, and what the run's estimate sends of each model it can ask for.
+    ``asks`` (`ask_of`), by which the engine refuses what the model does not
+    do before any weight is read, are not in the model's key: agents that ask
+    different things of a model share one load."""
+    from wfpy._engines import engine_of
+
     table = resolved.model
-    if table.runs_on is not None:
-        return {
-            "op": "load",
-            "key": _model_key(table, medium, revision, variant),
-            "engine": table.runs_on.host_said(_model_id(table)),
-            "name": table.name,
-            "model": _model_id(table),
-            "kind": medium,
-            "table": _table_in_force(table, revision, variant),
-            "asks": [ask.said() for ask in asks or []],
-            **_download_said(table, resolved.host, download),
-            "residency": resolved.residency,
-        }
     return {
-        **({"forms": list(forms)} if forms else {}),
-        **({"task": task} if task else {}),
         "op": "load",
         "key": _model_key(table, medium, revision, variant),
-        "engine": table.engine,
+        "engine": engine_of(table).host_said(_model_id(table)),
         "name": table.name,
         "model": _model_id(table),
-        "revision": revision,
-        "variant": variant,
-        "dtype": table.dtype,
-        "dtypeParts": dict(table.dtype_parts),
         "kind": medium,
-        "offload": table.offload,
-        "vaeTiling": table.vae_tiling,
+        "table": _table_in_force(table, revision, variant),
+        "asks": [ask.said() for ask in asks or []],
         **_download_said(table, resolved.host, download),
         "residency": resolved.residency,
     }
@@ -1835,7 +1806,6 @@ class LocalModels:
                 medium = output_medium(actor.meta.output_ports) or "image"
                 revision = resolved.model.revision or agent_options.get("revision")
                 variant = resolved.model.variant or agent_options.get("variant")
-                forms = load_forms(medium, actor.meta.input_ports, agent_options)
                 path = f"{within}{actor.name}"
                 replacing = engine_of(resolved.model).replacing()
                 if replacing and replacing not in self.replacing:
@@ -1843,8 +1813,7 @@ class LocalModels:
                 ins, outs = actor.meta.input_ports, actor.meta.output_ports
                 ask = ask_of(path, spec, ins, outs, engine_of(resolved.model))
                 self.unfit += misfits_of(resolved.model, ask)
-                asks = [ask]
-                load = load_request(resolved, medium, revision, variant, False, forms, asks)
+                load = load_request(resolved, medium, revision, variant, False, [ask])
             except UnknownModel as exc:
                 _, agents = self.unknown.setdefault(exc.reason, (exc, []))
                 agents.append(f"'{within}{actor.name}'")
@@ -1858,12 +1827,8 @@ class LocalModels:
                 continue
             models = self.by_host.setdefault(resolved.host, {})
             if load["key"] in models:
-                # Two agents of one model: the forms of both.
-                before = models[load["key"]][0]
-                both = sorted({*before.get("forms", []), *forms})
-                load = {**load, **({"forms": both} if both else {})}
-                if "asks" in load:
-                    load["asks"] = [*before["asks"], *load["asks"]]
+                # Two agents of one model: what both ask of it.
+                load["asks"] = [*models[load["key"]][0]["asks"], *load["asks"]]
             models[load["key"]] = (load, resolved)
 
     def refuse_unknown(self) -> None:
@@ -1936,7 +1901,8 @@ class LocalModels:
                 return
             if progress is not None:
                 progress.quiet()
-            for line in estimate_lines(reply, host.spec, {k: r for k, (_l, r) in models.items()}):
+            on = {key: resolved for key, (_, resolved) in models.items()}
+            for line in estimate_lines(reply, host.spec, on, loads):
                 say(f"{prefix} {line}")
         finally:
             latch.set()
@@ -1982,15 +1948,29 @@ def _seconds(ms: Any) -> str:
     return f"{value / 1000:.1f} s" if value >= 1000 else f"{value / 1000:.2g} s"
 
 
-def estimate_lines(reply: dict[str, Any], spec: Any, resolved: dict[str, Resolved]) -> list[str]:
-    """The two lines a run prints of a host's estimate: the models with
-    their figures and the room, then the verdict and what it costs."""
+def estimate_lines(
+    reply: dict[str, Any],
+    spec: Any,
+    resolved: dict[str, Resolved],
+    asked: Sequence[dict[str, Any]] = (),
+) -> list[str]:
+    """The two lines a run prints of a host's estimate of the loads ``asked``:
+    the models with their figures and the room, then the verdict and what it
+    costs. A model with no figure is named by its table, then why: not by its
+    repository or its folder first, as a host's words of it are."""
+    from wfpy._model_host import _model_label
+
+    labels = {
+        load["key"]: _model_label({**load, "revision": load["table"].get("revision")}) + ": "
+        for load in asked
+    }
     items = list(reply.get("models") or [])
     figures = []
     for item in items:
         name = str(item.get("name"))
         if item.get("weightsMb") is None:
-            figures.append(f"{name} ({item.get('why') or 'its weights are not known'})")
+            why = str(item.get("why") or "its weights are not known")
+            figures.append(f"{name} ({why.removeprefix(labels.get(str(item.get('key')), ''))})")
             continue
         parts = []
         if item.get("offload") not in (None, "none"):
@@ -2216,8 +2196,7 @@ def invoke_generation(
         # A download needs one of three permissions: the table's, this run's,
         # or a `wfpy models pull` before the run (which leaves nothing to do).
         download = bool(table.download or plan_options.get("allow_model_download"))
-        forms = load_forms(medium, input_ports, options)
-        load = load_request(resolved, medium, revision, variant, download, forms, [ask], ask.task)
+        load = load_request(resolved, medium, revision, variant, download, [ask])
         key = str(load["key"])
         local = plan_options.get("_wf_local_models")
         if isinstance(local, LocalModels):

@@ -6351,25 +6351,15 @@ def _in_the_host(engine: str) -> Engine:
 
 
 def _engine_of(said: Any) -> Engine:
-    """The host's side of the engine a request names: by its name, the
-    driver; by what wfpy says of a folder, one of its own. What is said of
-    an engine is of the request's model (its files), so two models of one
-    folder share nothing here."""
-    if isinstance(said, dict):
-        folder = str(said.get("folder") or "")
-        if not os.path.isabs(folder) and said.get("name") != DRIVER:
-            raise HostError("bad-request", f"the engine's folder {folder!r} is not absolute")
-        return WorkerEngine(str(said.get("name")), folder, said)
-    found = ENGINES.get(str(said or ""))
-    if found is None:
-        raise HostError("bad-request", f"no engine {said!r}")
-    return found
-
-
-#: The host's side of the engines a request may name without a folder, by
-#: name: each runs its models in workers.
-ENGINES: dict[str, Engine] = {DRIVER: WorkerEngine(DRIVER, about={"name": DRIVER})}
-
+    """The host's side of the engine a request names, by what wfpy says of
+    it: only the driver has no folder. What is said of an engine is of the
+    request's model (its files), so two models of one folder share nothing
+    here."""
+    about = said if isinstance(said, dict) else {}
+    folder = str(about.get("folder") or "")
+    if not os.path.isabs(folder) and about.get("name") != DRIVER:
+        raise HostError("bad-request", f"the engine's folder {folder!r} is not absolute")
+    return WorkerEngine(str(about.get("name")), folder, about)
 
 
 # ── The host ─────────────────────────────────────────────────────────────
@@ -7829,7 +7819,7 @@ class Host:
         for model in models:
             engine = _engine_of(model.get("engine"))
             key = str(model.get("key") or "")
-            offload = str(model.get("offload") or "none")
+            offload = str((model.get("table") or {}).get("offload") or "none")
             with self._guard:
                 known = dict(self._figures.get(key) or {})
                 loaded = key in self._loaded

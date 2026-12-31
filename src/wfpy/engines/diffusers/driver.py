@@ -300,7 +300,6 @@ class DiffusersModel:
         offload: str,
         pipe: Any,
         weights_mb: int,
-        notes: list[str],
         kind: str = "image",
         dtype_parts: dict[str, str] | None = None,
     ) -> None:
@@ -322,7 +321,6 @@ class DiffusersModel:
         #: The most memory one of its generations allocated on the device over
         #: what was allocated before it (CUDA only); None before the first.
         self.call_mb: int | None = None
-        self.notes = notes
         #: The LoRAs loaded into it, by adapter name (``_adapter_name``): the
         #: table's name, the file and its memory. They stay, turned off,
         #: between the calls that run with them; they go with the model.
@@ -349,18 +347,6 @@ class DiffusersModel:
             made.set_progress_bar_config(disable=True)
             self.pipelines[form] = made
         return self.pipelines[form]
-
-    def describe(self, packages: dict[str, str]) -> dict[str, Any]:
-        return {
-            "pipeline": type(self.pipelines[self.base]).__name__,
-            "weightsMb": self.weights_mb,
-            "device": self.device,
-            "dtype": self.dtype,
-            "dtypeParts": self.dtype_parts,
-            "offload": self.offload,
-            "packages": packages,
-            "notes": self.notes,
-        }
 
 
 class DiffusersEngine(FolderEngine):
@@ -428,13 +414,11 @@ class DiffusersEngine(FolderEngine):
                         case="does-not-import", python=_this_python(),
                     )  # fmt: skip
                     raise HostError("engine-missing", said) from None
-                if host.threads:
-                    torch.set_num_threads(int(host.threads))
                 self.packages = {
                     "torch": str(getattr(torch, "__version__", "")),
                     "diffusers": str(getattr(diffusers, "__version__", "")),
                 }
-                self._torch, self._diffusers = torch, diffusers
+                self._torch, self._diffusers, self._started = torch, diffusers, True
             return self._torch, self._diffusers
 
     # The cache and the download -------------------------------------------
@@ -465,47 +449,6 @@ class DiffusersEngine(FolderEngine):
         # Whole: a note of a download that did not finish is no longer true.
         _drop_pull_note(_hub_cache(), request)
         return folder, ""
-
-    def _folder(self, request: dict[str, Any], job: Job) -> str:
-        """The folder to load: a folder ``model`` names, or the model's in
-        the cache, downloaded first if it is not there and the request
-        allows it."""
-        model = str(request.get("model") or "")
-        label = _model_label(request)
-        if os.path.isabs(model):
-            if not os.path.isdir(model):
-                raise HostError("failed", f"this host has no folder {model}")
-            return model
-        folder, why = self._cached(request)
-        if folder is None:
-            if not request.get("download"):
-                raise HostError(
-                    "not-cached",
-                    f"{label} is not in the Hugging Face cache of host '{job.host.name}' "
-                    f"({_hub_cache()}): {why}",
-                )
-            self._download(request, job)
-            folder, why = self._cached(request)
-            if folder is None:
-                raise HostError(
-                    "download-failed",
-                    f"the cache of host '{job.host.name}' still lacks {label} after its "
-                    f"download: {why}",
-                )
-        return folder
-
-    def _answers(self, function: str) -> bool:
-        """What wfpy says of an engine comes with the request of a look. A
-        load has this one's name alone, and asks for its LoRAs."""
-        return function in ("look", "fetch") or super()._answers(function)
-
-    def _download(self, request: dict[str, Any], job: Job) -> None:
-        """Download the model of a load into the cache, by this file's
-        `fetch`: a cancel ends it at once."""
-        asked = self._asked({**request, "table": {
-            "revision": request.get("revision"), "variant": request.get("variant"),
-        }})  # fmt: skip
-        self._fetch(asked, job, "model", _not_here(hub_cache_of(os.environ), request, "-"))
 
     def _fetch(
         self, asked: dict[str, Any], job: Job, what: str, found: dict[str, Any], dry: bool = False,
@@ -560,140 +503,36 @@ class DiffusersEngine(FolderEngine):
         kept = _unfinished(hub_cache_of(os.environ), request, any_revision=True)
         return {**super()._discard(asked, door), "discarded": kept}
 
-    # Loading ----------------------------------------------------------------
+    # Its load, on the way through the door ---------------------------------
+
+    def _find(
+        self, asked: dict[str, Any], door: Any, may_fetch: bool,
+        download: Callable[[dict[str, Any]], None], job: Job,
+    ) -> None:  # fmt: skip
+        """The library first, so that its start is not the time of a load: the
+        look of one asks it what the standard library cannot say. And what this
+        host cannot do, so that no byte is fetched for a model it cannot run."""
+        if not self._started:
+            job.send("starting")
+            self._start_once(door)
+        self._call("device_and_offload", asked, door)
+        super()._find(asked, door, may_fetch, download, job)
+
+    def _refused(self, found: dict[str, Any], lora: str | None) -> dict[str, Any]:
+        """`weights_mb` says it, in the words a load has for it."""
+        return found
 
     def load(self, request: dict[str, Any], job: Job) -> Any:
-        host = job.host
-        if self._torch is None:
-            # Its process was started for a look that needed no library.
-            job.send("starting")
-            began = time.monotonic()
-            self._modules(host)
-            self.start_s = time.monotonic() - began
-        job.send("building")
-        torch, diffusers = self._modules(host)
-        label = _model_label(request)
-        name = str(request.get("name") or request.get("model") or "")
-        kind = str(request.get("kind") or "image")
-        if kind not in KIND_EXTS:
-            raise HostError("bad-request", f"kind {kind!r} is none of {', '.join(KIND_EXTS)}")
-        device = _torch_device(torch, host)
-        offload = str(request.get("offload") or "none")
-        if offload not in _OFFLOADS:
-            raise HostError("bad-request", f"offload {offload!r} is none of {', '.join(_OFFLOADS)}")
-        if offload != "none" and not device.startswith("cuda"):
-            raise HostError(
-                "bad-options",
-                f"{label}: offload = {offload!r} needs a CUDA GPU, and host '{host.name}' runs "
-                f'on {device}. Set offload = "none" in [models.{name}], or name a CUDA host '
-                "for it",
-            )
-        dtype_name = _dtype_name(str(request.get("dtype") or "auto"), device)
-        folder = self._folder(request, job)
-        index = _model_index(folder, label)
-        _import_classes(diffusers, request, str(index.get("_class_name")), label, host.name)
-        components = _check_folder(folder, index, label, diffusers)
-        # The class the model names: a video agent loads it, and an image
-        # agent is told when it names a video pipeline (no weight read yet).
-        named = getattr(diffusers, str(index.get("_class_name")))
-        task = str(request.get("task") or "")
-        if task not in HUB_TASKS or HUB_TASKS[task][1] != kind:
-            task = {"image": "text-to-image", "audio": "text-to-audio"}.get(kind, IMAGE_TO_VIDEO)
-        _check_class(diffusers, named.__name__, task, label)
-        _check_reference(diffusers, request, folder, index, label)
-        _check_packages(host, request, named.__name__, label, index)
-        parts = _part_dtypes(request, device, named.__name__, components, label)
-        _check_tokenizers(host, folder, index, label)
-        variant = str(request.get("variant") or "") or None
-        weights_mb = _weights_mb(
-            folder, components, variant, _DTYPE_BYTES[dtype_name], _part_bytes(parts)
-        )
-        if offload == "none":
-            # A model with an offload keeps its weights off the device. The
-            # room is made, or the load refused, before any weight is read.
-            host.make_room(job, weights_mb, torch=torch, device=device)
-        if job.cancel.cancelled.is_set():
-            raise Cancelled()
-        torch_dtype: Any = getattr(torch, dtype_name)
-        if parts:
-            # diffusers loads a part the dict does not name at float32: the
-            # default is always given.
-            torch_dtype = {
-                "default": torch_dtype,
-                **{part: getattr(torch, dtype) for part, dtype in parts.items()},
-            }
-        kwargs: dict[str, Any] = {
-            "torch_dtype": torch_dtype,
-            "use_safetensors": True,
-            "local_files_only": True,
-            "trust_remote_code": False,
-        }
-        if variant:
-            kwargs["variant"] = variant
-        # Out of memory is said by the worker (``_load_in_the_worker``).
-        passed: tuple[type[BaseException], ...] = (HostError, *_oom_types(torch))
-        notes: list[str] = []
-        pipe: Any = None
-        failed: HostError | None = None
-        try:
-            if kind in ("video", "audio"):
-                pipe = named.from_pretrained(folder, **kwargs)
-            else:
-                pipe = diffusers.AutoPipelineForText2Image.from_pretrained(folder, **kwargs)
-            if kind == "audio":
-                _check_sound_cancellable(pipe, label)
-            else:
-                _check_cancellable(pipe, label)
-            pipe.set_progress_bar_config(disable=True)
-            if offload == "none":
-                pipe.to(device)
-            elif offload == "model":
-                pipe.enable_model_cpu_offload(device=device)
-            elif offload == "sequential":
-                pipe.enable_sequential_cpu_offload(device=device)
-            else:
-                pipe.enable_group_offload(
-                    onload_device=torch.device(device), offload_type="leaf_level"
-                )
-            if request.get("vaeTiling"):
-                vae: Any = getattr(pipe, "vae", None)
-                if _tiles(vae):
-                    vae.enable_tiling()
-                else:
-                    notes.append(
-                        f"vae_tiling: {type(pipe).__name__} has no VAE that tiles; it is not tiled"
-                    )
-        except passed:
-            raise
-        except ValueError as exc:
-            if kind == "image":
-                # AutoPipelineForText2Image knows no text-to-image class for it.
-                failed = HostError(
-                    "unsupported-pipeline",
-                    f"{label}: diffusers has no text-to-image pipeline for it: {exc}",
-                )
-            else:
-                traceback.print_exc()
-                failed = HostError("failed", f"{label}: the load raised ValueError: {exc}")
-        except Exception as exc:  # noqa: BLE001 - said, once the memory is given back
-            traceback.print_exc()
-            failed = HostError("failed", f"{label}: the load raised {type(exc).__name__}: {exc}")
-        if failed is not None:
-            # Here, once the handler has ended: the error's traceback held
-            # the load's frames, and the tensors in them, which the worker
-            # then gives back to the device.
-            pipe = None
-            raise failed
-        return DiffusersModel(
-            host, label, device, dtype_name, offload, pipe, weights_mb, notes, kind, parts
-        )
-
-    def describe(self, model: Any) -> dict[str, Any]:
-        described: dict[str, Any] = model.describe(self.packages)
-        if self.start_s:
-            described["engineStartMs"] = int(self.start_s * 1000)
-            self.start_s = 0.0
-        return described
+        """As every engine's, but that the files of its LoRAs are found once
+        the model is loaded, and that the process holds the `DiffusersModel`
+        itself, which the generations below read."""
+        made = super().load({**request, "loras": []}, job)
+        model, said = made.value, made.described
+        model.value, model.described = model, {
+            **said["record"], "weightsMb": model.weights_mb, "device": model.device,
+            "packages": self.packages, "notes": said.get("notes", []),
+        }  # fmt: skip
+        return model
 
     # Generating -------------------------------------------------------------
 
@@ -1168,10 +1007,6 @@ class DiffusersEngine(FolderEngine):
             reply["negativePromptUnused"] = unused
         return reply
 
-    def release(self, model: Any) -> None:
-        model.pipelines.clear()
-        model.adapters.clear()
-
     def _lora_path(self, model: DiffusersModel, lora: dict[str, Any]) -> str:
         """The file of a call's LoRA, which the look of its load found; checked
         before any is loaded."""
@@ -1328,46 +1163,6 @@ class DiffusersEngine(FolderEngine):
         model.host.measure_from_now()
         load_ms = int((time.monotonic() - started) * 1000)
         return adapter, {"name": name, "loadMs": max(1, load_ms), "weightsMb": mb}
-
-    def estimate(self, request: dict[str, Any], host: Host) -> dict[str, Any]:
-        """The weights a load would put on the device, read from the files of
-        the model in the cache at the dtype it would load at, as the load's
-        own check reads them: nothing is loaded, and nothing downloaded."""
-        label = _model_label(request)
-        try:
-            torch, _ = self._modules(host)
-            device = _torch_device(torch, host)
-            model = str(request.get("model") or "")
-            if os.path.isabs(model):
-                if not os.path.isdir(model):
-                    return {"weightsMb": None, "why": f"the folder {model} does not exist"}
-                folder: str | None = model
-            else:
-                folder, why = self._cached(request)
-                if folder is None:
-                    return {
-                        "weightsMb": None,
-                        "cached": False,
-                        "why": f"not in the host's Hugging Face cache ({why})",
-                    }
-            index = _model_index(str(folder), label)
-            _check_reference(self._diffusers, request, str(folder), index, label)
-            _check_packages(host, request, str(index.get("_class_name")), label, index)
-            dtype = _dtype_name(str(request.get("dtype") or "auto"), device)
-            components = list(_components(index))
-            parts = _part_dtypes(
-                request, device, str(index.get("_class_name")), components, label
-            )
-        except HostError as exc:
-            return {"weightsMb": None, "why": exc.message}
-        variant = str(request.get("variant") or "") or None
-        weights = _weights_mb(
-            str(folder), components, variant, _DTYPE_BYTES[dtype], _part_bytes(parts)
-        )
-        said = {"weightsMb": weights, "cached": True, "device": device, "dtype": dtype}
-        if parts:
-            said["dtypeParts"] = parts
-        return said
 
 
 def _missing_message(host: Host, missing: list[str]) -> InParts:
@@ -1727,6 +1522,8 @@ def _model_index(folder: str, label: str, where: str | None = None) -> dict[str,
     read or it is not an object; ``where`` names the folder in the words
     (``inspect`` reads a repository's through a folder of its own)."""
     where = where or folder
+    if not os.path.isdir(folder):
+        raise HostError("failed", f"this host has no folder {folder}")
     try:
         with open(os.path.join(folder, "model_index.json"), encoding="utf-8") as fp:
             index = json.load(fp)
@@ -3135,19 +2932,6 @@ def _import_classes(
             raise HostError("engine-missing", said) from None
 
 
-def _check_packages(
-    host: Host, request: dict[str, Any], name: str, label: str, index: Any = None
-) -> None:
-    """Refuse (``engine-missing``), before any weight is read, a load or an
-    estimate whose classes call a package this interpreter lacks, or whose
-    components' classes need one (`COMPONENT_PACKAGES`)."""
-    said = packages_refused([name, *_component_classes(index)], label, host.name)
-    for form in _classes_loaded(request, name)[1:]:
-        said = said or packages_refused([form], label, host.name, _TO_VIDEO_FROM_A_PICTURE)
-    if said is not None:
-        raise HostError("engine-missing", said)
-
-
 #: The defaults of the configs `_image_form_refused` reads, as diffusers
 #: 0.43.0 writes them (``WanTransformer3DModel.__init__``'s ``in_channels``
 #: and ``image_dim``, ``AutoencoderKLWan.__init__``'s ``z_dim`` and
@@ -3311,20 +3095,27 @@ def _folder_configs(folder: str, index: dict[str, Any]) -> tuple[Any, list[Any],
 
 class Refusals(dict):  # type: ignore[type-arg]
     """What `refused_before_load` found: each kind's detail, the load's
-    words (``refusedAtLoad``), and in ``parts`` each kind's facts
+    words (``refusedAtLoad``), in ``parts`` each kind's facts
     (``refusedAtLoadParts``: ``case`` and what wfpy builds its plain words
     from: a package and its install line, a part and the parts that take a
-    dtype)."""
+    dtype), and in ``errors`` what a load raises for it (`weights_mb`), of
+    each kind that no generation says better."""
 
     def __init__(self) -> None:
         super().__init__()
         self.parts: dict[str, dict[str, Any]] = {}
+        self.errors: dict[str, HostError] = {}
 
-    def add(self, kind: str, message: str, **facts: Any) -> None:
-        """``message`` the load's words; ``facts`` its parts, whose
-        ``detail`` (the technical facts alone) is, where not given, what
-        the message says after ``Detail:``, or the message."""
+    def add(
+        self, kind: str, message: str, error: HostError | None = None, **facts: Any
+    ) -> None:
+        """``message`` the load's words, and ``error`` as it raises them;
+        ``facts`` its parts, whose ``detail`` (the technical facts alone) is,
+        where not given, what the message says after ``Detail:``, or the
+        message."""
         self[kind] = message
+        if error is not None:
+            self.errors[kind] = error
         detail = facts.pop("detail", None) or message.partition(" Detail: ")[2] or message
         self.parts[kind] = {"detail": detail, **facts}
 
@@ -3418,11 +3209,11 @@ def refused_before_load(
         takes = sorted(PART_DTYPES.get(name, {}))
         absent = [p for p in parts if p not in components]
         if absent:
-            said.add("dtype", exc.message, case="no-such-part", part=absent[0],
+            said.add("dtype", exc.message, exc, case="no-such-part", part=absent[0],
                      parts=sorted(components))  # fmt: skip
         else:
             part = next((p for p in parts if p not in takes), parts[0] if parts else "")
-            said.add("dtype", exc.message, case="part-takes-no-dtype", part=part, takes=takes,
+            said.add("dtype", exc.message, exc, case="part-takes-no-dtype", part=part, takes=takes,
                      dtype=str((request.get("dtypeParts") or {}).get(part) or ""))  # fmt: skip
     if diffusers is not None:
         _class_refusals(said, diffusers, index, request, label)
@@ -3460,7 +3251,9 @@ def refused_before_load(
         own = [name, *_component_classes(index)]
         lacking = packages_lacking(own, host_name)
         if lacking is not None:
-            said.add("packages", str(packages_refused(own, label, host_name) or ""), **lacking)
+            refusal = packages_refused(own, label, host_name) or ""
+            error = HostError("engine-missing", refusal)
+            said.add("packages", str(refusal), error, **lacking)
     lengths = request.get("seconds")
     if isinstance(lengths, dict) and lengths:
         try:
@@ -3494,13 +3287,15 @@ def refused_before_load(
         case = "unread"
         why = f"its configs do not say whether its image-to-video form runs its weights: {exc}"
     if why is not None:
-        said.add(IMAGE_TO_VIDEO, _reference_detail(label, name, why), case=case)
+        error = _reference_refusal(label, name, why)
+        said.add(IMAGE_TO_VIDEO, _reference_detail(label, name, why), error, case=case)
     elif host_name is not None and name in VIDEO_IMAGE_FORMS:
         form = VIDEO_IMAGE_FORMS[name]
         lacking = packages_lacking([form], host_name)
         if lacking is not None:
-            refusal = packages_refused([form], label, host_name, _TO_VIDEO_FROM_A_PICTURE)
-            said.add(IMAGE_TO_VIDEO, str(refusal or ""), **lacking)
+            refusal = packages_refused([form], label, host_name, _TO_VIDEO_FROM_A_PICTURE) or ""
+            error = HostError("engine-missing", refusal)
+            said.add(IMAGE_TO_VIDEO, str(refusal), error, **lacking)
     return said
 
 
@@ -3516,25 +3311,25 @@ def _class_refusals(
         try:
             _check_classes(index, label, diffusers)
         except HostError as exc:
-            said.add("task", exc.message, case="no-such-class",
+            said.add("task", exc.message, exc, case="no-such-class",
                      agents={agent: {"case": "no-such-class"} for agent in tasks})  # fmt: skip
             return
     elif not isinstance(getattr(diffusers, name, None), type):
         return  # the look at its files says so
     refused: dict[str, dict[str, Any]] = {}
-    first = ""
+    first: HostError | None = None
     for agent, task in sorted(tasks.items()) or [("", _own_task(getattr(diffusers, name)))]:
         try:
             _check_class(diffusers, name, task, label)
         except ClassRefused as exc:
             if exc.kind == "inputs":
-                said.add("inputs", exc.message, **exc.facts)
+                said.add("inputs", exc.message, exc, **exc.facts)
                 return
-            first = first or exc.message
+            first = first or exc
             refused[agent] = {**exc.facts, "task": task}
-    if refused:
+    if first is not None:
         facts = next(iter(refused.values()))
-        said.add("task", first, case=facts["case"], agents=refused if tasks else {},
+        said.add("task", first.message, first, case=facts["case"], agents=refused if tasks else {},
                  **{k: v for k, v in facts.items() if k != "case"})  # fmt: skip
 
 
@@ -3546,6 +3341,177 @@ def _tasks_known(request: dict[str, Any], runs: list[str] | None) -> bool:
     --check`` of a folder), is left to a run's check and to the load."""
     tasks = {str(task) for task in (request.get("tasks") or {}).values()}
     return tasks <= set(runs or ()) and runs != []
+
+
+# ── The load (docs/proposals/engines.md, "The functions") ───────────────
+
+
+def start(job: Any) -> None:
+    job._engine._modules(job._host)
+
+
+def device_and_offload(request: dict[str, Any], job: Any) -> tuple[str, str]:
+    """Where a load puts its model. What this host cannot do, whatever is in
+    the model's files, is refused here: its device, an offload, a dtype. A load
+    asks it before its look, after which the model may be downloaded."""
+    torch, _ = job._engine._modules(job._host)
+    table, kind = request["table"], request["kind"]
+    if kind not in KIND_EXTS:
+        raise HostError("bad-request", f"kind {kind!r} is none of {', '.join(KIND_EXTS)}")
+    device = job.device or job.torch_device(torch)
+    offload = str(table.get("offload") or "none")
+    if offload not in _OFFLOADS:
+        raise HostError("bad-request", f"offload {offload!r} is none of {', '.join(_OFFLOADS)}")
+    if offload != "none" and not device.startswith("cuda"):
+        label = _model_label(_in_a_loads_words({**request, "what": "model"}))
+        raise HostError(
+            "bad-options",
+            f"{label}: offload = {offload!r} needs a CUDA GPU, and host '{job._host.name}' runs "
+            f'on {device}. Set offload = "none" in [models.{request["name"]}], or name a CUDA '
+            "host for it",
+        )
+    _dtypes(table, device)
+    return device, offload
+
+
+def weights_mb(request: dict[str, Any], job: Any) -> float:
+    """The weights a load puts on the device, read from the headers of the
+    model's files at the dtype it loads at; 0 with an offload, which keeps
+    them in the computer's memory. Before any weight is read, what the model
+    or this host cannot do for the agents is refused, by the look's own
+    function (`refused_before_load`) in a load's words."""
+    engine, host = job._engine, job._host
+    device, offload = device_and_offload(request, job)
+    _, diffusers = engine._modules(host)
+    asked = _in_a_loads_words({**request, "what": "model"})
+    kind, label = request["kind"], _model_label(asked)
+    folder = request["folder"]
+    if folder is None:
+        # The run's estimate, which asks no look.
+        folder, why = engine._cached(asked)
+        if folder is None:
+            raise HostError("not-cached", f"not in the host's Hugging Face cache ({why})")
+    index = _model_index(folder, label)
+    name = str(index.get("_class_name"))
+    if not asked["tasks"]:
+        # Of no agent: what its kind is, and no picture given to it.
+        of_its_kind = {"image": "text-to-image", "audio": "text-to-audio"}.get(kind, IMAGE_TO_VIDEO)
+        asked.update(tasks={"": of_its_kind}, forms=[])
+    _import_classes(diffusers, asked, name, label, host.name)
+    _check_folder(folder, index, label, diffusers)
+    refused = refused_before_load(
+        diffusers, asked, index, lambda: _folder_configs(folder, index), label, host.name
+    )
+    errors = refused.errors if refused is not None else {}
+    for of in ("inputs", "task", IMAGE_TO_VIDEO, "packages", "dtype"):
+        if of in errors:
+            raise errors[of]
+    if offload != "none":
+        return 0
+    # 0 would say that the model is kept off the device.
+    return _weights_of_a_load(request["table"], folder, index, device) or 0.5
+
+
+def _dtypes(table: dict[str, Any], device: str) -> tuple[str, dict[str, str]]:
+    """The dtype a load gives a model, and that of each part its table gives
+    one of its own, for ``device``."""
+    given = table.get("dtype")
+    parts = dict(given) if isinstance(given, dict) else {"default": given}
+    default = _dtype_name(str(parts.pop("default", None) or "auto"), device)
+    return default, {part: _dtype_name(str(dtype), device) for part, dtype in parts.items()}
+
+
+def _weights_of_a_load(
+    table: dict[str, Any], folder: str, index: dict[str, Any], device: str
+) -> int:
+    dtype, parts = _dtypes(table, device)
+    size, sizes = _DTYPE_BYTES[dtype], _part_bytes(parts)
+    variant = str(table.get("variant") or "") or None
+    return _weights_mb(folder, list(_components(index)), variant, size, sizes)
+
+
+def load(request: dict[str, Any], job: Any) -> DiffusersModel:
+    """The pipeline the model names, on the device or with its offload. It
+    reads safetensors only, runs no code that comes with a model, and
+    downloads nothing."""
+    torch, diffusers = job._engine._modules(job._host)
+    device, table, kind, folder = job.device, request["table"], request["kind"], request["folder"]
+    label = _model_label({"model": request["model"], "revision": table.get("revision")})
+    offload = str(table.get("offload") or "none")
+    dtype, parts = _dtypes(table, device)
+    index = _model_index(folder, label)
+    kwargs: dict[str, Any] = {
+        "torch_dtype": getattr(torch, dtype),
+        "use_safetensors": True,
+        "local_files_only": True,
+        "trust_remote_code": False,
+    }
+    if parts:
+        # diffusers loads a part the dict does not name at float32: the
+        # default is always given.
+        named = {part: getattr(torch, its) for part, its in parts.items()}
+        kwargs["torch_dtype"] = {"default": kwargs["torch_dtype"], **named}
+    if table.get("variant"):
+        kwargs["variant"] = str(table["variant"])
+    pipe: Any = None
+    try:
+        if kind in ("video", "audio"):
+            pipe = getattr(diffusers, index["_class_name"]).from_pretrained(folder, **kwargs)
+        else:
+            pipe = diffusers.AutoPipelineForText2Image.from_pretrained(folder, **kwargs)
+        if kind == "audio":
+            _check_sound_cancellable(pipe, label)
+        else:
+            _check_cancellable(pipe, label)
+        pipe.set_progress_bar_config(disable=True)
+        if offload == "none":
+            pipe.to(device)
+        elif offload == "model":
+            pipe.enable_model_cpu_offload(device=device)
+        elif offload == "sequential":
+            pipe.enable_sequential_cpu_offload(device=device)
+        else:
+            pipe.enable_group_offload(onload_device=torch.device(device), offload_type="leaf_level")
+        if table.get("vae_tiling"):
+            vae: Any = getattr(pipe, "vae", None)
+            if _tiles(vae):
+                vae.enable_tiling()
+            else:
+                job.note(
+                    f"vae_tiling: {type(pipe).__name__} has no VAE that tiles; it is not tiled"
+                )
+        failed: HostError | None = None
+    except HostError:
+        raise
+    except _oom_types(torch) as exc:
+        # The process holds no model yet, and is kept.
+        said = _oom_message(job._host, device, "loading", str(request["name"]), exc)
+        failed = HostError("out-of-memory", said)
+    except ValueError as exc:
+        if kind == "image":
+            # AutoPipelineForText2Image knows no text-to-image class for it.
+            said = f"{label}: diffusers has no text-to-image pipeline for it: {exc}"
+            failed = HostError("unsupported-pipeline", said)
+        else:
+            traceback.print_exc()
+            failed = HostError("failed", f"{label}: the load raised ValueError: {exc}")
+    except Exception as exc:  # noqa: BLE001 - said, once the memory is given back
+        traceback.print_exc()
+        failed = HostError("failed", f"{label}: the load raised {type(exc).__name__}: {exc}")
+    if failed is not None:
+        # Here, once the handler has ended: the error's traceback held the
+        # load's frames, and the tensors in them, which the process then
+        # gives back to the device.
+        pipe = None
+        raise failed
+    job.record(pipeline=type(pipe).__name__, dtype=dtype, dtypeParts=parts, offload=offload)
+    mb = _weights_of_a_load(table, folder, index, device)
+    return DiffusersModel(job._host, label, device, dtype, offload, pipe, mb, kind, parts)
+
+
+def release(model: DiffusersModel, job: Any) -> None:
+    model.pipelines.clear()
+    model.adapters.clear()
 
 
 # ── The look (docs/proposals/engines.md, "`look`") ──────────────────────
@@ -3579,6 +3545,13 @@ def look(request: dict[str, Any], job: Any) -> dict[str, Any]:
     engine, host, label = job._engine, job._host, _model_label(asked)
     named = str(asked["name"])  # a refusal is of a table, which a person knows by its name
     folder = request["folder"]
+
+    def library() -> Any:
+        """diffusers, where it can make the classes of this model."""
+        engine._modules(host)
+        _import_classes(engine._diffusers, asked, str(index.get("_class_name")), label, host.name)
+        return engine._diffusers
+
     if folder is None:
         repo = _repo_folder(cache, asked["model"])
         why = None
@@ -3592,7 +3565,7 @@ def look(request: dict[str, Any], job: Any) -> dict[str, Any]:
         if folder is None:
             return _not_here(cache, asked, why)
         index = _model_index(folder, label)
-        _check_folder(folder, index, label, engine._diffusers)
+        _check_folder(folder, index, label, library())
     else:
         index = _model_index(folder, label)
     _check_tokenizers(host, folder, index, label)
@@ -3607,8 +3580,7 @@ def look(request: dict[str, Any], job: Any) -> dict[str, Any]:
         runs = [_task_of(request["kind"], ask["inputs"]) for ask in request.get("answered") or []]
         refused = refused_before_load(None, asked, index, configs, named, host.name, runs or None)
     if refused is None:
-        engine._modules(host)
-        refused = refused_before_load(engine._diffusers, asked, index, configs, named, host.name)
+        refused = refused_before_load(library(), asked, index, configs, named, host.name)
     here = [folder] if not os.path.isabs(asked["model"]) else []
     return {
         "folder": folder,
@@ -3985,26 +3957,6 @@ def _task_said(facts: dict[str, Any], agent: str | None) -> tuple[str, str, str 
         "Choose another model, or install a newer diffusers in the Python of the model host.",
         check,
     )
-
-
-def _check_reference(
-    diffusers: Any, request: dict[str, Any], folder: str, index: dict[str, Any], label: str
-) -> None:
-    """Refuse (``unsupported-pipeline``), before any weight is read, a load
-    or an estimate whose request names the image-to-video form (an agent
-    that gives a reference) of a video model the rule refuses."""
-    if IMAGE_TO_VIDEO not in list(request.get("forms") or []):
-        return
-    name = str(index.get("_class_name"))
-    named = getattr(diffusers, name, None)
-    if named is None or not _makes_frames(named):
-        return
-    try:
-        why = _reference_refused(diffusers, name, lambda: _folder_configs(folder, index))
-    except ConfigNotRead as exc:
-        why = f"its configs do not say whether its image-to-video form runs its weights: {exc}"
-    if why is not None:
-        raise _reference_refusal(label, name, why)
 
 
 def _image_form_of(diffusers: Any, pipe: Any, label: str) -> Any:

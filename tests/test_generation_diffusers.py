@@ -47,7 +47,19 @@ import pytest
 
 import fake_engine
 import wfpy
-from wfpy import File, Port, _ready_notes, action, agent, connect, guard, run, task, workflow
+from wfpy import (
+    File,
+    Port,
+    _engines,
+    _ready_notes,
+    action,
+    agent,
+    connect,
+    guard,
+    run,
+    task,
+    workflow,
+)
 from wfpy import _generation_runtime as gen
 from wfpy import _model_host as host_program
 from wfpy import _model_host_client as _client_module
@@ -1411,6 +1423,7 @@ def test_device_dtype_and_offload_act_on_the_load(
     env: dict[str, str],
     dtype: str,
     placed: tuple[str, str],
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     source = _project(tmp_path, stub_python, _folder_model(tmp_path, table=model), host=host, **env)
     _run(_flow(_illustrator()), tmp_path, source)
@@ -1422,23 +1435,52 @@ def test_device_dtype_and_offload_act_on_the_load(
     else:
         (offload,) = _events(tmp_path, "pipe.offload")
         assert (offload["kind"], offload["device"]) == (how, device)
+        assert f"; {dtype} on {device}, offload {how}; " in capsys.readouterr().out
         assert _events(tmp_path, "pipe.to") == []
     (call,) = _events(tmp_path, "pipe.call")
     assert call["generator_devices"] == [device]
 
 
-def test_an_offload_off_cuda_is_refused(tmp_path: Path, stub_python: str) -> None:
-    source = _project(
-        tmp_path,
-        stub_python,
-        _folder_model(tmp_path, table='offload = "model"'),
-        host='device = "cpu"',
-    )
+#: A model of the hub that is not here, and that the run may download.
+VEGA = '[models.vega]\nmodel = "org/vega"\nvariant = "fp16"\n'
+
+
+def test_an_offload_off_cuda_is_refused_with_nothing_downloaded(
+    tmp_path: Path, stub_python: str
+) -> None:
+    _publish(tmp_path, "org/vega")
+    table = VEGA + 'offload = "model"\n'
+    source = _project(tmp_path, stub_python, table, host='device = "cpu"', download=True)
     with pytest.raises(ModelHostError) as err:
-        _run(_flow(_illustrator()), tmp_path, source)
+        _run(_flow(_illustrator("vega")), tmp_path, source)
     assert err.value.code == "bad-options"
     assert "offload = 'model'" in str(err.value) and "runs on cpu" in str(err.value)
-    assert _events(tmp_path, "from_pretrained") == []
+    assert _events(tmp_path, "download.files") == _events(tmp_path, "from_pretrained") == []
+
+
+def test_what_the_request_alone_refuses_is_said_with_nothing_downloaded(
+    tmp_path: Path, stub_python: str
+) -> None:
+    _publish(tmp_path, "org/vega")
+    said = {"dtype": "int3", "offload": "disk", "kind": "scent"}
+    with _stub_host(tmp_path, stub_python) as host:
+        for key, value in said.items():
+            load = _load(Path("org/vega"), download=True, **{key: value})
+            with pytest.raises(ModelHostError, match=f"{key} '{value}' is none of"):
+                host.request(load, timeout=60)
+    assert _events(tmp_path, "download.files") == []
+
+
+def test_the_estimate_says_why_a_model_has_no_figure_before_its_folder(
+    tmp_path: Path, stub_python: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Its table has named the model: the reason comes next."""
+    folder = json.dumps(str(_pipeline(tmp_path / "models" / "m")))
+    tables = f'[models.a]\nmodel = {folder}\noffload = "model"\n[models.b]\nmodel = {folder}\n'
+    source = _project(tmp_path, stub_python, tables, host='device = "cpu"')
+    with pytest.raises(ModelHostError, match="needs a CUDA GPU"):
+        _run(_flow(_illustrator("a"), _illustrator("b")), tmp_path, source)
+    assert "local models: a (offload = 'model' needs a CUDA GPU, and" in capsys.readouterr().out
 
 
 def test_vae_tiling_acts_and_is_part_of_the_load_key(tmp_path: Path, stub_python: str) -> None:
@@ -2049,11 +2091,14 @@ def test_a_firing_says_when_its_model_is_loaded_again(
 def test_a_device_the_build_cannot_run_on_is_refused(
     tmp_path: Path, stub_python: str, host: str, env: dict[str, str], said: str
 ) -> None:
-    source = _project(tmp_path, stub_python, _folder_model(tmp_path), host=host, **env)
+    """At once: its model, which this run may download, is not fetched."""
+    _publish(tmp_path, "org/vega")
+    source = _project(tmp_path, stub_python, VEGA, host=host, download=True, **env)
     with pytest.raises(ModelHostError) as err:
-        _run(_flow(_illustrator()), tmp_path, source)
+        _run(_flow(_illustrator("vega")), tmp_path, source)
     assert err.value.code == "device-unsupported"
     assert said in str(err.value)
+    assert _events(tmp_path, "download.files") == []
 
 
 def test_a_newer_device_runs_on_kernels_of_its_major(tmp_path: Path, stub_python: str) -> None:
@@ -2100,16 +2145,19 @@ def _stub_host(
 
 
 def _load(folder: Path, **fields: Any) -> dict[str, Any]:
+    """The load of no agent (``asks``), with the table's own keys among the
+    ``fields``."""
+    table = {"dtype": "auto", "offload": "none", "vae_tiling": False, "variant": "fp16"}
+    table |= {key: fields.pop(key) for key in table if key in fields}
     return {
         "op": "load",
         "key": str(folder),
-        "engine": "diffusers",
+        "engine": _engines.driver().host_said(""),
         "name": "m",
         "model": str(folder),
-        "variant": "fp16",
-        "dtype": "auto",
         "kind": "image",
-        "offload": "none",
+        "table": table,
+        "asks": [],
         **fields,
     }
 
@@ -2325,15 +2373,11 @@ def test_every_look_and_download_asks_for_safetensors_and_no_code(
     # In the host and in its download process.
     assert len({entry["pid"] for entry in asked}) == 2
     assert all(e["disabled"] == {"implicit_token": "1", "telemetry": "1"} for e in asked)
-    # The run's check before it starts finds no folder of the model in the
-    # cache, with no library (it reads the hub's index and configs, no
-    # weight), then the load: a look into the cache, the download, and the
-    # look after it.
-    assert [entry["local_files_only"] for entry in asked if "local_files_only" in entry] == [
-        True,
-        True,
-    ]
-    assert len(asked) == 3
+    # The run's check before it starts and the load's look find no folder of
+    # the model in the cache, with no library (the check reads the hub's index
+    # and configs, no weight); then the download, and the look after it.
+    assert [entry["local_files_only"] for entry in asked if "local_files_only" in entry] == [True]
+    assert len(asked) == 2
     for entry in asked:
         assert entry["use_safetensors"] is True and entry["trust_remote_code"] is False
         assert entry["token"] is False and entry["variant"] == "fp16"
@@ -4707,6 +4751,9 @@ def test_a_loads_time_leaves_out_its_download(tmp_path: Path, stub_python: str) 
     (downloaded,) = [e for e in events if e.get("event") == "downloaded"]
     download_ms = 1000 * downloaded["seconds"]
     assert download_ms > 1500, downloaded
+    # A model is said to be built once its files are there.
+    said = [e.get("event") for e in events]
+    assert said.count("building") == 1 and said.index("downloaded") < said.index("building")
     # The load's time is a load of what is then in the cache, as the second
     # load shows: half the download's time would be in it otherwise.
     assert loaded["loadMs"] < again["loadMs"] + download_ms / 2, (loaded["loadMs"], download_ms)
@@ -7212,12 +7259,8 @@ def test_a_loras_first_load_is_not_in_its_generations_figure(
 def test_release_forgets_the_models_adapters() -> None:
     """A released model's pipelines and adapters go together: an adapter
     left recorded would be taken as loaded into the pipeline made again."""
-    engine = driver.DiffusersEngine.__new__(driver.DiffusersEngine)
-    engine._torch = None
-    model = types.SimpleNamespace(
-        pipelines={"text-to-image": object()}, adapters={"wfpy_x": {}}, device="cpu"
-    )
-    engine.release(model)
+    model = types.SimpleNamespace(pipelines={"text-to-image": object()}, adapters={"wfpy_x": {}})
+    driver.release(model, None)
     assert model.pipelines == {} and model.adapters == {}
 
 
@@ -7789,8 +7832,8 @@ def test_a_firing_of_the_driver_says_where_it_is(
 def test_the_load_goes_on_after_its_download(
     tmp_path: Path, stub_python: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A model fetched in the middle of its load: ``loading`` comes again
-    after ``downloaded``, so that the last event is the stage."""
+    """A model that its load fetches first: ``loading`` comes after
+    ``downloaded``, so that the last event is the stage."""
     seen: list[dict[str, Any]] = []
     monkeypatch.setattr(RunEventStream, "publish", lambda self, event: seen.append(dict(event)))
     _publish(tmp_path, "org/vega")
@@ -7805,7 +7848,6 @@ def test_the_load_goes_on_after_its_download(
     assert kinds == [
         # The check found no folder of the model, and imported no library.
         "starting",
-        "loading",
         "downloading",
         "downloaded",
         "loading",
@@ -7956,7 +7998,7 @@ def test_vae_tiling_on_a_vae_that_cannot_tile(tmp_path: Path, stub_python: str) 
     wrote is refused; the table's ``vae_tiling`` loads it, and says so."""
     folder = _video_pipeline(tmp_path / "models" / "v", cls="StubVideoPipelineWithoutTiling")
     with _stub_host(tmp_path, stub_python) as host:
-        loaded = host.request(_video_load(folder, vaeTiling=True), timeout=60)
+        loaded = host.request(_video_load(folder, vae_tiling=True), timeout=60)
         reply = host.request(_video_generate(tmp_path, folder, {"steps": 1}), timeout=60)
         with pytest.raises(ModelHostError) as err:
             on = {"steps": 1, "vae_tiling": True}
@@ -8131,8 +8173,8 @@ def test_a_text_to_video_model_makes_image_to_video_where_its_configs_say_it_can
 
 
 #: What a load, an estimate and a check are told of an agent that gives
-#: its video model a reference (`_generation_runtime.load_forms`).
-REFERENCE = {"forms": ["image-to-video"]}
+#: its video model a reference (`_generation_runtime.ask_of`).
+REFERENCE = {"asks": [{"agent": "f", "inputs": ["text", "reference"], "options": {}}]}
 #: The end of each refusal of a reference, the generation's words.
 CANNOT_TAKE = {
     "t2v": "WanPipeline takes no input image, and its transformer "
@@ -8179,10 +8221,73 @@ def test_a_reference_its_model_cannot_take_is_refused_before_any_weight_is_read(
     for name, said in CANNOT_TAKE.items():
         assert refused[name].code == "unsupported-pipeline"
         assert str(refused[name]).endswith(said), refused[name]
+        assert str(folders[name]) in str(refused[name])  # the model, not the table's name
     t2v, cog, ti2v = estimate["models"]
     assert t2v["weightsMb"] is None and t2v["why"].endswith(CANNOT_TAKE["t2v"])
     assert cog["weightsMb"] is None and cog["why"].endswith(CANNOT_TAKE["cog"])
     assert ti2v["weightsMb"] is not None
+
+
+def _asked(*inputs: str) -> list[dict[str, Any]]:
+    """What one agent asks of its model, by the roles of its inputs."""
+    return [{"agent": "f", "inputs": ["text", *inputs], "options": {}}]
+
+
+def test_a_check_a_load_and_an_estimate_refuse_a_model_alike(
+    tmp_path: Path, stub_python: str
+) -> None:
+    """One function says what a model or its host cannot do for an agent: the
+    check before a run says it for a person, and a load and an estimate, which
+    read no weight, in the words of a load."""
+    models = tmp_path / "models"
+    by_picture = _video_pipeline(models / "i2v", cls="CogVideoXImageToVideoPipeline")
+    text_alone, pictures = _video_pipeline(models / "cog"), _pipeline(models / "xl")
+    no_prompt = _video_pipeline(models / "svd", cls="StableVideoDiffusionPipeline")
+    loads = {
+        "its class needs a picture": _video_load(by_picture, asks=_asked()),
+        "its class takes no prompt": _video_load(no_prompt, asks=_asked("reference")),
+        "it makes pictures": _video_load(pictures, asks=_asked()),
+        "it makes videos": _load(text_alone, variant=None, asks=_asked()),
+        "it takes no picture": _video_load(text_alone, asks=_asked("reference")),
+        "it has no such part": _load(pictures, dtype={"image_encoder": "float32"}, asks=_asked()),
+        "its part takes no dtype": _load(pictures, dtype={"vae": "float32"}, asks=_asked()),
+        "it is not there": _load(models / "gone", asks=_asked()),
+    }
+    # The check says the table's name, a load the model: here one word.
+    loads = {why: {**load, "key": why, "name": load["model"]} for why, load in loads.items()}
+    refused = {}
+    with _stub_host(tmp_path, stub_python) as host:
+        estimated = host.request({"op": "estimate", "models": [*loads.values()]}, timeout=60)
+        for why, load in loads.items():
+            with pytest.raises(ModelHostError) as error:
+                host.request(load, timeout=60)
+            refused[why] = error.value
+        for why, load in loads.items():
+            if why == "it is not there":
+                with pytest.raises(ModelHostError, match="this host has no folder") as error:
+                    host.request({**load, "op": "pull"}, timeout=60)
+                assert str(error.value) == str(refused[why])
+                continue
+            (said,) = host.request({**load, "op": "pull"}, timeout=60)["refusals"]
+            assert said["code"] == refused[why].code, why
+            words = said["message"]
+            if why == "it takes no picture":  # said for a person first, by both
+                words = said["detail"].removeprefix(f"{load['model']}: ")
+            assert words in str(refused[why]), why
+    assert {m["key"]: (m["weightsMb"], m["why"]) for m in estimated["models"]} == {
+        why: (None, str(error)) for why, error in refused.items()
+    }
+    assert not _events(tmp_path, "from_pretrained")
+
+
+def test_the_driver_is_loaded_by_the_functions_every_engine_has() -> None:
+    """What a load does is in `driver.start`, `weights_mb`, `load` and
+    `release`, which the door calls; its class adds what the generations of
+    it still read."""
+    assert all(callable(getattr(driver, name)) for name in ("start", "weights_mb", "release"))
+    assert driver.load is not driver.DiffusersEngine.load
+    own = {"estimate", "release", "describe", "_answers", "_folder", "_download"}
+    assert not own & set(vars(driver.DiffusersEngine))
 
 
 def test_a_run_that_gives_a_model_a_reference_it_cannot_take_is_refused_before_it_starts(
@@ -8770,15 +8875,15 @@ def test_a_part_at_a_dtype_of_its_own_is_loaded_where_the_pipeline_casts_to_it(
     with _stub_host(tmp_path, stub_python) as host:
         whole = host.request(_video_load(wan, dtype="float16"), timeout=60)
         parted = host.request(
-            _video_load(wan, key="parted", dtype="float16", dtypeParts={"vae": "float32"}),
+            _video_load(wan, key="parted", dtype={"default": "float16", "vae": "float32"}),
             timeout=60,
         )
         request = _video_generate(tmp_path, wan, {"steps": 1, "size": "64x48", "frames": 5})
         host.request({**request, "key": "parted"}, timeout=60)
         for name, folder, load in (
-            ("absent", wan, _video_load(wan, key="a", dtypeParts={"image_encoder": "float32"})),
-            ("uncast", wan, _video_load(wan, key="b", dtypeParts={"text_encoder": "float32"})),
-            ("xl", xl, _load(xl, key="c", dtype="float16", dtypeParts={"vae": "float32"})),
+            ("absent", wan, _video_load(wan, key="a", dtype={"image_encoder": "float32"})),
+            ("uncast", wan, _video_load(wan, key="b", dtype={"text_encoder": "float32"})),
+            ("xl", xl, _load(xl, key="c", dtype={"default": "float16", "vae": "float32"})),
         ):
             with pytest.raises(ModelHostError) as error:
                 host.request(load, timeout=60)
@@ -8831,7 +8936,7 @@ def test_a_blank_video_names_the_dtypes_in_force_and_the_parts_that_can_differ(
 ) -> None:
     wan = _video_pipeline(tmp_path / "models" / "wan", cls="WanPipeline", **WAN_T2V)
     with _stub_host(tmp_path, stub_python, WFPY_STUB_NONFINITE="overflow") as host:
-        host.request(_video_load(wan, dtype="float16", dtypeParts={"vae": "bfloat16"}), timeout=60)
+        host.request(_video_load(wan, dtype={"default": "float16", "vae": "bfloat16"}), timeout=60)
         request = _video_generate(tmp_path, wan, {"steps": 1, "size": "64x48", "frames": 5})
         with pytest.raises(ModelHostError) as blank:
             host.request({**request, "prompt": "overflow"}, timeout=60)
@@ -9382,12 +9487,12 @@ def test_the_estimate_reads_the_weights_from_the_files_and_the_room_from_the_dev
     not in the cache is said as such, not guessed. Nothing is loaded."""
     folder = _pipeline(tmp_path / "models" / "a", unet_mb=1500)
     missing = {**_load(folder, key="hub", name="hub"), "model": "org/not-here"}
+    models = [_load(folder, key="a", name="a"), missing, _load(folder, key="off", offload="model")]
     with _stub_host(tmp_path, stub_python, WFPY_STUB_FREE_MB=3000) as host:
-        reply = host.request(
-            {"op": "estimate", "models": [_load(folder, key="a", name="a"), missing]}, timeout=60
-        )
+        reply = host.request({"op": "estimate", "models": models}, timeout=60)
     assert _events(tmp_path, "from_pretrained") == []
-    a, hub = reply["models"]
+    a, hub, off = reply["models"]
+    assert (a["offload"], off["offload"], off["weightsMb"]) == ("none", "model", 0)
     assert a["weightsMb"] == 1502 and a["callMb"] is None
     assert hub["weightsMb"] is None
     assert hub["why"].startswith("not in the host's Hugging Face cache")
@@ -9397,6 +9502,21 @@ def test_the_estimate_reads_the_weights_from_the_files_and_the_room_from_the_dev
         "3,000 MB free on the device, and 0 MB the host's PyTorch holds unused, less "
         "headroom_mb = 2,048"
     )
+
+
+def test_a_model_of_less_than_one_megabyte_is_no_offloaded_one(
+    tmp_path: Path, stub_python: str
+) -> None:
+    """Its weights are 0 MB, as those of a model kept off the device are: its
+    largest generation is measured all the same."""
+    folder = _pipeline(tmp_path / "models" / "a")
+    for file in folder.rglob("*.safetensors"):
+        _safetensors(file, 0.01)
+    with _stub_host(tmp_path, stub_python, WFPY_STUB_CALL_MB=300) as host:
+        host.request(_load(folder), timeout=60)
+        host.request(_generate(tmp_path, folder, 1), timeout=60)
+        (item,) = host.request({"op": "estimate", "models": [_load(folder)]}, timeout=60)["models"]
+    assert item["loaded"] and item["callMb"] == 300
 
 
 def test_the_estimate_names_a_device_that_gives_no_figures(
@@ -9615,7 +9735,8 @@ def test_out_of_memory_in_a_load_names_the_models_of_the_other_processes(
     tmp_path: Path, stub_python: str
 ) -> None:
     """A load that runs out of the device's memory says what the host has
-    loaded: the models of the other processes, as the host told the load's."""
+    loaded: the models of the other processes, as the host told the load's.
+    The load's own holds no model, and is kept with its libraries."""
     folders = {k: _pipeline(tmp_path / "models" / k, unet_mb=500) for k in "ab"}
     with _stub_host(
         tmp_path,
@@ -9628,6 +9749,9 @@ def test_out_of_memory_in_a_load_names_the_models_of_the_other_processes(
         host.request(_load(folders["a"], key="a", name="a"), timeout=60)
         with pytest.raises(ModelHostError) as err:
             host.request(_load(folders["b"], key="b", name="b"), timeout=60)
+        built = _events(tmp_path, "from_pretrained")[-1]
+        assert built["path"] == str(folders["b"]) and _alive(built["pid"])
+        assert host.request(_keyed(tmp_path, folders["a"], "a"), timeout=60)["outputs"]
     assert err.value.code == "out-of-memory"
     assert "ran out of memory loading 'b'" in str(err.value)
     assert "Loaded: a (" in str(err.value)

@@ -75,10 +75,12 @@ and Claude Code a turn as well.
   model cannot do is said before the download. `job.scratch()` gives any
   function a folder to work in that is gone afterwards.
 - **wfpy's own diffusers engine is asked as every other engine is.** Its look,
-  its download, `wfpy models search` and `inspect` go through the same functions
-  as another engine's (`look`, `fetch`, `discard`, `search`, `inspect`), in the
+  its download, its load, `wfpy models search` and `inspect` go through the same
+  functions as another engine's (`look`, `fetch`, `discard`, `start`,
+  `weights_mb`, `load`, `release`, `search`, `inspect`), in the
   model's own process and in the download's: no engine's code runs in wfpy or in
-  its model host. The commands, their lines and their JSON stay, and
+  its model host. A run that downloads a model first says that it is loading
+  once the files are here, and no more before it too. The commands, their lines and their JSON stay, and
   `wfpy models list --check --json` now gives the folder of a model of the hub that
   is here (`path`). One that a run could not check is now said too (`not checked, and
   the run starts all the same`). wfpy reads its old notes in the Hugging Face cache

@@ -127,7 +127,6 @@ def test_two_models_of_one_engine_have_each_their_own_facts(
     first = host_program._engine_of(one)
     host_program._engine_of(two)
     assert isinstance(first, host_program.WorkerEngine) and first.about == one
-    assert str(tmp_path) not in host_program.ENGINES
 
     code = CODE + (
         "\ndef weights_mb(request, job):\n"

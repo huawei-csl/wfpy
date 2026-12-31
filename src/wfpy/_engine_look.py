@@ -377,16 +377,14 @@ def _state(state: str, reason: str) -> dict[str, Any]:
 def of_model(resolved: Resolved, load: dict[str, Any]) -> Look:
     """The look for a model, of the ``load`` request that would load it."""
     from wfpy._engines import engine_of
-    from wfpy._generation_runtime import _download_said, _table_in_force
+    from wfpy._generation_runtime import _download_said
 
     table, engine = resolved.model, engine_of(resolved.model)
     request = {
         "op": "pull",
         **{key: load[key] for key in ("key", "name", "model", "kind")},
         "engine": engine.host_said(str(load["model"])),
-        # A load of the driver's has words of its own for its table.
-        "table": load.get("table")
-        or _table_in_force(table, load.get("revision"), load.get("variant")),
+        "table": load["table"],
         **_download_said(table, resolved.host, False),
     }
     return Look(engine, resolved.host, request, table=table, makes=load["kind"])

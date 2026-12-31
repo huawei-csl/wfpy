@@ -2044,21 +2044,22 @@ def check_refusals(work: Path, python: str, device: str) -> None:
 
 
 def _load_request(key: str, **fields: Any) -> dict[str, Any]:
+    """A load of no agent, with the table's own keys among the ``fields``."""
+    from wfpy import _engines
+
+    table = {"revision": REVISION, "variant": "fp16", "dtype": "float16", "offload": "none"}
+    table |= {key: fields.pop(key) for key in (*table, "vae_tiling") if key in fields}
     return {
         "op": "load",
         "key": key,
-        "engine": "diffusers",
+        "engine": _engines.driver().host_said(MODEL),
         "name": key,
         "model": MODEL,
-        "revision": REVISION,
-        "variant": "fp16",
-        "dtype": "float16",
         "kind": "image",
-        "offload": "none",
-        "vaeTiling": False,
+        "table": {key: value for key, value in table.items() if value is not None},
+        "asks": [],
         "download": False,
         "tokenEnv": None,
-        "settings": {},
         **fields,
     }
 
@@ -2412,18 +2413,18 @@ def check_budget(work: Path, python: str, device: str, gpu: GpuMemory) -> None:
     say("\n## 9c. The memory budget")
     say(f"  nvidia-smi before: {gpu.now():,} MiB used")
     cases = [
-        ({"memory_mb": 12000}, [("a", "1024x1024", {}), ("b", "512x512", {"vaeTiling": True})]),
+        ({"memory_mb": 12000}, [("a", "1024x1024", {}), ("b", "512x512", {"vae_tiling": True})]),
         (
             {"memory_mb": 20000},
             [
                 ("x", "1024x1024", {}),
-                ("y", "1024x1024", {"vaeTiling": True}),
+                ("y", "1024x1024", {"vae_tiling": True}),
                 ("z", "1024x1024", {"dtype": "bfloat16"}),
             ],
         ),
         (
             {"headroom_mb": 20000},
-            [("p", "1024x1024", {}), ("q", "512x512", {"vaeTiling": True})],
+            [("p", "1024x1024", {}), ("q", "512x512", {"vae_tiling": True})],
         ),
     ]
     for table, models in cases:

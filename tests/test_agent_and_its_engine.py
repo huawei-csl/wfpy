@@ -19,7 +19,8 @@ import pytest
 from wfpy import File, Port, _engines, agent, cli, connect, connectors, run, workflow
 from wfpy import _generation_runtime as gen
 from wfpy._model_host import _driver
-from wfpy._model_host_client import REGISTRY, ModelHostError
+from wfpy._model_host_client import REGISTRY, HostSpec, ModelHostError
+from wfpy.runner import _build_workflow_graph, build_plan
 
 #: The one engine of these tests: a sound from a video, a text or both, whose
 #: length is the video's bytes, so that a test sees the file was read.
@@ -470,6 +471,66 @@ def test_the_tasks_of_the_default_engine_are_one_list() -> None:
 
 
 # ── The default engine's data file is not right ───────────────────────────
+
+
+def test_a_model_is_asked_for_in_one_form_whatever_its_engine(tmp_path: Path) -> None:
+    """A load of the default engine's has nothing of its own: the values of
+    its table, and what the agent asks, as any engine reads them."""
+    clip = connectors.ModelTable(
+        "clip", model="org/clip", dtype="bfloat16", dtype_parts=(("vae", "float32"),),
+        offload="model", vae_tiling=True,
+    )  # fmt: skip
+    hum = connectors.ModelTable("hum", engine="foley", values='{"voice": "low"}',
+                                runs_on=_engine(tmp_path))  # fmt: skip
+    host = HostSpec("default", sys.executable)
+    ask = _ask("video", ("text", "reference"), ".mp4", fps=8)
+    ours, theirs = (
+        gen.load_request(gen.Resolved(table, host), "video", "r1", None, False, [ask])
+        for table in (clip, hum)
+    )
+    assert ours.keys() == theirs.keys()
+    assert [said["engine"]["name"] for said in (ours, theirs)] == ["diffusers", "foley"]
+    assert ours["asks"] == theirs["asks"] == [
+        {"agent": "bark", "inputs": ["text", "reference"], "options": {"fps": 8}}
+    ]  # fmt: skip
+    assert ours["table"] == {
+        "dtype": {"default": "bfloat16", "vae": "float32"}, "offload": "model",
+        "vae_tiling": True, "revision": "r1",
+    }  # fmt: skip
+    assert theirs["table"] == {"voice": "low", "revision": "r1"}
+
+
+def test_a_run_asks_its_model_what_each_of_its_agents_asks(tmp_path: Path) -> None:
+    """Two agents of one model, one load: the run's estimate says what a load
+    of either agent would refuse."""
+
+    @agent(transport="local", model="org/clip", prompt="a cabin")
+    class Animate:
+        class Ports:
+            Reference = Port[File](direction="in", ext=".png")
+            Video = Port[File](direction="out", ext=".mp4")
+
+    @agent(transport="local", model="org/clip")
+    class Draw:
+        class Ports:
+            Text = Port[str](direction="in")
+            Video = Port[File](direction="out", ext=".mp4")
+
+    @workflow(inputs={"Picture": File, "Text": str}, outputs={"A": File, "B": File})
+    def flow() -> None:
+        by_picture, by_text = Animate(), Draw()
+        connect("Picture", by_picture.Reference)
+        connect("Text", by_text.Text)
+        connect(by_picture.Video, "A")
+        connect(by_text.Video, "B")
+
+    source = {"source_path": str(tmp_path / "flow.py")}
+    made = flow._wfpy_workflow  # type: ignore[attr-defined]
+    local = gen.LocalModels.of_plan(build_plan(_build_workflow_graph(made), made), source)
+    ((load, _),) = [found for models in local.by_host.values() for found in models.values()]
+    assert {ask["agent"]: ask["inputs"] for ask in load["asks"]} == {
+        "by_picture": ["text", "reference"], "by_text": ["text"],
+    }  # fmt: skip
 
 
 def _broken_file(file: Path, how: str) -> str:
