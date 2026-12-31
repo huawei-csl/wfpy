@@ -4880,7 +4880,7 @@ class _EngineJob:
         self._leave_out(f"what it wrote for {port!r}, which is no output of this agent")
         return False
 
-    def said_of(self, port: str, path: str) -> dict[str, Any]:
+    def _said_of_file(self, port: str, path: str) -> dict[str, Any]:
         """What the record says of the file at ``path``: what the engine said,
         over what wfpy knows of the file it wrote, where it is still that file
         and the engine wrote no other in its place."""
@@ -5902,7 +5902,7 @@ class FolderEngine(Engine):
                     )
             written = []
             for o, to in zip(outputs, request["outputs"]):
-                said_of_it = door.said_of(o["port"], o["path"])
+                said_of_it = door._said_of_file(o["port"], o["path"])
                 os.replace(o["path"], str(to["path"]))
                 written.append({
                     **said_of_it, "port": to.get("port"), "path": to["path"],
