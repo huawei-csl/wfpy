@@ -1198,6 +1198,25 @@ and Claude Code a turn as well.
   drawings show the error (code `two_sources`), and the sidecar's `connect`,
   `checkConnection` and `updateNodeParameter` refuse to write it. `if_()` and
   `if_(None)` have nothing written, and take a connection as before.
+- **A port used as a value in a workflow's body is refused before the run**:
+  `p.Out is a port, not the value it sends. See line 12 of flow.py.`, with what
+  to write. `if_(p.Out == "PASS")` compared the port, so it was false for every
+  value `p` sent, and `not p.Out`, `p.Out and q.Out` and `if p.Out:` were
+  constants too, without a word. A port in `==`, `!=`, `<`, `<=`, `>`, `>=` or
+  `in`, one that is tested (`not`, `and`, `or`, `bool()`, `if`, `while`,
+  `assert`) and one that is computed with are errors. The drawings show the same
+  words (code `port_not_a_value`), and no edit of the sidecar writes such an
+  expression. A helper that may be given no port asks `if port is not None:`,
+  not `if port:` or `if port != None:`, and one that asks whether two ports are
+  the same compares their texts, `str(a) == str(b)`, which now differ for an
+  input and an output of one name too. Outside a body, as in a test, a port
+  compares as before.
+- `p.Out is True` runs, since Python asks an object nothing for `is`, and is
+  false for every value: the drawings warn of it (code `port_never_the_same`),
+  and of `is` between two ports.
+- The sidecar's `updateNodeParameter` of an `if_`'s condition or a `loop`'s list
+  refuses what `createIf` and `createLoop` refuse (`loop(5)`, a node for its
+  port, an input port).
 - `if_()` and `loop()` need no argument. One that nothing is connected to does
   nothing, and the run and the drawings warn of it. It was a `TypeError`.
 - A node given to `if_()` or `loop()` in place of one of its ports is refused

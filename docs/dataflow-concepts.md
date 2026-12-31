@@ -264,8 +264,8 @@ sinks as actors inside.
   run.
 
   A port is given as it is. The body of a workflow runs once, before any value
-  is sent, so `if_(p.Out == "PASS")` compares the port, not what `p` sends, and
-  is always false. A condition on a value is a node's work:
+  is sent, so `if_(p.Out == "PASS")` would compare the port, not what `p` sends,
+  and is refused before the run. A condition on a value is a node's work:
 
   ```python
   passed = IsPass()  # a task whose action returns `verdict == "PASS"`
@@ -360,9 +360,22 @@ Behaviours that are easy to trip over, all verified against the current version.
 - **A zero-input action needs `consumes={}` explicitly.** Omitting `consumes`
   means "infer from input ports"; such an action never fires on its own when the
   actor has any input port.
-- **A port is no value.** `if_(p.Out == "PASS")` is false for every value `p`
-  sends, and `p.Out and q.Out` is `q.Out` alone: no error, no warning. See
-  *Choice and iteration* above.
+- **A port is no value.** In a workflow's body these are an error before the
+  run: a port in `==`, `!=`, `<`, `<=`, `>`, `>=` or `in`, a port tested as true
+  or false (`not p.Out`, `p.Out and q.Out`, `if p.Out:`), and a port computed
+  with (`p.Out + 1`). See *Choice and iteration* above.
+
+  `is` cannot be an error, since Python asks the port nothing. Only `is None`
+  and `is not None` mean anything, for a helper that may be given no port.
+  `p.Out is True` runs, and is false for every value `p` sends: a drawing warns
+  of it. The text of a port (`f"{p.Out}"`) is the port's name, not a value.
+
+  To ask whether two ports are the same port, compare their texts:
+
+  ```python
+  if str(port) not in [str(one) for one in seen]:
+      seen.append(port)
+  ```
 - **A port takes one connection.** An output port can be connected to any
   number of input ports, and each gets its own copy of every token. An input
   port has exactly one connection into it, and so has an output of the workflow

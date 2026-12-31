@@ -15,6 +15,7 @@ from wfpy._node_names import BodyNames, frame_position, numbered_on
 from wfpy.core import TaskMeta, WorkflowDef, declared_port_exts
 from wfpy._action_keys import check_node
 from wfpy._port_types import Names, names_where, read
+from wfpy._port_value import NoValue, PortIsNoValue, persons_frame
 from wfpy.types import PortInstance
 
 __all__ = [
@@ -425,9 +426,10 @@ class Connection:
     called_at: dict[str, Any] | None = None
 
 
-@dataclasses.dataclass
-class ControlPortInstance:
-    """A reference to a control node port (if/loop)."""
+@dataclasses.dataclass(eq=False)
+class ControlPortInstance(NoValue):
+    """A reference to a control node port (if/loop), no value in a body as a
+    ``PortInstance`` is none."""
 
     control_node_id: str
     control_name: str
@@ -435,6 +437,9 @@ class ControlPortInstance:
 
     def __repr__(self) -> str:
         return f"ControlPortInstance({self.control_name}.{self.port_name})"
+
+    def _identity(self) -> tuple[Any, ...]:
+        return self.control_node_id, self.control_name, self.port_name
 
 
 @dataclasses.dataclass
@@ -474,9 +479,11 @@ class ControlNodeRecord:
     scopes: dict[str, str] = dataclasses.field(default_factory=dict)
     made_at: tuple[int, int | None] | None = None
     #: The line of its `if_()` or `loop()` call, and that of the connection
-    #: into it, for the words of a refusal.
+    #: into it with its producer as the source writes it (``p.Out``), for the
+    #: words of a refusal.
     source: dict[str, Any] | None = None
     fed_at: dict[str, Any] | None = None
+    fed_by: str = ""
     #: Whether its call gives it nothing at all (``if_()``; ``if_(None)`` does).
     empty: bool = False
 
@@ -519,6 +526,9 @@ class WorkflowGraph:
         # that joined them first (`add_connection`): never a second edge, and
         # refused once the builder has returned (`refused_connections`).
         self.duplicate_connections: list[tuple[Connection, Connection]] = []
+        # For a drawing, which replays the body (`partial`), each port the body
+        # used as a value; None where that is refused (`_port_value`).
+        self.values_asked: list[PortIsNoValue] | None = None
         self.scopes: dict[str, ScopeRecord] = {}
         self.control_nodes: dict[str, ControlNodeRecord] = {}
         self._creation_order: list[tuple[str, str]] = []
@@ -1042,16 +1052,9 @@ def note_made_without_a_graph(instance: Any) -> None:
     `warn_held_without_a_graph` if a workflow body holds it. Nothing is kept
     anywhere else: the note lives and dies with the node."""
     import sys
-    import sysconfig
     import threading
 
-    stdlib = sysconfig.get_paths().get("stdlib") or "\0"
-    frame: Any = sys._getframe(1)
-    while frame is not None and (
-        frame.f_globals.get("__name__", "").startswith("wfpy.")
-        or frame.f_code.co_filename.startswith(stdlib)
-    ):
-        frame = frame.f_back
+    frame: Any = persons_frame(sys._getframe(1))
     where = (frame.f_code.co_filename, frame.f_lineno) if frame is not None else None
     try:
         instance.__dict__["_wfpy_made_at"] = (where, threading.current_thread().name)
@@ -1423,6 +1426,17 @@ def two_sources_message(
     )
 
 
+def value_beside_message(
+    name: str, producer: str, connected_at: dict[str, Any] | None = None
+) -> str:
+    """Why an edit writes no value in the call of the construct ``name``, which
+    a ``connect()`` feeds from ``producer``: the file would have two sources."""
+    return (
+        f"{name} already reads {producer}.{seen_at(connected_at)} It can have one or the other: "
+        "take that connection out to write a value."
+    )
+
+
 class TwoSources(ValueError):
     """A workflow refused as it is built: an `if_` or a `loop` has a value
     written in its call and a connection beside it. ``file`` and ``line`` are
@@ -1482,6 +1496,7 @@ def refuse_two_sources(graph: WorkflowGraph) -> None:
         record = graph.control_nodes.get(_construct_fed(conn) or "")
         if record is not None and record.fed_at is None:
             record.fed_at = conn.called_at or conn.source
+            record.fed_by = _endpoint_text(conn.from_port, graph.control_local_names)
     for _record, conn, said in two_sources(graph):
         raise TwoSources(said, graph, conn)
 

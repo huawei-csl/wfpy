@@ -572,8 +572,21 @@ def flow():
             "See lines 23 and 24 of flow.py. It can have one or the other. Write if_() to use "
             "what p.Out sends, or take the connection out.",
         ),
+        (
+            ["x = if_(p.Out == 5)"],
+            "p.Out is a port, not the value it sends. See line 23 of flow.py. It cannot be "
+            "compared here. Let a node compare the value and send the result, and give if_() "
+            "that node's port.",
+        ),
     ],
-    ids=["a number written", "a number given", "a number connected", "a node", "two sources"],
+    ids=[
+        "a number written",
+        "a number given",
+        "a number connected",
+        "a node",
+        "two sources",
+        "a port compared",
+    ],
 )
 def test_what_a_construct_cannot_use_is_one_line_with_the_file_s_line(
     tmp_path: Path, body: list[str], said: str

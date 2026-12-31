@@ -504,6 +504,7 @@ def told_to_the_person(exc: BaseException) -> str | None:
     - what an ``if_`` or a ``loop`` is given, or a ``loop`` is sent, that it
       cannot use (``graph.ControlRefused``), and one with a value and a
       connection (``graph.TwoSources``);
+    - a port a workflow's body used as a value (``_port_value.PortIsNoValue``);
     - a connection that a rule of the model forbids, refused as the workflow
       is built, before anything is made (``graph.ConnectionRefused``).
     """
@@ -516,6 +517,7 @@ def told_to_the_person(exc: BaseException) -> str | None:
         ModelHostStartError,
         ModelHostTimeout,
     )
+    from wfpy._port_value import PortIsNoValue
     from wfpy._tokens import TokenNotCopied
     from wfpy.connectors import SettingRefused
     from wfpy.graph import ConnectionRefused, ControlRefused, TwoSources
@@ -537,6 +539,7 @@ def told_to_the_person(exc: BaseException) -> str | None:
         TokenNotCopied,
         ControlRefused,
         TwoSources,
+        PortIsNoValue,
         ConnectionRefused,
     )
     return str(exc) if isinstance(exc, told) else None
