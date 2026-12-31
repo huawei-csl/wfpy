@@ -77,13 +77,21 @@ and Claude Code a turn as well.
 - **wfpy's own diffusers engine is asked as every other engine is.** Its look,
   its download, its load, `wfpy models search` and `inspect` go through the same
   functions as another engine's (`look`, `fetch`, `discard`, `start`,
-  `weights_mb`, `load`, `release`, `search`, `inspect`), in the
+  `weights_mb`, `load`, `generate`, `release`, `search`, `inspect`), in the
   model's own process and in the download's: no engine's code runs in wfpy or in
   its model host. A run that downloads a model first says that it is loading
-  once the files are here, and no more before it too. A sound or a video it makes
-  is under a hidden name until every output of the firing is made, and one that
-  ran out of memory is told what makes its kind fit: fewer seconds of a sound,
-  fewer frames of a video. The commands, their lines and their JSON stay, and
+  once the files are here, and no more before it too. Each picture, video and
+  sound is under a hidden name (`.NAME.part.png`) until every output of the firing
+  is made, where each had its own name as soon as it was written: a viewer that
+  watches the folder shows no file of a firing that then failed, and such a firing
+  leaves neither name. An agent that ran out of memory is told what makes its kind
+  fit: fewer seconds of a sound, fewer frames of a video, a smaller dtype. Five
+  refusals of the engine are one `Error:` line, where they were a traceback: a
+  kind, a `dtype`, an `offload` or a search's `task` that it does not have, and a
+  LoRA's weight that is no number (`bad-options`; they were `bad-request`, the code
+  of a mistake of wfpy's own). A LoRA that is not here is said before its model is
+  loaded. Each generated file has its `sizeBytes` in the run's record and events.
+  The commands, their lines and their JSON stay, and
   `wfpy models list --check --json` now gives the folder of a model of the hub that
   is here (`path`). One that a run could not check is now said too (`not checked, and
   the run starts all the same`). wfpy reads its old notes in the Hugging Face cache

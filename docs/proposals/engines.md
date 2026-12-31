@@ -390,7 +390,7 @@ other than a line break or a tab is refused: a terminal would run it.
 | `[options]` | no | which of wfpy's options it takes: `steps = {}`, narrowed by `kinds`, `min`, `minExclusive`, `max`, `values`; `default` and `note` for a reader. A `min` is the least it takes, itself included; `minExclusive = true` leaves it out, as wfpy's own bound of `seconds` does (more than 0) |
 | `[extra]` | no | the engine's own options, reached as `options["extra"]`: `type`, and the same keys. `refused = "..."` names one it sets itself and what to use, or is empty. `"*" = {}` passes names it does not list on to `generate`, which checks them |
 | `[table]` | no | the keys of `[models.*]` it reads, beside wfpy's: `type`, `min`, `max`, `values`, `default`. `parts = true` lets `dtype` be a table by part |
-| `[[packages]]` | no | what the host's Python must have: `module`, and `pip` (what to install) or `say` (a sentence, where a command would be wrong). A package that only some models or files need is the engine's to ask for |
+| `[[packages]]` | no | what the host's Python must have: `module`, and `pip` (what to install) or `say` (a sentence, where a command would be wrong). The reply of a load says the version of each that it imported (`packages`), and the run's line that of the first two. A package that only some models or files need is the engine's to ask for |
 | `[models.<id>]` | no | a model with known files: `files`, a list of names. The id is a name, not a path |
 | `[files."<name>"]` | no | `url`, `bytes`, `sha256` of one of them, all three. The name is a path inside the model's folder: none that starts with `/`, none with `..` or `\`. The address is `https`; `http` is for this machine alone |
 
@@ -787,14 +787,14 @@ of the three engines need it, or if the driver could not be moved without it.
 | `job.cancelled(wait=0)` | whether it was, for a loop that cannot raise; it waits for a cancel up to `wait` seconds |
 | `job.option(name)` | what the agent wrote for an option of `[options]` or `[extra]`, or the data file's `default`, or `None` |
 | `job.Cancelled` | the class `step` raises, for an `except` that must let it through |
-| `job.error(code, message)` | an exception to raise: a refusal in words, the model kept. `untrusted=True` where the model can no longer be relied on; `lora=` names the LoRA at fault |
+| `job.error(code, message)` | an exception to raise: a refusal in words, the model kept. `untrusted=True` where the model can no longer be relied on; `lora=` names the LoRA at fault. With `cause=`, an error that is PyTorch's out of memory, `message` says what was being done ("loading a LoRA into"), and wfpy makes the sentence, with the figures and what makes it fit |
 | `job.torch_device(torch)` | the device of the host's table (`"cuda:0"`, `"mps"`, `"cpu"`), checked to run this build of PyTorch, with the host's `threads` set. From then on wfpy measures the process itself. wfpy calls it itself before the room of a load, for an engine that lists `torch` and has not |
 | `job.holds(weights_mb=, call_mb=)` | what the model takes in all, for an engine without PyTorch, or after `generate` added a LoRA to it. In a `generate` the measured peak begins anew here, so that what was added is not counted twice |
 | `job.room(mb, what, advice="")` | asks for room in the middle of a generation (a LoRA), or refuses with `no-memory`, `advice` at its end |
-| `job.wrote(output, **facts)` | says an output is written, with what the run prints and records of it: `width`, `height`, `frames`, `fps`, `seconds`, `sampleRate`, `channels`. Of a video, say `frames` and `fps`, or `seconds`: without its length an editor shows it as a picture. `ms` is the time of its own call, where each output has one. Said again of one output, the facts are added. What wfpy knows of a sound it wrote (`write_sound`) is said only while the file is that one: an engine that writes another in its place says what that one is |
+| `job.wrote(output, **facts)` | says an output is written, with what the run prints and records of it: `width`, `height`, `frames`, `fps`, `seconds`, `sampleRate`, `channels`. Of a video, say `frames` and `fps`, or `seconds`: without its length an editor shows it as a picture. `ms` is the time of its own call, where each output has one. Said again of one output, the facts are added. What wfpy knows of a sound it wrote (`write_sound`) is said only while the file is as `write_sound` left it, by its inode, its size and its time: an engine that writes to it, tags it or puts another in its place says all of it again |
 | `job.write_sound(output, samples, rate)` | writes `.wav`, `.flac`, `.mp3` or `.ogg`, 16 bits a sample, with the model, the prompt, the seed and the `steps` in the file (of one output, not the total `job.step` counts: those `job.record` said, else the agent's); refuses silence and samples that are no numbers (`blank-output`, with a larger `dtype` to try where the engine takes one), and says `wrote`. `samples` is `(channels, samples)`, or `(samples,)` for one channel: a tensor on any device and of any float type, or an array, or a list. Its range is -1 to 1, and what is past it is cut there |
 | `job.note(text, once=False)` | one line under the agent's name in the run's log: a line break in it becomes a space, a control character is shown and not run, and past 2,000 characters it is cut; with `once`, one time a run for each agent |
-| `job.record(**facts)` | facts for the run's record: `pipeline`, `dtype`, and `steps`, those of one output. A name by which a run reads a chat model's reply (`usage`, its tokens) is kept as `engineUsage`. One name has a meaning: the `loadMs` of each of `adaptersLoaded` is taken off the generation's time |
+| `job.record(**facts)` | facts for the run's record: `pipeline`, `dtype`, and `steps`, those of one output; in `load`, `weightsMb`, what a model kept off the device takes of the computer's memory. A name by which a run reads a chat model's reply (`usage`, its tokens) is kept as `engineUsage`. One name has a meaning: the `loadMs` of each of `adaptersLoaded` is taken off the generation's time |
 | `job.host` | `name`, `device`, `threads`, `memory_mb`, `headroom_mb` of the host's table |
 | `job.scratch()` | a folder to work in. One for each call of a function, the same one at each ask of that call; it is removed when the function has returned. Where the process ended first, the host removes it, and wfpy where the host was killed. It is left only where wfpy and the host are both killed outright, in the temporary folder as `wfpy-scratch-*` |
 | `job.partials(folder, remove=, keep=)` | `fetch` only, for an engine whose `look` could not say it: where its unfinished files are (The download). It returns when the host knows |
@@ -824,8 +824,10 @@ therefore reads the exception and not its class:
   where it was off and fewer `frames`, and fewer `seconds` of a sound, where
   they are in `[options]`. The model's process is ended, since the error can
   leave tensors on the device. An engine that knows that the error came from
-  beside its model (the writing of a file) sets `untrusted = False` on it and
-  lets it through: the model is kept, and PyTorch's cache is given back.
+  beside its model (the writing of a file) raises
+  `job.error("out-of-memory", "generating with", cause=exc)`: the same sentence,
+  the model kept, and PyTorch's cache given back. `job.write_sound` does so by
+  itself.
 - **Any other exception is `failed`**, `SystemExit` and `KeyboardInterrupt`
   included, which command-line code reused as a library raises. So are a
   `job.Cancelled` where nothing was cancelled, and a code the contract does not
@@ -847,9 +849,9 @@ therefore reads the exception and not its class:
 
 The codes are today's (`ERROR_CODES`), the whole list open to an engine but for
 `bad-request`, `cancelled` and `released`, which are the host's. An engine that
-raises one of these three has `failed`, with its words. The driver raises
-`bad-request` in eight places today; they become `bad-options` or `failed` when
-it moves.
+raises one of these three has `failed`, with its words. The driver raises none of
+them: a kind, a dtype, an offload or a task of a search that it does not have, and
+a LoRA's weight that is no number, are `bad-options`.
 
 ### What wfpy does around it
 

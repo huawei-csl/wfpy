@@ -15,6 +15,7 @@ import os
 import signal
 import subprocess
 import sys
+import threading
 import types
 import weakref
 from pathlib import Path
@@ -24,8 +25,6 @@ import pytest
 
 from wfpy import _model_host as host_program
 from wfpy import _model_host_client as client
-
-driver = host_program._driver()
 
 MIB = 1024 * 1024
 
@@ -268,27 +267,20 @@ def test_the_budget_is_read_once_the_outputs_are_written() -> None:
     assert bench.ask("generate")["overBudget"]["setting"] == "headroom_mb"
 
 
-@pytest.mark.parametrize("by_the_pipeline", [True, False])
-def test_out_of_memory_releases_the_model_only_where_its_pipeline_raised_it(
-    by_the_pipeline: bool,
-) -> None:
-    """One code and one message for both; an error outside the pipeline's
-    call (an output's writing) says nothing of the pipeline, and its model
-    stays loaded."""
+def test_out_of_memory_that_no_function_of_the_engine_raised_keeps_the_model() -> None:
+    """It says nothing of the model, which stays loaded; in the words of one
+    that an engine's `generate` raised (`FolderEngine._said`)."""
     bench = _Bench("cuda:0")
     bench.ask("load")
 
     def generates(on_step: Any) -> None:
-        error = OutOfMemoryError("CUDA out of memory")
-        if by_the_pipeline:
-            driver._not_called_again(error)
-        raise error
+        raise OutOfMemoryError("CUDA out of memory")
 
     bench.engine.generates = generates
     error = bench.ask("generate")["error"]
     assert error["code"] == "out-of-memory"
     assert "ran out of memory generating with 'm': CUDA out of memory" in error["message"]
-    assert error.get("untrusted", False) is by_the_pipeline
+    assert "untrusted" not in error
 
 
 def test_weights_loaded_during_a_generation_are_not_in_its_figure() -> None:
@@ -319,6 +311,35 @@ def test_a_device_the_engine_cannot_use_leaves_the_room_without_figures() -> Non
     with pytest.raises(host_program.HostError):
         host_program._torch_device(engine.torch(), host)
     assert host_program.Engine.room_device(engine, host) == (None, "")
+
+
+def test_the_room_of_an_estimate_is_not_taken_from_an_engine_without_a_device() -> None:
+    """Whichever of the run's models is looked at first: one whose engine has
+    no PyTorch says no device, and the next one is asked."""
+    asked: list[str] = []
+
+    def worker(name: str, **says: Any) -> Any:
+        def call(op: str, *_: Any, **__: Any) -> dict[str, Any]:
+            asked.append(name)
+            return says
+
+        return types.SimpleNamespace(call=call, cuda="", note=lambda said: None)
+
+    here: Any = types.SimpleNamespace(
+        _estimate_box={}, _estimate_lock=threading.Lock(),
+        _device_figures=lambda own: (30_000, 32_000, 0) if own is not None else None,
+    )  # fmt: skip
+    plain = worker("plain", free=None, device="")
+    card = worker("card", free=30_000, device="cuda:0", contextMb=300, contextFrom="nvml")
+    for one in (plain, card, plain):
+        host_program.Host.estimate_device(here, one)
+    assert here._estimate_box == {"figures": (30_000, 32_000, 0), "device": "cuda:0"}
+    assert asked == ["plain", "card"]
+    # A device that gives no figures is one: it is asked once.
+    here._estimate_box = {}
+    for one in (worker("cpu", free=None, device="cpu"), card):
+        host_program.Host.estimate_device(here, one)
+    assert here._estimate_box == {"figures": None, "device": "cpu"}
 
 
 # ── The pattern of an engine's unfinished downloads ──────────────────────

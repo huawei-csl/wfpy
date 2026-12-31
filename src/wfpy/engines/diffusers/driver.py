@@ -276,7 +276,6 @@ class DiffusersModel:
 
     def __init__(
         self,
-        host: Any,
         label: str,
         device: str,
         dtype: str,
@@ -286,7 +285,6 @@ class DiffusersModel:
         kind: str = "image",
         dtype_parts: dict[str, str] | None = None,
     ) -> None:
-        self.host = host
         self.label = label
         self.device = device
         self.dtype = dtype
@@ -297,17 +295,14 @@ class DiffusersModel:
         #: The form of the pipeline loaded: the others are made from it.
         self.base = "video" if kind == "video" else "text-to-image"
         self.pipelines: dict[str, Any] = {self.base: pipe}
-        self.weights_mb = weights_mb
-        #: The weights the model keeps on the device between its calls: none
-        #: with an offload, which keeps them in the CPU's memory.
+        #: The weights the model keeps on the device between its calls, its
+        #: LoRAs' with them: none with an offload, which keeps them in the
+        #: computer's memory.
         self.device_weights_mb = weights_mb if offload == "none" else 0
-        #: The most memory one of its generations allocated on the device over
-        #: what was allocated before it (CUDA only); None before the first.
-        self.call_mb: int | None = None
-        #: The LoRAs loaded into it, by adapter name (``_adapter_name``): the
-        #: table's name, the file and its memory. They stay, turned off,
-        #: between the calls that run with them; they go with the model.
-        self.adapters: dict[str, dict[str, Any]] = {}
+        #: The LoRAs loaded into it, by adapter name (``_adapter_name``), and
+        #: the memory of each. They stay, turned off, between the calls that
+        #: run with them; they go with the model.
+        self.adapters: dict[str, int] = {}
 
     def pipeline(self, diffusers: Any, form: str) -> Any:
         """The pipeline of ``form``, made from the loaded one at its first
@@ -333,15 +328,11 @@ class DiffusersModel:
 
 
 class DiffusersEngine(FolderEngine):
-    """Hugging Face diffusers image pipelines: text to image through
-    ``AutoPipelineForText2Image``, and image to image and inpainting made
-    from the loaded pipeline with ``from_pipe``.
-
-    Its packages are imported at its first use, so that a host on an
-    interpreter without them answers ``engine-missing`` with what it lacks. A
-    load reads safetensors only, never runs code that comes with a model, and
-    never downloads unless the request allows it; a download runs in a
-    process of its own (``_download_main``), which a cancel ends."""
+    """The door's class for this file, whose functions load and generate as
+    any engine's. What it has of its own is what the places that name the
+    driver read: its packages, imported at its first use, so that a host on an
+    interpreter without them answers ``engine-missing`` with what it lacks,
+    and the words of the hub's cache and of its download."""
 
     name = "diffusers"
 
@@ -505,319 +496,6 @@ class DiffusersEngine(FolderEngine):
         """`weights_mb` says it, in the words a load has for it."""
         return found
 
-    def load(self, request: dict[str, Any], job: Job) -> Any:
-        """As every engine's, but that the files of its LoRAs are found once
-        the model is loaded, and that the process holds the `DiffusersModel`
-        itself, which the generations below read."""
-        made = super().load({**request, "loras": []}, job)
-        model, said = made.value, made.described
-        model.value, model.described = model, {
-            **said["record"], "weightsMb": model.weights_mb, "device": model.device,
-            "packages": self.packages, "notes": said.get("notes", []),
-        }  # fmt: skip
-        return model
-
-    # Generating -------------------------------------------------------------
-
-    def generate(
-        self,
-        model: Any,
-        request: dict[str, Any],
-        cancel: Request,
-        on_step: Callable[[int, int], None],
-    ) -> dict[str, Any]:
-        if model.kind != "image":
-            return super().generate(model, request, cancel, on_step)
-        torch = self._torch
-        inputs = {str(role): str(path) for role, path in (request.get("inputs") or {}).items()}
-        form = _FORMS.get(frozenset(inputs))
-        if form is None:
-            raise HostError(
-                "bad-options",
-                "the diffusers engine takes a reference image, or a reference and a mask, as its "
-                f"image inputs, not {', '.join(sorted(inputs))}",
-            )
-        options = dict(request.get("options") or {})
-        unknown = sorted(set(options) - set(_IMAGE_OPTIONS))
-        if unknown:
-            raise HostError(
-                "bad-options",
-                f"the diffusers engine takes no option {', '.join(unknown)} for an image; it "
-                f"takes {', '.join(_IMAGE_OPTIONS)}",
-            )
-        outputs = list(request.get("outputs") or [])
-        pipe = model.pipeline(self._diffusers, form)
-        pil = importlib.import_module("PIL.Image")
-        ops = importlib.import_module("PIL.ImageOps")
-        images = {role: _open_image(pil, ops, role, path) for role, path in inputs.items()}
-        call = _call_arguments(pipe, request, options, images, outputs, model.device, torch)
-        _check_size(pipe, options)
-        _check_strength(pipe, call, options)
-        # A sampler of wfpy's table, or the model's own scheduler with the
-        # shift asked: the one a flow-matching model refuses, the other is
-        # refused by any other, so that at most one is made.
-        # The shift first: it refuses every scheduler that is not flow
-        # matching, and `_sampler` every one that is, so at most one is made
-        # and neither option is dropped without a word.
-        shifted = _shifted(pipe, options)
-        sampler = _sampler(self._diffusers, pipe, options) or shifted
-        # The LoRAs: each loaded into the model at its first call, kept,
-        # turned on for this call at its weight, and off again after it.
-        loras = list(request.get("loras") or [])
-        files = [self._lora_path(model, lora) for lora in loras]
-        _refuse_a_file_named_twice(loras, files)
-        attached = [self._attach(model, pipe, lora, path) for lora, path in zip(loras, files)]
-        made = [info for _, info in attached if info is not None]
-        stepped = [False]
-
-        def step_end(pipeline: Any, step: int, timestep: Any, tensors: dict[str, Any]) -> Any:
-            # Called by the pipeline after each step: a cancelled request ends
-            # here, before the decode an interrupt flag would still run.
-            stepped[0] = True
-            total = getattr(pipeline, "num_timesteps", None) or call.get("num_inference_steps") or 0
-            on_step(int(step) + 1, int(total))
-            return tensors
-
-        call["callback_on_step_end"] = step_end
-        oom = _oom_types(torch)
-        name = type(pipe).__name__
-        failed: HostError | None = None
-        # The sampler is this call's: the model's own scheduler is back after
-        # it, whether it ends, is cancelled or raises.
-        own = pipe.scheduler if sampler is not None else None
-        if attached:
-            # On just before the call, whose finally turns them off; a
-            # failure to turn them on turns them off itself.
-            _turn_on(pipe, [adapter for adapter, _ in attached], loras)
-        try:
-            if sampler is not None:
-                pipe.scheduler = sampler
-            result = pipe(**call)
-        except (Cancelled, HostError):
-            # The engine's own cancel, at the end of a step, before the
-            # decode: the pipeline is called again as it is (a cancel and
-            # then a generation, on a real model: tests/manual).
-            raise
-        except oom as exc:
-            # Said by the worker (``_generate_in_the_worker``).
-            _not_called_again(exc)
-            raise
-        except ValueError as exc:
-            if stepped[0]:
-                failed = HostError("failed", f"{name} raised ValueError: {exc}", untrusted=True)
-            else:
-                # Before its first step, a pipeline refuses the options it
-                # cannot run: diffusers checks its arguments before any
-                # module runs (check_inputs), and the steps a strength
-                # leaves after the prompt's encoding, which changes nothing
-                # of the model. The model stays loaded: were it left in a
-                # bad state all the same, its next call would fail with
-                # another error, which releases it.
-                failed = HostError("bad-options", f"{name} refused the options: {exc}")
-        except Exception as exc:  # noqa: BLE001 - the pipeline is not called again
-            traceback.print_exc()
-            said = f"{name} raised {type(exc).__name__}: {exc}"
-            failed = HostError("failed", said, untrusted=True)
-        finally:
-            if sampler is not None:
-                pipe.scheduler = own
-            if attached:
-                # Off again, whether the call ended, was cancelled or raised:
-                # the next call on the model, of any form, runs without them.
-                _turn_off(pipe)
-        if failed is not None:
-            # Raised once the handler has ended, so that the error, whose
-            # traceback holds the call's frames and the tensors in them, is
-            # gone when the host releases the model.
-            raise failed
-        pictures = list(getattr(result, "images", None) or [])
-        if len(pictures) != len(outputs):
-            raise HostError(
-                "failed",
-                f"{type(pipe).__name__} made {len(pictures)} images for {len(outputs)} outputs",
-            )
-        for output, image in zip(outputs, pictures):
-            _check_not_blank(image, output, options, model, name)
-        steps = getattr(pipe, "num_timesteps", None) or call.get("num_inference_steps")
-        png = importlib.import_module("PIL.PngImagePlugin")
-        written = [
-            _save_image(png, image, output, request, options, model.label, form, steps)
-            for output, image in zip(outputs, pictures)
-        ]
-        reply: dict[str, Any] = {
-            "outputs": written,
-            "steps": steps,
-            "pipeline": name,
-        }
-        if loras:
-            reply["loras"] = [
-                {"name": _lora_name(lora), "weight": float(lora.get("weight", 1.0))}
-                for lora in loras
-            ]
-        if made:
-            reply["adaptersLoaded"] = made
-        unused = _negative_prompt_unused(pipe, request.get("negativePrompt"))
-        if unused is not None:
-            reply["notes"] = [unused]
-        return reply
-
-    def _lora_path(self, model: DiffusersModel, lora: dict[str, Any]) -> str:
-        """The file of a call's LoRA, which the look of its load found; checked
-        before any is loaded."""
-        name = _lora_name(lora)
-        weight = lora.get("weight", 1.0)
-        if isinstance(weight, bool) or not isinstance(weight, (int, float)):
-            raise HostError("bad-request", f"LoRA '{name}': a weight is a number, not {weight!r}")
-        file = self._loras.get(_lora_key(lora)) or ""
-        if os.path.isfile(file):
-            return file
-        # Gone since: its look says what is there now.
-        found, why = _lora_file(lora)
-        if found is None:
-            asked = {**self._asked(lora), **_lora_asked(lora)}
-            said = self._not_cached(asked, "lora", why or NOT_IN_CACHE, model.host)
-            raise HostError("not-cached", said, lora=name)
-        return found
-
-    def _attach(
-        self, model: DiffusersModel, pipe: Any, lora: dict[str, Any], path: str
-    ) -> tuple[str, dict[str, Any] | None]:
-        """The adapter name of a LoRA in ``model``, loaded first if it is not
-        (under the model's lock: the generation holds it), and what its load
-        took, or None when it was loaded already. The adapter goes into the
-        modules the model's pipelines share (``from_pipe``), so one load
-        serves every form. A LoRA that does not fit the model, whole, is
-        refused (``lora-mismatch``), the model kept without it."""
-        torch = self._torch
-        started = time.monotonic()
-        name, label = _lora_name(lora), _lora_label(lora)
-        adapter = _adapter_name(path)
-        if adapter in model.adapters:
-            return adapter, None
-        if not callable(getattr(pipe, "load_lora_weights", None)):
-            raise HostError(
-                "unsupported-pipeline",
-                f"{type(pipe).__name__} takes no LoRA: diffusers has no LoRA loader for it; "
-                "remove options['loras']",
-                lora=name,
-            )
-        if importlib.util.find_spec("peft") is None:
-            lacks = InParts(
-                ("", f"host '{model.host.name}' ({sys.executable}): "),
-                ("reason", "diffusers loads a LoRA through peft, which is not installed for this "
-                 "interpreter"),
-                ("", ": "),
-                ("fix", "install peft (wfpy is tested with peft 0.22) in it, or remove "
-                 "options['loras']"),
-                case="lora", packages=["peft"], python=_this_python(), command=_pip(["peft"]),
-            )  # fmt: skip
-            raise HostError("engine-missing", lacks)
-        mb = _tensor_bytes(path, _DTYPE_BYTES.get(model.dtype, 4)) // _MIB
-        table = _name_of(model)
-        if model.offload == "none":
-            # Inside the model's own generation: an idle model may be
-            # released for it, and none is waited for.
-            model.host.make_room(
-                None,
-                mb,
-                torch=torch,
-                device=model.device,
-                owner=model,
-                what=f"loading LoRA '{name}' into '{table}'",
-                advice="Remove the LoRA from options['loras'], or give the host more memory.",
-            )
-        said = _LibraryWarnings()
-        failed: HostError | None = None
-        try:
-            with said:
-                pipe.load_lora_weights(
-                    os.path.dirname(path),
-                    weight_name=os.path.basename(path),
-                    adapter_name=adapter,
-                    use_safetensors=True,
-                    local_files_only=True,
-                )
-        except _oom_types(torch) as exc:
-            failed = HostError(
-                "out-of-memory",
-                _oom_message(model.host, model.device, "loading a LoRA into", table, exc, model),
-                untrusted=True,
-                lora=name,
-            )
-        except Exception as exc:  # noqa: BLE001 - the library's refusal of the file
-            traceback.print_exc()
-            if type(exc).__name__ == "NoMatchingPeftModuleError":
-                # Its message lists every layer of the file.
-                why = (
-                    f"none of the {_lora_layers(path) or 'named'} layers it has weights for is "
-                    "in the model (peft's NoMatchingPeftModuleError), so it is a LoRA of "
-                    "another kind of model"
-                )
-            else:
-                why = f"diffusers refused it with {type(exc).__name__}: {_refusal(exc)}"
-            failed = HostError(
-                "lora-mismatch",
-                f"LoRA '{name}' does not fit model '{table}' ({type(pipe).__name__}): "
-                f"{why.rstrip('.')}. "
-                f"The LoRA is {label}",
-                lora=name,
-            )
-        if failed is None and _holds(pipe, adapter):
-            # Every layer the file has weights for must have taken them:
-            # diffusers loads the layers whose names the model has, and only
-            # warns of the others (a LoRA of another model of the family).
-            layers = _lora_layers(path)
-            placed = _layers_holding(pipe, adapter)
-            if placed < layers or said.unplaced or said.unfilled:
-                failed = HostError(
-                    "lora-mismatch",
-                    f"LoRA '{name}' does not fit model '{table}' ({type(pipe).__name__}) whole: "
-                    f"{_placed(placed, layers, said)}, so it would act in part; it is a LoRA of "
-                    f"another model. The LoRA is {label}",
-                    lora=name,
-                )
-        elif failed is None:
-            failed = HostError(
-                "lora-mismatch",
-                f"LoRA '{name}' does not fit model '{table}' "
-                f"({type(pipe).__name__}): no layer of the model takes a weight of it"
-                + (
-                    f" (diffusers found no key of its {' or '.join(said.parts)})"
-                    if said.parts
-                    else ""
-                )
-                + f", so it is a LoRA of another kind of model. The LoRA is {label}",
-                lora=name,
-            )
-        if failed is not None:
-            # diffusers takes out what it put in of an adapter it could not
-            # load; what another of the model's parts took is taken out here.
-            # The model is kept, as it was, unless that fails too.
-            try:
-                if _holds(pipe, adapter):
-                    pipe.delete_adapters([adapter])
-                if model.adapters:
-                    # The ones loaded before stay off, whatever the load and
-                    # its undoing set.
-                    pipe.disable_lora()
-            except Exception:  # noqa: BLE001 - said by the error raised
-                traceback.print_exc()
-                failed.untrusted = True
-            if not failed.untrusted:
-                failed.message = (
-                    failed.message.rstrip(".") + ". The model is kept, without the LoRA"
-                )
-            raise failed
-        _turn_off(pipe)
-        model.adapters[adapter] = {"name": name, "path": path, "mb": mb}
-        model.weights_mb += mb
-        if model.offload == "none":
-            model.device_weights_mb += mb
-        # The model's own from now on, not what this generation adds.
-        model.host.measure_from_now()
-        load_ms = int((time.monotonic() - started) * 1000)
-        return adapter, {"name": name, "loadMs": max(1, load_ms), "weightsMb": mb}
-
 
 def _missing_message(host: Host, missing: list[str]) -> InParts:
     version = ".".join(str(part) for part in sys.version_info[:2])
@@ -880,9 +558,7 @@ def _part_dtypes(
     (``bad-options``), before any weight is read, for a part the pipeline
     has not (``components``, where known) or one its class does not cast to
     (`PART_DTYPES`)."""
-    parts = request.get("dtypeParts") or {}
-    if not isinstance(parts, dict):
-        raise HostError("bad-request", "dtypeParts is not an object")
+    parts: dict[str, Any] = request.get("dtypeParts") or {}
     name = str(request.get("name") or request.get("model") or "")
     resolved: dict[str, str] = {}
     for part, value in sorted(parts.items()):
@@ -904,7 +580,7 @@ def _dtype_name(dtype: str, device: str) -> str:
         return "float32" if device == "cpu" else "float16"
     if dtype not in _DTYPE_BYTES:
         raise HostError(
-            "bad-request", f"dtype {dtype!r} is none of auto, {', '.join(_DTYPE_BYTES)}"
+            "bad-options", f"dtype {dtype!r} is none of auto, {', '.join(_DTYPE_BYTES)}"
         )
     return dtype
 
@@ -1114,13 +790,6 @@ def _lora_in(folder: str, weight: Any, lora: dict[str, Any]) -> str:
         f"its [loras.{name}] table. The folder is {folder}",
         lora=name,
     )
-
-
-def _name_of(model: DiffusersModel) -> str:
-    for entry in model.host.loaded_entries():
-        if entry.model is model:
-            return str(entry.name)
-    return model.label
 
 
 def _hub_cache() -> str:
@@ -1464,14 +1133,6 @@ def _header_bytes(header: dict[str, Any], itemsize: int) -> int:
         stored = _FLOAT_BYTES.get(tensor["dtype"])
         total += (end - start) * itemsize // stored if stored else end - start
     return int(total)
-
-
-def _not_called_again(exc: Any) -> None:
-    """Mark an out-of-memory error the pipeline's own call raised, as a
-    ``HostError`` is (``untrusted``): the host releases the model. One raised
-    elsewhere in a generation (an output's writing) says nothing of the
-    pipeline, and the model is kept."""
-    exc.untrusted = True
 
 
 class ClassRefused(HostError):
@@ -1981,8 +1642,8 @@ def _call_arguments(
             raise HostError("bad-options", f"{name} takes no {arg}, which {given_by} gives")
         call[arg] = value
 
-    if request.get("negativePrompt") is not None:
-        put("negative_prompt", str(request["negativePrompt"]), "the negative prompt")
+    if request["negative_prompt"] is not None:
+        put("negative_prompt", str(request["negative_prompt"]), "the negative prompt")
     size = _size(options, (0, 0)) if options.get("size") else None
     if size is not None:
         if "height" in params and "width" in params:
@@ -2982,11 +2643,11 @@ def device_and_offload(request: dict[str, Any], job: Any) -> tuple[str, str]:
     torch, _ = job._engine._modules(job._host)
     table, kind = request["table"], request["kind"]
     if kind not in KIND_EXTS:
-        raise HostError("bad-request", f"kind {kind!r} is none of {', '.join(KIND_EXTS)}")
+        raise HostError("bad-options", f"kind {kind!r} is none of {', '.join(KIND_EXTS)}")
     device = job.device or job.torch_device(torch)
     offload = str(table.get("offload") or "none")
     if offload not in _OFFLOADS:
-        raise HostError("bad-request", f"offload {offload!r} is none of {', '.join(_OFFLOADS)}")
+        raise HostError("bad-options", f"offload {offload!r} is none of {', '.join(_OFFLOADS)}")
     if offload != "none" and not device.startswith("cuda"):
         label = _model_label(_in_a_loads_words({**request, "what": "model"}))
         raise HostError(
@@ -3110,8 +2771,7 @@ def load(request: dict[str, Any], job: Any) -> DiffusersModel:
         raise
     except _oom_types(torch) as exc:
         # The process holds no model yet, and is kept.
-        said = _oom_message(job._host, device, "loading", str(request["name"]), exc)
-        failed = HostError("out-of-memory", said)
+        failed = job.error("out-of-memory", "loading", cause=exc)
     except ValueError as exc:
         if kind == "image":
             # AutoPipelineForText2Image knows no text-to-image class for it.
@@ -3131,7 +2791,9 @@ def load(request: dict[str, Any], job: Any) -> DiffusersModel:
         raise failed
     job.record(pipeline=type(pipe).__name__, dtype=dtype, dtypeParts=parts, offload=offload)
     mb = _weights_of_a_load(table, folder, index, device)
-    return DiffusersModel(job._host, label, device, dtype, offload, pipe, mb, kind, parts)
+    if offload != "none":
+        job.record(weightsMb=mb)
+    return DiffusersModel(label, device, dtype, offload, pipe, mb, kind, parts)
 
 
 def release(model: DiffusersModel, job: Any) -> None:
@@ -3143,10 +2805,11 @@ def release(model: DiffusersModel, job: Any) -> None:
 
 
 def generate(model: DiffusersModel, request: dict[str, Any], job: Any) -> None:
-    """A file for each output, each a call of the pipeline with the output's
-    seed. Every call is made, and so checked, before the first runs; a cancel
-    ends the generation at the end of a step, or between two outputs."""
-    makes = {"video": _videos, "audio": _sounds}
+    """A file for each output, from the output's seed. The pictures of a firing
+    are one call of the pipeline; of videos and sounds each is one, and every
+    call is made, and so checked, before the first runs. A cancel ends the
+    generation at the end of a step, or between two calls."""
+    makes = {"image": _pictures, "video": _videos, "audio": _sounds}
     try:
         negative = makes[request["kind"]](model, request, job)
         if negative is not None:
@@ -3154,23 +2817,78 @@ def generate(model: DiffusersModel, request: dict[str, Any], job: Any) -> None:
         return
     except (Cancelled, HostError):
         raise
-    except _oom_types(job._engine._torch) as exc:
-        # The pipeline's own is marked by `_called`. Any other error of a
-        # generation, of memory or not, is beside the pipeline (the writing of
-        # an output), and says nothing of the model, which stays loaded.
-        exc.untrusted = getattr(exc, "untrusted", False)  # type: ignore[attr-defined]
-        raise
+    # The pipeline's own errors are said by `_called`. Any other of a
+    # generation, of memory or not, is beside it (the writing of an output), and
+    # says nothing of the model, which stays loaded.
+    except _oom_types(sys.modules["torch"]) as exc:
+        traceback.print_exc()
+        failed = job.error("out-of-memory", "generating with", cause=exc)
     except Exception as exc:  # noqa: BLE001 - said, with its type
         traceback.print_exc()
         failed = HostError("failed", _error_words(exc))
     raise failed
 
 
+def _pictures(model: DiffusersModel, request: dict[str, Any], job: Any) -> str | None:
+    """Every output by one call, each with a generator of its seed: text to
+    image, or with a reference image to image, and with a mask too inpainting,
+    each by the form of the pipeline for it."""
+    torch, diffusers = sys.modules["torch"], sys.modules["diffusers"]
+    options, outputs = request["options"], request["outputs"]
+    form = _FORMS.get(frozenset(request["inputs"]))
+    if form is None:
+        raise HostError(
+            "bad-options",
+            "the diffusers engine takes a reference image, or a reference and a mask, as its "
+            f"image inputs, not {', '.join(sorted(request['inputs']))}",
+        )
+    _takes_only(options, _IMAGE_OPTIONS, "an image")
+    pipe = model.pipeline(diffusers, form)
+    name = type(pipe).__name__
+    call = _call_arguments(pipe, request, options, _images(request), outputs, model.device, torch)
+    _check_size(pipe, options)
+    _check_strength(pipe, call, options)
+    # The shift first: it refuses every scheduler that is not of flow
+    # matching, and `_sampler` every one that is, so at most one is made and
+    # neither option is dropped without a word.
+    shifted = _shifted(pipe, options)
+    scheduler = _sampler(diffusers, pipe, options) or shifted
+    loras = [{**lora, "weightName": lora.get("weight_name")} for lora in request["loras"]]
+    for lora in loras:
+        weight = lora.setdefault("weight", 1.0)
+        if isinstance(weight, bool) or not isinstance(weight, (int, float)):
+            said = f"LoRA '{lora['name']}': a weight is a number, not {weight!r}"
+            raise HostError("bad-options", said)
+    _refuse_a_file_named_twice(loras, [lora["file"] for lora in loras])
+    adapters = _attached(model, pipe, loras, request["name"], job)
+    with _its_scheduler(pipe, scheduler), _its_loras(pipe, adapters, loras):
+        result = _called(pipe, call, torch, job)
+    pictures = list(getattr(result, "images", None) or [])
+    if len(pictures) != len(outputs):
+        said = f"{name} made {len(pictures)} images for {len(outputs)} outputs"
+        raise HostError("failed", said)
+    for output, image in zip(outputs, pictures):
+        _check_not_blank(image, output, options, model, name, request["name"])
+    steps = _steps_of(pipe, call) or None
+    job.record(steps=steps)
+    png, its = importlib.import_module("PIL.PngImagePlugin"), {**request, "loras": loras}
+    for output, image in zip(outputs, pictures):
+        _save_image(png, image, output, its, options, model.label, form, steps)
+        job.wrote(output, width=image.size[0], height=image.size[1], frames=1)
+    return _negative_prompt_unused(pipe, request["negative_prompt"])
+
+
+def _images(request: dict[str, Any]) -> dict[str, Any]:
+    """The pictures an agent gives, by their roles."""
+    pil, ops = importlib.import_module("PIL.Image"), importlib.import_module("PIL.ImageOps")
+    return {role: _open_image(pil, ops, role, path) for role, path in request["inputs"].items()}
+
+
 def _videos(model: DiffusersModel, request: dict[str, Any], job: Any) -> str | None:
     """Text to video, or image to video from the reference: by the pipeline
     the model names where its call takes an image, else by its image-to-video
     form, made of the same modules where its configs allow it."""
-    torch, options, outputs = job._engine._torch, request["options"], request["outputs"]
+    torch, options, outputs = sys.modules["torch"], request["options"], request["outputs"]
     if set(request["inputs"]) - {"reference"}:
         raise HostError(
             "bad-options",
@@ -3179,7 +2897,7 @@ def _videos(model: DiffusersModel, request: dict[str, Any], job: Any) -> str | N
         )
     pipe = model.pipelines[model.base]
     if request["inputs"] and "image" not in _call_parameters(pipe):
-        pipe = model.pipeline(job._engine._diffusers, "image-to-video")
+        pipe = model.pipeline(sys.modules["diffusers"], "image-to-video")
     name, image = type(pipe).__name__, _call_parameters(pipe).get("image")
     must = image is not None and image.default is python_inspect.Parameter.empty
     if must and not request["inputs"]:
@@ -3190,10 +2908,9 @@ def _videos(model: DiffusersModel, request: dict[str, Any], job: Any) -> str | N
         )
     _takes_only(options, _VIDEO_OPTIONS, "a video")
     if any(output["ext"] == ".mp4" for output in outputs):
-        _check_mp4_writer(model.host)
+        _check_mp4_writer(job._host)
     utils, pil = importlib.import_module("diffusers.utils"), importlib.import_module("PIL.Image")
-    ops = importlib.import_module("PIL.ImageOps")
-    images = {role: _open_image(pil, ops, role, path) for role, path in request["inputs"].items()}
+    images = _images(request)
     calls = [
         _video_call(pipe, request, options, images, output, model.device, torch)
         for output in outputs
@@ -3222,7 +2939,7 @@ def _videos(model: DiffusersModel, request: dict[str, Any], job: Any) -> str | N
                 del result
                 if not frames:
                     raise HostError("failed", f"{name} made no frame for output {output['port']!r}")
-                _check_not_blank_video(frames, output, model, name)
+                _check_not_blank_video(frames, output, model, name, request["name"])
                 made.add(len(frames))
                 facts = _write_video(utils, pil, frames, output, fps)
                 del frames
@@ -3246,7 +2963,7 @@ def _sounds(model: DiffusersModel, request: dict[str, Any], job: Any) -> str | N
     """Each of the length ``options["seconds"]`` (the pipeline's own where not
     given), written from the waveform the call gives at the rate its VAE
     says."""
-    torch, pipe = job._engine._torch, model.pipelines[model.base]
+    torch, pipe = sys.modules["torch"], model.pipelines[model.base]
     options, outputs, name = request["options"], request["outputs"], type(pipe).__name__
     _takes_only(options, _AUDIO_OPTIONS, "a sound")
     calls = [_audio_call(pipe, request, options, output, model.device, torch) for output in outputs]
@@ -3280,6 +2997,21 @@ def _takes_only(options: dict[str, Any], takes: tuple[str, ...], what: str) -> N
 
 
 @contextlib.contextmanager
+def _its_loras(pipe: Any, adapters: list[str], loras: list[dict[str, Any]]) -> Iterator[None]:
+    """The LoRAs of one generation, on at their weights just before it, and off
+    after it however it ends: the model's next call, of any form, runs without
+    them."""
+    if not adapters:
+        yield
+        return
+    _turn_on(pipe, adapters, loras)  # one that fails turns them off itself
+    try:
+        yield
+    finally:
+        _turn_off(pipe)
+
+
+@contextlib.contextmanager
 def _its_scheduler(pipe: Any, scheduler: Any) -> Iterator[None]:
     """The ``scheduler`` of one generation, None for the model's own, which is
     back after it, however it ends."""
@@ -3305,7 +3037,7 @@ def _called(
     """What the ``index``th of a generation's ``count`` calls gives. Each step
     is said at its end, where a cancel raises: before the decode, which an
     interrupt flag of the library's would still run. What the call raises is
-    said here, and wfpy says out of memory."""
+    said here."""
     name, stepped = type(pipe).__name__, False
 
     def step_end(step: int) -> None:
@@ -3328,9 +3060,8 @@ def _called(
         return pipe(**call)
     except (Cancelled, HostError):
         raise
-    except _oom_types(torch) as exc:
-        _not_called_again(exc)
-        raise
+    except _oom_types(torch) as exc:  # nor is the pipeline called again after it
+        failed = job.error("out-of-memory", "generating with", untrusted=True, cause=exc)
     except ValueError as exc:
         if stepped:
             failed = HostError("failed", f"{name} raised ValueError: {exc}", untrusted=True)
@@ -3345,6 +3076,134 @@ def _called(
         failed = HostError("failed", f"{name} raised {type(exc).__name__}: {exc}", untrusted=True)
     # Once the handler has ended: the error's traceback held the call's
     # frames, and the tensors in them.
+    raise failed
+
+
+# ── Its LoRAs ────────────────────────────────────────────────────────────
+
+
+def _attached(
+    model: DiffusersModel, pipe: Any, loras: list[dict[str, Any]], table: str, job: Any
+) -> list[str]:
+    """The adapter name of each of a call's ``loras`` in ``model``. One that is
+    not in it is loaded, into the modules the model's pipelines share
+    (``from_pipe``), so that one load serves every form, and stays, turned off
+    between the calls that name it."""
+    adapters, loaded = [_adapter_name(lora["file"]) for lora in loras], []
+    for lora, adapter in zip(loras, adapters):
+        if adapter in model.adapters:
+            continue
+        began = time.monotonic()
+        mb = _load_lora(model, pipe, lora, adapter, table, job)
+        _turn_off(pipe)
+        model.adapters[adapter] = mb
+        # The model's own from now on, not what this generation adds.
+        model.device_weights_mb += mb if model.offload == "none" else 0
+        job.holds(weights_mb=model.device_weights_mb)
+        ms = max(1, int((time.monotonic() - began) * 1000))
+        loaded.append({"name": lora["name"], "loadMs": ms, "weightsMb": mb})
+    if loaded:
+        job.record(adaptersLoaded=loaded)
+    return adapters
+
+
+def _load_lora(
+    model: DiffusersModel, pipe: Any, lora: dict[str, Any], adapter: str, table: str, job: Any
+) -> int:
+    """Load a LoRA into ``model``, whole, and give its size in MB. One that does
+    not fit is refused (``lora-mismatch``), the model kept without it."""
+    path, name, label = lora["file"], lora["name"], _lora_label(lora)
+    host, of = job.host["name"], type(pipe).__name__
+    if not callable(getattr(pipe, "load_lora_weights", None)):
+        raise HostError(
+            "unsupported-pipeline",
+            f"{of} takes no LoRA: diffusers has no LoRA loader for it; remove options['loras']",
+            lora=name,
+        )
+    if importlib.util.find_spec("peft") is None:
+        lacks = InParts(
+            ("", f"host '{host}' ({sys.executable}): "),
+            ("reason", "diffusers loads a LoRA through peft, which is not installed for this "
+             "interpreter"),
+            ("", ": "),
+            ("fix", "install peft (wfpy is tested with peft 0.22) in it, or remove "
+             "options['loras']"),
+            case="lora", packages=["peft"], python=_this_python(), command=_pip(["peft"]),
+        )  # fmt: skip
+        raise HostError("engine-missing", lacks)
+    mb = _tensor_bytes(path, _DTYPE_BYTES.get(model.dtype, 4)) // _MIB
+    if model.offload == "none":
+        # Inside the model's own generation: an idle model may be released for
+        # it, and none is waited for.
+        job.room(
+            mb,
+            f"loading LoRA '{name}' into '{table}'",
+            "Remove the LoRA from options['loras'], or give the host more memory.",
+        )
+    said, failed = _LibraryWarnings(), None
+    misfit = f"LoRA '{name}' does not fit model '{table}' ({of})"
+    try:
+        with said:
+            pipe.load_lora_weights(
+                os.path.dirname(path),
+                weight_name=os.path.basename(path),
+                adapter_name=adapter,
+                use_safetensors=True,
+                local_files_only=True,
+            )
+    except _oom_types(sys.modules["torch"]) as exc:
+        doing = "loading a LoRA into"
+        failed = job.error("out-of-memory", doing, untrusted=True, lora=name, cause=exc)
+    except Exception as exc:  # noqa: BLE001 - the library's refusal of the file
+        traceback.print_exc()
+        if type(exc).__name__ == "NoMatchingPeftModuleError":
+            # Its message lists every layer of the file.
+            why = (
+                f"none of the {_lora_layers(path) or 'named'} layers it has weights for is in "
+                "the model (peft's NoMatchingPeftModuleError), so it is a LoRA of another kind "
+                "of model"
+            )
+        else:
+            why = f"diffusers refused it with {type(exc).__name__}: {_refusal(exc)}"
+        said_so = f"{misfit}: {why.rstrip('.')}. The LoRA is {label}"
+        failed = HostError("lora-mismatch", said_so, lora=name)
+    if failed is None and _holds(pipe, adapter):
+        # Every layer the file has weights for must have taken them: diffusers
+        # loads the layers whose names the model has, and only warns of the
+        # others (a LoRA of another model of the family).
+        layers, placed = _lora_layers(path), _layers_holding(pipe, adapter)
+        if placed < layers or said.unplaced or said.unfilled:
+            failed = HostError(
+                "lora-mismatch",
+                f"{misfit} whole: {_placed(placed, layers, said)}, so it would act in part; it "
+                f"is a LoRA of another model. The LoRA is {label}",
+                lora=name,
+            )
+    elif failed is None:
+        keys = f" (diffusers found no key of its {' or '.join(said.parts)})" if said.parts else ""
+        failed = HostError(
+            "lora-mismatch",
+            f"{misfit}: no layer of the model takes a weight of it{keys}, so it is a LoRA of "
+            f"another kind of model. The LoRA is {label}",
+            lora=name,
+        )
+    if failed is None:
+        return mb
+    # diffusers takes out what it put in of an adapter it could not load; what
+    # another of the model's parts took is taken out here. The model is kept,
+    # as it was, unless that fails too.
+    try:
+        if _holds(pipe, adapter):
+            pipe.delete_adapters([adapter])
+        if model.adapters:
+            # The ones loaded before stay off, whatever the load and its
+            # undoing set.
+            pipe.disable_lora()
+    except Exception:  # noqa: BLE001 - said by the error raised
+        traceback.print_exc()
+        failed.untrusted = True
+    if not failed.untrusted:
+        failed.message = failed.message.rstrip(".") + ". The model is kept, without the LoRA"
     raise failed
 
 
@@ -4166,8 +4025,9 @@ def _parts_hint(model: Any, pipeline: str) -> str:
 
 
 def _check_not_blank(
-    image: Any, output: dict[str, Any], options: dict[str, Any], model: Any, pipeline: str
-) -> None:
+    image: Any, output: dict[str, Any], options: dict[str, Any], model: Any, pipeline: str,
+    table: str,
+) -> None:  # fmt: skip
     """Refuse (``blank-output``) an image of one colour, every pixel the same
     value in each band (Pillow's ``getextrema``, one pass in C): what a
     pipeline makes, without an error, of numbers that were not finite. The
@@ -4177,7 +4037,6 @@ def _check_not_blank(
     if any(low != high for low, high in bands):
         return
     value = ", ".join(str(low) for low, _ in bands)
-    table = _name_of(model)
     given = [f"options['{key}']" for key in ("sampler", "extra") if options.get(key)]
     suits = " or ".join(given) if given else "an option of the agent"
     raise HostError(
@@ -4228,7 +4087,7 @@ def _set_tiling(vae: Any, tiles: bool, on: bool, name: str) -> None:
 
 
 def _check_not_blank_video(
-    frames: list[Any], output: dict[str, Any], model: Any, name: str
+    frames: list[Any], output: dict[str, Any], model: Any, name: str, table: str
 ) -> None:
     """Refuse (``blank-output``) a video whose every frame is of one colour:
     what a pipeline makes, without an error, of numbers that were not
@@ -4242,7 +4101,6 @@ def _check_not_blank_video(
     extrema = frames[0].getextrema()
     bands = extrema if isinstance(extrema[0], tuple) else (extrema,)
     value = ", ".join(str(low) for low, _ in bands)
-    table = _name_of(model)
     raise HostError(
         "blank-output",
         f"{name} made a video whose {len(frames)} frames are each of one colour for output "
@@ -4494,16 +4352,16 @@ def _save_image(
     label: str,
     form: str,
     steps: Any,
-) -> dict[str, Any]:
+) -> None:
     """Write one image at the path the request gives, in the format of its
     extension; a PNG carries the generation's parameters."""
     path = str(output["path"])
     if os.path.splitext(path)[1].lower() == ".png":
-        facts = {
+        facts: dict[str, Any] = {
             "model": label,
             "form": form,
             "prompt": request.get("prompt", ""),
-            "negativePrompt": request.get("negativePrompt"),
+            "negativePrompt": request["negative_prompt"],
             "seed": int(output["seed"]),
             "steps": steps,
             "port": output.get("port"),
@@ -4517,15 +4375,14 @@ def _save_image(
                 if request.get("loras")
                 else {}
             ),
-            **(request.get("parameters") or {}),
-        }
+            "instance": request["agent"], "fireCount": request["fire"],
+            "attempt": request["attempt"],
+        }  # fmt: skip
         info = png.PngInfo()
         info.add_text("parameters", json.dumps(facts, sort_keys=True))
         image.save(path, pnginfo=info)
     else:
         image.save(path)
-    width, height = image.size
-    return {"port": output.get("port"), "path": path, "width": width, "height": height, "frames": 1}
 
 
 def _lora_fact(lora: dict[str, Any]) -> dict[str, Any]:
@@ -6204,7 +6061,7 @@ def _hub_search(engine: Any, request: dict[str, Any], host: Any) -> dict[str, An
     _keep_off_xet()
     form = str(request.get("task") or "text-to-image")
     if form not in HUB_TASKS:
-        raise HostError("bad-request", f"task {form!r} is none of {', '.join(HUB_TASKS)}")
+        raise HostError("bad-options", f"task {form!r} is none of {', '.join(HUB_TASKS)}")
     words = " ".join(str(w) for w in request.get("words") or []) or None
     limit = max(1, min(int(request.get("limit") or 20), SEARCH_MOST))
     try:

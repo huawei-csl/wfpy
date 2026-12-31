@@ -310,6 +310,34 @@ def test_what_wfpy_knows_of_a_sound_is_of_the_file_it_wrote(
     assert output["sizeBytes"] == output.get("bytes", 9)
 
 
+#: What an engine does to the file of `write_sound`, and one fact alone tells.
+_BYTES = "p = out['path']; b = open(p, 'rb').read(); s = os.stat(p)"
+_TIME_BACK = "os.utime(p, ns=(s.st_atime_ns, s.st_mtime_ns))"
+
+
+@pytest.mark.parametrize(
+    ("then", "known"),
+    [
+        ((), True),
+        # Its time alone.
+        (("os.utime(p, ns=(5, 5))",), False),
+        # Its size alone: a tag at its end.
+        (("open(p, 'ab').write(b'tag')", _TIME_BACK), False),
+        # The file itself alone: a copy of the same size and time in its place.
+        (("open(p + 'x', 'wb').write(b); os.replace(p + 'x', p)", _TIME_BACK), False),
+        # The limit that the guide says: other bytes, as many, the time set back.
+        (("open(p, 'r+b').write(b[::-1])", _TIME_BACK), True),
+    ],
+    ids=["as-it-was", "touched", "tagged", "replaced", "the-same-size-with-its-time-back"],
+)
+def test_what_wfpy_knows_of_a_sound_holds_while_the_file_is_as_it_left_it(
+    tmp_path: Path, host: ModelHost, then: tuple[str, ...], known: bool
+) -> None:
+    reply = _bad(host, tmp_path, "out = request['outputs'][0]", _SOUND, _BYTES, *then)
+    said = {"seconds", "sampleRate", "channels"} & set(reply["outputs"][0])
+    assert said == ({"seconds", "sampleRate", "channels"} if known else set())
+
+
 def test_a_note_is_one_line_and_runs_nothing(tmp_path: Path, host: ModelHost) -> None:
     reply = _bad(
         host, tmp_path, "tone(job, request)",
@@ -347,6 +375,22 @@ def test_a_note_is_one_line_and_runs_nothing(tmp_path: Path, host: ModelHost) ->
             "failed",
             "the engine raised job.Cancelled, and nothing was stopped",
             False,
+        ),
+        # None of the model's: the disk as wfpy writes a sound, and the
+        # computer's memory as it reads one.
+        (
+            "job.write_sound({**request['outputs'][0], 'path': '/no/such/folder.wav'}, "
+            "[0.5, -0.5] * 4000, 8000)",
+            "failed",
+            "FileNotFoundError: ",
+            True,
+        ),
+        (
+            "job.write_sound(request['outputs'][0], "
+            "type('Long', (), {'tolist': lambda s: [0.5] * 2**60})(), 8000)",
+            "failed",
+            "the computer has too little memory left to write this sound. Close other programs",
+            True,
         ),
     ],
 )

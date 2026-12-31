@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import ast
 import collections
+import importlib.util
 import json
 import os
 import shutil
@@ -43,6 +44,9 @@ pytestmark = pytest.mark.skipif(os.name != "posix", reason="a virtual environmen
 
 stub_python = diffusers_tests.stub_python
 _no_host_interpreter_from_the_tester = diffusers_tests._no_host_interpreter_from_the_tester
+
+#: The check with the real libraries, which is run by hand, on a card.
+MANUAL = Path(__file__).parent / "manual" / "check_real_model.py"
 
 #: A workflow of one agent, which makes a file of ``EXT`` with ``MODEL``.
 FLOW = """
@@ -543,10 +547,9 @@ def test_the_code_that_runs_is_the_files(tmp_path: Path, file: str, loads: str) 
 def test_the_check_with_the_real_libraries_asks_for_names_the_driver_has() -> None:
     """`tests/manual/check_real_model.py` is run by hand, so nothing else says
     that a change of the driver took a name away from it."""
-    manual = Path(__file__).parent / "manual" / "check_real_model.py"
     asked = {
         node.attr
-        for node in ast.walk(ast.parse(manual.read_text(encoding="utf-8")))
+        for node in ast.walk(ast.parse(MANUAL.read_text(encoding="utf-8")))
         if isinstance(node, ast.Attribute)
         and isinstance(node.value, ast.Name)
         and node.value.id == "driver"
@@ -554,3 +557,36 @@ def test_the_check_with_the_real_libraries_asks_for_names_the_driver_has() -> No
     assert len(asked) > 20
     driver = host_program._driver()
     assert [name for name in sorted(asked) if not hasattr(driver, name)] == []
+
+
+def test_the_check_with_the_real_libraries_asks_a_host_as_a_run_does(
+    tmp_path: Path, stub_python: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Its cases on one host send their requests themselves: one of an older
+    form fails on the card alone, which nobody runs often."""
+    from wfpy import _model_host_client as client
+
+    spec = importlib.util.spec_from_file_location("by_hand", MANUAL)
+    assert spec is not None and spec.loader is not None
+    by_hand = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, "by_hand", by_hand)
+    spec.loader.exec_module(by_hand)
+
+    sent: list[tuple[dict[str, Any], dict[str, Any]]] = []
+    real = client.generate
+
+    def generate(host: Any, load: Any, request: Any, **kwargs: Any) -> Any:
+        sent.append((load, request))
+        return real(host, load, request, **kwargs)
+
+    monkeypatch.setattr(client, "generate", generate)
+    source = _project(tmp_path, stub_python, diffusers_tests._folder_model(tmp_path))
+    diffusers_tests._run(diffusers_tests._flow(diffusers_tests._illustrator()), tmp_path, source)
+    [(load, request)] = sent
+    path = tmp_path / "by-hand"
+    for kind, loads, asks in (
+        ("image", by_hand._load_request("k"), by_hand._generate_request("k", path, None, 4)),
+        ("video", by_hand._video_load("k"), by_hand._video_request(path, 4, frames=9)),
+    ):
+        assert set(loads) == set(load) and set(asks) == set(request)
+        assert loads["kind"] == asks["kind"] == kind and loads["model"] == asks["model"]

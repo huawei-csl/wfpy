@@ -113,16 +113,14 @@ A model that is downloaded first, whatever its engine:
 
 ## What was made
 
-An object of `generated` has the output's `port`, its file's `path`, and:
+An object of `generated` has the output's `port`, its file's `path`, for a
+`local` agent the file's size (`sizeBytes`), and:
 
 | File | Fields |
 | --- | --- |
 | a picture | `width`, `height`; no `seconds` |
 | a video | `width`, `height`, `seconds` (how long the file plays), `frames` (in the file), `fps` (asked). `framesMade` where it is known: a GIF merges a frame equal to the one before it, so its `frames` can be fewer. `fileFps` where a GIF's own rate is not the one asked |
 | a sound | `seconds`, `sampleRate`, `channels` |
-
-Each has `sizeBytes` too, the size of the file, but for a picture of the
-diffusers engine and a file of `http-media`.
 
 `seconds` beside `width` is a video, `seconds` beside `sampleRate` a sound.
 wfpy's own drivers say all of them, and more beside (`seed`, `ms`).
@@ -137,10 +135,10 @@ extension of `path` says what it is.
 
 The run's record lists the same objects in its own `generated`.
 
-A sound or a video, and every file of an engine of a project, is under a hidden
-name while it is made, `.NAME.part.EXT` beside its own. It has its own name once
-every output of that firing is made, so a viewer that watches the folder shows
-no file of a firing that failed or was stopped: such a firing leaves neither.
+Each file of a `local` agent is under a hidden name while it is made,
+`.NAME.part.EXT` beside its own. It has its own name once every output of that
+firing is made, so a viewer that watches the folder shows no file of a firing
+that failed or was stopped: such a firing leaves neither.
 
 ## The lines a person reads
 

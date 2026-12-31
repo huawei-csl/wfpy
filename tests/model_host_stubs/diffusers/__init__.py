@@ -701,7 +701,8 @@ class DiffusionPipeline:
         self._decode(width, height, tiles)
         del working
         images = [self._image(width, height, g, grey) for g in generators]
-        return _Output(images)
+        # A pipeline that gives fewer than it was asked for.
+        return _Output(images[: int(stub.number("IMAGES_AT_MOST", len(images)))])
 
     def _image(self, width: int, height: int, generator: Any, grey: bool = False) -> Any:
         """An image of the seed's colour whose values spread, as a picture's

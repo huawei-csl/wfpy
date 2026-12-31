@@ -70,7 +70,7 @@ _written = 0
 
 
 def writes() -> None:
-    """The writing of a video or a sound: this process's first one raises as
+    """The writing of a file: this process's first one raises as
     ``WFPY_STUB_WRITE_FAILS`` says (``oom``: PyTorch's error, ``error``: one
     of the encoder's own)."""
     global _written

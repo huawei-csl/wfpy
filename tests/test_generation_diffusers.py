@@ -586,10 +586,11 @@ def test_text_to_image_calls_the_pipeline_with_the_agents_options(
     assert facts["pixels"] == [96, 64] and facts["size"] == "96x64"
     assert facts["form"] == "text-to-image" and facts["model"] == str(tmp_path / "models" / "m")
     assert facts["steps"] == 6 and facts["prompt"] == "a lighthouse, watercolor"
+    assert (facts["instance"], facts["fireCount"], facts["attempt"]) == ("p", 0, 0)
     printed = capsys.readouterr().out
     assert "loaded m in" in printed
     assert "StableDiffusionXLPipeline; float16 on cuda:0; 6 MB of weights" in printed
-    assert "torch 2.14.1+stub, diffusers 0.43.0+stub" in printed
+    assert "; torch 2.14.1+stub, diffusers 0.43.0+stub)" in printed
 
 
 @pytest.mark.parametrize(
@@ -1324,12 +1325,10 @@ def test_an_image_is_of_one_colour_only_when_every_band_is() -> None:
 
     class Model:
         dtype = "float16"
-        label = "m"
-        host = type("H", (), {"loaded_entries": staticmethod(lambda: [])})()
 
     def blank(extrema: Any) -> bool:
         try:
-            driver._check_not_blank(Picture(extrema), {"port": "Image"}, {}, Model(), "P")
+            driver._check_not_blank(Picture(extrema), {"port": "Image"}, {}, Model(), "P", "m")
         except host_program.HostError as exc:
             return exc.code == "blank-output"
         return False
@@ -1465,8 +1464,9 @@ def test_what_the_request_alone_refuses_is_said_with_nothing_downloaded(
     with _stub_host(tmp_path, stub_python) as host:
         for key, value in said.items():
             load = _load(Path("org/vega"), download=True, **{key: value})
-            with pytest.raises(ModelHostError, match=f"{key} '{value}' is none of"):
+            with pytest.raises(ModelHostError, match=f"{key} '{value}' is none of") as err:
                 host.request(load, timeout=60)
+            assert err.value.code == "bad-options"
     assert _events(tmp_path, "download.files") == []
 
 
@@ -1496,6 +1496,23 @@ def test_a_first_run_says_the_room_of_models_that_are_all_to_be_downloaded(
     [line] = [line for line in out.splitlines() if "the run's local models:" in line]
     assert "model host 'default' (cuda:0), the run's local models: vega (" in line
     assert "; room 27,952 MB (30,000 MB free on the device" in line
+
+
+@pytest.mark.parametrize(
+    "says", ["raise job.error('bad-options', 'No such size.')", "return 40"], ids=["no", "figure"]
+)
+def test_the_estimate_has_the_room_beside_an_engine_without_pytorch(
+    tmp_path: Path, stub_python: str, says: str
+) -> None:
+    """The device is read by the model whose engine has one."""
+    from test_engine_door import CODE, _engine
+    from test_engine_door import _load as _load_of
+
+    plain = _engine(tmp_path / "e", CODE + f"\ndef weights_mb(request, job):\n    {says}\n")
+    models = [_load_of(plain, key="p"), _load(_pipeline(tmp_path / "models" / "m"))]
+    with _stub_host(tmp_path, stub_python, WFPY_STUB_FREE_MB=30000) as host:
+        reply = host.request({"op": "estimate", "models": models}, timeout=60)
+    assert (reply["device"], reply["capacityMb"]) == ("cuda:0", 27952)
 
 
 def test_vae_tiling_acts_and_is_part_of_the_load_key(tmp_path: Path, stub_python: str) -> None:
@@ -1803,7 +1820,7 @@ def test_out_of_memory_is_said_with_what_is_loaded(
     message = str(err.value)
     doing = "loading 'm'" if at == "load" else "generating with 'm'"
     assert f"host 'default' (cuda:0) ran out of memory {doing}: CUDA out of memory" in message
-    assert "set an offload in [models.m]." in message
+    assert "ask for a smaller size, set an offload in [models.m], or set a smaller" in message
     if at == "generate":
         assert message.endswith(". The model was unloaded, and loads again at its next use.")
         # The 900 MB of weights went back with the model's process.
@@ -2182,6 +2199,8 @@ def _generate(tmp_path: Path, folder: Path, steps: int) -> dict[str, Any]:
         "op": "generate",
         "key": str(folder),
         "label": "a",
+        "name": "m",
+        "kind": "image",
         "prompt": "a lighthouse",
         "options": {"steps": steps},
         "outputs": [{"port": "Image", "ext": ".png", "seed": 1, "path": str(tmp_path / "a.png")}],
@@ -3638,7 +3657,7 @@ def test_a_kept_part_that_is_not_the_file_is_fetched_again_once(tmp_path: Path) 
     download, calls, tally, folder = _continuing(tmp_path, data)
     blob, tag = _blob_of(folder, data)
     partial = Path(str(blob) + driver.PARTIAL_SUFFIX)
-    partial.write_bytes(data[:100_000][:-1] + b"\0")
+    partial.write_bytes(data[:99_999] + bytes([data[99_999] ^ 1]))
     args = dict(
         incomplete_path=Path(str(blob) + ".incomplete"), destination_path=blob,
         url_to_download="u", headers={}, expected_size=len(data), filename="a.safetensors",
@@ -6857,7 +6876,7 @@ def test_a_cancel_or_a_refusal_with_a_lora_leaves_the_next_call_without_it(
     (loaded,) = _events(tmp_path, "pipe.load_lora")
     adapter = loaded["adapter"]
     assert _loras(tmp_path) == [{adapter: 1.0}, {}, {}, {adapter: 1.0}]
-    assert "adaptersLoaded" not in again and again["loras"] == [{"name": "style", "weight": 1.0}]
+    assert "adaptersLoaded" not in again
 
 
 def test_a_host_without_peft_says_so_only_for_a_lora(tmp_path: Path, no_peft_python: str) -> None:
@@ -6877,6 +6896,7 @@ def test_a_host_without_peft_says_so_only_for_a_lora(tmp_path: Path, no_peft_pyt
 def test_a_lora_counts_in_the_budget_and_goes_with_its_model(
     tmp_path: Path, stub_python: str
 ) -> None:
+    """One of a model kept off the device, as that model, takes no room of it."""
     folder = _pipeline(tmp_path / "models" / "m", unet_mb=40)
     big = _lora(tmp_path / "loras" / "big.safetensors", layers=200)
     small = _lora(tmp_path / "loras" / "small.safetensors")
@@ -6885,6 +6905,10 @@ def test_a_lora_counts_in_the_budget_and_goes_with_its_model(
         with pytest.raises(ModelHostError) as err:
             host.request(_lora_request(tmp_path, folder, big), timeout=60)
         reply = host.request(_lora_request(tmp_path, folder, small), timeout=60)
+    with _stub_host(tmp_path, stub_python, {"memory_mb": LORA_MB - 1}) as host:
+        # Its weights are said, though it takes no room on the device for them.
+        assert host.request(_load(folder, offload="model"), timeout=60)["weightsMb"] == 42
+        assert host.request(_lora_request(tmp_path, folder, small), timeout=60)["adaptersLoaded"]
     assert err.value.code == "no-memory"
     assert "loading LoRA 'style' into 'm' needs about" in str(err.value)
     assert str(err.value).endswith(
@@ -6893,6 +6917,36 @@ def test_a_lora_counts_in_the_budget_and_goes_with_its_model(
     assert reply["adaptersLoaded"] == [
         {"name": "style", "loadMs": reply["adaptersLoaded"][0]["loadMs"], "weightsMb": LORA_MB}
     ]
+
+
+def test_a_lora_that_runs_out_of_memory_releases_its_model(
+    tmp_path: Path, stub_python: str
+) -> None:
+    """What the library left in the model is not known: it is not used again."""
+    folder = _pipeline(tmp_path / "models" / "m", unet_mb=40)
+    lora = _lora(tmp_path / "loras" / "big.safetensors", layers=200)
+    full = {"WFPY_STUB_FREE_MB": 100, "WFPY_STUB_FULL_DEVICE": 1, "WFPY_STUB_WEIGHTS_MB": 60}
+    with _stub_host(tmp_path, stub_python, {"memory_mb": 100000}, **full) as host:
+        host.request(_load(folder), timeout=60)
+        with pytest.raises(ModelHostError) as err:
+            host.request(_lora_request(tmp_path, folder, lora), timeout=60)
+        (built,) = _events(tmp_path, "from_pretrained")
+        assert _gone_within([built["pid"]], 15)
+    assert (err.value.code, err.value.lora, err.value.released) == ("out-of-memory", "style", True)
+    assert "ran out of memory loading a LoRA into 'm'" in str(err.value)
+
+
+def test_a_pipeline_that_makes_too_few_pictures_leaves_none(
+    tmp_path: Path, stub_python: str
+) -> None:
+    folder = _pipeline(tmp_path / "models" / "m")
+    request = _generate(tmp_path, folder, 2)
+    request["outputs"].append({**request["outputs"][0], "path": str(tmp_path / "b.png")})
+    with _stub_host(tmp_path, stub_python, WFPY_STUB_IMAGES_AT_MOST=1) as host:
+        host.request(_load(folder), timeout=60)
+        with pytest.raises(ModelHostError, match="made 1 images for 2 outputs") as err:
+            host.request(request, timeout=60)
+    assert err.value.code == "failed" and not list(tmp_path.glob("**/*.png"))
 
 
 def test_a_folder_of_several_loras_needs_its_weight_name(tmp_path: Path, stub_python: str) -> None:
@@ -7169,6 +7223,10 @@ def test_a_lora_the_model_takes_in_part_is_refused_and_taken_out(
         with pytest.raises(ModelHostError):
             host.request(_lora_request(tmp_path, folder, part), timeout=60)
         host.request(_lora_request(tmp_path, folder, whole), timeout=60)
+        # The one loaded before stays off for the calls that do not name it.
+        with pytest.raises(ModelHostError):
+            host.request(_lora_request(tmp_path, folder, part), timeout=60)
+        host.request(_generate(tmp_path, folder, 2), timeout=60)
     assert err.value.code == "lora-mismatch" and err.value.lora == "style"
     assert str(err.value) == (
         "LoRA 'style' does not fit model 'm' (StableDiffusionXLPipeline) whole: 8 of "
@@ -7177,10 +7235,11 @@ def test_a_lora_the_model_takes_in_part_is_refused_and_taken_out(
         f"{part}. The model is kept, without the LoRA"
     )
     loads = _events(tmp_path, "pipe.load_lora")
-    assert [event["folder"] for event in loads] == [str(part.parent)] * 2 + [str(whole.parent)]
+    folders = [str(lora.parent) for lora in (part, part, whole, part)]
+    assert [event["folder"] for event in loads] == folders
     deleted = [event["names"] for event in _events(tmp_path, "pipe.delete_adapters")]
-    assert deleted == [[loads[0]["adapter"]], [loads[0]["adapter"]]]
-    assert _loras(tmp_path) == [{}, {loads[2]["adapter"]: 1.0}]
+    assert deleted == [[loads[0]["adapter"]]] * 3
+    assert _loras(tmp_path) == [{}, {loads[2]["adapter"]: 1.0}, {}]
     assert len(_events(tmp_path, "from_pretrained")) == 1
 
 
@@ -7520,11 +7579,106 @@ def test_a_loras_folder_that_may_not_be_read_leaves_the_loaded_model(
     assert len(_events(tmp_path, "from_pretrained")) == 1
 
 
-def test_the_driver_finds_and_fetches_a_lora_as_any_engine_does() -> None:
-    """Which LoRA is here, and what fetches one that is not, is the door's:
-    the driver has no way of its own."""
-    own = vars(driver.DiffusersEngine)
-    assert not {"loras_missing", "fetch_loras", "_lora_here", "_found"} & set(own)
+def test_what_the_engine_does_not_have_is_a_refusal_in_words(
+    tmp_path: Path, stub_python: str
+) -> None:
+    """A dtype, an offload, a kind or a LoRA's weight that is none of the
+    engine's is an option it refuses, as any other. They were said with the
+    code of a request that wfpy itself had made wrong, which is given to a
+    person as a traceback."""
+    folder = _pipeline(tmp_path / "models" / "m")
+    lora = _lora(tmp_path / "loras" / "style.safetensors")
+    heavy = _lora_request(tmp_path, folder, lora, weight="heavy")
+    search = {"op": "search", "engine": _engines.driver().host_said(""), "task": "a poem"}
+    framed = _generate(tmp_path, folder, 1)
+    framed["options"]["frames"] = 9
+    said = {}
+    with _stub_host(tmp_path, stub_python) as host:
+        host.request(_load(folder, loras=[{"name": "style", "model": str(lora)}]), timeout=60)
+        for asked in (
+            _load(folder, key="d", dtype="int3"), _load(folder, key="o", offload="disk"),
+            _load(folder, key="k", kind="scent"), heavy, search, framed,
+        ):  # fmt: skip
+            with pytest.raises(ModelHostError) as err:
+                host.request(asked, timeout=60)
+            said[str(err.value)] = err.value.code
+        host.request(_generate(tmp_path, folder, 1), timeout=60)
+    assert set(said.values()) == {"bad-options"} and len(said) == 6, said
+    for word in (
+        "dtype 'int3' is none of auto", "offload 'disk' is none of none",
+        "kind 'scent' is none of image", "a weight is a number, not 'heavy'",
+        "task 'a poem' is none of text-to-image", "takes no option frames for an image",
+    ):  # fmt: skip
+        assert any(word in one for one in said), said
+
+
+def test_a_lora_whose_file_has_gone_since_its_load_is_said_not_to_be_here(
+    tmp_path: Path, stub_python: str
+) -> None:
+    """The file its look found is gone at the generation: it is looked for
+    again, and the failure names the LoRA, not a path that the library could
+    not open. The model is kept."""
+    folder = _pipeline(tmp_path / "models" / "m")
+    lora = _lora(tmp_path / "loras" / "style.safetensors")
+    its = {"name": "style", "model": str(lora)}
+    with _stub_host(tmp_path, stub_python) as host:
+        host.request(_load(folder, loras=[its]), timeout=60)
+        lora.unlink()
+        with pytest.raises(ModelHostError) as err:
+            host.request(_lora_request(tmp_path, folder, lora), timeout=60)
+        host.request(_generate(tmp_path, folder, 1), timeout=60)
+    assert "this host has no file or folder for LoRA 'style'" in str(err.value)
+    assert err.value.lora == "style" and _events(tmp_path, "pipe.load_lora") == []
+    assert len(_events(tmp_path, "from_pretrained")) == 1
+
+
+def test_a_lora_that_is_not_here_is_said_before_the_model_is_loaded(
+    tmp_path: Path, stub_python: str
+) -> None:
+    folder = _pipeline(tmp_path / "models" / "m")
+    absent = {"name": "style", "model": str(tmp_path / "loras" / "gone.safetensors")}
+    with _stub_host(tmp_path, stub_python) as host:
+        with pytest.raises(ModelHostError) as err:
+            host.request(_load(folder, loras=[absent]), timeout=60)
+    assert "this host has no file or folder for LoRA 'style'" in str(err.value)
+    assert _events(tmp_path, "from_pretrained") == []
+
+
+def test_a_picture_that_the_disk_refuses_leaves_none_and_keeps_its_model(
+    tmp_path: Path, stub_python: str
+) -> None:
+    """Two pictures of one call, and the second port's folder takes no file:
+    the first port's picture, written well, is not left either."""
+    folder = _pipeline(tmp_path / "models" / "m")
+    request = _generate(tmp_path, folder, 1)
+    (tmp_path / "shut").mkdir(mode=0o500)
+    path = str(tmp_path / "shut" / "b.png")
+    request["outputs"].append({"port": "Other", "ext": ".png", "seed": 2, "path": path})
+    with _stub_host(tmp_path, stub_python) as host:
+        host.request(_load(folder), timeout=60)
+        with pytest.raises(ModelHostError, match="PermissionError") as err:
+            host.request(request, timeout=60)
+        left = [path.name for path in tmp_path.iterdir() if path.suffix == ".png"]
+        host.request(_generate(tmp_path, folder, 1), timeout=60)
+    assert (err.value.code, err.value.released, left) == ("failed", False, [])
+    assert len(_events(tmp_path, "from_pretrained")) == 1
+
+
+@pytest.mark.parametrize("fails", ["oom", "error"])
+def test_an_error_as_a_picture_is_written_keeps_the_model(
+    tmp_path: Path, stub_python: str, fails: str
+) -> None:
+    """It is none of the pipeline's, which has ended its call."""
+    folder = _pipeline(tmp_path / "models" / "m")
+    with _stub_host(tmp_path, stub_python, WFPY_STUB_WRITE_FAILS=fails) as host:
+        host.request(_load(folder), timeout=60)
+        with pytest.raises(ModelHostError) as err:
+            host.request(_generate(tmp_path, folder, 1), timeout=60)
+        assert not [path for path in tmp_path.iterdir() if path.suffix == ".png"]
+        assert host.request(_generate(tmp_path, folder, 1), timeout=60)["outputs"]
+    assert err.value.code == ("out-of-memory" if fails == "oom" else "failed")
+    assert not err.value.released
+    assert len(_events(tmp_path, "from_pretrained")) == 1
 
 
 def test_review_a_first_lora_loaded_then_a_second_refused_leaves_the_next_call_plain(
@@ -8323,14 +8477,14 @@ def test_a_check_a_load_and_an_estimate_refuse_a_model_alike(
     assert not _events(tmp_path, "from_pretrained")
 
 
-def test_the_driver_is_loaded_by_the_functions_every_engine_has() -> None:
-    """What a load does is in `driver.start`, `weights_mb`, `load` and
-    `release`, which the door calls; its class adds what the generations of
-    it still read."""
-    assert all(callable(getattr(driver, name)) for name in ("start", "weights_mb", "release"))
-    assert driver.load is not driver.DiffusersEngine.load
-    own = {"estimate", "release", "describe", "_answers", "_folder", "_download"}
-    assert not own & set(vars(driver.DiffusersEngine))
+def test_the_driver_works_by_the_functions_every_engine_has() -> None:
+    """What a load, a generation and a release do is in the driver's functions
+    of the contract, which the door calls; its class has none of them."""
+    functions = ("start", "weights_mb", "load", "generate", "release")
+    assert all(callable(getattr(driver, name)) for name in functions)
+    its = {"load", "generate", "estimate", "release", "describe", "loras_missing", "fetch_loras",
+           "_found", "_lora_here"}  # fmt: skip
+    assert not its & set(vars(driver.DiffusersEngine))
 
 
 def test_a_run_that_gives_a_model_a_reference_it_cannot_take_is_refused_before_it_starts(
@@ -8933,7 +9087,8 @@ def test_a_part_at_a_dtype_of_its_own_is_loaded_where_the_pipeline_casts_to_it(
             refused[name] = error.value
     # Stored in float16: the VAE's 1 MiB is 2 at float32.
     assert (whole["weightsMb"], parted["weightsMb"]) == (6, 7)
-    assert parted["dtype"] == "float16" and parted["dtypeParts"] == {"vae": "float32"}
+    facts = parted["record"]
+    assert (facts["dtype"], facts["dtypeParts"]) == ("float16", {"vae": "float32"})
     loads = _events(tmp_path, "from_pretrained")
     assert len(loads) == 2  # the refused ones read no weight
     assert loads[1]["torch_dtype"] == {"default": "torch.float16", "vae": "torch.float32"}
