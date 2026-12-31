@@ -1135,14 +1135,6 @@ def _header_bytes(header: dict[str, Any], itemsize: int) -> int:
     return int(total)
 
 
-def _not_called_again(exc: Any) -> None:
-    """Mark an out-of-memory error the pipeline's own call raised, as a
-    ``HostError`` is (``untrusted``): the host releases the model. One raised
-    elsewhere in a generation (an output's writing) says nothing of the
-    pipeline, and the model is kept."""
-    exc.untrusted = True
-
-
 class ClassRefused(HostError):
     """A load's refusal of the class a model names, for what an agent asks
     of it (`_check_class`), with what a check says of it: its ``kind``
@@ -2825,12 +2817,12 @@ def generate(model: DiffusersModel, request: dict[str, Any], job: Any) -> None:
         return
     except (Cancelled, HostError):
         raise
+    # The pipeline's own errors are said by `_called`. Any other of a
+    # generation, of memory or not, is beside it (the writing of an output), and
+    # says nothing of the model, which stays loaded.
     except _oom_types(sys.modules["torch"]) as exc:
-        # The pipeline's own is marked by `_called`. Any other error of a
-        # generation, of memory or not, is beside the pipeline (the writing of
-        # an output), and says nothing of the model, which stays loaded.
-        exc.untrusted = getattr(exc, "untrusted", False)  # type: ignore[attr-defined]
-        raise
+        traceback.print_exc()
+        failed = job.error("out-of-memory", "generating with", cause=exc)
     except Exception as exc:  # noqa: BLE001 - said, with its type
         traceback.print_exc()
         failed = HostError("failed", _error_words(exc))
@@ -3045,7 +3037,7 @@ def _called(
     """What the ``index``th of a generation's ``count`` calls gives. Each step
     is said at its end, where a cancel raises: before the decode, which an
     interrupt flag of the library's would still run. What the call raises is
-    said here, and wfpy says out of memory."""
+    said here."""
     name, stepped = type(pipe).__name__, False
 
     def step_end(step: int) -> None:
@@ -3068,9 +3060,8 @@ def _called(
         return pipe(**call)
     except (Cancelled, HostError):
         raise
-    except _oom_types(torch) as exc:
-        _not_called_again(exc)
-        raise
+    except _oom_types(torch) as exc:  # nor is the pipeline called again after it
+        failed = job.error("out-of-memory", "generating with", untrusted=True, cause=exc)
     except ValueError as exc:
         if stepped:
             failed = HostError("failed", f"{name} raised ValueError: {exc}", untrusted=True)

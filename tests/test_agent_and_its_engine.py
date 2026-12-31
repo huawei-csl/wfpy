@@ -920,26 +920,37 @@ def test_a_sound_is_made_from_a_video_with_no_text(
 
 
 @pytest.mark.parametrize(
-    ("facts", "seconds", "line"),
+    ("ext", "facts", "seconds", "line"),
     [
-        ("width=64, height=48, frames=81, fps=16", 5.062, "64x48, 81 frames at 16 fps"),
-        ("width=64, height=48, seconds=2.5", 2.5, "64x48, 2.5 s"),
-        ("seconds=2.5", 2.5, "1 KB"),
+        (".mp4", "width=64, height=48, frames=81, fps=16", 5.062, "64x48, 81 frames at 16 fps"),
+        (".mp4", "width=64, height=48, seconds=2.5", 2.5, "64x48, 2.5 s"),
+        (".mp4", "seconds=2.5", 2.5, "2.5 s"),
+        (".mp4", "frames=8, fps=4", 2.0, "8 frames at 4 fps"),
+        (".mp4", "width=64", None, "1 KB"),
+        (".wav", "seconds=2.5, sampleRate=8000, channels=2", 2.5, "2.5 s, 8000 Hz, stereo"),
+        (".wav", "seconds=2.5, sampleRate=8000", 2.5, "2.5 s, 8000 Hz"),
+        (".wav", "seconds=2.5", 2.5, "2.5 s"),
+        (".wav", "channels=6", None, "6 channels"),
+        (".wav", "ms=3", None, "1 KB"),
+        (".png", "width=64, height=48", None, "64x48"),
+        (".png", "height=48", None, "1 KB"),
     ],
-    ids=["frames-and-fps", "size-and-seconds", "seconds"],
 )
-def test_a_video_of_a_project_s_engine_says_its_length(
+def test_what_a_project_s_engine_made_is_said_by_what_it_said_of_it(
     project: Path,
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
+    ext: str,
     facts: str,
-    seconds: float,
+    seconds: float | None,
     line: str,
 ) -> None:
-    """In the run's record and the firing's end, as the engine said it or of
-    the frames and the rate it said; the line says what it knows."""
+    """A video's length is in the run's record and the firing's end as the
+    engine said it, or of the frames and the rate it said. The line says what
+    is known, and the file's size where nothing is."""
     folder = project / "engines" / "foley"
-    data = DATA.replace("makes.audio", "makes.video").replace('".wav"', '".mp4"')
+    medium = {".mp4": "makes.video", ".wav": "makes.audio", ".png": "makes.image"}[ext]
+    data = DATA.replace("makes.audio", medium).replace('".wav"', f'"{ext}"')
     (folder / "engine.toml").write_text(data)
     (folder / "engine.py").write_text(
         CODE.replace(
@@ -947,9 +958,9 @@ def test_a_video_of_a_project_s_engine_says_its_length(
             f"open(output['path'], 'wb').write(b'made'); job.wrote(output, {facts})",
         )
     )
-    maker = _agent({"Clip": ".mp4"}, ".mp4")
+    maker = _agent({"Clip": ".mp4"}, ext)
 
-    @workflow(inputs={"Clip": File(ext=".mp4")}, outputs={"Out": File(ext=".mp4")})
+    @workflow(inputs={"Clip": File(ext=".mp4")}, outputs={"Out": File(ext=ext)})
     def flow() -> None:
         bark = maker()
         connect("Clip", bark.Clip)
@@ -960,7 +971,7 @@ def test_a_video_of_a_project_s_engine_says_its_length(
     _run(project, tmp_path / "runs", flow)
     (record,) = (tmp_path / "runs").glob("*/run.wf-run.json")
     (made,) = json.loads(record.read_text())["generated"]
-    assert made["outputs"][0]["seconds"] == seconds
+    assert made["outputs"][0].get("seconds") == seconds
     assert f"bark generated Out: {line}, seed" in capsys.readouterr().out
 
 

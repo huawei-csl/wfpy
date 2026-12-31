@@ -2343,13 +2343,13 @@ def invoke_generation(
                 frames = _video_figures(item, facts.get("framesAsked"), facts.get("framesRule"))
             # A video's each port is a call of its own, with its own time.
             took = item.get("ms", reply.get("inferenceMs", 0))
-            if table.runs_on is not None and _SAID_FIRST[medium] not in item:
-                # An engine that did not say what it wrote.
-                made = _size(item.get("sizeBytes"))
-            elif medium == "audio":
+            if medium == "audio":
                 made = _sound_figures(item)
             else:
-                made = f"{item.get('width')}x{item.get('height')}{frames}"
+                size = f"{item['width']}x{item['height']}" if _has(item, "width", "height") else ""
+                made = f"{size}{frames}".removeprefix(", ")
+            # The file's size, of an engine that did not say what it wrote.
+            made = made or _size(item.get("sizeBytes"))
             say(
                 f"[wfpy][agent] {instance} generated {port}: {made}, seed {seeds[port]}, "
                 f"{_seconds(took)} (waited {_seconds(reply.get('waitMs'))})"
@@ -3027,17 +3027,24 @@ class _DownloadLines:
 
 
 def _sound_figures(item: dict[str, Any]) -> str:
-    """What a sound's line says of it: its length, rate and channels, as
-    the reply gives them (``seconds``, ``sampleRate``, ``channels``)."""
-    channels = int(item.get("channels") or 0)
-    said = {1: "mono", 2: "stereo"}.get(channels, f"{channels} channels")
-    seconds = float(item.get("seconds") or 0)
-    # Two decimals, but for a sound shorter than they can say.
-    return f"{round(seconds, 2) or seconds:g} s, {item.get('sampleRate')} Hz, {said}"
+    """What a sound's line says of it: its length, rate and channels, those
+    of them the reply gives (``seconds``, ``sampleRate``, ``channels``)."""
+    said: list[str] = []
+    if _has(item, "seconds"):
+        seconds = float(item["seconds"])
+        # Two decimals, but for a sound shorter than they can say.
+        said.append(f"{round(seconds, 2) or seconds:g} s")
+    if _has(item, "sampleRate"):
+        said.append(f"{item['sampleRate']} Hz")
+    if _has(item, "channels"):
+        channels = int(item["channels"])
+        said.append({1: "mono", 2: "stereo"}.get(channels, f"{channels} channels"))
+    return ", ".join(said)
 
 
-#: The fact the line of an output begins with, by medium.
-_SAID_FIRST = {"image": "width", "video": "width", "audio": "seconds"}
+def _has(item: dict[str, Any], *facts: str) -> bool:
+    """Whether an output's engine, or wfpy, said each of these ``facts``."""
+    return all(item.get(fact) is not None for fact in facts)
 
 
 def _with_its_length(item: dict[str, Any]) -> dict[str, Any]:
