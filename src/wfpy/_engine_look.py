@@ -39,13 +39,11 @@ DISCARD_S = 180.0
 def looks(table: ModelTable) -> bool:
     """Whether the engine of a table finds its model itself: it has a ``look``,
     and lists no files of this model, which are wfpy's to look for."""
-    from wfpy import connectors
-    from wfpy._engines import engine_of
     from wfpy._generation_runtime import listed_files
 
-    if table.runs_on is None and table.engine != connectors.DEFAULT_ENGINE:
+    if table.runs_on is None:
         return False  # a server's, or one whose engine cannot be used
-    return "look" in engine_of(table).data["answers"] and not listed_files(table)
+    return "look" in table.runs_on.data["answers"] and not listed_files(table)
 
 
 @dataclasses.dataclass
@@ -113,10 +111,8 @@ class Look:
 
     @property
     def of_the_hub(self) -> bool:
-        """Whether it is the driver's, whose models are the hub's."""
-        from wfpy import connectors
-
-        return self.engine.name == connectors.DEFAULT_ENGINE
+        """Whether what it looks for is the hub's (`Engine.of_the_hub`)."""
+        return self.engine.of_the_hub
 
     def pull(self, download: bool, discard: bool = False) -> dict[str, Any]:
         """The ``pull`` of ``wfpy models pull``, in a process of its own: its

@@ -63,7 +63,7 @@ def engines(workspace: str) -> list[Found]:
             where = _engines._packages_said(shipped)
             one = Found(name, shipped[0].folder or "", "installed", where)
         try:
-            read = finder.find(name) or _engines.driver()
+            read = finder.find(name)
         except EngineRefused as exc:
             found.append(dataclasses.replace(one, fault=exc))
         else:

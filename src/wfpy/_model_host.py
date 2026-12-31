@@ -305,12 +305,10 @@ WORKER_RELEASE_S = 10.0
 #: system for the others. Past it the load that asked fails and the worker is
 #: left as it is: its model may be generating for another firing.
 WORKER_LOOK_S = 10.0
-#: An estimate's reading of a model's files (``estimate``): its index and the
-#: headers of its weights, nothing loaded.
-WORKER_ESTIMATE_S = 60.0
-#: The start of a worker that no request's cancel bounds (an estimate's): an
-#: interpreter that imports PyTorch and diffusers, some seconds from a warm
-#: disk and many more from a cold one.
+#: What no request's cancel bounds of an estimate: the start of its worker,
+#: and its reading of a model's files (``estimate``), in which an engine
+#: imports its library: some seconds from a warm disk, and many more from a
+#: cold one.
 WORKER_START_S = 300.0
 #: The CUDA context an estimate's first worker makes to read the device.
 #: Past it the estimate goes without the device's figures, and the worker is
@@ -3002,8 +3000,7 @@ def _fetch_by_its_engine(
     its ``look`` that may ask its hub, and the answer. What either raises is
     said as in the model's process (`FolderEngine._call`). Its notes go to the
     host's log."""
-    # No folder is said of the driver, which is beside this file.
-    engine = _engine_in(str(request["engine"].get("folder") or DRIVER_FOLDER))
+    engine = _engine_in(_folder_said(request["engine"]))
     engine.about = dict(request["engine"])
     host: Any = _EnginesHost(request["host"], str(request.get("scratch") or ""))
     engine.start(host)
@@ -3687,9 +3684,7 @@ def _worker_main(engine_name: str, host: int) -> None:
     engine: Engine | None = None
     no_engine = HostError("bad-request", f"no engine {engine_name!r}")
     try:
-        if engine_name == DRIVER:
-            engine = _driver().DiffusersEngine()
-        elif os.path.isabs(engine_name):
+        if os.path.isabs(engine_name):
             engine = _engine_in(engine_name)
     except HostError as exc:
         no_engine = exc  # the answer of its setup
@@ -3926,7 +3921,7 @@ class _Worker:
         self.host = host
         self.key = key
         #: The name of its engine, or the folder of the engine's code.
-        self.engine = engine.runs
+        self.engine = engine.folder
         self.label = label
         #: The host ends it (a release, a cancel past its bound, the host's
         #: end), and why, for a generation that waited for its model.
@@ -4117,7 +4112,7 @@ class _Worker:
                     number = message.get("number")
                     self._write({"op": "answer", "target": wid, "number": number, **answer})
                     continue
-                if event is not None and _in_the_host(self.engine).heard(message):
+                if event is not None and _cues_in(self.engine).heard(message):
                     continue
                 if event is not None:
                     if on_event is not None:
@@ -4233,20 +4228,15 @@ def _context_of(entry: Loaded) -> int:
 
 
 class WorkerEngine(Engine):
-    """An engine whose models run each in a worker of their own: the host's
-    side of the driver (``DRIVER``), which runs in the workers; or, for an
-    engine of a folder, of the one a request names, made for that request
-    (`_engine_of`)."""
+    """The host's side of the engine a request names, made for that request
+    (`_engine_of`): its models run each in a worker of their own."""
 
-    def __init__(
-        self, name: str, folder: str = "", about: dict[str, Any] | None = None
-    ) -> None:
+    def __init__(self, name: str, folder: str, about: dict[str, Any]) -> None:
         self.name = name
-        #: The folder of its code, and what its request says of it; "" for
-        #: the driver. ``runs`` is what a worker is told.
+        #: The folder of its code, which its workers are told, and what its
+        #: request says of it.
         self.folder = folder
-        self.runs = folder or name
-        self.about = about or {}
+        self.about = about
 
     def load(self, request: dict[str, Any], job: Job) -> Any:
         host = job.host
@@ -4276,7 +4266,7 @@ class WorkerEngine(Engine):
             # host killed for a cancel left none (``_Worker.call``).
             host.unclaim(worker)
         job.pid = worker.pid
-        _in_the_host(self.folder or self.name).before_the_pool(request)
+        _cues_in(self.folder).before_the_pool(request)
         # The time its engine took to import its library (``start``) is the
         # process's, and not the load's own.
         job.start_s += float(reply.pop("engineStartMs", 0)) / 1000
@@ -4370,10 +4360,8 @@ class WorkerEngine(Engine):
                 "estimate",
                 {"request": request},
                 what="estimate",
-                # An engine of a folder imports its library in its ``start``,
-                # which is asked here; the driver at the setup.
-                timeout=WORKER_START_S if self.folder else WORKER_ESTIMATE_S,
-                bound="WORKER_START_S" if self.folder else "WORKER_ESTIMATE_S",
+                timeout=WORKER_START_S,
+                bound="WORKER_START_S",
                 end_past=True,
             )
             host.estimate_device(worker)
@@ -6360,9 +6348,8 @@ class _FakeCues(FolderEngine):
             time.sleep(_POLL_S)
 
 
-#: The driver's name: every other engine is a folder's (`_engine_in`).
-DRIVER = "diffusers"
-#: Its folder, beside this file, and its code.
+#: The folder of wfpy's own engine, beside this file, and its code: the one
+#: engine a request gives no folder of (`_folder_said`).
 DRIVER_FOLDER = os.path.join(os.path.dirname(_FAKE_FOLDER), "diffusers")
 DRIVER_FILE = os.path.join(DRIVER_FOLDER, "driver.py")
 
@@ -6397,23 +6384,31 @@ def _driver() -> Any:
     return sys.modules[name]
 
 
-def _in_the_host(engine: str) -> Engine:
-    """What answers in the host for an engine, by its name or its folder:
-    `Engine`'s calls that say "In the host". No engine's code is loaded for
-    it, and the driver has none of these."""
-    return Engine() if engine == DRIVER else _engine_in(engine)
+def _cues_in(folder: str) -> Engine:
+    """What answers in the host for an engine, by its folder: `Engine`'s calls
+    that say "In the host", which the fake engine's test hooks alone have. No
+    engine's code is loaded for it."""
+    return _FakeCues(folder) if folder == _FAKE_FOLDER else Engine()
+
+
+def _folder_said(about: dict[str, Any]) -> str:
+    """The folder of the engine a request names. wfpy gives none of its own
+    (`_engines.Engine.host_said`): a host that is shown wfpy at another path
+    has its own copy."""
+    folder = about.get("folder")
+    if folder == "":
+        return DRIVER_FOLDER
+    if not isinstance(folder, str) or not os.path.isabs(folder):
+        raise HostError("bad-request", f"the engine's folder {folder!r} is not absolute")
+    return folder
 
 
 def _engine_of(said: Any) -> Engine:
     """The host's side of the engine a request names, by what wfpy says of
-    it: only the driver has no folder. What is said of an engine is of the
-    request's model (its files), so two models of one folder share nothing
-    here."""
+    it, which is of the request's model (its files), so two models of one
+    folder share nothing here."""
     about = said if isinstance(said, dict) else {}
-    folder = str(about.get("folder") or "")
-    if not os.path.isabs(folder) and about.get("name") != DRIVER:
-        raise HostError("bad-request", f"the engine's folder {folder!r} is not absolute")
-    return WorkerEngine(str(about.get("name")), folder, about)
+    return WorkerEngine(str(about.get("name")), _folder_said(about), about)
 
 
 # ── The host ─────────────────────────────────────────────────────────────

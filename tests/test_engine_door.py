@@ -488,6 +488,38 @@ def test_a_run_says_once_that_an_engine_takes_the_place_of_another(
     assert "in place of" not in capfd.readouterr().out
 
 
+def test_a_projects_engine_called_diffusers_has_nothing_of_the_hubs(tones_project: Path) -> None:
+    """Where the models and the LoRAs of an engine are is asked of its folder,
+    not of its name: a LoRA of wfpy's own engine goes into the cache of that
+    engine's host, though the project's runs on another."""
+    folder = tones_project / "engines" / "tones"
+    tables = '[models.hum]\nmodel = "a/b"\nhost = "far"\n[hosts.far]\ndevice = "cpu"\n'
+    file = tones_project / ".wfpy" / "connectors.toml"
+
+    def hum() -> connectors.ModelTable:
+        return connectors.load_models(str(tones_project))["hum"]
+
+    file.write_text(tables)
+    assert hum().runs_on is not None and hum().of_the_hub
+    assert _engines.engine_of(hum()).host_said("a/b")["folder"] == ""
+    assert _generation_runtime.lora_host(str(tones_project)).name == "far"
+    file.write_text('[engines.diffusers]\npath = "engines/tones"\n' + tables)
+    assert not hum().of_the_hub
+    assert _engines.engine_of(hum()).host_said("a/b")["folder"] == os.path.realpath(folder)
+    assert _generation_runtime.lora_host(str(tones_project)).name == "default"
+
+
+@pytest.mark.parametrize("said", [{}, {"name": "diffusers"}, {"folder": None}, {"folder": "tones"}])
+def test_a_request_gives_its_engines_folder(said: dict[str, Any]) -> None:
+    """The host is told a folder, or "" for the engine beside its own file:
+    it knows none by a name."""
+    with pytest.raises(host_program.HostError, match="folder .* is not absolute") as refused:
+        host_program._engine_of(said)
+    assert refused.value.code == "bad-request"
+    own = host_program._engine_of({"name": "whatever", "folder": ""})
+    assert own.folder == str(Path(host_program.__file__).parent / "engines" / "diffusers")
+
+
 def test_an_engine_nobody_has_refuses_the_model_and_not_the_file(tmp_path: Path) -> None:
     """The other models of the file are read, and the one that names it says
     where to put the folder."""
@@ -1379,13 +1411,15 @@ def look(request, job):
     return {}
 """
     data = 'answers = ["look"]\n' + DATA + "[table]\nrevision = {}\nvariant = {}\ntoken_env = {}\n"
-    data += "[options]\nrevision = {}\nvariant = {}\n"
+    # The default of a key that no file sets is said too.
+    data += 'voice = { type = "str", default = "b" }\n[options]\nrevision = {}\nvariant = {}\n'
+    wanted = {"revision": "R1", "variant": "fp16", "voice": "b"}
     folder = _engine(tones_project / "engines" / "tones", CODE + looks, data)
     source = str(tones_project / "flow.py")
     run(pinned, inputs={"Text": ["x"]}, out_dir=str(tmp_path / "runs"), source_path=source)
     for what in ("look", "load"):
         said = [entry["request"]["table"] for entry in _log(folder, what)]
-        assert said and all(t == {"revision": "R1", "variant": "fp16"} for t in said), what
+        assert said and all(table == wanted for table in said), what
     definition: Any = getattr(pinned, "_wfpy_workflow")
     plan = build_plan(_build_workflow_graph(definition), definition)
     [entry] = _models_needed.of_plan(plan, source).entries

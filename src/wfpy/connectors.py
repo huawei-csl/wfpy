@@ -721,9 +721,9 @@ class ModelTable:
     # For an engine of a folder: what the table gives the keys of its
     # ``[table]``, as written, as one text, so the table hashes.
     values: str = ""
-    #: The engine found for the table; None for the default one, and where
-    #: there is none, for which ``engine_fault`` says why
-    #: (``_engines.EngineRefused``): only a model that is used is refused.
+    #: The engine found for the table; None where there is none, for which
+    #: ``engine_fault`` says why (``_engines.EngineRefused``): only a model
+    #: that is used is refused.
     runs_on: Engine | None = dataclasses.field(default=None, compare=False)
     engine_fault: Exception | None = dataclasses.field(default=None, compare=False)
     origin: str = dataclasses.field(default="", compare=False)
@@ -738,6 +738,12 @@ class ModelTable:
     api_key_env_file: str | None = dataclasses.field(default=None, compare=False)
     token_env_file: str | None = dataclasses.field(default=None, compare=False)
     users: UsersFile | None = dataclasses.field(default=None, compare=False)
+
+    @property
+    def of_the_hub(self) -> bool:
+        """Whether the model and its LoRAs are the hub's, in the hub's own
+        cache (``Engine.of_the_hub``)."""
+        return self.runs_on is not None and self.runs_on.of_the_hub
 
 
 @dataclasses.dataclass(frozen=True)
@@ -898,19 +904,6 @@ def _merged_tables(
 def _dtype_parts_of(value: Any) -> dict[str, Any]:
     """A table's ``dtype`` as a table by part: a string is its default."""
     return dict(value) if isinstance(value, dict) else {"default": value}
-
-
-def _words(key: str, engine: Engine | None) -> tuple[str, ...]:
-    """The words a table may give for ``key`` (``dtype``, ``offload``): of
-    wfpy's own those that the data file of ``engine`` lists, or all of them
-    where that file has no such key, or the table's engine is not known."""
-    from wfpy import _engines
-
-    words = _engines.SHARED_WORDS[key]
-    if engine is None:
-        return words
-    taken = engine.data["table"].get(key, {}).get("values", words)
-    return tuple(word for word in words if word in taken)
 
 
 def _read_dtype(
@@ -1215,13 +1208,13 @@ def _models(
             # is refused wherever it is, never left to the model it joins.
             read.check({**_MODEL_KEYS, **_HTTP_MODEL_KEYS})
             for key, allowed in (
-                ("offload", _words("offload", None)),
+                ("offload", _engines.SHARED_WORDS["offload"]),
                 ("residency", RESIDENCIES),
             ):
                 if key in table:
                     read.one_of(key, allowed[0], allowed)
             if "dtype" in table:
-                _read_dtype(read, _words("dtype", None))
+                _read_dtype(read, _engines.SHARED_WORDS["dtype"])
             grants.append(
                 _grant(
                     read,
@@ -1241,17 +1234,13 @@ def _models(
         if runs_on is not None:
             model, values = _held_to_its_engine(read, runs_on)
         _check_download(read, users, "model")
-        if runs_on is None and fault is None:
-            read.check(_MODEL_KEYS)
-        elif runs_on is None:
+        if runs_on is None:
             # Its engine cannot say its keys: wfpy's own are held to it.
             _Table("models", name, {k: v for k, v in table.items() if k in _MODEL_KEYS}, files
                    ).check(_MODEL_KEYS)  # fmt: skip
         token_env, token_env_file = _token_env_in_force(read, users, given.get(name, {}))
-        # The default engine's table is held to its data file here; another
-        # engine's was above, but where that engine cannot be used.
-        its = _engines.driver() if runs_on is None and fault is None else None
-        dtype, dtype_parts = _read_dtype(read, _words("dtype", its))
+        # Its engine's list, which may be shorter, was held to above.
+        dtype, dtype_parts = _read_dtype(read, _engines.SHARED_WORDS["dtype"])
         found[name] = ModelTable(
             name=name,
             source=source,
@@ -1261,7 +1250,7 @@ def _models(
             variant=table.get("variant"),
             dtype=dtype,
             dtype_parts=dtype_parts,
-            offload=read.one_of("offload", "none", _words("offload", its)),
+            offload=read.one_of("offload", "none", _engines.SHARED_WORDS["offload"]),
             vae_tiling=bool(table.get("vae_tiling", False)),
             host=table.get("host", "default"),
             download=bool(table.get("download", False)),
@@ -1283,18 +1272,13 @@ def _models(
 def _engine_of(
     engines: Finder, model: str, engine: str
 ) -> tuple[Engine | None, Exception | None]:
-    """The engine of the table ``model``, or why there is none to use; None
-    and None for the default one, whose keys are ``_MODEL_KEYS``, and whose
-    data file can be read then (`_engines.driver`)."""
+    """The engine of the table ``model``, or why there is none to use."""
     from wfpy import _engines
 
     try:
-        found = engines.find(engine, model)
-        if found is None:
-            _engines.driver()
+        return engines.find(engine, model), None
     except _engines.EngineRefused as exc:
         return None, exc
-    return found, None
 
 
 def _held_to_its_engine(read: _Table, engine: Engine) -> tuple[str, str]:
@@ -1321,11 +1305,12 @@ def _held_to_its_engine(read: _Table, engine: Engine) -> tuple[str, str]:
     for key, rule in rules.items():
         if key not in table:
             continue
-        given = table[key]
-        for value in given.values() if key == "dtype" and isinstance(given, dict) else (given,):
+        by_part = key == "dtype" and isinstance(table[key], dict)
+        given = {f"dtype.{p}": v for p, v in table[key].items()} if by_part else {key: table[key]}
+        for name, value in given.items():
             fault = _engines.value_fault(rule, value)
             if fault is not None:
-                raise SettingRefused(f"{read.where(key)}: {key} must be {fault}, not {value!r}")
+                raise SettingRefused(f"{read.where(key)}: {name} must be {fault}, not {value!r}")
     model, listed = table.get("model", ""), engine.listed_models()
     if listed and not model:
         if len(listed) > 1:

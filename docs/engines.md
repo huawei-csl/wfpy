@@ -251,7 +251,7 @@ accepted and does nothing, and nobody is told: leave it out.
 | `name` | the name of the model's table, `[models.NAME]` |
 | `model` | what the table says is its `model`; the table's name where it says none |
 | `kind` | `image`, `video` or `audio` |
-| `table` | what the table sets, of the keys you list in `[table]` |
+| `table` | what the table sets, of the keys you list in `[table]`, and the `default` of each it does not set |
 | `folder` | the folder of the model's files, or `None` where wfpy does not know it |
 | `asks` | what agents want of the model, a list: `[{"agent": "bark", "inputs": ["text", "video"], "options": {"steps": 8}}]`. For `load` it has one, the agent that fires |
 | `loras` | the LoRAs it will be used with, a list: each has `name`, `model` and, where your `look` found it, `file` |

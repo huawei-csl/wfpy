@@ -24,7 +24,8 @@ def named(name: str, workspace: str) -> Engine | None:
     """The engine ``--engine`` names, as a model's table in ``workspace``
     would have it; None for wfpy's own ``diffusers``. Refused with the engines
     there are."""
-    return _engines.Finder(workspace).find(name)
+    found = _engines.Finder(workspace).find(name)
+    return None if found.of_the_hub else found
 
 
 def _is_asked(engine: Engine, function: str, task: str | None) -> bool:

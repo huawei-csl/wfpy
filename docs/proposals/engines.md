@@ -739,7 +739,7 @@ A plain dict. For every function but `generate`, `start` and `release`:
 | Key | What it holds |
 | --- | --- |
 | `name`, `model`, `kind` | the table's name, its `model`, and `image`, `video` or `audio` |
-| `table` | the values in force for the keys of `[table]`: the table's, the user's and the workspace's files merged; and for `revision` and `variant`, where the table gives none, the agent's option |
+| `table` | the values in force for the keys of `[table]`: the table's, the user's and the workspace's files merged, and the `default` of a key that none sets; and for `revision` and `variant`, where the table gives none, the agent's option |
 | `folder` | the model's folder: of its listed files, or what `look` said. In the `weights_mb` of an estimate it is given for listed files and for a model that is a folder, and is `None` where only the engine's `look` knows it. An estimate does not ask an engine whose listed files are not here yet, or not held to their hashes yet. A `look` is given it where a note says the model is here: then only the refusals are asked |
 | `asks` | what agents ask of it: `agent`, `inputs` (roles), `options` as written. For a `load`, the agent of this firing alone; for a `look`, the run's agents of this model. A `look` for a command that has no agent (`models list --check`) has one ask with no `agent` |
 | `loras` | the LoRAs it will be used with: `name`, `model`, `revision`, `weight_name`, `file` |

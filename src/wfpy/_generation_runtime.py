@@ -1536,12 +1536,9 @@ def _untabled(name: str, model: str, source: Any) -> ModelTable:
 def _table_in_force(table: ModelTable, revision: Any, variant: Any) -> dict[str, Any]:
     """What an engine is given as its table: its values, and an agent's own
     ``revision`` and ``variant`` where the table has none."""
-    values: dict[str, Any] = json.loads(table.values or "{}")
-    if table.runs_on is None:
-        # The driver's, whose keys the table has as fields.
-        parts = dict(table.dtype_parts)
-        dtype = {"default": table.dtype, **parts} if parts else table.dtype
-        values = {"dtype": dtype, "offload": table.offload, "vae_tiling": table.vae_tiling}
+    from wfpy._engines import engine_of
+
+    values = engine_of(table).table_with_defaults(json.loads(table.values or "{}"))
     for key, value in (("revision", revision), ("variant", variant)):
         if value is not None:
             values.setdefault(key, value)
@@ -1551,20 +1548,15 @@ def _table_in_force(table: ModelTable, revision: Any, variant: Any) -> dict[str,
 def _model_key(table: ModelTable, medium: str, revision: Any, variant: Any) -> str:
     """What makes two loaded models different. A call's options (prompt, size,
     steps, seed) are not in it: two agents that differ only by them share one."""
-    if table.runs_on is not None:
-        # The folder's real path: two projects may give one name to two
-        # folders. Every value of the table is what is loaded, but the name
-        # of the token's variable, which only a download reads.
-        values = _table_in_force(table, revision, variant)
-        values.pop("token_env", None)
-        folder = table.runs_on.folder
-        return json.dumps([table.engine, folder, _model_id(table), medium, values], sort_keys=True)
-    fields = [table.engine, _model_id(table), revision, variant, table.dtype, medium]
-    fields += [table.offload, table.vae_tiling, []]
-    if table.dtype_parts:
-        # A part at a dtype of its own is another load (the weights differ).
-        fields.append([list(part) for part in table.dtype_parts])
-    return json.dumps(fields, default=str)
+    from wfpy._engines import engine_of
+
+    # The folder's real path: two projects may give one name to two folders.
+    # Every value of the table is what is loaded, but the name of the token's
+    # variable, which only a download reads.
+    values = _table_in_force(table, revision, variant)
+    values.pop("token_env", None)
+    folder = engine_of(table).folder
+    return json.dumps([table.engine, folder, _model_id(table), medium, values], sort_keys=True)
 
 
 def ask_of(
@@ -1635,7 +1627,7 @@ def listed_files(table: ModelTable) -> dict[str, Any]:
     """The files the table's engine lists of its model, which wfpy fetches
     itself; {} for the hub's models, and for an engine that lists none."""
     if table.runs_on is None:
-        return {}
+        return {}  # a server's, or one whose engine cannot be used
     files: dict[str, Any] = table.runs_on.host_said(_model_id(table))["files"]
     return files
 
@@ -3174,7 +3166,7 @@ def _refuse_what_is_held_back(
     the host answers."""
     from wfpy._model_host_client import ModelHostError
 
-    if table.runs_on is not None:
+    if not table.of_the_hub:
         if listed_files(table) and token_held_back(table, host) is not None:
             found = on_disk(table, host)
             if found is not None and found["state"] == "not-cached":
@@ -3232,7 +3224,7 @@ def _not_cached(
     from wfpy._model_host import InParts
     from wfpy._models_needed import pull_argv
 
-    of_the_hub = table.runs_on is None or table.runs_on.name == "fake"
+    of_the_hub = table.of_the_hub or table.engine == "fake"
     kept = "hub" if of_the_hub else "listed-files" if listed_files(table) else "engine"
     listed, store = not of_the_hub, {"store": kept}
     held = token_held_back(table, host)
@@ -3271,10 +3263,9 @@ def _lora_not_cached(
     from wfpy._model_host import InParts
     from wfpy._models_needed import pull_argv
 
-    engine = within.runs_on
-    engine = None if engine is not None and engine.name == "fake" else engine
-    store = {"store": "hub" if engine is None else "engine"}
-    whose = {"host": host.name} if engine is None else {"model": within}
+    of_the_hub = within.of_the_hub or within.engine == "fake"
+    store = {"store": "hub" if of_the_hub else "engine"}
+    whose = {"host": host.name} if of_the_hub else {"model": within}
     table = connectors.load_loras(source).get(name)
     held = token_held_back(table, host, within=within) if table is not None else None
     if table is not None and held:
@@ -3684,13 +3675,8 @@ def lora_host(
         host = its
     if host is None:
         # A server's model (engine = "http") runs on no host of wfpy's.
-        named = sorted(
-            {
-                t.host
-                for t in connectors.load_models(workspace).values()
-                if t.engine == connectors.DEFAULT_ENGINE
-            }
-        )
+        models = connectors.load_models(workspace).values()
+        named = sorted({table.host for table in models if table.of_the_hub})
         if len(named) > 1:
             raise ValueError(
                 f"the [models.*] tables run on the hosts {', '.join(named)}: say into which "
@@ -3786,7 +3772,7 @@ def _look_for_a_lora(
         raise ValueError(
             f"the model '{model}' is a server's (engine = \"http\"), which keeps its own LoRAs"
         )
-    if resolved.model.runs_on is None:
+    if resolved.model.of_the_hub:
         return resolved.model, None
     load = load_request(resolved, "", None, None, False)
     look = None

@@ -329,10 +329,10 @@ class DiffusersModel:
 
 class DiffusersEngine(FolderEngine):
     """The door's class for this file, whose functions load and generate as
-    any engine's. What it has of its own is what the places that name the
-    driver read: its packages, imported at its first use, so that a host on an
-    interpreter without them answers ``engine-missing`` with what it lacks,
-    and the words of the hub's cache and of its download."""
+    any engine's. What it has of its own: its packages, imported at its first
+    use, so that a look with the standard library costs no import, and one
+    that lacks them says which PyTorch to install; and the words of the hub's
+    cache and of its download, by which a person knows them."""
 
     name = "diffusers"
 
