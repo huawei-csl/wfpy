@@ -302,9 +302,8 @@ LOAD_CANCEL_KILL_S = 1.0
 WORKER_RELEASE_S = 10.0
 #: Whether the LoRAs of a load of a loaded model are here (``lorasMissing``):
 #: the engine's look for each that has no file yet, and a call to the file
-#: system for the others. Past it the worker is left as it is, since its model
-#: may be generating for another firing, and the load goes on as with a LoRA
-#: that is not here: it looks itself, within its own limit.
+#: system for the others. Past it the load that asked fails and the worker is
+#: left as it is: its model may be generating for another firing.
 WORKER_LOOK_S = 10.0
 #: An estimate's reading of a model's files (``estimate``): its index and the
 #: headers of its weights, nothing loaded.
@@ -4503,21 +4502,16 @@ class WorkerEngine(Engine):
         worker = host.model_worker(str(request.get("key") or ""))
         if worker is None:
             return True
-        try:
-            reply = worker.call(
-                "lorasMissing",
-                {"request": request},
-                what="look at its LoRAs",
-                timeout=WORKER_LOOK_S,
-                bound="WORKER_LOOK_S",
-                # Its model is loaded, and may be generating for another
-                # firing: the worker stays.
-                end_past=False,
-            )
-        except HostError:
-            if worker.unanswered and not worker.ended:
-                return True  # not known in time: the load looks itself
-            raise
+        reply = worker.call(
+            "lorasMissing",
+            {"request": request},
+            what="look at its LoRAs",
+            timeout=WORKER_LOOK_S,
+            bound="WORKER_LOOK_S",
+            # Its model is loaded, and may be generating for another firing:
+            # past the bound the load that asked fails, and the worker stays.
+            end_past=False,
+        )
         return bool(reply.get("missing"))
 
     def fetch_loras(self, request: dict[str, Any], job: Job) -> None:

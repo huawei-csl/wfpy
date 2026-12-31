@@ -1767,6 +1767,40 @@ def test_a_process_whose_look_for_a_lora_raised_is_not_used_again(
     assert first != second and [x["pid"] for x in asked] == [first, first, second, second]
 
 
+def test_a_look_for_a_lora_that_hangs_fails_its_own_agent_alone(paint: Paint) -> None:
+    """A disk that does not answer, for as long as the test runs: the agent
+    that asked fails at the bound of the look, not at that of a load, and the
+    generation another agent has in the same model ends whole."""
+    _with_a_lora(paint)
+    file = paint.folder / ".wfpy" / "connectors.toml"
+    file.write_text(file.read_text() + "[hosts.default]\nload_timeout_s = 20\n")
+    paint.does(look="if request['what'] == 'lora': _wait('disk')")
+    paint.project.agents(oil=[{}, {"loras": {"ink": 0.5}}])
+    code, last = paint.engine / "engine.py", "    return _makes(model, request, job)"
+    gated = '    open(HOME + "/makes", "w").close()\n    _wait("failed")\n' + last
+    code.write_text(code.read_text().replace(last, gated))
+    more: dict[str, Any] = {"allow_missing_models": True}
+    made: list[Any] = []
+    other = threading.Thread(target=lambda: made.append(paint.project.run("oil", **more)))
+    bound = f"did not answer its look at its LoRAs within {host_program.WORKER_LOOK_S:g} s"
+    with _kept_hosts():
+        other.start()
+        until((paint.home / "makes").exists)
+        try:
+            with pytest.raises(ModelHostError, match=bound):
+                paint.project.run("oil2", **more)
+            assert not made and other.is_alive()
+            (paint.home / "failed").touch()
+            other.join(60)
+        finally:
+            (paint.home / "failed").touch()
+            (paint.home / "disk").touch()
+        assert made and made[0]["Outoil"]
+    asked = paint.asked()
+    assert [x["what"] for x in asked if x["function"] == "look"].count("lora") == 1
+    assert len({x["pid"] for x in asked}) == 1
+
+
 # ── The data file ───────────────────────────────────────────────────────
 
 

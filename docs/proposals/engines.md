@@ -724,7 +724,7 @@ for another agent.
 | `load` | `load_timeout_s` of the host's table, 900 s |
 | `generate` | the agent's `timeout_ms`, then `cancel_grace_s` |
 | `release` | 10 s. Past it, or where it raises, the model's process is ended |
-| `look` | in a check, 180 s, or the host's `load_timeout_s` where that is less; at a load, the load's |
+| `look` | in a check, 180 s, or the host's `load_timeout_s` where that is less; at a load, the load's; for a LoRA of a loaded model, which may be generating, 10 s (`WORKER_LOOK_S`), past which the load that asked fails |
 | `fetch` | none, as long as bytes arrive: `download_stall_s` |
 | `search`, `inspect`, `discard` | 180 s |
 
