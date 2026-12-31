@@ -34,7 +34,10 @@ if TYPE_CHECKING:
 #: cuts a message there too (``_model_host.MAX_ERROR_CHARS``).
 MOST_CHARS = 4000
 MOST_PACKAGES = 50
-#: The most of a package's name with its version, of a code, of a LoRA's name.
+#: The most of one, which may be an address: what the host takes as one is no
+#: longer (``_model_host._is_a_package``).
+MOST_PACKAGE_CHARS = 1000
+#: The most of a code, and of a LoRA's name.
 MOST_NAME_CHARS = 200
 
 #: The fields that are sentences: cut where they are too long.
@@ -84,7 +87,7 @@ def _bounded(said: Mapping[str, Any]) -> dict[str, Any]:
         if held.get(name) is not None:
             held[name] = _whole(name, str(held[name]))
     if "packages" in held:
-        named = [_whole("packages", str(p), MOST_NAME_CHARS) for p in held["packages"] or []]
+        named = [_whole("packages", str(p), MOST_PACKAGE_CHARS) for p in held["packages"] or []]
         held["packages"] = [name for name in named if name][:MOST_PACKAGES] or None
     if held.get("python"):
         python = {key: _whole(key, str(value)) for key, value in held["python"].items()}

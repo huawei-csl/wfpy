@@ -894,7 +894,10 @@ of the same words, so neither says what the other does not:
   engine is. A package is one by its name, with extras, versions and a marker
   (`hum[sound]>=1.0,<2`), or one at an address (`hum @ git+https://...`). An
   address is the engine's own word: the line has the whole command and says so,
-  and the record has the `packages` and no `command`. For anything else (an
+  or has the engine's own `command` where it gives one (an address may need an
+  option), and the record has the `packages` and no `command`. The name of a
+  file (`hum.whl`), which `pip` opens in the folder it is run in, is no name of a
+  package. For anything else (an
   option of `pip`'s, two in one text) wfpy has no command: then the record has
   neither, and the line has the engine's own command, or with none says which
   ones wfpy left out;

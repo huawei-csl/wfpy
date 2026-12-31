@@ -917,8 +917,8 @@ the package of a LoRA. It is absent where one command does not do it: PyTorch,
 whose build depends on the card, another version of Python, or a package that is
 there already. `fix` says then what comes first. It is absent too where one of the
 packages is at an address (`hum @ git+https://...`), which is the engine's word
-and not wfpy's: `fix` has the whole command and says that, and `packages` names
-them all. Both are absent where an engine gives an option of `pip`'s as a
+and not wfpy's: `fix` has the whole command and says that, or the engine's own,
+and `packages` names every address, that of what only some models need too. Both are absent where an engine gives an option of `pip`'s as a
 package, and `fix` says which.
 
 | `case` | What is missing |

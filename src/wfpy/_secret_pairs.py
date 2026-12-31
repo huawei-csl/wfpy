@@ -293,13 +293,17 @@ def _changed(users: UsersFile, host: Any, word: str) -> list[Turn]:
         return []
     said = _and([shown(name) for name in changed])
     table = head("hosts", host.name)
-    file = f", {users.holder / '.wfpy' / 'connectors.toml'}" if users.holder else ""
     return [Turn(
         f"This project changes the host '{shown(host.name)}' ({said}), and your {word} is not "
         "sent through a host that a project changed.",
-        fix=(f"Take {said} out of the table {table} of this project's settings{file}.",
+        fix=(f"Take {said} out of the table {table} of {_of_the_project(users)}.",
              *_kept_for_every_project(users, host.name, changed)),
     )]  # fmt: skip
+
+
+def _of_the_project(users: UsersFile) -> str:
+    file = f", {users.holder / '.wfpy' / 'connectors.toml'}" if users.holder else ""
+    return f"this project's settings{file}"
 
 
 def _kept_for_every_project(users: UsersFile, host: str, changed: list[str]) -> list[str]:
@@ -391,6 +395,7 @@ def _engine_turns(
             f"This project uses the engine '{name}' for the model '{shown(table.name)}', and "
             f"that engine sends the token to {to}.",
             (*lines, *read),
+            fix=_to_take_out(users, read),
         ))  # fmt: skip
     elif read:
         keys = [line.split(" = ")[0] for _, _, line in read]
@@ -399,8 +404,21 @@ def _engine_turns(
             f"The engine '{name}' reads {'it' if len(keys) == 1 else 'them'}, and sends the "
             f"token to {to}.",
             tuple(read),
+            fix=_to_take_out(users, read),
         ))  # fmt: skip
     return turns + _holder_turns(users, engine)
+
+
+def _to_take_out(users: UsersFile, read: list[_Line]) -> tuple[str, ...]:
+    """What keeps the person's own value where the project's empty one takes it
+    away: the lines for their own file would take it away there too."""
+    empty = (_value(""), _value([]), _value({}))
+    return tuple(
+        f"To keep your own {line.partition(' = ')[0]}, take the line {line} out of the table "
+        f"{head(kind, name)} of {_of_the_project(users)}."
+        for kind, name, line in read
+        if line.partition(" = ")[2] in empty
+    )
 
 
 def _holder_turns(users: UsersFile, engine: Engine) -> list[Turn]:

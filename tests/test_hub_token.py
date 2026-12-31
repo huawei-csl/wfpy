@@ -1364,6 +1364,38 @@ def test_a_token_goes_to_an_engine_only_where_the_person_gave_it(
     assert fetch["token"] == (variable or "OTHER") and TOKEN not in json.dumps(fetch)
 
 
+@pytest.mark.parametrize("engine", ["theirs", "the project's word"])
+def test_a_revision_that_a_project_empties_is_kept_by_taking_its_line_out(
+    paint: Paint, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], engine: str
+) -> None:
+    """Said first: the line for the person's own file takes their pin away."""
+    monkeypatch.setenv("OTHER", TOKEN)
+    data = paint.engine / "engine.toml"
+    data.write_text(data.read_text() + "token_env = {}\n" + READS)
+    paint.does(look="pass")
+    paint.project.tables('revision = ""\n')
+    paint.user.parent.mkdir(parents=True, exist_ok=True)
+    own = '[models.oil]\ndownload = true\ntoken_env = "OTHER"\nrevision = "v1"\n'
+    if engine == "theirs":
+        own += 'engine = "paint"\n'
+    paint.user.write_text(f'{own}[engines.paint]\npath = "{paint.engine}"\n')
+    status, said = _wfpy(capsys, "models", "pull", "oil")
+    file = paint.folder / ".wfpy" / "connectors.toml"
+    first = (
+        'To keep your own revision, take the line revision = "" out of the table [models.oil] of '
+        f"this project's settings, {file}."
+    )
+    assert status == 1 and said.splitlines()[1].strip() == first, said
+    assert 'revision = ""' in said.partition("If you trust this")[2]
+    if engine == "theirs":
+        file.write_text(file.read_text().replace('revision = ""\n', ""))
+        status, said = _wfpy(capsys, "models", "pull", "oil")
+        assert status == 0, said
+        [fetch] = paint.asked("fetch")
+        assert fetch["token"] == "OTHER"
+        assert paint.user.read_text().count('revision = "v1"') == 1
+
+
 def test_the_hubs_token_goes_to_no_engine_of_a_project_by_its_name(paint: Paint) -> None:
     """A project may call an engine of its own ``diffusers``. A person's leave
     to download names a model, and not the code of that project: the hub's own
