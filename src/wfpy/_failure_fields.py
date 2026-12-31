@@ -236,8 +236,14 @@ def saying(error: Exception, failure: FailedGeneration) -> Exception:
 def fields_of(error: BaseException) -> dict[str, Any]:
     """The fields of ``error``, for a record or an event that has its line:
     those of a failed generation, or of a refusal in plain words
-    (``connectors.Told``); none for any other error."""
+    (``connectors.Told``); the place in the source of a firing that broke a
+    rule of its node, of which the line has the file's name alone; none for
+    any other error."""
+    from wfpy._node_rules import NodeRuleBroken
     from wfpy.connectors import Told
+
+    if isinstance(error, NodeRuleBroken):
+        return {"location": dict(zip(("file", "line"), error.at))} if error.at else {}
 
     failure = getattr(error, "failure", None)
     if isinstance(failure, FailedGeneration):

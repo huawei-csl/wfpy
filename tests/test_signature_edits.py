@@ -365,7 +365,7 @@ def test_a_new_parameter_goes_where_no_call_binds_otherwise(
 # ── The four the review found, on a workflow of wfpy ──────────────────
 
 WORKFLOWS = """\
-from wfpy import Port, action, connect, task, workflow
+from wfpy import Port, action, connect, guard, task, workflow
 
 
 @task
@@ -378,9 +378,8 @@ class Emit:
         Out = Port[str](direction="out")
 
     @action(consumes={}, produces={"Out": 1})
+    @guard(lambda self: not self._done)
     def go(self):
-        if self._done:
-            return None
         self._done = True
         return f"{self.tag}:{self.k}"
 
@@ -536,7 +535,7 @@ def test_a_class_whose_init_is_made_elsewhere_is_refused(tmp_path: Path) -> None
 # ── A task's fields: made by keyword, in no order ─────────────────────
 
 TASK = """\
-from wfpy import Port, action, connect, task, workflow
+from wfpy import Port, action, connect, guard, task, workflow
 
 
 @task
@@ -549,6 +548,7 @@ class T:
         Out = Port[str](direction="out")
 
     @action(consumes={}, produces={"Out": 1})
+    @guard(lambda self: True)
     def go(self):
         return f"{self.a}{self.b}"
 
@@ -572,7 +572,7 @@ def test_a_task_field_renamed_that_a_node_gives_is_refused(tmp_path: Path) -> No
     )
     assert reply.status == "error"
     assert (reply.diagnostic or {})["code"] == "call_binding_changed"
-    assert (reply.diagnostic or {})["line"] == 20
+    assert (reply.diagnostic or {})["line"] == 21
     assert path.read_text(encoding="utf-8") == TASK
 
 
@@ -615,9 +615,9 @@ def test_a_task_field_added_is_said_for_each_node_that_does_not_give_it(tmp_path
     assert reply.status == "ok", reply.message
     [warning] = (reply.diagnostic or {})["warnings"]
     assert warning["code"] == "parameter_not_given"
-    assert warning["line"] == 20
+    assert warning["line"] == 21
     assert warning["message"] == (
-        "T(a=1, b=\"x\") at line 20 does not give 'c', a parameter of T now: "
+        "T(a=1, b=\"x\") at line 21 does not give 'c', a parameter of T now: "
         "the node is not made until it does."
     )
 

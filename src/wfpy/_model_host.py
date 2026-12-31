@@ -8182,8 +8182,8 @@ class Host:
                     if not exc.untrusted:
                         raise
                     failed = HostError(
-                        exc.code, exc.message, where=exc.where, engine_code=exc.engine_code,
-                        parts=exc.parts,
+                        exc.code, exc.message, lora=exc.lora, where=exc.where,
+                        engine_code=exc.engine_code, parts=exc.parts,
                     )  # fmt: skip
                 if failed is not None:
                     # Once the handler has ended: the engine's error held the

@@ -338,6 +338,8 @@ def drift() -> int:
         ),
         ("module.delete_adapter(adapter_name)", "diffusers.loaders.peft"),
         ("self.peft_config.pop(adapter_name)", "diffusers.loaders.peft"),
+        # One that is deleted while it is on: peft turns another on.
+        ("self.set_adapter(remaining_adapters[0])", "peft.tuners.tuners_utils"),
         (
             "Make sure all LoRA param names contain `'lora'` substring.",
             "diffusers.loaders.lora_pipeline",

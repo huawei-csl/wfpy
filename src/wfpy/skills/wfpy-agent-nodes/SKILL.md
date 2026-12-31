@@ -49,7 +49,8 @@ type (`"mock:<Port>"` for a `str`, `0` for an `int`, a real file for a `File`), 
 one of those looks like a usable answer. Make the mock reply deliberately *unusable* (not
 a valid patch, not a parseable plan) so the reject path is what gets exercised offline. An
 agent proposing something wrong is the normal case; a mock that returns a perfect answer
-tests nothing.
+tests nothing. Its values are still of the types of their ports: a text for a `Port[int]`
+fails the firing.
 
 **The model is a name the connector offers.** wfpy asks the agent for its `model` config
 option and matches `model=` against its choices by value, then by name, then by the start
@@ -250,6 +251,17 @@ diagnostic lets the next round repeat the same illegal change.
 
 Strip a code fence the agent added despite the prompt, and re-check the result still looks
 like what you asked for.
+
+## A reply is of the types of the ports
+
+A model is told the type of each output port that is not text, and its reply is held to
+them. For one that does not fit (`about 42` on a `Port[int]`) it is told so and asked
+again, twice at most, each time a turn you pay for; then the firing fails, naming the port
+and what the model gave. A plain reply is read by the port's type: `42` on a `Port[int]` is
+the number. Declare what a model can write: text, a number, `bool`, `Literal[...]`,
+`list`, `dict`, `File`. A port of a class of your own (`Port[Verdict]`) is refused before
+the run, since no reply can be one: declare `dict` and build the `Verdict` in the next task.
+A port the reply leaves out gets nothing, and its consumer waits.
 
 ## An empty reply logs as success
 

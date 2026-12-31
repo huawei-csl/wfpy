@@ -92,6 +92,10 @@ class Design:
         In = Port[str](direction="in")
         Out = Port[str](direction="out")
 
+    @action(consumes={"In": 1}, produces={"Out": 1})
+    def go(self, value):
+        return value
+
 
 @workflow(inputs={"In": str}, outputs={"Out": str})
 def child():

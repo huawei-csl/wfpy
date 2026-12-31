@@ -295,7 +295,7 @@ def test_sidecar_error_has_code_and_revision(tmp_path: Path) -> None:
 
 
 _WF_TYPED = '''
-from wfpy import workflow, task
+from wfpy import guard, workflow, task
 
 
 @task
@@ -303,11 +303,18 @@ class Producer:
     class Ports:
         Out = Port[int](direction="out")
 
+    @guard(lambda self: True)
+    def action(self) -> int:
+        return 1
+
 
 @task
 class Consumer:
     class Ports:
         In = Port[int](direction="in")
+
+    def action(self, value) -> None:
+        print(value)
 
 
 @workflow
@@ -447,7 +454,7 @@ def test_sidecar_graph_emits_control_flow_scopes(tmp_path: Path) -> None:
 
 
 _WF_BAD_EDGE = '''
-from wfpy import workflow, task
+from wfpy import guard, workflow, task
 
 
 @task
@@ -455,11 +462,18 @@ class Producer:
     class Ports:
         Out = Port[int](direction="out")
 
+    @guard(lambda self: True)
+    def action(self) -> int:
+        return 1
+
 
 @task
 class Consumer:
     class Ports:
         In = Port[str](direction="in")
+
+    def action(self, value) -> None:
+        print(value)
 
 
 @workflow
@@ -578,11 +592,17 @@ class Producer:
     class Ports:
         Out = Port[int](direction="out")
 
+    def action(self) -> int:
+        return 1
+
 
 @task
 class Consumer:
     class Ports:
         In = Port[int](direction="in")
+
+    def action(self, value: int) -> None:
+        print(value)
 
 
 @workflow
@@ -642,7 +662,7 @@ def test_partial_graph_flags_a_node_given_whole_to_connect(tmp_path: Path) -> No
     assert [d["code"] for d in diagnostics] == ["node_not_port"]
     assert "target is the node 'consumer'" in diagnostics[0]["message"]
     assert "consumer.In" in diagnostics[0]["message"]
-    assert consumer["location"]["line"] == 20
+    assert consumer["location"]["line"] == 26
 
 
 def test_python_environment_names_the_interpreter_and_the_files_import_roots(tmp_path):

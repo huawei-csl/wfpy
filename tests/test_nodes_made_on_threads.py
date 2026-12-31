@@ -30,7 +30,7 @@ from typing import Any
 
 import pytest
 
-from wfpy import Port, action, connect, run, task, workflow
+from wfpy import Port, action, connect, guard, run, task, workflow
 
 _SLOW_S = 0.3
 
@@ -43,10 +43,9 @@ class Emit:
     class Ports:
         Out = Port[int](direction="out")
 
+    @guard(lambda self: not self._done)
     @action(consumes={}, produces={"Out": 1})
-    def go(self) -> int | None:
-        if self._done:
-            return None
+    def go(self) -> int:
         self._done = True
         return self.k
 
@@ -66,10 +65,9 @@ class SlowEmit:
         self.k = k
         time.sleep(_SLOW_S)
 
+    @guard(lambda self: not self._done)
     @action(consumes={}, produces={"Out": 1})
-    def go(self) -> int | None:
-        if self._done:
-            return None
+    def go(self) -> int:
         self._done = True
         return self.k
 

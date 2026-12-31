@@ -586,10 +586,11 @@ def test_text_to_image_calls_the_pipeline_with_the_agents_options(
     assert facts["pixels"] == [96, 64] and facts["size"] == "96x64"
     assert facts["form"] == "text-to-image" and facts["model"] == str(tmp_path / "models" / "m")
     assert facts["steps"] == 6 and facts["prompt"] == "a lighthouse, watercolor"
+    assert (facts["instance"], facts["fireCount"], facts["attempt"]) == ("p", 0, 0)
     printed = capsys.readouterr().out
     assert "loaded m in" in printed
     assert "StableDiffusionXLPipeline; float16 on cuda:0; 6 MB of weights" in printed
-    assert "torch 2.14.1+stub, diffusers 0.43.0+stub" in printed
+    assert "; torch 2.14.1+stub, diffusers 0.43.0+stub)" in printed
 
 
 @pytest.mark.parametrize(
@@ -6828,6 +6829,7 @@ def test_a_host_without_peft_says_so_only_for_a_lora(tmp_path: Path, no_peft_pyt
 def test_a_lora_counts_in_the_budget_and_goes_with_its_model(
     tmp_path: Path, stub_python: str
 ) -> None:
+    """One of a model kept off the device, as that model, takes no room of it."""
     folder = _pipeline(tmp_path / "models" / "m", unet_mb=40)
     big = _lora(tmp_path / "loras" / "big.safetensors", layers=200)
     small = _lora(tmp_path / "loras" / "small.safetensors")
@@ -6836,6 +6838,10 @@ def test_a_lora_counts_in_the_budget_and_goes_with_its_model(
         with pytest.raises(ModelHostError) as err:
             host.request(_lora_request(tmp_path, folder, big), timeout=60)
         reply = host.request(_lora_request(tmp_path, folder, small), timeout=60)
+    with _stub_host(tmp_path, stub_python, {"memory_mb": LORA_MB - 1}) as host:
+        # Its weights are said, though it takes no room on the device for them.
+        assert host.request(_load(folder, offload="model"), timeout=60)["weightsMb"] == 42
+        assert host.request(_lora_request(tmp_path, folder, small), timeout=60)["adaptersLoaded"]
     assert err.value.code == "no-memory"
     assert "loading LoRA 'style' into 'm' needs about" in str(err.value)
     assert str(err.value).endswith(
@@ -6844,6 +6850,36 @@ def test_a_lora_counts_in_the_budget_and_goes_with_its_model(
     assert reply["adaptersLoaded"] == [
         {"name": "style", "loadMs": reply["adaptersLoaded"][0]["loadMs"], "weightsMb": LORA_MB}
     ]
+
+
+def test_a_lora_that_runs_out_of_memory_releases_its_model(
+    tmp_path: Path, stub_python: str
+) -> None:
+    """What the library left in the model is not known: it is not used again."""
+    folder = _pipeline(tmp_path / "models" / "m", unet_mb=40)
+    lora = _lora(tmp_path / "loras" / "big.safetensors", layers=200)
+    full = {"WFPY_STUB_FREE_MB": 100, "WFPY_STUB_FULL_DEVICE": 1, "WFPY_STUB_WEIGHTS_MB": 60}
+    with _stub_host(tmp_path, stub_python, {"memory_mb": 100000}, **full) as host:
+        host.request(_load(folder), timeout=60)
+        with pytest.raises(ModelHostError) as err:
+            host.request(_lora_request(tmp_path, folder, lora), timeout=60)
+        (built,) = _events(tmp_path, "from_pretrained")
+        assert _gone_within([built["pid"]], 15)
+    assert (err.value.code, err.value.lora, err.value.released) == ("out-of-memory", "style", True)
+    assert "ran out of memory loading a LoRA into 'm'" in str(err.value)
+
+
+def test_a_pipeline_that_makes_too_few_pictures_leaves_none(
+    tmp_path: Path, stub_python: str
+) -> None:
+    folder = _pipeline(tmp_path / "models" / "m")
+    request = _generate(tmp_path, folder, 2)
+    request["outputs"].append({**request["outputs"][0], "path": str(tmp_path / "b.png")})
+    with _stub_host(tmp_path, stub_python, WFPY_STUB_IMAGES_AT_MOST=1) as host:
+        host.request(_load(folder), timeout=60)
+        with pytest.raises(ModelHostError, match="made 1 images for 2 outputs") as err:
+            host.request(request, timeout=60)
+    assert err.value.code == "failed" and not list(tmp_path.glob("**/*.png"))
 
 
 def test_a_folder_of_several_loras_needs_its_weight_name(tmp_path: Path, stub_python: str) -> None:
@@ -7120,6 +7156,10 @@ def test_a_lora_the_model_takes_in_part_is_refused_and_taken_out(
         with pytest.raises(ModelHostError):
             host.request(_lora_request(tmp_path, folder, part), timeout=60)
         host.request(_lora_request(tmp_path, folder, whole), timeout=60)
+        # The one loaded before stays off for the calls that do not name it.
+        with pytest.raises(ModelHostError):
+            host.request(_lora_request(tmp_path, folder, part), timeout=60)
+        host.request(_generate(tmp_path, folder, 2), timeout=60)
     assert err.value.code == "lora-mismatch" and err.value.lora == "style"
     assert str(err.value) == (
         "LoRA 'style' does not fit model 'm' (StableDiffusionXLPipeline) whole: 8 of "
@@ -7128,10 +7168,11 @@ def test_a_lora_the_model_takes_in_part_is_refused_and_taken_out(
         f"{part}. The model is kept, without the LoRA"
     )
     loads = _events(tmp_path, "pipe.load_lora")
-    assert [event["folder"] for event in loads] == [str(part.parent)] * 2 + [str(whole.parent)]
+    folders = [str(lora.parent) for lora in (part, part, whole, part)]
+    assert [event["folder"] for event in loads] == folders
     deleted = [event["names"] for event in _events(tmp_path, "pipe.delete_adapters")]
-    assert deleted == [[loads[0]["adapter"]], [loads[0]["adapter"]]]
-    assert _loras(tmp_path) == [{}, {loads[2]["adapter"]: 1.0}]
+    assert deleted == [[loads[0]["adapter"]]] * 3
+    assert _loras(tmp_path) == [{}, {loads[2]["adapter"]: 1.0}, {}]
     assert len(_events(tmp_path, "from_pretrained")) == 1
 
 
@@ -7482,22 +7523,24 @@ def test_what_the_engine_does_not_have_is_a_refusal_in_words(
     lora = _lora(tmp_path / "loras" / "style.safetensors")
     heavy = _lora_request(tmp_path, folder, lora, weight="heavy")
     search = {"op": "search", "engine": _engines.driver().host_said(""), "task": "a poem"}
+    framed = _generate(tmp_path, folder, 1)
+    framed["options"]["frames"] = 9
     said = {}
     with _stub_host(tmp_path, stub_python) as host:
         host.request(_load(folder, loras=[{"name": "style", "model": str(lora)}]), timeout=60)
         for asked in (
             _load(folder, key="d", dtype="int3"), _load(folder, key="o", offload="disk"),
-            _load(folder, key="k", kind="scent"), heavy, search,
+            _load(folder, key="k", kind="scent"), heavy, search, framed,
         ):  # fmt: skip
             with pytest.raises(ModelHostError) as err:
                 host.request(asked, timeout=60)
             said[str(err.value)] = err.value.code
         host.request(_generate(tmp_path, folder, 1), timeout=60)
-    assert set(said.values()) == {"bad-options"} and len(said) == 5, said
+    assert set(said.values()) == {"bad-options"} and len(said) == 6, said
     for word in (
         "dtype 'int3' is none of auto", "offload 'disk' is none of none",
         "kind 'scent' is none of image", "a weight is a number, not 'heavy'",
-        "task 'a poem' is none of text-to-image",
+        "task 'a poem' is none of text-to-image", "takes no option frames for an image",
     ):  # fmt: skip
         assert any(word in one for one in said), said
 

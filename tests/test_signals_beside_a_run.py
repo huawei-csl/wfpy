@@ -60,7 +60,7 @@ def _python(tmp_path: Path, script: str, *args: str) -> dict:
 
 _ASYNCIO = """
 import asyncio, json, os, signal, sys, time
-from wfpy import Port, action, connect, task, workflow, run
+from wfpy import Port, action, connect, guard, task, workflow, run
 
 @task
 class Poke:
@@ -68,8 +68,8 @@ class Poke:
     class Ports:
         Out = Port[int](direction="out")
     @action(consumes={}, produces={"Out": 1})
+    @guard(lambda self: not self._d)
     def go(self):
-        if self._d: return None
         self._d = True
         os.kill(os.getpid(), signal.SIGUSR1)
         time.sleep(0.3)
@@ -98,7 +98,7 @@ def test_a_signal_asyncio_handles_during_a_run_reaches_its_handler(tmp_path: Pat
 
 _OWN_FD = """
 import json, os, signal, socket, sys, threading, time
-from wfpy import Port, action, connect, task, workflow, run, RunStopped
+from wfpy import Port, action, connect, guard, task, workflow, run, RunStopped
 
 ours, theirs = socket.socketpair()
 ours.setblocking(False)
@@ -115,8 +115,8 @@ class Poke:
     class Ports:
         Out = Port[int](direction="out")
     @action(consumes={}, produces={"Out": 1})
+    @guard(lambda self: not self._d)
     def go(self):
-        if self._d: return None
         self._d = True
         os.kill(os.getpid(), signal.SIGUSR1)
         os.kill(os.getpid(), signal.SIGUSR2)
@@ -182,7 +182,7 @@ def test_the_wakeup_fd_is_put_back_and_gets_every_byte_but_sigint_s(tmp_path: Pa
 
 _FORKED = """
 import json, multiprocessing, os, signal, sys, time
-from wfpy import Port, action, connect, task, workflow, run
+from wfpy import Port, action, connect, guard, task, workflow, run
 
 def helper():
     time.sleep(5)
@@ -193,8 +193,8 @@ class Count:
     class Ports:
         Out = Port[int](direction="out")
     @action(consumes={}, produces={"Out": 1})
+    @guard(lambda self: self._n < 4)
     def go(self):
-        if self._n >= 4: return None
         self._n += 1
         if self._n == 1:
             if sys.argv[1] == "fork":
@@ -284,7 +284,7 @@ def test_a_signal_that_arrives_as_the_run_ends_goes_on_to_the_program(tmp_path: 
 
 _QUIET = """
 import json, os, signal, sys
-from wfpy import Port, action, connect, task, workflow, run
+from wfpy import Port, action, connect, guard, task, workflow, run
 
 signal.signal(signal.SIGUSR1, lambda *_: None)
 read_end, write_end = os.pipe()
@@ -302,8 +302,8 @@ class One:
     class Ports:
         Out = Port[int](direction="out")
     @action(consumes={}, produces={"Out": 1})
+    @guard(lambda self: not self._d)
     def go(self):
-        if self._d: return None
         self._d = True
         return 1
 

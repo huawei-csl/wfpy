@@ -533,6 +533,9 @@ class Text:
 
     class Ports:
         Out = Port[str](direction="out")
+
+    def action(self) -> str:
+        return self.text
 ''',
     "pkg/flow.py": '''from wfpy import connect, workflow
 
@@ -762,9 +765,11 @@ LATIN_1_PROJECT = {
     "pyproject.toml": b"[project]\nname = 'p'\n",
     "pkg/__init__.py": b'# coding: latin-1\n"""caf\xe9"""\nfrom .text import Text\n',
     "pkg/text.py": (
-        b"# coding: latin-1\nfrom wfpy import Port, task\n\n\n"
+        b"# coding: latin-1\nfrom wfpy import Port, guard, task\n\n\n"
         b'@task\nclass Text:\n    """caf\xe9"""\n\n'
-        b'    text: str\n\n    class Ports:\n        Out = Port[str](direction="out")\n'
+        b'    text: str\n\n    class Ports:\n        Out = Port[str](direction="out")\n\n'
+        b"    @guard(lambda self: True)\n"
+        b"    def action(self) -> str:\n        return self.text\n"
     ),
     "pkg/flow.py": (
         b"# coding: latin-1\nfrom wfpy import connect, workflow\n\nfrom pkg import Text\n\n\n"

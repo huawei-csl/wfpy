@@ -35,7 +35,7 @@ from dataclasses import dataclass
 from types import SimpleNamespace
 
 import wires_of_helpers
-from wfpy import Port, action, connect, if_, loop, task, workflow
+from wfpy import Port, action, connect, guard, if_, loop, task, workflow
 from wires_of_helpers import Far, far, far as near, far_back, far_node, far_run
 from wires_of_helpers import far_to, far_two, far_use
 
@@ -46,8 +46,12 @@ class Src:
         Out = Port[str](direction="out")
         Err = Port[str](direction="out")
 
+    _sent: bool = False
+
+    @guard(lambda self: not self._sent)
     @action(consumes={}, produces={"Out": 1})
     def go(self) -> str:
+        self._sent = True
         return "a"
 
 
