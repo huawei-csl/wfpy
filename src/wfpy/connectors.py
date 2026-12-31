@@ -1284,13 +1284,17 @@ def _engine_of(
     engines: Finder, model: str, engine: str
 ) -> tuple[Engine | None, Exception | None]:
     """The engine of the table ``model``, or why there is none to use; None
-    and None for the default one, whose keys are ``_MODEL_KEYS``."""
+    and None for the default one, whose keys are ``_MODEL_KEYS``, and whose
+    data file can be read then (`_engines.driver`)."""
     from wfpy import _engines
 
     try:
-        return engines.find(engine, model), None
+        found = engines.find(engine, model)
+        if found is None:
+            _engines.driver()
     except _engines.EngineRefused as exc:
         return None, exc
+    return found, None
 
 
 def _held_to_its_engine(read: _Table, engine: Engine) -> tuple[str, str]:

@@ -940,9 +940,14 @@ def read(name: str, folder: str | Path, source: str = "project", where: str = ""
                 f"An engine is a folder with two files, {DATA_FILE} and {CODE_FILE}.",
                 detail=_shown(folder),
             )
+    return Engine(name, os.path.realpath(folder), _data_of(name, path), source, where)
+
+
+def _data_of(name: str, path: Path) -> dict[str, Any]:
+    """The content of the ``engine.toml`` at ``path``, or `EngineRefused`."""
     try:
         with path.open("rb") as file_read:
-            data = _data(file_read.read(MOST_BYTES + 1), name)
+            return _data(file_read.read(MOST_BYTES + 1), name)
     except OSError as exc:
         raise EngineRefused(
             f"wfpy cannot read the file {DATA_FILE} of the engine '{name}'.",
@@ -965,7 +970,6 @@ def read(name: str, folder: str | Path, source: str = "project", where: str = ""
             f"This is a mistake of wfpy's too: {printed(f'{type(exc).__name__}: {exc}')}",
             detail=_shown(path),
         ) from exc
-    return Engine(name, os.path.realpath(folder), data, source, where)
 
 
 # ── Finding an engine ─────────────────────────────────────────────────────
@@ -1131,10 +1135,28 @@ def driver() -> Engine:
     ``driver.py`` that the host file loads (``_driver``), and a table of it has
     no `Engine` (`find`), since its load has a request of its own. This is for
     the check of an agent, for its look (`_engine_look`), and for the feature
-    ``agentTransports``."""
+    ``agentTransports``.
+
+    `EngineRefused` where its data file is not right, as of any engine: its
+    own models are refused by it (``ModelTable.engine_fault``), and a reader
+    of another engine's goes without."""
     folder = OWN_FOLDER / DEFAULT
-    data = _data((folder / DATA_FILE).read_bytes(), DEFAULT)
+    try:
+        data = _data_of(DEFAULT, folder / DATA_FILE)
+    except EngineRefused as exc:
+        fix = f"{exc.fix}\nThe file is a part of wfpy: install wfpy again."
+        raise EngineRefused(exc.reason, fix, command=exc.command, detail=exc.detail) from None
     return Engine(DEFAULT, str(folder), data, "wfpy", "wfpy's own")
+
+
+def _is_a_sampler(name: Any) -> bool:
+    """Whether the default engine has the sampler ``name``, so that it is no
+    mistake of who wrote it; True too where that engine's data file cannot be
+    read, and nobody knows."""
+    try:
+        return name in driver().data["options"]["sampler"]["values"]
+    except EngineRefused:
+        return True
 
 
 def shipped() -> dict[str, Engine | EngineRefused]:
@@ -1266,9 +1288,8 @@ def misfits(engine: Engine, ask: Ask, model: str) -> list[dict[str, Any]]:
             no("options", f"{who} sets options['{name}'], which {its_model} does not take{made}.",
                f"Remove it, or choose another model for '{ask.agent}'.")  # fmt: skip
         elif name == "sampler" and value not in rule.get("values", [value]):
-            others = driver().data["options"]["sampler"]["values"]
-            known = f"which {its_model} does not take" if value in others else ""
-            no("options", f"{who} uses the sampler '{value}', {known or 'which does not exist'}.",
+            known = f"{its_model} does not take" if _is_a_sampler(value) else "does not exist"
+            no("options", f"{who} uses the sampler '{value}', which {known}.",
                f"Use one of {', '.join(rule['values'])}.")  # fmt: skip
         else:
             _held(no, who, its_model, f"options['{name}']", rule, value)

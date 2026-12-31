@@ -585,7 +585,9 @@ at 0 and at 1 alike. A Ctrl-C ends the command as it ends `list --check`.
     workflow's folder where none is above it. It is null too, and `mayDownload`
     not allowed, where the check had no answer (`no-host`, `no-engine`, and
     `unchecked` but where a look says that it cannot tell): a download asks the
-    same first, and would fail with the same `reason`;
+    same first, and would fail with the same `reason`. The state `refused` has
+    neither too: the engine refuses the model itself, as one whose weights are
+    not safetensors, and a download is refused in the same words;
   - `bytesTotal`, `filesTotal`: with `--sizes`, the whole of what the model
     or the LoRA is (its files and their bytes, as the hub's dry run lists
     them), for an entry not in the cache; `bytesTotal` null where a file's
