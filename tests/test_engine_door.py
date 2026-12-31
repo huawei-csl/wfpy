@@ -1068,8 +1068,8 @@ FULL = (
         ["job.write_sound(out, Full(), 8000)"],
         ["job.write_sound(out, Many(), 8000)"],
         ["failed = job.error('failed', 'No.')", "raise failed"],
-        ["try:", "    Full().any", "except torch.OutOfMemoryError as error:", "    kept = error",
-         "raise job.error('out-of-memory', 'generating with', cause=kept) from kept"],
+        ["try:", "    of_a_library()", "except torch.OutOfMemoryError as error:",
+         "    raise job.error('out-of-memory', 'generating with', cause=error)"],
     ],
     ids=["the-disk", "out-of-memory", "the-computers-memory", "an-error-with-a-name",
          "a-cause-with-a-name"],
@@ -1093,6 +1093,8 @@ def test_a_firing_that_failed_leaves_nothing_of_it_on_the_device(
         + "    job.step(1, 1)\n    tone(job, request)\n",
     )
     code += FULL + "\nclass Many(list):\n    def tolist(self):\n        raise MemoryError\n"
+    code += "\ndef of_a_library():\n    its = torch.cuda._Memory(700)\n"
+    code += "    failed = torch.OutOfMemoryError('CUDA out of memory')\n    raise failed\n"
     folder = _engine(tmp_path / "e", code)
     host.request(_load(folder), timeout=30)
     with pytest.raises(ModelHostError) as err:
