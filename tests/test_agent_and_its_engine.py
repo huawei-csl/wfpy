@@ -10,6 +10,7 @@ import json
 import re
 import sys
 import wave
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -488,18 +489,17 @@ def _broken_file(file: Path, how: str) -> str:
     return f"he engine 'diffusers' has a mistake in its {_engines.DATA_FILE}."
 
 
-@pytest.fixture(params=["not-there", "not-readable", "a-mistake", "not-toml", "newer"])
-def broken(
-    request: pytest.FixtureRequest, project: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+def _another_installation(
+    project: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: Callable[[Path], str]
 ) -> str:
     """A project with a model of each engine, in an installation whose
-    default engine has a data file that is not right; the words of it."""
+    default engine has the data file that ``change`` makes; what that gives."""
     own = tmp_path / "wfpys-engines"
     (own / "diffusers").mkdir(parents=True)
     (own / "fake").symlink_to(_engines.OWN_FOLDER / "fake")
     file = own / "diffusers" / _engines.DATA_FILE
     file.write_bytes((_engines.OWN_FOLDER / "diffusers" / _engines.DATA_FILE).read_bytes())
-    said = _broken_file(file, request.param)
+    said = change(file)
     monkeypatch.setattr(_engines, "OWN_FOLDER", own)
     anew = functools.lru_cache(maxsize=1)(_engines.driver.__wrapped__)
     monkeypatch.setattr(_engines, "driver", anew)
@@ -510,6 +510,19 @@ def broken(
         + 'dtype = "float16"\noffload = "model"\n'
     )
     return said
+
+
+@pytest.fixture(params=["not-there", "not-readable", "a-mistake", "not-toml", "newer"])
+def broken(
+    request: pytest.FixtureRequest, project: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> str:
+    """The project where the default engine's data file is not right; the
+    words of it."""
+
+    def change(file: Path) -> str:
+        return _broken_file(file, request.param)
+
+    return _another_installation(project, tmp_path, monkeypatch, change)
 
 
 def _painting(model: str, **options: Any) -> Any:
@@ -544,7 +557,12 @@ def test_a_broken_default_engine_refuses_its_own_models_alone(
     assert tables["steps"].engine_fault is None and tables["plain"].engine_fault is None
     fault = tables["paint"].engine_fault
     assert isinstance(fault, _engines.EngineRefused) and broken in fault.reason
-    assert fault.fix.endswith("The file is a part of wfpy: install wfpy again.")
+    if broken == "contract":
+        # What to do is one command, right after the words that name it.
+        assert fault.fix == "Update wfpy:" and fault.command.endswith("pip install -U wfpy")
+    else:
+        assert fault.fix.endswith("The file is a part of wfpy: install wfpy again.")
+        assert not fault.command
     assert (tables["paint"].dtype, tables["paint"].offload) == ("float16", "model")
     assert Path(made("plain")["Out"][0]).is_file()
     before = list((tmp_path / "runs").iterdir())
@@ -584,11 +602,11 @@ def test_the_commands_of_the_other_engines_need_no_default_engine(
     assert status == 0 and "diffusers" not in text
 
 
-def test_another_engines_sampler_is_refused_where_the_default_one_is_broken(
-    broken: str, project: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    """The words of it ask the default engine whether the name is a sampler:
-    where nobody knows, the refusal stands, said of the model alone."""
+def _needed_with_a_sampler(
+    project: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> tuple[Any, dict[str, Any]]:
+    """`wfpy models needed` of an agent whose model, of another engine, does
+    not take its sampler: the exit status and the answer."""
     data = DATA.replace("makes.audio", "makes.image").replace('".wav"', '".png"')
     data = data.replace("[options]\n", '[options]\nsampler = { values = ["plain"] }\n')
     (project / "engines" / "foley" / "engine.toml").write_text(data)
@@ -609,13 +627,60 @@ def test_another_engines_sampler_is_refused_where_the_default_one_is_broken(
     monkeypatch.setattr(sys, "argv", argv)
     with pytest.raises(SystemExit) as end:
         cli.main()
-    said = json.loads(capsys.readouterr().out)
-    assert (end.value.code, said["startsRun"], said["refused"]) == (1, False, ["steps"])
+    return end.value.code, json.loads(capsys.readouterr().out)
+
+
+def _refuses_the_sampler(code: Any, said: dict[str, Any]) -> None:
+    assert (code, said["startsRun"], said["refused"]) == (1, False, ["steps"])
     (refusal,) = said["needed"][0]["refusals"]
     assert refusal["reason"] == (
         "Agent 'paint' uses the sampler 'euler', which its model 'steps' does not take."
     )
     assert refusal["fix"] == "Use one of plain."
+
+
+def test_another_engines_sampler_is_refused_where_the_default_one_is_broken(
+    broken: str, project: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The words of it ask the default engine whether the name is a sampler:
+    where nobody knows, the refusal stands, said of the model alone."""
+    _refuses_the_sampler(*_needed_with_a_sampler(project, monkeypatch, capsys))
+
+
+@pytest.mark.parametrize("left_out", ["dtype", "offload", "sampler"])
+def test_a_default_engine_that_lists_less_stops_no_model(
+    left_out: str,
+    project: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A data file that is right and has no ``dtype``, no ``offload`` or no
+    ``sampler``: wfpy's own words hold for a table, every model of the project
+    is read, and nothing ends in an error of Python."""
+
+    def change(file: Path) -> str:
+        text = file.read_text()
+        if left_out == "sampler":
+            text = re.sub(r"(?ms)^\[options\.sampler\]$.*?(?=^\[)", "", text)
+        else:
+            text = re.sub(rf"(?m)^{left_out} = .*\n", "", text)
+        assert _engines.faults(text.encode(), "diffusers") == []
+        file.unlink()
+        file.write_text(text)
+        return left_out
+
+    _another_installation(project, tmp_path, monkeypatch, change)
+    keys = _engines.driver().data
+    assert left_out not in keys["options" if left_out == "sampler" else "table"]
+    tables = connectors.load_models(project)
+    assert (tables["paint"].dtype, tables["paint"].offload) == ("float16", "model")
+    assert tables["paint"].engine_fault is None
+    made = run(_painting("plain"), {"In": "x"}, out_dir=str(tmp_path / "runs"),
+               source_path=str(project / "flow.py"))  # fmt: skip
+    assert Path(made["Out"][0]).is_file()
+    capsys.readouterr()
+    _refuses_the_sampler(*_needed_with_a_sampler(project, monkeypatch, capsys))
 
 
 def test_a_table_of_another_engine_is_held_to_its_own_words(tmp_path: Path) -> None:

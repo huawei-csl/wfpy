@@ -1144,7 +1144,9 @@ def driver() -> Engine:
     try:
         data = _data_of(DEFAULT, folder / DATA_FILE)
     except EngineRefused as exc:
-        fix = f"{exc.fix}\nThe file is a part of wfpy: install wfpy again."
+        # Where there is a command, it installs the file again.
+        again = "" if exc.command else "\nThe file is a part of wfpy: install wfpy again."
+        fix = f"{exc.fix}{again}"
         raise EngineRefused(exc.reason, fix, command=exc.command, detail=exc.detail) from None
     return Engine(DEFAULT, str(folder), data, "wfpy", "wfpy's own")
 
@@ -1152,11 +1154,12 @@ def driver() -> Engine:
 def _is_a_sampler(name: Any) -> bool:
     """Whether the default engine has the sampler ``name``, so that it is no
     mistake of who wrote it; True too where that engine's data file cannot be
-    read, and nobody knows."""
+    read, or lists none, and nobody knows."""
     try:
-        return name in driver().data["options"]["sampler"]["values"]
+        rule = driver().data["options"].get("sampler", {})
     except EngineRefused:
         return True
+    return name in rule.get("values", [name])
 
 
 def shipped() -> dict[str, Engine | EngineRefused]:
