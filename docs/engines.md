@@ -332,7 +332,7 @@ raise job.error(
 | `detail` | what only somebody who looks for the cause wants, as a library's own words. The same |
 | `command` | what the person can run, whole. wfpy puts it after the message, as your engine's word, so do not write it in the message too |
 | `page` | the address of a page to open |
-| `packages` | with `engine-missing`: what `pip` installs, as `["mmaudio>=1.0"]`. wfpy writes the command, for the Python of the model's host. Give each by its name, as `"hum[sound]>=1.0,<2"`, or at an address, as `"hum @ git+https://..."`, which the line says is yours. None is an option of `pip`, nor the name of a file alone. Where an address needs an option, give the whole line in `command` too: it is said in place of wfpy's. List in `[[packages]]` what every model needs; this is for what one model needs more |
+| `packages` | with `engine-missing`: what `pip` installs, as `["mmaudio>=1.0"]`. wfpy writes the command, for the Python of the model's host. Give each by its name, as `"hum[sound]>=1.0,<2"`, or at an address, as `"hum @ git+https://..."`, which the line says is yours; none is an option of `pip`, nor the name of a file alone. Where an address needs an option, give the whole line in `command` too: it is said in place of wfpy's. List in `[[packages]]` what every model needs; this is for what one model needs more |
 | `case` | one word of yours for this kind of mistake, for a program that reads the record. Not `libraries`, `python-too-old`, `engine-code`, `sound-writer` or `wfpy-file`, which wfpy says itself |
 | `lora` | the name of the LoRA that is at fault |
 | `untrusted` | `True` where the model can no longer be relied on: its process is ended |
