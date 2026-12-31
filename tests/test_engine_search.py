@@ -661,9 +661,11 @@ def test_the_fault_of_an_answer_is_said_a_line_each(
     first, detail = said.splitlines()
     assert status == 1 and first.startswith("Error: the engine 'tones' failed: wfpy cannot use")
     assert detail == "  Detail: search returned {'models': 3}, of type dict", said
-    # And one that does not answer is named: it may ask no hub at all.
+    # And one that does not answer is named: it may ask no hub at all. Its
+    # code waits far past the bound: a quick machine answers within any short one.
     from wfpy import _model_host_client
 
+    project.has("__import__('time').sleep(60)")
     monkeypatch.setattr(_model_host_client, "HUB_ANSWER_S", 0.2)
     status, said = _wfpy(capsys, "models", "inspect", "low", "--engine", "tones")
     assert status == 1 and said.startswith(
