@@ -163,6 +163,9 @@ class TestPipelineOperator:
                 In = Port[int](direction="in")
                 Out = Port[int](direction="out")
 
+            def action(self, value: int) -> int:
+                return value * 2
+
         @workflow
         def pipe():
             a = Doubler()

@@ -235,13 +235,16 @@ def test_an_inherited_port_is_said_of_the_class_and_at_the_line_that_write_it(
     """Whichever class is defined first, and once for the declaration."""
     path = _file(
         tmp_path,
-        "from wfpy import Port, connect, task, workflow\n"
+        "from wfpy import Port, action, connect, task, workflow\n"
         "\n"
         "\n"
         "class Base:\n"
         "    class Ports:\n"
         '        In = Port[str](direction="in")\n'
         "        Out = Port[str]()\n"
+        "\n"
+        '    @action(consumes={"In": 1}, produces={"Out": 1})\n'
+        "    def go(self, x): return x\n"
         "\n"
         "\n"
         "@task\n"

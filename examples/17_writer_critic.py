@@ -7,7 +7,9 @@ state (05), sends each draft to the critic, and sends the notes of the
 critic back to the writer, until the critic answers APPROVED. Two
 parameters bound the loop: it makes at least `min_rounds` drafts and at
 most `rounds`, each reviewed once, so it ends whatever the critic says (08).
-A guard (04) holds a second brief on its queue until the first one has
+What the critic says has two exits, an action for each, and their guards (04)
+ask one question, `done`: `publish` gives the draft, `revise` sends the notes
+back. A third guard holds a second brief on its queue until the first one has
 given its `Final`.
 
 The two feedback edges, `editor.ToWriter → writer.In` and
@@ -55,6 +57,10 @@ class Critic:
         Out = Port[str](direction="out")
 
 
+def approves(notes: str) -> bool:
+    return notes.strip().upper().startswith("APPROVED")
+
+
 @task
 class Editor:
     """Send the brief to the writer, each draft to the critic, and the notes back to the writer."""
@@ -89,14 +95,22 @@ class Editor:
         self.round += 1
         return f"Brief: {self.brief}\n\nText:\n{draft}"
 
-    @action(consumes={"Notes": 1}, produces={"ToWriter": 1, "Final": 1})
-    def decide(self, notes: str):
-        approved = notes.strip().upper().startswith("APPROVED")
-        if (approved and self.round >= self.min_rounds) or self.round >= self.rounds:
-            self.busy = False
-            return {"Final": self.draft}
-        fix = "Make it sharper without breaking the brief." if approved else notes
-        return {"ToWriter": f"{self.brief}\n\nRevise this draft:\n{self.draft}\n\nFix: {fix}"}
+    def done(self, notes: str) -> bool:
+        """Whether the draft these notes are about is the last one."""
+        approved = approves(notes) and self.round >= self.min_rounds
+        return approved or self.round >= self.rounds
+
+    @action(consumes={"Notes": 1}, produces={"Final": 1})
+    @guard(lambda self, notes: self.done(notes))
+    def publish(self, notes: str) -> str:
+        self.busy = False
+        return self.draft
+
+    @action(consumes={"Notes": 1}, produces={"ToWriter": 1})
+    @guard(lambda self, notes: not self.done(notes))
+    def revise(self, notes: str) -> str:
+        fix = "Make it sharper without breaking the brief." if approves(notes) else notes
+        return f"{self.brief}\n\nRevise this draft:\n{self.draft}\n\nFix: {fix}"
 
 
 @workflow(inputs={"Brief": str}, outputs={"Final": str})

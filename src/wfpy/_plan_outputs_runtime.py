@@ -32,7 +32,7 @@ def _serialize_value(value: Any) -> Any:
 def _materialize_outputs(
     plan: Any,
     out_dir: Path,
-) -> dict[str, list[str]]:
+) -> dict[str, list[str | None]]:
     """Copy final File outputs from workDir to runOutDir.
 
     Naming convention (matching TS runtime):
@@ -40,11 +40,13 @@ def _materialize_outputs(
     - Multiple File tokens: ``{portName}__{i}{ext}``
     - Non-File tokens:     ``{portName}.json``
 
+    A ``None`` on a File port is a token that names no file: it stays ``None``.
+
     ``{portName}`` is the stem from :func:`_output_stem`, which a nested
     workflow extends with its instance and firing.
     """
 
-    materialized: dict[str, list[str]] = {}
+    materialized: dict[str, list[str | None]] = {}
     for port_name, queues in plan.wf_output_queues.items():
         values: list[Any] = []
         for queue in queues:
@@ -59,21 +61,19 @@ def _materialize_outputs(
         if not is_file and all(isinstance(v, str) and os.path.isfile(v) for v in values):
             is_file = True
         # A folder is handed on as it is, as a streamed output already is.
-        if is_file and any(os.path.isdir(str(v)) for v in values):
+        if is_file and any(v is not None and os.path.isdir(str(v)) for v in values):
             is_file = False
 
         if is_file:
             materialized[port_name] = []
             stem = _output_stem(plan, port_name)
-            if len(values) == 1:
-                dst = out_dir / f"{stem}{ext}"
-                _copy_file_safe(str(values[0]), str(dst))
+            for i, val in enumerate(values):
+                if val is None:
+                    materialized[port_name].append(None)
+                    continue
+                dst = out_dir / (f"{stem}{ext}" if len(values) == 1 else f"{stem}__{i}{ext}")
+                _copy_file_safe(str(val), str(dst))
                 materialized[port_name].append(str(dst))
-            else:
-                for i, val in enumerate(values):
-                    dst = out_dir / f"{stem}__{i}{ext}"
-                    _copy_file_safe(str(val), str(dst))
-                    materialized[port_name].append(str(dst))
 
     return materialized
 

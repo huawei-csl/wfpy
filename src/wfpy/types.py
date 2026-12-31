@@ -450,6 +450,9 @@ class PortDescriptor:
     # either side of a connection, one that writes no direction on the side its
     # name gives. Both have the `direction` "inout".
     either_side: bool = dataclasses.field(default=False, init=False, repr=False, compare=False)
+    # The class whose body writes the port, a `Ports`: a name in a type written
+    # as text (`Port["Text"]`) is one of its module.
+    declared_in: Any = dataclasses.field(default=None, init=False, repr=False, compare=False)
     # A port with no stated direction is warned of once, however many classes
     # share its declaration and however often their ports are read.
     _direction_warned: bool = dataclasses.field(
@@ -462,6 +465,8 @@ class PortDescriptor:
 
     def __set_name__(self, owner: type, name: str) -> None:
         self.attr_name = name
+        if self.declared_in is None:
+            self.declared_in = owner
         if self.name is None:
             self.name = name
 
@@ -550,6 +555,9 @@ def extract_ports(
         for klass in reversed(getattr(ports_cls, "__mro__", ()))
         for name in vars(klass)
     }
+    # The class whose module says the names of a port's type in quotes: the
+    # node's own where `Ports` is no class.
+    holder = ports_cls if isinstance(ports_cls, type) else cls
     # The order is the class's own: its body's namespace keeps the order in
     # which the names were first bound, whether or not its source can be read.
     # The names it inherits follow, in `dir()`'s alphabetical order.
@@ -572,6 +580,8 @@ def extract_ports(
         if isinstance(val, PortDescriptor):
             if val.name is None:
                 val.name = attr_name
+            if val.declared_in is None:  # put on the class once it was made
+                val.declared_in = written_in.get(attr_name, holder)
             if not any(val is held for held in result.values()):
                 # A second attribute of one port (`Input = In`) leaves it the
                 # line that declares it.
@@ -589,6 +599,7 @@ def extract_ports(
             # The descriptor replaces the factory where the factory is: in the
             # class that writes it, so that a `Ports` that inherits it does
             # not come to hold it itself (its place in the order would move).
+            desc.declared_in = written_in.get(attr_name, holder)
             setattr(written_in.get(attr_name, ports_cls), attr_name, desc)
     for attr_name, desc in result.items():
         if desc._ext_conflict is not None:

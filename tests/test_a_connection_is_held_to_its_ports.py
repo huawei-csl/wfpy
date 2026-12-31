@@ -77,6 +77,10 @@ class Gives:
         Ajson = Port[File](direction="out", ext=".ajson")
         Untyped = Port[None](direction="out")
 
+    @action(consumes={"In": 1}, produces={"Whole": 1})
+    def go(self, value):
+        return 1
+
 
 @task
 class Unread:
@@ -830,7 +834,11 @@ def test_a_name_an_input_and_an_output_share_may_be_either_of_them(tmp_path: Pat
 )
 def test_a_class_that_other_code_changes_is_left_to_the_run(tmp_path: Path, changed: str) -> None:
     """``In`` is declared an input, and is an output when the workflow is built."""
-    ports = "    class Ports:\n        In = Port[str](direction='in')\n\n\n"
+    ports = (
+        "    class Ports:\n        In = Port[str](direction='in')\n"
+        "        Value = Port[str](direction='in')\n\n"
+        "    def action(self, value) -> str:\n        return value\n\n\n"
+    )
     written = f"class Plain:\n{ports}Plain.Ports.In = Port[str](direction='out')\n\n\n"
     body = "    pass\n\n\n" if "Plain" in changed else ports
     path = tmp_path / "flow.py"
@@ -898,7 +906,7 @@ NAMES = {
 }
 
 _OF_A_NAME = """\
-from wfpy import Port, connect, task, workflow
+from wfpy import Port, action, connect, guard, task, workflow
 
 {pre}
 
@@ -908,8 +916,10 @@ class S:
     class Ports:
         Out = Port[{gives}](direction="out")
 
-    def action(self) -> object:
-        return None
+    @action(consumes={{}}, produces={{"Out": 1}})
+    @guard(lambda self: True)
+    def go(self):
+        return vars(self).get("value")
 
 
 @task
