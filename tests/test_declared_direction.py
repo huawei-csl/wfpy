@@ -16,6 +16,7 @@ from typing import Any
 import pytest
 
 from wfpy import run
+from wfpy._node_rules import NodeRuleBroken
 from wfpy.cli import _find_workflows, _load_module
 from wfpy.sidecar import _handle_request
 
@@ -224,6 +225,7 @@ def flow():
 IN, REPORT = 'In = Port[str](direction="in")', 'Report = Port[str](direction="in")'
 OUT = 'Out = Port[str](direction="out")'
 TAKES_ONE = 'def action(self, In) -> str:\n        return In + "r"'
+GIVES_NONE = "def action(self, In) -> None:\n        self.seen = In"
 
 
 def _changed(folder: Path, ports: list[str], lines: list[str], action: str = TAKES_ONE) -> Path:
@@ -258,9 +260,6 @@ def _line(path: Path, text: str) -> int:
     return next(i for i, line in enumerate(lines, 1) if text in line)
 
 
-OWN = '@action(consumes={"In": 1}, produces={"Report": 1})\n    ' + TAKES_ONE
-
-
 @pytest.mark.parametrize(
     ("ports", "action", "lines", "end", "cure"),
     [
@@ -280,7 +279,7 @@ OWN = '@action(consumes={"In": 1}, produces={"Report": 1})\n    ' + TAKES_ONE
         ),
         (
             [IN, REPORT],
-            TAKES_ONE,
+            GIVES_NONE,
             ['connect("Go", t.In)', 'connect(t.Report, "S")'],
             "t.Report",
             "",
@@ -299,13 +298,6 @@ OWN = '@action(consumes={"In": 1}, produces={"Report": 1})\n    ' + TAKES_ONE
             "t.Kept",
             " Use t.Out.",
         ),
-        (
-            [IN, REPORT],
-            OWN,
-            ['connect("Go", t.In)', 'connect(t.Report, "S")'],
-            "t.Report",
-            "",
-        ),
     ],
     ids=[
         "a workflow's output",
@@ -313,7 +305,6 @@ OWN = '@action(consumes={"In": 1}, produces={"Report": 1})\n    ' + TAKES_ONE
         "no output",
         "two outputs",
         "a named port",
-        "its own @action",
     ],
 )
 def test_a_connection_out_of_an_input_is_refused(
@@ -361,6 +352,25 @@ def test_a_connection_out_of_an_output_carries(
     assert given["S"] == ["ar"]
     assert warned == []
     assert _drawn(path, "t") == []
+
+
+def test_an_action_that_says_it_gives_to_an_input_is_refused(tmp_path: Path) -> None:
+    """An input is no port of its `produces`, by the direction it declares:
+    where the action is written, by the run and in the drawing."""
+    action = '@action(consumes={"In": 1}, produces={"Report": 1})\n    ' + TAKES_ONE
+    lines = ['connect("Go", t.In)', 'connect(t.Report, "S")']
+    path = _changed(tmp_path, [IN, REPORT, OUT], lines, action)
+    line = _line(path, "@action(")
+
+    with pytest.raises(NodeRuleBroken) as refused:
+        _run(path, {"Go": "a"})
+
+    said = (
+        f'T.action produces "Report", which is an input port of T. See line {line} of changed.py. '
+        'Its output port is "Out".'
+    )
+    assert str(refused.value) == said
+    assert _drawn(path, "t") == [("action_key", said, line)]
 
 
 @pytest.mark.parametrize(
@@ -423,8 +433,9 @@ def test_an_action_with_a_parameter_for_each_input_is_not_warned_of(tmp_path: Pa
 
 def test_an_action_that_reads_less_and_gives_nothing_is_said_twice(tmp_path: Path) -> None:
     """Without a return annotation the inferred action gives its outputs
-    nothing, and what the first warning says to write keeps that."""
-    action = "def action(self, In):\n        return In"
+    nothing, and what the first warning says to write keeps that. (A firing
+    that returns a value then fails: `tests/test_node_rules.py`.)"""
+    action = "def action(self, In):\n        self.seen = In"
     path = _changed(tmp_path, [IN, REPORT, OUT], ['connect("Go", t.In)'], action)
 
     given, warned = _run(path, {"Go": "a"})

@@ -580,7 +580,7 @@ class TestRunnerAskUserWiring:
 
     def test_run_end_to_end_with_handler(self, tmp_path, monkeypatch):
         httpx = pytest.importorskip("httpx")
-        from wfpy import Port, agent, connect, run, task, workflow
+        from wfpy import Port, agent, connect, guard, run, task, workflow
 
         @task
         class Src:
@@ -589,9 +589,8 @@ class TestRunnerAskUserWiring:
 
             _fired: bool = False
 
-            def action(self) -> str | None:
-                if self._fired:
-                    return None
+            @guard(lambda self: not self._fired)
+            def action(self) -> str:
                 self._fired = True
                 return "go"
 

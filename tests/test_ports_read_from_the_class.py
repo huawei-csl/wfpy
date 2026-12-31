@@ -1533,8 +1533,16 @@ def _drawn_ports(document: dict[str, Any]) -> list[list[str]]:
     ]
 
 
-def _with_a_workflow(text: str) -> str:
-    return text.replace("from wfpy import", "from wfpy import workflow,", 1) + (
+def _with_a_workflow(text: str, consumes: str = "{}") -> str:
+    """The class as a node of a workflow, with the action a node needs."""
+    does = (
+        rf"\g<0>\1    @wf_action(consumes={consumes})\n\1    @wf_guard(lambda *read: True)\n"
+        r"\1    def go(self, *read): pass" "\n"
+    )
+    text, made = re.subn(r"^( *)class T\b[^\n]*:\n", does, text, count=1, flags=re.M)
+    assert made == 1
+    takes = "from wfpy import action as wf_action, guard as wf_guard, workflow,"
+    return text.replace("from wfpy import", takes, 1) + (
         "\n\n@workflow\ndef flow():\n    t = T()\n"
     )
 
@@ -1567,3 +1575,23 @@ def test_the_sidecar_draws_the_ports_of_a_form_as_the_runtime_does(
 
     assert static is not None
     assert _drawn_ports(static) == _drawn_ports(runtime)
+
+
+@pytest.mark.parametrize("form", FORMS)
+def test_a_port_a_drawing_does_not_see_is_no_fault_of_an_action(tmp_path: Path, form: str) -> None:
+    """An action may read each port of the class, however the class binds it:
+    a run takes the node, so no drawing says that the key names no port."""
+    text, ports = FORMS[form]
+    for port in ports:
+        if port == "Out":
+            continue
+        path = tmp_path / f"reads_{port}.py"
+        path.write_text(_with_a_workflow(text, f"{{{port!r}: 1}}"), encoding="utf-8")
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", FutureWarning)
+            _build_workflow_graph(_load_module(str(path)).flow._wfpy_workflow)
+        static = static_graph_document(str(path), "flow", RuntimeError("not imported"))
+        assert static is not None
+        for node in static["graph"]["nodes"]:
+            said = (node.get("meta") or {}).get("diagnostics") or []
+            assert [note for note in said if note["code"] in ("action_key", "node_rule")] == []

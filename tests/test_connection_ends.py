@@ -29,7 +29,7 @@ class Make:
         Out = Port[str](direction="out")
 
     def action(self) -> str:
-        return "a"
+        raise NotImplementedError  # planned, never run
 
 
 @task

@@ -659,6 +659,9 @@ def test_a_port_is_what_it_was_outside_a_body() -> None:
             Out = Port[int](direction="out")
             In = Port[int](direction="in")
 
+        def action(self, In: int) -> int:
+            return In
+
     with WorkflowGraph("w") as graph:
         n, m = One(), One()
         i, j = if_(1), loop([1])

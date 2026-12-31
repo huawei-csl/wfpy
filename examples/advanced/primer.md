@@ -11,8 +11,8 @@ class Start:
     class Ports:
         Out = Port[int](direction="out")
 
-    class Schedule:                # a node with NO input port needs this latch,
-        initial = "armed"          # or it fires again and again: one transition
+    class Schedule:                # a node with NO input port needs this latch
+        initial = "armed"          # (or a guard), or it is refused: one transition
         transitions = [("armed", "emit", "spent")]   # out of the first state
 
     @action(consumes={}, produces={"Out": 1})
@@ -42,16 +42,20 @@ def flow():
     connect(add.Sum, "Total")      # a string names an output of the workflow
 ```
 
-Rules. The first two give a wrong result with no error when broken:
+Rules. Breaking one of the first four is an error, and the run stops or does not start:
 
-- An input port takes exactly ONE edge; a second one is ignored. To join N values, give
+- An input port takes exactly ONE edge; a second one is refused. To join N values, give
   the joining node N input ports and consume them all in one action.
-- A dict returned from an action is read as `{port name: value}`; a dict without that
-  name emits nothing. To send a dict as the token of the port `Out`, return
-  `{"Out": the_dict}`.
+- An action returns a value for every port of its `produces`, at every firing. When there
+  may be nothing to send, add `@guard(lambda self, x: ...)` under `@action`, which returns
+  `True` when the action is to fire, or write one action for each outcome. `None` is a
+  value, sent as any other, and only on a port that says so: `Port[str | None]`.
+- A dict returned from an action is read as `{port name: value}`. To send a dict as the
+  token of the port `Out`, return `{"Out": the_dict}`.
+- A value is of the type its port declares. `Port[object]` takes anything.
 - Always state `direction="in"` or `direction="out"` on a port.
-- An output port may feed several input ports. They receive the same object, so do not
-  change a token in place: build a new value.
+- An output port may feed several input ports. Each gets a copy of its own, so what one
+  node does to a token no other node reads.
 - A field with a default, or whose name starts with `_`, is per-node state, not a
   parameter. A parameter has no default.
 - The name in a `Schedule` transition is the name of the action's method.

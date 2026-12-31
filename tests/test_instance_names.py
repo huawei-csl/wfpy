@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from wfpy.core import task, workflow
+from wfpy.core import guard, task, workflow
 from wfpy.runner import _build_workflow_graph
 
 
@@ -9,6 +9,10 @@ def test_instance_name_preserved_without_connect() -> None:
     class FileSource:
         class Ports:
             pass
+
+        @guard(lambda self: False)
+        def action(self) -> None:
+            print("read")
 
     @workflow
     def demo():

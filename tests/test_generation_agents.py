@@ -2612,7 +2612,7 @@ def _failed_firings(folder: Path) -> list[dict[str, Any]]:
     return failed
 
 
-@pytest.mark.parametrize("case", ["missing", "directory", "unreadable"])
+@pytest.mark.parametrize("case", ["missing", "directory", "unreadable", "none"])
 def test_an_image_input_with_no_file_says_why(tmp_path: Path, case: str) -> None:
     pictures = tmp_path / "pictures"
     pictures.mkdir()
@@ -2628,7 +2628,7 @@ def test_an_image_input_with_no_file_says_why(tmp_path: Path, case: str) -> None
         with pytest.raises(ValueError) as err:
             run(
                 _staged_flow(_restyle(), ("Reference",)),
-                {"Reference": str(reference)},
+                {"Reference": None if case == "none" else str(reference)},
                 out_dir=str(tmp_path / "out"),
                 run_id="r",
                 source_path=_project(tmp_path),
@@ -2641,6 +2641,7 @@ def test_an_image_input_with_no_file_says_why(tmp_path: Path, case: str) -> None
         "directory": f"the image input 'Reference' was given a folder, not a file: {reference}",
         "unreadable": "the file of the image input 'Reference' cannot be read (Permission "
         f"denied): {reference}",
+        "none": "the token of the image input 'Reference' is not the path of a file: None",
     }[case]
     # wfpy's own refusal is said as a host's: whose it is, and in fields.
     (name,) = [f["instance"] for f in _failed_firings(tmp_path)]
