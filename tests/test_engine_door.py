@@ -774,6 +774,23 @@ def test_an_engines_library_may_print_and_a_program_it_starts_reads_nothing(
     assert os.listdir(tmp_path / "out") == []
 
 
+def test_what_an_engine_says_twice_of_an_output_is_added(tmp_path: Path, host: ModelHost) -> None:
+    """The time of an output is the engine's to say, beside what
+    ``write_sound`` said of it; the steps of one output, as it says them, are
+    those of the reply and of the file, the agent having given none."""
+    body = CODE.replace(
+        "    tone(job, request)\n",
+        "    job.record(steps=7)\n    tone(job, request)\n"
+        "    job.wrote(request['outputs'][0], ms=12.0)\n",
+    )
+    assert body != CODE
+    host.request(_load(_engine(tmp_path / "e", body)), timeout=30)
+    reply = host.request(_generate(tmp_path), timeout=30)
+    [item] = reply["outputs"]
+    assert (item["ms"], item["sampleRate"], reply["steps"]) == (12, 8000, 7)
+    assert b'"steps": 7' in Path(item["path"]).read_bytes()
+
+
 _REFUSES = "raise job.error('bad-input', 'the text is too long: 80 words at most')"
 _SILENCE = "job.write_sound(request['outputs'][0], [0.0] * 800, 8000)"
 

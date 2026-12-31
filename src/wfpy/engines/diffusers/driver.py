@@ -33,7 +33,6 @@ if TYPE_CHECKING:
 #: The names of the host file this one reads, each the host's own object.
 AUDIO_EXTS = _host.AUDIO_EXTS
 Cancelled = _host.Cancelled
-_check_sound_writer = _host._check_sound_writer
 Engine = _host.Engine
 FolderEngine = _host.FolderEngine
 _lora_asked = _host._lora_asked
@@ -63,14 +62,10 @@ _pip = _host._pip
 PULL_NOTE = _host.PULL_NOTE
 _repo_folder = _host._repo_folder
 Request = _host.Request
-SILENT = _host.SILENT
-_Sound = _host._Sound
-_sound_samples = _host._sound_samples
 _start_of = _host._start_of
 _this_python = _host._this_python
 _torch_device = _host._torch_device
 VIDEO_EXTS = _host.VIDEO_EXTS
-_write_sound = _host._write_sound
 
 #: The kinds of agent and their outputs' extensions, as
 #: ``_generation_runtime.KINDS`` says them (this file imports nothing of
@@ -393,9 +388,9 @@ class DiffusersEngine(FolderEngine):
         self._modules(host)  # its worker may have been started for a look
         return super().room_device(host)
 
-    def _said(self, function: str, exc: BaseException) -> HostError:
+    def _said(self, function: str, exc: BaseException, kind: str) -> HostError:
         # Its errors are the host's own already, with their pieces.
-        return exc if isinstance(exc, HostError) else super()._said(function, exc)
+        return exc if isinstance(exc, HostError) else super()._said(function, exc, kind)
 
     def _modules(self, host: Host) -> tuple[Any, Any]:
         with self._guard:
@@ -544,7 +539,7 @@ class DiffusersEngine(FolderEngine):
         if model.kind == "video":
             return self._generate_video(model, request, cancel, on_step)
         if model.kind == "audio":
-            return self._generate_audio(model, request, cancel, on_step)
+            return super().generate(model, request, cancel, on_step)
         torch = self._torch
         inputs = {str(role): str(path) for role, path in (request.get("inputs") or {}).items()}
         form = _FORMS.get(frozenset(inputs))
@@ -673,9 +668,9 @@ class DiffusersEngine(FolderEngine):
             ]
         if made:
             reply["adaptersLoaded"] = made
-        unused = _negative_prompt_unused(pipe, request)
+        unused = _negative_prompt_unused(pipe, request.get("negativePrompt"))
         if unused is not None:
-            reply["negativePromptUnused"] = unused
+            reply["notes"] = [unused]
         return reply
 
     def _generate_video(
@@ -850,159 +845,19 @@ class DiffusersEngine(FolderEngine):
             "pipeline": name,
             "vaeTiling": tiled,
         }
+        notes = []
         if not tiles and wanted:
-            reply["notes"] = [f"vae_tiling: {name} has no VAE that tiles; it was not tiled"]
+            notes.append(f"vae_tiling: {name} has no VAE that tiles; it was not tiled")
         asked = options.get("frames")
         if asked is not None and any(item["framesMade"] != asked for item in written):
             reply["framesAsked"] = int(asked)
             rule = _frames_rule(pipe)
             if rule:
                 reply["framesRule"] = rule
-        unused = _negative_prompt_unused(pipe, request, calls[0][0] if calls else None)
-        if unused is not None:
-            reply["negativePromptUnused"] = unused
-        return reply
-
-    def _generate_audio(
-        self,
-        model: DiffusersModel,
-        request: dict[str, Any],
-        cancel: Request,
-        on_step: Callable[[int, int], None],
-    ) -> dict[str, Any]:
-        """A sound for each output port, each a call of the pipeline the model
-        names with the port's seed (``num_waveforms_per_prompt`` 1): its
-        length ``options["seconds"]`` (the pipeline's own where not given),
-        written from the waveform the call gives at the rate its VAE says.
-        A cancel ends it at the end of a step (the call's ``callback``), or
-        between two ports; a port's file is written only once every check of
-        its sound has passed, and none is left if the generation ends early."""
-        torch = self._torch
-        pipe = model.pipelines[model.base]
-        name = type(pipe).__name__
-        if request.get("inputs"):
-            raise HostError(
-                "bad-options",
-                f"{name} makes a sound from text: an audio agent takes no image input",
-            )
-        if request.get("loras"):
-            raise HostError(
-                "bad-options", "a sound model takes no LoRA in this version of wfpy: remove "
-                "options['loras'] from the audio agent",
-            )  # fmt: skip
-        options = dict(request.get("options") or {})
-        unknown = sorted(set(options) - set(_AUDIO_OPTIONS))
-        if unknown:
-            raise HostError(
-                "bad-options",
-                f"the diffusers engine takes no option {', '.join(unknown)} for a sound; it "
-                f"takes {', '.join(_AUDIO_OPTIONS)}",
-            )
-        outputs = list(request.get("outputs") or [])
-        _check_sound_writer(model.host, outputs)
-        # Every call is made, and so checked, before the first runs.
-        calls = [
-            _audio_call(pipe, request, options, output, model.device, torch) for output in outputs
-        ]
-        _check_sound_length(pipe, name, options)
-        rate = _sampling_rate(pipe)
-        # The shift's scheduler is this generation's: the model's own comes
-        # back after it, however it ends.
-        shifted = _shifted(pipe, options)
-        own = pipe.scheduler if shifted is not None else None
-        if shifted is not None:
-            pipe.scheduler = shifted
-        oom = _oom_types(torch)
-        count = len(outputs)
-        written: list[dict[str, Any]] = []
-        steps: Any = None
-        try:
-            for index, (output, call) in enumerate(zip(outputs, calls)):
-                if cancel.cancelled.is_set():
-                    raise Cancelled()
-                began = time.monotonic()
-                stepped = [False]
-                total = int(
-                    call.get("num_inference_steps") or _default_of(pipe, "num_inference_steps") or 0
-                )
-
-                def callback(
-                    step: int,
-                    timestep: Any,
-                    latents: Any,
-                    index: int = index,
-                    total: int = total,
-                    stepped: list[bool] = stepped,
-                ) -> None:
-                    # The pipeline's older callback, after each step: a
-                    # cancel raises here, before the decode.
-                    stepped[0] = True
-                    on_step(index * total + int(step) + 1, total * count)
-
-                if "callback_on_step_end" in _call_parameters(pipe):
-
-                    def step_end(
-                        pipeline: Any, step: int, timestep: Any, tensors: dict[str, Any],
-                        callback: Any = callback,
-                    ) -> Any:  # fmt: skip
-                        callback(step, timestep, None)
-                        return tensors
-
-                    call["callback_on_step_end"] = step_end
-                else:
-                    call["callback"] = callback
-                    call["callback_steps"] = 1
-                failed: HostError | None = None
-                try:
-                    result = pipe(**call)
-                except (Cancelled, HostError):
-                    raise
-                except oom as exc:
-                    _not_called_again(exc)
-                    raise
-                except ValueError as exc:
-                    if stepped[0]:
-                        failed = HostError(
-                            "failed", f"{name} raised ValueError: {exc}", untrusted=True
-                        )
-                    else:
-                        failed = HostError("bad-options", f"{name} refused the options: {exc}")
-                except Exception as exc:  # noqa: BLE001 - the pipeline is not called again
-                    traceback.print_exc()
-                    said = f"{name} raised {type(exc).__name__}: {exc}"
-                    failed = HostError("failed", said, untrusted=True)
-                if failed is not None:
-                    raise failed
-                audios = getattr(result, "audios", None)
-                del result
-                if audios is None or len(audios) < 1:
-                    raise HostError("failed", f"{name} made no sound for output {output['port']!r}")
-                sound = _sound_samples(audios[0], output, name, torch)
-                del audios
-                _check_sound(sound, output, model, name, rate)
-                steps = getattr(pipe, "num_timesteps", None) or total or None
-                item = _write_sound(
-                    sound, rate, output, request, options, model.label, steps,
-                    cancel.cancelled.is_set,
-                )  # fmt: skip
-                item["ms"] = int((time.monotonic() - began) * 1000)
-                written.append(item)
-                del sound
-        except BaseException:
-            # A generation that ends without its every sound delivers none.
-            for item in written:
-                try:
-                    os.remove(item["path"])
-                except OSError:
-                    pass
-            raise
-        finally:
-            if shifted is not None:
-                pipe.scheduler = own
-        reply: dict[str, Any] = {"outputs": written, "steps": steps, "pipeline": name}
-        unused = _negative_prompt_unused(pipe, request, calls[0] if calls else None)
-        if unused is not None:
-            reply["negativePromptUnused"] = unused
+        unused = _negative_prompt_unused(pipe, request.get("negativePrompt"), calls[0][0])
+        notes += [unused] if unused is not None else []
+        if notes:
+            reply["notes"] = notes
         return reply
 
     def _lora_path(self, model: DiffusersModel, lora: dict[str, Any]) -> str:
@@ -2482,8 +2337,8 @@ def _audio_call(
             raise HostError("bad-options", f"{name} takes no {arg}, which {given_by} gives")
         call[arg] = value
 
-    if request.get("negativePrompt") is not None:
-        put("negative_prompt", str(request["negativePrompt"]), "the negative prompt")
+    if request["negative_prompt"] is not None:
+        put("negative_prompt", str(request["negative_prompt"]), "the negative prompt")
     if "seconds" in options:
         seconds = float(options["seconds"])
         if not 0 < seconds <= SOUND_MAX_SECONDS:
@@ -2503,7 +2358,7 @@ def _audio_call(
         call["num_waveforms_per_prompt"] = 1
     call["generator"] = torch.Generator(device=device).manual_seed(int(output["seed"]))
     if "output_type" in params:
-        # A tensor: its samples scaled and interleaved by PyTorch (`_sound_samples`).
+        # A tensor: its samples scaled and interleaved by PyTorch (`job.write_sound`).
         call["output_type"] = "pt"
     _put_extra(call, params, name, options)
     return call
@@ -2564,35 +2419,6 @@ def _sampling_rate(pipe: Any) -> int:
         f"{type(pipe).__name__} says no sampling rate (its vae's or vocoder's sampling_rate), so "
         "its sound could not be written",
     )
-
-
-def _check_sound(sound: _Sound, output: dict[str, Any], model: Any, name: str, rate: int) -> None:
-    """Refuse (``blank-output``) a sound whose samples are not finite (the
-    model broke down at its dtype) or are all silent (a prompt or seed
-    that gives nothing, or the same breakdown where the pipeline makes zeros
-    of it). The model is kept; nothing is written."""
-    if sound.finite and sound.loudest > SILENT:
-        return
-    table = _name_of(model)
-    port = output.get("port")
-    dtype = _dtype_of(model)
-    detail = (
-        f"Detail: {name} made {sound.channels} channels of {sound.length / rate:g} s at {rate} "
-        f"Hz, the loudest sample {sound.loudest:g}, at {dtype}"
-    )
-    if not sound.finite:
-        cure = (
-            f'Set dtype = "float32" in [models.{table}].'
-            if dtype != "float32"
-            else "Try another prompt or seed."
-        )
-        said = f"the model broke down at {dtype} for output {port!r}, so nothing was saved. {cure}"
-    else:
-        said = f"the model made only silence for output {port!r}, so nothing was saved. "
-        said += "Try another prompt or seed."
-        if dtype != "float32":
-            said += f' If it happens every time, set dtype = "float32" in [models.{table}].'
-    raise HostError("blank-output", f"{said} The model stays loaded. {detail}")
 
 
 def _frames_rule(pipe: Any) -> str | None:
@@ -3499,6 +3325,108 @@ def load(request: dict[str, Any], job: Any) -> DiffusersModel:
 def release(model: DiffusersModel, job: Any) -> None:
     model.pipelines.clear()
     model.adapters.clear()
+
+
+# ── A generation ──────────────────────────────────────────────────
+
+
+def generate(model: DiffusersModel, request: dict[str, Any], job: Any) -> None:
+    """A sound for each output, each a call of the pipeline the model names
+    with the output's seed: its length ``options["seconds"]`` (the pipeline's
+    own where not given), written from the waveform the call gives at the
+    rate its VAE says. A cancel ends it at the end of a step, or between two
+    outputs."""
+    torch, pipe = job._engine._torch, model.pipelines[model.base]
+    options, outputs, name = request["options"], request["outputs"], type(pipe).__name__
+    unknown = sorted(set(options) - set(_AUDIO_OPTIONS))
+    if unknown:
+        raise HostError(
+            "bad-options",
+            f"the diffusers engine takes no option {', '.join(unknown)} for a sound; it "
+            f"takes {', '.join(_AUDIO_OPTIONS)}",
+        )
+    # Every call is made, and so checked, before the first runs.
+    calls = [_audio_call(pipe, request, options, output, model.device, torch) for output in outputs]
+    _check_sound_length(pipe, name, options)
+    rate = _sampling_rate(pipe)
+    # The shift's scheduler is this generation's: the model's own comes back
+    # after it, however it ends.
+    shifted = _shifted(pipe, options)
+    own = pipe.scheduler if shifted is not None else None
+    try:
+        if shifted is not None:
+            pipe.scheduler = shifted
+        for index, (output, call) in enumerate(zip(outputs, calls)):
+            if job.cancelled():
+                raise Cancelled()
+            began = time.monotonic()
+            audios = getattr(_called(pipe, call, torch, job, index, len(outputs)), "audios", None)
+            if audios is None or len(audios) < 1:
+                raise HostError("failed", f"{name} made no sound for output {output['port']!r}")
+            job.record(steps=_steps_of(pipe, call) or None)
+            job.write_sound(output, audios[0], rate)
+            del audios
+            job.wrote(output, ms=int((time.monotonic() - began) * 1000))
+    finally:
+        if shifted is not None:
+            pipe.scheduler = own
+    unused = _negative_prompt_unused(pipe, request["negative_prompt"], calls[0])
+    if unused is not None:
+        job.note(unused)
+
+
+def _steps_of(pipe: Any, call: dict[str, Any]) -> int:
+    """The steps of one call, 0 where neither the pipeline nor the call says."""
+    asked = call.get("num_inference_steps") or _default_of(pipe, "num_inference_steps")
+    return int(getattr(pipe, "num_timesteps", None) or asked or 0)
+
+
+def _called(
+    pipe: Any, call: dict[str, Any], torch: Any, job: Any, index: int = 0, count: int = 1
+) -> Any:
+    """What the ``index``th of a generation's ``count`` calls gives. Each step
+    is said at its end, where a cancel raises: before the decode, which an
+    interrupt flag of the library's would still run. What the call raises is
+    said here, and wfpy says out of memory."""
+    name, stepped = type(pipe).__name__, False
+
+    def step_end(step: int) -> None:
+        nonlocal stepped
+        stepped = True
+        total = _steps_of(pipe, call)
+        job.step(index * total + int(step) + 1, total * count)
+
+    if "callback_on_step_end" in _call_parameters(pipe):
+
+        def at_the_end(pipeline: Any, step: int, timestep: Any, tensors: dict[str, Any]) -> Any:
+            step_end(step)
+            return tensors
+
+        call["callback_on_step_end"] = at_the_end
+    else:  # an older pipeline's, Stable Audio's
+        call["callback"] = lambda step, timestep, latents: step_end(step)
+        call["callback_steps"] = 1
+    try:
+        return pipe(**call)
+    except (Cancelled, HostError):
+        raise
+    except _oom_types(torch):
+        raise
+    except ValueError as exc:
+        if stepped:
+            failed = HostError("failed", f"{name} raised ValueError: {exc}", untrusted=True)
+        else:
+            # Before its first step, a pipeline refuses the options it cannot
+            # run, and nothing of the model has changed: it stays loaded. Were
+            # it in a bad state all the same, its next call would fail with
+            # another error, which releases it.
+            failed = HostError("bad-options", f"{name} refused the options: {exc}")
+    except Exception as exc:  # noqa: BLE001 - the pipeline is not called again
+        traceback.print_exc()
+        failed = HostError("failed", f"{name} raised {type(exc).__name__}: {exc}", untrusted=True)
+    # Once the handler has ended: the error's traceback held the call's
+    # frames, and the tensors in them.
+    raise failed
 
 
 # ── The look (docs/proposals/engines.md, "`look`") ──────────────────────
@@ -4599,9 +4527,9 @@ def _flow_matching(scheduler: Any) -> str:
 
 
 def _negative_prompt_unused(
-    pipe: Any, request: dict[str, Any], call: dict[str, Any] | None = None
-) -> dict[str, Any] | None:
-    """What the reply says when a call was sent a negative prompt and ran
+    pipe: Any, negative: Any, call: dict[str, Any] | None = None
+) -> str | None:
+    """What is said when a call was sent a ``negative`` prompt and ran
     without classifier-free guidance, which a diffusers pipeline needs to use
     it and turns off without a word (at a guidance of 1 or below, on SDXL).
     Read from the pipeline after its call (``do_classifier_free_guidance``,
@@ -4610,7 +4538,7 @@ def _negative_prompt_unused(
     (``guidance_scale > 1.0``), from ``call``'s guidance or the call's
     default. Another pipeline without that attribute is not said to have
     dropped anything."""
-    if not str(request.get("negativePrompt") or "").strip():
+    if not str(negative or "").strip():
         return None
     try:
         guided = getattr(pipe, "do_classifier_free_guidance", None)
@@ -4627,10 +4555,16 @@ def _negative_prompt_unused(
             guided = guidance > 1.0
     if guided is not False:
         return None
-    unused: dict[str, Any] = {"pipeline": type(pipe).__name__}
-    if isinstance(guidance, (int, float)) and not isinstance(guidance, bool):
-        unused["guidance"] = float(guidance)
-    return unused
+    known = isinstance(guidance, (int, float)) and not isinstance(guidance, bool)
+    at = float(guidance) if known and guidance is not None else None
+    said = (
+        f"the negative prompt was not used: {type(pipe).__name__} ran without classifier-free "
+        f"guidance{'' if at is None else f' at guidance {at:g}'}, and drops the negative prompt "
+        "without it"
+    )
+    if at is not None and at > 1:
+        return f"{said}; it does not run it for this model: remove options['negative_prompt']"
+    return f"{said}: raise options['guidance'] above 1, or remove options['negative_prompt']"
 
 
 def _save_image(

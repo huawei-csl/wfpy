@@ -2209,6 +2209,9 @@ def invoke_generation(
             "op": "generate",
             "key": key,
             "label": instance,
+            "name": table.name,
+            "model": _model_id(table),
+            "kind": medium,
             "prompt": prompt,
             "negativePrompt": negative_text,
             "options": call_options,
@@ -2217,7 +2220,6 @@ def invoke_generation(
             "parameters": {"instance": instance, "fireCount": fire_count, "attempt": attempt},
         }
         if table.runs_on is not None:
-            request.update(name=table.name, model=_model_id(table), kind=medium)
             debug_meta["engineVersion"] = table.runs_on.data["version"]
         if loras:
             request["loras"] = [
@@ -2395,9 +2397,6 @@ def invoke_generation(
                 f"({resolved.residency_said()}){now}"
             )
             debug_meta["releasedAfter"] = after
-        unused = reply.get("negativePromptUnused")
-        if isinstance(unused, dict):
-            say(f"[wfpy][agent] {instance}: {_negative_unused(unused)}")
         dropped = reply.get("soundDropped")
         if isinstance(dropped, dict):
             words = dropped.pop("said", "")
@@ -3102,20 +3101,6 @@ def _over_budget(past: dict[str, Any], spec: Any, model: str) -> str:
         f"({setting}{source}): {past.get('message')}. It generated; a larger generation, or "
         "another model loaded beside it, may run out of the device's memory"
     )
-
-
-def _negative_unused(unused: dict[str, Any]) -> str:
-    """The line of a generation whose pipeline ran without classifier-free
-    guidance, and so without the negative prompt it was given."""
-    guidance = unused.get("guidance")
-    at = f" at guidance {guidance:g}" if isinstance(guidance, (int, float)) else ""
-    said = (
-        f"the negative prompt was not used: {unused.get('pipeline')} ran without "
-        f"classifier-free guidance{at}, and drops the negative prompt without it"
-    )
-    if isinstance(guidance, (int, float)) and guidance > 1:
-        return f"{said}; it does not run it for this model: remove options['negative_prompt']"
-    return f"{said}: raise options['guidance'] above 1, or remove options['negative_prompt']"
 
 
 def _made_room(made: dict[str, Any], name: str) -> str:

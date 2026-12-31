@@ -66,6 +66,16 @@ def gate(point: str) -> None:
         time.sleep(0.05)
 
 
+_calls = 0
+
+
+def gate_call() -> None:
+    """The gate of this process's nth call of a pipeline: ``call-1``, ``call-2``."""
+    global _calls
+    _calls += 1
+    gate(f"call-{_calls}")
+
+
 # ── The state a build of modules sets for the whole process ─────────────
 #
 # diffusers' from_pretrained builds each model's modules under accelerate's

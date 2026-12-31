@@ -4869,15 +4869,17 @@ class _EngineJob:
         ]
 
     def steps_asked(self) -> int | None:
-        """The steps of one output, where the engine takes the option: what
-        `step` counts is all of them together."""
-        steps = self.option("steps")
-        return steps if isinstance(steps, int) and not isinstance(steps, bool) else None
+        """The steps of one output, as the engine said them (`record`), else as
+        the agent asks for them: what `step` counts is all of them together."""
+        for steps in (self.facts.get("steps"), self.option("steps")):
+            if isinstance(steps, int) and not isinstance(steps, bool):
+                return steps
+        return None
 
     def wrote(self, output: dict[str, Any], **facts: Any) -> None:
         port = str(output.get("port") if isinstance(output, dict) else _text_of(output))
         if port in {o["port"] for o in self._asked.get("outputs") or []}:
-            self.written[port] = self._read(facts, f" of output {port!r}")
+            self.written.setdefault(port, {}).update(self._read(facts, f" of output {port!r}"))
         else:
             self._leave_out(f"what it wrote for {port!r}, which is no output of this agent")
 
@@ -4889,20 +4891,42 @@ class _EngineJob:
         else:
             sound = _sound_of_numbers(samples, port)
         if not sound.finite or sound.loudest <= SILENT:
-            what = "only silence" if sound.finite else "a sound whose samples are no numbers"
-            cure = "Try another prompt or seed."
-            if not sound.finite and "dtype" in (self._engine.about.get("takes") or []):
-                cure += f' If it happens every time, set dtype = "float32" in {self._table()}.'
-            raise HostError(
-                "blank-output",
-                f"the model made {what} for output {port!r}, so nothing was saved. {cure} The "
-                "model stays loaded.",
-            )
-        made = _write_sound(
-            sound, int(rate), output, self._asked["_message"], self._asked["options"],
-            str(self._asked["name"]), self.steps_asked(), self._cancel.cancelled.is_set,
-        )  # fmt: skip
-        self.wrote(output, **{k: v for k, v in made.items() if k not in ("port", "path", "bytes")})
+            raise HostError("blank-output", self._nothing_heard(sound, port, rate))
+        try:
+            made = _write_sound(
+                sound, int(rate), output, self._asked["_message"], self._asked["options"],
+                str(getattr(self._model, "label", "")), self.steps_asked(),
+                self._cancel.cancelled.is_set,
+            )  # fmt: skip
+        except OSError as exc:
+            # The disk's, and none of the model's, which stays loaded.
+            raise HostError("failed", _error_words(exc)) from None
+        self.wrote(output, **{k: v for k, v in made.items() if k not in ("port", "path")})
+
+    def _nothing_heard(self, sound: _Sound, port: Any, rate: int) -> str:
+        """What is wrong with a ``sound`` of silence, or whose samples are not
+        finite: a prompt or a seed that gives nothing, or a model that broke
+        down at its dtype, for which float32 is the cure."""
+        said = getattr(self._model, "described", {})
+        dtype = str(said.get("dtype") or "")
+        may = "dtype" in (self._engine.about.get("takes") or []) and dtype != "float32"
+        float32 = f'dtype = "float32" in {self._table()}.'
+        cure = "Try another prompt or seed."
+        if not sound.finite and dtype:
+            what = f"the model broke down at {dtype}"
+            cure = f"Set {float32}" if may else cure
+        else:
+            made = "only silence" if sound.finite else "a sound whose samples are no numbers"
+            what = f"the model made {made}"
+            cure += f" If it happens every time, set {float32}" if may else ""
+        detail = (
+            f"Detail: {said.get('pipeline') or 'the engine'} made {sound.channels} channels of "
+            f"{sound.length / rate:g} s at {rate} Hz, the loudest sample {sound.loudest:g}"
+        )
+        return (
+            f"{what} for output {port!r}, so nothing was saved. {cure} The model stays loaded. "
+            f"{detail}{f', at {dtype}' if dtype else ''}"
+        )
 
     def _table(self) -> str:
         return f"[models.{self._asked.get('name')}]"
@@ -5158,14 +5182,14 @@ class FolderEngine(Engine):
                 raise
             failed = self._fault("the engine raised job.Cancelled, and nothing was stopped", exc)
         except BaseException as exc:  # noqa: BLE001 - answered, never left without a reply
-            failed = self._said(function, exc)
+            failed = self._said(function, exc, str(given[-1]._asked.get("kind") or ""))
         finally:
             given[-1]._left()
         # Once the handler has ended: the error held the call's frames, and
         # the tensors in them.
         raise failed
 
-    def _said(self, function: str, exc: BaseException) -> HostError:
+    def _said(self, function: str, exc: BaseException, kind: str) -> HostError:
         given: dict[str, Any] = {}
         for name in ("code", "message", "lora", "untrusted"):
             try:
@@ -5188,7 +5212,7 @@ class FolderEngine(Engine):
             label, model = getattr(host, "label", ""), getattr(host, "model", None)
             in_host: Any = host
             said = _oom_message(
-                in_host, self._device, doing, label, exc, model, advice=self._advice(label)
+                in_host, self._device, doing, label, exc, model, advice=self._advice(label, kind)
             )
             return HostError("out-of-memory", said, untrusted=True)
         traceback.print_exc()
@@ -5227,12 +5251,12 @@ class FolderEngine(Engine):
             f"Detail: {function} returned {said}, of type {type(answer).__name__}"
         )
 
-    def _advice(self, name: str) -> str:
-        """What makes a model fit, of what this engine takes."""
+    def _advice(self, name: str, kind: str) -> str:
+        """What makes a model of the ``kind`` fit, of what this engine takes."""
         takes = self.about.get("takes") or []
         ways = ["give the host more memory"]
-        ways += ["ask for a smaller size"] if "size" in takes else []
-        ways += ["ask for fewer seconds"] if "seconds" in takes else []
+        ways += ["ask for a smaller size"] if "size" in takes and kind != "audio" else []
+        ways += ["ask for fewer seconds"] if "seconds" in takes and kind == "audio" else []
         ways += [f"set an offload in [models.{name}]"] if "offload" in takes else []
         ways += [f"set a smaller dtype in [models.{name}]"] if "dtype" in takes else []
         said = ways[0] if len(ways) == 1 else f"{', '.join(ways[:-1])}, or {ways[-1]}"

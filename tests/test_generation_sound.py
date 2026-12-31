@@ -31,6 +31,7 @@ from test_generation_diffusers import (
     _safetensors,
     _stub_host,
     _subjects,
+    _until,
     _venv,
 )
 from wfpy import File, Port, agent, connect, workflow
@@ -105,6 +106,8 @@ def _sound_request(
         "op": "generate",
         "key": str(folder),
         "label": "a",
+        "name": "m",
+        "kind": "audio",
         "prompt": "rain on a tin roof",
         "negativePrompt": "Low quality.",
         "options": options,
@@ -228,7 +231,7 @@ def test_a_sound_without_seconds_is_the_pipelines_own_length(
     # diffusers cuts the waveform at int(audio_end_in_s * rate) samples.
     made = int(1024 * 2048 / 44100 * 44100) / 44100
     assert (item["seconds"], item["sampleRate"], item["channels"]) == (round(made, 6), 44100, 2)
-    assert reply["steps"] == 2 and reply["pipeline"] == "StableAudioPipeline"
+    assert reply["steps"] == 2
     [call] = _events(tmp_path, "pipe.call")
     assert call["seconds"] == pytest.approx(1024 * 2048 / 44100)
 
@@ -302,6 +305,113 @@ def test_a_sound_that_runs_out_of_memory_releases_its_model(
             host.request(_sound_request(tmp_path, folder, {"steps": 2}), timeout=60)
     assert err.value.code == "out-of-memory"
     assert err.value.released
+    # Of a sound: no size is one of its options.
+    assert str(err.value).endswith(
+        "Give the host more memory, ask for fewer seconds, set an offload in "
+        "[models.m], or set a smaller dtype in [models.m]."
+    ), str(err.value)
+
+
+def test_a_sound_has_no_name_of_its_own_before_every_sound_is_made(
+    tmp_path: Path, stub_python: str
+) -> None:
+    """While the second port's call is held, the first port's sound is under a
+    hidden name; both have their own once both are made. Each says the time of
+    its own call, and the steps said are those of one call, the pipeline's own
+    where the agent gives none; those of the second call are said past the
+    first's."""
+    folder = _audio_pipeline(tmp_path / "models" / "sao")
+    gate = tmp_path / "gate"
+    gate.mkdir()
+    out = tmp_path / "out"
+    out.mkdir()
+    settings = {"WFPY_STUB_GATE": gate, "WFPY_STUB_GATED": "call-2"}
+
+    def names() -> list[str]:
+        return sorted(path.name for path in out.iterdir())
+
+    with _stub_host(tmp_path, stub_python, **settings) as host:
+        host.request(_audio_load(folder), timeout=60)
+        request = _sound_request(out, folder, {"seconds": 0.5}, (".wav", ".wav"))
+        steps: list[Any] = []
+        made = host.submit(request, on_event=steps.append)
+        assert _until(lambda: (gate / "call-2.reached").exists())
+        assert names() == [".s0.part.wav"]
+        (gate / "call-2.open").touch()
+        reply = host.wait(made, 60)
+        host.forget(made)
+        assert names() == ["s0.wav", "s1.wav"]
+    assert [item["path"] for item in reply["outputs"]] == [o["path"] for o in request["outputs"]]
+    assert all(type(item["ms"]) is int and item["seconds"] == 0.5 for item in reply["outputs"])
+    assert reply["steps"] == 100
+    said = [(e["step"], e["steps"]) for e in steps if e["event"] == "step"]
+    assert said == [(step, 200) for step in range(1, 201)]
+
+
+def test_a_sound_whose_decode_fails_releases_its_model(tmp_path: Path, stub_python: str) -> None:
+    """A ValueError before the first step is the pipeline's check of the
+    options, and one after it is a pipeline that failed, not called again. An
+    option no sound has is refused before any call, and the model kept."""
+    folder = _audio_pipeline(tmp_path / "models" / "sao")
+    with _stub_host(tmp_path, stub_python, WFPY_STUB_SOUND="value") as host:
+        host.request(_audio_load(folder), timeout=60)
+        with pytest.raises(ModelHostError) as unknown:
+            host.request(_sound_request(tmp_path, folder, {"frames": 8}), timeout=60)
+        with pytest.raises(ModelHostError) as failed:
+            host.request(_sound_request(tmp_path, folder, {"steps": 1}), timeout=60)
+    assert (unknown.value.code, unknown.value.released) == ("bad-options", False)
+    assert "the diffusers engine takes no option frames for a sound" in str(unknown.value)
+    assert (failed.value.code, failed.value.released) == ("failed", True)
+    assert "raised ValueError: the decode of the sound failed" in str(failed.value)
+
+
+def test_a_sound_that_the_disk_refuses_leaves_none_and_keeps_its_model(
+    tmp_path: Path, stub_python: str
+) -> None:
+    """The second port's folder takes no file: the first port's sound, written
+    well, is not left either, and the model is not loaded again."""
+    folder = _audio_pipeline(tmp_path / "models" / "sao")
+    request = _sound_request(tmp_path, folder, {"steps": 1}, (".wav", ".wav"))
+    (tmp_path / "shut").mkdir(mode=0o500)
+    request["outputs"][1]["path"] = str(tmp_path / "shut" / "s1.wav")
+    with _stub_host(tmp_path, stub_python) as host:
+        host.request(_audio_load(folder), timeout=60)
+        with pytest.raises(ModelHostError, match="PermissionError") as err:
+            host.request(request, timeout=60)
+        left = [path.name for path in tmp_path.iterdir() if path.suffix == ".wav"]
+        host.request(_sound_request(tmp_path, folder, {"steps": 1}, (".wav",)), timeout=60)
+    assert (err.value.code, err.value.released, left) == ("failed", False, [])
+    assert len(_events(tmp_path, "from_pretrained")) == 1
+
+
+def test_the_facts_in_a_sound_name_its_model_and_its_steps(
+    tmp_path: Path, stub_python: str
+) -> None:
+    """The model as a person can find it, a repository or a folder, and not the
+    name a table of theirs gives it; the steps, the agent having given none."""
+    folder = _audio_pipeline(tmp_path / "models" / "sao")
+    with _stub_host(tmp_path, stub_python) as host:
+        host.request(_audio_load(folder, name="rain"), timeout=60)
+        request = {**_sound_request(tmp_path, folder, {"seconds": 0.5}), "name": "rain"}
+        [item] = host.request(request, timeout=60)["outputs"]
+    facts = _wav(item["path"])["facts"]
+    assert (facts["model"], facts["steps"]) == (str(folder), 100)
+    # Both names: an editor may read the first, and every file has the second.
+    assert item["bytes"] == item["sizeBytes"] == Path(item["path"]).stat().st_size
+
+
+def test_a_negative_prompt_that_a_sound_did_not_use_is_said(
+    tmp_path: Path, stub_python: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    table = _audio_model(tmp_path)
+    source = _project(tmp_path, stub_python, table)
+    options = {"seconds": 0.5, "steps": 1, "guidance": 1.0, "negative_prompt": "hum"}
+    _run(_sound_flow(_sound_agent(options=options)), tmp_path, source)
+    assert (
+        "[wfpy][agent] f: the negative prompt was not used: StableAudioPipeline ran without "
+        "classifier-free guidance at guidance 1, and drops the negative prompt without it: raise "
+        "options['guidance'] above 1, or remove options['negative_prompt']"
+    ) in capsys.readouterr().out
 
 
 def test_a_compressed_sound_needs_the_hosts_ffmpeg_and_a_wav_does_not(
@@ -328,6 +438,7 @@ def test_a_compressed_sound_needs_the_hosts_ffmpeg_and_a_wav_does_not(
     assert "pip install" not in said and "name one with IMAGEIO_FFMPEG_EXE in the host's" in said
     assert "or give the output port the extension .wav, which wfpy writes itself. Detail: " in said
     assert steps == 0
+    (tmp_path / "s0.wav").unlink()  # the one that ended well
     with _stub_host(
         tmp_path, stub_python, IMAGEIO_FFMPEG_EXE=FFMPEG, WFPY_STUB_FFMPEG_FAILS=1
     ) as host:

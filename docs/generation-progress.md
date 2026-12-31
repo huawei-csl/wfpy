@@ -134,6 +134,11 @@ extension of `path` says what it is.
 
 The run's record lists the same objects in its own `generated`.
 
+A sound, and every file of an engine of a project, is under a hidden name while
+it is made, `.NAME.part.EXT` beside its own. It has its own name once every
+output of that firing is made, so a viewer that watches the folder shows no file
+of a firing that failed or was stopped: such a firing leaves neither.
+
 ## The lines a person reads
 
 A run says the same on stdout, a line an agent, once a stage has lasted a

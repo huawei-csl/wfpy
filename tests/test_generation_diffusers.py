@@ -1004,9 +1004,8 @@ def test_a_pipeline_that_does_not_say_its_guidance_is_not_said_to_drop_anything(
         def do_classifier_free_guidance(self) -> bool:
             raise RuntimeError("no unet")
 
-    request = {"negativePrompt": "fog"}
-    assert driver._negative_prompt_unused(Plain(), request) is None
-    assert driver._negative_prompt_unused(Raising(), request) is None
+    assert driver._negative_prompt_unused(Plain(), "fog") is None
+    assert driver._negative_prompt_unused(Raising(), "fog") is None
 
 
 # ── The sampler ─────────────────────────────────────────────────────────
@@ -9134,8 +9133,12 @@ def test_a_negative_prompt_cogvideox_drops_is_said(tmp_path: Path, stub_python: 
         default = host.request(request, timeout=60)
         unguided = {**request, "options": {"steps": 1, "guidance": 1.0}}
         dropped = host.request(unguided, timeout=60)
-    assert "negativePromptUnused" not in default
-    assert dropped["negativePromptUnused"] == {"pipeline": "CogVideoXPipeline", "guidance": 1.0}
+    assert "notes" not in default
+    [said] = dropped["notes"]
+    assert said.startswith(
+        "the negative prompt was not used: CogVideoXPipeline ran without classifier-free guidance "
+        "at guidance 1, "
+    ), said
     assert [c["negative_prompt"] for c in _events(tmp_path, "pipe.call")] == ["blur", "blur"]
 
 

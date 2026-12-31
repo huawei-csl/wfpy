@@ -307,12 +307,12 @@ NO_FFMPEG = "the package imageio-ffmpeg is installed there, and gives no ffmpeg.
          f"model host 'default' cannot write an .mp4 file: {NO_FFMPEG}",
          "Install ffmpeg on that machine, or name one with IMAGEIO_FFMPEG_EXE in the host's env, "
          "or give the output port the extension .gif"),
-        (lambda _: driver._check_sound_writer(HOST, SOUNDS), (),
+        (lambda _: host_program._check_sound_writer(HOST, SOUNDS), (),
          {"case": "sound-writer", "packages": ["imageio-ffmpeg"],
           "command": _pip("imageio-ffmpeg")},
          "model host 'default' cannot write a .mp3 file: it has no ffmpeg.",
          f"Install it with: {_pip('imageio-ffmpeg')}, or give the output port"),
-        (lambda _: driver._check_sound_writer(HOST, SOUNDS), ("imageio_ffmpeg",),
+        (lambda _: host_program._check_sound_writer(HOST, SOUNDS), ("imageio_ffmpeg",),
          {"case": "no-ffmpeg", "packages": None, "command": None},
          f"model host 'default' cannot write a .mp3 file: {NO_FFMPEG}",
          "Install ffmpeg on that machine, or name one with IMAGEIO_FFMPEG_EXE in the host's env, "
@@ -639,7 +639,9 @@ def test_the_command_that_installs_is_words_of_a_shell(
     )
     monkeypatch.setattr(sys, "executable", str(python))
     asks: dict[str, tuple[Callable[[Path], Any], list[str]]] = {
-        "sound-writer": (lambda _: driver._check_sound_writer(HOST, SOUNDS), ["imageio-ffmpeg"]),
+        "sound-writer": (
+            lambda _: host_program._check_sound_writer(HOST, SOUNDS), ["imageio-ffmpeg"]
+        ),
         "video-writer": (lambda _: driver._check_mp4_writer(HOST), ["imageio", "imageio-ffmpeg"]),
         "lora": (_peft, ["peft"]),
         "tokenizer": (_tokenizer, ["sentencepiece", "protobuf"]),
