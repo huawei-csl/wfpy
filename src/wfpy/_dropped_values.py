@@ -13,9 +13,8 @@ at the firing otherwise (one ``[wfpy][task]`` line the first time an action
 of a node gives cause in a run).
 
 The texts are made here, once: the runtime's warning, the sidecar's notice
-on a node (`inferred_action_notice`, `unread_inputs_notice` and
-`nothing_carried_notice`, read from the source by `static_inferred_action`) and
-the run's lines."""
+on a node (`inferred_action_notice` and `unread_inputs_notice`, read from the
+source by `static_inferred_action`) and the run's lines."""
 
 from __future__ import annotations
 
@@ -89,27 +88,6 @@ def unread_inputs_notice(
         f"{owner}.action never reads the input{'' if one else 's'} {_listed(left)}: {why}. "
         "wfpy gives the parameters the inputs in the order the class declares them. "
         f"Write a parameter for each input, or say which it reads: {asked}."
-    )
-
-
-def nothing_carried_notice(
-    producer: str, port: str, to: str, owner: str, outputs: list[str]
-) -> str:
-    """What wfpy says of a ``connect()`` out of the input port ``port`` of
-    class ``owner``, whose action it infers: the action gives its value to
-    the ports ``outputs`` (attributes) alone. ``producer`` and ``to`` are the
-    ends as they are written (``t.Report``, ``"S"``). The runtime's warning
-    and the sidecar's are this one text."""
-    node = producer.rpartition(".")[0]
-    others = [f"{node}.{attr}" for attr in outputs]
-    return (
-        f"{producer} gives {to} nothing: {port!r} is an input of {owner}. "
-        f"What {owner}.action returns goes to its output ports. "
-        + (
-            f"Connect {' or '.join(others)} instead."
-            if others
-            else f"{owner} has none: declare one."
-        )
     )
 
 
@@ -305,23 +283,6 @@ def _told_ports(ports: list[dict[str, object]]) -> bool:
 
 def _is_none(annotation: ast.expr) -> bool:
     return isinstance(annotation, ast.Constant) and annotation.value is None
-
-
-def static_inputs_given_out(
-    index: Any, definition: Any, kind: str, ports: list[dict[str, object]]
-) -> dict[str, tuple[str, list[str]]]:
-    """The input ports, by their attributes, that a `connect()` out of
-    carries nothing from, since wfpy infers the action of class
-    ``definition``: each with its name and the attributes of the class's
-    outputs, for `nothing_carried_notice`."""
-    if not _told_ports(ports) or _static_method(index, definition, kind) is None:
-        return {}
-    outputs = {str(port["name"]): str(port["attr"]) for port in ports if port["direction"] == "out"}
-    return {
-        str(port["attr"]): (str(port["name"]), list(outputs.values()))
-        for port in ports
-        if port.get("declared") == "in" and port["name"] not in outputs
-    }
 
 
 def _static_method(index: Any, definition: Any, kind: str) -> ast.FunctionDef | None:

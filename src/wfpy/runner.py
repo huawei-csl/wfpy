@@ -53,6 +53,7 @@ import wfpy._model_host_client as _model_host_client
 import wfpy._models_needed as _models_needed
 import wfpy._run_folder as _run_folder
 import wfpy._stop_runtime as _stop_runtime
+import wfpy._tokens as _tokens
 import wfpy._viewer_files as _viewer_files
 from wfpy._file_names import output_file
 from wfpy._stdio_runtime import say
@@ -82,7 +83,6 @@ from wfpy.core import (
     declared_port_exts,
 )
 from wfpy.graph import (
-    READS_EVERY_PRODUCER,
     ControlNodeRecord,
     ControlPortInstance,
     ScopeRecord,
@@ -91,7 +91,8 @@ from wfpy.graph import (
     refuse_two_sources,
     not_a_list_message,
     sent_no_list_message,
-    warn_wiring_mistakes,
+    refuse_connections,
+    warn_unfed_constructs,
 )
 from wfpy.types import (
     File,
@@ -527,7 +528,12 @@ class _atomic_firing:
 
 
 class Queue:
-    """Unbounded FIFO token queue on one connection edge.  Thread-safe."""
+    """Unbounded FIFO token queue on one connection edge.  Thread-safe.
+
+    It holds tokens, not values: what is put on it is a copy no task's code
+    has (`_tokens.send`), shared by the queues of the other consumers, and what
+    is taken off is copied before a task's code is given it (`_tokens.sealed`).
+    So neither ``enqueue`` nor ``dequeue`` copies."""
 
     __slots__ = (
         "id",
@@ -746,6 +752,14 @@ class RuntimeActor:
         # resumed run is another run, and says it again.
         self.said_dicts_without_port: set[str] = set()
 
+        # By action, the tokens its guard refused last and the copy it looks
+        # at (`_tokens.Asked`). Not checkpointed: made again.
+        self.guard_copies: dict[str, _tokens.Asked] = {}
+
+        # By action, which tokens its guard never reads, with the code that
+        # says so (`_action_runtime._unread`). Not checkpointed: found again.
+        self.guard_unread: dict[str, tuple[Any, frozenset[int]]] = {}
+
         # Conversation history used for UI/debug overlays; only stateful agents
         # feed it back into subsequent requests.
         self.chat_history: list[dict[str, str]] = []
@@ -867,7 +881,6 @@ class FifoPlan:
         # edges had them: part of its graph (`_checkpoint_runtime._graph_shape`).
         self.outlets: list[_Outlet] = []
         self._streamed_output_counts: dict[str, int] = {}
-        self._streamed_output_lock = threading.Lock()
 
         # Shared context primitives
         self.context_store: dict[str, Any] = {}
@@ -1213,6 +1226,7 @@ def _build_workflow_graph(
     workflow's are its parent's call's (`nested_workflow_arguments`); a
     workflow run on its own takes its defaults."""
     graph = WorkflowGraph(name=wf_def.name)
+    graph.definition = wf_def
     graph.factory_name = wf_def.factory_name
     if wf_def.factory_name:
         graph.factory_builder = wf_def.builder_fn
@@ -1286,11 +1300,13 @@ def _build_workflow_graph(
                         graph.connections[-1].source = dict(where)
                     elif len(graph.duplicate_connections) > again:
                         graph.duplicate_connections[-1][1].source = dict(where)
-    # Once the nodes have their names: a mistake of wiring that changes
-    # nothing of the run is said, not left to the queue trace alone.
+    # Once the nodes have their names, which each of these says: a construct
+    # that nothing feeds is warned of, one with two sources is refused, and so
+    # is a connection that a rule forbids.
     definition = wf_def.builder_fn or wf_def.cls
-    warn_wiring_mistakes(graph, getattr(definition, "__module__", None))
+    warn_unfed_constructs(graph, getattr(definition, "__module__", None))
     refuse_two_sources(graph)
+    refuse_connections(graph)
     return graph
 
 
@@ -1331,13 +1347,10 @@ def _is_actor_maybe_ready(actor: RuntimeActor) -> bool:
                 if consumes == {}:
                     return True
 
-    # At least one input queue it reads has a token: a port has a queue for
-    # each producer connected into it, and all but the kinds that read every
-    # producer read the first alone. Of a viewer's, any may hold the token
-    # there is: the first producer may have sent its last, or send none.
-    every = actor.kind in READS_EVERY_PRODUCER
+    # At least one input queue has a token (a port has one producer, so one
+    # queue: `graph.refused_connections`).
     for queues in actor.in_queues.values():
-        if any(queue.size() > 0 for queue in (queues if every else queues[:1])):
+        if queues and queues[0].size() > 0:
             return True
 
     return False
@@ -1389,10 +1402,10 @@ def _streamed_output_path(
 
     ext = port_desc.ext if port_desc and port_desc.ext else ""
     stem = _plan_outputs_runtime._output_stem(plan, port_name)
-    # Producers of one output fire in parallel: each token its own index.
-    with plan._streamed_output_lock:
-        index = plan._streamed_output_counts.get(port_name, 0)
-        plan._streamed_output_counts[port_name] = index + 1
+    # Each token its own index. A port has one producer, which fires once at a
+    # time (`graph.refused_connections`): nothing else counts here.
+    index = plan._streamed_output_counts.get(port_name, 0)
+    plan._streamed_output_counts[port_name] = index + 1
     out_dir = Path(plan.streamed_out_dir or ".")
     if index == 0:
         dst = out_dir / f"{stem}{ext}"
@@ -1705,7 +1718,9 @@ def execute_plan(
         values: list[Any] = []
         for q in queues:
             if q.size() > 0:
-                values.extend(list(q.items))
+                # The caller's own: another output may hold the same token.
+                said = f"be the workflow's output {port_name!r}"
+                values.extend(_tokens.sealed(token, said) for token in list(q.items))
         outputs[port_name] = values if values else None
 
     return outputs
@@ -1744,9 +1759,9 @@ def _seed_inputs(plan: FifoPlan, inputs: dict[str, Any]) -> None:
                 plan.wf_input_resource_paths.add(str(Path(locator).resolve()))
             except OSError:
                 plan.wf_input_resource_paths.add(locator)
-        for q in queues:
-            q.enqueue(value)
-            _record_edge_token(plan, q, value)
+        if not isinstance(inputs, _tokens.SealedInputs):
+            value = _tokens.sealed(value, f"be the workflow's input {port_name!r}")
+        _tokens.hand_on(plan, queues, value)
 
 
 def _report_leftover_tokens(plan: FifoPlan) -> None:
@@ -2181,6 +2196,9 @@ def _step_control_if(
         if actor.control.condition is None or used:
             return False
         cond_value = actor.control.condition
+        if actor.out_queues.get("out"):
+            said = _tokens.port_said(plan, actor.name, "out")
+            cond_value = _tokens.sealed(cond_value, said)
         cond_truthy = _truth(actor, plan, cond_value)
         actor._control_condition_used = True  # type: ignore[attr-defined]
 
@@ -2229,9 +2247,7 @@ def _finish_control(
 
     if actor.kind == "control-if":
         # Emit a token on out to signal completion (pass through cond)
-        for q in actor.out_queues.get("out", []):
-            q.enqueue(pending["emit"])
-            _record_edge_token(plan, q, pending["emit"])
+        _tokens.hand_on(plan, actor.out_queues.get("out", []), pending["emit"])
 
     actor.pending = None
     actor.fire_count += 1
@@ -2256,7 +2272,10 @@ def _step_control_loop(
         sent = iter_queues[0] if iter_queues and iter_queues[0].size() >= 1 else None
         iterable_value: Any | None = None
         if sent is not None:
-            iterable_value = sent.peek()[0]
+            # A copy, since going through a value may change it (an iterator).
+            iterable_value = _tokens.sealed(
+                sent.peek()[0], _tokens.port_said(plan, actor.name, "iter")
+            )
         elif record.iterable is None or getattr(actor, "_control_iter_used", False):
             return False
         else:
@@ -2268,9 +2287,7 @@ def _step_control_loop(
             if sent is None:
                 refused = ControlRefused(not_a_list_message(iterable_value, record.source))
             else:
-                sender = f"{sent.from_actor}.{sent.from_port}" if sent.from_actor else (
-                    f'"{sent.from_port}"'
-                )
+                sender = record.fed_by
                 said = sent_no_list_message(iterable_value, sender, actor.name, record.fed_at)
                 # A class of the person's may be given an `__iter__`; no
                 # change of theirs makes a number a list.
@@ -2303,9 +2320,7 @@ def _step_control_loop(
         item = next(loop_iter)
     except StopIteration:
         # Loop finished; emit completion token
-        for q in actor.out_queues.get("out", []):
-            q.enqueue(None)
-            _record_edge_token(plan, q, None)
+        _tokens.send(plan, actor, "out", None)
         actor._control_initialized = False
         for attr in ("_loop_iter", "_loop_source", "_loop_index"):
             if hasattr(actor, attr):
@@ -2315,9 +2330,7 @@ def _step_control_loop(
     actor._loop_index = getattr(actor, "_loop_index", 0) + 1  # type: ignore[attr-defined]
 
     # Enqueue item to loop.item port
-    for q in actor.out_queues.get("item", []):
-        q.enqueue(item)
-        _record_edge_token(plan, q, item)
+    _tokens.send(plan, actor, "item", item)
 
     # Execute loop body subgraph to quiescence (root remains active)
     body_scope = record.scopes.get("body")
@@ -3422,9 +3435,7 @@ def _step_agent(
         output_val = materialized.get(port_name)
         if output_val is None:
             continue
-        for q in actor.out_queues.get(port_name, []):
-            q.enqueue(output_val)
-            _record_edge_token(plan, q, output_val)
+        _tokens.send(plan, actor, port_name, output_val)
 
     # ── Agent debug: write request/response artifacts ─────────────────
     if _agent_debug_enabled(plan.options):
@@ -3627,10 +3638,7 @@ def _feed_sub_plan(actor: RuntimeActor, sub_plan: FifoPlan) -> None:
                 sub_plan.wf_input_resource_paths.add(str(Path(locator).resolve()))
             except OSError:
                 sub_plan.wf_input_resource_paths.add(locator)
-        sub_queues = sub_plan.wf_input_queues.get(port_name, [])
-        for sq in sub_queues:
-            sq.enqueue(token)
-            _record_edge_token(sub_plan, sq, token)
+        _tokens.hand_on(sub_plan, sub_plan.wf_input_queues.get(port_name, []), token)
 
 
 def _nested_options(parent_options: dict[str, Any]) -> dict[str, Any]:
@@ -3779,22 +3787,21 @@ def _step_workflow_instance(
 def _step_viewer(actor: RuntimeActor, plan: FifoPlan, verbose: bool) -> bool:
     """Consume tokens from viewer inputs (sink — no output).
 
-    A firing takes every token that waits, whichever producers sent them:
-    the ports in their order, each port's producers in the order they are
-    connected, each producer's tokens as it sent them. The order is read from
-    the graph and the queues alone, so a resume from a checkpoint, whose
-    queues hold what the stopped run's held, takes them alike. Which tokens
-    had come by a firing is the run's own (its producers fire in parallel):
-    the journal says each firing's queues, in the order taken, with how many
-    of each, and a replay takes those."""
+    A firing takes every token that waits, port by port, in the order the
+    ports are connected. The order is read from the graph and the queues
+    alone, so a resume from a checkpoint, whose queues hold what the stopped
+    run's held, takes them alike. Which tokens had come by a firing is the
+    run's own (the producers of its ports fire in parallel): the journal says
+    each firing's queues, in the order taken, with how many of each, and a
+    replay takes those."""
     fired = False
-    for queues in actor.in_queues.values():
-        for q in queues:
-            while q.size() > 0:
-                token = q.dequeue()
-                if verbose:
-                    logger.info("Viewer %s consumed: %s", actor.name, token)
-                fired = True
+    for port_name in actor.in_queues:
+        q = actor.in_queues[port_name][0]
+        while q.size() > 0:
+            token = q.dequeue()
+            if verbose:
+                logger.info("Viewer %s consumed: %s", actor.name, token)
+            fired = True
     if fired:
         actor.fire_count += 1
     return fired
@@ -4117,6 +4124,12 @@ def run(
     # An input the workflow does not have is refused before anything is made.
     if inputs:
         _val_runtime.check_input_names(wf_def.name or "", plan.wf_input_queues, inputs)
+        # Copies from here on: the caller's own are on no queue. One that
+        # cannot be copied is refused before anything is made too.
+        try:
+            inputs = _tokens.sealed_inputs(wf_def.name or "", inputs)
+        except _tokens.TokenNotCopied as exc:
+            raise _val_runtime.refused(exc)
 
     # Set source_path on the plan for CWD resolution
     if source_path:

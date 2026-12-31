@@ -9,6 +9,7 @@ skill is wrong now: change the skill in the commit that changes the behaviour.
 from __future__ import annotations
 
 import json
+import operator
 import os
 import re
 import shlex
@@ -17,6 +18,7 @@ import subprocess
 import sys
 import time
 from dataclasses import dataclass
+from datetime import date
 from pathlib import Path
 from typing import Any
 
@@ -1063,33 +1065,123 @@ class TestTheOtherDecorators:
                 run(wf, {}, out_dir=tmp_path / "out")
 
 
+class TestATokenIsAValueOfItsOwn:
+    def test_a_list_changed_by_one_consumer_is_read_as_sent_by_the_other(self, tmp_path):
+        @task
+        class Sorts:
+            class Ports:
+                In = Port[list](direction="in")
+                Out = Port[list](direction="out")
+
+            @action(consumes={"In": 1}, produces={"Out": 1})
+            def go(self, value: list[int]) -> list[int]:
+                value.sort()
+                return value
+
+        @workflow(inputs={"In": list}, outputs={"Sorted": list, "Read": str})
+        def flow() -> None:
+            sorts, reads = Sorts(), Upper(tag="r")
+            connect("In", sorts.In)
+            connect("In", reads.In)
+            connect(sorts.Out, "Sorted")
+            connect(reads.Out, "Read")
+
+        given = run(flow, inputs={"In": [3, 1]}, out_dir=str(tmp_path), max_workers=1)
+        assert given == {"Sorted": [[1, 3]], "Read": ["r:[3, 1]"]}
+
+    @pytest.mark.parametrize("marker", [None, object(), Upper, date(2026, 1, 1)])
+    def test_a_marker_that_cannot_change_is_the_same_object(self, tmp_path, marker):
+        assert self._is_the_marker(tmp_path, marker) is True
+
+    def test_a_marker_of_a_class_is_not_the_same_object(self, tmp_path):
+        class End:
+            pass
+
+        assert self._is_the_marker(tmp_path, End()) is False
+
+    def test_a_marker_of_a_class_is_equal_only_by_the_class_s_own_eq(self, tmp_path):
+        class End:
+            pass
+
+        @dataclass(frozen=True)
+        class Last:
+            number: int
+
+        assert self._is_the_marker(tmp_path / "plain", End(), operator.eq) is False
+        assert self._is_the_marker(tmp_path / "dataclass", Last(3), operator.eq) is True
+
+    def _is_the_marker(self, tmp_path: Path, marker: object, found=operator.is_) -> bool:
+        @task
+        class Finds:
+            class Ports:
+                In = Port[object](direction="in")
+                Out = Port[bool](direction="out")
+
+            @action(consumes={"In": 1}, produces={"Out": 1})
+            def go(self, value: object) -> bool:
+                return found(value, marker)
+
+        @workflow(inputs={"In": object}, outputs={"Out": bool})
+        def flow() -> None:
+            finds = Finds()
+            connect("In", finds.In)
+            connect(finds.Out, "Out")
+
+        given = run(flow, inputs={"In": marker}, out_dir=str(tmp_path), max_workers=1)
+        return bool(given["Out"][0])
+
+    def test_a_generator_stops_the_run_and_says_what_to_send(self, tmp_path):
+        @workflow(inputs={"In": object}, outputs={"Out": str})
+        def flow() -> None:
+            reads = Upper(tag="r")
+            connect("In", reads.In)
+            connect(reads.Out, "Out")
+
+        with pytest.raises(TypeError, match="Send a list of its items."):
+            run(flow, inputs={"In": (n for n in [1])}, out_dir=str(tmp_path))
+
+
 # ── wfpy-graph-composition ─────────────────────────────────────────────────
 
 
 class TestWiring:
-    def test_a_second_producer_into_one_input_port_is_never_read(self, tmp_path):
+    @pytest.mark.parametrize("into", ["a node", "a viewer", "an output", "nested"])
+    def test_a_second_producer_into_one_port_does_not_start(self, tmp_path, into):
+        from wfpy import viewer
+
+        @viewer
+        class Show:
+            class Ports:
+                In = Port[str](direction="in")
+
         @workflow(inputs={"A": str, "B": str}, outputs={"Out": str})
         def wf() -> None:
-            a, b, t = Upper(tag="a"), Upper(tag="b"), Upper(tag="t")
+            a, b, t, show = Upper(tag="a"), Upper(tag="b"), Upper(tag="t"), Show()
             connect("A", a.In)
             connect("B", b.In)
-            connect(a.Out, t.In)
-            connect(b.Out, t.In)
-            connect(t.Out, "Out")
+            port = {"a viewer": show.In, "an output": "Out"}.get(into, t.In)
+            connect(a.Out, port)
+            connect(b.Out, port)
 
-        with pytest.warns(UserWarning) as warned:
-            result = run(wf, {"A": "x", "B": "y"}, out_dir=tmp_path, run_id="fan-in")
-        assert result == {"Out": ["t:\"a:'x'\""]}
-        assert leftovers(tmp_path, "fan-in") == [{"queueId": "b.Out-->t.In", "count": 1}]
-        # Said when the graph is built, at the second `connect()`.
-        [said] = [w for w in warned if "connected into this input port" in str(w.message)]
-        assert str(said.message).startswith(
-            "t.In: b.Out is connected into this input port after a.Out."
-        )
-        assert said.filename == __file__
-        assert "connect(b.Out, t.In)" in Path(__file__).read_text().splitlines()[said.lineno - 1]
+        @workflow(inputs={"A": str, "B": str}, outputs={"Out": str})
+        def outer() -> None:
+            c = wf()
+            connect("A", c.A)
+            connect("B", c.B)
+            connect(c.Out, "Out")
 
-    def test_the_same_connection_written_twice_is_one_and_is_warned_of(self, tmp_path):
+        port = {"a viewer": "show.In", "an output": '"Out"'}.get(into, "t.In")
+        with pytest.raises(ValueError) as refused:
+            run(outer if into == "nested" else wf, {"A": "x", "B": "y"}, out_dir=tmp_path / "out")
+        said = str(refused.value)
+        assert said.startswith(f"b.Out cannot go into {port}: a.Out is already connected to it. ")
+        [first, second] = re.findall(r"See lines (\d+) and (\d+) of ", said)[0]
+        lines = Path(__file__).read_text().splitlines()
+        assert lines[int(first) - 1].strip() == "connect(a.Out, port)"
+        assert lines[int(second) - 1].strip() == "connect(b.Out, port)"
+        assert not (tmp_path / "out").exists()
+
+    def test_the_same_connection_written_twice_is_refused(self, tmp_path):
         @workflow(inputs={"A": str}, outputs={"Out": str})
         def wf() -> None:
             a, t = Upper(tag="a"), Upper(tag="t")
@@ -1098,43 +1190,137 @@ class TestWiring:
             connect(a.Out, t.In)
             connect(t.Out, "Out")
 
-        with pytest.warns(UserWarning) as warned:
-            result = run(wf, {"A": "x"}, out_dir=tmp_path, run_id="twice")
-        assert result == {"Out": ["t:\"a:'x'\""]}
-        assert leftovers(tmp_path, "twice") == []
-        [said] = [w for w in warned if "a second time" in str(w.message)]
-        assert str(said.message).startswith(
-            "t.In: a.Out is connected into this port a second time;"
-        )
+        with pytest.raises(ValueError, match="^a.Out is already connected to t.In") as refused:
+            run(wf, {"A": "x"}, out_dir=tmp_path / "out")
+        [first, second] = re.findall(r"See lines (\d+) and (\d+) of ", str(refused.value))[0]
         lines = Path(__file__).read_text().splitlines()
-        written = "            connect(a.Out, t.In)"
-        assert lines[said.lineno - 1] == lines[said.lineno - 2] == written
+        for line in (first, second):
+            assert lines[int(line) - 1].strip() == "connect(a.Out, t.In)"
+        assert not (tmp_path / "out").exists()
 
-    def test_a_viewer_reads_every_producer(self, tmp_path):
+    @pytest.mark.parametrize(
+        ("source", "target", "said"),
+        [
+            ("b.Whole", "a.OutWhole", "The two ends are the wrong way round: "),
+            ("a.Either", "b.Text", None),
+            ("a.OutText", "b.Either", None),
+            ('"Kernal"', "a.Text", 'See line {} of wf.py. It has "Kernel".'),
+            ("a.OutText", "b.Whole", "it gives str, and b.Whole takes int"),
+            ("a.OutTexts", "b.Wholes", "it gives list[str], and b.Wholes takes list[int]"),
+            ("a.OutFlag", "b.Whole", "it gives bool, and b.Whole takes int"),
+            ("a.OutWhole", "b.Real", None),
+            ("a.OutPage", "b.Where", None),
+            ("a.OutWhere", "b.Page", None),
+            ("a.OutPage", "b.Text", None),
+            ("a.OutWhere", "b.Text", None),
+            ("a.OutText", "b.Page", "declare a.OutText as a File too"),
+            ("a.OutText", "b.Anything", None),
+            ("a.OutPng", "b.Json", "b.Json takes files whose name ends in .json"),
+            ("a.OutReport", "b.Json", None),
+            ("a.OutJson", "b.Report", "b.Report takes files whose name ends in .report.json"),
+            ("a.OutPng", "b.Page", None),
+            ("yes.OutText", "no.Text", "different if_ branches or loops"),
+            ("one.OutText", "two.Text", "different if_ branches or loops"),
+        ],
+    )
+    def test_a_connection_joins_two_ports_that_go_together(self, tmp_path, source, target, said):
+        kinds = {
+            **{"Text": "str", "Texts": "list[str]", "Wholes": "list[int]", "Whole": "int"},
+            **{"Real": "float", "Flag": "bool", "Page": "File", "Where": "Path"},
+            **{"Anything": "object", "Png": 'File(ext=".png")', "Json": 'File(ext=".json")'},
+            "Report": 'File(ext=".report.json")',
+        }
+        ports = "".join(
+            f"        {name} = Port[{kind}](direction='in')\n"
+            f"        Out{name} = Port[{kind}](direction='out')\n"
+            for name, kind in kinds.items()
+        )
+        path = tmp_path / "wf.py"
+        path.write_text(
+            "from pathlib import Path\n"
+            "from wfpy import File, Port, connect, if_, loop, task, workflow\n\n\n"
+            f"@task\nclass Any:\n    class Ports:\n{ports}"
+            "        Either = Port[str](direction='inout')\n\n\n"
+            "@workflow(inputs={'Kernel': str})\ndef wf():\n"
+            "    a, b, i, x, y = Any(), Any(), if_(True), loop([1]), loop([2])\n"
+            "    with i.then:\n        yes = Any()\n    with i.else_:\n        no = Any()\n"
+            "    with x:\n        one = Any()\n    with y:\n        two = Any()\n"
+            f"    connect({source}, {target})\n",
+            encoding="utf-8",
+        )
+        module = _load_module(str(path))
+        if said is None:
+            _build_workflow_graph(module.wf._wfpy_workflow)
+            return
+        with pytest.raises(ValueError) as refused:
+            run(module.wf, out_dir=tmp_path / "out")
+        line = len(path.read_text(encoding="utf-8").splitlines())
+        assert said.format(line) in str(refused.value)
+        assert f"See line {line} of wf.py." in str(refused.value)
+        assert not (tmp_path / "out").exists()
+
+    def test_a_viewer_with_two_input_ports_shows_what_comes_on_either(self, tmp_path):
         from wfpy import viewer
 
         @viewer
         class Show:
             class Ports:
-                In = Port[str](direction="in")
+                One = Port[str](direction="in")
+                Two = Port[str](direction="in")
 
         @workflow(inputs={"A": str, "B": str}, outputs={})
         def wf() -> None:
             a, b, show = Upper(tag="a"), Upper(tag="b"), Show()
             connect("A", a.In)
             connect("B", b.In)
-            connect(a.Out, show.In)
-            connect(b.Out, show.In)
+            connect(a.Out, show.One)
+            connect(b.Out, show.Two)
 
-        import warnings
+        run(wf, {"A": "x", "B": "y"}, out_dir=tmp_path, run_id="both")
+        assert leftovers(tmp_path, "both") == []
+        # And with a token on one of them alone.
+        run(wf, {"A": "x"}, out_dir=tmp_path, run_id="one")
+        assert leftovers(tmp_path, "one") == []
 
-        # Only the warning this is about: any other one a run or another
-        # thread gives meanwhile is not this test's.
-        with warnings.catch_warnings(record=True) as said:
-            warnings.simplefilter("always")
-            run(wf, {"A": "x", "B": "y"}, out_dir=tmp_path, run_id="viewer")
-        assert [str(w.message) for w in said if "show.In" in str(w.message)] == []
-        assert leftovers(tmp_path, "viewer") == []
+    @staticmethod
+    def branches(folder: Path, value: bool, waits: bool = False) -> Any:
+        """The skill's own merge node and its body, as a workflow, and one
+        that has it inside; ``waits`` has one action take both ports."""
+        text = (Path(wfpy.__file__).parent / "skills/wfpy-graph-composition/SKILL.md").read_text()
+        [block] = [b for b in re.findall(r"```python\n(.*?)```", text, re.S) if "class Merge:" in b]
+        node, body = block.split("# in the workflow's body:\n")
+        if waits:
+            node = node[: node.index("    @action")] + (
+                '    @action(consumes={"Then": 1, "Else": 1}, produces={"Out": 1})\n'
+                "    def both(self, then, other): return then\n"
+            )
+        named = "".join(
+            f"@task\nclass {name}:\n    class Ports:\n"
+            '        In = Port[str](direction="in")\n        Out = Port[str](direction="out")\n\n'
+            f"    def action(self, x: str) -> str:\n        return '{name}:' + x\n\n\n"
+            for name in ("Yes", "No")
+        )
+        ports = '@workflow(inputs={"In": str}, outputs={"Out": str})\n'
+        path = folder / "branches.py"
+        path.write_text(
+            "from wfpy import Port, action, connect, if_, task, workflow\n\n"
+            f"value = {value}\n\n\n{named}{node}\n\n{ports}def flow():\n"
+            + "".join(f"    {line}\n" if line else "\n" for line in body.splitlines())
+            + f"\n\n{ports}def outer():\n    c = flow()\n"
+            '    connect("In", c.In)\n    connect(c.Out, "Out")\n'
+        )
+        return _load_module(str(path))
+
+    @pytest.mark.parametrize("name", ["flow", "outer"])
+    @pytest.mark.parametrize("value, said", [(True, "Yes:x"), (False, "No:x")])
+    def test_the_merge_node_gives_the_result_of_either_branch(self, tmp_path, name, value, said):
+        module = self.branches(tmp_path, value)
+        assert run(getattr(module, name), {"In": "x"}, out_dir=tmp_path) == {"Out": [said]}
+
+    def test_a_merge_node_that_takes_both_ports_waits_for_ever(self, tmp_path):
+        module = self.branches(tmp_path, True, waits=True)
+        assert run(module.flow, {"In": "x"}, out_dir=tmp_path, run_id="w") == {"Out": None}
+        assert {"queueId": "yes.Out-->merge.Then", "count": 1} in leftovers(tmp_path, "w")
 
     def test_a_sub_workflow_s_leftovers_are_named_by_its_path(self, tmp_path):
         @task

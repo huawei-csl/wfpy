@@ -118,7 +118,26 @@ def record(self, x: int) -> None:
 A **guard** is a firing condition beyond token availability — a predicate on the
 token values, the actor's state, or both. It receives the same arguments the
 action would, and *peeks* without consuming: if it's false, the token stays for
-another action.
+another action. It reads a copy of the token, so a guard that changes what it
+reads changes nothing the action, or another node, reads.
+
+It is asked again each time any node fires, for as long as its token waits. One that
+reads a large picture or array has it copied each time: where such a token may wait
+long, send what the guard asks about (its size) on a port of its own, and ask about
+that.
+
+A guard whose code never reads the token
+(`lambda self, image: len(self.pictures) < self.count`) is given the token itself, and
+costs no copy. wfpy looks through the guard's code to know, and copies the token
+wherever it is in doubt. Two ways to the token do not show in that code:
+
+- a function the guard calls that looks into the guard's own variables, through
+  `sys._getframe`;
+- `locals`, `eval` or the like under another name, where the guard reaches it through
+  an object, a module, a dict, a list or a `partial`, or where it is set during the run.
+
+Do not change the token by either: the action and the other nodes would read it
+changed.
 
 ```python
 from wfpy import action, guard
@@ -231,7 +250,8 @@ sinks as actors inside.
 
 - **Sinks.** A task with no output ports, whose action has no `produces=`.
 - **Fan-out.** Connect one output to several consumers; each gets its own copy
-  of every token. Fan-out is a property of *outputs*.
+  of every token (see [below](#a-token-is-a-value-of-its-own)). Fan-out is a
+  property of *outputs*.
 - **Choice and iteration.** `c = if_(p.Out)` runs its `then` or its `else_`
   block for each value `p` sends, and `l = loop(s.Out)` its body for each item
   of each list `s` sends (`l.item`). A port given so is a connection: the same
@@ -244,8 +264,8 @@ sinks as actors inside.
   run.
 
   A port is given as it is. The body of a workflow runs once, before any value
-  is sent, so `if_(p.Out == "PASS")` compares the port, not what `p` sends, and
-  is always false. A condition on a value is a node's work:
+  is sent, so `if_(p.Out == "PASS")` would compare the port, not what `p` sends,
+  and is refused before the run. A condition on a value is a node's work:
 
   ```python
   passed = IsPass()  # a task whose action returns `verdict == "PASS"`
@@ -262,6 +282,44 @@ sinks as actors inside.
   time the body around it runs. Write a list there, not an iterator: an
   iterator is empty the second time. A value written inside a nested workflow
   is read once in the run, also when the nested workflow is in a loop's body.
+
+## A token is a value of its own
+
+Nodes share nothing but queues. A value is copied as it is sent, and copied again
+for each task that reads it. So a task may go on filling a list it has sent, and a
+consumer may sort the list it was given: no other node reads the difference. The
+values you give `run(inputs=...)` are copied too, and so are the outputs `run()`
+returns.
+
+- **A value that nothing can change goes as it is**: a number, text, `bytes`, a
+  path, a date or a time, a `Decimal`, a `Fraction`, a `UUID`, an IP address, an enum
+  member, a tuple of these. A large `bytes` costs nothing. A large list, array or
+  picture is copied once as it is sent and once for each task that reads it; where
+  that is too much, write it to a file and send the `File`. A frozen dataclass is
+  copied too, since its fields may hold a list.
+- **Your own class is copied as Python copies it**, by `copy.deepcopy`'s rules: its
+  `__deepcopy__` where it has one. A class whose `__deepcopy__` returns `self` says
+  that its values never change, and wfpy hands them on as they are: use it for a
+  value that is large and only read. One whose `__getstate__` leaves a part out
+  loses that part. An exception is copied with its text, its attributes and its
+  traceback, whatever its constructor takes.
+- **A picture of Pillow is copied whole**, with what the file it was opened from
+  said beside the pixels (a PNG's `text`, a TIFF's tags). A file of several frames
+  or sizes (an animated GIF, an icon) reads each as it is asked for, and is refused:
+  send its path.
+- **A copy is not the same object.** To mark a token (the end of a stream), send
+  `None`, an enum member or a bare `object()`, which are still found by `is` on the
+  other side. An instance of your own class is not, nor by `==`, unless the class
+  has an `__eq__` (a dataclass has one).
+- **A value that cannot be copied stops the run**: a generator, an open file, a
+  lock, a socket, a database connection, or an object that holds one. The error
+  names the node, the port and what to send instead: *A generator cannot go on a
+  port (reader.Lines): wfpy gives each node its own copy of a token, and this has
+  none. Send a list of its items.* A row of `sqlite3` has no copy either: send
+  `dict(row)`.
+- **What a copy does not reach is still shared**: what a function you send holds (its
+  closure), what a `weakref` leads to, and the `bytearray` a `re.Match` was made over.
+  So is an object you give two nodes as a parameter: it never goes on a queue.
 
 ## Agents are actors
 
@@ -302,12 +360,38 @@ Behaviours that are easy to trip over, all verified against the current version.
 - **A zero-input action needs `consumes={}` explicitly.** Omitting `consumes`
   means "infer from input ports"; such an action never fires on its own when the
   actor has any input port.
-- **A port is no value.** `if_(p.Out == "PASS")` is false for every value `p`
-  sends, and `p.Out and q.Out` is `q.Out` alone: no error, no warning. See
-  *Choice and iteration* above.
-- **Inputs do not fan in.** An input port reads from a single source; a second
-  edge into the same port is silently ignored. To merge streams, give the actor
-  one input port per source (a join) — see 03 and 06.
+- **A port is no value.** In a workflow's body these are an error before the
+  run: a port in `==`, `!=`, `<`, `<=`, `>`, `>=` or `in`, a port tested as true
+  or false (`not p.Out`, `p.Out and q.Out`, `if p.Out:`), and a port computed
+  with (`p.Out + 1`). See *Choice and iteration* above.
+
+  `is` cannot be an error, since Python asks the port nothing. Only `is None`
+  and `is not None` mean anything, for a helper that may be given no port.
+  `p.Out is True` runs, and is false for every value `p` sends: a drawing warns
+  of it. The text of a port (`f"{p.Out}"`) is the port's name, not a value.
+
+  To ask whether two ports are the same port, compare their texts:
+
+  ```python
+  if str(port) not in [str(one) for one in seen]:
+      seen.append(port)
+  ```
+- **A port takes one connection.** An output port can be connected to any
+  number of input ports, and each gets its own copy of every token. An input
+  port has exactly one connection into it, and so has an output of the workflow
+  itself. A second one is an error: the workflow does not start, and the message
+  names the port, the two that go into it and their lines. This holds for every
+  kind of node, a `@viewer` too. To join streams, give the actor one input port
+  for each source — see 03 and 06.
+- **A connection joins two ports that go together, or the workflow does not
+  start.** It goes from an output to an input, and a workflow's own port must be
+  one its `inputs=` or `outputs=` declares, where it declares any. The two types
+  must go together (`str` into `int` does not, `int` into `float` does). Where
+  both ports say an extension, the name of the file that comes must end in the one
+  the input says: `.report.json` goes into `.json`, and `.png` does not. A node in
+  one branch of an `if_` is not connected to one in the other, nor one `loop`'s to
+  another's. The same
+  connection is written once. Say `Port[object]` for a port that takes any value.
 - **No backpressure.** Queues are unbounded, so a feedback loop must
   *self-terminate* (a guard eventually stops production). An endless generator
   runs forever.

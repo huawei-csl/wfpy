@@ -186,9 +186,10 @@ def known_nodes() -> None:
 def not_known() -> None:
     e = Ext()
     v = ext_value()
-    T = Scaled
+    T = [Scaled][0]
     t = T(n=1)
-    p = Scaled(n=v)
+    P = Scaled
+    p = P(n=v)
     connect("data", e.In)
     connect(e.Out, t.In)
     connect(t.Out, p.In)

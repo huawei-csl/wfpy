@@ -3,10 +3,9 @@
 A run's checkpoint and its journal record the wfpy that made it
 (`wfpyVersion`). Where the graph of the source is not the run's, a run of
 the same wfpy has had its wiring changed; a run of another wfpy may have the
-same source, read by that wfpy into another graph (1.5.0 joins two ports
-connected twice once, names a node made without a name from its definition,
-and gives a nested workflow's output port no queue of its own). Before,
-both were told that their wiring changed.
+same source, read by that wfpy into another graph (1.5.0 names a node made
+without a name from its definition, and gives a nested workflow's output port
+no queue of its own). Before, both were told that their wiring changed.
 """
 
 from __future__ import annotations
@@ -127,8 +126,8 @@ def test_a_run_of_another_wfpy_is_told_so(
     assert str(refused.value) == (
         f"{where}: the workflow's graph is not the run's (its actors, their kinds or its "
         f"connections). The run was made by {made_by}, and this is wfpy {wfpy.__version__}, "
-        "whose graph of the same source can differ: wfpy 1.5.0 joins two ports connected "
-        "twice once, and names a node made without a name (in a comprehension, in a "
+        "whose graph of the same source can differ: wfpy 1.5.0 names a node made "
+        "without a name (in a comprehension, in a "
         "connect()) from its definition, and a node, an if_ or a loop by the name the "
         "statement that makes it binds it to, which a later second name does not change, "
         "and gives a nested workflow's output port no queue of its own, and connects a "
