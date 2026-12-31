@@ -27,7 +27,7 @@ import os
 import re
 import shlex
 import time
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -1899,7 +1899,8 @@ class LocalModels:
                 return
             if progress is not None:
                 progress.quiet()
-            for line in estimate_lines(reply, host.spec, {k: r for k, (_l, r) in models.items()}):
+            on = {key: resolved for key, (_, resolved) in models.items()}
+            for line in estimate_lines(reply, host.spec, on, loads):
                 say(f"{prefix} {line}")
         finally:
             latch.set()
@@ -1945,15 +1946,29 @@ def _seconds(ms: Any) -> str:
     return f"{value / 1000:.1f} s" if value >= 1000 else f"{value / 1000:.2g} s"
 
 
-def estimate_lines(reply: dict[str, Any], spec: Any, resolved: dict[str, Resolved]) -> list[str]:
-    """The two lines a run prints of a host's estimate: the models with
-    their figures and the room, then the verdict and what it costs."""
+def estimate_lines(
+    reply: dict[str, Any],
+    spec: Any,
+    resolved: dict[str, Resolved],
+    asked: Sequence[dict[str, Any]] = (),
+) -> list[str]:
+    """The two lines a run prints of a host's estimate of the loads ``asked``:
+    the models with their figures and the room, then the verdict and what it
+    costs. A model with no figure is named by its table, then why: not by its
+    repository or its folder first, as a host's words of it are."""
+    from wfpy._model_host import _model_label
+
+    labels = {
+        load["key"]: _model_label({**load, "revision": load["table"].get("revision")}) + ": "
+        for load in asked
+    }
     items = list(reply.get("models") or [])
     figures = []
     for item in items:
         name = str(item.get("name"))
         if item.get("weightsMb") is None:
-            figures.append(f"{name} ({item.get('why') or 'its weights are not known'})")
+            why = str(item.get("why") or "its weights are not known")
+            figures.append(f"{name} ({why.removeprefix(labels.get(str(item.get('key')), ''))})")
             continue
         parts = []
         if item.get("offload") not in (None, "none"):
