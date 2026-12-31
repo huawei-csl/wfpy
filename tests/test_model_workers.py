@@ -444,6 +444,36 @@ def test_a_process_that_does_not_answer_its_release_is_killed_past_its_bound() -
         assert again["pid"] != a["pid"]
 
 
+def test_an_estimate_that_an_engine_does_not_answer_is_ended_at_its_bound(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A run's estimate waits for no engine past ``WORKER_START_S``: the
+    process is killed, and the model has no figure, with the reason."""
+    from wfpy import _model_host as host_program
+
+    (tmp_path / "engine.py").write_text(
+        "import time\n"
+        "def weights_mb(request, job): time.sleep(20)\n"
+        "def load(request, job): pass\n"
+        "def generate(model, request, job): pass\n"
+    )
+    request = {"key": "k", "name": "slow", "model": "slow", "table": {}}
+    request["engine"] = {**fake_engine.said(), "name": "slow", "folder": str(tmp_path)}
+    host = _in_process_host(1000)
+    engine = host_program._engine_of(request["engine"])
+    # Its process is there before the bound is made short.
+    worker = host.worker_for("k", engine, "slow", None)
+    host.unclaim(worker)
+    try:
+        monkeypatch.setattr(host_program, "WORKER_START_S", 0.5)
+        [item] = host.estimate({"models": [request]})["models"]
+        why = "did not answer its estimate within 0.5 s (WORKER_START_S), and was killed"
+        assert item["weightsMb"] is None and why in item["why"], item
+        assert _until(lambda: not _alive(worker.pid), 10)
+    finally:
+        host.end_worker(worker, "", kill=True)
+
+
 # ── The room's count of the workers, on a host in this process ──────────
 
 

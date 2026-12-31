@@ -1534,14 +1534,19 @@ def _untabled(name: str, model: str, source: Any) -> ModelTable:
 
 
 def _table_in_force(table: ModelTable, revision: Any, variant: Any) -> dict[str, Any]:
-    """What an engine is given as its table: its values, and an agent's own
-    ``revision`` and ``variant`` where the table has none."""
+    """What an engine is given as its table: its values, with the ``revision``
+    and the ``variant`` that whoever asks found in force (the command line's,
+    the table's, or an agent's own where the table has none), which come before
+    a default of the engine's data file. An empty one is as none written."""
     from wfpy._engines import engine_of
 
-    values = engine_of(table).table_with_defaults(json.loads(table.values or "{}"))
+    engine = engine_of(table)
+    values = engine.table_with_defaults(json.loads(table.values or "{}"))
     for key, value in (("revision", revision), ("variant", variant)):
-        if value is not None:
-            values.setdefault(key, value)
+        if value:
+            values[key] = value
+        elif not values.get(key) and key not in engine.table_with_defaults({}):
+            values.pop(key, None)
     return values
 
 

@@ -2857,6 +2857,35 @@ def test_each_end_of_a_json_lines_pull_writes_the_fields_the_document_names(
     assert set(whole) - common == {"downloaded", "path", "files", "bytes"}
 
 
+def test_a_pull_of_another_revision_than_the_tables_asks_for_that_one(
+    tmp_path: Path, stub_python: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _publish(tmp_path, "org/vega")
+    table = '[models.vega]\nmodel = "org/vega"\nrevision = "main"\n'
+    source = _project(tmp_path, stub_python, table, download=True)
+    monkeypatch.chdir(Path(source).parent)
+    assert _cli(monkeypatch, "models", "pull", "vega", "--revision", COMMIT) == 0
+    asked = [x["revision"] for x in _log(tmp_path) if "revision" in x]
+    assert asked and set(asked) == {COMMIT}
+
+
+def test_a_projects_empty_variant_leaves_the_agent_its_own(
+    tmp_path: Path, stub_python: str
+) -> None:
+    """The project undoes the person's ``variant`` by an empty one; what the
+    library is given is what the files of the run say."""
+    _publish(tmp_path, "org/open")
+    table = '[models.m]\nmodel = "org/open"\nvariant = ""\n'
+    source = _project(tmp_path, stub_python, table, download=True)
+    own = tmp_path / "config" / "wfpy" / "connectors.toml"
+    own.write_text(own.read_text() + 'variant = "ema"\n')
+    flow = _flow(_illustrator(options={"variant": "fp16"}))
+    _run(flow, tmp_path, source, agent_debug=True)
+    assert {x["variant"] for x in _events(tmp_path, "from_pretrained")} == {"fp16"}
+    [said] = (tmp_path / "out").rglob("i__response__0.json")
+    assert '"variant": "fp16"' in said.read_text()
+
+
 def test_a_size_the_hub_does_not_give_makes_no_total(
     tmp_path: Path,
     stub_python: str,

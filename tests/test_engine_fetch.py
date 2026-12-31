@@ -426,8 +426,12 @@ def test_an_engine_that_cannot_tell_is_asked_to_download_and_says_so_after(
 def test_a_pull_of_a_revision_is_for_an_engine_that_takes_one(
     paint: Paint, capsys: pytest.CaptureFixture[str]
 ) -> None:
+    paint.project.tables('revision = "v1"\n')
     assert _wfpy(capsys, "models", "pull", "oil", "--revision", "v2")[0] == 0
     assert {x["table"]["revision"] for x in paint.asked("look", "fetch")} == {"v2"}
+    _wfpy(capsys, "models", "pull", "oil", "--discard", "--revision", "v2")
+    assert {x["table"]["revision"] for x in paint.asked("discard")} == {"v2"}
+    paint.project.tables()
     file = paint.engine / "engine.toml"
     file.write_text(file.read_text().replace("revision = {}\n", ""))
     status, said = _wfpy(capsys, "models", "pull", "oil", "--revision", "v2")

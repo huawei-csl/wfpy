@@ -14,6 +14,7 @@ import re
 import shutil
 import subprocess
 import sys
+import types
 import wave
 from pathlib import Path
 from typing import Any, Iterator
@@ -507,6 +508,7 @@ def test_a_projects_engine_called_diffusers_has_nothing_of_the_hubs(tones_projec
     assert not hum().of_the_hub
     assert _engines.engine_of(hum()).host_said("a/b")["folder"] == os.path.realpath(folder)
     assert _generation_runtime.lora_host(str(tones_project)).name == "default"
+    assert "--host" not in _models_needed.pull_argv(str(tones_project), lora="ink")
 
 
 @pytest.mark.parametrize("said", [{}, {"name": "diffusers"}, {"folder": None}, {"folder": "tones"}])
@@ -1566,6 +1568,37 @@ def look(request, job):
     _engine(tones_project / "engines" / "other", CODE, data)
     assert key("R1") == key("R1", 'token_env = "HUM"\n') == key(more='revision = "R1"\n')
     assert len({key(), key("R1"), key("R2"), key(engine="other")}) == 4
+
+
+@pytest.mark.parametrize(
+    ("table", "agents", "given"),
+    [
+        ("", None, {"variant": "fp16"}),
+        ("", "v1", {"variant": "v1"}),
+        ('variant = "v2"', None, {"variant": "v2"}),
+        # An empty one takes the default away, and leaves the agent its say.
+        ('variant = ""', None, {"variant": ""}),
+        ('variant = ""', "v1", {"variant": "v1"}),
+        ('revision = ""', None, {"variant": "fp16"}),
+        ('revision = ""\nvariant = "v2"', None, {"variant": "v2"}),
+    ],
+)
+def test_an_agents_own_variant_comes_before_the_data_files_default(
+    tones_project: Path, table: str, agents: str | None, given: dict[str, str]
+) -> None:
+    """What the table says is in force, then what the agent says, then the
+    ``default`` of ``engine.toml``: in the request and in the model's key."""
+    options = "[options]\nrevision = {}\nvariant = {}\n"
+    more = '[table]\nrevision = {}\nvariant = { type = "str", default = "fp16" }\n'
+    _engine(tones_project / "engines" / "tones", CODE, DATA + more + options)
+    file = tones_project / ".wfpy" / "connectors.toml"
+    text = '[engines.tones]\npath = "engines/tones"\n[models.hum]\nengine = "tones"\n'
+    file.write_text(text + table + "\n")
+    source = {"source_path": str(tones_project / "flow.py")}
+    resolved = _generation_runtime.resolve(types.SimpleNamespace(model="hum"), source)
+    variant = resolved.model.variant or agents
+    load = _generation_runtime.load_request(resolved, "audio", None, variant, False)
+    assert load["table"] == given == json.loads(load["key"])[-1]
 
 
 def test_a_run_whose_engine_is_not_there_is_refused_before_it_starts(
