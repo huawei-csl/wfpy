@@ -117,9 +117,10 @@ def _try_fire_action(
         fields = fields_of(actor.instance)
         try:
             guard_result = adef.guard_fn(actor.instance, *copies)
-        except Exception as exc:
+        except BaseException as exc:  # `exit()` too: a checkpoint is written
             put_back(actor.instance, fields)
-            logger.error("Guard of %s.%s raised: %s", actor.name, adef.name, exc)
+            if isinstance(exc, Exception):
+                logger.error("Guard of %s.%s raised: %s", actor.name, adef.name, exc)
             raise
         if not check_guard(actor, adef, guard_result, fields, plan):
             actor.guard_copies[adef.name] = asked.refused_on(copies)

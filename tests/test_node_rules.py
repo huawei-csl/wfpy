@@ -829,8 +829,17 @@ def test_an_agent_s_port_of_a_typed_dict_is_right(tmp_path: Path) -> None:
         ("class Art: ...\n\n\nArt = dict", "Art"),
         ("class Art: ...\n\n\nArt, other = dict, 1", "Art"),
         ("bytes, other = dict, 1", "bytes"),
+        ("", "None"),
     ],
-    ids=["text", "a part of it text", "decorated", "rebound", "rebound by a tuple", "a known name"],
+    ids=[
+        "text",
+        "a part of it text",
+        "decorated",
+        "rebound",
+        "rebound by a tuple",
+        "a known name",
+        "no type",
+    ],
 )
 def test_a_drawing_leaves_an_agent_s_type_it_cannot_tell(
     tmp_path: Path, before: str, port: str
@@ -1293,6 +1302,7 @@ def test_a_name_in_a_type_written_as_text_is_the_modules(
 
 
 AS_A_CONNECTION_READS_IT = """
+import types
 import typing
 import typing as t
 from pathlib import Path as Place
@@ -1362,23 +1372,29 @@ Late.X = Port["Text"](direction="out")
 @task
 class Built:
     Ports = Late
+
+
+@task
+class Spaced:
+    Ports = types.SimpleNamespace(Y=Port["Text"](direction="out"), Z=Port["Text"])
 """
 
 
 def test_a_firing_reads_a_type_as_a_connection_does(tmp_path: Path) -> None:
     """A text, an alias, a name bound twice, a class made in a function, a port
-    put on its class once that was made."""
+    put on its class once that was made, ports in what is no class."""
     from wfpy.graph import _ports_of
 
     path = _file(tmp_path, AS_A_CONNECTION_READS_IT + OF_ITS_OWN, "")
     module, read = _load_module(str(path)), {}
-    for cls in (module.N, module.INSIDE, module.Built):
+    for cls in (module.N, module.INSIDE, module.Built, module.Spaced):
         for port in _ports_of(cls._wfpy_meta):
             form = _node_rules.form_of(cls._wfpy_meta.ports[port.attr])
             assert (form.written, form.cls) == (port.type.written, port.type.cls), port.attr
             read[f"{cls.__name__}.{port.attr}"] = f"{form.kind} {form.text}"
-    assert len(read) == 19
+    assert len(read) == 21
     assert read["N.Theirs"] == read["N.A"] == read["Built.X"] == "class Text"
+    assert read["Spaced.Y"] == read["Spaced.Z"] == "class Text"
     assert (read["N.F"], read["N.G"]) == ("class int", "class int")
     assert read["N.M"] == "union Nowhere | None"
     assert (read["Inside.A"], read["Inside.B"]) == ("unread Word", "class bytes")
@@ -1588,10 +1604,13 @@ def test_a_guard_that_raises_leaves_its_token_and_is_asked_again(tmp_path: Path)
     assert again == {"Out": ["x"]}
 
 
-def test_what_a_guard_changed_is_put_back(tmp_path: Path) -> None:
-    """The node a resume restores is as it was before the guard was asked."""
-    path = _file(tmp_path, "@task\nclass N:\n" + GUARDED.replace("ANSWER", "self.look(x)"))
-    _refused(path)
+@pytest.mark.parametrize("answer", ["self.look(x)", "self.look(x) and exit(3)"])
+def test_what_a_guard_changed_is_put_back(tmp_path: Path, answer: str) -> None:
+    """The node a resume restores is as it was before the guard was asked, a
+    guard that ends the program too."""
+    path = _file(tmp_path, "@task\nclass N:\n" + GUARDED.replace("ANSWER", answer))
+    with pytest.raises((NodeRuleBroken, SystemExit)):
+        _ran(path)
     (checkpoint,) = (tmp_path / "out").rglob("run.wf-checkpoint.json")
     path = _file(tmp_path, "@task\nclass N:\n" + GUARDED.replace("ANSWER", "self.seen == 0"))
     module = _load_module(str(path))

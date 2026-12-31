@@ -1214,8 +1214,8 @@ def _static_ports_no_reply_fills(
         if port_side(name, str(port.get("declared") or "")) != "out":
             continue
         written = str(port["type"])
-        if _is_text(written):
-            continue  # what a name in a text stands for is a run's to say
+        if _is_text(written) or written.strip() == "None":
+            continue  # a run says what a text is, and `Port[None]` has no type
         form = _port_types.read(written, names=type_names(index, str(port["file"])))
         if not a_reply_can_be(form):
             said.append(_no_reply_is(f"{node.name}.{name}", form))
