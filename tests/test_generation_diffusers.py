@@ -8188,6 +8188,7 @@ def test_a_reference_its_model_cannot_take_is_refused_before_any_weight_is_read(
     for name, said in CANNOT_TAKE.items():
         assert refused[name].code == "unsupported-pipeline"
         assert str(refused[name]).endswith(said), refused[name]
+        assert str(folders[name]) in str(refused[name])  # the model, not the table's name
     t2v, cog, ti2v = estimate["models"]
     assert t2v["weightsMb"] is None and t2v["why"].endswith(CANNOT_TAKE["t2v"])
     assert cog["weightsMb"] is None and cog["why"].endswith(CANNOT_TAKE["cog"])
@@ -8208,8 +8209,10 @@ def test_a_check_a_load_and_an_estimate_refuse_a_model_alike(
     models = tmp_path / "models"
     by_picture = _video_pipeline(models / "i2v", cls="CogVideoXImageToVideoPipeline")
     text_alone, pictures = _video_pipeline(models / "cog"), _pipeline(models / "xl")
+    no_prompt = _video_pipeline(models / "svd", cls="StableVideoDiffusionPipeline")
     loads = {
         "its class needs a picture": _video_load(by_picture, asks=_asked()),
+        "its class takes no prompt": _video_load(no_prompt, asks=_asked("reference")),
         "it makes pictures": _video_load(pictures, asks=_asked()),
         "it makes videos": _load(text_alone, variant=None, asks=_asked()),
         "it takes no picture": _video_load(text_alone, asks=_asked("reference")),
@@ -9451,12 +9454,12 @@ def test_the_estimate_reads_the_weights_from_the_files_and_the_room_from_the_dev
     not in the cache is said as such, not guessed. Nothing is loaded."""
     folder = _pipeline(tmp_path / "models" / "a", unet_mb=1500)
     missing = {**_load(folder, key="hub", name="hub"), "model": "org/not-here"}
+    models = [_load(folder, key="a", name="a"), missing, _load(folder, key="off", offload="model")]
     with _stub_host(tmp_path, stub_python, WFPY_STUB_FREE_MB=3000) as host:
-        reply = host.request(
-            {"op": "estimate", "models": [_load(folder, key="a", name="a"), missing]}, timeout=60
-        )
+        reply = host.request({"op": "estimate", "models": models}, timeout=60)
     assert _events(tmp_path, "from_pretrained") == []
-    a, hub = reply["models"]
+    a, hub, off = reply["models"]
+    assert (a["offload"], off["offload"], off["weightsMb"]) == ("none", "model", 0)
     assert a["weightsMb"] == 1502 and a["callMb"] is None
     assert hub["weightsMb"] is None
     assert hub["why"].startswith("not in the host's Hugging Face cache")
@@ -9466,6 +9469,21 @@ def test_the_estimate_reads_the_weights_from_the_files_and_the_room_from_the_dev
         "3,000 MB free on the device, and 0 MB the host's PyTorch holds unused, less "
         "headroom_mb = 2,048"
     )
+
+
+def test_a_model_of_less_than_one_megabyte_is_no_offloaded_one(
+    tmp_path: Path, stub_python: str
+) -> None:
+    """Its weights are 0 MB, as those of a model kept off the device are: its
+    largest generation is measured all the same."""
+    folder = _pipeline(tmp_path / "models" / "a")
+    for file in folder.rglob("*.safetensors"):
+        _safetensors(file, 0.01)
+    with _stub_host(tmp_path, stub_python, WFPY_STUB_CALL_MB=300) as host:
+        host.request(_load(folder), timeout=60)
+        host.request(_generate(tmp_path, folder, 1), timeout=60)
+        (item,) = host.request({"op": "estimate", "models": [_load(folder)]}, timeout=60)["models"]
+    assert item["loaded"] and item["callMb"] == 300
 
 
 def test_the_estimate_names_a_device_that_gives_no_figures(
@@ -9684,7 +9702,8 @@ def test_out_of_memory_in_a_load_names_the_models_of_the_other_processes(
     tmp_path: Path, stub_python: str
 ) -> None:
     """A load that runs out of the device's memory says what the host has
-    loaded: the models of the other processes, as the host told the load's."""
+    loaded: the models of the other processes, as the host told the load's.
+    The load's own holds no model, and is kept with its libraries."""
     folders = {k: _pipeline(tmp_path / "models" / k, unet_mb=500) for k in "ab"}
     with _stub_host(
         tmp_path,
@@ -9697,6 +9716,9 @@ def test_out_of_memory_in_a_load_names_the_models_of_the_other_processes(
         host.request(_load(folders["a"], key="a", name="a"), timeout=60)
         with pytest.raises(ModelHostError) as err:
             host.request(_load(folders["b"], key="b", name="b"), timeout=60)
+        built = _events(tmp_path, "from_pretrained")[-1]
+        assert built["path"] == str(folders["b"]) and _alive(built["pid"])
+        assert host.request(_keyed(tmp_path, folders["a"], "a"), timeout=60)["outputs"]
     assert err.value.code == "out-of-memory"
     assert "ran out of memory loading 'b'" in str(err.value)
     assert "Loaded: a (" in str(err.value)

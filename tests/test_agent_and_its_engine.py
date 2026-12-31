@@ -20,6 +20,7 @@ from wfpy import File, Port, _engines, agent, cli, connect, connectors, run, wor
 from wfpy import _generation_runtime as gen
 from wfpy._model_host import _driver
 from wfpy._model_host_client import REGISTRY, HostSpec, ModelHostError
+from wfpy.runner import _build_workflow_graph, build_plan
 
 #: The one engine of these tests: a sound from a video, a text or both, whose
 #: length is the video's bytes, so that a test sees the file was read.
@@ -497,6 +498,39 @@ def test_a_model_is_asked_for_in_one_form_whatever_its_engine(tmp_path: Path) ->
         "vae_tiling": True, "revision": "r1",
     }  # fmt: skip
     assert theirs["table"] == {"voice": "low", "revision": "r1"}
+
+
+def test_a_run_asks_its_model_what_each_of_its_agents_asks(tmp_path: Path) -> None:
+    """Two agents of one model, one load: the run's estimate says what a load
+    of either agent would refuse."""
+
+    @agent(transport="local", model="org/clip", prompt="a cabin")
+    class Animate:
+        class Ports:
+            Reference = Port[File](direction="in", ext=".png")
+            Video = Port[File](direction="out", ext=".mp4")
+
+    @agent(transport="local", model="org/clip")
+    class Draw:
+        class Ports:
+            Text = Port[str](direction="in")
+            Video = Port[File](direction="out", ext=".mp4")
+
+    @workflow(inputs={"Picture": File, "Text": str}, outputs={"A": File, "B": File})
+    def flow() -> None:
+        by_picture, by_text = Animate(), Draw()
+        connect("Picture", by_picture.Reference)
+        connect("Text", by_text.Text)
+        connect(by_picture.Video, "A")
+        connect(by_text.Video, "B")
+
+    source = {"source_path": str(tmp_path / "flow.py")}
+    made = flow._wfpy_workflow  # type: ignore[attr-defined]
+    local = gen.LocalModels.of_plan(build_plan(_build_workflow_graph(made), made), source)
+    ((load, _),) = [found for models in local.by_host.values() for found in models.values()]
+    assert {ask["agent"]: ask["inputs"] for ask in load["asks"]} == {
+        "by_picture": ["text", "reference"], "by_text": ["text"],
+    }  # fmt: skip
 
 
 def _broken_file(file: Path, how: str) -> str:
