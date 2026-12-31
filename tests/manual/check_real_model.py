@@ -2780,6 +2780,7 @@ def check_same_seed(work: Path, python: str, device: str, size: str, steps: int)
     def one(host: Any, path: Path) -> str:
         started = time.monotonic()
         request = _generate_request("vega", path, size, steps, seed=seed)
+        request["label"] = "seed"  # an agent's name is in the text of its picture
         _loaded, reply = generate(host, _load_request("vega"), request, timeout_s=600)
         made.append(path)
         return f"{time.monotonic() - started:.1f} s, peakMb {reply.get('peakMb')}"
