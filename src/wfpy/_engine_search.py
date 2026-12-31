@@ -36,6 +36,8 @@ def _is_asked(engine: Engine, function: str, task: str | None) -> bool:
             f"The engine '{engine.name}' has no {function}. Whoever wrote it can say which "
             "models it runs."
         )
+    if task is not None and not task.strip():
+        raise HubQuestionRefused("--task is empty. Name a task, or leave --task out.")
     if task is not None and not asked:
         raise HubQuestionRefused(
             f"The engine '{engine.name}' lists its models and gives them no task. Run the command "

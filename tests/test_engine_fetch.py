@@ -189,6 +189,40 @@ def test_a_pull_has_the_engine_download_and_a_second_one_does_not(
     assert [x["function"] for x in paint.asked()] == ["look"]
 
 
+@pytest.mark.parametrize("granted", [False, True])
+@pytest.mark.parametrize(
+    ("look", "offered"),
+    [
+        ("raise RuntimeError('it needs the package hummer')", False),
+        ("return {'here': 1}", False),
+        ("raise job.error('engine-missing', 'it needs the package hummer')", False),
+        ("return {'unknown': 'its hub is away'}", True),
+        (_PARTIALS, True),
+    ],
+)
+def test_a_download_is_offered_only_where_the_look_answers(
+    paint: Paint, capsys: pytest.CaptureFixture[str], look: str, offered: bool, granted: bool
+) -> None:
+    """A pull asks the look first, and so does a run that may download: where
+    the look failed they fail with its words, so neither is said to help."""
+    paint.does(look)
+    if granted:
+        paint.allows()
+    status, said = _wfpy(capsys, "models", "needed", "flow.py", "--json")
+    [row] = json.loads(said)["needed"]
+    assert (row["pull"] is not None, row["mayDownload"]["allowed"]) == (
+        offered,
+        offered and granted,
+    ), row
+    said = _wfpy(capsys, "models", "needed", "flow.py")[1]
+    assert ("    fetch it: wfpy models pull oil" in said) is (offered and not granted), said
+    assert ("    a run may download it (grant: " in said) is (offered and granted), said
+    if not offered:
+        assert "hummer" in row["reason"] or "'here'" in row["reason"], row
+        status, said = _wfpy(capsys, "models", "pull", "oil")
+        assert status == 1 and ("hummer" in said or "'here'" in said), said
+
+
 def test_a_pull_says_what_the_engine_says_of_how_far_it_is(
     paint: Paint, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:

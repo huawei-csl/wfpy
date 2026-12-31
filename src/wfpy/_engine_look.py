@@ -70,6 +70,9 @@ class Look:
     #: What is not here may be asked of the engine's hub too, with no weight
     #: fetched: what a run that may download it would refuse is known first.
     remote: bool = False
+    #: The last time it was asked, no answer came: its host cannot start, its
+    #: engine cannot be used, its look raised or was too long.
+    failed: bool = False
 
     def ask(self, ask: Ask) -> None:
         self.asks.append(ask.said())
@@ -203,6 +206,7 @@ class Look:
             return reply
 
         said = _models_needed.asked(pulled)
+        self.failed = not reply
         refusals = reply.get("refusals") or []
         if said["state"] == "ready":
             said = self._here(reply.get("path"), reply.get("files") or 0)
@@ -212,7 +216,7 @@ class Look:
             said.update({"fix": self.fix} if self.fix else {})
             said.update({k: reply[k] for k in ("filesTotal", "bytesTotal") if k in reply})
         elif (
-            not reply
+            self.failed
             and said["state"] != "no-engine"  # it says what of the engine is missing
             and f"'{self.engine.name}'" not in said["reason"]
         ):

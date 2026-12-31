@@ -1001,6 +1001,19 @@ def test_a_run_checks_placed_files_once_and_says_so(
     assert "check" not in capfd.readouterr().out
 
 
+def test_no_download_is_offered_where_the_host_that_reads_placed_files_cannot_start(
+    project: Project, tmp_path: Path, capfd: pytest.CaptureFixture[str]
+) -> None:
+    """The host reads them for a pull too, which would fail as the check did."""
+    project.place()
+    project.tables("[hosts.default]", f'python = "{tmp_path / "no-such-python"}"')
+    status, said = _wfpy(capfd, "models", "needed", "flow.py", "--json")
+    (row,) = json.JSONDecoder().raw_decode(said)[0]["needed"]
+    assert (row["state"], row["pull"]) == ("no-host", None), row
+    assert "fetch it" not in _wfpy(capfd, "models", "needed", "flow.py")[1]
+    assert _wfpy(capfd, "models", "pull", "hum")[0] == 1
+
+
 def test_the_checks_say_how_far_they_are_beside_their_answer(
     project: Project, capfd: pytest.CaptureFixture[str]
 ) -> None:

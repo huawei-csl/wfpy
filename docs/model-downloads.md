@@ -582,7 +582,10 @@ at 0 and at 1 alike. A Ctrl-C ends the command as it ends `list --check`.
     is the project's root as wfpy finds it from the workflow's file (the
     folder that holds `.wfpy`, a `pyproject.toml` or a `.git`), where the
     project's `connectors.toml` is, not the workflow's own folder, and the
-    workflow's folder where none is above it;
+    workflow's folder where none is above it. It is null too, and `mayDownload`
+    not allowed, where the check had no answer (`no-host`, `no-engine`, and
+    `unchecked` but where a look says that it cannot tell): a download asks the
+    same first, and would fail with the same `reason`;
   - `bytesTotal`, `filesTotal`: with `--sizes`, the whole of what the model
     or the LoRA is (its files and their bytes, as the hub's dry run lists
     them), for an entry not in the cache; `bytesTotal` null where a file's
