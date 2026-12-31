@@ -26,8 +26,6 @@ import pytest
 from wfpy import _model_host as host_program
 from wfpy import _model_host_client as client
 
-driver = host_program._driver()
-
 MIB = 1024 * 1024
 
 
@@ -269,27 +267,20 @@ def test_the_budget_is_read_once_the_outputs_are_written() -> None:
     assert bench.ask("generate")["overBudget"]["setting"] == "headroom_mb"
 
 
-@pytest.mark.parametrize("by_the_pipeline", [True, False])
-def test_out_of_memory_releases_the_model_only_where_its_pipeline_raised_it(
-    by_the_pipeline: bool,
-) -> None:
-    """One code and one message for both; an error outside the pipeline's
-    call (an output's writing) says nothing of the pipeline, and its model
-    stays loaded."""
+def test_out_of_memory_that_no_function_of_the_engine_raised_keeps_the_model() -> None:
+    """It says nothing of the model, which stays loaded; in the words of one
+    that an engine's `generate` raised (`FolderEngine._said`)."""
     bench = _Bench("cuda:0")
     bench.ask("load")
 
     def generates(on_step: Any) -> None:
-        error = OutOfMemoryError("CUDA out of memory")
-        if by_the_pipeline:
-            driver._not_called_again(error)
-        raise error
+        raise OutOfMemoryError("CUDA out of memory")
 
     bench.engine.generates = generates
     error = bench.ask("generate")["error"]
     assert error["code"] == "out-of-memory"
     assert "ran out of memory generating with 'm': CUDA out of memory" in error["message"]
-    assert error.get("untrusted", False) is by_the_pipeline
+    assert "untrusted" not in error
 
 
 def test_weights_loaded_during_a_generation_are_not_in_its_figure() -> None:
