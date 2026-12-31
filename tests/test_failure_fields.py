@@ -408,7 +408,7 @@ def test_a_page_to_open_is_a_field_and_a_tokens_variable_is_named_in_what_to_do(
 
 def test_a_variable_that_is_not_set_is_named(tmp_path: Path) -> None:
     def ask(_: Path) -> Any:
-        host_program._run_download({"model": "org/m", "tokenEnv": "THE_HUB"}, job, "*.part", "")
+        host_program._run_download({"model": "org/m", "tokenEnv": "THE_HUB"}, job, "*.part")
 
     job: Any = SimpleNamespace(host=HOST)
     fields, line = _through(ask, tmp_path)

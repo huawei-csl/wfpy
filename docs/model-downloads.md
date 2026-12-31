@@ -232,8 +232,13 @@ are what the engine says:
 - `bytesKept` of a stopped pull's `end` is read from the disk, by `keep`.
 - `bytes` of a pull's `end` is what the engine says it fetched, null where it says
   nothing or fetched nothing.
-- The message of a download that failed ends with a line for the unfinished files
-  that wfpy did not remove, with their paths. It is the `detail` of a run's record.
+- The unfinished files that a download left, and that wfpy did not remove, are said
+  by `left`, the paths of the first three, and `leftCount`, how many there are.
+  Both are there only where it left some, in the event `downloaded` and in the
+  `end` of a pull that is `done`. The message of a download that failed, or that
+  was stopped for `download_stall_s`, ends with a line for them, which is the
+  `detail` of a run's record. At a Ctrl-C the line is on stderr alone: `wfpy: The
+  download left an unfinished file that wfpy did not remove: <path>`.
 
 A LoRA of such an engine is pulled with the model it is for: `wfpy models pull
 --lora ink --model oil`, the `pull` that `models needed` gives. Without `--model`
@@ -803,37 +808,29 @@ checked too.
 
 ### The note of a model found whole
 
-The library decides whether a model is in the cache, whole, and its process
-takes seconds to start (PyTorch and diffusers imported). Where its look (a
-check, a pull's end, a load) finds a model or a LoRA whole, after the checks
-a pull makes, its process notes that verdict in the model's folder of the
-cache, beside a download's notes and written as they are (beside and
-renamed): `wfpy-ready.<hex>.json`, one for each ask (the revision and
-variant asked, a LoRA's file), with the commit it resolved to, the cache the
-library read, the snapshot's files with their sizes and blobs, and for a
-model the tasks its class runs (`tasks`, as `--task` names them). The next
-check holds the note to the disk with the standard library alone: the ref
-still names that commit (a commit asked is that commit), and every file is
-there at its size and points to its blob. Where it holds, the model is ready,
-and no host is started for it; where it does not (no note, another revision
-or variant, a file gone or of another size, a ref moved, a note that does not
-read as one), the library looks as before, in the model's own process, and
-its look writes the note again or removes it. A note says no more than the
-library's look: neither reads a file's bytes.
+A model's engine says whether it is here, whole, and what it could not do for the
+run's agents: the engine's `look`, asked of a host, in the model's own process.
+For a model of the hub that is diffusers' own look into its cache, and importing
+the library takes seconds. So where a look finds a model or a LoRA whole, wfpy
+keeps a note of it in its own cache folder (`~/.cache/wfpy/ready`, or under
+`XDG_CACHE_HOME`): what was asked, each file the answer rests on with its size,
+its times and its inode, and which asks were answered with no refusal. For a
+model of the hub the files are those of the snapshot, and the one that says which
+commit a revision is.
 
-wfpy reads the note before it starts a host, in the cache the host's
-environment names (the hub's own rule: `HF_HUB_CACHE`, `HF_HOME`,
-`XDG_CACHE_HOME`; the note records the cache the library read, and is read
-only where it is that one). A host whose interpreter is a wrapper that sets
-another cache is not seen through: there the firing says what is missing,
-as before this check. The host itself answers a model that has no folder in
-its cache at all without a worker or a library (not cached by any reading),
-after it has found its engine's packages. So a run whose models are all
-noted starts no host for its check (its host starts at its first firing), a
-refusal of a model never fetched costs a host's start and no import, and
-only what the note cannot say pays the library's import, once, in the
-process the model's load then uses. A cache this process cannot write keeps
-no note, and each check is the library's.
+The next check holds the note to the disk with the standard library alone. Where
+every file is as it was, the model is ready and no host is started for it. Where
+one changed, is gone, or the question is another one (another revision or
+variant, another engine, another Python of the host, another cache), the engine
+is asked again. A model found not to be here loses its notes, whoever finds it.
+A note says no more than the look did: neither reads a file's bytes.
+
+So a run whose models are all noted starts no host for its check (its host starts
+at its first firing). A model never fetched costs a host's start and no import of
+the library. A `pull` notes what it found for `list --check`; the first run after
+it, which says what its agents make of the model, asks the engine once. Where the
+note cannot be written, each check asks. docs/proposals/engines.md ("The note")
+has the rest.
 
 The host the check started is the run's: its count of runs is the run's
 (`REGISTRY.run_started`, taken over by the run's body), and the model's

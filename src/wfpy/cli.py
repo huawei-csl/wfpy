@@ -1294,8 +1294,7 @@ def _models_list(args: argparse.Namespace) -> None:
             for row in tables["models"]:
                 looking.at("model", str(row["name"]))
                 row.update(_model_check(row, args.workspace, looking))
-                # The host's facts become the refusals' plain words.
-                shown = shown_row(row, by_agent=False)
+                shown = shown_row(row)
                 row.clear()
                 row.update(shown)
             for row in tables["loras"]:
@@ -1427,15 +1426,10 @@ def _models_needed(args: argparse.Namespace) -> None:
     needed.file = str(Path(args.file).resolve())
     if args.sizes:
         # The hub is asked as a run that may download the model asks it
-        # (what its load refuses, `hubLook`), and more: every model's.
+        # (what its load refuses), and what each would fetch. Without
+        # --sizes it is not asked, and such a model is said `refusedUnread`.
         _models_needed._look_on_the_hub(needed, every=True)
-    else:
-        # The hub is not asked: a model not here that a run may
-        # download is said `refusedUnread`, since the run reads the hub
-        # for it before the download.
-        _models_needed._look_on_the_hub(needed, asked=False)
-    # A folder on the disk, and a model whose note of the library's
-    # verdict holds, are said without a host.
+    # What wfpy's note of a look says is said without a host.
     # What it looks for is said on a terminal, as a run's check says it,
     # on stderr alone: stdout is the answer.
     keep_the_streams()
@@ -1510,7 +1504,7 @@ def _needed_said(needed: Any) -> None:
         row = entry.row
         revision = f" at {str(row['revision'])[:7]}" if row.get("revision") else ""
         agents = ", ".join(row["agents"])
-        local = entry.request is None and entry.look is None
+        local = entry.look is None
         said = (_FOUND_SAID if local and row["kind"] == "lora" else _CHECK_SAID).get(
             str(row.get("state")), str(row.get("state"))
         )
@@ -1643,6 +1637,8 @@ class _PullJson:
             # and any after the last of them.
             again = self.downloaded.get("restarted") or []
             fields["restarted"] = [*(self.checked or []), *again]
+            left = ("left", "leftCount")
+            fields.update({key: self.downloaded[key] for key in left if key in self.downloaded})
         self.line("end", outcome="done", **fields)
 
     def stopped(self, kept: tuple[int, int] | None = None) -> None:
@@ -2073,39 +2069,27 @@ def _pull_stopped_said(kept: tuple[int, int] | None, *, by_its_engine: bool) -> 
 
 
 def _kept_on_disk(where: dict[str, Any]) -> tuple[int, int] | None:
-    """The bytes wfpy's partial files of a stopped download hold, and their
-    count, read from its note in the cache once the download has ended (a
-    stop waits for its end), or, of files an engine lists, from their store
-    (``look``), or, of an engine that downloads itself, by the names it gave
-    (``keeps``); None where no download began or no note says."""
-    from wfpy._models_needed import driver_here
-
-    if where.get("engine"):
-        found = [_kept_in(folder, pattern) for folder, pattern in sorted(where.get("keeps") or ())]
-        return (sum(size for size, _ in found), sum(n for _, n in found)) if found else None
-    if not where.get("cache") or not where.get("model"):
-        return None
+    """The bytes the partial files of a stopped download hold, and their
+    count, read from the disk once the download has ended (a stop waits for
+    its end): of files an engine lists from their store (``look``), of every
+    other by the names its engine gave (``keeps``); None where it gave none."""
     if where.get("look") is not None:
         found = where["look"]()
         return int(found["bytesKept"]), int(found["partialsKept"])
-    cache = str(where["cache"])
-    asked = {key: where.get(key) for key in ("model", "kind", "weightName")}
-    driver = driver_here()
-    notes = driver and driver._pull_notes(cache, asked, any_revision=True)
-    if not driver or not notes:
-        return None
-    sizes = [driver._size_of(p["path"]) for p in driver._notes_partials(cache, notes)]
-    return sum(sizes), sum(1 for n in sizes if n)
+    kept = [_kept_in(folder, pattern) for folder, pattern in sorted(where.get("keeps") or ())]
+    return (sum(size for size, _ in kept), sum(n for _, n in kept)) if kept else None
 
 
 def _kept_in(folder: str, pattern: str) -> tuple[int, int]:
     """The bytes and the count of the files of ``pattern`` (``*.`` and an
-    ending) in ``folder`` and below it, no link followed."""
+    ending) in ``folder`` and below it, or of the one ``pattern`` names in
+    it, no link followed."""
     size = count = 0
-    for root, _, names in os.walk(folder):
+    one = "*" not in pattern
+    for root, _, names in [(folder, [], [pattern])] if one else os.walk(folder):
         for name in names:
             path = os.path.join(root, name)
-            if name.endswith(pattern[1:]) and not os.path.islink(path):
+            if (one or name.endswith(pattern[1:])) and not os.path.islink(path):
                 try:
                     size, count = size + os.path.getsize(path), count + 1
                 except OSError:
@@ -2234,14 +2218,12 @@ def _looked_for(name: str, workspace: str) -> dict[str, Any]:
 
 
 def _model_check(row: dict[str, Any], workspace: str, looking: Any) -> dict[str, Any]:
-    """Whether a model of `wfpy models list --check` would load: its host
-    looks into its cache and runs the check a load runs on what it finds
-    (safetensors only, no code of the model's own). ``state`` is a key of
+    """Whether a model of `wfpy models list --check` would load, as its engine's
+    look says it, a table being no agent. ``state`` is a key of
     ``_CHECK_SAID``; ``ready`` whether a run would load it. ``looking`` says
     which model it is at, but for a check that says its own lines."""
     from wfpy import connectors
-    from wfpy._generation_runtime import pull_model
-    from wfpy._models_needed import asked
+
 
     def said(state: str, reason: str, cached: bool | None = None) -> dict[str, Any]:
         return {"state": state, "ready": state == "ready", "cached": cached, "reason": reason}
@@ -2261,46 +2243,14 @@ def _model_check(row: dict[str, Any], workspace: str, looking: Any) -> dict[str,
     from wfpy._generation_runtime import nothing_to_pull, on_disk
 
     table = connectors.load_models(workspace).get(str(row["name"]))
-    if table is not None and looks(table):
-        return _looked_for(table.name, workspace)
-    if table is not None and table.runs_on is not None:
-        host = connectors.load_hosts(workspace).get(str(row["host"]))
-        found = on_disk(table, host or connectors.HostTable(name=str(row["host"])))
-        if found is not None and found.pop("placed", 0):
-            looking.entry(None)
-            found.update(_placed_checked(table, workspace))
-        return found or said("ready", str(nothing_to_pull(table)), True)
-    from wfpy._models_needed import driver_here
-
-    # The states of a host's answer (`_models_needed.asked`), as `wfpy
-    # models needed` says them too; and what the load would refuse before
-    # any weight is read, said, a table being no agent: its dtype by part,
-    # and a reference, asked only of a class whose image-to-video form is
-    # made of it (`formsWhereNamed`), so that every other model is answered
-    # from its note, with no process of its own.
-    asks = {"forms": ["image-to-video"], "formsWhereNamed": True, "name": row["name"],
-            **({"dtypeParts": row["dtypeParts"]} if row.get("dtypeParts") else {})}  # fmt: skip
-    folder = Path(str(row["model"]))
-    if folder.is_absolute():
-        if not folder.is_dir():
-            return said("not-cached", "a folder that does not exist", False)
-        found = said("ready", "a folder, loaded where it is", True)
-        driver = driver_here()
-        refused = driver and driver.folder_refusals(str(folder), asks, str(row["name"]))
-        if refused is None:
-            # A class of it calls a package unguarded: its host's
-            # interpreter says whether it has it.
-            checked = asked(
-                lambda: pull_model(row["name"], workspace=workspace, download=False, asks=asks)
-            )
-            if checked.get("state") == "ready":
-                checked["reason"] = found["reason"]
-            return checked
-        if refused:
-            found["refusedAtLoad"] = dict(refused)
-            found["refusedAtLoadParts"] = dict(refused.parts)
-        return found
-    return asked(lambda: pull_model(row["name"], workspace=workspace, download=False, asks=asks))
+    if table is None or looks(table):
+        return _looked_for(str(row["name"]), workspace)
+    host = connectors.load_hosts(workspace).get(str(row["host"]))
+    found = on_disk(table, host or connectors.HostTable(name=str(row["host"])))
+    if found is not None and found.pop("placed", 0):
+        looking.entry(None)
+        found.update(_placed_checked(table, workspace))
+    return found or said("ready", str(nothing_to_pull(table)), True)
 
 
 def _unfinished_said(row: dict[str, Any]) -> str:
