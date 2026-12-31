@@ -1341,6 +1341,8 @@ def test_a_token_goes_to_an_engine_only_where_the_person_gave_it(
         lead = f"The {what} was not downloaded, to keep your token safe. "
         status, said = _wfpy(capsys, *pull)
         assert status == 1 and said.startswith(f"Error: t{lead[1:]}") and refused in said, said
+        # Of an empty line alone: another one is not the person's to keep.
+        assert ("To keep your own" in said) is ("takes the person's" in word)
         [row] = [r for r in _needed(capsys, "--sizes")[1]["needed"] if r["name"] in what]
         assert (row["pull"], row["mayDownload"]["allowed"]) == (None, False)
         assert row["fix"][0].startswith(lead) and refused in row["fix"][0]
