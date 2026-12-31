@@ -999,6 +999,102 @@ def test_the_type_of_an_inherited_port_is_read_where_it_is_written(tmp_path: Pat
     assert "it gives Text, and t.In takes int" in str(_refused(path))
 
 
+def test_two_types_of_one_name_are_told_apart(tmp_path: Path) -> None:
+    """Of two modules: a class, and a type that is said by its name, which only
+    a run reads. The workflow's own file is one of them."""
+    (tmp_path / "shelf.py").write_text(
+        "from typing import Dict\n\nfrom wfpy import Port\n\n\nclass Row: ...\n\n\n"
+        "Json = Dict[str, 'Json']\n\n\nclass Base:\n    class Ports:\n"
+        '        Out = Port["Json"](direction="out")\n',
+        encoding="utf-8",
+    )
+    path = tmp_path / "flow.py"
+
+    def said(gives: str, takes: str) -> str:
+        pre = "from typing import List\n\nimport shelf\n\nJson = List['Json']\n\n\nclass Row: ..."
+        text = _OF_A_NAME.format(pre=pre, gives=gives, takes=takes, source="s.Out")
+        if gives == "None":
+            text = text.replace(
+                'class S:\n    class Ports:\n        Out = Port[None](direction="out")\n',
+                "class S(shelf.Base):\n    class Ports(shelf.Base.Ports):\n        pass\n",
+            )
+        path.write_text(text, encoding="utf-8")
+        assert not _drawn(path).get("partial")
+        return str(_refused(path))
+
+    assert "it gives shelf.Row, and t.In takes flow.Row. See" in said("shelf.Row", "Row")
+    assert "it gives list[flow.Row], and t.In takes list[shelf.Row]. See" in said(
+        "list[Row]", "list[shelf.Row]"
+    )
+    assert "it gives shelf.Json, and t.In takes flow.Json. See" in said("None", "'Json'")
+
+
+def test_two_long_types_are_told_apart_in_every_reading(tmp_path: Path) -> None:
+    """What parts them is after the cut."""
+    path, many = tmp_path / "flow.py", ", ".join(["int"] * 40)
+    text = _OF_A_NAME.format(
+        pre="", gives=f"tuple[{many}, str]", takes=f"tuple[{many}, bytes]", source="s.Out"
+    )
+    path.write_text(text, encoding="utf-8")
+    said = str(_refused(path))
+    gives, takes = (f"...{'int, ' * 6}{end}]" for end in ("str", "bytes"))
+    assert f"it gives {gives}, and t.In takes {takes}. See line " in said
+    assert [e["message"] for e in _drawn(path)["errors"]] == [said]
+
+    path.write_text(text.replace("    connect(s.Out, t.In)\n", ""), encoding="utf-8")
+    answer = _ask(path, "connect", from_expr="s.Out", to_expr="t.In")
+    details = answer.diagnostic["details"]
+    assert (details["sourceType"], details["targetType"]) == (gives, takes)
+
+
+WRAPS = """\
+import functools
+from typing import Text
+
+
+def whole(function):
+    @functools.wraps(function)
+    def around(*args, **kwargs):
+        return function(*args, **kwargs)
+
+    return around
+
+
+def bare(function):
+    def around(*args, **kwargs):
+        return function(*args, **kwargs)
+
+    around.__name__ = function.__name__
+    return around
+"""
+
+
+@pytest.mark.parametrize("decorator", ["whole", "bare"])
+def test_the_text_of_a_decorated_workflow_is_read_where_it_is_written(
+    tmp_path: Path, decorator: str
+) -> None:
+    """`Text` is a class of `flow.py`, and `str` in the module of the decorator."""
+    (tmp_path / "wrap.py").write_text(WRAPS, encoding="utf-8")
+    path = tmp_path / "flow.py"
+
+    def written(takes: str) -> None:
+        text = _OF_A_NAME.format(
+            pre="import wrap\n\n\nclass Text: ...", gives="'Text'", takes=takes, source='"A"'
+        )
+        path.write_text(
+            text.replace("def flow():", f"@wrap.{decorator}\ndef flow():"), encoding="utf-8"
+        )
+
+    written("Text")
+    _built(path)
+    assert not _drawn(path).get("partial")
+    written("int")
+    if decorator == "bare":  # which module wrote it is not known
+        _built(path)
+    else:
+        assert "it gives Text, and t.In takes int" in str(_refused(path))
+
+
 def test_a_workflow_input_of_no_type_goes_everywhere(tmp_path: Path) -> None:
     path = tmp_path / "flow.py"
     path.write_text(

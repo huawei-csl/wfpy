@@ -473,7 +473,9 @@ def test_a_name_that_holds_a_port_runs_and_is_said_not_drawn(tmp_path: Path) -> 
         ("end_not_read", "warning", line)
     ]
     assert "partial" not in graph
-    either = _file(tmp_path, "p, q = Send(values=[0]), Send(values=[1])\nc = if_(p.Out or q.Out)")
+    either = _file(
+        tmp_path, "p, q = Send(values=[0]), Send(values=[1])\nc = if_(p.Out if NOW else q.Out)"
+    )
     assert [e["code"] for e in _sidecar(either)["errors"]] == ["end_not_read"]
 
 
@@ -933,6 +935,106 @@ def test_an_edit_gives_no_construct_a_second_source(tmp_path: Path, op: str, row
     assert file.read_bytes() == before
 
 
+@pytest.mark.parametrize(
+    ("entity", "parameter", "value", "code", "said"),
+    [
+        ("l", "iterable", "5", "not_iterable", "loop() needs a list, and it was given 5."),
+        ("l", "iterable", "s", "node_not_port", "loop() is given the node 's', not one of its"),
+        ("c", "condition", "p", "node_not_port", "if_() is given the node 'p', not one of its"),
+        (
+            "c",
+            "condition",
+            "t.In",
+            "invalid_source_direction",
+            "t.In cannot give a value: it is an input of t.",
+        ),
+    ],
+)
+def test_an_edit_of_a_construct_writes_nothing_a_run_refuses(
+    tmp_path: Path, entity: str, parameter: str, value: str, code: str, said: str
+) -> None:
+    file = _file(tmp_path, SOURCES + 't = Tag(tag="t")\nc = if_(True)\nl = loop([1])')
+    before = file.read_bytes()
+    edited = {"entity": entity, "parameterName": parameter, "newValue": value}
+    reply = _edit(file, "updateNodeParameter", workflow="flow", **edited)
+    assert (reply.status, (reply.diagnostic or {}).get("code")) == ("error", code), reply
+    assert reply.message.startswith(said)
+    assert file.read_bytes() == before
+
+
+def test_an_edit_of_a_construct_writes_the_port_a_diagram_shows(tmp_path: Path) -> None:
+    file = _file(tmp_path, SOURCES + "c = if_(True)")
+    edited = {"entity": "c", "parameterName": "condition", "newValue": "p.Sent"}
+    assert _edit(file, "updateNodeParameter", workflow="flow", **edited).status == "ok"
+    assert _body(file).endswith("c = if_(p.Out)")
+
+
+#: Two classes that write the port `Sent` each by a word of its own.
+TWO_WORDS = "\n\n".join(
+    f"""@task
+class {name}:
+    class Ports:
+        {word} = Port[str](name="Sent", direction="out")
+
+    @action(consumes={{}}, produces={{"{word}": 1}})
+    def go(self) -> str:
+        return "a"
+"""
+    for name, word in (("Va", "P"), ("Vb", "Q"))
+)
+
+
+@pytest.mark.parametrize(
+    ("entity", "parameter"), [("c", "condition"), ("l", "iterable")], ids=["an-if", "a-loop"]
+)
+@pytest.mark.parametrize(
+    "body",
+    [
+        "k = [Va()][0]\n{made}",
+        "k = Va()\nif 1:\n    k = Vb()\n{made}",
+        # The edit takes lines away above the second one.
+        "k = Va()\n{made}\nif 1:\n    k = Vb()",
+    ],
+    ids=["not-read", "two-classes", "two-classes-one-below"],
+)
+def test_an_edit_of_a_construct_says_the_lines_of_a_port_that_is_not_read(
+    tmp_path: Path, entity: str, parameter: str, body: str
+) -> None:
+    """Its lines are those of the file as the edit leaves it, and they are
+    two, so nothing is said of giving each node a line."""
+    head = f"from wfpy import Port, action, if_, loop, task, workflow\n\n\n{TWO_WORDS}\n\n"
+    made = "c = if_(\n    [\n        1,\n    ]\n)\nl = loop(\n    [\n        1,\n    ]\n)"
+    lines = "".join(f"    {line}\n" for line in body.format(made=made).split("\n"))
+    file = tmp_path / "flow.py"
+    file.write_text(f"{head}@workflow\ndef flow() -> None:\n{lines}")
+    edited = {"entity": entity, "parameterName": parameter, "newValue": "k.Sent"}
+    reply = _edit(file, "updateNodeParameter", workflow="flow", **edited)
+    assert reply.status == "ok", reply.message
+    after = file.read_text().splitlines()
+    at = [number for number, line in enumerate(after, 1) if line.strip().startswith("k = ")]
+    [said] = [w for w in reply.diagnostic["warnings"] if w["code"] == "port_not_read"]
+    assert said["line"] == at[0]
+    if len(at) == 1:
+        assert said["message"].startswith(
+            f"Changed, but wfpy cannot read how 'k' is made (line {at[0]}). The line says 'k.Sent'."
+        )
+    else:
+        assert said["message"] == (
+            f"Changed, but 'Sent' is 'k.P' for Va (line {at[0]}) and 'k.Q' for Vb (line {at[1]}), "
+            "and the line says 'k.Sent'. Put one connection below each of those lines instead, "
+            "with its own word."
+        )
+
+
+@pytest.mark.parametrize("call", ["if_(t.In)", "loop(t.In)"])
+def test_an_input_port_given_to_a_construct_is_refused(tmp_path: Path, call: str) -> None:
+    """The connection goes through `WorkflowGraph.connect`, as that of
+    `connect(t.In, c.cond)`."""
+    file = _file(tmp_path, SOURCES + f't = Tag(tag="t")\nc = {call}')
+    with pytest.raises(ConnectionRefused, match="t.In"):
+        _ran(file, tmp_path)
+
+
 def test_a_body_that_sends_to_the_loop_s_out_is_no_second_source(tmp_path: Path) -> None:
     body = 'l = loop([1, 2])\nwith l:\n    k = Tag(tag="k")\n    connect(l.item, k.In)\n'
     file = _file(tmp_path, body + '    connect(k.Out, l.out)\nconnect(l.out, "Seen")')
@@ -975,10 +1077,16 @@ def test_a_value_written_beside_a_connection_is_refused(
         workflow="flow",
         entity="c",
         parameterName=parameter,
-        newValue="False",
+        newValue="False" if parameter == "condition" else "[]",
     )
     if refused:
         assert (reply.status, (reply.diagnostic or {})["code"]) == ("error", "two_sources")
+        # The file has no condition: what is said is what `c` reads.
+        producer, line = made.rpartition("(")[2].partition(",")[0], len(before.splitlines())
+        assert reply.message == (
+            f"c already reads {producer}. See line {line} of wf.py. It can have one or the other: "
+            "take that connection out to write a value."
+        )
         assert file.read_text() == before
         return
     # The value takes the place of the port, which is one argument still.
@@ -1175,7 +1283,7 @@ def test_a_run_stopped_by_no_list_says_how_it_is_run_again(tmp_path: Path, worke
         'connect(q.Out, "Seen")\nl = loop(s.Out)'
     ) + BODY
     file = _file(tmp_path, body)
-    with pytest.raises(TypeError, match="s.Sent sent 5 to the loop l"):
+    with pytest.raises(TypeError, match="s.Out sent 5 to the loop l"):
         run(_wf(file), out_dir=str(tmp_path / "out-wf"), max_workers=workers)
     folder = _run_folder(tmp_path)
     error = json.loads((folder / "run.wf-run.json").read_text())["error"]
@@ -1183,7 +1291,7 @@ def test_a_run_stopped_by_no_list_says_how_it_is_run_again(tmp_path: Path, worke
     with pytest.raises(ValueError) as refused:
         run(_wf(file), out_dir=str(tmp_path / "again"), resume_from=str(folder))
     assert (
-        "cannot be resumed: what s.Sent sent to the loop l is no list, and it is still on the "
+        "cannot be resumed: what s.Out sent to the loop l is no list, and it is still on the "
         "loop's queue, so the run would stop there again. Change what sends it, then run the "
         "workflow again from its start, or at a step before it was sent"
     ) in str(refused.value)
@@ -1195,7 +1303,7 @@ def test_a_run_stopped_by_no_list_says_how_it_is_run_again(tmp_path: Path, worke
     line = _stopped_line(
         RunStopped(folder, resume_by="none"), SimpleNamespace(file=str(file), workflow="flow")
     )
-    assert "it cannot be continued (what s.Sent sent to the loop l is no list" in line
+    assert "it cannot be continued (what s.Out sent to the loop l is no list" in line
     assert line.endswith(f"--at-step={at}")
     file.write_text(file.read_text().replace("[[1], 5]", "[[1], [2]]"))
     again = run(_wf(file), out_dir=str(tmp_path / "at"), resume_from=str(folder), at_step=at)
@@ -1220,7 +1328,7 @@ def test_a_run_of_the_earlier_reading_is_told_so(tmp_path: Path, at_step: int | 
     )
     definition = _wf(before)._wfpy_workflow
     earlier = graph_fingerprint(build_plan(_build_workflow_graph(definition), definition))
-    with pytest.raises(TypeError, match="s.Sent sent 5 to the loop l"):
+    with pytest.raises(TypeError, match="s.Out sent 5 to the loop l"):
         _ran(file, tmp_path)
     folder = _run_folder(tmp_path)
     checkpoint = folder / "run.wf-checkpoint.json"

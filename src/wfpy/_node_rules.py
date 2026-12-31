@@ -61,7 +61,7 @@ from wfpy._action_keys import (
     rows_of,
     shortened,
 )
-from wfpy._connection_rules import _is_text, see
+from wfpy._connection_rules import _is_text, name_written, see
 from wfpy.types import Resource, port_side
 
 #: The code of a rule in a drawing's diagnostics; a key that names no port has
@@ -1063,7 +1063,11 @@ def _form_now(port: Any) -> _port_types.Form:
 def not_taken(node: str, port: str, form: _port_types.Form, value: Any) -> str:
     """A value that is not of its port's type: the port, what it takes, and
     what it was given."""
-    return f"{node}.{port} takes {_type(form)}, and was given {shown(value)}"
+    takes, given = _type(form), shown(value)
+    if given == _a(takes):  # another class of that name
+        takes, other = map(shortened, _port_types.said_apart(form, _port_types.read(type(value))))
+        given = other if other.startswith("another ") else _a(other)
+    return f"{node}.{port} takes {takes}, and was given {given}"
 
 
 def reply_refused(
@@ -1198,14 +1202,10 @@ def _static_ports_no_reply_fills(
     return said
 
 
-#: The modules whose names `_port_types.known_type` knows.
-_TYPES_FROM = ("builtins", "collections", "pathlib", "typing", "typing_extensions", "wfpy")
-
-
 def type_names(index: Any, file: str | Path) -> Callable[[str], Any]:
     """What a name of a type written in module ``file`` of the project stands
-    for (`_port_types.read`'s ``names``): Python's own and wfpy's types under
-    the names the module gives them, and for a class of the project that has
+    for (`_port_types.read`'s ``names``), as the types of a connection are read
+    (`_connection_rules.name_written`), and for a class of the project that has
     no base, which is nothing but itself, a stand-in of its name. A name that
     a module binds twice, and a class that a decorator may make something else
     of, are not known."""
@@ -1225,18 +1225,11 @@ def type_names(index: Any, file: str | Path) -> Callable[[str], Any]:
         )
 
     def named(name: str) -> Any:
-        head = name.partition(".")[0]
-        if times_bound(Path(file), head) > 1:
+        if times_bound(Path(file), name.partition(".")[0]) > 1:
             raise LookupError(name)
         bound = index.binding(Path(file), name) if name.isidentifier() else None
-        if isinstance(bound, External):
-            if bound.module.partition(".")[0] not in _TYPES_FROM:
-                raise LookupError(name)  # a name of a package's own
-            return _port_types.known_type(bound.name)
         if not isinstance(bound, Definition):
-            if bound is None and name.isidentifier() and times_bound(Path(file), name):
-                raise LookupError(name)
-            return _port_types.known_type(name)
+            return name_written(index, file, name)
         klass = index.definition_node(bound)
         if (
             not isinstance(klass, ast.ClassDef)

@@ -1058,6 +1058,30 @@ def test_a_broken_node_and_a_construct_of_two_sources_are_each_drawn(tmp_path: P
     assert done.stderr.startswith(f"Error: {both}")
 
 
+def test_a_broken_node_and_a_port_used_as_a_value_are_each_drawn(tmp_path: Path) -> None:
+    """A run raises the first of the two. Every drawing says both, each once,
+    on the node and on the construct (`_port_value.PortIsNoValue`)."""
+    body = _task('    @action(consumes={"Inn": 1}, produces={"Out": 1})\n' + GO.split("\n", 1)[1])
+    rest = '    c = if_(n.Out == "PASS")\n'
+    path = _file(tmp_path, "from wfpy import if_\n\n\n" + body, FLOW + rest)
+    broken = f'N.go consumes "Inn", which is no port of N. See line {_line_of(path, "@action(")} '
+    asked = "n.Out is a port, not the value it sends. "
+    asked += f"See line {_line_of(path, 'if_(n')} of flow.py."
+    assert str(_refused(path)).startswith(broken)
+
+    done = _wfpy("plan", str(path), "--format", "graph", "--best-effort", cwd=tmp_path)
+    assert done.returncode == 0, done.stderr
+    document = json.loads(done.stdout)
+    run_graph = dict(document["graph"], errors=document["errors"])
+    for graph, notes in [(run_graph, "meta"), *_drawings(path)]:
+        said = [e["message"] for e in graph["errors"] if "not imported" not in e["message"]]
+        assert len(said) == 2 and sum(m.startswith(broken) for m in said) == 1, said
+        assert sum(message.startswith(asked) for message in said) == 1
+        by_name = {n.get("label") or n["id"]: n[notes] for n in graph["nodes"] if n.get(notes)}
+        assert by_name["n"]["errorMessage"].startswith(broken)
+        assert by_name["c"]["errorMessage"].startswith(asked)
+
+
 # --- a firing -------------------------------------------------------------------
 
 NO_VALUE = (
@@ -1245,6 +1269,84 @@ def test_a_name_in_a_type_written_as_text_is_the_modules(
     assert str(_refused(path, "y")).startswith(f"n.Out takes {name}")
 
 
+AS_A_CONNECTION_READS_IT = """
+import typing
+import typing as t
+from pathlib import Path as Place
+from typing import Any as Twice
+
+from wfpy import File as Doc
+
+Word = str
+Twice = int
+
+
+class Same:
+    pass
+
+
+class Same:
+    pass
+
+
+def make():
+    Word = bytes
+
+    @task
+    class Inside:
+        class Ports:
+            A = Port["Word"](direction="out")
+            B = Port[Word](direction="out")
+            C = Port["str"](direction="out")
+
+    return Inside
+
+
+class Far:
+    class Ports:
+        Theirs = Port["Text"](direction="out")
+
+
+@task
+class N(Far):
+    class Ports(Far.Ports):
+        A = Port["Text"](direction="out")
+        B = Port["list[Text]"](direction="out")
+        C = Port[list["Text"]](direction="out")
+        D = Port["Word"](direction="out")
+        E = Port[Word](direction="out")
+        F = Port["Twice"](direction="out")
+        G = Port[Twice](direction="out")
+        H = Port["Same"](direction="out")
+        I = Port[Same](direction="out")
+        J = Port["Doc"](direction="out")
+        K = Port[Place](direction="out")
+        L = Port[t.Optional[int]](direction="out")
+        M = Port["Nowhere | None"](direction="out")
+        O = Port[None](direction="out")
+
+
+INSIDE = make()
+"""
+
+
+def test_a_firing_reads_a_type_as_a_connection_does(tmp_path: Path) -> None:
+    """A text, an alias, a name bound twice, a class made in a function."""
+    from wfpy.graph import _ports_of
+
+    path = _file(tmp_path, AS_A_CONNECTION_READS_IT + OF_ITS_OWN, "")
+    module, read = _load_module(str(path)), {}
+    for cls in (module.N, module.INSIDE):
+        for port in _ports_of(cls._wfpy_meta):
+            form = _node_rules.form_of(cls._wfpy_meta.ports[port.attr])
+            assert (form.written, form.cls) == (port.type.written, port.type.cls), port.attr
+            read[f"{cls.__name__}.{port.attr}"] = f"{form.kind} {form.text}"
+    assert len(read) == 18 and read["N.Theirs"] == read["N.A"] == "class Text"
+    assert (read["N.F"], read["N.G"]) == ("class int", "class int")
+    assert read["N.M"] == "union Nowhere | None"
+    assert (read["Inside.A"], read["Inside.B"]) == ("unread Word", "class bytes")
+
+
 def test_a_class_named_in_a_text_is_no_none_and_no_reply(tmp_path: Path) -> None:
     """Known where the class is made, if the module has the name by then, and
     else as the node joins the workflow."""
@@ -1272,7 +1374,9 @@ def test_a_name_in_an_inherited_ports_type_is_of_the_module_that_writes_it(
     path = _file(tmp_path, "import kinds_of_text\n\n\n" + _task(body, ports) + OF_ITS_OWN)
     (made,) = _ran(path)["Out"]
     assert type(made).__module__ == "kinds_of_text"
-    assert str(_refused(path, "y")).startswith("n.Out takes Text, and was given")
+    # Two classes of one name are said apart, as a refused connection says them.
+    said = "n.Out takes kinds_of_text.Text, and was given a flow.Text."
+    assert str(_refused(path, "y")).startswith(said)
 
 
 def test_the_record_and_the_event_keep_the_whole_place(

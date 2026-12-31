@@ -751,6 +751,18 @@ def test_a_construct_of_a_port_that_is_not_read_is_said(file: Path, op: str) -> 
     assert "(x.X)\n" in after
 
 
+def test_a_condition_changed_to_a_port_is_written_as_a_new_one(file: Path) -> None:
+    text = HEAD.replace("import copy\n", "import copy\n\nimport wfpy\n")
+    for made, port, said in ((READ["if"], "x.A", 0), (NOT_READ["helper-of-two"][0], "x.X", 1)):
+        file.write_text(text + made + "    c = wfpy.if_(True)\n", encoding="utf-8")
+        args = {"entity": "c", "parameterName": "condition", "newValue": "x.X"}
+        reply = _ask(file, "updateNodeParameter", **args)
+        assert reply.status == "ok", reply.message
+        assert file.read_text(encoding="utf-8").endswith(f"    c = wfpy.if_({port})\n")
+        assert len(_said(reply)) == said
+        assert all(text.startswith("Changed, but wfpy cannot read ") for text in _said(reply))
+
+
 #: The head of a file that imports none of the names an edit adds, and the
 #: lines that make `x`, by what they are.
 HEADS = {

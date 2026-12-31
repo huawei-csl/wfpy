@@ -505,7 +505,8 @@ def told_to_the_person(exc: BaseException) -> str | None:
       cannot use (``graph.ControlRefused``), and one with a value and a
       connection (``graph.TwoSources``);
     - a node, or its class, that does what the model forbids
-      (``_node_rules.NodeRuleBroken``), which says its place in the source.
+      (``_node_rules.NodeRuleBroken``), which says its place in the source;
+    - a port a workflow's body used as a value (``_port_value.PortIsNoValue``);
     - a connection that a rule of the model forbids, refused as the workflow
       is built, before anything is made (``graph.ConnectionRefused``).
     """
@@ -519,6 +520,7 @@ def told_to_the_person(exc: BaseException) -> str | None:
         ModelHostTimeout,
     )
     from wfpy._node_rules import NodeRuleBroken
+    from wfpy._port_value import PortIsNoValue
     from wfpy._tokens import TokenNotCopied
     from wfpy.connectors import SettingRefused
     from wfpy.graph import ConnectionRefused, ControlRefused, TwoSources
@@ -541,6 +543,7 @@ def told_to_the_person(exc: BaseException) -> str | None:
         TokenNotCopied,
         ControlRefused,
         TwoSources,
+        PortIsNoValue,
         ConnectionRefused,
     )
     return str(exc) if isinstance(exc, told) else None

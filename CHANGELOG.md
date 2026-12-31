@@ -1271,6 +1271,25 @@ and Claude Code a turn as well.
   drawings show the error (code `two_sources`), and the sidecar's `connect`,
   `checkConnection` and `updateNodeParameter` refuse to write it. `if_()` and
   `if_(None)` have nothing written, and take a connection as before.
+- **A port used as a value in a workflow's body is refused before the run**:
+  `p.Out is a port, not the value it sends. See line 12 of flow.py.`, with what
+  to write. `if_(p.Out == "PASS")` compared the port, so it was false for every
+  value `p` sent, and `not p.Out`, `p.Out and q.Out` and `if p.Out:` were
+  constants too, without a word. A port in `==`, `!=`, `<`, `<=`, `>`, `>=` or
+  `in`, one that is tested (`not`, `and`, `or`, `bool()`, `if`, `while`,
+  `assert`) and one that is computed with are errors. The drawings show the same
+  words (code `port_not_a_value`), and no edit of the sidecar writes such an
+  expression. A helper that may be given no port asks `if port is not None:`,
+  not `if port:` or `if port != None:`, and one that asks whether two ports are
+  the same compares their texts, `str(a) == str(b)`, which now differ for an
+  input and an output of one name too. Outside a body, as in a test, a port
+  compares as before.
+- `p.Out is True` runs, since Python asks an object nothing for `is`, and is
+  false for every value: the drawings warn of it (code `port_never_the_same`),
+  and of `is` between two ports.
+- The sidecar's `updateNodeParameter` of an `if_`'s condition or a `loop`'s list
+  refuses what `createIf` and `createLoop` refuse (`loop(5)`, a node for its
+  port, an input port).
 - `if_()` and `loop()` need no argument. One that nothing is connected to does
   nothing, and the run and the drawings warn of it. It was a `TypeError`.
 - A node given to `if_()` or `loop()` in place of one of its ports is refused
@@ -1418,6 +1437,27 @@ and Claude Code a turn as well.
     first dot (`ext="json"`) do not count, and `.yml` is not `.yaml`.
   - Once (`duplicate_connection`): the same `connect()` written twice was one
     connection with a warning, and is an error at the second.
+- A diagram says a `connect()` that is not given a source and a target
+  (`connect(a.Out, to=b.In)`), in the words of the run that refuses it: an error
+  at its line and on the nodes it names, code `wrong_arguments`. It drew that one
+  as a connection, and said nothing of one with too few ends or too many. A
+  `connect` by another name (`wfpy.connect`, `from wfpy import connect as link`)
+  is held to the same where the file shows that it is wfpy's. The diagram of a
+  file that does not import no longer calls a node given for its port a
+  `SyntaxError`.
+- A diagram draws a connection by whatever name the file has for wfpy's
+  `connect`: `wfpy.connect(a.Out, b.In)`, `from wfpy import connect as link`, an
+  import in the workflow's body, and wherever a line makes it: `c =
+  connect(...)`, `return connect(...)`, two in a tuple, a comprehension over a
+  list that is written out. The sidecar left each out without a word, though a
+  run makes it. These are held to the same rules, and an editor deletes them and
+  refuses to write them twice as it does a plain one. Where only a run can say
+  whether a line connects (`many and connect(...)`, a helper of another file),
+  the diagram says that it may lack a connection, code `block_not_read`.
+- The sidecar draws the connections of a helper that is given nodes (`wire(a,
+  b)` of `def wire(x, y): connect(x.Out, y.In)`) between those nodes. It drew them
+  on nodes named `x` and `y`, or on the wrong ones where the workflow has nodes of
+  these names.
 - The sidecar's drawing of a large workflow is much faster: it read the workflow
   again for each connection. A chain of 50 nodes took 10.7 s of processor time
   and takes 0.5 s.

@@ -189,6 +189,22 @@ class ProjectIndex:
         self._trees.pop(path, None)
         self.errors.pop(path, None)
 
+    def drawn_with(self, path: str | Path, text: str) -> "ProjectIndex":
+        """An index for a reader that only draws, with ``path`` read as
+        ``text``: a file this one has read is not read again, and a repaired
+        copy the reader makes stays its own."""
+        drawn = ProjectIndex.__new__(ProjectIndex)
+        drawn.__dict__.update(self.__dict__)
+        drawn._texts = dict(self._texts)
+        # One that does not parse is asked again, for its repaired copy.
+        drawn._trees = {file: tree for file, tree in self._trees.items() if tree is not None}
+        drawn.errors = dict(self.errors)
+        drawn._names_bound = dict(self._names_bound)
+        drawn.faults = dict(self.faults)
+        drawn.repair_unparsed = True
+        drawn.use_text(path, text)
+        return drawn
+
     def tree(self, path: Path) -> ast.Module | None:
         path = path.resolve()
         if path not in self._trees:

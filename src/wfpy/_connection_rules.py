@@ -26,7 +26,16 @@ import dataclasses
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Iterable, Mapping
 
-from wfpy._port_types import RESOURCE, UNREAD, Form, feeds, known_type, known_unbound, read
+from wfpy._port_types import (
+    RESOURCE,
+    UNREAD,
+    Form,
+    feeds,
+    known_type,
+    known_unbound,
+    read,
+    said_apart,
+)
 from wfpy.types import port_side
 
 if TYPE_CHECKING:
@@ -152,9 +161,10 @@ def refusal(
         change = "Give the two ports one type, or put a node between them that converts the value."
         if source.type.cls is str and target.type.kind == RESOURCE:
             change = f"If it is the path of a file, declare {source.text} as a File too."
+        gives, takes = said_apart(source.type, target.type)
         return TYPE_MISMATCH, (
-            f"{source.text} cannot go into {target.text}: it gives {source.type.text}, "
-            f"and {target.text} takes {target.type.text}.{at} {change}"
+            f"{source.text} cannot go into {target.text}: it gives {gives}, "
+            f"and {target.text} takes {takes}.{at} {change}"
         )
     if source.ext and target.ext and not extension_goes(source.ext, target.ext):
         gives, takes = extension(source.ext), extension(target.ext)
@@ -220,8 +230,6 @@ def type_written(
     a name of ``hidden`` (bound by a function the text is in) are not read: a
     run knows those, and asks them itself. In such a function a type that is
     itself text (``"str"``) is read by neither (`_port_types.names_where`)."""
-    from wfpy._project_index import External
-
     if text.strip() == "None":
         return read(None)  # `Port[None]` declares no type
     bound_inside = frozenset(hidden or ())
@@ -229,19 +237,28 @@ def type_written(
         return Form(UNREAD, text)
 
     def known(written: str) -> Any:
-        head, _, rest = written.partition(".")
-        if head in bound_inside:
+        if written.partition(".")[0] in bound_inside:
             raise LookupError(written)
-        bound = index.binding(Path(file), head)
-        if bound is None:
-            if head in index.names_bound(Path(file)):
-                raise LookupError(written)
-            return known_unbound(written)
-        if not isinstance(bound, External):
-            raise LookupError(written)
-        return known_type(".".join(part for part in (bound.module, bound.name, rest) if part))
+        return name_written(index, file, written)
 
     return read(text, names=known)
+
+
+def name_written(index: ProjectIndex, file: str | Path, written: str) -> Any:
+    """What the name ``written`` in a type stands for in module ``file``, read
+    from the source: a type of Python's or of wfpy's (`_port_types.known_type`),
+    under the name the module gives it; a ``LookupError`` for any other."""
+    from wfpy._project_index import External
+
+    head, _, rest = written.partition(".")
+    bound = index.binding(Path(file), head)
+    if bound is None:
+        if head in index.names_bound(Path(file)):
+            raise LookupError(written)
+        return known_unbound(written)
+    if not isinstance(bound, External):
+        raise LookupError(written)
+    return known_type(".".join(part for part in (bound.module, bound.name, rest) if part))
 
 
 def _is_text(written: str) -> bool:

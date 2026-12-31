@@ -72,6 +72,7 @@ _NODE_CODES = (
     "type_not_read",
     "end_not_read",
     "node_not_port",
+    "wrong_arguments",
     "port_name_shared",
     "action_key",
     "node_rule",
@@ -79,6 +80,8 @@ _NODE_CODES = (
     "two_sources",
     "no_source",
     *CONNECTION_CODES,
+    "port_not_a_value",
+    "port_never_the_same",
 )
 #: Those of them that are a run's refusal, in its own words: no fault of the
 #: file's text.
@@ -89,9 +92,11 @@ _REFUSALS = frozenset(
         "node_rule",
         "node_not_port",
         "not_a_port",
+        "wrong_arguments",
         "not_iterable",
         "two_sources",
         *CONNECTION_CODES,
+        "port_not_a_value",
     }
 )
 
