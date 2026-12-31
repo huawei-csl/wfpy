@@ -966,6 +966,20 @@ def _local_name(inst: Any, frame: Any | None) -> str:
     return ""
 
 
+def _name_said(inst: Any, frame: Any | None) -> str:
+    """The name an error gives the node *inst*: the body's, and only where it
+    has none, the one of a comprehension the call is in. That is a frame of
+    its own before Python 3.12, and a generator's is one on every Python."""
+    own = _local_name(inst, frame)
+    while frame is not None and frame.f_code.co_name in _FRAMES_OF_THEIR_OWN:
+        frame = frame.f_back
+    return _local_name(inst, frame) or own
+
+
+#: The code names of what runs in a frame inside the body's.
+_FRAMES_OF_THEIR_OWN = frozenset({"<listcomp>", "<setcomp>", "<dictcomp>", "<genexpr>"})
+
+
 class _GraphOwner:
     """The graph a node belongs to (`WorkflowGraph.register_actor`): held
     weakly, with its workflow's name for a message once it is gone. Copied
@@ -1174,7 +1188,7 @@ def _endpoint_error(role: str, endpoint: Any, caller: Any | None) -> str:
     made_of = wf_def.name if wf_def is not None else type(endpoint).__name__
     if isinstance(endpoint, (_LoopContext, _IfContext)):
         made_of = "loop" if isinstance(endpoint, _LoopContext) else "if_"
-    return node_not_port_message(role, _local_name(endpoint, caller) or made_of, list(ports or ()))
+    return node_not_port_message(role, _name_said(endpoint, caller) or made_of, list(ports or ()))
 
 
 def no_port_message(role: str, kind: str, text: str) -> str:
@@ -1503,7 +1517,7 @@ def _given_a_port(graph: WorkflowGraph, call: str, given: Any, caller: Any | Non
             ports = [pd.attr_name for pd in definition.output_ports.values()]
             name = type(given).__name__
     raise ControlRefused(
-        given_node_message(call, _local_name(given, caller) or name, ports, _place_of(caller))
+        given_node_message(call, _name_said(given, caller) or name, ports, _place_of(caller))
     )
 
 

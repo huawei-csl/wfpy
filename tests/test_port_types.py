@@ -20,6 +20,7 @@ from typing import Annotated, Any, Literal, NewType, Optional, Protocol, TypedDi
 
 import pytest
 
+from wfpy._connection_rules import End, refusal
 from wfpy._port_types import (
     CLASS,
     CONTAINER,
@@ -32,7 +33,9 @@ from wfpy._port_types import (
     Form,
     feeds,
     known_type,
+    names_where,
     read,
+    said_apart,
     same_class,
     takes,
 )
@@ -278,6 +281,7 @@ def test_an_alias_is_what_it_names() -> None:
     held: dict[str, Any] = {"File": File}
     exec("type Doc = File | None\ntype Tree = list[Tree]\ntype Pair[A] = tuple[A, A]", held)
     assert _short(read(held["Doc"])) == (UNION, FILE, NONE)
+    assert (read(held["Tree"]).text, read(held["Doc"]).text) == ("Tree", "File | None")
     tree = read(held["Tree"])  # it names itself, and the reading ends
     assert (tree.kind, tree.cls, takes(tree, [1]), takes(tree, 1)) == (CONTAINER, list, True, False)
     depth = 0
@@ -285,6 +289,210 @@ def test_an_alias_is_what_it_names() -> None:
         tree, depth = tree.items[0], depth + 1
     assert tree.kind == UNREAD and depth < 20
     assert read(held["Pair"][int]).kind == UNREAD
+
+
+_JSON = Union[dict[str, "Json"], list["Json"], str, int, float, bool, None]  # noqa: F821
+_TREE = dict[str, Optional["Tree"]]  # noqa: F821
+_ODD = list["Even"]  # noqa: F821
+_EVEN = dict[str, "Odd"]  # noqa: F821
+_WORD = "list[Word] | int"
+_NAMED = {"Json": _JSON, "Tree": _TREE, "Odd": _ODD, "Even": _EVEN, "Word": _WORD}
+_NAMED |= {"own.Word": _WORD, "own.Batch": Batch}
+_SAID = "dict[str, Json] | list[Json] | str | int | float | bool | None"
+
+
+@pytest.mark.parametrize(
+    ("declared", "text"),
+    [
+        (_JSON, _SAID),
+        ("Json", "Json"),
+        (list["Json"], "list[Json]"),  # noqa: F821
+        ("bytes | Json | None", "bytes | Json | None"),
+        (_TREE, "dict[str, Tree | None]"),
+        (_ODD, "list[dict[str, Odd]]"),
+        (_EVEN, "dict[str, list[Even]]"),
+        (_WORD, "list[Word] | int"),
+        ("own.Word", "own.Word"),
+        ("own.Batch", "Batch"),
+    ],
+    ids=str,
+)
+def test_a_type_that_names_itself_is_said_by_its_name(declared: Any, text: str) -> None:
+    form = read(declared, names=lambda name: _NAMED[name] if name in _NAMED else known_type(name))
+    assert form.text == text
+
+
+def test_a_type_that_names_itself_is_read_through_its_name() -> None:
+    """It is short where it is said, and as deep as before for the rule."""
+    names = {"Json": _JSON, "str": str}.__getitem__
+    json = read(_JSON, names=names)
+    assert feeds(read(dict[str, list[int]]), json) and feeds(json, read(list[dict[str, str]]))
+    assert not feeds(json, read(list[bytes])) and not feeds(read(list[list[bytes]]), json)
+
+
+def test_a_long_type_is_cut_where_it_is_said() -> None:
+    form = read(Literal[tuple(range(200))])
+    assert len(form.text) == 120
+    assert form.text.startswith("Literal[0, 1, 2") and form.text.endswith("...")
+    assert takes(form, 199) and not takes(form, 200)
+    held = read(list[Literal[tuple(range(200))]])
+    assert len(held.text) == 120 and not takes(held.items[0], 200)
+
+
+def _module(monkeypatch: pytest.MonkeyPatch, name: str, json: str, holds: type) -> Any:
+    """A module that has a type of each kind under the names another has."""
+    module = types.ModuleType(name)
+    monkeypatch.setitem(sys.modules, name, module)
+    exec(_NAMES_OF_A_MODULE.format(json=json, holds=holds.__name__), vars(module))
+    return module
+
+
+_NAMES_OF_A_MODULE = """
+import enum
+import pathlib
+from typing import Dict, List, NewType
+from wfpy import Resource
+
+Json = {json}
+Id = NewType("Id", {holds})
+
+class One: pass
+class Place(Resource): pass
+class File: pass
+class Where(pathlib.PurePath): pass
+class Colour(enum.Enum): RED = 1
+
+class Box:
+    class Item: pass
+
+class Bag:
+    class Item: pass
+
+def made():
+    class Item: pass
+    return Item
+"""
+
+#: Two types that a text alone calls by one name, each by what gives it of the
+#: modules `one` and `two`, and what a refusal says of the two.
+ONE_NAME = {
+    "a name of the module, as text": ("Json", "Json", "one.Json", "two.Json"),
+    "in a list": ('list["Json"]', 'list["Json"]', "list[one.Json]", "list[two.Json]"),
+    "a class": ("One", "One", "one.One", "two.One"),
+    "a class, beside one they share": (
+        "dict[int, One | None]",
+        "dict[int, One | None]",
+        "dict[int, one.One | None]",
+        "dict[int, two.One | None]",
+    ),
+    "a NewType": ("Id", "Id", "one.Id", "two.Id"),
+    "a member of an enum": (
+        "typing.Literal[Colour.RED]",
+        "typing.Literal[Colour.RED]",
+        "Literal[one.Colour.RED]",
+        "Literal[two.Colour.RED]",
+    ),
+    "a class of a function": ("made()", "made()", "one.made.Item", "two.made.Item"),
+    "a class of a class": ("Box.Item", "Bag.Item", "one.Box.Item", "two.Bag.Item"),
+}
+
+
+@pytest.mark.parametrize("name", ONE_NAME)
+def test_two_types_of_one_name_are_said_with_their_modules(
+    monkeypatch: pytest.MonkeyPatch, name: str
+) -> None:
+    one = _module(monkeypatch, "one", "Dict[str, 'Json']", int)
+    two = _module(monkeypatch, "two", "List['Json']", str)
+
+    def of(module: Any, written: str) -> Form:
+        kinds = {**vars(module), "typing": typing}
+        declared = "Json" if written == "Json" else eval(written, kinds)
+        return read(declared, names=names_where(module.One))
+
+    gives, takes, one_text, two_text = ONE_NAME[name]
+    source, target = of(one, gives), of(two, takes)
+    assert source.text == target.text and not feeds(source, target)
+    assert said_apart(source, target) == (one_text, two_text)
+    assert said_apart(target, source) == (two_text, one_text)
+    said = refusal(End("a.Out", "a", type=source), End("b.In", "b", type=target))
+    assert said is not None
+    assert f"it gives {one_text}, and b.In takes {two_text}." in said[1]
+
+
+def test_only_what_tells_two_types_apart_has_its_module(monkeypatch: pytest.MonkeyPatch) -> None:
+    one = _module(monkeypatch, "one", "Dict[str, 'Json']", int)
+    two = _module(monkeypatch, "two", "List['Json']", str)
+    shared = Batch
+    said = said_apart(read(tuple[shared, one.One, one.One]), read(tuple[shared, two.One, one.One]))
+    assert said == ("tuple[Batch, one.One, One]", "tuple[Batch, two.One, One]")
+    assert said_apart(read(one.Place), read(two.Place)) == ("one.Place", "two.Place")
+    assert said_apart(read(one.Place(ext=".md")), read(two.Place(ext=".md"))) == (
+        'one.Place(ext=".md")',
+        'two.Place(ext=".md")',
+    )
+    assert said_apart(read(one.Where), read(two.Where)) == ("one.Where", "two.Where")
+    assert said_apart(read(one.File), read(File)) == ("one.File", "wfpy.File")
+    list_of_one = type("list", (), {"__module__": "one"})
+    assert said_apart(read(list_of_one), read(list)) == ("one.list", "list")
+    # Where the texts differ, no module is said, and none in a text by itself.
+    assert read(Union[one.One, two.One, None]).text == "One | None"
+    assert said_apart(read(one.One), read(two.Where)) == ("One", "Where")
+
+
+def test_two_types_that_no_name_tells_apart_are_said_as_two(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    one = _module(monkeypatch, "one", "int", int)
+    source, target = read(one.made()), read(one.made())
+    assert not feeds(source, target)
+    assert said_apart(source, target) == ("Item", "another Item")
+
+
+def test_the_module_of_a_workflow_s_file_is_said_as_its_file_is_called(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """wfpy loads it under a name of its own."""
+    flow = _module(monkeypatch, "__wfpy_user_module__", "int", int)
+    flow.__file__ = "/somewhere/flow.py"
+    two = _module(monkeypatch, "two", "int", int)
+    assert said_apart(read(flow.One), read(two.One)) == ("flow.One", "two.One")
+
+
+@pytest.mark.parametrize("parts_at", range(60, 200))
+def test_two_long_types_are_quoted_from_where_they_part(parts_at: int) -> None:
+    """The cut hides no place where they do, after so many characters."""
+    literal = Literal["x" * (parts_at - len("dict[Literal[''], "))]
+    source, target = read(dict[literal, int]), read(dict[literal, str])
+    whole = [f"dict[{read(literal).written}, {end}]" for end in ("int", "str")]
+    assert whole[0].index("int") == whole[1].index("str") == parts_at
+    said = said_apart(source, target)
+    assert said[0] != said[1] and not feeds(source, target)
+    for text, of in zip(said, whole):
+        assert len(text) <= 120
+        if len(of) <= 120:
+            assert text == of  # nothing is cut
+        elif parts_at < 117:
+            assert text == f"{of[:117]}..."
+        else:  # from a little before that place
+            assert text.startswith("...") and text.endswith(of[parts_at:])
+            assert of.endswith(text[3:]) and 5 < len(text) < 40
+
+
+def test_a_quote_from_where_two_types_part_begins_at_a_word() -> None:
+    many = (int, str, list[bytes]) * 10
+    assert said_apart(read(tuple[(*many, int)]), read(tuple[(*many, str)])) == (
+        "...int, str, list[bytes], int]",
+        "...int, str, list[bytes], str]",
+    )
+    # One text may go on where the other ends.
+    three = Union[tuple[(int,) * 40], None], Union[tuple[(int,) * 40], None, bytes]
+    said = said_apart(read(three[0]), read(three[1]))
+    assert said[0].endswith("int] | None") and said[1] == f"{said[0]} | bytes"
+    # What follows is cut in its turn.
+    for before in range(0, 40):
+        two = [read(Literal["y" * (100 + before) + one + "z" * 200]) for one in "ab"]
+        texts = said_apart(two[0], two[1])
+        assert texts[0] != texts[1] and max(map(len, texts)) == 120
 
 
 def test_the_names_of_a_text_are_the_callers_to_give() -> None:
