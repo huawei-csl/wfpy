@@ -102,13 +102,13 @@ The firings are counted from 0. The next one of the same agent, its model kept:
 {"instance": "sound", "type": "agent.generation.started", "at": 1798531270.03, "waitMs": 0}
 ```
 
-A download in the middle of a load:
+A model that is downloaded first, whatever its engine:
 
 ```json
-{"instance": "sound", "type": "agent.generation.loading", "at": 1798531206.02, "name": "foley", "seconds": 0.0}
+{"instance": "sound", "type": "agent.generation.starting", "at": 1798531206.02, "what": "model", "name": "foley"}
 {"instance": "sound", "type": "agent.generation.downloading", "at": 1798531207.10, "percent": 43.1, "bytesDone": 1048576, "bytesTotal": 2432696}
 {"instance": "sound", "type": "agent.generation.downloaded", "at": 1798531260.00}
-{"instance": "sound", "type": "agent.generation.loading", "at": 1798531260.00, "name": "foley", "seconds": 1.1}
+{"instance": "sound", "type": "agent.generation.loading", "at": 1798531260.00, "name": "foley", "seconds": 0.0}
 ```
 
 ## What was made

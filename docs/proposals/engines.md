@@ -1512,8 +1512,8 @@ has its place:
 | Today | In the contract |
 | --- | --- |
 | `load`, forms by `from_pipe`, offload, tiling | `load`, `generate`; the driver's own |
-| an agent that gives a reference (`forms`), a length, a frame size, an input never given | the `asks` of `look` |
-| `dtype` by part | `[table] dtype` with `parts`; its refusal by `look` and `load` |
+| an agent that gives a reference, a length, a frame size, an input never given | the `asks` of `look`, of `weights_mb` and of `load` |
+| `dtype` by part | `[table] dtype` with `parts`; its refusal by `look` and `weights_mb` |
 | `folder_refusals`, `refused_before_load`, `packages_refused`, `longest_sound` | `look`, with the standard library first |
 | the hub's configs for a model not here (`hubLook`) | `look` with `remote` |
 | `--sizes` (`dryRun`, a cache of its own) | the same, in the download process, its cache in `job.scratch()` |
@@ -1551,7 +1551,7 @@ the contract had not settled is settled here, for pull requests 5 to 7:
 | --- | --- |
 | out of memory while a LoRA is loaded into a loaded model has words of its own, with the LoRA's name | `job.error("out-of-memory", "loading a LoRA into", lora=name, cause=exc)`: with a `cause` that is PyTorch's error, wfpy makes the sentence, the figures and the advice |
 | the driver's own words of a pipeline that raised | `job.error("failed", ..., untrusted=True)`, which works today |
-| `estimate` says a dtype beside the figure | `job.record(dtype=, dtypeParts=)` in `weights_mb` |
+| `estimate` says a dtype beside the figure | goes: nothing read it |
 | what a load says of itself | `job.record` in `load`: `pipeline`, `dtype`, `dtypeParts`, `offload`, `notes`. The versions of the packages wfpy reads itself, by the data file's `[[packages]]` |
 | each output's own time | the fact `ms` of `job.wrote`, given by the engine: only it knows whether one call made several |
 | facts a line of the run prints | names kept for them: `framesMade`, `fps`, `fpsFrom`, `fileFps` in `job.wrote`; `steps`, `vaeTiling`, `framesRule`, `framesAsked`, `adaptersLoaded`, `loras` in `job.record` |

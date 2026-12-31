@@ -404,7 +404,7 @@ class Trial:
         roles = {role: "" for role in self._roles()}
         ask = Ask("check", self.kind, roles, {}, self._options())
         resolved = Resolved(model=self.table, host=self.spec)
-        request = load_request(resolved, self.kind, None, None, False, None, [ask])
+        request = load_request(resolved, self.kind, None, None, False, [ask])
         return {**request, "op": op}
 
     def _asked(

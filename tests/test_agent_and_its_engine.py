@@ -18,7 +18,7 @@ import pytest
 from wfpy import File, Port, _engines, agent, cli, connect, connectors, run, workflow
 from wfpy import _generation_runtime as gen
 from wfpy._model_host import _driver
-from wfpy._model_host_client import REGISTRY, ModelHostError
+from wfpy._model_host_client import REGISTRY, HostSpec, ModelHostError
 
 #: The one engine of these tests: a sound from a video, a text or both, whose
 #: length is the video's bytes, so that a test sees the file was read.
@@ -469,6 +469,32 @@ def test_the_tasks_of_the_default_engine_are_one_list() -> None:
 
 
 # ── The default engine's data file is not right ───────────────────────────
+
+
+def test_a_model_is_asked_for_in_one_form_whatever_its_engine(tmp_path: Path) -> None:
+    """A load of the default engine's has nothing of its own: the values of
+    its table, and what the agent asks, as any engine reads them."""
+    clip = connectors.ModelTable(
+        "clip", model="org/clip", dtype="bfloat16", dtype_parts=(("vae", "float32"),),
+        offload="model", vae_tiling=True,
+    )  # fmt: skip
+    hum = connectors.ModelTable("hum", engine="foley", values='{"voice": "low"}',
+                                runs_on=_engine(tmp_path))  # fmt: skip
+    host, ask = HostSpec("default", sys.executable), _ask("video", ("text", "reference"), ".mp4", fps=8)
+    ours, theirs = (
+        gen.load_request(gen.Resolved(table, host), "video", "r1", None, False, [ask])
+        for table in (clip, hum)
+    )
+    assert ours.keys() == theirs.keys()
+    assert [said["engine"]["name"] for said in (ours, theirs)] == ["diffusers", "foley"]
+    assert ours["asks"] == theirs["asks"] == [
+        {"agent": "bark", "inputs": ["text", "reference"], "options": {"fps": 8}}
+    ]  # fmt: skip
+    assert ours["table"] == {
+        "dtype": {"default": "bfloat16", "vae": "float32"}, "offload": "model",
+        "vae_tiling": True, "revision": "r1",
+    }  # fmt: skip
+    assert theirs["table"] == {"voice": "low", "revision": "r1"}
 
 
 def _broken_file(file: Path, how: str) -> str:

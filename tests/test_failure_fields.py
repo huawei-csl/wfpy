@@ -268,8 +268,9 @@ def _broken(folder: Path) -> Any:
 
 
 def _needs_torchsde(_: Path) -> Any:
-    index = {"scheduler": ["d", "DPMSolverSDEScheduler"]}
-    driver._check_packages(HOST, {}, "StableAudioPipeline", LABEL, index)
+    index = {"_class_name": "StableAudioPipeline", "scheduler": ["d", "DPMSolverSDEScheduler"]}
+    refused = driver.refused_before_load(None, {}, index, lambda: None, LABEL, "default")
+    raise refused.errors["packages"]
 
 
 SOUNDS = [{"path": "a.mp3"}]
