@@ -6,12 +6,14 @@ No test here imports a model's library: the engines are a few lines each."""
 
 from __future__ import annotations
 
+import gc
 import hashlib
 import inspect
 import json
 import os
 import py_compile
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -156,6 +158,26 @@ def _no_connectors_of_this_machine(tmp_path: Path, monkeypatch: pytest.MonkeyPat
         (
             DATA + '[[packages]]\nmodule = "numpy"\npip = "numpy"\nfor = true\n',
             "[[packages]] numpy: for must be a text, not True.",
+        ),
+        *(
+            (
+                DATA + f'[[packages]]\nmodule = "hum"\npip = "{pip}"\n',
+                "[[packages]] hum: pip is one package, by its name or at an address, and no "
+                f"option of pip's, not {pip!r}. For any other, write say in its place, with the "
+                "command to run.",
+            )
+            for pip in ("--index-url=https://hum.example", " -r x", "hum --pre", "hum ear")
+        ),
+        *(
+            (
+                DATA + f'[[packages]]\nmodule = "hum"\n{how}{key} = "a\\nb"\n',
+                f"[[packages]] hum: {key} must be on one line, not 'a\\nb'.",
+            )
+            for key, how in (("pip", ""), ("say", ""), ("for", 'pip = "hum"\n'))
+        ),
+        (
+            DATA + '[[packages]]\nmodule = "hum"\nsay = """a\n"""\n',
+            "[[packages]] hum: say must be on one line, not 'a\\n'.",
         ),
         ('answers = ["fetch"]\n' + DATA, "answers has 'fetch' and no 'look'"),
         ('answers = ["train"]\n' + DATA, "answers has 'train'. It takes look, fetch"),
@@ -1045,6 +1067,38 @@ def test_what_only_some_models_need_stops_nothing_and_comes_with_the_rest(
     assert err.value.parts["command"] == command
 
 
+@pytest.mark.parametrize(
+    ("pips", "needs", "line", "offered"),
+    [
+        (["hum @ git+https://hum.example/hum.git@9"], "hum (no_hum_0)",
+         "To install it, from an address that the engine 'tones' gives and wfpy does not know: ",
+         False),
+        # An address alone has no name: the package is known by what is imported.
+        (["git+https://hum.example/hum", "ear>=2"], "no_hum_0, ear (no_hum_1)",
+         "To install them, one or more from an address that the engine 'tones' gives and wfpy "
+         "does not know: ", False),
+        (["ear>=2", "hum >= 1.0; python_version > '3'"], "ear (no_hum_0), hum (no_hum_1)",
+         "To install them: ", True),
+    ],
+    ids=["an-address", "one-of-two", "by-name"],
+)  # fmt: skip
+def test_a_package_at_an_address_is_the_engines_own_word(
+    tmp_path: Path, host: ModelHost, pips: list[str], needs: str, line: str, offered: bool
+) -> None:
+    """The line has the whole command, and says whose the address is. An editor
+    is given a command to offer only where each package is by its name."""
+    data = DATA + "".join(
+        f'[[packages]]\nmodule = "no_hum_{n}"\npip = "{pip}"\n' for n, pip in enumerate(pips)
+    )
+    with pytest.raises(ModelHostError) as err:
+        host.request(_load(_engine(tmp_path / "e", data=data)), timeout=30)
+    command = shlex.join([sys.executable, "-m", "pip", "install", *pips])
+    assert str(err.value).splitlines()[-1] == f"  {line}{command}"
+    assert err.value.parts["packages"] == pips
+    assert err.value.parts.get("command") == (command if offered else None)
+    assert str(err.value).startswith(f"the engine 'tones' needs {needs}, which the model host")
+
+
 def test_start_runs_once_and_its_time_is_not_the_loads(tmp_path: Path, host: ModelHost) -> None:
     code = CODE + (
         "\ndef start(job):\n    import time\n    time.sleep(0.5)\n    log('start')\n"
@@ -1281,13 +1335,31 @@ def test_a_loop_that_can_go_on_is_told_from_one_that_ended(
         for frame, _ in traceback.walk_tb(error.__traceback__)
         if inspect.isgeneratorfunction(globals().get(frame.f_code.co_name))
     ]
-    assert found and [host_program._goes_on(frame) for frame in found] == [goes_on] * len(found)
-    assert (loop.gi_frame is not None) is goes_on
-    del loop
-    if goes_on:  # nothing keeps it now
-        assert not any(host_program._goes_on(frame) for frame in found)
+    assert found and (loop.gi_frame is not None) is goes_on
+    host_program._empty_its_frames(error)
+    if goes_on:  # its next step is what it was
+        assert isinstance(next(loop), ValueError)
+    del loop  # nothing keeps it now
     host_program._empty_its_frames(error)
     assert not any(frame.f_locals for frame in found)
+
+
+def test_the_loops_of_an_error_are_looked_for_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Such a look reads every object of the process, millions of them beside
+    a model: one for an error, however many loops it came through, and none
+    where a loop's frame says itself that it can go on (Python 3.13)."""
+    looks: list[str] = []
+    for name in ("get_referrers", "get_objects"):
+        asked = getattr(gc, name)
+        monkeypatch.setattr(gc, name, lambda *a, n=name, f=asked: looks.append(n) or f(*a))
+    loop = _ends()
+    for _ in range(10):
+        loop = _through(loop)
+    host_program._empty_its_frames(_error_of(loop))
+    assert len(looks) == (0 if sys.version_info >= (3, 13) else 1), looks
+    looks.clear()
+    host_program._empty_its_frames(_raises(ValueError("no")))
+    assert not looks
 
 
 @pytest.mark.parametrize(

@@ -341,6 +341,14 @@ def _is_text(value: Any, where: str) -> str:
     return value
 
 
+def _is_a_line(value: Any, where: str) -> str:
+    """A text that goes in a line of wfpy's: what follows a line break in it
+    would read as wfpy's own."""
+    if "".join(_is_text(value, where).splitlines()) != value:
+        raise _Fault(f"{where} must be on one line, not {value!r}.")
+    return str(value)
+
+
 def _texts(
     value: Any, where: str, notes: _Notes, *path: str | int, among: tuple[str, ...] | None = None
 ) -> list[str]:
@@ -598,6 +606,8 @@ def _packages(found: dict[str, Any], notes: _Notes) -> list[dict[str, str]]:
     packages = found.get("packages", [])
     if not isinstance(packages, list):
         raise _Fault("The packages are written [[packages]], with two brackets, once for each.")
+    from wfpy._model_host import _is_a_package
+
     read: list[dict[str, str]] = []
     where = "[[packages]]"
     for number, entry in enumerate(packages):
@@ -620,9 +630,15 @@ def _packages(found: dict[str, Any], notes: _Notes) -> list[dict[str, str]]:
                 _is_python(entry.get("python"), f"{its}: python must be the oldest one it needs")
             with notes.of(*at, "for"):
                 if "for" in entry:
-                    _is_text(entry["for"], f"{its}: for")
+                    _is_a_line(entry["for"], f"{its}: for")
             with notes.of(*at, how):
-                one = {"module": module, how: _is_text(entry[how], f"{its}: {how}")}
+                one = {"module": module, how: _is_a_line(entry[how], f"{its}: {how}")}
+                if how == "pip" and not _is_a_package(entry[how]):
+                    raise _Fault(
+                        f"{its}: pip is one package, by its name or at an address, and no option "
+                        f"of pip's, not {entry[how]!r}. For any other, write say in its place, "
+                        "with the command to run."
+                    )
                 read.append({**one, **{k: entry[k] for k in ("python", "for") if k in entry}})
     return read
 

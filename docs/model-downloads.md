@@ -888,7 +888,7 @@ before it reads it. Every failure has `reason` and `model`.
 | `lora` | object | `name` and `id` of the LoRA, where the failure is a LoRA's |
 | `reason` | string | what went wrong, without the agent's name before it and without the engine, the model and the host behind it |
 | `fix` | string | what to do, one way a line |
-| `command` | string | a command to copy that mends it. It is always wfpy's own: one that an engine gives is in `fix`, as the engine's word |
+| `command` | string | a command to copy that mends it. It is always wfpy's own, and names what it installs by name, so an editor may offer to run it. One that an engine gives is in `fix`, as the engine's word |
 | `detail` | string | the technical facts |
 
 By code, there is more:
@@ -908,8 +908,11 @@ By code, there is more:
 for a shell. It may bring more: what only some of the engine's models need, as
 the package of a LoRA. It is absent where one command does not do it: PyTorch,
 whose build depends on the card, another version of Python, or a package that is
-there already. `fix` says then what comes first. Both are absent where an engine
-names a package in a form that wfpy has no command for, and `fix` says which.
+there already. `fix` says then what comes first. It is absent too where one of the
+packages is at an address (`hum @ git+https://...`), which is the engine's word
+and not wfpy's: `fix` has the whole command and says that, and `packages` names
+them all. Both are absent where an engine gives an option of `pip`'s as a
+package, and `fix` says which.
 
 | `case` | What is missing |
 | --- | --- |

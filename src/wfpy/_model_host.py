@@ -120,6 +120,7 @@ import threading
 import time
 import traceback
 import types
+import weakref
 from typing import IO, Any, Callable, Iterable, NamedTuple
 
 PROTOCOL = 1
@@ -2985,6 +2986,9 @@ class _Fetching:
             if restarted is not None:
                 name, why = restarted
                 self._restarted[name] = why
+                # What was read of it was read, and it is held to its hash no more.
+                given_up = self._checks.pop(name, {"bytesChecked": 0})
+                self._read_before += given_up["bytesChecked"]
             if largest_left is not None:
                 self._largest = dict(zip(("name", "bytes"), largest_left))
             self._unsent = True
@@ -3718,14 +3722,25 @@ def _shown(text: Any, lines: bool = False) -> str:
 #: sentences, and what an editor uses as it is.
 _SENTENCES = ("reason", "fix", "detail")
 _PARTS = (*_SENTENCES, "command", "page", "packages", "case")
-#: What ``pip install`` takes as a package by its name, and never as an option
-#: of its own or from another place.
-_PACKAGE = re.compile(r"[A-Za-z0-9][\w.\-\[\],<>=!~]*", re.ASCII)
+#: A package by its name, with extras, versions and a marker.
+_BY_NAME = re.compile(
+    r"[A-Z0-9][\w.\-]*\s*(\[[\w.\-,\s]*\])?\s*([<>=!~][\w.*+\-,<>=!~\s]*)?(;.*)?",
+    re.ASCII | re.IGNORECASE,
+)
 #: How a package that is none of these is said, which `wfpy engines check` reads.
 NOT_INSTALLED = "wfpy has no command for "
 #: What wfpy alone says that a host lacks. Every other word of
 #: docs/model-downloads.md an engine may say of its own.
 _OWN_CASES = ("libraries", "python-too-old", "engine-code", "sound-writer", "wfpy-file")
+
+
+def _is_a_package(text: str) -> bool:
+    """Whether ``pip install`` takes it as one package, by its name or at an
+    address, and not as an option of its own. A data file's ``pip`` is held to
+    it too."""
+    if re.search(r"(?:^|\s)-", text) or _shown(text) != text:
+        return False
+    return bool(_BY_NAME.fullmatch(text) or re.search("[/:]", text))
 
 
 def _in_its_parts(
@@ -3738,10 +3753,11 @@ def _in_its_parts(
     ``reason``, what comes before the first of the two is it.
 
     What installs the ``packages`` of an ``engine-missing`` is wfpy's to say,
-    in one sentence whoever the engine is, and is the only ``command`` of the
-    parts, which an editor offers as wfpy's advice: one of the engine's own is
-    said in the ``fix``, and to be the engine's. Where wfpy's would leave one of
-    the ``packages`` out, there is none, and the ``fix`` says which."""
+    in one sentence whoever the engine is (`_to_install`), and is the only
+    ``command`` of the parts, which an editor offers as wfpy's advice: one of
+    the engine's own is said in the ``fix``, and to be the engine's. Where one
+    of the ``packages`` is none (an option of pip), there is no command of
+    wfpy's, and the ``fix`` says which."""
 
     def text_of(name: str) -> str:
         text = given.get(name)
@@ -3759,16 +3775,17 @@ def _in_its_parts(
     if code != "engine-missing" or not isinstance(packages, (list, tuple)):
         packages = []
     named = [name for name in (_text_of(package).strip() for package in packages) if name]
-    packages = [name for name in named if _PACKAGE.fullmatch(name)]
+    packages = [name for name in named if _is_a_package(name)]
     left = [_shown(name) for name in named if name not in packages]
     if left and not its:
         more = f"{NOT_INSTALLED}{_some_of(left)}: ask who wrote the engine '{engine}' for one."
         if packages:
-            more += f" {_to_install(packages, _pip(packages), others=True)}"
+            more += f" {_to_install(packages, engine, others=True)[0]}"
     elif packages and not left:
-        whole["command"] = _pip(packages)
-        there = whole["command"] in f"{message} {parts['fix']}"
-        more = "" if there else _to_install(packages, whole["command"])
+        more, command = _to_install(packages, engine)
+        whole["command"] = command or ""
+        if command and command in f"{message} {parts['fix']}":
+            more = ""
     said = {name: text for name, text in parts.items() if text}
     before = message
     for name, joined in (("fix", " "), ("detail", " Detail: ")):
@@ -3790,7 +3807,7 @@ def _in_its_parts(
         name: _shown(text, lines=True).replace("\n  ", "\n") for name, text in said.items()
     }
     shown.update({name: text for name, text in whole.items() if text})
-    if whole["command"]:
+    if packages and not left:
         shown["packages"] = packages
     if shown and code == "engine-missing":
         shown["python"] = _this_python()
@@ -3808,7 +3825,8 @@ def _known_as(package: dict[str, Any]) -> str:
     without its version, and what Python calls it where that is another name:
     ``Pillow (PIL)``."""
     module = str(package["module"])
-    named = re.match(r"[A-Za-z0-9][\w.\-]*", str(package.get("pip") or ""), re.ASCII)
+    # An address alone, ``git+https://...``, has no name.
+    named = re.match(r"[A-Za-z0-9][\w.\-]*(?![\w.\-+:/])", str(package.get("pip") or ""), re.ASCII)
     if named is None:
         return module
     same = re.sub(r"[-_.]+", "-", named.group()).lower() == re.sub(r"[-_.]+", "-", module).lower()
@@ -3816,13 +3834,23 @@ def _known_as(package: dict[str, Any]) -> str:
 
 
 def _to_install(
-    packages: list[str], command: str, others: bool = False, lead: str = "To", more: bool = False
-) -> str:
-    """``others``: beside some that pip does not install, said before.
-    ``more``: the command brings what only some models need, too."""
+    packages: list[str], engine: str, others: bool = False, lead: str = "To", some: Any = ()
+) -> tuple[str, str | None]:
+    """The sentence that installs ``packages`` with this Python, and its command
+    where an editor may offer it: where one is at an address, that is the
+    engine's own word, which the sentence says, and there is none.
+    ``others``: beside some that pip does not install, said before. ``some``:
+    what only some models need, which the command brings too."""
     one, many = ("the other", "the others") if others else ("it", "them")
     them = one if len(packages) == 1 else many
-    return f"{lead} install {them}{', and what only some models need' if more else ''}: {command}"
+    every = [*packages, *some]
+    command, whose = _pip(every), ""
+    known = all(_BY_NAME.fullmatch(name) for name in every)
+    if not known:
+        among = "" if len(every) == 1 else "one or more "
+        whose = f", {among}from an address that the engine '{engine}' gives and wfpy does not know"
+    also = ", and what only some models need" if some else ""
+    return f"{lead} install {them}{also}{whose}: {command}", command if known else None
 
 
 def _some_of(names: list[str]) -> str:
@@ -5359,39 +5387,52 @@ _LOOPS = {
 }
 
 
-def _goes_on(frame: Any) -> bool:
-    """Whether ``frame`` is of a generator or a coroutine that something keeps
-    and that has not ended: it says so itself, and is found among what refers
-    to its frame. One that the error ended, or that nothing keeps, has none."""
-    if not frame.f_code.co_flags & 0x2A0:  # the code of none of the three
-        return False
-    return any(
-        getattr(one, _LOOPS[type(one)]) is frame
-        for one in gc.get_referrers(frame)
-        if type(one) in _LOOPS
-    )
-
-
 def _empty_its_frames(exc: BaseException) -> None:
     """The frames of the engine's that ``exc``, and each error it was raised
     in, holds by its traceback: emptied, and the tensors in them go. A frame
     that has a name for its own error (``failed = ...``, ``raise failed``, or
     ``kept = error``) is held by it as it holds it, and the two would stay on
     the device until Python's collector runs. What is still running is left,
-    and so is a loop that the engine keeps for its next call: up to Python 3.12
-    the end of its frame would be its own (`_goes_on`).
+    and so is a loop that the engine keeps for its next call. From Python 3.13
+    its frame says so itself. Before it the end of the frame would be the
+    loop's own, so the loops are looked for, once for the whole error, and one
+    that is still kept when the other frames are empty is left.
     Called once the error is said: its place is read from these."""
     seen: set[int] = set()
     left: list[BaseException | None] = [exc]
+    loops: list[Any] = []
     while left:
         one = left.pop()
         if one is not None and id(one) not in seen:
             seen.add(id(one))
             left += [one.__context__, one.__cause__]
             for frame, _ in traceback.walk_tb(one.__traceback__):
-                if not _goes_on(frame):
-                    with contextlib.suppress(RuntimeError):  # still running
-                        frame.clear()
+                # The code of one of the three.
+                if sys.version_info < (3, 13) and frame.f_code.co_flags & 0x2A0:
+                    loops.append(frame)
+                else:
+                    _empty(frame)
+    kept = _loops_by_frame() if loops else {}
+    for frame in loops:
+        loop = kept.get(id(frame))
+        if loop is None or loop() is None:
+            _empty(frame)
+
+
+def _empty(frame: Any) -> None:
+    with contextlib.suppress(RuntimeError):  # still running, or it can go on
+        frame.clear()
+
+
+def _loops_by_frame() -> dict[int, Any]:
+    """Each generator and coroutine of the process that has not ended, held
+    weakly, by its frame. It reads every object of the process, millions of
+    them beside a model."""
+    return {
+        id(getattr(one, _LOOPS[type(one)])): weakref.ref(one)
+        for one in gc.get_objects()
+        if type(one) in _LOOPS
+    }
 
 
 class FolderEngine(Engine):
@@ -5452,15 +5493,16 @@ class FolderEngine(Engine):
             pips = [str(p["pip"]) for p in missing if p.get("pip")]
             some = [p for p in absent if p.get("for") and p.get("pip")]
             more = [str(p["pip"]) for p in some if _oldest(p.get("python")) <= sys.version_info[1]]
-            command = _pip([*pips, *more]) if pips else None
             by_hand = [f"{p['module']}: {p['say']}" for p in missing if p.get("say")]
             them = "it" if len(missing) == 1 else "them"
             here = f"[hosts.{host.name}] python ="
             how = [f"If another Python has {them}, name that one in {here}"]
-            how += [f"First, {said}" if command else said for said in by_hand]
-            if command:
+            how += [f"First, {said}" if pips else said for said in by_hand]
+            command = None
+            if pips:
                 lead = "Then" if by_hand else "To"
-                how.append(_to_install(pips, command, bool(by_hand), lead, bool(more)))
+                line, command = _to_install(pips, self.name, bool(by_hand), lead, more)
+                how.append(line)
             said = InParts(
                 ("reason", f"the engine '{self.name}' needs {names}, which the model host "
                  f"'{host.name}' does not have."),

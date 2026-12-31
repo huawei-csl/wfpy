@@ -1207,8 +1207,8 @@ def _said(exc: Any) -> str:
     said = _with_its_code(str(exc), exc.engine_code)
     if NOT_INSTALLED in said:
         said += (
-            '\nIn job.error, write each of packages= as "hum[sound]>=1.0", by its name and with no '
-            "space. Give what installs any other in command=."
+            '\nIn job.error, packages= takes packages, as "hum[sound]>=1.0" or at an address, and '
+            "no option of pip's. Give the whole command in command= where it needs one."
         )
     place = _place(exc.where) if exc.code == "failed" else ""
     return f"{said}\n{place}" if place else said

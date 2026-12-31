@@ -549,6 +549,25 @@ def test_of_two_files_read_at_once_the_one_that_goes_on_is_said(paint: Paint) ->
     assert last["bytesChecked"] == 13
 
 
+def test_a_file_that_is_fetched_again_is_held_to_its_hash_no_more(paint: Paint) -> None:
+    """What was read of it was read. Its next check is counted beside it."""
+    fetch = (
+        "job.progress(bytes_total=9)\n    job.progress(checking=('a', 9, 4))\n"
+        "    job.progress(restarted=('a', 'its part was not the file'))"
+    )
+    for more, last_said in (
+        ("", (4, None)),
+        ("\n    job.progress(checking=('a', 9, 2))", (6, 2)),
+    ):
+        paint.does(fetch=fetch + more)
+        events: list[dict[str, Any]] = []
+        gen.pull_model("oil", workspace=str(paint.folder), progress=events.append)
+        last = [one for one in events if "bytesChecked" in one][-1]
+        checking = (last.get("checking") or {}).get("bytesChecked")
+        assert (last["bytesChecked"], checking) == last_said
+        paint.weights.unlink()
+
+
 def test_a_file_fetched_again_and_again_is_one_entry_with_its_last_reason(
     paint: Paint, monkeypatch: pytest.MonkeyPatch
 ) -> None:

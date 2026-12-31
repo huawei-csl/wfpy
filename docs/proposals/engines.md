@@ -390,7 +390,7 @@ other than a line break or a tab is refused: a terminal would run it.
 | `[options]` | no | which of wfpy's options it takes: `steps = {}`, narrowed by `kinds`, `min`, `minExclusive`, `max`, `values`; `default` and `note` for a reader. A `min` is the least it takes, itself included; `minExclusive = true` leaves it out, as wfpy's own bound of `seconds` does (more than 0) |
 | `[extra]` | no | the engine's own options, reached as `options["extra"]`: `type`, and the same keys. `refused = "..."` names one it sets itself and what to use, or is empty. `"*" = {}` passes names it does not list on to `generate`, which checks them |
 | `[table]` | no | the keys of `[models.*]` it reads, beside wfpy's: `type`, `min`, `max`, `values`, `default`. `parts = true` lets `dtype` be a table by part |
-| `[[packages]]` | no | what the host's Python must have: `module`, and `pip` (what to install) or `say` (a sentence, where a command would be wrong); and `python`, the oldest one the package installs on, `">=3.11"`: where it is missing and the host's is older, wfpy says to name another Python, and one that is there runs. And `for`, a few words, where only some models or files need it (`for = "a LoRA"`): it stops nothing where it is not there, and wfpy's command for the packages that every model needs brings it too. The reply of a load says the version of each that it imported (`packages`), and the run's line that of the first two. A package that only some models or files need is the engine's to ask for, by `job.error`, `for` or not |
+| `[[packages]]` | no | what the host's Python must have: `module`, and `pip` (one package, by its name or at an address, never an option of `pip`'s) or `say` (one line, where a command would be wrong); and `python`, the oldest one the package installs on, `">=3.11"`: where it is missing and the host's is older, wfpy says to name another Python, and one that is there runs. And `for`, a few words, where only some models or files need it (`for = "a LoRA"`): it stops nothing where it is not there, and wfpy's command for the packages that every model needs brings it too. The reply of a load says the version of each that it imported (`packages`), and the run's line that of the first two. A package that only some models or files need is the engine's to ask for, by `job.error`, `for` or not |
 | `[models.<id>]` | no | a model with known files: `files`, a list of names. The id is a name, not a path |
 | `[files."<name>"]` | no | `url`, `bytes`, `sha256` of one of them, all three. The name is a path inside the model's folder: none that starts with `/`, none with `..` or `\`. The address is `https`; `http` is for this machine alone |
 
@@ -891,10 +891,12 @@ of the same words, so neither says what the other does not:
 - `packages` are read of an `engine-missing` alone. wfpy makes the command that
   installs them, with the Python of the host, in the sentence it has for the
   `[[packages]]` of a data file: one sentence for a missing library, whoever the
-  engine is. It takes a package by its name, with extras and versions
-  (`hum[sound]>=1.0,<2`). Any other form (an option, an address, a space, a
-  marker) wfpy has no command for: then the record has no `packages` and no
-  `command`, and the line has the engine's own command, or with none says which
+  engine is. A package is one by its name, with extras, versions and a marker
+  (`hum[sound]>=1.0,<2`), or one at an address (`hum @ git+https://...`). An
+  address is the engine's own word: the line has the whole command and says so,
+  and the record has the `packages` and no `command`. For anything else (an
+  option of `pip`'s, two in one text) wfpy has no command: then the record has
+  neither, and the line has the engine's own command, or with none says which
   ones wfpy left out;
 - a `case` is a word of the engine's. Those that wfpy says itself (`libraries`,
   `python-too-old`, `engine-code`, `sound-writer`, `wfpy-file`) are not read;

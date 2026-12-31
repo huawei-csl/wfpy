@@ -159,13 +159,11 @@ ASK = "ask who wrote the engine 'tones' for one."
 @pytest.mark.parametrize(
     ("packages", "says"),
     [
-        (["git+https://hum.example/hum", "ear>=2"],
-         f"git+https://hum.example/hum: {ASK} To install the other: {PIP} 'ear>=2'"),
-        (["hum >= 1.0", "ear", "nose"], f"hum >= 1.0: {ASK} To install the others: {PIP} ear nose"),
-        (["hum @ https://hum.example/hum.whl", "hum>=1; python_version>'3.10'"],
-         f"hum @ https://hum.example/hum.whl, hum>=1; python_version>'3.10': {ASK}"),
-        # One that pip would read as an option of its own.
-        (["--index-url=https://hum.example"], f"--index-url=https://hum.example: {ASK}"),
+        (["--index-url=https://hum.example", "ear>=2"],
+         f"--index-url=https://hum.example: {ASK} To install the other: {PIP} 'ear>=2'"),
+        (["--pre hum", "ear", "nose"], f"--pre hum: {ASK} To install the others: {PIP} ear nose"),
+        # Two in one text, and one with a line of its own.
+        (["hum ear", "a/b\nwfpy says: c"], f"hum ear, a/b wfpy says: c: {ASK}"),
         (["-r x"] * 1 + [f"-{n}" for n in range(9)], f"-r x, -0, -1, -2, -3 and 5 more: {ASK}"),
     ],
 )  # fmt: skip
@@ -184,6 +182,19 @@ def test_a_package_that_wfpy_has_no_command_for_is_said(
     assert not {"packages", "command"} & set(raised.parts)
     said, fields = _as_a_run_says(raised)
     assert fields["fix"] == fix and fix in said
+
+
+def test_a_package_at_an_address_is_said_as_of_a_data_file(
+    tmp_path: Path, host: ModelHost
+) -> None:
+    packages = ["hum @ git+https://hum.example/hum", "ear"]
+    raised = _raised(host, tmp_path, f"job.error('engine-missing', 'No hum.', packages={packages})")
+    fix = (
+        "To install them, one or more from an address that the engine 'tones' gives and wfpy does "
+        f"not know: {PIP} 'hum @ git+https://hum.example/hum' ear"
+    )
+    assert str(raised) == f"No hum. {fix}" and raised.parts["fix"] == fix
+    assert raised.parts["packages"] == packages and "command" not in raised.parts
 
 
 @pytest.mark.parametrize(

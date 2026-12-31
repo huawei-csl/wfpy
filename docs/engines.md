@@ -201,7 +201,7 @@ does not take. So list what your code reads, and no more.
 | `[options]` | the options of wfpy it reads, of those below, each with the `min`, `max`, `values`, `default` and `note` of your model |
 | `[extra]` | options of your own, each with a `type` (`int`, `number`, `str`, `bool` or `table`). An agent writes them in `options["extra"]` |
 | `[table]` | what a `[models.*]` table may set: wfpy's `dtype`, or keys of your own, each with a `type` |
-| `[[packages]]` | `module`, what a program imports, with `pip`, what to install, or `say`, how to get it, and `python`, the oldest one it installs on, as `">=3.11"`, where that is newer than your code's. One block for each. Where only some models need it, say for what, as `for = "a LoRA"`: a model runs without it, and wfpy's command installs it with the others. The run's record says the version of each, and its line of a load that of the first two |
+| `[[packages]]` | `module`, what a program imports, with `pip`, one package by its name or at an address, as `"hum @ git+https://..."`, or `say`, one line on how to get it, and `python`, the oldest one it installs on, as `">=3.11"`, where that is newer than your code's. One block for each. Where only some models need it, say for what, as `for = "a LoRA"`: a model runs without it, and wfpy's command installs it with the others. The run's record says the version of each, and its line of a load that of the first two |
 | `[models.NAME]`, `[files."NAME"]` | the models you know and their files |
 
 The files `wfpy engines new` writes show each of these. Those you do not need
@@ -332,7 +332,7 @@ raise job.error(
 | `detail` | what only somebody who looks for the cause wants, as a library's own words. The same |
 | `command` | what the person can run, whole. wfpy puts it after the message, as your engine's word, so do not write it in the message too |
 | `page` | the address of a page to open |
-| `packages` | with `engine-missing`: what `pip` installs, as `["mmaudio>=1.0"]`. wfpy writes the command, for the Python of the model's host. Give each by its name, with extras and versions and no space: `"hum[sound]>=1.0,<2"`. Where `pip` needs an address, as `git+https://...`, give the whole line in `command` too. List in `[[packages]]` what every model needs; this is for what one model needs more |
+| `packages` | with `engine-missing`: what `pip` installs, as `["mmaudio>=1.0"]`. wfpy writes the command, for the Python of the model's host. Give each by its name, as `"hum[sound]>=1.0,<2"`, or at an address, as `"hum @ git+https://..."`, which the line says is yours; none is an option of `pip`: where it needs one, give the whole line in `command`. List in `[[packages]]` what every model needs; this is for what one model needs more |
 | `case` | one word of yours for this kind of mistake, for a program that reads the record. Not `libraries`, `python-too-old`, `engine-code`, `sound-writer` or `wfpy-file`, which wfpy says itself |
 | `lora` | the name of the LoRA that is at fault |
 | `untrusted` | `True` where the model can no longer be relied on: its process is ended |
