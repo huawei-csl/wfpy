@@ -1024,7 +1024,7 @@ library is imported, as the host does.
   | call | bound | past it | why that long |
   | --- | --- | --- | --- |
   | `release` | `WORKER_RELEASE_S`, 10 s | the worker killed | a pipeline's references dropped, a collection and PyTorch's cache given back; the time a worker ended for room gets to release its model and exit (`WORKER_END_S`). The review measured 0.57 to 0.85 s on the GV100 |
-  | `lorasMissing` | `WORKER_LOOK_S`, 10 s | the load that asked fails; the worker, whose model may be generating for another firing, stays | a few calls to the file system |
+  | `lorasMissing` | `WORKER_LOOK_S`, 10 s | the load that asked fails; the worker, whose model may be generating for another firing, stays | the engine's look for each LoRA that has no file yet, and for the others whether the file is still there: calls to the file system |
   | `estimate` | `WORKER_ESTIMATE_S`, 60 s | the worker killed | a model's index and the headers of its weights, nothing loaded |
   | an estimate's `setup` | `WORKER_START_S`, 300 s | the worker killed | an interpreter that imports PyTorch and diffusers: 4.6 to 5.1 s warm on the GV100, many times that from a cold disk |
   | an estimate's `device` with `create` | `WORKER_CONTEXT_S`, 60 s | the estimate goes without the device's figures; the worker stays, marked as one that has not answered (below) | a CUDA context made |

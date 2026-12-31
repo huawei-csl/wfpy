@@ -351,7 +351,7 @@ ends. A load that is stopped has one second to end.
 | `generate` | the agent's `timeout_ms` |
 | `release` | 10 seconds, then the process is ended |
 | `start`, `weights_mb` | the load's; 300 seconds where wfpy only asks how large a model is |
-| `look`, `discard`, `search`, `inspect` | 180 seconds |
+| `look`, `discard`, `search`, `inspect` | 180 seconds; a `look` for a LoRA of a model that is loaded, 10 seconds |
 | `fetch` | none, while `job.progress` says more than before; it is stopped after `download_stall_s` of the host with no more said, 300 seconds |
 
 wfpy ends what is past its limit. Give your own waits a shorter one, so that
@@ -550,7 +550,8 @@ run is then refused before it starts, with your words.
   It asks you again before the next one.
 - For a LoRA, `request["what"]` is `"lora"`, and `name`, `model`, `revision` and
   `weight_name` are the LoRA's. Return its `file` in place of a folder: `load` and
-  `generate` find it in their `loras`. For a model `what` is `"model"`.
+  `generate` find it in their `loras`. For a model `what` is `"model"`. wfpy may
+  ask it of a LoRA while the model generates for another agent.
 
 ### An engine that downloads its files
 

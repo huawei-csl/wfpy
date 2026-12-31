@@ -300,9 +300,10 @@ LOAD_CANCEL_KILL_S = 1.0
 #: cache given back; what a worker does at its end too, which the host
 #: gives ``WORKER_END_S``.
 WORKER_RELEASE_S = 10.0
-#: A look at a loaded model's LoRA files in the cache (``lorasMissing``): a
-#: few calls to the file system. Past it the load that asked fails and the
-#: worker is left as it is: its model may be generating for another firing.
+#: Whether the LoRAs of a load of a loaded model are here (``lorasMissing``):
+#: the engine's look for each that has no file yet, and a call to the file
+#: system for the others. Past it the load that asked fails and the worker is
+#: left as it is: its model may be generating for another firing.
 WORKER_LOOK_S = 10.0
 #: An estimate's reading of a model's files (``estimate``): its index and the
 #: headers of its weights, nothing loaded.
@@ -619,8 +620,9 @@ class Engine:
         raise NotImplementedError
 
     def loras_missing(self, request: dict[str, Any], host: Host) -> bool:
-        """Whether a LoRA of a load's ``loras`` is not where the generation
-        will read it: a load of a model that is loaded then fetches it."""
+        """Whether a LoRA of a load's ``loras`` has no file that the
+        generation will read: a load of a model that is loaded then looks for
+        it (`fetch_loras`)."""
         return False
 
     def fetch_loras(self, request: dict[str, Any], job: Job) -> None:
@@ -5206,13 +5208,15 @@ class FolderEngine(Engine):
     def _no_words(self) -> str:
         return f"the engine '{self.name}' failed, and gave no reason"
 
-    def _fault(self, said: str, exc: BaseException | None = None) -> HostError:
+    def _fault(
+        self, said: str, exc: BaseException | None = None, *, untrusted: bool = True
+    ) -> HostError:
         """A fault of the engine's code, after which its process is not used
-        again."""
+        again (``untrusted``)."""
         where = _place_in(self.folder, exc) if exc is not None else None
         said = _shown(said, lines=True)
         said = f"the engine '{self.name}' failed: {said}" if said else self._no_words()
-        return HostError("failed", said, untrusted=True, where=where)
+        return HostError("failed", said, untrusted=untrusted, where=where)
 
     def _answered(self, function: str, answer: Any, takes: str) -> HostError:
         """An answer of one of its functions that is not of the shape the
@@ -5338,7 +5342,8 @@ class FolderEngine(Engine):
                 said = self._not_fetched(asked, what, found["why"])
                 raise HostError("download-failed", said, lora=lora, looked=True)
         if found["why"]:
-            raise HostError("not-cached", found["why"], lora=lora, looked=True)
+            said = self._not_cached(asked, what, found["why"], job.host)
+            raise HostError("not-cached", said, lora=lora, looked=True)
         return found
 
     def _refused(self, found: dict[str, Any], lora: str | None) -> dict[str, Any]:
@@ -5364,6 +5369,11 @@ class FolderEngine(Engine):
         """What a download of it is called where the name of its table is not
         enough (``label``)."""
         return {}
+
+    def _not_cached(self, asked: dict[str, Any], what: str, why: str, host: Host) -> str:
+        """What a load is told of what its ``look`` does not find, ``why`` in
+        the look's words."""
+        return why
 
     def _not_fetched(self, asked: dict[str, Any], what: str, why: str) -> str:
         """Its ``fetch`` returned, and its ``look`` finds nothing."""
@@ -5725,9 +5735,36 @@ class FolderEngine(Engine):
     # Its LoRAs --------------------------------------------------------------
 
     def loras_missing(self, request: dict[str, Any], host: Host) -> bool:
-        return self._answers("look") and any(
-            not self._lora_here(lora) for lora in request.get("loras") or []
-        )
+        """Whether a LoRA of a load's is not here. One that has no file yet is
+        looked for, beside what else runs in this process: a load waits for
+        another's download only where it has a file to fetch itself."""
+        if not self._answers("look"):
+            return False
+        for lora in request.get("loras") or []:
+            if self._lora_here(lora):
+                continue
+            cancel = Request(_this_request(host), "look")
+            asked, door = self._asked_of_a_lora(request, lora, host, cancel)
+            try:
+                found = self._refused(self._looked(asked, door, "lora"), asked["name"])
+            except HostError as exc:
+                if exc.untrusted:
+                    # Its process is not used again: said by the load's own
+                    # look, when no other load is at work in it.
+                    return True
+                raise
+            if found["why"]:
+                return True
+            self._loras[_lora_key(lora)] = found["file"] or ""
+        return False
+
+    def _asked_of_a_lora(
+        self, request: dict[str, Any], lora: dict[str, Any], host: Host, cancel: Request
+    ) -> tuple[dict[str, Any], _EngineJob]:
+        asked = self._asked({"table": request.get("table"), "asks": request.get("asks"),
+                             "tokenEnv": lora.get("tokenEnv")})  # fmt: skip
+        asked.update(_lora_asked(lora))
+        return asked, _EngineJob(self, host, cancel, asked)
 
     def fetch_loras(self, request: dict[str, Any], job: Job) -> None:
         """The file of each LoRA of a load's, found by the engine's look, and
@@ -5737,10 +5774,7 @@ class FolderEngine(Engine):
         for lora in request.get("loras") or []:
             if self._lora_here(lora):
                 continue
-            asked = self._asked({"table": request.get("table"), "asks": request.get("asks"),
-                                 "tokenEnv": lora.get("tokenEnv")})  # fmt: skip
-            asked.update(_lora_asked(lora))
-            door = _EngineJob(self, job.host, job.cancel, asked)
+            asked, door = self._asked_of_a_lora(request, lora, job.host, job.cancel)
             found = self._found(asked, door, job, bool(lora.get("download")), "lora")
             self._loras[_lora_key(lora)] = found["file"] or ""
 
@@ -6960,7 +6994,7 @@ class Host:
         job = Job(self, request, message)
         try:
             # A load of a model that is loaded answers at once, unless one of
-            # its LoRAs is not where the generation will read it (it may
+            # its LoRAs has no file yet (its look is asked, and it may
             # download), or a load that waits for room waits on the model.
             loras = bool(message.get("loras"))
             kept = self._loaded_for(job, key, residency, token)
