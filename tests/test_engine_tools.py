@@ -793,7 +793,7 @@ def test_a_fault_a_run_would_meet_is_found(
                       "            own.writeframes(bytes([0, 40 + output['seed'] % 80]) * 32000)\n"
                       "        job.wrote(output, seconds=2, sampleRate=8000)\n"), DATA,
          "The length and rate it reports are those of the file.",
-         "until you write another in its place"),
+         "put another in its place, say all of it again"),
         # A number of a library's own class, and steps of no known total.
         (CODE.replace(", len(outputs) * steps)", ")") + "        import fractions\n"
          "        job.wrote(output, channels=fractions.Fraction(1))\n", DATA,
