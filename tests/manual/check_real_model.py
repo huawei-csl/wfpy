@@ -2060,6 +2060,7 @@ def _load_request(key: str, **fields: Any) -> dict[str, Any]:
         "kind": "image",
         "table": {key: value for key, value in table.items() if value is not None},
         "asks": [],
+        "residency": "auto",
         "download": False,
         "tokenEnv": None,
         **fields,
@@ -2079,6 +2080,9 @@ def _generate_request(
         "op": "generate",
         "key": key,
         "label": path.stem,
+        "name": key,
+        "model": MODEL,
+        "kind": "image",
         "prompt": PROMPT,
         "negativePrompt": None,
         "options": {"steps": steps, **({"size": size} if size else {})},
@@ -2603,6 +2607,17 @@ def _video_load(key: str, **fields: Any) -> dict[str, Any]:
     )
 
 
+def _video_request(path: Path, steps: int, **options: Any) -> dict[str, Any]:
+    return {
+        **_generate_request("cogvideo", path, None, steps),
+        "model": VIDEO_MODEL,
+        "kind": "video",
+        "prompt": VIDEO_PROMPT,
+        "options": {"steps": steps, **options},
+        "outputs": [{"port": "Video", "ext": ".mp4", "seed": 1, "path": str(path)}],
+    }
+
+
 def check_video(
     work: Path, python: str, device: str, gpu: GpuMemory, small: bool = False, shared: bool = False
 ) -> None:
@@ -2679,25 +2694,14 @@ def check_video(
     folder.mkdir(parents=True, exist_ok=True)
     host = _host(python, device)
 
-    def request(name: str, steps: int) -> dict[str, Any]:
-        path = folder / f"{name}.mp4"
-        path.unlink(missing_ok=True)
-        return {
-            "op": "generate",
-            "key": "cogvideo",
-            "label": name,
-            "prompt": VIDEO_PROMPT,
-            "negativePrompt": None,
-            "options": {"steps": steps, "frames": 9},
-            "inputs": {},
-            "outputs": [{"port": "Video", "ext": ".mp4", "seed": 1, "path": str(path)}],
-            "parameters": {},
-        }
-
+    before, cancelled, after, decoding_at = (
+        folder / f"{name}.mp4" for name in ("before", "cancelled", "after", "decoding")
+    )
+    load = _video_load("cogvideo")
     try:
-        loaded, _ = generate(host, _video_load("cogvideo"), request("before", 4), timeout_s=900)
+        loaded, _ = generate(host, load, _video_request(before, 4, frames=9), timeout_s=900)
         say(f"before: loaded in {loaded.get('loadMs')} ms")
-        rid = host.submit(request("cancelled", 400))
+        rid = host.submit(_video_request(cancelled, 400, frames=9))
         host.wait_for_event("step", host.event_counts["step"] + 3, timeout=600)
         cancelled_at = time.monotonic()
         host.cancel(rid)
@@ -2708,7 +2712,7 @@ def check_video(
             took = time.monotonic() - cancelled_at
             say(f"the cancelled generation: {exc.code} {took:.1f} s after the cancel")
         host.forget(rid)
-        again, reply = generate(host, _video_load("cogvideo"), request("after", 4), timeout_s=900)
+        again, reply = generate(host, load, _video_request(after, 4, frames=9), timeout_s=900)
         say(f"after: load {again.get('loadMs')} ms, frames {reply['outputs'][0]['frames']}")
 
         say("\n### a cancel in the decode (49 frames, 4 steps, tiled)")
@@ -2722,15 +2726,12 @@ def check_video(
                 decoding.append(time.monotonic())
                 generations.interrupt()
 
-        long = request("decoding", 4)
-        long["options"] = {"steps": 4}
-
         def go() -> None:
             try:
                 generate(
                     host,
-                    _video_load("cogvideo"),
-                    long,
+                    load,
+                    _video_request(decoding_at, 4),
                     timeout_s=900,
                     on_event=on_event,
                     generations=generations,
@@ -2746,10 +2747,10 @@ def check_video(
             say(f"the run's error: {type(exc).__name__}: {exc}")
         if decoding:
             say(f"it ended {ended - decoding[0]:.1f} s after the cancel at the last step")
-        say(f"the cancelled one left a file: {(folder / 'decoding.mp4').exists()}")
+        say(f"the cancelled one left a file: {decoding_at.exists()}")
     finally:
         host.close()
-    say(f"the one cancelled at a step left a file: {(folder / 'cancelled.mp4').exists()}")
+    say(f"the one cancelled at a step left a file: {cancelled.exists()}")
 
 
 DIFFERENCES = r"""
