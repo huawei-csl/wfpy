@@ -305,17 +305,20 @@ SHOWN = {
         "n = Up()\nconnect(Named().C, n.In)  #1\nconnect(Named().C, n.In)  #!",
         *("n.In", "named.C", "named_1.C"),
     ),
+    "a helper and a connect": Form("n = Up()\nwire(a, n)  #1\nconnect(b.Out, n.In)  #!", *_AB),
     "a connect on many lines": Form(
         "n = Up()\nconnect(  #1\n    a.Out,\n    n.In,\n)\nconnect(  #!\n    b.Out,\n    n.In,\n)",
         *_AB,
     ),
 }
 
-#: Those a drawing of the source leaves to the run: a helper's `connect()`,
-#: said at the line of the body's call, one in a block it does not read, and
-#: one into a node whose name it does not know.
+#: Those a drawing of the source leaves to the run: the `connect()` of a helper
+#: whose call it does not read, one in a block it does not read, and one into a
+#: node whose name it does not know.
 RUN_ONLY = {
-    "a helper": Form("n = Up()\nwire(a, n)  #1\nwire(b, n)  #!", *_AB),
+    "a helper given a pair": Form(
+        "n = Up()\npair = (b, n)\nwire(a, n)  #1\nwire(*pair)  #!", *_AB
+    ),
     "a for": Form("n = Up()\nfor x in (a, b):\n    connect(x.Out, n.In)  #!", *_AB),
     "a node whose name an if may change": Form(
         "n = Up()\nm = n\n"

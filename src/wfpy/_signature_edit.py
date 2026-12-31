@@ -32,7 +32,7 @@ from __future__ import annotations
 import inspect
 import itertools
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 import libcst as cst
@@ -58,11 +58,13 @@ class SignatureRefusal(Exception):
 @dataclass(frozen=True)
 class Argument:
     """One argument of a call: ``pos``, ``star`` (``*xs``), ``kw`` (``k=v``)
-    or ``dstar`` (``**kw``), with its name for ``kw`` and its text."""
+    or ``dstar`` (``**kw``), with its name for ``kw``, its text and, of one
+    ``pos`` or ``kw``, the expression."""
 
     kind: str
     name: str | None
     text: str
+    value: cst.BaseExpression | None = field(default=None, compare=False, repr=False)
 
 
 def signature_of(params: cst.Parameters, *, skip_first: bool = False) -> inspect.Signature:
@@ -244,7 +246,8 @@ def call_arguments(call: cst.Call, module: cst.Module) -> list[Argument]:
         ):
             # A display spread (`*[1, 2]`): its elements, each in its place.
             found.extend(
-                Argument("pos", None, module.code_for_node(e.value)) for e in value.elements
+                Argument("pos", None, module.code_for_node(e.value), e.value)
+                for e in value.elements
             )
         elif (
             arg.star == "**"
@@ -263,7 +266,10 @@ def call_arguments(call: cst.Call, module: cst.Module) -> list[Argument]:
                 assert isinstance(key, str)
                 found.append(
                     Argument(
-                        "kw", key, f"{module.code_for_node(e.key)}: {module.code_for_node(e.value)}"
+                        "kw",
+                        key,
+                        f"{module.code_for_node(e.key)}: {module.code_for_node(e.value)}",
+                        e.value,
                     )
                 )
         elif arg.star == "*":
@@ -271,9 +277,9 @@ def call_arguments(call: cst.Call, module: cst.Module) -> list[Argument]:
         elif arg.star == "**":
             found.append(Argument("dstar", None, text))
         elif arg.keyword is not None:
-            found.append(Argument("kw", arg.keyword.value, text))
+            found.append(Argument("kw", arg.keyword.value, text, value))
         else:
-            found.append(Argument("pos", None, text))
+            found.append(Argument("pos", None, text, value))
     return found
 
 

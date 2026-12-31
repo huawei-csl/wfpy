@@ -1201,7 +1201,18 @@ def test_a_loop_of_the_project_s_own_is_no_construct(
     )
     assert _ran(file, tmp_path) == {"Seen": [[1, 1]]}
     graph = _sidecar(file)
-    assert not graph.get("errors")
+    # A node that a function of another file makes is said, whatever the
+    # function is named; it is not said to be a construct.
+    name = call.partition("(")[0]
+    line = 1 + file.read_text().split("x = ")[0].count("\n")
+    assert [said["message"] for said in graph.get("errors") or ()] == (
+        []
+        if where == "here"
+        else [
+            f"This drawing may lack the nodes of `{name}(...)` at line {line}: they are not read "
+            "without running the file."
+        ]
+    )
     assert _shape_of_sidecar(graph)[0] == [n for n, _kind in _shape(_runtime(file))[0]]
     [node] = [n for n in graph["nodes"] if n["id"] == "x"]
     assert _said(node) == []

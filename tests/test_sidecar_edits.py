@@ -563,9 +563,11 @@ def test_delete_entity_port_names_the_workflow_that_connects_it(project: Path) -
         usedIn=uses,
     )
     assert answer["status"] == "error"
-    assert (
-        answer["message"]
-        == "port 'Spare' of 'joined' is connected in workflow 'pair': delete its connections first"
+    pair = _text(project, "compile/workflows/pair.py").splitlines()
+    line = next(i for i, text in enumerate(pair, 1) if "joined.Spare" in text)
+    assert answer["message"] == (
+        f"port 'Spare' of 'joined' is connected in 'pair' (line {line} of pair.py): "
+        "delete its connections first"
     )
 
 

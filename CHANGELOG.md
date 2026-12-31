@@ -1464,12 +1464,8 @@ and Claude Code a turn as well.
   list that is written out. The sidecar left each out without a word, though a
   run makes it. These are held to the same rules, and an editor deletes them and
   refuses to write them twice as it does a plain one. Where only a run can say
-  whether a line connects (`many and connect(...)`, a helper of another file),
-  the diagram says that it may lack a connection, code `block_not_read`.
-- The sidecar draws the connections of a helper that is given nodes (`wire(a,
-  b)` of `def wire(x, y): connect(x.Out, y.In)`) between those nodes. It drew them
-  on nodes named `x` and `y`, or on the wrong ones where the workflow has nodes of
-  these names.
+  whether a line connects (`many and connect(...)`, a comprehension over a
+  name), the diagram says that it may lack a connection, code `block_not_read`.
 - The sidecar's drawing of a large workflow is much faster: it read the workflow
   again for each connection. A chain of 50 nodes took 10.7 s of processor time
   and takes 0.5 s.
@@ -1800,6 +1796,38 @@ and Claude Code a turn as well.
   a class still runs.
 
 ### Fixed
+- **The sidecar draws the connections a helper function writes.** For
+  `def wire(x, y): connect(x.Out, y.In)`, called `wire(a, b)` and
+  `wire(c, d)`, the graph had one edge between `x` and `y`, on no node. A
+  helper whose parameters have the names of the workflow's nodes gave wrong
+  edges, and a false "a second time" (`duplicate_connection`) for each
+  further call. Each call is read with what it gives now: by position, by
+  keyword, by default, through another helper, a method, or a function of
+  another file of the project.
+  - `wfpy.connect` or another name of it in a helper, a helper that is given
+    `connect`, and a helper called in a `print(...)`, a tuple or a list
+    (`[wire(a, x) for x in (b, c)]`) are read too.
+  - A call the sidecar cannot read (`wire(*pair)`, a helper that calls
+    itself, one under a decorator that may change it, a context manager, a
+    lambda, a constructor that connects, a function imported in the body)
+    draws no edge, and the graph says so at the line of the call: "This
+    drawing may lack the connections of `wire(...)` at line 20".
+  - A name bound again by the statement that gives it to the helper
+    (`cur = then(cur)`) gives the helper the node it held before.
+  - A helper that may return early (`if n < 1: return None`) or that has a
+    decorator still has the node it makes in the drawing, with its type.
+  - A warning of a line in another file names that file.
+  - A connection of a helper that a run refuses (a second one into a port, a
+    pair connected twice, two types that do not go together) is an error of
+    the drawing too, at the line of the body's call, in the run's words.
+  - `connect` refuses a pair that a helper joins already
+    (`duplicate_connection`), where it wrote a second connection.
+    `deleteEdge` of such an edge says which call writes it
+    (`connection_elsewhere`), where it said "Edge not found".
+  - An end on what an object holds (`n.x.In`) is no longer drawn as a port
+    named `x.In` of `n`, which gave a false second producer where `n.x` was
+    set to another node between two connections. It is left out and said
+    (`end_not_read`).
 - **What one node does to a value no longer changes what another reads.** One
   output connected to two nodes gave both the same list: where one appended to
   it, the other read the longer list or not, as they happened to fire. A task
@@ -1974,6 +2002,22 @@ and Claude Code a turn as well.
   `output_validators` is renamed, or refused, in the same way, and so is a port
   in the `inputs` of a `@viewer` or a `@streamblocks`. A list written out refused
   the rename before, and one the file computes kept the old word.
+- `renamePort` and `deleteEntityPort` follow the port on every node of its class.
+  Both answered `ok` and left the old word for a node that the workflow does not
+  make by a plain `x = Take()`: one of a tuple of calls, another name of a node,
+  a node that a helper makes or is given, one made in an `if` or a loop, or one
+  of a subclass or a helper in another file. The next run then failed. The word
+  is renamed where the file says that the node is one of the class, and the
+  deletion refused at that line. A deletion is no longer refused for a name that
+  held such a node above and holds one of another class at the word. Where the
+  file does not say what the node is, as in `x, z = pair()`, for an item of a
+  list, for a field of an object that is given the node, or in a function that
+  is given `locals()`, the edit is written and the reply has a warning with the
+  line and what to write there (`renamed_port_named`, `deleted_port_named`). A
+  word that is computed, as in `getattr(x, p)`, is said at the line that gives
+  it. `docs/sidecar.md` lists what is followed and the few forms that are
+  neither followed nor said, as a class of a module that another file imports by
+  a text it computes.
 - The direction a port declares is its side, whatever the port is called.
   `Report = Port[str](direction="in")` is an input for an inferred `action`,
   which consumes it; it was taken for an output by its name, so that the action

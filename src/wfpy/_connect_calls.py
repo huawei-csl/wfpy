@@ -50,13 +50,15 @@ _SCOPES = (
 
 
 class ConnectNames:
-    """Which names of one file are wfpy's `connect`."""
+    """Which names of one file are wfpy's `connect`, in the text its index has
+    of it now: a reader of another text makes another (`Reader`)."""
 
     def __init__(self, file: Path, index: ProjectIndex) -> None:
         self.file = file
         self.index = index
         self._functions: list[ast.FunctionDef | ast.AsyncFunctionDef] | None = None
         self._said: dict[tuple[str, int], bool] = {}
+        self._top: dict[tuple[str, int, int | None], str | None] = {}
 
     def is_connect(self, callee: str, line: int) -> bool:
         """Whether `callee` (`connect`, `w.connect`), called at `line`, is
@@ -85,6 +87,8 @@ class ConnectNames:
             if _facts_of(function).own[head]:
                 above = [s for s in _on_the_way(function.body, line) if head in _bound_by(s)]
                 return bool(above) and not any(_is_none(stmt, head) for stmt in above)
+        if head in _declared_global(tree):
+            return False  # whether that function has run is a run's to say
         return not any(_is_none(b.stmt, head) for b in module_bindings(tree, head))
 
     # ── What a name stands for ────────────────────────────────────────
@@ -117,7 +121,7 @@ class ConnectNames:
             values = [stmt for stmt in given if not _is_none(stmt, expr.id)]
             origins = {self._given(stmt, expr.id, scopes[place:], None, depth) for stmt in values}
             return origins.pop() if len(origins) == 1 else None
-        return self._at_top(expr.id, depth)
+        return self._at_top(expr.id, depth, at)
 
     def _attribute(self, of: str, name: str, at: int | None, depth: int) -> str | None:
         whole = f"{of}.{name}"
@@ -135,13 +139,25 @@ class ConnectNames:
             return None
         return ConnectNames(file, self.index)._at_top(name, depth + 1)
 
-    def _at_top(self, name: str, depth: int) -> str | None:
-        """What `name` stands for at the file's top level."""
+    def _at_top(self, name: str, depth: int, at: int | None = None) -> str | None:
+        """What `name` stands for at the file's top level, at line `at` of it
+        or once it has run; read once, for a file of many functions asks it in
+        each."""
+        key = (name, depth, at)
+        if key not in self._top:
+            self._top[key] = self._read_at_top(name, depth, at)
+        return self._top[key]
+
+    def _read_at_top(self, name: str, depth: int, at: int | None) -> str | None:
         tree = self.index.tree(self.file)
-        if tree is None or depth > 16 or name in _declared_global(tree):
+        if tree is None or depth > 16:
             return None
         bound = [b.stmt for b in module_bindings(tree, name) if not _is_none(b.stmt, name)]
+        if at is not None:
+            bound = [stmt for stmt in bound if stmt.lineno < at] or bound
         origins = {self._given(stmt, name, [], stmt.lineno, depth) for stmt in bound}
+        if name in _declared_global(tree):
+            origins |= self._given_by_functions(tree, name, depth)
         for star in _star_imports(tree):
             source, _dotted = self.index._import_source(self.file, star)
             if (
@@ -153,6 +169,26 @@ class ConnectNames:
         if not origins and name in _wfpy_names() and not module_bindings(tree, name):
             return f"wfpy.{name}"
         return origins.pop() if len(origins) == 1 else None
+
+    def _given_by_functions(self, tree: ast.Module, name: str, depth: int) -> set[str | None]:
+        """What the functions that bind `name` of the top level (`global
+        name`) give it."""
+        origins: set[str | None] = set()
+        declared = [
+            part for part in ast.walk(tree) if isinstance(part, ast.Global) and name in part.names
+        ]
+        for function in self.functions():
+            own = [part for part in own_parts(function) if part in declared]
+            if not own:
+                continue
+            declared = [part for part in declared if part not in own]
+            facts = _facts_of(function)
+            given = facts.given.get(name, [])
+            if len(given) + len(own) != facts.own[name]:
+                return {None}  # a loop's target, a `del`, ...
+            values = [stmt for stmt in given if not _is_none(stmt, name)]
+            origins |= {self._given(stmt, name, [function], None, depth) for stmt in values}
+        return {None} if declared else origins  # one in a class
 
     def _given(
         self,
