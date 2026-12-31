@@ -1323,7 +1323,11 @@ def _held_to_its_engine(read: _Table, engine: Engine) -> tuple[str, str]:
             f"{read.where('model')}: the engine '{engine.name}' has no model {model!r}. It has "
             f"{', '.join(listed)}"
         )
-    return str(model), _engines.table_as_text({k: v for k, v in table.items() if k in rules})
+    values = {key: value for key, value in table.items() if key in rules}
+    if isinstance(values.get("dtype"), dict) and [*values["dtype"]] == ["default"]:
+        # One load written in two ways: two tables of it share a model.
+        values["dtype"] = values["dtype"]["default"]
+    return str(model), _engines.table_as_text(values)
 
 
 def unused_hosts(

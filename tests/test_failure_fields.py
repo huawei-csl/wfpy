@@ -38,7 +38,7 @@ from test_failure_lines import (
     _run,
     _tokenizer,
 )
-from wfpy import _failure_fields, _generation_runtime
+from wfpy import _engines, _failure_fields, _generation_runtime
 from wfpy import _model_host as host_program
 from wfpy._agent_text import HostText
 from wfpy._failure_fields import MOST_CHARS, fields_of, parts_read
@@ -367,9 +367,14 @@ def _through(ask: Callable[[Path], Any], folder: Path) -> tuple[dict[str, Any], 
     return fields_of(said), str(said)
 
 
+def _of_the_hub(name: str, model: str, **more: Any) -> ModelTable:
+    """A model's table with the engine that a file which names none gives it."""
+    return ModelTable(name, model=model, runs_on=_engines.driver(), **more)
+
+
 def _failed(exc: Exception, **more: Any) -> Exception:
     """As a firing of the agent ``painter`` raises it."""
-    vega = ModelTable("vega", model="segmind/Segmind-Vega", token_env="THE_HUB")
+    vega = _of_the_hub("vega", "segmind/Segmind-Vega", token_env="THE_HUB")
     ink = LoraTable("ink", model="org/ink", weight_name="ink.safetensors", token_env="INKS")
     return _generation_runtime._with_context(
         exc, "painter", vega, "7714c43d0", [(ink, 1.0)], "default", **more
@@ -437,7 +442,7 @@ def test_a_lora_that_is_not_here_is_named_beside_its_model() -> None:
     assert fields["command"] == "wfpy models pull --lora ink"
     assert fields["pull"][:5] == ["wfpy", "models", "pull", "--lora", "ink"]
     # Into the cache of the host that lacks it.
-    big, vega = HostTable(name="big"), ModelTable("vega", model="org/vega")
+    big, vega = HostTable(name="big"), _of_the_hub("vega", "org/vega")
     said = _generation_runtime._with_context(exc, "painter", vega, None, [], "big", fetch_to=big)
     pull = ["wfpy", "models", "pull", "--lora", "ink", "--host", "big"]
     assert (fields_of(said)["pull"], fields_of(said)["command"]) == (pull, " ".join(pull))
@@ -449,7 +454,7 @@ def test_a_lora_that_is_not_here_is_named_beside_its_model() -> None:
 
 def test_a_model_whose_name_has_a_space_is_pulled_by_the_line_as_by_the_field() -> None:
     exc = ModelHostError("not-cached", "why")
-    table = ModelTable("two words", model="org/m")
+    table = _of_the_hub("two words", "org/m")
     said = _generation_runtime._with_context(
         exc, "painter", table, None, [], "default", fetch_to=HostTable(name="default")
     )
