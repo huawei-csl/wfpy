@@ -319,6 +319,7 @@ def test_a_model_that_two_hosts_load_is_looked_for_on_each(
     assert status == 1 and str(tmp_path / "other") in rows["absent"]["reason"]
 
 
+@pytest.mark.parametrize("granted", [False, True])
 @pytest.mark.parametrize("host", ["bare", "lost"])
 def test_a_pull_that_would_fail_as_the_check_did_is_not_said_to_fetch_it(
     tmp_path: Path,
@@ -327,16 +328,24 @@ def test_a_pull_that_would_fail_as_the_check_did_is_not_said_to_fetch_it(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
     host: str,
+    granted: bool,
 ) -> None:
-    """The host has no diffusers, or cannot start: a pull needs both."""
+    """The host has no diffusers, or cannot start: a pull needs both, and so
+    does the download of a run that has the leave for it."""
     python = bare_python if host == "bare" else str(tmp_path / "no-such-python")
     tables = TABLES.replace('model = "org/absent"', f'model = "org/absent"\nhost = "{host}"')
     hosts = f"[hosts.{host}]\npython = {json.dumps(python)}\n"
-    source = _flow_file(tmp_path, stub_python, tables, host=hosts)
+    source = _flow_file(tmp_path, stub_python, tables, host=hosts, download=granted)
     _, text, err = _needed(monkeypatch, capsys, source)
-    fetched = [line for line in text.splitlines() if line.startswith("    fetch it: ")]
+    way = "    a run may download it (" if granted else "    fetch it: "
+    ways = [line for line in text.splitlines() if line.startswith(way)]
     assert "its engine cannot be used" in text or "its host cannot start" in text, text + err
-    assert len(fetched) == 2 and not any("pull absent" in line for line in fetched), text
+    assert len(ways) == (1 if granted else 2), text  # not the model of that host
+    assert not any("pull absent" in line for line in ways), text
+    _, said, err = _needed(monkeypatch, capsys, source, "--json")
+    offers = {row["name"]: (row["pull"], row["mayDownload"]["allowed"]) for row in said["needed"]}
+    assert offers.pop("absent") == (None, False), said
+    assert all(pull is not None for pull, _ in offers.values()), said
 
 
 def test_models_needed_sizes_asks_the_hub_what_it_would_fetch_and_fetches_nothing(
