@@ -2861,7 +2861,7 @@ def _pictures(model: DiffusersModel, request: dict[str, Any], job: Any) -> str |
             raise HostError("bad-options", said)
     _refuse_a_file_named_twice(loras, [lora["file"] for lora in loras])
     adapters = _attached(model, pipe, loras, request["name"], job)
-    with _its_scheduler(pipe, scheduler), _its_loras(pipe, adapters, loras):
+    with _its_scheduler(pipe, scheduler), _its_loras(pipe, adapters, loras, job):
         result = _called(pipe, call, torch, job)
     pictures = list(getattr(result, "images", None) or [])
     if len(pictures) != len(outputs):
@@ -2997,14 +2997,16 @@ def _takes_only(options: dict[str, Any], takes: tuple[str, ...], what: str) -> N
 
 
 @contextlib.contextmanager
-def _its_loras(pipe: Any, adapters: list[str], loras: list[dict[str, Any]]) -> Iterator[None]:
+def _its_loras(
+    pipe: Any, adapters: list[str], loras: list[dict[str, Any]], job: Any
+) -> Iterator[None]:
     """The LoRAs of one generation, on at their weights just before it, and off
     after it however it ends: the model's next call, of any form, runs without
     them."""
     if not adapters:
         yield
         return
-    _turn_on(pipe, adapters, loras)  # one that fails turns them off itself
+    _turn_on(pipe, adapters, loras, job)  # one that fails turns them off itself
     try:
         yield
     finally:
@@ -3893,13 +3895,17 @@ def _refusal(exc: BaseException) -> str:
 _REFUSAL_CHARS = 400
 
 
-def _turn_on(pipe: Any, adapters: list[str], loras: list[dict[str, Any]]) -> None:
+def _turn_on(pipe: Any, adapters: list[str], loras: list[dict[str, Any]], job: Any) -> None:
     """The call's LoRAs on, each at its weight, and no other: under the
     model's lock, before the call."""
     weights = [float(lora.get("weight", 1.0)) for lora in loras]
     try:
         pipe.set_adapters(adapters, weights)
         pipe.enable_lora()
+    except _oom_types(sys.modules["torch"]) as exc:  # nor after this one
+        traceback.print_exc()
+        doing = "turning on the LoRAs of"
+        raise job.error("out-of-memory", doing, untrusted=True, cause=exc) from None
     except Exception as exc:  # noqa: BLE001 - the pipeline is not called again
         traceback.print_exc()
         _turn_off(pipe)

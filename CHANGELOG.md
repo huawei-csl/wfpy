@@ -84,8 +84,8 @@ and Claude Code a turn as well.
   sound is under a hidden name (`.NAME.part.png`) until every output of the firing
   is made, where each had its own name as soon as it was written: a viewer that
   watches the folder shows no file of a firing that then failed, and such a firing
-  leaves neither name. An agent that ran out of memory is told what makes its kind
-  fit: fewer seconds of a sound, fewer frames of a video, an offload or a smaller
+  leaves neither name. An agent that ran out of memory, as its LoRAs are turned on
+  too, is told what makes its kind fit: fewer seconds of a sound, fewer frames of a video, an offload or a smaller
   dtype where the model's table has none. A LoRA that is not here is said before its
   model is loaded. Each generated file has its `sizeBytes` in the run's record and
   events. For whoever writes an engine or reads a record: a kind, a `dtype`, an

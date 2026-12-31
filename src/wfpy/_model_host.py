@@ -1412,8 +1412,9 @@ def _oom_message(
     """The message of an out-of-memory error; what is loaded besides
     ``model``, which the host releases."""
     loaded = [entry for entry in host.loaded_entries() if entry.model is not model]
+    on = f" ({device})" if device else ""  # of an engine that chose none by wfpy
     head = (
-        f"host '{host.name}' ({device}) ran out of memory {doing} '{name}': {_first_line(exc)}. "
+        f"host '{host.name}'{on} ran out of memory {doing} '{name}': {_first_line(exc)}. "
         f"Loaded{' besides it' if model is not None else ''}: {_loaded_listing(loaded)}. "
     )
     if advice:
@@ -4700,8 +4701,10 @@ class _EngineJob:
         cause: BaseException | None = None,
     ) -> HostError:  # fmt: skip
         said = "" if message is None else _text_of(message)
-        torch = self._engine._torch
-        if torch is not None and isinstance(cause, _oom_types(torch)):
+        # With a ``cause`` the message is what was being done: any other error
+        # of memory that the engine says so (the computer's) reads whole too.
+        said_so = code == "out-of-memory" and cause is not None
+        if cause is not None and (said_so or isinstance(cause, self._engine._memory_errors())):
             name = str(self._asked.get("name") or "")
             said = _oom_message(
                 self._host, self.device, said, name, cause, self._model,
@@ -4892,28 +4895,27 @@ class _EngineJob:
 
     def write_sound(self, output: dict[str, Any], samples: Any, rate: int) -> None:
         # What fails here is none of the model's, which has made its sound: it
-        # stays loaded, and an engine has nothing to say of it.
-        torch = self._engine._torch
+        # stays loaded, and an engine has nothing to say of it. Each error is
+        # raised in its handler: a name for it here would keep the engine's
+        # frame, and the tensors in it (`_empty_its_frames`).
         try:
             made = self._sound_written(output, samples, rate)
         except OSError as exc:
-            failed = HostError("failed", _error_words(exc))
-        except MemoryError:
+            raise HostError("failed", _error_words(exc)) from exc
+        except MemoryError as exc:
             traceback.print_exc()
             said = "the computer has too little memory left to write this sound. "
-            failed = HostError("failed", said + "Close other programs, or make a shorter sound.")
-        except _oom_types(torch) if torch is not None else () as exc:
+            said += "Close other programs, or make a shorter sound."
+            raise HostError("failed", said) from exc
+        except self._engine._memory_errors() as exc:
             traceback.print_exc()
-            failed = self.error("out-of-memory", "generating with", cause=exc)
-        else:
-            port = output["port"]
-            if self._is_output(port):
-                known = {k: v for k, v in made.items() if k not in ("port", "path")}
-                before = self.written.get(port, {})
-                self.written[port] = {k: v for k, v in before.items() if k not in known}
-                self._of_wfpy[port] = known, _which_file(output["path"])
-            return
-        raise failed
+            raise self.error("out-of-memory", "generating with", cause=exc) from exc
+        port = output["port"]
+        if self._is_output(port):
+            known = {k: v for k, v in made.items() if k not in ("port", "path")}
+            before = self.written.get(port, {})
+            self.written[port] = {k: v for k, v in before.items() if k not in known}
+            self._of_wfpy[port] = known, _which_file(output["path"])
 
     def _sound_written(self, output: dict[str, Any], samples: Any, rate: int) -> dict[str, Any]:
         port = output["port"]
@@ -4970,7 +4972,14 @@ def _which_file(path: Any) -> tuple[int, ...] | None:
 
 def _sound_of_numbers(samples: Any, port: Any) -> _Sound:
     """A sound of an array or a list of numbers, as `_sound_samples` reads a
-    tensor: ``(channels, samples)``, or ``(samples,)`` for one channel."""
+    tensor: ``(channels, samples)``, or ``(samples,)`` for one channel. One
+    that is not made yet (a generator) is refused: what fails as it is made
+    is the model's, and said here it would be the writing's."""
+    if not hasattr(samples, "tolist") and not hasattr(samples, "__len__"):
+        raise TypeError(
+            "job.write_sound takes a tensor, an array or a list of samples, and was given a "
+            f"{type(samples).__name__}"
+        )
     rows = samples.tolist() if hasattr(samples, "tolist") else list(samples)
     if rows and isinstance(rows[0], (int, float)):
         rows = [rows]
@@ -5098,6 +5107,23 @@ def _inspect_takes(found: dict[str, Any]) -> str:
     return ""
 
 
+def _empty_its_frames(exc: BaseException) -> None:
+    """The frames of the engine's that ``exc``, and each error it was raised
+    in, holds by its traceback: emptied, and the tensors in them go. A frame
+    that has a name for its own error (``failed = ...``, ``raise failed``, or
+    ``kept = error``) is held by it as it holds it, and the two would stay on
+    the device until Python's collector runs. What is still running is left.
+    Called once the error is said: its place is read from these."""
+    seen: set[int] = set()
+    left: list[BaseException | None] = [exc]
+    while left:
+        one = left.pop()
+        if one is not None and id(one) not in seen:
+            seen.add(id(one))
+            left += [one.__context__, one.__cause__]
+            traceback.clear_frames(one.__traceback__)
+
+
 class FolderEngine(Engine):
     """The engine of a folder, in a model's process: `Engine`'s calls made
     of the functions of its ``engine.py``."""
@@ -5219,6 +5245,7 @@ class FolderEngine(Engine):
             failed = self._fault("the engine raised job.Cancelled, and nothing was stopped", exc)
         except BaseException as exc:  # noqa: BLE001 - answered, never left without a reply
             failed = self._said(function, exc, given[-1])
+            _empty_its_frames(exc)
         finally:
             given[-1]._left()
         # Once the handler has ended: the error held the call's frames, and
@@ -5243,7 +5270,7 @@ class FolderEngine(Engine):
                 where=_place_in(self.folder, exc) if code == "failed" else None,
             )  # fmt: skip
         host = _WORKER_HOST
-        if self._torch is not None and isinstance(exc, _oom_types(self._torch)):
+        if isinstance(exc, self._memory_errors()):
             doing = {"load": "loading", "generate": "generating with"}.get(function, function)
             label, model = getattr(host, "label", ""), getattr(host, "model", None)
             in_host: Any = host
@@ -5266,6 +5293,13 @@ class FolderEngine(Engine):
         else:
             said = _error_words(exc)
         return self._fault(said, exc)
+
+    def _memory_errors(self) -> tuple[type[BaseException], ...]:
+        """PyTorch's errors of a device out of memory: of the one the engine
+        chose its device by (`job.torch_device`), else of the one it has
+        imported."""
+        torch = self._torch or sys.modules.get("torch")
+        return _oom_types(torch) if torch is not None else ()
 
     def _no_words(self) -> str:
         return f"the engine '{self.name}' failed, and gave no reason"

@@ -7793,6 +7793,21 @@ def test_loras_that_cannot_be_turned_on_end_the_model_s_process(
     assert not _events(tmp_path, "pipe.call")
 
 
+def test_no_memory_to_turn_the_loras_on_is_said_with_what_to_do(
+    tmp_path: Path, stub_python: str
+) -> None:
+    folder = _pipeline(tmp_path / "models" / "m")
+    lora = _lora(tmp_path / "loras" / "style.safetensors")
+    with _stub_host(tmp_path, stub_python, WFPY_STUB_LORAS_ON="memory") as host:
+        host.request(_load(folder), timeout=60)
+        with pytest.raises(ModelHostError) as err:
+            host.request(_lora_request(tmp_path, folder, lora), timeout=60)
+    assert (err.value.code, err.value.released) == ("out-of-memory", True)
+    said = str(err.value)
+    assert "ran out of memory turning on the LoRAs of 'm': CUDA out of memory" in said
+    assert "ask for a smaller size" in said and not _events(tmp_path, "pipe.call")
+
+
 def test_review_a_first_lora_loaded_then_a_second_refused_leaves_the_next_call_plain(
     tmp_path: Path, stub_python: str
 ) -> None:

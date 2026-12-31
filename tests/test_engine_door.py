@@ -1050,6 +1050,104 @@ def test_the_memory_of_an_engine_with_pytorch_is_measured_around_it(
     assert host.request(_load(folder), timeout=30)["pid"] != loaded["pid"]
 
 
+WITH_TORCH = CODE.replace(
+    "import json, os, sys\n",
+    f"import json, os, sys\nsys.path.insert(0, {STUBS!r})\nimport torch\n",
+)
+#: A tensor of a sound that runs the device out of memory as it is read.
+FULL = (
+    "\nclass Full:\n    numel = 1\n    def __getattr__(self, name):\n"
+    "        raise torch.OutOfMemoryError('CUDA out of memory')\n"
+)
+
+
+@pytest.mark.parametrize(
+    "fails",
+    [
+        ["job.write_sound({**out, 'path': '/no/such/a.wav'}, [0.5, -0.5], 8000)"],
+        ["job.write_sound(out, Full(), 8000)"],
+        ["job.write_sound(out, Many(), 8000)"],
+        ["failed = job.error('failed', 'No.')", "raise failed"],
+        ["try:", "    Full().any", "except torch.OutOfMemoryError as error:", "    kept = error",
+         "raise job.error('out-of-memory', 'generating with', cause=kept) from kept"],
+    ],
+    ids=["the-disk", "out-of-memory", "the-computers-memory", "an-error-with-a-name",
+         "a-cause-with-a-name"],
+)  # fmt: skip
+def test_a_firing_that_failed_leaves_nothing_of_it_on_the_device(
+    tmp_path: Path, host: ModelHost, fails: list[str]
+) -> None:
+    """Its model stays, and the next firing has the room it had: the error
+    held the frame of `generate`, with the tensors in it, and a frame that
+    has a name for its error is held by it until Python's collector runs."""
+    code = WITH_TORCH.replace(
+        "    return {}\n",
+        "    import gc\n    gc.disable()\n    job.torch_device(torch)\n"
+        "    return [torch.cuda._Memory(1000)]\n",
+    ).replace(
+        "    tone(job, request)\n",
+        "    out = request['outputs'][0]\n"
+        "    log('device', mb=torch.cuda.memory_allocated() // 2**20)\n"
+        "    call = torch.cuda._Memory(700)\n    if request['prompt'] == 'bad':\n"
+        + "".join(f"        {line}\n" for line in fails)
+        + "    job.step(1, 1)\n    tone(job, request)\n",
+    )
+    code += FULL + "\nclass Many(list):\n    def tolist(self):\n        raise MemoryError\n"
+    folder = _engine(tmp_path / "e", code)
+    host.request(_load(folder), timeout=30)
+    with pytest.raises(ModelHostError) as err:
+        host.request(_generate(tmp_path, prompt="bad"), timeout=30)
+    assert not err.value.released
+    host.request(_generate(tmp_path), timeout=30)
+    assert [entry["mb"] for entry in _log(folder, "device")] == [1000, 1000]
+
+
+@pytest.mark.parametrize(
+    "fails, why, released",
+    [
+        ("raise job.error('out-of-memory', 'generating with', cause=MemoryError())",
+         "MemoryError", False),
+        ("raise job.error('out-of-memory', 'generating with', cause=OSError(12, 'No memory'))",
+         "[Errno 12] No memory", False),
+        ("raise job.error('out-of-memory', 'generating with', "
+         "cause=torch.OutOfMemoryError('CUDA out of memory'))", "CUDA out of memory", False),
+        ("job.write_sound(request['outputs'][0], Full(), 8000)", "CUDA out of memory", False),
+        ("raise torch.OutOfMemoryError('CUDA out of memory')", "CUDA out of memory", True),
+    ],
+    ids=["the-computers", "the-systems", "pytorchs", "write_sound", "raised"],
+)  # fmt: skip
+def test_out_of_memory_reads_whole_where_the_engine_chose_no_device(
+    tmp_path: Path, host: ModelHost, fails: str, why: str, released: bool
+) -> None:
+    """An engine need not ask `job.torch_device`, and its error need not be
+    PyTorch's: the person reads what ran out, why and what to do."""
+    code = WITH_TORCH.replace("    tone(job, request)\n", f"    {fails}\n") + FULL
+    folder = _engine(tmp_path / "e", code, DATA + "[options]\nseconds = {}\n")
+    host.request(_load(folder), timeout=30)
+    with pytest.raises(ModelHostError) as err:
+        host.request(_generate(tmp_path), timeout=30)
+    assert (err.value.code, err.value.released) == ("out-of-memory", released)
+    assert f"ran out of memory generating with 'm': {why}. " in str(err.value)
+    assert "()" not in str(err.value) and "ask for fewer seconds" in str(err.value)
+
+
+def test_a_sound_that_is_not_made_yet_is_refused(tmp_path: Path, host: ModelHost) -> None:
+    """What fails as a generator is read is the model's: were it said as the
+    writing's, a model out of memory would stay loaded."""
+    code = WITH_TORCH.replace(
+        "    tone(job, request)\n",
+        "    made = (Full().any for _ in range(1))\n"
+        "    job.write_sound(request['outputs'][0], made, 8000)\n",
+    )
+    folder = _engine(tmp_path / "e", code + FULL)
+    host.request(_load(folder), timeout=30)
+    with pytest.raises(ModelHostError) as err:
+        host.request(_generate(tmp_path), timeout=30)
+    assert (err.value.code, err.value.released) == ("failed", True)
+    said = "takes a tensor, an array or a list of samples, and was given a generator"
+    assert f"job.write_sound {said}" in str(err.value)
+
+
 def test_a_file_beside_the_engine_is_imported_with_a_dot(tmp_path: Path, host: ModelHost) -> None:
     """The folder is a package and not on the import path: a file of the
     engine named as one of the standard library hides nothing."""
