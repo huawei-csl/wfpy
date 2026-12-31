@@ -167,7 +167,7 @@ def _hosts_of_the_hub(source: str) -> set[str]:
     from wfpy import connectors
 
     models = connectors.load_models(source or ".").values()
-    return {table.host for table in models if table.engine == connectors.DEFAULT_ENGINE}
+    return {table.host for table in models if table.of_the_hub}
 
 
 def pull_argv(
@@ -306,7 +306,7 @@ def _of_an_agent(
     for lora, _weight in found_loras:
         # The hub's cache holds one copy of a LoRA, whichever model it is for;
         # what another engine does with it is that engine's.
-        whose = key if table.runs_on is not None else ""
+        whose = "" if table.of_the_hub else key
         lora_key = (resolved.host, whose, lora.name, gen._lora_id(lora), lora.revision,
                     lora.weight_name)  # fmt: skip
         if lora_key not in loras:
@@ -370,7 +370,7 @@ def _lora_entry(
     local = Path(lora_id).is_absolute()
     table = resolved.model
     # A hub's LoRA is pulled into a host's cache, an engine's own by its model.
-    whose = {"model": table} if table.runs_on is not None else {"host": resolved.host.name}
+    whose = {"host": resolved.host.name} if table.of_the_hub else {"model": table}
     pull = None if local else pull_argv(source, lora=lora.name, **whose)
     row: dict[str, Any] = {
         "kind": "lora",

@@ -305,12 +305,10 @@ WORKER_RELEASE_S = 10.0
 #: system for the others. Past it the load that asked fails and the worker is
 #: left as it is: its model may be generating for another firing.
 WORKER_LOOK_S = 10.0
-#: An estimate's reading of a model's files (``estimate``): its index and the
-#: headers of its weights, nothing loaded.
-WORKER_ESTIMATE_S = 60.0
-#: The start of a worker that no request's cancel bounds (an estimate's): an
-#: interpreter that imports PyTorch and diffusers, some seconds from a warm
-#: disk and many more from a cold one.
+#: What no request's cancel bounds of an estimate: the start of its worker,
+#: and its reading of a model's files (``estimate``), in which an engine
+#: imports its library: some seconds from a warm disk, and many more from a
+#: cold one.
 WORKER_START_S = 300.0
 #: The CUDA context an estimate's first worker makes to read the device.
 #: Past it the estimate goes without the device's figures, and the worker is
@@ -1414,8 +1412,9 @@ def _oom_message(
     """The message of an out-of-memory error; what is loaded besides
     ``model``, which the host releases."""
     loaded = [entry for entry in host.loaded_entries() if entry.model is not model]
+    on = f" ({device})" if device else ""  # of an engine that chose none by wfpy
     head = (
-        f"host '{host.name}' ({device}) ran out of memory {doing} '{name}': {_first_line(exc)}. "
+        f"host '{host.name}'{on} ran out of memory {doing} '{name}': {_first_line(exc)}. "
         f"Loaded{' besides it' if model is not None else ''}: {_loaded_listing(loaded)}. "
     )
     if advice:
@@ -3002,8 +3001,7 @@ def _fetch_by_its_engine(
     its ``look`` that may ask its hub, and the answer. What either raises is
     said as in the model's process (`FolderEngine._call`). Its notes go to the
     host's log."""
-    # No folder is said of the driver, which is beside this file.
-    engine = _engine_in(str(request["engine"].get("folder") or DRIVER_FOLDER))
+    engine = _engine_in(_folder_said(request["engine"]))
     engine.about = dict(request["engine"])
     host: Any = _EnginesHost(request["host"], str(request.get("scratch") or ""))
     engine.start(host)
@@ -3686,9 +3684,7 @@ def _worker_main(engine_name: str, host: int) -> None:
     engine: Engine | None = None
     no_engine = HostError("bad-request", f"no engine {engine_name!r}")
     try:
-        if engine_name == DRIVER:
-            engine = _driver().DiffusersEngine()
-        elif os.path.isabs(engine_name):
+        if os.path.isabs(engine_name):
             engine = _engine_in(engine_name)
     except HostError as exc:
         no_engine = exc  # the answer of its setup
@@ -3925,7 +3921,7 @@ class _Worker:
         self.host = host
         self.key = key
         #: The name of its engine, or the folder of the engine's code.
-        self.engine = engine.runs
+        self.engine = engine.folder
         self.label = label
         #: The host ends it (a release, a cancel past its bound, the host's
         #: end), and why, for a generation that waited for its model.
@@ -4116,7 +4112,7 @@ class _Worker:
                     number = message.get("number")
                     self._write({"op": "answer", "target": wid, "number": number, **answer})
                     continue
-                if event is not None and _in_the_host(self.engine).heard(message):
+                if event is not None and _cues_in(self.engine).heard(message):
                     continue
                 if event is not None:
                     if on_event is not None:
@@ -4232,20 +4228,15 @@ def _context_of(entry: Loaded) -> int:
 
 
 class WorkerEngine(Engine):
-    """An engine whose models run each in a worker of their own: the host's
-    side of the driver (``DRIVER``), which runs in the workers; or, for an
-    engine of a folder, of the one a request names, made for that request
-    (`_engine_of`)."""
+    """The host's side of the engine a request names, made for that request
+    (`_engine_of`): its models run each in a worker of their own."""
 
-    def __init__(
-        self, name: str, folder: str = "", about: dict[str, Any] | None = None
-    ) -> None:
+    def __init__(self, name: str, folder: str, about: dict[str, Any]) -> None:
         self.name = name
-        #: The folder of its code, and what its request says of it; "" for
-        #: the driver. ``runs`` is what a worker is told.
+        #: The folder of its code, which its workers are told, and what its
+        #: request says of it.
         self.folder = folder
-        self.runs = folder or name
-        self.about = about or {}
+        self.about = about
 
     def load(self, request: dict[str, Any], job: Job) -> Any:
         host = job.host
@@ -4275,7 +4266,7 @@ class WorkerEngine(Engine):
             # host killed for a cancel left none (``_Worker.call``).
             host.unclaim(worker)
         job.pid = worker.pid
-        _in_the_host(self.folder or self.name).before_the_pool(request)
+        _cues_in(self.folder).before_the_pool(request)
         # The time its engine took to import its library (``start``) is the
         # process's, and not the load's own.
         job.start_s += float(reply.pop("engineStartMs", 0)) / 1000
@@ -4369,10 +4360,8 @@ class WorkerEngine(Engine):
                 "estimate",
                 {"request": request},
                 what="estimate",
-                # An engine of a folder imports its library in its ``start``,
-                # which is asked here; the driver at the setup.
-                timeout=WORKER_START_S if self.folder else WORKER_ESTIMATE_S,
-                bound="WORKER_START_S" if self.folder else "WORKER_ESTIMATE_S",
+                timeout=WORKER_START_S,
+                bound="WORKER_START_S",
                 end_past=True,
             )
             host.estimate_device(worker)
@@ -4575,6 +4564,8 @@ class _EngineModel:
         #: generation's peak is no figure of the model.
         self.offload = "none"
         self.described: dict[str, Any] = {}
+        #: What its load was given as its table.
+        self.table: dict[str, Any] = {}
 
 
 #: The most characters of one note of an engine's, and the most bytes of all
@@ -4710,8 +4701,10 @@ class _EngineJob:
         cause: BaseException | None = None,
     ) -> HostError:  # fmt: skip
         said = "" if message is None else _text_of(message)
-        torch = self._engine._torch
-        if torch is not None and isinstance(cause, _oom_types(torch)):
+        # With a ``cause`` the message is what was being done: any other error
+        # of memory that the engine says so (the computer's) reads whole too.
+        said_so = code == "out-of-memory" and cause is not None
+        if cause is not None and (said_so or isinstance(cause, self._engine._memory_errors())):
             name = str(self._asked.get("name") or "")
             said = _oom_message(
                 self._host, self.device, said, name, cause, self._model,
@@ -4902,28 +4895,27 @@ class _EngineJob:
 
     def write_sound(self, output: dict[str, Any], samples: Any, rate: int) -> None:
         # What fails here is none of the model's, which has made its sound: it
-        # stays loaded, and an engine has nothing to say of it.
-        torch = self._engine._torch
+        # stays loaded, and an engine has nothing to say of it. Each error is
+        # raised in its handler: a name for it here would keep the engine's
+        # frame, and the tensors in it (`_empty_its_frames`).
         try:
             made = self._sound_written(output, samples, rate)
         except OSError as exc:
-            failed = HostError("failed", _error_words(exc))
-        except MemoryError:
+            raise HostError("failed", _error_words(exc)) from exc
+        except MemoryError as exc:
             traceback.print_exc()
             said = "the computer has too little memory left to write this sound. "
-            failed = HostError("failed", said + "Close other programs, or make a shorter sound.")
-        except _oom_types(torch) if torch is not None else () as exc:
+            said += "Close other programs, or make a shorter sound."
+            raise HostError("failed", said) from exc
+        except self._engine._memory_errors() as exc:
             traceback.print_exc()
-            failed = self.error("out-of-memory", "generating with", cause=exc)
-        else:
-            port = output["port"]
-            if self._is_output(port):
-                known = {k: v for k, v in made.items() if k not in ("port", "path")}
-                before = self.written.get(port, {})
-                self.written[port] = {k: v for k, v in before.items() if k not in known}
-                self._of_wfpy[port] = known, _which_file(output["path"])
-            return
-        raise failed
+            raise self.error("out-of-memory", "generating with", cause=exc) from exc
+        port = output["port"]
+        if self._is_output(port):
+            known = {k: v for k, v in made.items() if k not in ("port", "path")}
+            before = self.written.get(port, {})
+            self.written[port] = {k: v for k, v in before.items() if k not in known}
+            self._of_wfpy[port] = known, _which_file(output["path"])
 
     def _sound_written(self, output: dict[str, Any], samples: Any, rate: int) -> dict[str, Any]:
         port = output["port"]
@@ -4946,7 +4938,7 @@ class _EngineJob:
         down at its dtype, for which float32 is the cure."""
         said = getattr(self._model, "described", {})
         dtype = str(said.get("dtype") or "")
-        may = "dtype" in (self._engine.about.get("takes") or []) and dtype != "float32"
+        may = "float32" in (self._engine.about.get("dtypes") or []) and dtype != "float32"
         float32 = f'dtype = "float32" in {self._table()}.'
         cure = "Try another prompt or seed."
         if not sound.finite and dtype:
@@ -4980,7 +4972,14 @@ def _which_file(path: Any) -> tuple[int, ...] | None:
 
 def _sound_of_numbers(samples: Any, port: Any) -> _Sound:
     """A sound of an array or a list of numbers, as `_sound_samples` reads a
-    tensor: ``(channels, samples)``, or ``(samples,)`` for one channel."""
+    tensor: ``(channels, samples)``, or ``(samples,)`` for one channel. One
+    that is not made yet (a generator) is refused: what fails as it is made
+    is the model's, and said here it would be the writing's."""
+    if not hasattr(samples, "tolist") and not hasattr(samples, "__len__"):
+        raise TypeError(
+            "job.write_sound takes a tensor, an array or a list of samples, and was given a "
+            f"{type(samples).__name__}"
+        )
     rows = samples.tolist() if hasattr(samples, "tolist") else list(samples)
     if rows and isinstance(rows[0], (int, float)):
         rows = [rows]
@@ -5108,6 +5107,23 @@ def _inspect_takes(found: dict[str, Any]) -> str:
     return ""
 
 
+def _empty_its_frames(exc: BaseException) -> None:
+    """The frames of the engine's that ``exc``, and each error it was raised
+    in, holds by its traceback: emptied, and the tensors in them go. A frame
+    that has a name for its own error (``failed = ...``, ``raise failed``, or
+    ``kept = error``) is held by it as it holds it, and the two would stay on
+    the device until Python's collector runs. What is still running is left.
+    Called once the error is said: its place is read from these."""
+    seen: set[int] = set()
+    left: list[BaseException | None] = [exc]
+    while left:
+        one = left.pop()
+        if one is not None and id(one) not in seen:
+            seen.add(id(one))
+            left += [one.__context__, one.__cause__]
+            traceback.clear_frames(one.__traceback__)
+
+
 class FolderEngine(Engine):
     """The engine of a folder, in a model's process: `Engine`'s calls made
     of the functions of its ``engine.py``."""
@@ -5229,6 +5245,7 @@ class FolderEngine(Engine):
             failed = self._fault("the engine raised job.Cancelled, and nothing was stopped", exc)
         except BaseException as exc:  # noqa: BLE001 - answered, never left without a reply
             failed = self._said(function, exc, given[-1])
+            _empty_its_frames(exc)
         finally:
             given[-1]._left()
         # Once the handler has ended: the error held the call's frames, and
@@ -5253,7 +5270,7 @@ class FolderEngine(Engine):
                 where=_place_in(self.folder, exc) if code == "failed" else None,
             )  # fmt: skip
         host = _WORKER_HOST
-        if self._torch is not None and isinstance(exc, _oom_types(self._torch)):
+        if isinstance(exc, self._memory_errors()):
             doing = {"load": "loading", "generate": "generating with"}.get(function, function)
             label, model = getattr(host, "label", ""), getattr(host, "model", None)
             in_host: Any = host
@@ -5276,6 +5293,13 @@ class FolderEngine(Engine):
         else:
             said = _error_words(exc)
         return self._fault(said, exc)
+
+    def _memory_errors(self) -> tuple[type[BaseException], ...]:
+        """PyTorch's errors of a device out of memory: of the one the engine
+        chose its device by (`job.torch_device`), else of the one it has
+        imported."""
+        torch = self._torch or sys.modules.get("torch")
+        return _oom_types(torch) if torch is not None else ()
 
     def _no_words(self) -> str:
         return f"the engine '{self.name}' failed, and gave no reason"
@@ -5300,8 +5324,13 @@ class FolderEngine(Engine):
         )
 
     def _advice(self, name: str, job: _EngineJob) -> str:
-        """What makes what a ``job`` was asked fit, of what this engine takes."""
+        """What makes what a ``job`` was asked fit, of what this engine takes
+        and the model's table does not have yet."""
         takes, kind = self.about.get("takes") or [], str(job._asked.get("kind") or "")
+        table = job._asked["table"] if job._model is None else job._model.table
+        offload, dtype = table.get("offload", "none"), table.get("dtype")
+        dtype = dtype.get("default") if isinstance(dtype, dict) else dtype
+        halves = {"float16", "bfloat16"} & {*(self.about.get("dtypes") or [])}
         ways = ["give the host more memory"]
         if kind == "video":
             # Its decode takes the most: 32 GB is not enough for one of some
@@ -5311,8 +5340,10 @@ class FolderEngine(Engine):
             ways += ["ask for fewer frames"] if "frames" in takes else []
         ways += ["ask for a smaller size"] if "size" in takes and kind != "audio" else []
         ways += ["ask for fewer seconds"] if "seconds" in takes and kind == "audio" else []
-        ways += [f"set an offload in [models.{name}]"] if "offload" in takes else []
-        ways += [f"set a smaller dtype in [models.{name}]"] if "dtype" in takes else []
+        if "offload" in takes and offload == "none":
+            ways.append(f"set an offload in [models.{name}]")
+        if halves and dtype == "float32":
+            ways.append(f"set a smaller dtype in [models.{name}]")
         said = ways[0] if len(ways) == 1 else f"{', '.join(ways[:-1])}, or {ways[-1]}"
         return f"{said[:1].upper()}{said[1:]}."
 
@@ -5626,6 +5657,7 @@ class FolderEngine(Engine):
             raise Cancelled()
         value = self._call("load", asked, door)
         model = _EngineModel(value, asked["name"], host, door.device, door.call_mb)
+        model.table = asked["table"]
         model.offload = "model" if weights == 0 else "none"
         figure = weights if door.weights_mb is None else door.weights_mb
         if figure is None and self._torch is not None:
@@ -6409,9 +6441,8 @@ class _FakeCues(FolderEngine):
             time.sleep(_POLL_S)
 
 
-#: The driver's name: every other engine is a folder's (`_engine_in`).
-DRIVER = "diffusers"
-#: Its folder, beside this file, and its code.
+#: The folder of wfpy's own engine, beside this file, and its code: the one
+#: engine a request gives no folder of (`_folder_said`).
 DRIVER_FOLDER = os.path.join(os.path.dirname(_FAKE_FOLDER), "diffusers")
 DRIVER_FILE = os.path.join(DRIVER_FOLDER, "driver.py")
 
@@ -6446,23 +6477,31 @@ def _driver() -> Any:
     return sys.modules[name]
 
 
-def _in_the_host(engine: str) -> Engine:
-    """What answers in the host for an engine, by its name or its folder:
-    `Engine`'s calls that say "In the host". No engine's code is loaded for
-    it, and the driver has none of these."""
-    return Engine() if engine == DRIVER else _engine_in(engine)
+def _cues_in(folder: str) -> Engine:
+    """What answers in the host for an engine, by its folder: `Engine`'s calls
+    that say "In the host", which the fake engine's test hooks alone have. No
+    engine's code is loaded for it."""
+    return _FakeCues(folder) if folder == _FAKE_FOLDER else Engine()
+
+
+def _folder_said(about: dict[str, Any]) -> str:
+    """The folder of the engine a request names. wfpy gives none of its own
+    (`_engines.Engine.host_said`): a host that is shown wfpy at another path
+    has its own copy."""
+    folder = about.get("folder")
+    if folder == "":
+        return DRIVER_FOLDER
+    if not isinstance(folder, str) or not os.path.isabs(folder):
+        raise HostError("bad-request", f"the engine's folder {folder!r} is not absolute")
+    return folder
 
 
 def _engine_of(said: Any) -> Engine:
     """The host's side of the engine a request names, by what wfpy says of
-    it: only the driver has no folder. What is said of an engine is of the
-    request's model (its files), so two models of one folder share nothing
-    here."""
+    it, which is of the request's model (its files), so two models of one
+    folder share nothing here."""
     about = said if isinstance(said, dict) else {}
-    folder = str(about.get("folder") or "")
-    if not os.path.isabs(folder) and about.get("name") != DRIVER:
-        raise HostError("bad-request", f"the engine's folder {folder!r} is not absolute")
-    return WorkerEngine(str(about.get("name")), folder, about)
+    return WorkerEngine(str(about.get("name")), _folder_said(about), about)
 
 
 # ── The host ─────────────────────────────────────────────────────────────

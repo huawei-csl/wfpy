@@ -404,8 +404,8 @@ def test_what_the_default_engine_takes_is_read_from_its_data_file(
 
     file = tmp_path / "connectors.toml"
     for key, must in (
-        ('dtype = "bfloat16"', "dtype must be one of auto, float16, float32, not 'bfloat16'"),
-        ('dtype = { vae = "bfloat16" }', "dtype.vae must be one of auto, float16, float32, not"),
+        ('dtype = "bfloat16"', "dtype must be one of auto, float32, float16, not 'bfloat16'"),
+        ('dtype = { vae = "bfloat16" }', "dtype.vae must be one of auto, float32, float16, not"),
         ('offload = "group"', "offload must be one of none, model, sequential, not 'group'"),
     ):
         file.write_text(f'[models.a]\nmodel = "o/a"\n{key}\n')
@@ -477,8 +477,8 @@ def test_a_model_is_asked_for_in_one_form_whatever_its_engine(tmp_path: Path) ->
     """A load of the default engine's has nothing of its own: the values of
     its table, and what the agent asks, as any engine reads them."""
     clip = connectors.ModelTable(
-        "clip", model="org/clip", dtype="bfloat16", dtype_parts=(("vae", "float32"),),
-        offload="model", vae_tiling=True,
+        "clip", model="org/clip", runs_on=_engines.driver(),
+        values='{"dtype": {"default": "bfloat16", "vae": "float32"}, "vae_tiling": true}',
     )  # fmt: skip
     hum = connectors.ModelTable("hum", engine="foley", values='{"voice": "low"}',
                                 runs_on=_engine(tmp_path))  # fmt: skip
@@ -494,7 +494,7 @@ def test_a_model_is_asked_for_in_one_form_whatever_its_engine(tmp_path: Path) ->
         {"agent": "bark", "inputs": ["text", "reference"], "options": {"fps": 8}}
     ]  # fmt: skip
     assert ours["table"] == {
-        "dtype": {"default": "bfloat16", "vae": "float32"}, "offload": "model",
+        "dtype": {"default": "bfloat16", "vae": "float32"}, "offload": "none",
         "vae_tiling": True, "revision": "r1",
     }  # fmt: skip
     assert theirs["table"] == {"voice": "low", "revision": "r1"}
@@ -709,7 +709,7 @@ def test_another_engines_sampler_is_refused_where_the_default_one_is_broken(
 
 
 @pytest.mark.parametrize("left_out", ["dtype", "offload", "sampler"])
-def test_a_default_engine_that_lists_less_stops_no_model(
+def test_a_default_engine_that_lists_less_is_read_as_any_other(
     left_out: str,
     project: Path,
     tmp_path: Path,
@@ -717,8 +717,8 @@ def test_a_default_engine_that_lists_less_stops_no_model(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     """A data file that is right and has no ``dtype``, no ``offload`` or no
-    ``sampler``: wfpy's own words hold for a table, every model of the project
-    is read, and nothing ends in an error of Python."""
+    ``sampler``: a table that sets what its engine does not read is refused,
+    never read without a word, and nothing ends in an error of Python."""
 
     def change(file: Path) -> str:
         text = file.read_text()
@@ -734,8 +734,15 @@ def test_a_default_engine_that_lists_less_stops_no_model(
     _another_installation(project, tmp_path, monkeypatch, change)
     keys = _engines.driver().data
     assert left_out not in keys["options" if left_out == "sampler" else "table"]
+    if left_out != "sampler":
+        with pytest.raises(connectors.SettingRefused, match=f"has no key '{left_out}'"):
+            connectors.load_models(project)
+        settings = project / ".wfpy" / "connectors.toml"
+        settings.write_text(re.sub(rf"(?m)^{left_out} = .*\n", "", settings.read_text()))
     tables = connectors.load_models(project)
-    assert (tables["paint"].dtype, tables["paint"].offload) == ("float16", "model")
+    assert (tables["paint"].dtype, tables["paint"].offload) == (
+        "auto" if left_out == "dtype" else "float16", "none" if left_out == "offload" else "model"
+    )  # fmt: skip
     assert tables["paint"].engine_fault is None
     made = run(_painting("plain"), {"In": "x"}, out_dir=str(tmp_path / "runs"),
                source_path=str(project / "flow.py"))  # fmt: skip

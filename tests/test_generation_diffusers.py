@@ -1286,6 +1286,20 @@ def test_a_shift_its_scheduler_does_not_read_is_refused_and_the_model_kept(
     assert not _events(tmp_path, "pipe.call")
 
 
+def test_a_second_image_of_one_colour_leaves_none_of_its_firing(
+    tmp_path: Path, stub_python: str
+) -> None:
+    folder = _pipeline(tmp_path / "models" / "m")
+    request = _generate(tmp_path, folder, 2)
+    second = {**request["outputs"][0], "port": "Other", "path": str(tmp_path / "b.png"), "seed": 7}
+    request["outputs"].append(second)
+    with _stub_host(tmp_path, stub_python, WFPY_STUB_NONFINITE_SEED=7) as host:
+        host.request(_load(folder), timeout=60)
+        with pytest.raises(ModelHostError, match="one colour for output 'Other'") as err:
+            host.request(request, timeout=60)
+    assert err.value.code == "blank-output" and not list(tmp_path.glob("**/*.png"))
+
+
 def test_an_image_of_one_colour_is_not_delivered_and_the_model_is_kept(
     tmp_path: Path, stub_python: str
 ) -> None:
@@ -1805,6 +1819,46 @@ def test_a_runs_generation_past_memory_mb_names_the_file_that_set_it(
     ]
 
 
+_OFFLOAD, _SMALLER = "set an offload in [models.m]", "set a smaller dtype in [models.m]"
+
+
+_PARTS = {"default": "float16", "vae": "float32"}
+
+
+@pytest.mark.parametrize(
+    ("at", "table", "ways"),
+    [
+        ("load", {}, [_OFFLOAD]),
+        ("load", {"dtype": "float16"}, [_OFFLOAD]),
+        ("load", {"dtype": "float32"}, [_OFFLOAD, _SMALLER]),
+        ("load", {"dtype": _PARTS}, [_OFFLOAD]),
+        ("load", {"dtype": {**_PARTS, "default": "float32"}}, [_OFFLOAD, _SMALLER]),
+        ("generate", {}, [_OFFLOAD]),
+        ("generate", {"dtype": "float32"}, [_OFFLOAD, _SMALLER]),
+        ("generate", {"dtype": _PARTS}, [_OFFLOAD]),
+        ("generate", {"dtype": "float32", "offload": "sequential"}, [_SMALLER]),
+        ("generate", {"dtype": "float16", "offload": "model"}, []),
+    ],
+)
+def test_out_of_memory_names_no_way_the_model_has_already(
+    tmp_path: Path, stub_python: str, at: str, table: dict[str, Any], ways: list[str]
+) -> None:
+    """A smaller dtype only where the model runs in a larger one than another
+    of its engine's, and an offload only where the table has none."""
+    folder = _video_pipeline(tmp_path / "models" / "wan", cls="WanPipeline", **WAN_T2V)
+    request = _video_generate(tmp_path, folder, {"steps": 1, "size": "64x48", "frames": 5})
+    with (
+        _stub_host(tmp_path, stub_python, WFPY_STUB_OOM=at) as host,
+        pytest.raises(ModelHostError) as err,
+    ):
+        host.request(_video_load(folder, **table), timeout=60)
+        host.request(request, timeout=60)
+    assert err.value.code == "out-of-memory"
+    said = str(err.value).partition("Give the host more memory, ")[2].partition(". ")[0]
+    told = said.rstrip(".").replace(", or ", ", ").split(", ")
+    assert told == ["ask for fewer frames", "ask for a smaller size", *ways], str(err.value)
+
+
 @pytest.mark.parametrize("at", ["load", "generate"])
 def test_out_of_memory_is_said_with_what_is_loaded(
     tmp_path: Path, stub_python: str, at: str
@@ -1820,7 +1874,7 @@ def test_out_of_memory_is_said_with_what_is_loaded(
     message = str(err.value)
     doing = "loading 'm'" if at == "load" else "generating with 'm'"
     assert f"host 'default' (cuda:0) ran out of memory {doing}: CUDA out of memory" in message
-    assert "ask for a smaller size, set an offload in [models.m], or set a smaller" in message
+    assert "ask for a smaller size, or set an offload in [models.m]." in message
     if at == "generate":
         assert message.endswith(". The model was unloaded, and loads again at its next use.")
         # The 900 MB of weights went back with the model's process.
@@ -2801,6 +2855,35 @@ def test_each_end_of_a_json_lines_pull_writes_the_fields_the_document_names(
     # download has (the document's "for a download").
     assert whole["downloaded"] is False
     assert set(whole) - common == {"downloaded", "path", "files", "bytes"}
+
+
+def test_a_pull_of_another_revision_than_the_tables_asks_for_that_one(
+    tmp_path: Path, stub_python: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _publish(tmp_path, "org/vega")
+    table = '[models.vega]\nmodel = "org/vega"\nrevision = "main"\n'
+    source = _project(tmp_path, stub_python, table, download=True)
+    monkeypatch.chdir(Path(source).parent)
+    assert _cli(monkeypatch, "models", "pull", "vega", "--revision", COMMIT) == 0
+    asked = [x["revision"] for x in _log(tmp_path) if "revision" in x]
+    assert asked and set(asked) == {COMMIT}
+
+
+def test_a_projects_empty_variant_leaves_the_agent_its_own(
+    tmp_path: Path, stub_python: str
+) -> None:
+    """The project undoes the person's ``variant`` by an empty one; what the
+    library is given is what the files of the run say."""
+    _publish(tmp_path, "org/open")
+    table = '[models.m]\nmodel = "org/open"\nvariant = ""\n'
+    source = _project(tmp_path, stub_python, table, download=True)
+    own = tmp_path / "config" / "wfpy" / "connectors.toml"
+    own.write_text(own.read_text() + 'variant = "ema"\n')
+    flow = _flow(_illustrator(options={"variant": "fp16"}))
+    _run(flow, tmp_path, source, agent_debug=True)
+    assert {x["variant"] for x in _events(tmp_path, "from_pretrained")} == {"fp16"}
+    [said] = (tmp_path / "out").rglob("i__response__0.json")
+    assert '"variant": "fp16"' in said.read_text()
 
 
 def test_a_size_the_hub_does_not_give_makes_no_total(
@@ -7304,6 +7387,22 @@ def test_a_loras_first_load_is_its_own_time_and_said_before_the_picture(
     assert len(said) == 1 and made_at and said[0] < made_at[0]
 
 
+def test_a_lora_of_an_offloaded_model_is_no_weight_on_the_device(
+    tmp_path: Path, stub_python: str
+) -> None:
+    """The host counts nothing of the model there, and of its LoRA nothing
+    either: releasing it would give no room."""
+    folder = _pipeline(tmp_path / "models" / "m")
+    lora = _lora(tmp_path / "loras" / "style.safetensors")
+    load = _load(folder, offload="model")
+    with _stub_host(tmp_path, stub_python) as host:
+        host.request(load, timeout=60)
+        made = host.request(_lora_request(tmp_path, folder, lora), timeout=60)
+        (model,) = host.request({"op": "estimate", "models": [load]}, timeout=60)["models"]
+    assert made["adaptersLoaded"][0]["weightsMb"] == LORA_MB
+    assert (model["loaded"], model["weightsMb"]) == (True, 0)
+
+
 def test_a_loras_adapter_counts_in_its_models_weights(tmp_path: Path, stub_python: str) -> None:
     folder = _pipeline(tmp_path / "models" / "m")
     lora = _lora(tmp_path / "loras" / "style.safetensors")
@@ -7679,6 +7778,63 @@ def test_an_error_as_a_picture_is_written_keeps_the_model(
     assert err.value.code == ("out-of-memory" if fails == "oom" else "failed")
     assert not err.value.released
     assert len(_events(tmp_path, "from_pretrained")) == 1
+
+
+def test_a_first_lora_is_off_after_a_second_that_has_no_room(
+    tmp_path: Path, stub_python: str
+) -> None:
+    """The first one is loaded and stays in the model: off, whatever ends the
+    load of the second, so that the next agent's picture is made without it."""
+    folder = _pipeline(tmp_path / "models" / "m")
+    small = _lora(tmp_path / "loras" / "small.safetensors")
+    big = _lora(tmp_path / "loras" / "big.safetensors", layers=400)
+    with _stub_host(tmp_path, stub_python, {"memory_mb": 60}) as host:
+        host.request(_load(folder), timeout=60)
+        request = _generate(tmp_path, folder, 2)
+        request["loras"] = [
+            {"name": "small", "model": str(small), "weight": 1.0},
+            {"name": "big", "model": str(big), "weight": 1.0},
+        ]
+        with pytest.raises(ModelHostError) as err:
+            host.request(request, timeout=60)
+        host.request(_generate(tmp_path, folder, 2), timeout=60)
+        reply = host.request(_lora_request(tmp_path, folder, small), timeout=60)
+    assert (err.value.code, err.value.released) == ("no-memory", False)
+    assert "loading LoRA 'big' into 'm' needs about" in str(err.value)
+    assert "adaptersLoaded" not in reply  # it was in the model already
+    assert [bool(loras) for loras in _loras(tmp_path)] == [False, True]
+
+
+def test_loras_that_cannot_be_turned_on_end_the_model_s_process(
+    tmp_path: Path, stub_python: str
+) -> None:
+    """What such a call left in the pipeline is not known: it is not used
+    again, and the next agent's model is built anew."""
+    folder = _pipeline(tmp_path / "models" / "m")
+    lora = _lora(tmp_path / "loras" / "style.safetensors")
+    with _stub_host(tmp_path, stub_python, WFPY_STUB_LORAS_ON="fails") as host:
+        host.request(_load(folder), timeout=60)
+        with pytest.raises(ModelHostError, match="could not turn its LoRAs on") as err:
+            host.request(_lora_request(tmp_path, folder, lora), timeout=60)
+        (built,) = _events(tmp_path, "from_pretrained")
+        assert _gone_within([built["pid"]], 15)
+    assert (err.value.code, err.value.released) == ("failed", True)
+    assert not _events(tmp_path, "pipe.call")
+
+
+def test_no_memory_to_turn_the_loras_on_is_said_with_what_to_do(
+    tmp_path: Path, stub_python: str
+) -> None:
+    folder = _pipeline(tmp_path / "models" / "m")
+    lora = _lora(tmp_path / "loras" / "style.safetensors")
+    with _stub_host(tmp_path, stub_python, WFPY_STUB_LORAS_ON="memory") as host:
+        host.request(_load(folder), timeout=60)
+        with pytest.raises(ModelHostError) as err:
+            host.request(_lora_request(tmp_path, folder, lora), timeout=60)
+    assert (err.value.code, err.value.released) == ("out-of-memory", True)
+    said = str(err.value)
+    assert "ran out of memory turning on the LoRAs of 'm': CUDA out of memory" in said
+    assert "ask for a smaller size" in said and not _events(tmp_path, "pipe.call")
 
 
 def test_review_a_first_lora_loaded_then_a_second_refused_leaves_the_next_call_plain(
@@ -8159,7 +8315,7 @@ def test_the_vae_tiles_a_video_unless_the_agent_turns_it_off(
     assert err.value.code == "out-of-memory"
     assert str(err.value).endswith(
         "Give the host more memory, set options['vae_tiling'] to true, ask for fewer frames, ask "
-        "for a smaller size, set an offload in [models.m], or set a smaller dtype in [models.m]."
+        "for a smaller size, or set an offload in [models.m]."
     ), str(err.value)
     # Where it is on, nobody is told to turn it on.
     with _stub_host(tmp_path, stub_python, WFPY_STUB_OOM="generate") as host:

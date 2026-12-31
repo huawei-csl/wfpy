@@ -251,7 +251,7 @@ accepted and does nothing, and nobody is told: leave it out.
 | `name` | the name of the model's table, `[models.NAME]` |
 | `model` | what the table says is its `model`; the table's name where it says none |
 | `kind` | `image`, `video` or `audio` |
-| `table` | what the table sets, of the keys you list in `[table]` |
+| `table` | what the table sets, of the keys you list in `[table]`, and the `default` of each it does not set |
 | `folder` | the folder of the model's files, or `None` where wfpy does not know it |
 | `asks` | what agents want of the model, a list: `[{"agent": "bark", "inputs": ["text", "video"], "options": {"steps": 8}}]`. For `load` it has one, the agent that fires |
 | `loras` | the LoRAs it will be used with, a list: each has `name`, `model` and, where your `look` found it, `file` |
@@ -280,7 +280,7 @@ other file: one that you write beside them stays in the person's folder.
 | `job.step(done, total)` | says a step has ended: how many so far, of how many for all the outputs. A stop ends the work here |
 | `job.option(name)` | what the agent wrote, or the default in `engine.toml`, or `None` |
 | `job.error(code, message, cause=None)` | what to raise to say no, and keep the model |
-| `job.write_sound(output, samples, rate)` | writes the sound, in the kind of file its `ext` says. It refuses silence |
+| `job.write_sound(output, samples, rate)` | writes the sound, in the kind of file its `ext` says. It takes a tensor, an array or a list, not a generator, and it refuses silence |
 | `job.wrote(output, **facts)` | for a file you wrote yourself, what it is: `width`, `height`, `frames` and `fps` of a video, the first two of a picture, `seconds`, `sampleRate` and `channels` of a sound. The run says them. A number of numpy's or PyTorch's will do. After `write_sound`, or said again, it adds: `ms`, how long that output took. What wfpy knows of the sound it wrote holds while the file is as `write_sound` left it. Once you write to it, tag it or put another in its place, say all of it again. wfpy sees that by the file's size and time, so it misses a file of the same size whose time you set back |
 | `job.note(text, once=False)` | a line in the run's log, below the agent |
 | `job.record(**facts)` | facts for the run's record, as `dtype`, or the `steps` of one output. In `load`, `weightsMb` says what a model that you keep off the card takes of the computer's memory |
@@ -322,7 +322,9 @@ Any other exception is a fault: wfpy says its class and its words, and ends the
 model's process. PyTorch's out-of-memory error is said as one, with what to do.
 Where it did not come from your model, as when you write a file, catch it and
 raise `job.error("out-of-memory", "generating with", cause=error)`: the person
-reads the same, and the model stays. `job.write_sound` does that by itself.
+reads the same, and the model stays. With a `cause`, your message is only what
+was being done, and wfpy makes the sentence, also for an error that is not
+PyTorch's, as Python's own `MemoryError`. `job.write_sound` does that by itself.
 `sys.exit` in a library is a fault too.
 
 ## A stop

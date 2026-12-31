@@ -213,7 +213,7 @@ class Engine:
         rules = {**self.data["extra"], **self.data["options"]}
         return {
             "name": self.name,
-            "folder": "" if self.folder == str(OWN_FOLDER / DEFAULT) else self.folder,
+            "folder": "" if self.of_the_hub else self.folder,
             "contract": self.data["contract"],
             "version": self.data["version"],
             "python": self.data["python"],
@@ -225,8 +225,30 @@ class Engine:
             ],
             "writesSound": bool(self.data["makes"].get("audio", {}).get("writes")),
             "takes": [*self.data["options"], *self.data["table"]],
+            "dtypes": self.data["table"].get("dtype", {}).get("values", []),
             "files": {name: self.data["files"][name] for name in entry.get("files", [])},
         }
+
+    @property
+    def of_the_hub(self) -> bool:
+        """Whether its models and its LoRAs are the hub's, in the hub's own
+        cache: wfpy's own engine alone, by its folder, since the token of the
+        hub goes to it (`_secret_pairs`), and one of a project may have its
+        name."""
+        return self.folder == str(OWN_FOLDER / DEFAULT)
+
+    def table_with_defaults(self, values: Mapping[str, Any]) -> dict[str, Any]:
+        """What a table gives the keys of ``[table]``, and the ``default`` of
+        each that it does not set. A ``dtype`` by part has one too, and one of
+        that alone is a text, so that what is one load is written in one way:
+        two tables of it share a model."""
+        rules = self.data["table"]
+        whole = {key: rule["default"] for key, rule in rules.items() if "default" in rule}
+        dtype = values.get("dtype")
+        if isinstance(dtype, dict):
+            parts = {**({"default": whole["dtype"]} if "dtype" in whole else {}), **dtype}
+            values = {**values, "dtype": parts["default"] if [*parts] == ["default"] else parts}
+        return {**whole, **values}
 
     def refused_extra(self) -> dict[str, str]:
         """The names of ``options["extra"]`` that the engine sets itself, each
@@ -1049,7 +1071,7 @@ def find(
     model: str = "",
     user: Path | None = None,
     workspace: Path | None = None,
-) -> Engine | None:
+) -> Engine:
     """`Finder.find`, of one engine."""
     return Finder(start, user=user, workspace=workspace).find(name, model)
 
@@ -1075,18 +1097,17 @@ class Finder:
     def shipped(self) -> dict[str, list[_Shipped]]:
         return _shipped()
 
-    def find(self, name: str, model: str = "") -> Engine | None:
+    def find(self, name: str, model: str = "") -> Engine:
         """The engine of that name: a folder the workspace's connectors file
         names, or the user's; an installed package's; wfpy's own. ``model`` is
         the table that asks, for a message.
 
         A folder of the connectors files wins over an installed package of the
         same name, the default engine's included, and says so (``replaces``).
-        None: the driver inside wfpy; a package that ships ``diffusers`` is not
-        looked for until it leaves."""
-        if name == DEFAULT and name not in self.tables:
-            return None
-        if name != "fake" and name not in self.tables and name not in self.shipped:
+        A package that ships ``diffusers`` is not looked for while wfpy has
+        its own."""
+        own = name in (DEFAULT, "fake")
+        if not own and name not in self.tables and name not in self.shipped:
             raise self._none(name, model)
         if name not in self._found:
             try:
@@ -1102,6 +1123,8 @@ class Finder:
         if name == "fake":
             return fake()
         table = self.tables.get(name)
+        if name == DEFAULT and table is None:
+            return driver()
         if table is not None:
             source = "project" if table.source == "workspace" else "user"
             replaces = "wfpy's own" if name == DEFAULT else ""
@@ -1132,10 +1155,7 @@ class Finder:
 @functools.lru_cache(maxsize=1)
 def driver() -> Engine:
     """The ``diffusers`` driver. Its folder has no ``engine.py``: its code is a
-    ``driver.py`` that the host file loads (``_driver``), and a table of it has
-    no `Engine` (`find`), since its load has a request of its own. This is for
-    the check of an agent, for its look (`_engine_look`), and for the feature
-    ``agentTransports``.
+    ``driver.py`` that the host file loads (``_driver``).
 
     `EngineRefused` where its data file is not right, as of any engine: its
     own models are refused by it (``ModelTable.engine_fault``), and a reader
@@ -1219,7 +1239,9 @@ def _listed(items: list[str], last: str = "and") -> str:
 
 
 def engine_of(table: ModelTable) -> Engine:
-    """The engine a model's table runs on, the driver inside wfpy included."""
+    """The engine a model's table runs on; the default one's for a table that
+    names none (a server's, or one whose engine cannot be used), whose
+    figures nobody asks."""
     return table.runs_on or driver()
 
 

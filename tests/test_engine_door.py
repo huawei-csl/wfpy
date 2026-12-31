@@ -14,6 +14,7 @@ import re
 import shutil
 import subprocess
 import sys
+import types
 import wave
 from pathlib import Path
 from typing import Any, Iterator
@@ -488,6 +489,43 @@ def test_a_run_says_once_that_an_engine_takes_the_place_of_another(
     assert "in place of" not in capfd.readouterr().out
 
 
+def test_a_projects_engine_called_diffusers_has_nothing_of_the_hubs(tones_project: Path) -> None:
+    """Where the models and the LoRAs of an engine are is asked of its folder,
+    not of its name: a LoRA of wfpy's own engine goes into the cache of that
+    engine's host, though the project's runs on another."""
+    folder = tones_project / "engines" / "tones"
+    tables = '[models.hum]\nmodel = "a/b"\nhost = "far"\n[hosts.far]\ndevice = "cpu"\n'
+    file = tones_project / ".wfpy" / "connectors.toml"
+
+    def hum() -> connectors.ModelTable:
+        return connectors.load_models(str(tones_project))["hum"]
+
+    file.write_text(tables)
+    assert hum().runs_on is not None and hum().of_the_hub
+    assert _engines.engine_of(hum()).host_said("a/b")["folder"] == ""
+    assert _generation_runtime.lora_host(str(tones_project)).name == "far"
+    file.write_text('[engines.diffusers]\npath = "engines/tones"\n' + tables)
+    assert not hum().of_the_hub
+    assert _engines.engine_of(hum()).host_said("a/b")["folder"] == os.path.realpath(folder)
+    assert _generation_runtime.lora_host(str(tones_project)).name == "default"
+    assert "--host" not in _models_needed.pull_argv(str(tones_project), lora="ink")
+    # A model that an agent names by its id, with no table, is run by it too.
+    asked = types.SimpleNamespace(model="c/d")
+    named = _generation_runtime.resolve(asked, {"source_path": str(tones_project)}).model
+    assert _engines.engine_of(named).folder == os.path.realpath(folder)
+
+
+@pytest.mark.parametrize("said", [{}, {"name": "diffusers"}, {"folder": None}, {"folder": "tones"}])
+def test_a_request_gives_its_engines_folder(said: dict[str, Any]) -> None:
+    """The host is told a folder, or "" for the engine beside its own file:
+    it knows none by a name."""
+    with pytest.raises(host_program.HostError, match="folder .* is not absolute") as refused:
+        host_program._engine_of(said)
+    assert refused.value.code == "bad-request"
+    own = host_program._engine_of({"name": "whatever", "folder": ""})
+    assert own.folder == str(Path(host_program.__file__).parent / "engines" / "diffusers")
+
+
 def test_an_engine_nobody_has_refuses_the_model_and_not_the_file(tmp_path: Path) -> None:
     """The other models of the file are read, and the one that names it says
     where to put the folder."""
@@ -831,6 +869,22 @@ def test_how_a_generation_of_an_engine_fails(
 
 
 @pytest.mark.parametrize(
+    ("dtypes", "told"),
+    [(["float16", "float32"], True), (["float16", "bfloat16"], False), ([], False)],
+)
+def test_a_silent_sound_names_float32_where_its_engine_has_it(
+    tmp_path: Path, host: ModelHost, dtypes: list[str], told: bool
+) -> None:
+    data = DATA + (f"\n[table]\ndtype = {{ values = {json.dumps(dtypes)} }}\n" if dtypes else "")
+    folder = _engine(tmp_path / "e", CODE.replace("    tone(job, request)\n", f"    {_SILENCE}\n"),
+                     data)  # fmt: skip
+    host.request(_load(folder), timeout=30)
+    with pytest.raises(ModelHostError, match="Try another prompt or seed.") as err:
+        host.request(_generate(tmp_path), timeout=30)
+    assert ('set dtype = "float32" in [models.' in str(err.value)) is told, str(err.value)
+
+
+@pytest.mark.parametrize(
     ("does", "file", "function"),
     [
         ("raise ValueError('no')  # here", "engine.py", "generate"),
@@ -1000,6 +1054,106 @@ def test_the_memory_of_an_engine_with_pytorch_is_measured_around_it(
         said.add(str(err.value))
     assert len(said) == 1
     assert host.request(_load(folder), timeout=30)["pid"] != loaded["pid"]
+
+
+WITH_TORCH = CODE.replace(
+    "import json, os, sys\n",
+    f"import json, os, sys\nsys.path.insert(0, {STUBS!r})\nimport torch\n",
+)
+#: A tensor of a sound that runs the device out of memory as it is read.
+FULL = (
+    "\nclass Full:\n    numel = 1\n    def __getattr__(self, name):\n"
+    "        raise torch.OutOfMemoryError('CUDA out of memory')\n"
+)
+
+
+@pytest.mark.parametrize(
+    "fails",
+    [
+        ["job.write_sound({**out, 'path': '/no/such/a.wav'}, [0.5, -0.5], 8000)"],
+        ["job.write_sound(out, Full(), 8000)"],
+        ["job.write_sound(out, Many(), 8000)"],
+        ["failed = job.error('failed', 'No.')", "raise failed"],
+        ["try:", "    of_a_library()", "except torch.OutOfMemoryError as error:",
+         "    raise job.error('out-of-memory', 'generating with', cause=error)"],
+    ],
+    ids=["the-disk", "out-of-memory", "the-computers-memory", "an-error-with-a-name",
+         "a-cause-with-a-name"],
+)  # fmt: skip
+def test_a_firing_that_failed_leaves_nothing_of_it_on_the_device(
+    tmp_path: Path, host: ModelHost, fails: list[str]
+) -> None:
+    """Its model stays, and the next firing has the room it had: the error
+    held the frame of `generate`, with the tensors in it, and a frame that
+    has a name for its error is held by it until Python's collector runs."""
+    code = WITH_TORCH.replace(
+        "    return {}\n",
+        "    import gc\n    gc.disable()\n    job.torch_device(torch)\n"
+        "    return [torch.cuda._Memory(1000)]\n",
+    ).replace(
+        "    tone(job, request)\n",
+        "    out = request['outputs'][0]\n"
+        "    log('device', mb=torch.cuda.memory_allocated() // 2**20)\n"
+        "    call = torch.cuda._Memory(700)\n    if request['prompt'] == 'bad':\n"
+        + "".join(f"        {line}\n" for line in fails)
+        + "    job.step(1, 1)\n    tone(job, request)\n",
+    )
+    code += FULL + "\nclass Many(list):\n    def tolist(self):\n        raise MemoryError\n"
+    code += "\ndef of_a_library():\n    its = torch.cuda._Memory(700)\n"
+    code += "    failed = torch.OutOfMemoryError('CUDA out of memory')\n    raise failed\n"
+    folder = _engine(tmp_path / "e", code)
+    host.request(_load(folder), timeout=30)
+    with pytest.raises(ModelHostError) as err:
+        host.request(_generate(tmp_path, prompt="bad"), timeout=30)
+    assert not err.value.released
+    host.request(_generate(tmp_path), timeout=30)
+    assert [entry["mb"] for entry in _log(folder, "device")] == [1000, 1000]
+
+
+@pytest.mark.parametrize(
+    "fails, why, released",
+    [
+        ("raise job.error('out-of-memory', 'generating with', cause=MemoryError())",
+         "MemoryError", False),
+        ("raise job.error('out-of-memory', 'generating with', cause=OSError(12, 'No memory'))",
+         "[Errno 12] No memory", False),
+        ("raise job.error('out-of-memory', 'generating with', "
+         "cause=torch.OutOfMemoryError('CUDA out of memory'))", "CUDA out of memory", False),
+        ("job.write_sound(request['outputs'][0], Full(), 8000)", "CUDA out of memory", False),
+        ("raise torch.OutOfMemoryError('CUDA out of memory')", "CUDA out of memory", True),
+    ],
+    ids=["the-computers", "the-systems", "pytorchs", "write_sound", "raised"],
+)  # fmt: skip
+def test_out_of_memory_reads_whole_where_the_engine_chose_no_device(
+    tmp_path: Path, host: ModelHost, fails: str, why: str, released: bool
+) -> None:
+    """An engine need not ask `job.torch_device`, and its error need not be
+    PyTorch's: the person reads what ran out, why and what to do."""
+    code = WITH_TORCH.replace("    tone(job, request)\n", f"    {fails}\n") + FULL
+    folder = _engine(tmp_path / "e", code, DATA + "[options]\nseconds = {}\n")
+    host.request(_load(folder), timeout=30)
+    with pytest.raises(ModelHostError) as err:
+        host.request(_generate(tmp_path), timeout=30)
+    assert (err.value.code, err.value.released) == ("out-of-memory", released)
+    assert f"ran out of memory generating with 'm': {why}. " in str(err.value)
+    assert "()" not in str(err.value) and "ask for fewer seconds" in str(err.value)
+
+
+def test_a_sound_that_is_not_made_yet_is_refused(tmp_path: Path, host: ModelHost) -> None:
+    """What fails as a generator is read is the model's: were it said as the
+    writing's, a model out of memory would stay loaded."""
+    code = WITH_TORCH.replace(
+        "    tone(job, request)\n",
+        "    made = (Full().any for _ in range(1))\n"
+        "    job.write_sound(request['outputs'][0], made, 8000)\n",
+    )
+    folder = _engine(tmp_path / "e", code + FULL)
+    host.request(_load(folder), timeout=30)
+    with pytest.raises(ModelHostError) as err:
+        host.request(_generate(tmp_path), timeout=30)
+    assert (err.value.code, err.value.released) == ("failed", True)
+    said = "takes a tensor, an array or a list of samples, and was given a generator"
+    assert f"job.write_sound {said}" in str(err.value)
 
 
 def test_a_file_beside_the_engine_is_imported_with_a_dot(tmp_path: Path, host: ModelHost) -> None:
@@ -1395,13 +1549,15 @@ def look(request, job):
     return {}
 """
     data = 'answers = ["look"]\n' + DATA + "[table]\nrevision = {}\nvariant = {}\ntoken_env = {}\n"
-    data += "[options]\nrevision = {}\nvariant = {}\n"
+    # The default of a key that no file sets is said too.
+    data += 'voice = { type = "str", default = "b" }\n[options]\nrevision = {}\nvariant = {}\n'
+    wanted = {"revision": "R1", "variant": "fp16", "voice": "b"}
     folder = _engine(tones_project / "engines" / "tones", CODE + looks, data)
     source = str(tones_project / "flow.py")
     run(pinned, inputs={"Text": ["x"]}, out_dir=str(tmp_path / "runs"), source_path=source)
     for what in ("look", "load"):
         said = [entry["request"]["table"] for entry in _log(folder, what)]
-        assert said and all(t == {"revision": "R1", "variant": "fp16"} for t in said), what
+        assert said and all(table == wanted for table in said), what
     definition: Any = getattr(pinned, "_wfpy_workflow")
     plan = build_plan(_build_workflow_graph(definition), definition)
     [entry] = _models_needed.of_plan(plan, source).entries
@@ -1416,6 +1572,37 @@ def look(request, job):
     _engine(tones_project / "engines" / "other", CODE, data)
     assert key("R1") == key("R1", 'token_env = "HUM"\n') == key(more='revision = "R1"\n')
     assert len({key(), key("R1"), key("R2"), key(engine="other")}) == 4
+
+
+@pytest.mark.parametrize(
+    ("table", "agents", "given"),
+    [
+        ("", None, {"variant": "fp16"}),
+        ("", "v1", {"variant": "v1"}),
+        ('variant = "v2"', None, {"variant": "v2"}),
+        # An empty one takes the default away, and leaves the agent its say.
+        ('variant = ""', None, {"variant": ""}),
+        ('variant = ""', "v1", {"variant": "v1"}),
+        ('revision = ""', None, {"variant": "fp16"}),
+        ('revision = ""\nvariant = "v2"', None, {"variant": "v2"}),
+    ],
+)
+def test_an_agents_own_variant_comes_before_the_data_files_default(
+    tones_project: Path, table: str, agents: str | None, given: dict[str, str]
+) -> None:
+    """What the table says is in force, then what the agent says, then the
+    ``default`` of ``engine.toml``: in the request and in the model's key."""
+    options = "[options]\nrevision = {}\nvariant = {}\n"
+    more = '[table]\nrevision = {}\nvariant = { type = "str", default = "fp16" }\n'
+    _engine(tones_project / "engines" / "tones", CODE, DATA + more + options)
+    file = tones_project / ".wfpy" / "connectors.toml"
+    text = '[engines.tones]\npath = "engines/tones"\n[models.hum]\nengine = "tones"\n'
+    file.write_text(text + table + "\n")
+    source = {"source_path": str(tones_project / "flow.py")}
+    resolved = _generation_runtime.resolve(types.SimpleNamespace(model="hum"), source)
+    variant = resolved.model.variant or agents
+    load = _generation_runtime.load_request(resolved, "audio", None, variant, False)
+    assert load["table"] == given == json.loads(load["key"])[-1]
 
 
 def test_a_run_whose_engine_is_not_there_is_refused_before_it_starts(

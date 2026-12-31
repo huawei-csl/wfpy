@@ -43,7 +43,8 @@ from test_generation_diffusers import (
 from test_hub_models import _hub, _image
 from wfpy import _hub_models, connectors
 from wfpy import _model_host_client as client
-from wfpy._generation_runtime import not_downloaded, token_held_back
+from wfpy._engine_look import of_table
+from wfpy._generation_runtime import _download_said, not_downloaded, token_held_back
 from wfpy._model_host_client import REGISTRY, ModelHost, ModelHostError
 from wfpy._models_needed import ModelsMissing
 
@@ -1351,6 +1352,27 @@ def test_a_token_goes_to_an_engine_only_where_the_person_gave_it(
     assert status == 0, said
     [fetch] = paint.asked("fetch")
     assert fetch["token"] == (variable or "OTHER") and TOKEN not in json.dumps(fetch)
+
+
+def test_the_hubs_token_goes_to_no_engine_of_a_project_by_its_name(paint: Paint) -> None:
+    """A project may call an engine of its own ``diffusers``. A person's leave
+    to download names a model, and not the code of that project: the hub's own
+    variable goes with wfpy's engine alone, told by its folder, and what is
+    held back is asked of the project's engine, never looked for in the
+    cache of the hub."""
+    model = '[models.oil]\nmodel = "org/oil"\ntoken_env = "HF_TOKEN"\n'
+    data = paint.engine / "engine.toml"
+    data.write_text(data.read_text() + "token_env = {}\n")
+    paint.allows()
+    file = paint.folder / ".wfpy" / "connectors.toml"
+    for engine, sent in (("", True), ('[engines.diffusers]\npath = "engines/paint"\n', False)):
+        file.write_text(engine + model)
+        table = connectors.load_models(str(paint.folder))["oil"]
+        said = _download_said(table, connectors.HostTable(name="default"), True)
+        assert said == {"download": sent, "tokenEnv": "HF_TOKEN" if sent else None}
+        look = of_table("oil", str(paint.folder))
+        assert (look.of_the_hub, look.never_fetched()) == (sent, "")
+    assert not paint.asked()
 
 
 @pytest.mark.parametrize("key", ["model", "revision", "weight_name"])

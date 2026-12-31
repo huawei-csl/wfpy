@@ -415,9 +415,11 @@ def test_each_process_of_a_host_answers_why_and_where(
     why = f"wfpy's file {copy / 'engines' / 'diffusers' / 'driver.py'} {_break(copy, fault)}\n"
     if process == "model":
         setup = {"id": 1, "op": "setup", "host": "default"}
-        error = _answer(copy, host_program.WORKER_ARG, setup, "diffusers")["error"]
+        folder = str(copy / "engines" / "diffusers")
+        error = _answer(copy, host_program.WORKER_ARG, setup, folder)["error"]
     else:
-        request = {"fetch": {"what": "model"}, "engine": {"name": "diffusers"}}
+        # As wfpy says its own engine: with no folder.
+        request = {"fetch": {"what": "model"}, "engine": {"name": "diffusers", "folder": ""}}
         error = _answer(copy, host_program.DOWNLOAD_ARG, request)
         assert error["ok"] is False
     assert error["code"] == "engine-missing" and error["message"].startswith(why)

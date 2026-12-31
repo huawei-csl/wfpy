@@ -564,7 +564,7 @@ revision = {}
 variant = {}
 dtype = { values = ["auto", "float32", "float16", "bfloat16"], default = "auto", parts = true }
 offload = { values = ["none", "model", "sequential", "group"], default = "none" }
-vae_tiling = {}
+vae_tiling = { default = false }
 token_env = {}
 
 [[packages]]
@@ -739,7 +739,7 @@ A plain dict. For every function but `generate`, `start` and `release`:
 | Key | What it holds |
 | --- | --- |
 | `name`, `model`, `kind` | the table's name, its `model`, and `image`, `video` or `audio` |
-| `table` | the values in force for the keys of `[table]`: the table's, the user's and the workspace's files merged; and for `revision` and `variant`, where the table gives none, the agent's option |
+| `table` | the values in force for the keys of `[table]`: the table's, the user's and the workspace's files merged, and the `default` of a key that none sets; and for `revision` and `variant`, first what `--revision` asks, then the table's, then the agent's option, then the `default`. An empty one in a table is as none written, but takes a `default` away |
 | `folder` | the model's folder: of its listed files, or what `look` said. In the `weights_mb` of an estimate it is given for listed files and for a model that is a folder, and is `None` where only the engine's `look` knows it. An estimate does not ask an engine whose listed files are not here yet, or not held to their hashes yet. A `look` is given it where a note says the model is here: then only the refusals are asked |
 | `asks` | what agents ask of it: `agent`, `inputs` (roles), `options` as written. For a `load`, the agent of this firing alone; for a `look`, the run's agents of this model. A `look` for a command that has no agent (`models list --check`) has one ask with no `agent` |
 | `loras` | the LoRAs it will be used with: `name`, `model`, `revision`, `weight_name`, `file` |
@@ -787,12 +787,12 @@ of the three engines need it, or if the driver could not be moved without it.
 | `job.cancelled(wait=0)` | whether it was, for a loop that cannot raise; it waits for a cancel up to `wait` seconds |
 | `job.option(name)` | what the agent wrote for an option of `[options]` or `[extra]`, or the data file's `default`, or `None` |
 | `job.Cancelled` | the class `step` raises, for an `except` that must let it through |
-| `job.error(code, message)` | an exception to raise: a refusal in words, the model kept. `untrusted=True` where the model can no longer be relied on; `lora=` names the LoRA at fault. With `cause=`, an error that is PyTorch's out of memory, `message` says what was being done ("loading a LoRA into"), and wfpy makes the sentence, with the figures and what makes it fit |
+| `job.error(code, message)` | an exception to raise: a refusal in words, the model kept. `untrusted=True` where the model can no longer be relied on; `lora=` names the LoRA at fault. With `cause=`, an error that is PyTorch's out of memory, or any error where the code is `out-of-memory`, `message` says what was being done ("loading a LoRA into"), and wfpy makes the sentence, with the figures and what makes it fit |
 | `job.torch_device(torch)` | the device of the host's table (`"cuda:0"`, `"mps"`, `"cpu"`), checked to run this build of PyTorch, with the host's `threads` set. From then on wfpy measures the process itself. wfpy calls it itself before the room of a load, for an engine that lists `torch` and has not |
 | `job.holds(weights_mb=, call_mb=)` | what the model takes in all, for an engine without PyTorch, or after `generate` added a LoRA to it. In a `generate` the measured peak begins anew here, so that what was added is not counted twice |
 | `job.room(mb, what, advice="")` | asks for room in the middle of a generation (a LoRA), or refuses with `no-memory`, `advice` at its end |
 | `job.wrote(output, **facts)` | says an output is written, with what the run prints and records of it: `width`, `height`, `frames`, `fps`, `seconds`, `sampleRate`, `channels`. Of a video, say `frames` and `fps`, or `seconds`: without its length an editor shows it as a picture. `ms` is the time of its own call, where each output has one. Said again of one output, the facts are added. What wfpy knows of a sound it wrote (`write_sound`) is said only while the file is as `write_sound` left it, by its inode, its size and its time: an engine that writes to it, tags it or puts another in its place says all of it again |
-| `job.write_sound(output, samples, rate)` | writes `.wav`, `.flac`, `.mp3` or `.ogg`, 16 bits a sample, with the model, the prompt, the seed and the `steps` in the file (of one output, not the total `job.step` counts: those `job.record` said, else the agent's); refuses silence and samples that are no numbers (`blank-output`, with a larger `dtype` to try where the engine takes one), and says `wrote`. `samples` is `(channels, samples)`, or `(samples,)` for one channel: a tensor on any device and of any float type, or an array, or a list. Its range is -1 to 1, and what is past it is cut there |
+| `job.write_sound(output, samples, rate)` | writes `.wav`, `.flac`, `.mp3` or `.ogg`, 16 bits a sample, with the model, the prompt, the seed and the `steps` in the file (of one output, not the total `job.step` counts: those `job.record` said, else the agent's); refuses silence and samples that are no numbers (`blank-output`, with a larger `dtype` to try where the engine takes one), and says `wrote`. `samples` is `(channels, samples)`, or `(samples,)` for one channel: a tensor on any device and of any float type, or an array, or a list. A generator is refused, since what fails as it is read is the model's. Its range is -1 to 1, and what is past it is cut there |
 | `job.note(text, once=False)` | one line under the agent's name in the run's log: a line break in it becomes a space, a control character is shown and not run, and past 2,000 characters it is cut; with `once`, one time a run for each agent |
 | `job.record(**facts)` | facts for the run's record: `pipeline`, `dtype`, and `steps`, those of one output; in `load`, `weightsMb`, what a model kept off the device takes of the computer's memory. A name by which a run reads a chat model's reply (`usage`, its tokens) is kept as `engineUsage`. One name has a meaning: the `loadMs` of each of `adaptersLoaded` is taken off the generation's time |
 | `job.host` | `name`, `device`, `threads`, `memory_mb`, `headroom_mb` of the host's table |
@@ -827,7 +827,12 @@ therefore reads the exception and not its class:
   beside its model (the writing of a file) raises
   `job.error("out-of-memory", "generating with", cause=exc)`: the same sentence,
   the model kept, and PyTorch's cache given back. `job.write_sound` does so by
-  itself.
+  itself. Neither needs `job.torch_device` to have been called: the PyTorch that
+  the engine imported tells the error.
+- **A failed call leaves nothing on the device.** Once its error is said, wfpy
+  empties the frames of the engine's that the error holds, so that a tensor of
+  a firing that failed is gone before the next one, whatever names the engine
+  gave its errors.
 - **Any other exception is `failed`**, `SystemExit` and `KeyboardInterrupt`
   included, which command-line code reused as a library raises. So are a
   `job.Cancelled` where nothing was cancelled, and a code the contract does not
@@ -992,8 +997,8 @@ process.
 Every request that names an engine carries `engine`: its `name`, the real path
 of its `folder`, its `contract`, `version`, `python`, `packages`, `answers`,
 the `defaults` of its options, the `extensions` it writes, `writesSound` (its
-`writes`), `takes` (the names of its options and table keys, for the advice of
-an error), and the `files` of the model where the data file lists them. The
+`writes`), `takes` (the names of its options and table keys) and `dtypes` (the
+values of its table's `dtype`), both for the advice of an error, and the `files` of the model where the data file lists them. The
 host needs no table of engines of its own, and its first greeting (`hello`)
 does not change. A model's process is started as
 `_model_host.py --worker <folder> <host pid>`, one for each model, as today.

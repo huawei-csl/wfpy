@@ -228,6 +228,10 @@ class StableDiffusionXLLoraLoaderMixin:
                 f"{all_adapters}."
             )
         stub.record("pipe.set_adapters", names=names, weights=weights)
+        if stub.setting("LORAS_ON") == "fails":
+            raise RuntimeError("the stand-in's LoRAs were not turned on")
+        if stub.setting("LORAS_ON") == "memory":
+            raise torch.OutOfMemoryError("CUDA out of memory.")
         # As peft's: it sets the adapters, and turns none on that is off.
         state.active = dict(zip(names, (float(w) for w in weights)))
 

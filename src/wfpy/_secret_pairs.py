@@ -160,8 +160,8 @@ def token(
     kind = "loras" if isinstance(table, connectors.LoraTable) else "models"
     own, model = users.table(kind, table.name), within or table
     turns, nowhere = [], None
-    if isinstance(model, connectors.ModelTable) and model.runs_on is not None:
-        engine = model.runs_on
+    engine = model.runs_on if isinstance(model, connectors.ModelTable) else None
+    if isinstance(model, connectors.ModelTable) and engine and not engine.of_the_hub:
         # None for one that downloads its model itself: wfpy holds a token to
         # a server only where it fetches the files.
         origin = engine.data["token_origin"]

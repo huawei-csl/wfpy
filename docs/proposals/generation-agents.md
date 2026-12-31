@@ -1025,8 +1025,7 @@ library is imported, as the host does.
   | --- | --- | --- | --- |
   | `release` | `WORKER_RELEASE_S`, 10 s | the worker killed | a pipeline's references dropped, a collection and PyTorch's cache given back; the time a worker ended for room gets to release its model and exit (`WORKER_END_S`). The review measured 0.57 to 0.85 s on the GV100 |
   | `lorasMissing` | `WORKER_LOOK_S`, 10 s | the load that asked fails; the worker, whose model may be generating for another firing, stays | the engine's look for each LoRA that has no file yet, and for the others whether the file is still there: calls to the file system |
-  | `estimate` | `WORKER_ESTIMATE_S`, 60 s | the worker killed | a model's index and the headers of its weights, nothing loaded |
-  | an estimate's `setup` | `WORKER_START_S`, 300 s | the worker killed | an interpreter that imports PyTorch and diffusers: 4.6 to 5.1 s warm on the GV100, many times that from a cold disk |
+  | `estimate` and its `setup` | `WORKER_START_S`, 300 s each | the worker killed | an interpreter that imports PyTorch and diffusers: 4.6 to 5.1 s warm on the GV100, many times that from a cold disk; the reading of a model's index and of the headers of its weights is short beside it, and nothing is loaded |
   | an estimate's `device` with `create` | `WORKER_CONTEXT_S`, 60 s | the estimate goes without the device's figures; the worker stays, marked as one that has not answered (below) | a CUDA context made |
 
   A release past its bound frees its model's memory by the kill, and its
@@ -1342,7 +1341,7 @@ Each code comes with a message written for the person who reads the run's log:
 | code | when |
 | --- | --- |
 | `bad-request` | a request the host cannot read (a fault of wfpy) |
-| `bad-options` | the pipeline refused the options before its first step (a size or frame count it does not take), and the pipeline's message is quoted; or the engine refused them before the call (a size that is not a multiple of the pipeline's factor, a `strength` that leaves no step, one LoRA file under two names of `loras`, a `dtype` or an `offload` that is none of its own). The model is kept |
+| `bad-options` | the pipeline refused the options before its first step (a size or frame count it does not take), and the pipeline's message is quoted; or the engine refused them before the call (a size that is not a multiple of the pipeline's factor, a `strength` that leaves no step, one LoRA file under two names of `loras`, a `dtype`, an `offload`, a kind of file or a search's task that is none of its own, a LoRA's weight that is no number). The model is kept |
 | `engine-missing` | the engine's packages cannot be imported by the host's interpreter; or a package one model or one output needs is missing, said before the load or the first step: `sentencepiece` and `protobuf` for a tokenizer that is one SentencePiece file (the `local` extra), `imageio` and `imageio-ffmpeg`, or an ffmpeg they can find, for an `.mp4` (the `video` extra) (see Video) or a `.flac`, `.mp3` or `.ogg` (see Sound), a package of a component class (`COMPONENT_PACKAGES`: torchsde for Stable Audio Open's scheduler) |
 | `device-unsupported` | the PyTorch build has no kernels for the device |
 | `unsupported-pipeline` | the model's pipeline cannot be cancelled between steps, diffusers makes no pipeline of the form asked (text to image, image to image, inpainting), a video agent names an image model, or an image agent a video model, or a video agent gives a reference to a model whose class takes no image and whose family's image-to-video class cannot run its weights, by its configs, or that has no such class (see Video) |
@@ -4201,7 +4200,8 @@ gave no `vae_tiling`, and the reply says so; a `true` the agent wrote is
 refused; an error of the VAE's own as its tiling is turned on or off is said
 as the VAE's (`failed`), and the pipeline is not called. An out-of-memory
 error of a video names what makes one fit: `vae_tiling` where it is off, fewer
-frames, a smaller size, an offload or a smaller dtype in the model's table. The MP4 of
+frames, a smaller size, and an offload or a smaller dtype where the model's table has
+none. The MP4 of
 the tiled run is 152 KB (h264, yuv420p, 720 by 480, 8 fps, 49 frames, 6.1 s),
 written in 0.85 s; its GIF is 6.9 MB, written in 5.4 s.
 
