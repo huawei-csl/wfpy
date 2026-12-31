@@ -911,6 +911,58 @@ has the `entity` (the class), the `port`, the `line` in the edited file, the
 
 A check left with no port reads every `File` output, and is said in the same way.
 
+Both follow the port on the nodes of its class (`x.In`, `getattr(x, "In")`,
+`TaskA.Ports.In`), in the workflows of the file and in the functions they call,
+and in each file that the request names (`usedIn`, as `portUses` gives it: a file
+where only a function makes the node, or connects it, has `workflow` `""` and no
+instances). Whether `x` is a node of the class is read from the lines that may
+have given it what it holds there: a call in a tuple, another name, a helper of
+the file, a block, or what a function is given.
+
+- It is one: `renamePort` renames the word, and `deleteEntityPort` is refused
+  (`port_in_use`, with the `line` and the `file`).
+- It is a node of another class, a name that held one of `TaskA` above included:
+  the word is left.
+- wfpy cannot tell: the word is left, the edit is written, and
+  `diagnostic.warnings` has an entry for the place, of code `renamed_port_named`
+  or `deleted_port_named`, with the `line`, and the `file` where it is another.
+  So it is for `x, z = pair()`, an item of a list, a class in a name, a field of
+  an object that is given the node, a function that is given `locals()`, and a
+  helper that the file defines twice or that a decorator may turn into another.
+- It is one on one way through the workflow and another class's on the other: it
+  is renamed, and said. A deletion is refused at that line. So it is for a name
+  that `usedIn` has and a line that wfpy does not read gives, where another line
+  gives it too, or that one is in a loop or in a workflow with parameters:
+  `usedIn` does not say which line, or which turn, made the node.
+- The word itself is computed (`getattr(x, p)`): the entry's `line` is the one
+  that gives the word, or the `getattr`'s where no line has it written whole.
+
+```text
+Line 31 still names 'In' of 'x', which may be a node of 'TaskA'. If so, write 'Input' there.
+Line 31 now names 'Input' of 'x', which may be a node of another class. If so, write 'In' there.
+Line 29 gives 'In' to getattr(x, p) of line 31. If that is a port of 'TaskA', write 'Input' on line 29.
+Line 31 may name 'In' of 'x', by getattr(x, p). If so, write 'Input' where that is given.
+```
+
+`portUses` names a file that reaches the class by its imports, those written in a
+function included: the class, a function, a method, a `lambda`, an object or a
+dict of another file that has it or was given it, and the class got by its name's
+text (`getattr(tasks, kind)()`, `import_module("tasks").TaskA()`).
+
+These are not followed, and no entry says them:
+
+- in a file other than the class's, a class of a module that is imported by a
+  text which the file computes (`import_module(name)`) or got from `sys.modules`;
+- a port got by a `getattr` or an `attrgetter` that the file hands on
+  (`partial(getattr, x)("In")`, `map(attrgetter("In"), nodes)`), or by another
+  call that gives an attribute (`operator.methodcaller("__getattr__", "In")(x)`);
+- a class that another file imports beside another thing of that name (`try: from
+  tasks import TaskA`, `except ImportError: TaskA = None`) or gets from a registry
+  which a third file keeps, and in any file a node that a `for` takes from a `map`
+  of a `lambda`, an `attrgetter` of two names or a dotted one, `case
+  TaskA(In=port)`, and what `exec` runs;
+- a file that is not in `usedIn`, and one outside the project.
+
 `reorderEntityPorts` puts a definition's ports in the order a diagram draws
 them: the lines of a class's `class Ports`, each with its comments, or the
 entries of a `@workflow` decorator's `inputs=` / `outputs=` dicts, each dict

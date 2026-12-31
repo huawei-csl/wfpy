@@ -104,6 +104,7 @@ from wfpy.workflow_identity import (
 if TYPE_CHECKING:
     from wfpy._connect_calls import Called
     from wfpy._helper_calls import Helper
+    from wfpy._node_ports import PortWord
     from wfpy._port_words import Place, PortWords
     from wfpy._project_index import ProjectIndex
 
@@ -3618,6 +3619,26 @@ class _Use:
     ordinal: int | None = None
 
 
+#: The decorators whose function gives what the one it stands for gives.
+_KEEPS = ("functools.cache", "functools.lru_cache")
+
+
+def _callee(expr: cst.BaseExpression) -> cst.BaseExpression:
+    """What `expr`, a decorator, names: `lru_cache` of `lru_cache(maxsize=1)`."""
+    return expr.func if isinstance(expr, cst.Call) else expr
+
+
+@dataclasses.dataclass(frozen=True)
+class _OnNodes:
+    """Where files write a port's word on a node that is one of its class or
+    may be, each with the engine of its file, and the `id` of each place that
+    is read for sure: what an edit follows, and what is of another class
+    (`_node_ports.port_words`)."""
+
+    words: "list[tuple[RewriteEngine, PortWord]]"
+    read: set[int]
+
+
 @dataclasses.dataclass(frozen=True)
 class _Makings:
     """How a workflow writes a port of a node made in a block, by the lines
@@ -3975,6 +3996,8 @@ class RewriteEngine:
         # node's `id()`, beside the node: None where they are not known.
         self._blocks_of: dict[int, tuple[dict[str, Any], tuple[str, ...] | None]] = {}
         self._read_origins: tuple[str, Origins] | None = None
+        self._read_workflows: tuple[cst.Module, list[cst.FunctionDef]] | None = None
+        self._read_once: tuple[cst.Module, dict[tuple[str, int, str], Any]] | None = None
         self._call_makes: dict[str, bool | None] = {}
         # The sidecar's `checkConnection`: a `connect` nothing is written of.
         self.dry_run = False
@@ -4408,6 +4431,26 @@ class RewriteEngine:
         for expr in reads:
             expr.visit(_Ports())
         return frozenset(found.intersection(names))
+
+    def _once(self, what: str, fn: cst.FunctionDef, name: str, read: Callable[[], Any]) -> Any:
+        """What `read` says of `name` in `fn`, a function of the module as it is,
+        read once: it goes through the whole body, and an edit asks it at each
+        call in the body."""
+        if self._read_once is None or self._read_once[0] is not self.module:
+            self._read_once = (self.module, {})
+        kept, key = self._read_once[1], (what, id(fn), name)
+        if key not in kept:
+            kept[key] = (fn, read())  # `fn` too: its `id` is no other's while it is kept
+        return kept[key][1]
+
+    def _locals_of(self, fn: cst.FunctionDef) -> set[str]:
+        """`locals_of` of `fn`, a function of the module as it is."""
+        names: set[str] = self._once("locals", fn, "", lambda: locals_of(fn))
+        return names
+
+    def _given_two(self, name: str) -> bool:
+        """`ProjectIndex.given_two`, of a name of this file's module."""
+        return bool(self._project().given_two(Path(self.file_path), name))
 
     def _origins(self) -> Origins:
         """Where the names of the file come from, as it was read: a line an
@@ -7272,24 +7315,27 @@ class RewriteEngine:
         return makings
 
     def _types_made(
-        self, fn: cst.FunctionDef, call: cst.Call, within: tuple[cst.FunctionDef, ...]
+        self, fn: cst.FunctionDef | None, call: cst.Call, within: tuple[cst.FunctionDef, ...]
     ) -> list[str | None]:
-        """The type `call`, a call in `fn`, makes a node of, by itself or
-        through a helper of the file that ends by returning the one node it
-        made: None where that is not read. `within` is `_makings_of`'s."""
+        """The type `call`, a call in `fn` (None: in no function), makes a node
+        of, by itself or through a helper of the file that ends by returning
+        the one node it made: None where that is not read. `within` is
+        `_makings_of`'s."""
 
-        def own(ref: str, of: cst.FunctionDef) -> bool:
-            return ref.split(".")[0] in locals_of(of)
+        def own(ref: str, of: cst.FunctionDef | None) -> bool:
+            return of is not None and ref.split(".")[0] in self._locals_of(of)
 
         ref = self._resolve_expr_code(call.func)
         if own(ref, fn):
             return [None]  # a parameter's class, or one the body binds itself
-        helper = self._helper_named(ref) if isinstance(call.func, cst.Name) else None
-        here = helper is not None and helper.file == Path(self.file_path).resolve()
-        made_in = self._function_on_line(helper.line) if helper is not None and here else None
+        made_in = self._factory_named(ref) if isinstance(call.func, cst.Name) else None
         if made_in is not None and isinstance(made_in.body, cst.IndentedBlock):
             from wfpy._helper_calls import given
 
+            decorators = [_callee(dec.decorator) for dec in made_in.decorators]
+            kept = decorators and all(self._origins().of(one) in _KEEPS for one in decorators)
+            if self._given_two(ref) or not (kept or self._helper_named(ref) is not None):
+                return [None]  # another function may stand in its place
             returns = [node for node in givers(made_in.body) if isinstance(node, cst.Return)]
             last = made_in.body.body[-1] if made_in.body.body else None
             ends = isinstance(last, cst.SimpleStatementLine) and last.body[0] in returns
@@ -7297,7 +7343,8 @@ class RewriteEngine:
                 return [None]
             returned = returns[0].value
             if isinstance(returned, cst.Name):
-                makings = self._makings_of(made_in, returned.value, (*within, fn))
+                around = (*within, *([fn] if fn else []))
+                makings = self._makings_of(made_in, returned.value, around)
                 return [made for made, _at in makings] or [None]
             if not isinstance(returned, cst.Call):
                 return [None]
@@ -12241,6 +12288,8 @@ class RewriteEngine:
 
     def _workflow_defs_in_file(self) -> list[cst.FunctionDef]:
         """Every `@workflow def` of this file, a factory's included."""
+        if self._read_workflows is not None and self._read_workflows[0] is self.module:
+            return self._read_workflows[1]
         found: list[cst.FunctionDef] = []
         matcher = self
 
@@ -12250,6 +12299,7 @@ class RewriteEngine:
                     found.append(node)
 
         self.module.visit(_Find())
+        self._read_workflows = (self.module, found)
         return found
 
     def _workflow_defs_named(self, name: str) -> list[cst.FunctionDef]:
@@ -12298,6 +12348,7 @@ class RewriteEngine:
         ordinal: int | None = None,
         unfollowed: list[tuple[str, int | None]] | None = None,
         end: int | None = None,
+        read: Collection[int] = (),
     ) -> tuple[list[str], list[tuple[str, int | None]]]:
         """In workflow `workflow` -- the `ordinal`-th `@workflow def` of the
         name in this file, or every one of the name -- the mentions of port
@@ -12307,7 +12358,8 @@ class RewriteEngine:
         is renamed to it. `unfollowed` is given the code and line of each
         place that may name it but is none of those: `getattr(x, p)` of an
         instance by a name `p`, the port of what is not an instance's name
-        (`(a, b)[i].Port`, `getattr(nodes[0], "Port")`). With `end`, of an
+        (`(a, b)[i].Port`, `getattr(nodes[0], "Port")`), but for the places
+        in `read`, by their `id` (`_OnNodes.read`). With `end`, of an
         instance with an input and an output of the name, only the one that
         stands at this end of a `connect` (0 the source, 1 the target) is
         meant: what stands at the other end is the other port."""
@@ -12365,7 +12417,7 @@ class RewriteEngine:
                 )
 
             def _unfollowed(self, node: cst.CSTNode) -> None:
-                if self._rename or unfollowed is None:
+                if self._rename or unfollowed is None or id(node) in read:
                     return
                 text = " ".join(engine.module.code_for_node(node).split())
                 unfollowed.append((text if len(text) <= 60 else text[:57] + "...", engine._line_of(node)))
@@ -12391,7 +12443,10 @@ class RewriteEngine:
                             value = _string_value(second)
                             values = {value} if value is not None else None
                         elif isinstance(second, cst.Name):
-                            values = engine._string_values(self._root, second.value)
+                            root, held = self._root, second.value
+                            values = engine._once(
+                                "strings", root, held, lambda: engine._string_values(root, held)
+                            )
                         of_instance = isinstance(first, cst.Name) and first.value in names
                         if (of_instance or not isinstance(first, cst.Name)) and (values is None or port in values):
                             self._unfollowed(original_node)
@@ -12568,7 +12623,9 @@ class RewriteEngine:
         return [engine for engine in self.__dict__.get("_companions", {}).values() if engine._updated]
 
     def _port_uses(self, usedIn: Any) -> list[tuple[str, str, list[str]]]:
-        """`usedIn` as the IDE sends it (`[{file, workflow, instances}]`)."""
+        """`usedIn` as the IDE sends it (`[{file, workflow, instances}]`),
+        with neither for a file where a function makes a node of the class
+        some other way (`_project_index.ProjectIndex.uses_of`)."""
         uses: list[tuple[str, str, list[str]]] = []
         for entry in usedIn or []:
             if not isinstance(entry, dict):
@@ -12576,7 +12633,7 @@ class RewriteEngine:
             file = str(entry.get("file", "")).strip()
             workflow = str(entry.get("workflow", "")).strip()
             instances = [str(n).strip() for n in entry.get("instances") or [] if str(n).strip().isidentifier()]
-            if file and workflow and instances:
+            if file and (workflow and instances or not (workflow or instances)):
                 uses.append((file, workflow, instances))
         return uses
 
@@ -12607,6 +12664,8 @@ class RewriteEngine:
         uses = list(own)
         here = str(Path(self.file_path).resolve())
         for file, workflow, names in self._port_uses(usedIn):
+            if not names:
+                continue
             resolved = str(Path(file).resolve())
             if skip is not None and (resolved, workflow) == (str(Path(skip[0]).resolve()), skip[1]):
                 continue
@@ -12621,15 +12680,21 @@ class RewriteEngine:
             if resolved == here:
                 uses.append(_Use(self, workflow, list(names), None))
                 continue
-            try:
-                engine = self._companion(file)
-            except (OSError, cst.ParserSyntaxError, RewriteError) as exc:
-                raise RewriteError(
-                    message=f"{Path(file).name} cannot be read, so workflow '{workflow}' cannot be followed: {exc}",
-                    diagnostic={"code": "port_uses_unreadable", "file": file, "workflow": workflow},
-                ) from None
-            uses.append(_Use(engine, workflow, list(names), None))
+            uses.append(_Use(self._engine_of_use(file, workflow), workflow, list(names), None))
         return uses
+
+    def _engine_of_use(self, file: str, workflow: str) -> RewriteEngine:
+        """The engine of `file`, which the IDE names for its `workflow`."""
+        try:
+            return self._companion(file)
+        except (OSError, cst.ParserSyntaxError, RewriteError) as exc:
+            raise RewriteError(
+                message=(
+                    f"{Path(file).name} cannot be read, so "
+                    f"{f'workflow {workflow!r}' if workflow else 'it'} cannot be followed: {exc}"
+                ),
+                diagnostic={"code": "port_uses_unreadable", "file": file, "workflow": workflow},
+            ) from None
 
     def _all_port_uses(self, entity: str, usedIn: Any) -> list[_Use]:
         """Every workflow an edit of a port of class `entity` has to look
@@ -12644,6 +12709,209 @@ class RewriteEngine:
         order = _class_statements(self.module)
         owners = sorted([*heirs, *unsure], key=order.index)
         return [(owner, found) for owner in owners for found in _named_strings(owner, port)]
+
+    def _node_words(
+        self,
+        cls: cst.ClassDef,
+        heirs: list[cst.ClassDef],
+        unsure: list[cst.ClassDef],
+        port: str,
+        usedIn: Any,
+        uses: list[_Use],
+    ) -> Callable[[], _OnNodes]:
+        """What reads each place that writes port `port` of class `cls` on a
+        node of it, or of one that has the port as its own (`heirs`), or may
+        (`unsure`; `_node_ports.port_words`): in this file and in those the IDE names
+        (`usedIn`), as they are when it is called. What a type is, is what it
+        was before the edit. `uses` are the nodes of the class by name."""
+        from wfpy._node_ports import Known, port_words
+        from wfpy._project_index import (
+            Definition,
+            class_named,
+            declared_as,
+            declared_ports,
+            reads_every_port,
+        )
+
+        here, entity = Path(self.file_path).resolve(), cls.name.value
+        own: dict[str, bool | None] = {other.name.value: None for other in unsure}
+        own.update({entity: True, **{heir.name.value: True for heir in heirs}})
+        named: dict[int, tuple[RewriteEngine, dict[str, set[str]]]] = {id(self): (self, {})}
+        for file, workflow, names in self._port_uses(usedIn):
+            text = None if workflow else self._project().text(Path(file))
+            if text is not None and port not in text and "getattr" not in text:
+                continue  # it names no port of this word
+            engine = self._engine_of_use(file, workflow)
+            _engine, drawn = named.setdefault(id(engine), (engine, {}))
+            drawn.setdefault(workflow, set()).update(names)
+        instances: dict[int, dict[str, set[str]]] = {}
+        for use in uses:
+            of_engine = instances.setdefault(id(use.engine), {})
+            of_engine.setdefault(use.workflow, set()).update(use.instances)
+        lead: set[Any] = set()
+        given: dict[Any, bool] = {}
+        if any(Path(file).resolve() != here for file, _workflow, _names in self._port_uses(usedIn)):
+            lead, given = self._project().leading(Definition(here, entity))
+        homes = {of.file for of in lead}
+
+        def known(engine: RewriteEngine, drawn: dict[str, set[str]]) -> Known:
+            index, file = engine._project(), Path(engine.file_path).resolve()
+            modules = index.modules(file) if lead else {}
+
+            @functools.cache
+            def has(ref: str) -> bool | None:
+                made = class_named(index, file, ref)
+                if index.given_two(file, ref.partition(".")[0]):
+                    return None
+                if made is not None and index.given_two(made.file, made.name):
+                    return None
+                if made is not None and made.file == here:
+                    return own.get(made.name, False)
+                ports = declared_ports(index, file, ref)
+                if ports is None:
+                    return None
+                for declared in ports:
+                    if declared["attr"] == port:
+                        of = (declared.get("owner"), declared.get("file"))
+                        return of == (entity, str(here))
+                defined = declared_as(index, file, ref)
+                a_workflow = defined is not None and defined[0] == "workflow"
+                return False if a_workflow or reads_every_port(index, file, ref) else None
+
+            @functools.cache
+            def leads(ref: str) -> bool:
+                of = index.defined(file, ref) if lead else None
+                if isinstance(of, Definition):
+                    return of.file != file and of in lead
+                return modules.get(ref) in homes
+
+            @functools.cache
+            def made(workflow: str) -> list[str]:
+                named = [fn for fn in index.workflows(file) if fn.name == workflow]
+                of = Definition(here, entity)
+                return index.instances_of(file, named[0], of) if len(named) == 1 else []
+
+            return Known(
+                of_class=has,
+                drawn=drawn,
+                instances=instances.get(id(engine), {}),
+                made=made,
+                leads=leads,
+                modules=modules,
+                of_project=functools.cache(functools.partial(index.imports_own, file)),
+                given={of.name: other for of, other in given.items() if of.file == file},
+            )
+
+        readers = [(engine, known(engine, drawn)) for engine, drawn in named.values()]
+
+        def read() -> _OnNodes:
+            found = _OnNodes([], set())
+            for engine, what in readers:
+                words, sure = port_words(engine, port, what)
+                found.words.extend((engine, word) for word in words)
+                found.read.update(sure)
+            return found
+
+        return read
+
+    def _refuse_port_on_nodes(
+        self, words: list[tuple[RewriteEngine, PortWord]], port: str, **diagnostic: Any
+    ) -> None:
+        """Refuse to delete port `port` while a line names it on a node that
+        the file makes one of the class, or on one by the name of such a node
+        where the file does not say what the name holds."""
+        for engine, word in words:
+            if not (word.ours or word.instance) or word.computed is not None:
+                continue
+            line = engine._line_of(word.at) or 0
+            place = f"line {line} of {Path(engine.file_path).name}"
+            where = f"in '{word.within}' ({place})" if word.within else f"on {place}"
+            message = (
+                f"port '{port}' of '{word.node}' is connected {where}: delete its connections first"
+                if word.connected
+                else f"port '{port}' of '{word.node}' is used {where}: take it out there first"
+            )
+            raise RewriteError(
+                message=message,
+                diagnostic={
+                    "code": "port_in_use",
+                    **diagnostic,
+                    "portName": port,
+                    "workflow": word.within,
+                    "file": engine.file_path,
+                    "instances": [word.node],
+                    "line": line,
+                },
+            )
+
+    def _said_of_nodes(
+        self,
+        words: list[tuple[RewriteEngine, PortWord]],
+        entity: str,
+        port: str,
+        new: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """The warnings of a reply for each of `words` that still names port
+        `port` of class `entity`, which is renamed to `new` or deleted (None),
+        on a node that may be one of the class, and for each that names `new`
+        now on a node that may be another's. A word that is computed is said
+        where the file writes it, if it does: there is what to change."""
+        said: list[dict[str, Any]] = []
+        written: set[int] = set()
+        texts: set[tuple[int, str]] = set()
+        for engine, word in sorted(words, key=lambda one: one[0] is not self):
+            changed = new is not None and word.ours and word.word is not None
+            if changed and word.sure:
+                continue
+            line = engine._line_of(word.at) or 0
+            of = f" of {Path(engine.file_path).name}" if engine is not self else ""
+            cure = f"write '{new}' there" if new is not None else "take it out there"
+            messages: list[tuple[int, str]] = []
+            if changed:
+                message = (
+                    f"Line {line}{of} now names '{new}' of '{word.node}', which may be a "
+                    f"node of another class. If so, write '{port}' there."
+                )
+            elif word.computed is None:
+                message = (
+                    f"Line {line}{of} still names '{port}' of '{word.node}', which may be a "
+                    f"node of '{entity}'. If so, {cure}."
+                )
+            else:
+                cure = cure.replace(" there", " where that is given")
+                message = (
+                    f"Line {line}{of} may name '{port}' of '{word.node}', "
+                    f"by {word.computed}. If so, {cure}."
+                )
+                for at in word.given_at:
+                    if id(at) in written:
+                        continue
+                    written.add(id(at))
+                    here = engine._line_of(at) or 0
+                    cure = f"write '{new}' on" if new is not None else "take it out of"
+                    messages.append(
+                        (
+                            here,
+                            f"Line {here}{of} gives '{port}' to {word.computed} of line {line}. "
+                            f"If that is a port of '{entity}', {cure} line {here}.",
+                        )
+                    )
+                if word.given_at and not messages:
+                    continue  # said for another place that it is given to
+            said += [
+                {
+                    "code": "deleted_port_named" if new is None else "renamed_port_named",
+                    "entity": entity,
+                    "port": port,
+                    "line": place,
+                    **({"file": engine.file_path} if engine is not self else {}),
+                    "message": text,
+                }
+                for place, text in messages or [(line, message)]
+                if (id(engine), text) not in texts
+            ]
+            texts.update((id(engine), text) for _place, text in messages or [(line, message)])
+        return said
 
     def _refuse_strings_naming(
         self,
@@ -12901,12 +13169,14 @@ class RewriteEngine:
         doing: str,
         fix: str,
         end: int | None = None,
+        read: Collection[int] = (),
         **diagnostic: Any,
     ) -> None:
         """Refuse while a workflow of `uses` may name port `port` of its
         instances some way an edit cannot follow nor rule out: `getattr(x,
         p)` of an instance and a name `p` (`for p in ("Out",): ...`), or the
-        port of an instance not named (`(a, b)[i].Out`)."""
+        port of an instance not named (`(a, b)[i].Out`). The places `read` are
+        followed, or known to be of another class (`_OnNodes.read`)."""
         for use in uses:
             unfollowed: list[tuple[str, int | None]] = []
             use.engine.instance_port_mentions(
@@ -12916,6 +13186,7 @@ class RewriteEngine:
                 ordinal=use.ordinal,
                 unfollowed=unfollowed,
                 end=end,
+                read=read,
             )
             if not unfollowed:
                 continue
@@ -13061,7 +13332,17 @@ class RewriteEngine:
                 )
             dropped.update(self._decorator_without(owner, portName, emptied))
         uses = self._port_uses_with_heirs(entityType, heirs, usedIn)
-        self._refuse_port_in_use(uses, portName, entityType=entityType)
+        on_nodes = self._node_words(cls, heirs, unsure, portName, usedIn, uses)
+        found = on_nodes()
+        self._refuse_port_on_nodes(found.words, portName, entityType=entityType)
+        self._refuse_unfollowed_uses(
+            uses,
+            portName,
+            "delete",
+            "take it out there first",
+            read=found.read,
+            entityType=entityType,
+        )
         self._refuse_unsure_instances(
             entityType, unsure, portName, "deletion", "take it out there first"
         )
@@ -13109,6 +13390,8 @@ class RewriteEngine:
         self._set_module(updated)
         sure = {order.index(owner) for owner in (cls, *heirs)}
         self._warn_of_words_left(entityType, portName, words, sure, emptied, uses)
+        if found.words:  # said by the lines of the file as it is now
+            self.warnings += self._said_of_nodes(on_nodes().words, entityType, portName)
 
     @_checks_agents
     def reorder_entity_ports(
@@ -13612,7 +13895,10 @@ class RewriteEngine:
         heirs, unsure = self._port_holders(cls, old)
         self._refuse_name_taken_by_heirs(cls, heirs, old, new)
         uses = self._port_uses_with_heirs(entity, heirs, usedIn)
-        self._refuse_unfollowed_uses(uses, old, "rename", "rename it there", entityType=entity)
+        found = self._node_words(cls, heirs, unsure, old, usedIn, uses)()
+        self._refuse_unfollowed_uses(
+            uses, old, "rename", "rename it there", read=found.read, entityType=entity
+        )
         self._refuse_unsure_instances(entity, unsure, old, "rename", "rename it there")
         # A tool's command says the attribute the rename changes, or the
         # port's name, which stays.
@@ -13652,6 +13938,19 @@ class RewriteEngine:
                 if renamed_string is not None:
                     followed[id(string)] = renamed_string
             followed.update(self._texts_renamed(cls, owner, old, new))
+        said = self._said_of_nodes(found.words, entity, old, new)
+        elsewhere: dict[int, tuple[RewriteEngine, dict[int, cst.CSTNode]]] = {}
+        for engine, on_node in found.words:
+            if not on_node.ours or on_node.word is None:
+                continue
+            renamed_word: cst.CSTNode = (
+                on_node.word.with_changes(value=new)
+                if isinstance(on_node.word, cst.Name)
+                else _quoted_like(on_node.word, new)
+            )
+            words_of = elsewhere.setdefault(id(engine), (engine, {}))[1]
+            words_of[id(on_node.word)] = renamed_word
+        followed.update(elsewhere.pop(id(self), (self, {}))[1])
         # Any other string of the class, of a class that has the port as its
         # own (an action's key there is not renamed), or of one that may
         # have it, may name it.
@@ -13684,8 +13983,9 @@ class RewriteEngine:
                 diagnostic={"file": self.file_path, "code": "internal_error"},
             )
         self._set_module(renamed)
-        for use in uses:
-            use.engine.instance_port_mentions(use.workflow, use.instances, old, new, ordinal=use.ordinal)
+        for engine, words_of in elsewhere.values():
+            engine._set_module(engine.module.visit(_ReplaceNodes(words_of)))
+        self.warnings += said
 
     def _decorated_by(self, cls: cst.ClassDef, name: str) -> list[cst.Call]:
         """The calls of wfpy's decorator `name` on class `cls`, whatever the

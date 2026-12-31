@@ -50,13 +50,15 @@ _SCOPES = (
 
 
 class ConnectNames:
-    """Which names of one file are wfpy's `connect`."""
+    """Which names of one file are wfpy's `connect`, in the text its index has
+    of it now: a reader of another text makes another (`Reader`)."""
 
     def __init__(self, file: Path, index: ProjectIndex) -> None:
         self.file = file
         self.index = index
         self._functions: list[ast.FunctionDef | ast.AsyncFunctionDef] | None = None
         self._said: dict[tuple[str, int], bool] = {}
+        self._top: dict[tuple[str, int, int | None], str | None] = {}
 
     def is_connect(self, callee: str, line: int) -> bool:
         """Whether `callee` (`connect`, `w.connect`), called at `line`, is
@@ -139,7 +141,14 @@ class ConnectNames:
 
     def _at_top(self, name: str, depth: int, at: int | None = None) -> str | None:
         """What `name` stands for at the file's top level, at line `at` of it
-        or once it has run."""
+        or once it has run; read once, for a file of many functions asks it in
+        each."""
+        key = (name, depth, at)
+        if key not in self._top:
+            self._top[key] = self._read_at_top(name, depth, at)
+        return self._top[key]
+
+    def _read_at_top(self, name: str, depth: int, at: int | None) -> str | None:
         tree = self.index.tree(self.file)
         if tree is None or depth > 16:
             return None
