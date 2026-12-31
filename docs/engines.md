@@ -351,7 +351,7 @@ ends. A load that is stopped has one second to end.
 | `generate` | the agent's `timeout_ms` |
 | `release` | 10 seconds, then the process is ended |
 | `start`, `weights_mb` | the load's; 300 seconds where wfpy only asks how large a model is |
-| `look`, `discard`, `search`, `inspect` | 180 seconds |
+| `look`, `discard`, `search`, `inspect` | 180 seconds; a `look` for a LoRA of a model that is loaded, 10 seconds |
 | `fetch` | none, while `job.progress` says more than before; it is stopped after `download_stall_s` of the host with no more said, 300 seconds |
 
 wfpy ends what is past its limit. Give your own waits a shorter one, so that

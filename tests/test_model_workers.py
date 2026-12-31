@@ -564,13 +564,13 @@ def test_an_empty_process_being_ended_is_counted_until_it_has_ended() -> None:
         assert host._held() == [("d", 700, 0)]
 
 
-def test_a_look_at_the_loras_past_its_bound_is_the_loads_own_and_leaves_the_model(
+def test_a_look_at_the_loras_past_its_bound_fails_its_load_and_leaves_the_model(
     tmp_path: Path,
 ) -> None:
     """A load's look at its LoRAs' files runs in a loaded model's process,
     beside that model's work: past its bound (``WORKER_LOOK_S``) the load
-    looks itself, as for a LoRA that is not here, and the process stays, with
-    the generation another firing has in flight."""
+    that asked fails, naming the bound, and the process stays, with the
+    generation another firing has in flight."""
     from wfpy import _model_host as host_program
 
     bound = host_program.WORKER_LOOK_S
@@ -583,9 +583,12 @@ def test_a_look_at_the_loras_past_its_bound_is_the_loads_own_and_leaves_the_mode
             **_load("a", look_ms=int(bound * 1000) + 5000),
             "loras": [{"name": "detail", "model": "org/detail"}],
         }
-        events: list[dict[str, Any]] = []
-        assert host.request(look, timeout=bound + 30, on_event=events.append)["loadMs"] == 0
-        assert [event["event"] for event in events] == ["loading"]
+        with pytest.raises(ModelHostError) as err:
+            host.request(look, timeout=bound + 30)
+        assert (
+            f"the model's process (pid {a['pid']}) did not answer its look at its LoRAs "
+            f"within {bound:g} s (WORKER_LOOK_S)"
+        ) in str(err.value)
         assert _alive(a["pid"])
         assert host.wait(generating, 60)["outputs"]
 
