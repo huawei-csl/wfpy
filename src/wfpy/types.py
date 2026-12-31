@@ -577,6 +577,8 @@ def extract_ports(
         if isinstance(val, PortDescriptor):
             if val.name is None:
                 val.name = attr_name
+            if val.declared_in is None:  # put on the class once it was made
+                val.declared_in = written_in.get(attr_name, ports_cls)
             if not any(val is held for held in result.values()):
                 # A second attribute of one port (`Input = In`) leaves it the
                 # line that declares it.

@@ -1211,6 +1211,29 @@ AT_A_FIRING: dict[str, tuple[str, str]] = {
         "n.Out takes float, and was given True.{see} Return a value of that type, or declare the "
         "port of the type n.go sends.",
     ),
+    # one that has no copy, which a port of its own type would refuse too
+    "a generator for a list": (
+        _task(f"{ONE}    def go(self, x):\n        return (c for c in x)\n", _typed("list")),
+        "n.Out takes list, and was given a generator.{see} Send a list of its items.",
+    ),
+    "a generator for a number": (
+        _task(f"{ONE}    def go(self, x):\n        return iter([x])\n", _typed("int")),
+        "n.Out takes int, and was given a list_iterator.{see} Return a value of that type, or "
+        "declare the port of the type n.go sends.",
+    ),
+    "a number's generator": (
+        _task(f"{ONE}    def go(self, x):\n        return (c for c in x)\n", _typed("int")),
+        "n.Out takes int, and was given a generator.{see} Return a value of that type.",
+    ),
+    "an open file for a text": (
+        _task(f"{ONE}    def go(self, x):\n        return open(__file__)\n", _typed("str")),
+        "n.Out takes str, and was given a TextIOWrapper.{see} "
+        "Send its path (a File), or what it holds.",
+    ),
+    "a list that holds a generator, for a text": (
+        _task(f"{ONE}    def go(self, x):\n        return [(c for c in x)]\n", _typed("str")),
+        "n.Out takes str, and was given a list.{see} Return a value of that type.",
+    ),
     # a parameter (15)
     "a parameter written": (
         "@task\nclass N:\n    k: int\n\n"
@@ -1327,21 +1350,35 @@ class N(Far):
 
 
 INSIDE = make()
+
+
+class Late:
+    pass
+
+
+Late.X = Port["Text"](direction="out")
+
+
+@task
+class Built:
+    Ports = Late
 """
 
 
 def test_a_firing_reads_a_type_as_a_connection_does(tmp_path: Path) -> None:
-    """A text, an alias, a name bound twice, a class made in a function."""
+    """A text, an alias, a name bound twice, a class made in a function, a port
+    put on its class once that was made."""
     from wfpy.graph import _ports_of
 
     path = _file(tmp_path, AS_A_CONNECTION_READS_IT + OF_ITS_OWN, "")
     module, read = _load_module(str(path)), {}
-    for cls in (module.N, module.INSIDE):
+    for cls in (module.N, module.INSIDE, module.Built):
         for port in _ports_of(cls._wfpy_meta):
             form = _node_rules.form_of(cls._wfpy_meta.ports[port.attr])
             assert (form.written, form.cls) == (port.type.written, port.type.cls), port.attr
             read[f"{cls.__name__}.{port.attr}"] = f"{form.kind} {form.text}"
-    assert len(read) == 18 and read["N.Theirs"] == read["N.A"] == "class Text"
+    assert len(read) == 19
+    assert read["N.Theirs"] == read["N.A"] == read["Built.X"] == "class Text"
     assert (read["N.F"], read["N.G"]) == ("class int", "class int")
     assert read["N.M"] == "union Nowhere | None"
     assert (read["Inside.A"], read["Inside.B"]) == ("unread Word", "class bytes")
@@ -1530,6 +1567,27 @@ def test_a_guard_that_raises_fails_the_run_with_its_own_error(tmp_path: Path) ->
     assert done.stderr.rstrip().endswith("AttributeError: 'str' object has no attribute 'nope'")
 
 
+def test_a_guard_that_raises_leaves_its_token_and_is_asked_again(tmp_path: Path) -> None:
+    """Nothing fired: the token waits, and a field the guard gave another value
+    before its error has the one it had."""
+    path = _file(tmp_path, "@task\nclass N:\n" + GUARDED.replace("ANSWER", "self.look(x) and x.no"))
+    with pytest.raises(AttributeError):
+        _ran(path)
+    (checkpoint,) = (tmp_path / "out").rglob("run.wf-checkpoint.json")
+    queues = json.loads(checkpoint.read_text())["plan"]["queues"]
+    assert [queue["id"] for queue in queues if queue["tokens"]] == ["WF.In-->n.In"]
+    (journal,) = (tmp_path / "out").rglob("run.wf-journal.jsonl")
+    assert len(journal.read_text().splitlines()) == 1, "its header alone"
+
+    module = _load_module(str(path))  # as it is, it is asked again, and raises again
+    with pytest.raises(AttributeError):
+        run(module.flow, {}, out_dir=tmp_path / "raises", resume_from=checkpoint)
+    path = _file(tmp_path, "@task\nclass N:\n" + GUARDED.replace("ANSWER", "self.seen == 0"))
+    module = _load_module(str(path))
+    again = run(module.flow, {}, out_dir=tmp_path / "again", resume_from=checkpoint)
+    assert again == {"Out": ["x"]}
+
+
 def test_what_a_guard_changed_is_put_back(tmp_path: Path) -> None:
     """The node a resume restores is as it was before the guard was asked."""
     path = _file(tmp_path, "@task\nclass N:\n" + GUARDED.replace("ANSWER", "self.look(x)"))
@@ -1694,6 +1752,19 @@ def replies(monkeypatch: pytest.MonkeyPatch) -> Any:
         (str, '{"answer": "42"}', "42"),
         (str, '{"verdict": "ok", "why": []}', '{"verdict": "ok", "why": []}'),
         (object, '{"a": 1, "b": 2}', {"a": 1, "b": 2}),
+        # a type in quotes is the type it names
+        ("int", "42", 42),
+        ("float", "3", 3.0),
+        ("bool", "yes", True),
+        ("list[int]", "[1, 2]", [1, 2]),
+        ("tuple[int, int]", "[1, 2]", (1, 2)),
+        ("dict[str, int]", '{"Out": "{\\"a\\": 1}"}', {"a": 1}),
+        ("float | None", "0.5", 0.5),
+        ("typing.Optional[int]", "42", 42),
+        ("typing.Literal[1, 2]", "2", 2),
+        (typing.Optional["int"], "42", 42),
+        (list["int"], "[1, 2]", [1, 2]),
+        ("str", "42", "42"),
         # what a plain text gives, given inside JSON, and in a block of Markdown
         (int, '{"outputs": {"Out": "42"}}', 42),
         (int, '{"outputs": {"Out": 42.0}}', 42),
@@ -1720,6 +1791,29 @@ def test_a_reply_is_read_as_what_its_port_takes(
     assert result == {"Out": [gives]}
     assert type(result["Out"][0]) is type(gives)
     assert len(replies.asked) == 1
+
+
+@pytest.mark.parametrize(
+    ("quoted_type", "port_type", "text", "gives"),
+    [
+        ("int", int, "42", 42),
+        ("bool", bool, "true", True),
+        ("float | None", typing.Optional[float], "3", 3.0),
+        ("list[int]", list[int], "[1, 2]", [1, 2]),
+        ("tuple[int, ...]", tuple[int, ...], "[1, 2]", (1, 2)),
+    ],
+)
+def test_a_mock_s_text_is_read_by_a_type_in_quotes(
+    tmp_path: Path, quoted_type: str, port_type: Any, text: str, gives: Any
+) -> None:
+    """As by the same type without them; and one that is not of it is refused."""
+    for at, one in enumerate((quoted_type, port_type)):
+        flow = _of_an_agent("mock", one, {"Out": text})
+        (sent,) = run(flow, {"In": "x"}, out_dir=tmp_path / str(at))["Out"]
+        assert sent == gives and type(sent) is type(gives)
+        flow = _of_an_agent("mock", one, {"Out": "many"})
+        with pytest.raises(NodeRuleBroken, match="^r.Out takes .*, and mock_outputs gives it the "):
+            run(flow, {"In": "x"}, out_dir=tmp_path / f"wrong{at}")
 
 
 @pytest.mark.parametrize(

@@ -83,8 +83,10 @@ a `float` is asked, and a `bool` is no number. A `File` port takes a `File`, a
 `Path` or a path as text. A list is held to be a list; its items are not looked
 at. `None` goes where the type says so (`Port[str | None]`). `Port[object]` and
 `Port[Any]` take anything, `None` too, and a type wfpy cannot read is not
-checked. Nor is a Python value given to `run(inputs=...)`: it goes in as it is,
-unless it is text, which is read by the type the workflow declares.
+checked. Nor is one in quotes (`Port["str"]`) in a class made inside a function,
+which may bind the name itself: write it without the quotes there. Nor is a
+Python value given to `run(inputs=...)`: it goes in as it is, unless it is text,
+which is read by the type the workflow declares.
 
 State the direction of every port: `direction="in"` or `direction="out"`. It
 is the port's side whatever the port is called (`Report` may be an input). A

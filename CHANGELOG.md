@@ -1198,8 +1198,10 @@ and Claude Code a turn as well.
     out on every output port.
   - A value is of the type its port declares: text on a `Port[int]`, or 42 on a
     `Port[File]`, fails the firing. An `int` may go on a `Port[float]`, and a
-    `bool` is no number. The items of a list are not looked at, and a type wfpy
-    cannot read is not checked, nor a Python value given to `run(inputs=...)`.
+    `bool` is no number. The items of a list are not looked at. A type wfpy
+    cannot read is not checked, nor one in quotes (`Port["str"]`) in a class made
+    inside a function, which may bind the name itself, nor a Python value given
+    to `run(inputs=...)`.
   - An agent's reply is held to the types too. The model is told what did not
     fit and asked again, twice at most, as for a reply that does not parse, and
     then the firing fails; a wrong value in `mock_outputs` fails it at once. The

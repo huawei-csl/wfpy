@@ -567,6 +567,23 @@ def _called(node: ast.Call, names: Names) -> Form | None:
     return _resource(cls, made.kind, made.ext, _with_its_module(cls, made.as_type()))
 
 
+def type_of(form: Form) -> Any:
+    """The type ``form`` stands for, in Python, with no part of it a text:
+    ``list[int]`` of ``Port["list[int]"]``. ``Any`` for one that is not read."""
+    if form.kind in (OPEN, UNREAD):
+        return Any
+    if form.kind == NONE:
+        return type(None)
+    if form.kind == LITERAL:
+        return typing.Literal[form.values]
+    items = tuple(type_of(item) for item in form.items)
+    if form.kind == UNION:
+        return typing.Union[items]
+    if not items:
+        return form.cls
+    return types.GenericAlias(form.cls, (*items, ...) if form.any_length else items)
+
+
 # --- the rule of a firing -----------------------------------------------------
 
 

@@ -886,6 +886,11 @@ def _changed(instance: Any, before: dict[str, Any], every: bool) -> list[str]:
     return found
 
 
+def put_back(instance: Any, before: dict[str, Any]) -> None:
+    """Give a node its fields as they were ``before`` a guard that raised."""
+    _changed(instance, before, every=True)
+
+
 def check_guard(actor: Any, adef: Any, verdict: Any, before: dict[str, Any], plan: Any) -> bool:
     """What the guard of ``adef`` answered: whether the action may fire. It is
     ``True`` or ``False``, Python's or NumPy's, and the guard changed no field
@@ -962,10 +967,25 @@ def tokens_of(actor: Any, adef: Any, result: Any, plan: Any) -> dict[str, Any]:
             raise _broken(_returned_none(where, port, form, reads, len(ports) == 1), at)
         words = (
             not_taken(node_name(actor, plan), port, form, value),
-            f"Return a value of that type, or declare the port of the type {where} sends.",
+            _in_its_place(form, value, where),
         )
         raise _broken(words, at)
     return found
+
+
+def _in_its_place(form: _port_types.Form, value: Any, where: str) -> str:
+    """What to do about ``value``, which a port of type ``form`` does not take.
+    A port of the value's own type is no cure for one that has no copy: it
+    would be refused there too (`_tokens.TokenNotCopied`)."""
+    from wfpy._tokens import A_LIST_OF_IT, TokenNotCopied, sealed  # it imports this module
+
+    try:
+        sealed(value, "")
+    except TokenNotCopied as exc:
+        if exc.instead and (exc.instead != A_LIST_OF_IT or _port_types.takes(form, [])):
+            return exc.instead
+        return "Return a value of that type."
+    return f"Return a value of that type, or declare the port of the type {where} sends."
 
 
 _NO_VALUE = (

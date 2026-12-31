@@ -856,7 +856,7 @@ def _read_plain_text(text: str, port: str, desc: Any) -> Any:
     if _port_types.takes(form, text):
         return text  # one of the texts of a `Literal`
     try:
-        value = read_input_text(port, text, desc.port_type)
+        value = read_input_text(port, text, _port_types.type_of(form))
     except ValueError:
         return _NOT_READ
     return value if value is None or _port_types.takes(form, value) else _NOT_READ

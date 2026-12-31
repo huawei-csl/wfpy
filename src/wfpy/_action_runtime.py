@@ -17,7 +17,7 @@ from wfpy._context_runtime import (
     _build_context_view,
 )
 from wfpy._file_names import output_file
-from wfpy._node_rules import check_fields, check_guard, fields_of, tokens_of
+from wfpy._node_rules import check_fields, check_guard, fields_of, put_back, tokens_of
 from wfpy.core import ActionDef, PriorityDef, _active_wf_config, _WorkflowEnvConfig
 from wfpy.types import File, Resource
 
@@ -118,6 +118,7 @@ def _try_fire_action(
         try:
             guard_result = adef.guard_fn(actor.instance, *copies)
         except Exception as exc:
+            put_back(actor.instance, fields)
             logger.error("Guard of %s.%s raised: %s", actor.name, adef.name, exc)
             raise
         if not check_guard(actor, adef, guard_result, fields, plan):

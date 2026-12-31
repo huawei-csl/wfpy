@@ -495,6 +495,9 @@ class TokenNotCopied(TypeError):
     happen. Said to the person as ``Error:`` with no traceback, which would
     show wfpy's own lines alone: the task that made the value has returned."""
 
+    #: What to send in the place of the value, where no part of it has a copy.
+    instead = ""
+
 
 def sealed(value: Any, where: str, memo: dict[int, Any] | None = None) -> Any:
     """The token of *value*: a copy no task's code holds. *where* says the
@@ -517,7 +520,9 @@ def sealed(value: Any, where: str, memo: dict[int, Any] | None = None) -> Any:
             said = f"{kind[:1].upper()}{kind[1:]} cannot {where}: {_EACH}, and this has none"
         else:
             said = f"{_kind_of(value)} cannot {where}: it holds {kind}, and {_EACH}"
-        raise TokenNotCopied(f"{said}. {advice}") from exc.reason
+        refused = TokenNotCopied(f"{said}. {advice}")
+        refused.instead = advice if exc.value is value else ""
+        raise refused from exc.reason
 
 
 _EACH = "wfpy gives each node its own copy of a token"
@@ -535,9 +540,12 @@ def _kind_of(value: Any) -> str:
     return f"{'An' if name[:1].upper() in 'AEIOU' else 'A'} {name}"
 
 
+#: What to send in the place of a generator.
+A_LIST_OF_IT = "Send a list of its items."
+
 #: What cannot be copied, in plain words, and what to send in its place.
 _KINDS: tuple[tuple[Any, str, str], ...] = (
-    (types.GeneratorType, "a generator", "Send a list of its items."),
+    (types.GeneratorType, "a generator", A_LIST_OF_IT),
     (
         (types.CoroutineType, types.AsyncGeneratorType),
         "a coroutine",
@@ -562,7 +570,7 @@ def _said_of(exc: _NotCopied, whole: Any) -> tuple[str, str]:
     if said is None:
         kind = kind[:1].lower() + kind[1:]
         if hasattr(type(value), "__next__"):
-            advice = "Send a list of its items."
+            advice = A_LIST_OF_IT
     if isinstance(whole, BaseException):
         advice = "Send its text, str(error), or an exception that holds only data."
     if not advice:
