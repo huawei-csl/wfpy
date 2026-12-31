@@ -4201,8 +4201,8 @@ gave no `vae_tiling`, and the reply says so; a `true` the agent wrote is
 refused; an error of the VAE's own as its tiling is turned on or off is said
 as the VAE's (`failed`), and the pipeline is not called. An out-of-memory
 error of a video names what makes one fit: `vae_tiling` where it is off, fewer
-frames, a smaller size, and an offload or a smaller dtype where the model's table has
-none. The MP4 of
+frames, a smaller size, an offload where the model's table has none, and a
+smaller dtype where its dtype is `float32`. The MP4 of
 the tiled run is 152 KB (h264, yuv420p, 720 by 480, 8 fps, 49 frames, 6.1 s),
 written in 0.85 s; its GIF is 6.9 MB, written in 5.4 s.
 

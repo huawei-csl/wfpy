@@ -433,7 +433,10 @@ def _read_by_its_engine(
         (kind, name, f"{_key(key)} = {_value(value)}")
         for kind, name, said in found
         for key, value in said.items()
-        if value and _given(value) != _given(users.table(kind, name).get(key))
+        # An empty one too, where it takes the person's own away: what stands in
+        # its place, an agent's option, is the project's.
+        if (value or users.table(kind, name).get(key))
+        and _given(value) != _given(users.table(kind, name).get(key))
     ]
 
 

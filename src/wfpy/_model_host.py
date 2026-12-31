@@ -99,6 +99,7 @@ from __future__ import annotations
 
 import array
 import collections
+import contextlib
 import importlib.util
 import io
 import json
@@ -1411,13 +1412,15 @@ def _oom_message(
     advice: str = "",
 ) -> str:
     """The message of an out-of-memory error; what is loaded besides
-    ``model``, which the host releases."""
-    loaded = [entry for entry in host.loaded_entries() if entry.model is not model]
+    ``model``, which the host releases. A download's process knows none of what
+    is loaded, and a search is of no model, so neither is said."""
     on = f" ({device})" if device else ""  # of an engine that chose none by wfpy
-    head = (
-        f"host '{host.name}'{on} ran out of memory {doing} '{name}': {_first_line(exc)}. "
-        f"Loaded{' besides it' if model is not None else ''}: {_loaded_listing(loaded)}. "
-    )
+    what = f"{doing} '{name}'" if name else doing
+    head = f"host '{host.name}'{on} ran out of memory {what}: {_first_line(exc)}. "
+    entries = host.loaded_entries()
+    if entries is not None:
+        loaded = [entry for entry in entries if entry.model is not model]
+        head += f"Loaded{' besides it' if model is not None else ''}: {_loaded_listing(loaded)}. "
     if advice:
         return head + advice
     return head + (
@@ -3042,6 +3045,9 @@ class _EnginesHost:
         self.headroom_mb = float(said.get("headroomMb") or 0)
         self.scratch = scratch
         self.looks = True
+
+    def loaded_entries(self) -> None:
+        """The models of the host, which this process does not know."""
 
 
 def _fetch_by_its_engine(
@@ -4870,9 +4876,9 @@ class _EngineJob:
         # of memory that the engine says so (the computer's) reads whole too.
         said_so = code == "out-of-memory" and cause is not None
         if cause is not None and (said_so or isinstance(cause, self._engine._memory_errors())):
-            name = str(self._asked.get("name") or "")
+            name = str(self._asked.get("name") or getattr(self._model, "label", ""))
             said = _oom_message(
-                self._host, self.device, said, name, cause, self._model,
+                self._host, self.device or self._engine._device, said, name, cause, self._model,
                 advice=self._engine._advice(name, self),
             )  # fmt: skip
         said, parts = _in_its_parts(said, given, code, self._engine.name)
@@ -5304,12 +5310,24 @@ def _inspect_takes(found: dict[str, Any]) -> str:
     return ""
 
 
+#: What an engine that ran out of memory was doing, by its function.
+_DOING = {
+    "load": "loading", "generate": "generating with", "fetch": "downloading",
+    "search": "searching",
+}  # fmt: skip
+#: The code of a generator, a coroutine and an async generator (``CO_GENERATOR``,
+#: ``CO_COROUTINE``, ``CO_ASYNC_GENERATOR`` of ``inspect``).
+_CAN_GO_ON = 0x20 | 0x80 | 0x200
+
+
 def _empty_its_frames(exc: BaseException) -> None:
     """The frames of the engine's that ``exc``, and each error it was raised
     in, holds by its traceback: emptied, and the tensors in them go. A frame
     that has a name for its own error (``failed = ...``, ``raise failed``, or
     ``kept = error``) is held by it as it holds it, and the two would stay on
-    the device until Python's collector runs. What is still running is left.
+    the device until Python's collector runs. What is still running is left,
+    and so is what may go on: up to Python 3.12 the frame of a generator that
+    the engine keeps for its next call ends with it.
     Called once the error is said: its place is read from these."""
     seen: set[int] = set()
     left: list[BaseException | None] = [exc]
@@ -5318,7 +5336,10 @@ def _empty_its_frames(exc: BaseException) -> None:
         if one is not None and id(one) not in seen:
             seen.add(id(one))
             left += [one.__context__, one.__cause__]
-            traceback.clear_frames(one.__traceback__)
+            for frame, _ in traceback.walk_tb(one.__traceback__):
+                if not frame.f_code.co_flags & _CAN_GO_ON:
+                    with contextlib.suppress(RuntimeError):  # still running
+                        frame.clear()
 
 
 class FolderEngine(Engine):
@@ -5491,17 +5512,11 @@ class FolderEngine(Engine):
                 lora=lora if isinstance(lora, str) else None,
                 where=_place_in(self.folder, exc) if code == "failed" else None,
             )  # fmt: skip
-        host = _WORKER_HOST
         if isinstance(exc, self._memory_errors()):
-            doing = {"load": "loading", "generate": "generating with"}.get(function, function)
-            label, model = getattr(host, "label", ""), getattr(host, "model", None)
-            in_host: Any = host
-            said = _oom_message(
-                in_host, self._device, doing, label, exc, model, advice=self._advice(label, job)
-            )
             # The model goes: an engine that knows the error to be from beside
             # it raises `job.error` with it as its `cause`.
-            return HostError("out-of-memory", said, untrusted=True)
+            doing = _DOING.get(function, function)
+            return job.error("out-of-memory", doing, untrusted=True, cause=exc)
         traceback.print_exc()
         if isinstance(exc, SystemExit):
             said = f"the engine's code called sys.exit({_text_of(exc.code)}), "
@@ -5549,7 +5564,9 @@ class FolderEngine(Engine):
         """What makes what a ``job`` was asked fit, of what this engine takes
         and the model's table does not have yet."""
         takes, kind = self.about.get("takes") or [], str(job._asked.get("kind") or "")
-        table = job._asked["table"] if job._model is None else job._model.table
+        # A search is of no model, and a LoRA has no table of a model's.
+        of_a_model = bool(name) and job._asked.get("what") != "lora"
+        table = (job._asked.get("table") or {}) if job._model is None else job._model.table
         offload, dtype = table.get("offload", "none"), table.get("dtype")
         dtype = dtype.get("default") if isinstance(dtype, dict) else dtype
         halves = {"float16", "bfloat16"} & {*(self.about.get("dtypes") or [])}
@@ -5560,11 +5577,11 @@ class FolderEngine(Engine):
             if "vae_tiling" in takes and not job.option("vae_tiling"):
                 ways.append("set options['vae_tiling'] to true")
             ways += ["ask for fewer frames"] if "frames" in takes else []
-        ways += ["ask for a smaller size"] if "size" in takes and kind != "audio" else []
+        ways += ["ask for a smaller size"] if "size" in takes and kind not in ("", "audio") else []
         ways += ["ask for fewer seconds"] if "seconds" in takes and kind == "audio" else []
-        if "offload" in takes and offload == "none":
+        if "offload" in takes and offload == "none" and of_a_model:
             ways.append(f"set an offload in [models.{name}]")
-        if halves and dtype == "float32":
+        if halves and dtype == "float32" and of_a_model:
             ways.append(f"set a smaller dtype in [models.{name}]")
         said = ways[0] if len(ways) == 1 else f"{', '.join(ways[:-1])}, or {ways[-1]}"
         return f"{said[:1].upper()}{said[1:]}."
@@ -5957,7 +5974,7 @@ class FolderEngine(Engine):
         what = "lora" if request.get("kind") == "lora" else "model"
         asked = self._asked({**request, "kind": None} if what == "lora" else request)
         if what == "lora":
-            asked.update(_lora_asked(request))
+            asked.update(_lora_asked(request), what=what)
         door = _EngineJob(self, job.host, job.cancel, asked)
         if request.get("discard"):
             return self._discard({**asked, "what": what}, door)
@@ -6119,7 +6136,7 @@ class FolderEngine(Engine):
     ) -> tuple[dict[str, Any], _EngineJob]:
         asked = self._asked({"table": request.get("table"), "asks": request.get("asks"),
                              "tokenEnv": lora.get("tokenEnv")})  # fmt: skip
-        asked.update(_lora_asked(lora))
+        asked.update(_lora_asked(lora), what="lora")
         return asked, _EngineJob(self, host, cancel, asked)
 
     def fetch_loras(self, request: dict[str, Any], job: Job) -> None:

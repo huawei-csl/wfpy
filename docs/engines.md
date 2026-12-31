@@ -216,7 +216,7 @@ agent writes the same word for every engine:
 | `guidance` | all | how closely it follows the text |
 | `negative_prompt` | all | what should not be in it. `generate` finds it in `request["negative_prompt"]` |
 | `shift` | all | how a flow-matching model spreads its steps |
-| `revision`, `variant` | all | which commit, and which kind, of a hub's model. `load` finds them in `request["table"]` |
+| `revision`, `variant` | all | which commit, and which kind, of a hub's model. `load` finds them in `request["table"]`. One written as `""` is left out, or given as `""` where your `engine.toml` has a `default` for it |
 | `size` | picture, video | `"WIDTHxHEIGHT"` |
 | `strength` | picture, video | how far it may go from the picture it is given, from 0 to 1 |
 | `sampler` | picture | the name of a sampler |
@@ -343,7 +343,8 @@ person is not told the code. `wfpy engines check` tells you, and so does
 `wfpy run --verbose`.
 
 Any other exception is a fault: wfpy says its class and its words, and ends the
-model's process. PyTorch's out-of-memory error is said as one, with what to do.
+model's process. PyTorch's out-of-memory error is said as one, with what to do, whichever
+function it leaves, `fetch` too.
 Where it did not come from your model, as when you write a file, catch it and
 raise `job.error("out-of-memory", "generating with", cause=error)`: the person
 reads the same, and the model stays. With a `cause`, your message is only what

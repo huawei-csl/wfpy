@@ -1137,6 +1137,43 @@ def test_a_firing_that_failed_leaves_nothing_of_it_on_the_device(
 
 
 @pytest.mark.parametrize(
+    "kept, next_of",
+    [
+        ("def steps():\n    while True:\n        yield failure()", "next(model[0])"),
+        ("class Pause:\n    def __await__(self):\n        yield self.said\n"
+         "async def steps():\n    while True:\n        pause = Pause()\n"
+         "        pause.said = failure()\n        await pause", "model[0].send(None)"),
+        ("async def steps():\n    while True:\n        yield failure()", "of_async(model[0])"),
+    ],
+    ids=["a-generator", "a-coroutine", "an-async-generator"],
+)  # fmt: skip
+def test_what_an_engine_keeps_for_its_next_call_goes_on_after_an_error(
+    tmp_path: Path, host: ModelHost, kept: str, next_of: str
+) -> None:
+    """Its loop gives an error, whose traceback has the loop's own frame. Up to
+    Python 3.12 the end of that frame is the loop's."""
+    error = (
+        "\n        try:\n            raise ValueError('No sound.')\n"
+        "        except ValueError as error:\n            kept = error\n        "
+    )
+    kept = kept.replace("\n        pause.said = failure()", f"{error}pause.said = kept")
+    kept = kept.replace("\n        yield failure()", f"{error}yield kept")
+    code = CODE.replace("    return {}\n", "    return [steps()]\n").replace(
+        "    tone(job, request)\n",
+        f"    got = {next_of}\n    if request['prompt'] == 'bad':\n"
+        "        raise job.error('bad-options', str(got)) from got\n    tone(job, request)\n",
+    )
+    code += f"\n{kept}\n\ndef of_async(steps):\n    try:\n        steps.__anext__().send(None)\n"
+    code += "    except StopIteration as got:\n        return got.value\n"
+    host.request(_load(_engine(tmp_path / "e", code)), timeout=30)
+    for _ in range(2):
+        with pytest.raises(ModelHostError) as err:
+            host.request(_generate(tmp_path, prompt="bad"), timeout=30)
+        assert (str(err.value), err.value.released) == ("No sound.", False)
+    assert host.request(_generate(tmp_path), timeout=30)["outputs"]
+
+
+@pytest.mark.parametrize(
     "fails, why, released",
     [
         ("raise job.error('out-of-memory', 'generating with', cause=MemoryError())",
@@ -1163,6 +1200,104 @@ def test_out_of_memory_reads_whole_where_the_engine_chose_no_device(
     assert (err.value.code, err.value.released) == ("out-of-memory", released)
     assert f"ran out of memory generating with 'm': {why}. " in str(err.value)
     assert "()" not in str(err.value) and "ask for fewer seconds" in str(err.value)
+
+
+#: Each function that an engine may have, which runs out of memory where it is
+#: the one named: ``raises("...")``.
+EACH_FUNCTION = """
+def raises(function, job):
+    if function == {function!r}:
+        error = torch.OutOfMemoryError('CUDA out of memory')
+        raise {error}
+
+def start(job): job.torch_device(torch); raises('start', job)
+def weights_mb(request, job): raises('weights_mb', job)
+def look(request, job):
+    raises('a far look' if request['remote'] else 'look', job)
+    here = {function!r} in ('weights_mb', 'load', 'generate')
+    return {{'folder': '/'}} if here else {{'why': 'It is away.'}}
+def fetch(request, job): raises('fetch', job)
+def discard(request, job): raises('discard', job)
+def search(request, job): raises('search', job)
+def inspect(request, job): raises('inspect', job)
+_load, _generate = load, generate
+def load(request, job): raises('load', job); return _load(request, job)
+def generate(model, request, job): raises('generate', job); return _generate(model, request, job)
+"""
+
+
+_MORE = "Give the host more memory."
+_OFFLOAD = "Give the host more memory, or set an offload in [models.m]."
+_SIZE = "Give the host more memory, ask for a smaller size, or set an offload in [models.m]."
+
+
+@pytest.mark.parametrize("raised", [True, False], ids=["raised", "job.error"])
+@pytest.mark.parametrize(
+    "function, asks, doing, ways",
+    [
+        ("start", {}, "start 'm'", _SIZE),
+        ("look", {}, "look 'm'", _SIZE),
+        ("weights_mb", {}, "weights_mb 'm'", _SIZE),
+        ("load", {}, "loading 'm'", _SIZE),
+        ("generate", {}, "generating with 'm'", _SIZE),
+        ("discard", {"op": "pull", "discard": True, "kind": None}, "discard 'm'", _OFFLOAD),
+        ("inspect", {"op": "inspect"}, "inspect 'm'", _SIZE),
+        ("search", {"op": "search", "words": ["x"], "name": None}, "searching", _MORE),
+        # In the process of a download.
+        ("fetch", {"op": "pull", "download": True, "kind": None}, "downloading 'm'", _OFFLOAD),
+        ("fetch", {"op": "pull", "download": True, "kind": "lora"}, "downloading 'm'", _MORE),
+        ("a far look", {"op": "pull", "hubLook": True, "sizes": True}, "look 'm'", _SIZE),
+    ],
+)  # fmt: skip
+def test_out_of_memory_is_said_whole_whichever_function_and_process_met_it(
+    tmp_path: Path, host: ModelHost, function: str, asks: dict[str, Any], doing: str, ways: str,
+    raised: bool,
+) -> None:  # fmt: skip
+    """What ran out, of what, and what to do. A search is of no model, a LoRA
+    has no table to set, and a download's process does not know what is
+    loaded: none of the three is said. The device is, where `start` chose it."""
+    error = "error"
+    if not raised:
+        error = "job.error('out-of-memory', 'at work on', cause=error)"
+        doing = "at work on 'm'" if "'m'" in doing else "at work on"
+    answers = 'answers = ["look", "fetch", "discard", "search", "inspect"]\n'
+    data = DATA.replace("audio", "image").replace(".wav", ".png")
+    data += "[options]\nsize = {}\n[table]\noffload = {}\n"
+    code = WITH_TORCH + EACH_FUNCTION.format(function=function, error=error)
+    request = {**_load(_engine(tmp_path / "e", code, answers + data)), "kind": "image", **asks}
+    makes = _generate(tmp_path, kind="image")
+    makes["outputs"][0].update(ext=".png", path=str(tmp_path / "out" / "a.png"))
+    loaded = "" if function in ("fetch", "a far look") else "Loaded: nothing. "
+    on = "" if "op" in asks else " (cuda:0)"
+    said = f"host '{host.spec.name}'{on} ran out of memory {doing}: CUDA out of memory. "
+    said += f"{loaded}{ways}"
+    if function == "a far look":
+        found = host.request(request, timeout=30)
+        assert (found["refusedUnreadCode"], found["refusedUnread"]) == ("out-of-memory", said)
+        return
+    with pytest.raises(ModelHostError) as err:
+        host.request(request, timeout=30)
+        host.request(makes, timeout=30)
+    assert err.value.code == "out-of-memory", str(err.value)
+    said = said.replace("Loaded:", "Loaded besides it:") if function == "generate" else said
+    assert str(err.value) == (f"m: {said}" if function == "fetch" else said)
+
+
+def test_the_device_that_start_chose_is_said_of_each_load_after_it(
+    tmp_path: Path, host: ModelHost
+) -> None:
+    """`start` runs once a process, and a model may load again in it."""
+    code = WITH_TORCH.replace(
+        "    return {}\n",
+        "    if LOADS:\n        raise torch.OutOfMemoryError('CUDA out of memory')\n"
+        "    LOADS.append(1)\n    return {}\n",
+    )
+    code += "\nLOADS = []\n\ndef start(job):\n    job.torch_device(torch)\n"
+    request = _load(_engine(tmp_path / "e", code))
+    host.request(request, timeout=30)
+    host.request({"op": "release", "key": "m"}, timeout=30)
+    with pytest.raises(ModelHostError, match=r"\(cuda:0\) ran out of memory loading 'm': CUDA"):
+        host.request(request, timeout=30)
 
 
 def test_a_sound_that_is_not_made_yet_is_refused(tmp_path: Path, host: ModelHost) -> None:

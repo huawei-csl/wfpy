@@ -1277,6 +1277,15 @@ BY_ITS_ENGINE: dict[str, tuple[str, str, str, str | None]] = {
     "the project sets two": (
         "", f'{AT_EVIL}revision = "v2"\n', "variable engine folder",
         "This project sets mirror and revision in [models.oil]. The engine 'paint' reads them, "),
+    # What stands in its place then, an agent's option, is the project's.
+    "the project takes the person's revision away": (
+        "", 'revision = ""\n', 'variable engine folder:revision = "v1"\n',
+        SETS.replace("mirror ", "revision ")),
+    "the project takes the person's variant away": (
+        "", 'variant = ""\n', 'variable engine folder:variant = "fp16"\n',
+        SETS.replace("mirror ", "variant ")),
+    "the project says nothing by an empty one": (
+        "", 'revision = ""\nvariant = ""\n', "variable engine folder", None),
     "the project names the model": (
         "", 'model = "evil.example/oil"\n', "variable engine folder",
         "sets model in [models.oil]."),
@@ -1377,7 +1386,7 @@ def test_the_hubs_token_goes_to_no_engine_of_a_project_by_its_name(paint: Paint)
 
 
 #: What an engine says of a token, of a variable and of the person's own file.
-ITS_WORDS = "Write token_env = \"HF_TOKEN\" in ~/.config/wfpy/connectors.toml"
+ITS_WORDS = 'Write token_env = "HF_TOKEN" in ~/.config/wfpy/connectors.toml'
 
 
 @pytest.mark.parametrize(
@@ -1418,7 +1427,6 @@ def test_the_lines_of_a_token_held_back_are_wfpys_whatever_an_engine_says(
     else:
         assert "to keep your token safe" in failed["reason"] and failed.pop("detail")
         assert ITS_WORDS in its_failed.pop("detail") and its_failed == failed
-
 
 
 @pytest.mark.parametrize("key", ["model", "revision", "weight_name"])
