@@ -140,8 +140,8 @@ def test_a_new_engine_works_by_what_the_command_prints(
     ("name", "says"),
     [
         ("engines/x", "An engine's name is letters, digits, _ and -, and 'engines/x' is not."),
-        ("fake", "'fake' is the name of an engine wfpy has."),
-        ("diffusers", "'diffusers' is the name of an engine wfpy has."),
+        ("fake", "'fake' is the name of an engine of wfpy."),
+        ("diffusers", "'diffusers' is the name of an engine of wfpy."),
         ("there", "There is already a folder engines/there. Give another name."),
         ("file", "There is already a file engines/file. Give another name."),
         ("link", "There is already a link engines/link. Give another name."),

@@ -117,6 +117,7 @@ def target(what: str, workspace: str) -> Target:
             source = "project" if table.source == "workspace" else "user"
             return Target(what, Path(table.path), source, table.origin)
         if what in (_engines.DEFAULT, "fake"):
+            _engines.Finder(workspace).find(what)  # not installed, it says so
             return Target(what, _engines.OWN_FOLDER / what, "wfpy", "wfpy's own")
         shipped = _engines._shipped().get(what)
         if shipped and what != _engines.DEFAULT:
@@ -128,9 +129,10 @@ def target(what: str, workspace: str) -> Target:
             if Path(os.path.realpath(table.path)) == real:
                 return Target(name, real, "project", table.origin)
         return Target(real.name, real, "project", "")
-    names = listed(sorted({*tables, *_engines._shipped(), _engines.DEFAULT, "fake"}))
+    own = {"fake", *([_engines.DEFAULT] if _engines.default_is_here() else [])}
+    here = _engines.engines_here({*tables, *_engines._shipped(), *own})
     raise NotFound(
-        f"There is no engine or folder '{what}'. The engines here are {names}. "
+        f"There is no engine or folder '{what}'. {here} "
         "wfpy engines list says more."
     )
 

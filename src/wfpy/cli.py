@@ -1365,7 +1365,8 @@ def _models_list(args: argparse.Namespace) -> None:
             # A LoRA read where it is is in no cache: it is found or not.
             local = Path(str(row["model"])).is_absolute()
             said = (_FOUND_SAID if local else _CHECK_SAID)[row["state"]]
-            print(f"{'':<26} {said}" + (f": {row['reason']}" if row["reason"] else ""))
+            reason = str(row["reason"] or "").replace("\n", "\n" + " " * 27)
+            print(f"{'':<26} {said}" + (f": {reason}" if reason else ""))
         if isinstance(row.get("unfinished"), dict):
             print(f"{'':<26} {_unfinished_said(row)}")
         for line in row.get("fix") or []:
@@ -1528,7 +1529,13 @@ def _needed_said(needed: Any) -> None:
                 print(f"    fetch it: {shlex.join(row['pull'])}")
             for line in row.get("fix") or []:
                 print(f"    {line}")
+    if needed.not_installed is not None:
+        # Said once, as a run says it, whatever number of agents need it.
+        print(needed.not_installed)
     for unread in needed.unread:
+        if needed.not_installed is not None and unread["model"] in needed.not_installed.models:
+            print(f"agent {unread['agent']}: model {unread['model']} not read (a run is refused)")
+            continue
         refuses = " (a run is refused)" if unread.get("refusesRun") else ""
         print(f"agent {unread['agent']}: model {unread['model']} not read{refuses}: "
               f"{unread['reason']}")  # fmt: skip
@@ -1666,7 +1673,8 @@ def _models_hub(args: argparse.Namespace) -> None:
 
     try:
         # A project may have an engine of its own in the place of wfpy's.
-        its = _engine_search.named(args.engine or connectors.DEFAULT_ENGINE, args.workspace)
+        engine = args.engine or connectors.DEFAULT_ENGINE
+        its = _engine_search.named(engine, args.workspace, args.host)
         if args.models_command == "search" and its is not None:
             found = _engine_search.search(
                 its,

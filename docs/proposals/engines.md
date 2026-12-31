@@ -1076,23 +1076,31 @@ Error: the engine 'mmaudio' was written for a newer wfpy (contract 2, and this w
 ### When the engine is not there
 
 `diffusers` is the engine of a table that names none, as today. It is no longer
-in wfpy, so a fresh install meets this line:
+in wfpy, so a fresh install meets this:
 
 ```
-The model 'vega' needs the engine 'diffusers', which is not installed. To install it: /home/me/flow/.venv/bin/python -m pip install wfpy-diffusers
+Error: the model 'vega' needs the engine 'diffusers', which is not installed.
+  To install it:
+  /home/me/flow/.venv/bin/python -m pip install 'wfpy[local]'
 ```
 
-The Python in it is the one that runs wfpy, so the line works as it is copied.
-It names every model that needs the engine: `The models 'vega' and 'wan' need
-...`.
+The Python in it is the one that runs wfpy, where wfpy looks for its engines, so
+the command works as it is copied. Where the model's host runs on that Python
+too, it names `wfpy[local]`, which brings the engine and its libraries, so that
+one command is enough. Where the host is another Python, it names the package
+alone, `wfpy-diffusers`: that Python has the libraries, or is told of them at the
+first load. A run names every model that needs the engine once: `the models
+'vega' and 'wan' need ...`, with `wfpy[local]` where any of them runs on wfpy's
+own Python. One function makes the sentence (`_engines.not_installed`).
 
 | Where | How it is said |
 | --- | --- |
-| the check before a run | `Error: ` and the line, exit 1, before the run's folder is made. `--allow-missing-models` does not pass it: such a model can never run |
-| `wfpy models needed` | the line; in `--json`, `state` `no-engine` and a refusal of kind `engine` with the command |
-| `wfpy models list` | under the model; in `--json`, `engineMissing: true` and `install`, the command. `--check` gives the state `no-engine` it has today |
-| `wfpy models pull`, `inspect`, `search` | `Error: ` and the line |
-| the firing | the same line as the firing's error, `engine-missing`, for a plan run without `run()` |
+| the check before a run | `Error: ` and the text, exit 1, before the run's folder is made. `--allow-missing-models` does not pass it: such a model can never run |
+| `wfpy models needed` | the text once, then each agent; in `--json`, each agent is in `unread`, with a `refusal` of kind `engine` that has the command |
+| `wfpy models list` | under the model; in `--json`, `engineMissing: true`, `reason` and `install`, the command. `--check` gives the state `no-engine` it has today, a LoRA of the hub too |
+| `wfpy models pull`, `inspect`, `search`, `wfpy engines check diffusers` | `Error: ` and the text |
+| `wfpy engines list` and the feature `agentTransports` | the engine `diffusers`, with the text as its `fault`. An option of an agent is held to what every engine's is |
+| the firing | the same text as the firing's error, for a plan run without `run()` |
 
 What installs what:
 

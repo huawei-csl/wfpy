@@ -182,7 +182,7 @@ def new(name: str, kind: str = "audio", parent: str = "engines") -> list[str]:
             f"folder than engines, add --dir FOLDER."
         )
     if name in (*_engines.RESERVED, _engines.DEFAULT):
-        raise NotMade(f"'{name}' is the name of an engine wfpy has. Give yours another name.")
+        raise NotMade(f"'{name}' is the name of an engine of wfpy. Give yours another name.")
     here = Path.cwd()
     root = connectors.workspace_root(here)
     if root is None and connectors._the_users_own(here):

@@ -28,13 +28,16 @@ import functools
 import json
 import shlex
 from pathlib import Path
-from typing import Any, Callable, ParamSpec, TypeVar
+from typing import TYPE_CHECKING, Any, Callable, ParamSpec, TypeVar
 
 from wfpy._engine_look import Look, looks, of_lora, of_model, whom
 from wfpy._generation_progress import Looking
 from wfpy._model_host_client import REGISTRY
 from wfpy._stdio_runtime import say
 from wfpy.connectors import SettingRefused
+
+if TYPE_CHECKING:
+    from wfpy._engines import NotInstalled
 
 #: The states of ``wfpy models list --check`` that say a model is not here:
 #: a download that did not finish is ``not-cached`` with ``unfinished``.
@@ -96,6 +99,8 @@ class Needed:
     unread: list[dict[str, Any]] = dataclasses.field(default_factory=list)
     #: The agents of the run, of every transport, at every depth.
     agents: int = 0
+    #: Of an engine that is not installed, one for every model of ``unread``.
+    not_installed: NotInstalled | None = None
 
     def missing(self) -> list[Entry]:
         return [e for e in self.entries if e.missing]
@@ -195,7 +200,7 @@ def of_plan(plan: Any, source: str, *, allow_model_download: bool = False) -> Ne
     at every depth, whether or not a firing reaches them, resolved as a run
     resolves them; nothing is asked of a host here."""
     from wfpy import _generation_runtime as gen
-    from wfpy._engines import EngineRefused, engine_of, misfits_of, refusal_of
+    from wfpy._engines import EngineRefused, NotInstalled, engine_of, misfits_of, refusal_of
     from wfpy.connectors import ModelTable
 
     needed = Needed(file=str(Path(source).resolve()) if source else "", workflow="")
@@ -236,6 +241,8 @@ def of_plan(plan: Any, source: str, *, allow_model_download: bool = False) -> Ne
                           "refusesRun": True,
                           "refusal": refusal_of(exc, instance, str(spec.model))}  # fmt: skip
                 needed.unread.append(unread)
+                if isinstance(exc, NotInstalled):
+                    needed.not_installed = exc.also(needed.not_installed)
                 continue
             except Exception as exc:  # noqa: BLE001 - its firing fails with it
                 needed.unread.append(
@@ -449,10 +456,13 @@ def asked(pull: Callable[[], dict[str, Any]]) -> dict[str, Any]:
     ``cached``, ``reason``, and ``unfinished`` where a download of wfpy's
     did not finish. A check that could not be made is a state, never an
     error."""
+    from wfpy._engines import EngineRefused
     from wfpy._model_host_client import ModelHostDied, ModelHostError, ModelHostStartError
 
     try:
         reply = pull()
+    except EngineRefused as exc:
+        return _said("no-engine", str(exc))
     except (ModelHostStartError, ModelHostDied) as exc:
         return _said("no-host", str(exc))
     except ModelHostError as exc:
