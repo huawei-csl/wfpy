@@ -65,8 +65,17 @@ def _as_a_run_says(error: ModelHostError) -> tuple[str, dict[str, Any]]:
         # A command is the engine's word, and is said to be.
         ("job.error('bad-input', 'No server.', command='hum-serve --port 9')",
          "No server. The engine 'tones' says to run: hum-serve --port 9",
-         {"reason": "No server.", "fix": "The engine 'tones' says to run: hum-serve --port 9",
-          "command": "hum-serve --port 9"}),
+         {"reason": "No server.", "fix": "The engine 'tones' says to run: hum-serve --port 9"}),
+        # Where the message has it, too: no text of the engine's is wfpy's advice.
+        ("job.error('bad-input', 'No server. Run hum-serve.', fix='Run hum-serve.', "
+         "command='hum-serve', detail='port 9')",
+         "No server. Run hum-serve. The engine 'tones' says to run: hum-serve\n  Detail: port 9",
+         {"reason": "No server.", "detail": "port 9",
+          "fix": "Run hum-serve.\nThe engine 'tones' says to run: hum-serve"}),
+        # What only wfpy says of a host.
+        *((f"job.error('bad-input', 'No.', case={case!r})", "No.", {})
+          for case in host_program._OWN_CASES),
+        ("job.error('bad-input', 'No.', case='lora')", "No.", {"case": "lora"}),
         ("job.error('no-access', 'Accept the terms.', page='https://hum.example/m', case='terms')",
          "Accept the terms.", {"page": "https://hum.example/m", "case": "terms"}),
         # No message at all: its fix is one.
@@ -89,7 +98,9 @@ def test_the_line_and_the_fields_say_the_same(
     said, fields = _as_a_run_says(raised)
     for name, text in parts.items():
         assert fields[name] == text or name == "reason", (name, fields)
-        assert name in ("page", "case") or text in said
+        words = said.replace("\n  ", " ")
+        assert name in ("page", "case") or all(way in words for way in text.splitlines())
+    assert "command" not in fields
 
 
 def test_a_long_detail_that_the_message_has_takes_the_place_of_no_other_word(
@@ -110,9 +121,6 @@ def test_a_long_detail_that_the_message_has_takes_the_place_of_no_other_word(
     [
         ("['hum>=1.0', 'hum-extra[all]']", ["hum>=1.0", "hum-extra[all]"]),
         ("('hum',)", ["hum"]),
-        # Nothing that pip reads as an option of its own, or another place.
-        ("['--index-url=https://hum.example', 'hum']", ["hum"]),
-        ("['hum @ https://hum.example/hum.whl', 'hum; import os', 'hum']", ["hum"]),
     ],
 )
 def test_what_installs_a_package_is_wfpys_to_say(
@@ -144,16 +152,58 @@ def test_what_installs_a_package_is_wfpys_to_say(
     )
 
 
-def test_packages_that_are_all_no_package_leave_what_the_engine_says(
-    tmp_path: Path, host: ModelHost
+ASK = "ask who wrote the engine 'tones' for one."
+
+
+@pytest.mark.parametrize("own", ["", "command='hum-get'"])
+@pytest.mark.parametrize(
+    ("packages", "says"),
+    [
+        (["git+https://hum.example/hum", "ear>=2"],
+         f"git+https://hum.example/hum: {ASK} To install the other: {PIP} 'ear>=2'"),
+        (["hum >= 1.0", "ear", "nose"], f"hum >= 1.0: {ASK} To install the others: {PIP} ear nose"),
+        (["hum @ https://hum.example/hum.whl", "hum>=1; python_version>'3.10'"],
+         f"hum @ https://hum.example/hum.whl, hum>=1; python_version>'3.10': {ASK}"),
+        # One that pip would read as an option of its own.
+        (["--index-url=https://hum.example"], f"--index-url=https://hum.example: {ASK}"),
+        (["-r x"] * 1 + [f"-{n}" for n in range(9)], f"-r x, -0, -1, -2, -3 and 5 more: {ASK}"),
+    ],
+)  # fmt: skip
+def test_a_package_that_wfpy_has_no_command_for_is_said(
+    tmp_path: Path, host: ModelHost, packages: list[str], says: str, own: str
 ) -> None:
-    raised = _raised(
-        host,
-        tmp_path,
-        "job.error('engine-missing', 'It needs hum.', packages=['-r x'], command='hum-get')",
-    )
-    assert str(raised) == "It needs hum. The engine 'tones' says to run: hum-get"
-    assert "packages" not in raised.parts and raised.parts["command"] == "hum-get"
+    """Not installed by half without a word: the engine's own command is said
+    where it gives one, and else what wfpy left out. The record offers no
+    command, and no list that is not whole."""
+    error = f"job.error('engine-missing', 'It needs hum.', packages={packages!r}, {own})"
+    raised = _raised(host, tmp_path, error)
+    fix = f"{host_program.NOT_INSTALLED}{says}"
+    if own:
+        fix = "The engine 'tones' says to run: hum-get"
+    assert str(raised) == f"It needs hum. {fix}" and raised.parts["fix"] == fix
+    assert not {"packages", "command"} & set(raised.parts)
+    said, fields = _as_a_run_says(raised)
+    assert fields["fix"] == fix and fix in said
+
+
+@pytest.mark.parametrize(
+    ("given", "line", "fix"),
+    [
+        ("fix='Or give a text.', detail='no hum'",
+         f"No hum. Or give a text. To install it: {PIP} hum\n  Detail: no hum",
+         f"Or give a text.\nTo install it: {PIP} hum"),
+        # One that the engine's words have already is not said twice.
+        (f"fix='Run {PIP} hum'", f"No hum. Run {PIP} hum", f"Run {PIP} hum"),
+    ],
+)  # fmt: skip
+def test_wfpys_command_is_in_the_line_beside_a_fix_of_the_engines(
+    tmp_path: Path, host: ModelHost, given: str, line: str, fix: str
+) -> None:
+    """A field says what its part of the line says."""
+    error = f"job.error('engine-missing', 'No hum.', packages=['hum'], {given})"
+    raised = _raised(host, tmp_path, error)
+    assert (str(raised), raised.parts["fix"]) == (line, fix)
+    assert raised.parts["command"] == f"{PIP} hum"
 
 
 def test_a_part_is_masked_bounded_and_shown_as_the_message_is(
@@ -186,7 +236,8 @@ def test_a_part_is_masked_bounded_and_shown_as_the_message_is(
     )
     assert "\\x1b[2J" in raised.parts["fix"] and "[cut]" in raised.parts["detail"]
     assert len(raised.parts["detail"]) < host_program.MAX_ERROR_CHARS + 50
-    assert set(raised.parts) >= {"reason", "fix", "detail", "command", "page", "case"}
+    assert set(raised.parts) >= {"reason", "fix", "detail", "page", "case"}
+    assert "says to run: hum --token <" in raised.parts["fix"]
 
 
 # ── A model that is not here ────────────────────────────────────────────

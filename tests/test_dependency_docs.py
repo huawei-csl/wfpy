@@ -23,6 +23,17 @@ ROOT = Path(__file__).resolve().parents[1]
 NAMED_ONLY = {"dev"}
 
 
+def test_the_engine_s_command_brings_what_the_local_extra_does() -> None:
+    """The packages of the diffusers engine's data file, which wfpy's command
+    installs where one is missing, are those of `wfpy[local]`, word for word."""
+    data = (ROOT / "src/wfpy/engines/diffusers/engine.toml").read_text()
+    packages = tomllib.loads(data)["packages"]
+    extra = tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]
+    assert extra["optional-dependencies"]["local"] == [
+        f"{one['pip']}; python_version >= '{one['python'][2:]}'" for one in packages if "pip" in one
+    ]
+
+
 def _declared() -> list[tuple[str, str, str]]:
     """`(group, package, bound)` for every requirement of the project: the
     group is `core` or the extra's name, the bound what follows the name up to

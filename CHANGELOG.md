@@ -103,13 +103,14 @@ and Claude Code a turn as well.
 - **An engine can say more of what went wrong.** Beside its message, `job.error`
   takes `reason`, `fix`, `detail`, `command`, `page`, `packages` and `case`, each a
   field of the run's record. wfpy makes the install command of the `packages`, for the
-  host's Python, and any other `command` is said to be the engine's. Its look can say
+  host's Python, and one of the engine's own is in `fix`, as its word. Its look can say
   what a person calls the model and where it looked (`called`, `where`), and
   `job.progress` which files there are, which one is being checked, and what was kept
   from the last download. `start` is called before the model is looked for, so that a
   library that does not import is said before a download. A library or a Python that a
-  host lacks is one sentence for every engine, with the command that installs it, and
-  wfpy's own diffusers engine is now a folder like any other: `engine.toml` and
+  host lacks is one sentence for every engine, with the command that installs
+  it and what only some models need (`for` in a `[[packages]]` block). And wfpy's
+  own diffusers engine is now a folder like any other: `engine.toml` and
   `engine.py`, which asks nothing of wfpy that the guide does not name.
 - **`wfpy models search` and `inspect` say the models of any engine**, with
   `--engine NAME`. For an engine that lists its models' files they answer from its

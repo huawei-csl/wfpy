@@ -31,9 +31,10 @@ def _host_file(path: str) -> Any:
 def probe(host_file: str, asked: dict[str, Any]) -> dict[str, Any]:
     """What loading the engine says: ``python`` and ``packages`` (what the
     host's Python lacks, in the host's words, or None), ``code`` (its mistake,
-    or None), ``functions`` (those of ``calls`` it has, each with whether it
-    takes that many values) and ``imported`` (the packages loading it brought
-    in)."""
+    or None), ``absent`` (those of its packages that only some models need, and
+    that are not there), ``functions`` (those of ``calls`` it has, each with
+    whether it takes that many values) and ``imported`` (the packages loading it
+    brought in)."""
     program = _host_file(host_file)
     about = asked["about"]
     host: Any = types.SimpleNamespace(name=asked["host"])
@@ -56,11 +57,13 @@ def probe(host_file: str, asked: dict[str, Any]) -> dict[str, Any]:
         one = engine(**{key: about.get(key)})
         one._load_code = lambda: None
         said[key] = refused(lambda one=one: one.start(host))
+    packages = about.get("packages") or []
+    said["absent"] = [p for p in packages if p.get("for") and not program._found(p["module"])]
     whole = engine(answers=about.get("answers"))
     before = set(sys.modules)
     loaded: list[Any] = []
     said["code"] = refused(lambda: loaded.append(whole._load_code()))
-    modules = {str(package["module"]) for package in about.get("packages") or []}
+    modules = {str(package["module"]) for package in packages}
     said["imported"] = sorted(
         name for name in modules if name in sys.modules and name not in before
     )

@@ -166,11 +166,11 @@ def test_what_an_engine_lacks_is_said_from_its_models_process(tmp_path: Path, mi
     assert (error["code"], error["python"]) == ("engine-missing", PYTHON)
     if missing == "package":
         assert (error["case"], error["packages"]) == ("libraries", ["not-here>=2", "nor_here"])
-        assert error["command"] == f"{sys.executable} -m pip install 'not-here>=2'"
+        assert "command" not in error  # it would install one of the two
         assert error["fix"].splitlines() == [
-            "nor_here: Ask for it at the desk.",
             "If another Python has them, name that one in [hosts.default] python =",
-            f"To install the other: {error['command']}",
+            "First, nor_here: Ask for it at the desk.",
+            f"Then install the other: {sys.executable} -m pip install 'not-here>=2'",
         ]
         assert error["reason"].endswith("which the model host 'default' does not have.")
     elif missing == "python":
@@ -285,15 +285,16 @@ NO_FFMPEG = "the package imageio-ffmpeg is installed there, and gives no ffmpeg.
     ("ask", "installed", "facts", "reason", "fix"),
     [
         (_missing(3, 12), (),
-         {"case": "libraries", "packages": ["torch", "diffusers>=0.43"],
-          "command": _pip("diffusers>=0.43")},
+         # No command to offer: PyTorch comes first, by hand.
+         {"case": "libraries", "packages": ["torch", "diffusers>=0.43"], "command": None},
          "the engine 'diffusers' needs torch, diffusers, which the model host 'default' does not "
-         "have.", "torch: PyTorch, the build for your card: https://pytorch.org\nIf another Python "
-         "has them, name that one in [hosts.default] python =\nTo install the other: "),
+         "have.", "If another Python has them, name that one in [hosts.default] python =\n"
+         "First, torch: PyTorch, the build for your card: https://pytorch.org\n"
+         "Then install the other: " + _pip("diffusers>=0.43")),
         (_missing(3, 10), (),
-         {"case": "python-too-old", "packages": None, "command": None},
+         {"case": "python-too-old", "packages": ["torch", "diffusers>=0.43"], "command": None},
          "the engine 'diffusers' needs Python 3.11 or newer, and the model host 'default' runs "
-         "Python 3.10 (", "Name another one in [hosts.default] python ="),
+         "Python 3.10 (", "Name one that has torch, diffusers>=0.43 in [hosts.default] python ="),
         (_tokenizer, (),
          {"case": "tokenizer", "packages": ["sentencepiece", "protobuf"],
           "command": _pip("sentencepiece", "protobuf")},

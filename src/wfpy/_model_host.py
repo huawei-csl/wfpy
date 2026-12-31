@@ -100,6 +100,7 @@ from __future__ import annotations
 import array
 import collections
 import contextlib
+import gc
 import importlib.util
 import io
 import json
@@ -118,6 +119,7 @@ import sys
 import threading
 import time
 import traceback
+import types
 from typing import IO, Any, Callable, Iterable, NamedTuple
 
 PROTOCOL = 1
@@ -2941,13 +2943,14 @@ class _Fetching:
         self._asking = threading.Lock()
         self._guard = threading.Lock()
         self._figures: dict[str, int] = {}
-        #: The files fetched again from their start, the largest one left, the
-        #: file held to its hash now, and the bytes read for the hashes of
-        #: those before it.
-        self._restarted: list[dict[str, str]] = []
+        #: The files fetched again from their start, each with the last reason,
+        #: and the largest one left.
+        self._restarted: dict[str, str] = {}
         self._largest: dict[str, Any] | None = None
-        self._checking: dict[str, Any] | None = None
-        self._checked = 0
+        #: The files held to their hash, the last one said at the end: two may
+        #: be read at once. And the bytes of a reading that began again.
+        self._checks: dict[str, dict[str, Any]] = {}
+        self._read_before = 0
         self._sent_at = -math.inf
         self._unsent = False
         #: Says what the period held back, where no figure comes after it.
@@ -2975,12 +2978,13 @@ class _Fetching:
             self._figures.update(figures)
             if checking is not None:
                 name, size, done = checking
-                was = self._checking or {"name": name, "bytesChecked": 0}
-                if was["name"] != name or was["bytesChecked"] > done:
-                    self._checked += was["bytesChecked"]  # another file's, or its own again
-                self._checking = {"name": name, "bytes": size, "bytesChecked": done}
+                was = self._checks.pop(name, {"bytesChecked": 0})["bytesChecked"]
+                if was > done:
+                    self._read_before += was
+                self._checks[name] = {"name": name, "bytes": size, "bytesChecked": done}
             if restarted is not None:
-                self._restarted.append(dict(zip(("name", "why"), restarted)))
+                name, why = restarted
+                self._restarted[name] = why
             if largest_left is not None:
                 self._largest = dict(zip(("name", "bytes"), largest_left))
             self._unsent = True
@@ -3007,10 +3011,9 @@ class _Fetching:
         now = self._figures
         files, size = now.get("files"), now.get("bytes_total")
         here, done = now.get("bytes_here", 0), now.get("files_here", 0)
-        kept, checking = now.get("bytes_kept", 0), self._checking
-        checked = self._checked + (checking["bytesChecked"] if checking else 0)
-        if checking and checking["bytesChecked"] >= checking["bytes"]:
-            checking = None  # it is read to its end
+        kept, checks = now.get("bytes_kept", 0), list(self._checks.values())
+        checked = self._read_before + sum(one["bytesChecked"] for one in checks)
+        reading = [one for one in checks if one["bytesChecked"] < one["bytes"]]
         largest = None if files is not None and now.get("files_done") == files else self._largest
         self._sent_at, self._unsent = time.monotonic(), False
         self.send({"progress": {
@@ -3027,10 +3030,10 @@ class _Fetching:
             "bytesKept": kept,
             "partialsKept": now.get("files_kept", 0),
             "inFlight": now.get("bytes_in_flight", 0),
-            "restarted": list(self._restarted),
+            "restarted": [{"name": name, "why": why} for name, why in self._restarted.items()],
             "largestLeft": largest,
             "checked": checked,
-            "checking": checking,
+            "checking": reading[-1] if reading else None,
         }})  # fmt: skip
 
 
@@ -3715,8 +3718,14 @@ def _shown(text: Any, lines: bool = False) -> str:
 #: sentences, and what an editor uses as it is.
 _SENTENCES = ("reason", "fix", "detail")
 _PARTS = (*_SENTENCES, "command", "page", "packages", "case")
-#: What ``pip install`` takes as a package, and never as an option of its own.
+#: What ``pip install`` takes as a package by its name, and never as an option
+#: of its own or from another place.
 _PACKAGE = re.compile(r"[A-Za-z0-9][\w.\-\[\],<>=!~]*", re.ASCII)
+#: How a package that is none of these is said, which `wfpy engines check` reads.
+NOT_INSTALLED = "wfpy has no command for "
+#: What wfpy alone says that a host lacks. Every other word of
+#: docs/model-downloads.md an engine may say of its own.
+_OWN_CASES = ("libraries", "python-too-old", "engine-code", "sound-writer", "wfpy-file")
 
 
 def _in_its_parts(
@@ -3729,8 +3738,10 @@ def _in_its_parts(
     ``reason``, what comes before the first of the two is it.
 
     What installs the ``packages`` of an ``engine-missing`` is wfpy's to say,
-    in one sentence whoever the engine is; any other ``command`` is said to be
-    the engine's."""
+    in one sentence whoever the engine is, and is the only ``command`` of the
+    parts, which an editor offers as wfpy's advice: one of the engine's own is
+    said in the ``fix``, and to be the engine's. Where wfpy's would leave one of
+    the ``packages`` out, there is none, and the ``fix`` says which."""
 
     def text_of(name: str) -> str:
         text = given.get(name)
@@ -3741,27 +3752,36 @@ def _in_its_parts(
     # character, is none.
     whole = {name: _text_of(given.get(name) or "").strip() for name in ("command", "page", "case")}
     whole = {n: "" if len(t) > MOST_FILE_CHARS or _shown(t) != t else t for n, t in whole.items()}
-    packages = given.get("packages") if code == "engine-missing" else None
-    if isinstance(packages, (list, tuple)):
-        named = [_text_of(package).strip() for package in packages]
-        packages = [name for name in named if _PACKAGE.fullmatch(name)]
-    else:
-        packages = None
-    if packages:
+    if whole["case"] in _OWN_CASES:
+        whole["case"] = ""
+    its, whole["command"], packages = whole["command"], "", given.get("packages")
+    more = f"The engine '{engine}' says to run: {its}" if its else ""
+    if code != "engine-missing" or not isinstance(packages, (list, tuple)):
+        packages = []
+    named = [name for name in (_text_of(package).strip() for package in packages) if name]
+    packages = [name for name in named if _PACKAGE.fullmatch(name)]
+    left = [_shown(name) for name in named if name not in packages]
+    if left and not its:
+        more = f"{NOT_INSTALLED}{_some_of(left)}: ask who wrote the engine '{engine}' for one."
+        if packages:
+            more += f" {_to_install(packages, _pip(packages), others=True)}"
+    elif packages and not left:
         whole["command"] = _pip(packages)
-        if not parts["fix"]:
-            parts["fix"] = _to_install(packages, whole["command"])
-    elif whole["command"] and whole["command"] not in message + parts["fix"]:
-        its = f"The engine '{engine}' says to run: {whole['command']}"
-        parts["fix"] = f"{parts['fix']} {its}".strip()
+        there = whole["command"] in f"{message} {parts['fix']}"
+        more = "" if there else _to_install(packages, whole["command"])
     said = {name: text for name, text in parts.items() if text}
     before = message
     for name, joined in (("fix", " "), ("detail", " Detail: ")):
         text = said.get(name)
         if text and text in message:
             before = min(before, message[: message.index(text)], key=len)
+        elif text and more and name == "detail":
+            message = f"{message}\n{joined.strip()} {text}"  # a command ends its line
         elif text:
             message = f"{_ended(message)}{joined}{text}"
+        if more and name == "fix":
+            message = f"{_ended(message)} {more}"
+            said["fix"] = f"{text}\n{more}" if text else more
     if said and said.get("reason", "") not in message:
         del said["reason"]
     if said:
@@ -3770,7 +3790,7 @@ def _in_its_parts(
         name: _shown(text, lines=True).replace("\n  ", "\n") for name, text in said.items()
     }
     shown.update({name: text for name, text in whole.items() if text})
-    if packages:
+    if whole["command"]:
         shown["packages"] = packages
     if shown and code == "engine-missing":
         shown["python"] = _this_python()
@@ -3795,10 +3815,25 @@ def _known_as(package: dict[str, Any]) -> str:
     return named.group() if same else f"{named.group()} ({module})"
 
 
-def _to_install(packages: list[str], command: str, others: bool = False) -> str:
-    """``others``: beside some that pip does not install, said before."""
-    one, more = ("the other", "the others") if others else ("it", "them")
-    return f"To install {one if len(packages) == 1 else more}: {command}"
+def _to_install(
+    packages: list[str], command: str, others: bool = False, lead: str = "To", more: bool = False
+) -> str:
+    """``others``: beside some that pip does not install, said before.
+    ``more``: the command brings what only some models need, too."""
+    one, many = ("the other", "the others") if others else ("it", "them")
+    them = one if len(packages) == 1 else many
+    return f"{lead} install {them}{', and what only some models need' if more else ''}: {command}"
+
+
+def _some_of(names: list[str]) -> str:
+    """The first five, each cut where it is long."""
+    more = f" and {len(names) - 5} more" if len(names) > 5 else ""
+    return ", ".join(_start_of(name, 200) for name in names[:5]) + more
+
+
+def _oldest(needs: Any) -> int:
+    """The ``11`` of the ``>=3.11`` that an engine or a package says it needs."""
+    return max([int(minor) for minor in re.findall(r"3\.(\d+)", str(needs or ""))], default=0)
 
 
 def _start_of(text: str, most: int) -> str:
@@ -5315,9 +5350,26 @@ _DOING = {
     "load": "loading", "generate": "generating with", "fetch": "downloading",
     "search": "searching",
 }  # fmt: skip
-#: The code of a generator, a coroutine and an async generator (``CO_GENERATOR``,
-#: ``CO_COROUTINE``, ``CO_ASYNC_GENERATOR`` of ``inspect``).
-_CAN_GO_ON = 0x20 | 0x80 | 0x200
+#: What a loop that gives its work step by step is, and its frame while it can
+#: go on.
+_LOOPS = {
+    types.GeneratorType: "gi_frame",
+    types.CoroutineType: "cr_frame",
+    types.AsyncGeneratorType: "ag_frame",
+}
+
+
+def _goes_on(frame: Any) -> bool:
+    """Whether ``frame`` is of a generator or a coroutine that something keeps
+    and that has not ended: it says so itself, and is found among what refers
+    to its frame. One that the error ended, or that nothing keeps, has none."""
+    if not frame.f_code.co_flags & 0x2A0:  # the code of none of the three
+        return False
+    return any(
+        getattr(one, _LOOPS[type(one)]) is frame
+        for one in gc.get_referrers(frame)
+        if type(one) in _LOOPS
+    )
 
 
 def _empty_its_frames(exc: BaseException) -> None:
@@ -5326,8 +5378,8 @@ def _empty_its_frames(exc: BaseException) -> None:
     that has a name for its own error (``failed = ...``, ``raise failed``, or
     ``kept = error``) is held by it as it holds it, and the two would stay on
     the device until Python's collector runs. What is still running is left,
-    and so is what may go on: up to Python 3.12 the frame of a generator that
-    the engine keeps for its next call ends with it.
+    and so is a loop that the engine keeps for its next call: up to Python 3.12
+    the end of its frame would be its own (`_goes_on`).
     Called once the error is said: its place is read from these."""
     seen: set[int] = set()
     left: list[BaseException | None] = [exc]
@@ -5337,7 +5389,7 @@ def _empty_its_frames(exc: BaseException) -> None:
             seen.add(id(one))
             left += [one.__context__, one.__cause__]
             for frame, _ in traceback.walk_tb(one.__traceback__):
-                if not frame.f_code.co_flags & _CAN_GO_ON:
+                if not _goes_on(frame):
                     with contextlib.suppress(RuntimeError):  # still running
                         frame.clear()
 
@@ -5378,36 +5430,43 @@ class FolderEngine(Engine):
     def start(self, host: Host) -> None:
         """Its packages looked for and its code loaded: the process's start."""
         self.name = str(self.about.get("name") or self.name)
-        missing = [p for p in self.about.get("packages") or [] if not _found(str(p["module"]))]
+        absent = [p for p in self.about.get("packages") or [] if not _found(str(p["module"]))]
+        # What only some models need stops nothing: wfpy's command brings it.
+        missing = [p for p in absent if not p.get("for")]
+        lacks = [str(p.get("pip") or p["module"]) for p in missing]
         # Its own, and that of a package to install: one that is here runs.
-        wants = [str(one.get("python") or "") for one in (self.about, *missing)]
-        needed = max(int(minor) for want in wants for minor in re.findall(r"3\.(\d+)", want) or [0])
+        needed = max(_oldest(one.get("python")) for one in (self.about, *missing))
         version = ".".join(str(part) for part in sys.version_info[:2])
         if sys.version_info[:2] < (3, needed):
             said = InParts(
                 ("reason", f"the engine '{self.name}' needs Python 3.{needed} or newer, "
                  f"and the model host '{host.name}' runs Python {version} ({sys.executable})."),
                 ("", " "),
-                ("fix", f"Name another one in [hosts.{host.name}] python ="),
-                case="python-too-old", python=_this_python(),
+                ("fix", f"Name {'one that has ' + ', '.join(lacks) if lacks else 'another one'} "
+                 f"in [hosts.{host.name}] python ="),
+                case="python-too-old", packages=lacks or None, python=_this_python(),
             )  # fmt: skip
             raise HostError("engine-missing", said)
         if missing:
             names = ", ".join(_known_as(p) for p in missing)
             pips = [str(p["pip"]) for p in missing if p.get("pip")]
-            command = _pip(pips) if pips else None
-            how = [f"{p['module']}: {p['say']}" for p in missing if p.get("say")]
+            some = [p for p in absent if p.get("for") and p.get("pip")]
+            more = [str(p["pip"]) for p in some if _oldest(p.get("python")) <= sys.version_info[1]]
+            command = _pip([*pips, *more]) if pips else None
+            by_hand = [f"{p['module']}: {p['say']}" for p in missing if p.get("say")]
             them = "it" if len(missing) == 1 else "them"
             here = f"[hosts.{host.name}] python ="
-            how.append(f"If another Python has {them}, name that one in {here}")
+            how = [f"If another Python has {them}, name that one in {here}"]
+            how += [f"First, {said}" if command else said for said in by_hand]
             if command:
-                how.append(_to_install(pips, command, others=len(missing) > len(pips)))
+                lead = "Then" if by_hand else "To"
+                how.append(_to_install(pips, command, bool(by_hand), lead, bool(more)))
             said = InParts(
                 ("reason", f"the engine '{self.name}' needs {names}, which the model host "
                  f"'{host.name}' does not have."),
                 *(("fix", f"\n  {line}") for line in how),
-                case="libraries", packages=[str(p.get("pip") or p["module"]) for p in missing],
-                python=_this_python(), command=command,
+                case="libraries", packages=lacks, python=_this_python(),
+                command=None if by_hand else command,
             )  # fmt: skip
             raise HostError("engine-missing", said)
         if self.about.get("files"):

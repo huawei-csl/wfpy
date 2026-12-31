@@ -326,9 +326,16 @@ def _code_checks(aim: Target, engine: Engine | None, spec: HostSpec) -> Iterator
     if engine is not None and engine.data["packages"]:
         if said["packages"]:
             yield failed("packages", sentence(said["packages"]))
-        else:
-            names = listed([package["module"] for package in engine.data["packages"]])
-            yield passed("packages", f"Its Python has {names}.")
+        absent = [f"{one['module']} (for {one['for']})" for one in said["absent"]]
+        there = [p["module"] for p in engine.data["packages"] if p not in said["absent"]]
+        if there and not said["packages"]:
+            yield passed("packages", f"Its Python has {listed(there)}.")
+        if absent:
+            yield unchecked(
+                "packages",
+                f"Its Python does not have {listed(absent)}. wfpy stops nothing for that: where a "
+                f"model needs {_it(absent)}, your engine says so, with job.error.",
+            )
 
 
 class _NoAnswer(Exception):

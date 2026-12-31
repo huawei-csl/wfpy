@@ -372,6 +372,17 @@ def test_a_mistake_of_an_engine_is_said_with_nothing_loaded(
     assert not list((project / "engines").rglob("__pycache__"))
 
 
+def test_a_package_that_only_some_models_need_is_said_and_is_no_fault(
+    project: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    some = '[[packages]]\nmodule = "{0}"\npip = "{0}"\nfor = "a hum"\n'
+    _engine(project, CODE, DATA + some.format("no_such") + some.format("sqlite3"))
+    found = _checks(capsys)
+    assert "Its Python has sqlite3." in _said(found, "passed")
+    assert "Its Python does not have no_such (for a hum)." in _said(found, "not checked")
+    assert not _said(found, "failed")
+
+
 def test_a_check_of_a_right_engine_says_what_it_did_not_do(
     project: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -747,6 +758,11 @@ ALONE = PROGRAM.replace("'])", "'], start_new_session=True)")
          "weights_mb gives no number.", ""),
         (CODE + "\ndef weights_mb(request, job):\n    raise job.error('moon', 'It hides')\n", DATA,
          "weights", "It hides. The engine gave the code 'moon', which wfpy does not have.", ""),
+        (CODE.replace("return {}", "raise job.error('engine-missing', 'It needs hum.', "
+                      "packages=['hum >= 1', 'ear'])"), DATA, "load",
+         "write each of packages= as \"hum[sound]>=1.0\", by its name and with no space. Give what "
+         "installs any other in command=.",
+         "Give each by its name, with extras and versions and no space"),
         (CODE + "\ndef release(model, job):\n    raise job.error('moon', 'It stays')\n", DATA,
          "release", "It stays. The engine gave the code 'moon', which wfpy does not have.", ""),
         (CODE + "\ndef release(model, job):\n    raise OSError('x')\n", DATA, "release",

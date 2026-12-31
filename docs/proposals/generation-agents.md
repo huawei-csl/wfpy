@@ -874,15 +874,19 @@ every engine:
 
 ```
 the engine 'diffusers' needs torch, diffusers, which the model host 'default' does not have.
-  torch: PyTorch, the build for your card: https://pytorch.org
   If another Python has them, name that one in [hosts.default] python =
-  To install the other: /home/me/flow/.venv/bin/python -m pip install 'diffusers>=0.43'
+  First, torch: PyTorch, the build for your card: https://pytorch.org
+  Then install the other, and what only some models need: /home/me/flow/.venv/bin/python -m pip install 'diffusers>=0.43' 'peft>=0.22'
 ```
 
 ```
 the engine 'diffusers' needs Python 3.11 or newer, and the model host 'default' runs Python 3.10
-(/usr/bin/python3.10). Name another one in [hosts.default] python =
+(/usr/bin/python3.10). Name one that has torch, diffusers>=0.43 in [hosts.default] python =
 ```
+
+The command brings what the `local` extra has and the host lacks: a LoRA, a T5
+tokenizer or Wan's prompts then need no second one. Its versions are those of
+the engine's data file, which `tests/test_dependency_docs.py` holds to the extra.
 
 A package that is installed and fails to import is said as such, with its error.
 

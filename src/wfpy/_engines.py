@@ -603,7 +603,7 @@ def _packages(found: dict[str, Any], notes: _Notes) -> list[dict[str, str]]:
     for number, entry in enumerate(packages):
         at = ("packages", number)
         with notes.of(*at):
-            keys = ("module", "pip", "say", "python")
+            keys = ("module", "pip", "say", "python", "for")
             entry = _known(_is_table(entry, where), keys, where, notes, *at)
             module = entry.get("module", "")
             with notes.of(*at, "module"):
@@ -618,9 +618,12 @@ def _packages(found: dict[str, Any], notes: _Notes) -> list[dict[str, str]]:
             how = "pip" if "pip" in entry else "say"
             with notes.of(*at, "python"):
                 _is_python(entry.get("python"), f"{its}: python must be the oldest one it needs")
+            with notes.of(*at, "for"):
+                if "for" in entry:
+                    _is_text(entry["for"], f"{its}: for")
             with notes.of(*at, how):
                 one = {"module": module, how: _is_text(entry[how], f"{its}: {how}")}
-                read.append({**one, **{k: entry[k] for k in ("python",) if k in entry}})
+                read.append({**one, **{k: entry[k] for k in ("python", "for") if k in entry}})
     return read
 
 

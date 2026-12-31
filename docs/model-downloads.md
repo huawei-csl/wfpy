@@ -41,7 +41,7 @@ Once it has answered, every `downloading` event (one a second) carries:
 | `bytesKept` | int | the bytes of files in flight kept from a download that did not finish (wfpy's partial files), which this one goes on from rather than fetching again |
 | `partialsKept` | int | the files those bytes are of |
 | `bytesInFlight` | int | the bytes the files in flight hold now in wfpy's partial files, the kept ones included: what a stop at this moment would keep |
-| `restarted` | list | `{"name": ..., "why": ...}` for each file that could not go on and was fetched from its start (its part kept did not match the hub's size or hash, or the file changed on the server), in order |
+| `restarted` | list | `{"name": ..., "why": ...}` for each file that could not go on and was fetched from its start (its part kept did not match the hub's size or hash, or the file changed on the server), in order, once a file with its last reason |
 | `bytesChecked` | int | the bytes of files continued from a download that did not finish that wfpy has read to hold them to their hash, all files together: such a file is read whole once its last byte is there, before it becomes the cache's, and no byte arrives meanwhile (about 200 s for 20 GB on a disk of 100 MB/s). On a download of files an engine lists (below), what another wfpy has read of a file this one waits for counts too |
 | `checking` | object or null | `{"name": ..., "bytes": ..., "bytesChecked": ...}`: the file being held to its hash now and how much of it is read; null when none is |
 | `saving` | string or null, or absent | only on a download of files an engine lists (below): the file whose bytes the disk is still writing, null when none is. No other figure moves meanwhile |
@@ -888,7 +888,7 @@ before it reads it. Every failure has `reason` and `model`.
 | `lora` | object | `name` and `id` of the LoRA, where the failure is a LoRA's |
 | `reason` | string | what went wrong, without the agent's name before it and without the engine, the model and the host behind it |
 | `fix` | string | what to do, one way a line |
-| `command` | string | a command to copy that mends it |
+| `command` | string | a command to copy that mends it. It is always wfpy's own: one that an engine gives is in `fix`, as the engine's word |
 | `detail` | string | the technical facts |
 
 By code, there is more:
@@ -904,15 +904,17 @@ By code, there is more:
 | | `packages` | the Python packages that are missing, as `pip` takes them; a package that an engine has installed in another way is named by its module, and `fix` says how |
 | | `python` | the host's interpreter: `path` and `version` |
 
-`command` of an `engine-missing` installs what `pip` can of `packages` in
-`python`, and is quoted for a shell. It is absent where one command does not do
-it: PyTorch, whose build depends on the card, another version of Python, or a
-package that is there already.
+`command` of an `engine-missing` installs `packages` in `python`, and is quoted
+for a shell. It may bring more: what only some of the engine's models need, as
+the package of a LoRA. It is absent where one command does not do it: PyTorch,
+whose build depends on the card, another version of Python, or a package that is
+there already. `fix` says then what comes first. Both are absent where an engine
+names a package in a form that wfpy has no command for, and `fix` says which.
 
 | `case` | What is missing |
 | --- | --- |
 | `libraries` | packages the engine needs |
-| `python-too-old` | a newer Python |
+| `python-too-old` | a newer Python: `packages` are those it must have too |
 | `does-not-import` | nothing: the packages are there and cannot be imported |
 | `package` | a package that this one model needs |
 | `lora` | peft, which a LoRA needs |
@@ -923,7 +925,9 @@ package that is there already.
 | `engine-code` | nothing: the engine's own code cannot be loaded, and `detail` says why |
 | `wfpy-file` | a file of wfpy's own or of the engine, which the host does not find, cannot read or cannot load: `reason` names it and says why |
 
-More codes and cases may come: a reader shows `reason` and `fix` of one it does
+`libraries`, `python-too-old`, `engine-code`, `sound-writer` and `wfpy-file` are
+said by wfpy alone, and the others by any engine, which may have words of its
+own. More codes and cases may come: a reader shows `reason` and `fix` of one it does
 not know. A text of more than 4,000 characters keeps its start and its end; a
 command or an address that long is left out, and so is one with a control
 character in it, or a package's name of more than 200.

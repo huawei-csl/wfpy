@@ -390,7 +390,7 @@ other than a line break or a tab is refused: a terminal would run it.
 | `[options]` | no | which of wfpy's options it takes: `steps = {}`, narrowed by `kinds`, `min`, `minExclusive`, `max`, `values`; `default` and `note` for a reader. A `min` is the least it takes, itself included; `minExclusive = true` leaves it out, as wfpy's own bound of `seconds` does (more than 0) |
 | `[extra]` | no | the engine's own options, reached as `options["extra"]`: `type`, and the same keys. `refused = "..."` names one it sets itself and what to use, or is empty. `"*" = {}` passes names it does not list on to `generate`, which checks them |
 | `[table]` | no | the keys of `[models.*]` it reads, beside wfpy's: `type`, `min`, `max`, `values`, `default`. `parts = true` lets `dtype` be a table by part |
-| `[[packages]]` | no | what the host's Python must have: `module`, and `pip` (what to install) or `say` (a sentence, where a command would be wrong); and `python`, the oldest one the package installs on, `">=3.11"`: where it is missing and the host's is older, wfpy says to name another Python, and one that is there runs. The reply of a load says the version of each that it imported (`packages`), and the run's line that of the first two. A package that only some models or files need is the engine's to ask for |
+| `[[packages]]` | no | what the host's Python must have: `module`, and `pip` (what to install) or `say` (a sentence, where a command would be wrong); and `python`, the oldest one the package installs on, `">=3.11"`: where it is missing and the host's is older, wfpy says to name another Python, and one that is there runs. And `for`, a few words, where only some models or files need it (`for = "a LoRA"`): it stops nothing where it is not there, and wfpy's command for the packages that every model needs brings it too. The reply of a load says the version of each that it imported (`packages`), and the run's line that of the first two. A package that only some models or files need is the engine's to ask for, by `job.error`, `for` or not |
 | `[models.<id>]` | no | a model with known files: `files`, a list of names. The id is a name, not a path |
 | `[files."<name>"]` | no | `url`, `bytes`, `sha256` of one of them, all three. The name is a path inside the model's folder: none that starts with `/`, none with `..` or `\`. The address is `https`; `http` is for this machine alone |
 
@@ -589,6 +589,26 @@ python = ">=3.11"
 module = "PIL"
 pip = "Pillow>=13.0"
 python = ">=3.11"
+[[packages]]
+module = "peft"
+pip = "peft>=0.22"
+python = ">=3.11"
+for = "a LoRA"
+[[packages]]
+module = "sentencepiece"
+pip = "sentencepiece>=0.2.3"
+python = ">=3.11"
+for = "some tokenizers"
+[[packages]]
+module = "google.protobuf"
+pip = "protobuf>=7.37"
+python = ">=3.11"
+for = "some tokenizers"
+[[packages]]
+module = "ftfy"
+pip = "ftfy>=6.3"
+python = ">=3.11"
+for = "the prompts of some video models"
 ```
 
 It lists no model: its models are the hub's, so it has a `look` and a `fetch`.
@@ -865,11 +885,19 @@ of the same words, so neither says what the other does not:
 - a `reason` is a part of the message, or it is not read. With none, it is what
   the message says before its `fix` or its `detail`;
 - a `fix` or a `detail` that the message does not have is put after it;
-- a `command` is said to be the engine's: "The engine 'hum' says to run: ...";
+- a `command` is put after it, and always said to be the engine's: "The engine
+  'hum' says to run: ...". It is in the `fix` alone: the `command` of the record
+  is wfpy's own, whoever the engine is, since an editor may offer it to be run;
 - `packages` are read of an `engine-missing` alone. wfpy makes the command that
   installs them, with the Python of the host, in the sentence it has for the
   `[[packages]]` of a data file: one sentence for a missing library, whoever the
-  engine is. A word that `pip` would take for an option is left out;
+  engine is. It takes a package by its name, with extras and versions
+  (`hum[sound]>=1.0,<2`). Any other form (an option, an address, a space, a
+  marker) wfpy has no command for: then the record has no `packages` and no
+  `command`, and the line has the engine's own command, or with none says which
+  ones wfpy left out;
+- a `case` is a word of the engine's. Those that wfpy says itself (`libraries`,
+  `python-too-old`, `engine-code`, `sound-writer`, `wfpy-file`) are not read;
 - each is an engine's text and is treated as its message is: a secret in it is
   masked before any cut, it is bounded, and a control character is shown.
 

@@ -516,6 +516,8 @@ def test_a_file_that_is_said_otherwise_is_a_fault(paint: Paint, gives: str, take
     ("read", "checked"),
     [
         ("('a', 9), ('b', 4), ('b', 9), ('b', 9)", 18),
+        # Two at once, as the hub's own download reads them.
+        ("('a', 4), ('b', 4), ('a', 8), ('b', 8), ('a', 9), ('b', 9)", 18),
         # The same file, once more from its start.
         ("('a', 9), ('a', 2), ('a', 9)", 18),
     ],
@@ -531,6 +533,41 @@ def test_what_is_read_for_a_hash_is_counted_file_by_file(
     gen.pull_model("oil", workspace=str(paint.folder), progress=events.append)
     last = [one for one in events if "bytesChecked" in one][-1]
     assert (last["bytesChecked"], last.get("checking")) == (checked, None)
+
+
+def test_of_two_files_read_at_once_the_one_that_goes_on_is_said(paint: Paint) -> None:
+    """The end of one is no end of the checks."""
+    paint.does(
+        fetch="job.progress(bytes_total=9)\n"
+        "    for name, read in (('a', 4), ('b', 4), ('b', 9)):\n"
+        "        job.progress(checking=(name, 9, read))"
+    )
+    events: list[dict[str, Any]] = []
+    gen.pull_model("oil", workspace=str(paint.folder), progress=events.append)
+    last = [one for one in events if "bytesChecked" in one][-1]
+    assert last["checking"] == {"name": "a", "bytes": 9, "bytesChecked": 4}
+    assert last["bytesChecked"] == 13
+
+
+def test_a_file_fetched_again_and_again_is_one_entry_with_its_last_reason(
+    paint: Paint, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """However often an engine says it, an event stays one that is sent, and
+    the download is not taken for one that stopped."""
+    paint.does(
+        fetch="job.progress(bytes_total=9000)\n"
+        "    for n in range(9000):\n"
+        "        job.progress(bytes_done=n + 1, restarted=('a.bin', f'the reason {n} ' * 9))\n"
+        "    job.progress(restarted=('b.bin', 'the same'))"
+    )
+    events: list[dict[str, Any]] = []
+    gen.pull_model("oil", workspace=str(paint.folder), progress=events.append)
+    last = [one for one in events if "restarted" in one][-1]
+    assert last["restarted"] == [
+        {"name": "a.bin", "why": ("the reason 8999 " * 9).strip()},
+        {"name": "b.bin", "why": "the same"},
+    ]
+
 
 
 def test_a_file_fetched_again_is_said_once_with_its_reason(

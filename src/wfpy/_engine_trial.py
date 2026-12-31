@@ -1202,7 +1202,14 @@ def _named(path: str, made: _Made) -> str:
 def _said(exc: Any) -> str:
     """What the host said, a code of the engine's that wfpy does not have,
     and for a mistake of the engine's code the line it is on."""
+    from wfpy._model_host import NOT_INSTALLED
+
     said = _with_its_code(str(exc), exc.engine_code)
+    if NOT_INSTALLED in said:
+        said += (
+            '\nIn job.error, write each of packages= as "hum[sound]>=1.0", by its name and with no '
+            "space. Give what installs any other in command=."
+        )
     place = _place(exc.where) if exc.code == "failed" else ""
     return f"{said}\n{place}" if place else said
 
