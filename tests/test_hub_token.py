@@ -1346,7 +1346,8 @@ def test_a_token_goes_to_an_engine_only_where_the_person_gave_it(
         status, said = _wfpy(capsys, *pull)
         assert status == 1 and said.startswith(f"Error: t{lead[1:]}") and refused in said, said
         # Where the person has a value of that key, and only there.
-        assert ("To keep your own" in said) is ("the person's " in word or "than theirs" in word)
+        kept = "the person's " in word or "than theirs" in word
+        assert ("To keep your own" in said, "Or, if you" in said) == (kept, kept)
         [row] = [r for r in _needed(capsys, "--sizes")[1]["needed"] if r["name"] in what]
         assert (row["pull"], row["mayDownload"]["allowed"]) == (None, False)
         assert row["fix"][0].startswith(lead) and refused in row["fix"][0]

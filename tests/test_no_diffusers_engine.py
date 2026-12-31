@@ -213,7 +213,7 @@ def test_pytorch_comes_first_where_wfpys_python_has_none(
     monkeypatch.setattr(_engines, "_has_pytorch", lambda: False)
     first = "".join(f"  {line}\n" for line in FIRST.splitlines())
     started = ["-i", "In=x", "--out-dir", "out"]
-    # Said for all where one of them needs the libraries, in whatever order.
+    # Said for all where one of them needs the libraries.
     for name, who in (("three", _ALL), ("two", _TWO)):
         argv = ["run", "flow.py", "--workflow", name, *started]
         assert _wfpy(monkeypatch, capsys, *argv) == (1, "", f"Error: {who}\n{first}")
@@ -414,6 +414,11 @@ def test_the_line_knows_wfpys_own_python_by_any_of_its_names(
     assert [str(command).rsplit(" ", 1)[1] for command in said.values()] == [
         "'wfpy[local]'", "'wfpy[local]'", "wfpy-diffusers", "wfpy-diffusers",
     ]  # fmt: skip
+    # The line for both has the libraries, whichever of the two comes first.
+    vega, far = (_engines.not_installed(name, python=python) for name, python in (
+        ("vega", ""), ("far", str(tmp_path / "nothing"))))  # fmt: skip
+    for both, models in ((vega.also(far), ("far", "vega")), (far.also(vega), ("vega", "far"))):
+        assert both.models == models and str(both.command).endswith("'wfpy[local]'")
     # A folder that a link leads to is that folder, whichever of the two is said.
     (tmp_path / "linked").symlink_to(tmp_path / "env")
     linked = str(tmp_path / "linked" / "bin" / "python3")
