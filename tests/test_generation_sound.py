@@ -312,6 +312,23 @@ def test_a_sound_that_runs_out_of_memory_releases_its_model(
     ), str(err.value)
 
 
+@pytest.mark.parametrize("fails", ["oom", "error"])
+def test_an_error_as_a_sound_is_written_keeps_the_model(
+    tmp_path: Path, stub_python: str, fails: str
+) -> None:
+    """The pipeline has ended its call: its samples are read for the file."""
+    folder = _audio_pipeline(tmp_path / "models" / "sao")
+    with _stub_host(tmp_path, stub_python, WFPY_STUB_WRITE_FAILS=fails) as host:
+        host.request(_audio_load(folder), timeout=60)
+        with pytest.raises(ModelHostError) as err:
+            host.request(_sound_request(tmp_path, folder, {"steps": 2}), timeout=60)
+        assert not list(tmp_path.glob("s*.wav")) and not list(tmp_path.glob(".s*"))
+        assert host.request(_sound_request(tmp_path, folder, {"steps": 2}), timeout=60)["outputs"]
+    assert err.value.code == ("out-of-memory" if fails == "oom" else "failed")
+    assert not err.value.released
+    assert len(_events(tmp_path, "from_pretrained")) == 1
+
+
 def test_a_sound_has_no_name_of_its_own_before_every_sound_is_made(
     tmp_path: Path, stub_python: str
 ) -> None:

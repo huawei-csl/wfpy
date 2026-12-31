@@ -2818,9 +2818,23 @@ def generate(model: DiffusersModel, request: dict[str, Any], job: Any) -> None:
     call is made, and so checked, before the first runs. A cancel ends the
     generation at the end of a step, or between two calls."""
     makes = {"image": _pictures, "video": _videos, "audio": _sounds}
-    negative = makes[request["kind"]](model, request, job)
-    if negative is not None:
-        job.note(negative)
+    try:
+        negative = makes[request["kind"]](model, request, job)
+        if negative is not None:
+            job.note(negative)
+        return
+    except (Cancelled, HostError):
+        raise
+    except _oom_types(sys.modules["torch"]) as exc:
+        # The pipeline's own is marked by `_called`. Any other error of a
+        # generation, of memory or not, is beside the pipeline (the writing of
+        # an output), and says nothing of the model, which stays loaded.
+        exc.untrusted = getattr(exc, "untrusted", False)  # type: ignore[attr-defined]
+        raise
+    except Exception as exc:  # noqa: BLE001 - said, with its type
+        traceback.print_exc()
+        failed = HostError("failed", _error_words(exc))
+    raise failed
 
 
 def _pictures(model: DiffusersModel, request: dict[str, Any], job: Any) -> str | None:
@@ -2867,8 +2881,7 @@ def _pictures(model: DiffusersModel, request: dict[str, Any], job: Any) -> str |
     job.record(steps=steps)
     png, its = importlib.import_module("PIL.PngImagePlugin"), {**request, "loras": loras}
     for output, image in zip(outputs, pictures):
-        with _writing():
-            _save_image(png, image, output, its, options, model.label, form, steps)
+        _save_image(png, image, output, its, options, model.label, form, steps)
         job.wrote(output, width=image.size[0], height=image.size[1], frames=1)
     return _negative_prompt_unused(pipe, request["negative_prompt"])
 
@@ -2936,8 +2949,7 @@ def _videos(model: DiffusersModel, request: dict[str, Any], job: Any) -> str | N
                     raise HostError("failed", f"{name} made no frame for output {output['port']!r}")
                 _check_not_blank_video(frames, output, model, name, request["name"])
                 made.add(len(frames))
-                with _writing():
-                    facts = _write_video(utils, pil, frames, output, fps)
+                facts = _write_video(utils, pil, frames, output, fps)
                 del frames
                 ms = int((time.monotonic() - began) * 1000)
                 job.wrote(output, **facts, fpsFrom=origin, ms=ms)
@@ -2990,16 +3002,6 @@ def _takes_only(options: dict[str, Any], takes: tuple[str, ...], what: str) -> N
             f"the diffusers engine takes no option {', '.join(unknown)} for {what}; it takes "
             f"{', '.join(takes)}",
         )
-
-
-@contextlib.contextmanager
-def _writing() -> Iterator[None]:
-    """An error of the disk as a file is written: none of the model's, which
-    stays loaded."""
-    try:
-        yield
-    except OSError as exc:
-        raise HostError("failed", _error_words(exc)) from None
 
 
 @contextlib.contextmanager
@@ -3066,7 +3068,8 @@ def _called(
         return pipe(**call)
     except (Cancelled, HostError):
         raise
-    except _oom_types(torch):
+    except _oom_types(torch) as exc:
+        _not_called_again(exc)
         raise
     except ValueError as exc:
         if stepped:

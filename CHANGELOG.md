@@ -710,9 +710,9 @@ and Claude Code a turn as well.
   - A negative prompt the pipeline did not use is said: at a guidance of 1
     or below, diffusers turns classifier-free guidance off and drops the
     negative prompt without a word. Read from the pipeline after the call
-    (`do_classifier_free_guidance`), it is put in the reply
-    (`negativePromptUnused`), and the run prints one line naming the agent
-    and the guidance, and what to do. Not a refusal.
+    (`do_classifier_free_guidance`), it is one of the reply's `notes`, and
+    the run prints that line, which names the agent and the guidance, and
+    what to do. Not a refusal.
   - `options["sampler"]` on `local`: one of ten samplers of wfpy's table
     (`euler`, `euler-a`, `heun`, `dpm++-2m` and `dpm++-2m-sde`, each also
     `-karras`, `unipc`, `ddim`, `lcm`), made from the model's own scheduler's
@@ -954,7 +954,8 @@ and Claude Code a turn as well.
   own seed. The VAE tiles a video's frames unless
   `options={"vae_tiling": False}`; the model table's `vae_tiling = false`
   has no effect on a video agent. An out-of-memory error names
-  `vae_tiling` and the offloads. A `sampler` or a LoRA on a video agent is
+  what makes a video fit: `vae_tiling` where it is off, fewer frames, a
+  smaller size, an offload or a smaller `dtype`. A `sampler` or a LoRA on a video agent is
   refused. A new extra, `wfpy[video]` (`imageio`, `imageio-ffmpeg`), writes
   `.mp4`; without it the host says so before the first step. The `local`
   extra gains `sentencepiece` and `protobuf`, which CogVideoX's tokenizer
