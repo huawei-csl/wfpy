@@ -117,6 +117,23 @@ class Back:
 
 
 @task
+class Once:
+    """A source: its word, once."""
+
+    word: str
+    sent: bool = False
+
+    class Ports:
+        Out = Port[object](direction="out")
+
+    @action(consumes={}, produces={"Out": 1})
+    @guard(lambda self: not self.sent)
+    def send(self) -> object:
+        self.sent = True
+        return self.word
+
+
+@task
 class Keep:
     class Ports:
         In = Port[int](direction="in")
@@ -264,6 +281,50 @@ with c.else_:
 connect(c.result, "Result")
 """,
         {"Result": [30, "both4", 50, "both6"]},
+    ),
+    "a-source-waits-until-its-branch-is-taken": (
+        """
+n = loop([4])
+o = Over()
+connect(n.item, o.In)
+c = if_(o.Out)
+with c.then:
+    s = Once(word="s")
+    connect(s.Out, "Result")
+with c.else_:
+    t = Once(word="t")
+    connect(t.Out, "Other")
+""",
+        {"Other": ["t"]},
+    ),
+    "a-source-in-a-branch-that-is-never-taken": (
+        """
+c = if_(False)
+with c.then:
+    l = loop([1])
+    with l:
+        s = Once(word="s")
+        connect(s.Out, "Result")
+""",
+        {},
+    ),
+    "a-source-in-the-body-of-a-loop-with-no-items": (
+        """
+l = loop([])
+with l:
+    s = Once(word="s")
+    connect(s.Out, "Result")
+""",
+        {},
+    ),
+    "a-source-in-a-body-fires-as-it-does-anywhere": (
+        """
+l = loop([1, 2])
+with l:
+    s = Once(word="s")
+    connect(s.Out, "Result")
+""",
+        {"Result": ["s"]},
     ),
     "a-branch-goes-back-until-it-is-over": (
         """
