@@ -519,6 +519,26 @@ def cmd_run(args: argparse.Namespace) -> None:
         _end_if_told(exc, args.verbose)
         raise
     _print_outputs(outputs, process.viewer_files)
+    _say_what_waits(process.still_waiting, traced=getattr(args, "queue_trace", True))
+
+
+#: How many of the constructs that wait are said, each in a line.
+_WAITING_SAID = 5
+
+
+def _say_what_waits(lines: list[str], traced: bool = True) -> None:
+    """Say on stderr, below the outputs that lack what did not come, each `if_`
+    that a finished run left waiting (`_constructs.still_waiting`)."""
+    for line in lines[:_WAITING_SAID]:
+        say(line, file=sys.stderr)
+    more = len(lines) - _WAITING_SAID
+    if more > 0:
+        names = f"names {'it' if more == 1 else 'them'} under leftovers."
+        where = f" The run's run.wf-queues.json {names}"
+        say(
+            f"{more} more if_ still wait{'s' if more == 1 else ''}.{where if traced else ''}",
+            file=sys.stderr,
+        )
 
 
 def _end_if_told(exc: Exception, verbose: bool) -> None:

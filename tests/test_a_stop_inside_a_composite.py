@@ -1,10 +1,11 @@
 """A stop at once inside a composite firing, and its resume.
 
-A nested workflow, an `if_` branch and a `loop` body are composites: the
-trace has one step for the composite's firing, at its end, and none for the
-firings inside it. A stop at once that cuts a firing inside one leaves the
-composite's firing without a step, and the firings that ended inside it
-whole in the journal. They have happened: the record names each
+A nested workflow is a composite: the trace has one step for its firing, at
+its end, and none for the firings inside it. An `if_` and a `loop` are none:
+the nodes of a branch and of a body have their own steps, so nothing that
+ended there is past the last step. A stop at once that cuts a firing inside a
+nested workflow leaves that one's firing without a step, and the firings that
+ended inside it whole in the journal. They have happened: the record names each
 (``firingsEndedPastTheStep``), and the run is continued from its journal
 (``resumeBy`` ``journal``, ``--resume-from`` with no ``--at-step``), which
 takes every firing that ended as done, so that only the firing the stop cut
@@ -465,14 +466,14 @@ def _fired(instances: list[str]) -> Counter[str]:
         ),
         pytest.param(
             "in_a_branch", ["-i", "In=hi"], "h",
-            [("a", 1), ("b", 2), ("m", 3), ("e", 4)],
+            [],
             {"A": 1, "B": 1, "M": 1, "E": 1, "H": 2},
             {}, {"Out": ["m e h"]},
             id="an-if-branch",
         ),
         pytest.param(
             "in_a_body", [], "h",
-            [("b", 1), ("m", 2), ("e", 3)],
+            [],
             {"B": 1, "M": 1, "E": 1, "H": 2},
             {}, {"Out": ["m e h"]},
             id="a-loop-body",
@@ -503,7 +504,7 @@ def test_a_firing_that_ended_inside_a_cut_composite_does_not_fire_again(
     # Each firing the journal holds whole, past the step, by its path and
     # its line: the composite's firing that holds them has no step.
     assert _past(record) == past, error
-    assert all(f["outcome"] == "ended" for f in error["firingsEndedPastTheStep"])
+    assert all(f["outcome"] == "ended" for f in error.get("firingsEndedPastTheStep", []))
     held = {s["actorInstanceName"] for s in trace.get("steps", [])}
     assert not {instance.split("/")[0] for instance, _ in past if "/" in instance} & held
     # The outputs the stopped run had given, as its record says them.

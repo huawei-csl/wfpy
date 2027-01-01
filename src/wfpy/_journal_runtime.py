@@ -40,6 +40,7 @@ from wfpy._checkpoint_runtime import (
     encode,
     restore_actor_state,
 )
+from wfpy._connection_rules import RESULT_OF
 
 JOURNAL = "run.wf-journal.jsonl"
 VERSION = 1
@@ -126,12 +127,13 @@ class Journal:
         resumed_from: str | None = None,
         resumed_from_checkpoint: str | None = None,
     ) -> None:
-        from wfpy._checkpoint_runtime import GRAPH_SCHEME, wfpy_version
+        from wfpy._checkpoint_runtime import CONTROL_SCHEME, GRAPH_SCHEME, wfpy_version
 
         head: dict[str, Any] = {
             "version": VERSION,
             "wfpyVersion": wfpy_version(),
             "graphScheme": GRAPH_SCHEME,
+            "controlScheme": CONTROL_SCHEME,
             "workflowName": workflow_name,
             "graph": graph,
             # A firing of this run sent on every port it produces (`left_out`).
@@ -164,6 +166,9 @@ class Journal:
         """Append one completed firing; returns its sequence number."""
         path = actor_path(plan, actor)
         entry: dict[str, Any] = {"actor": path, "fireCount": actor.fire_count}
+        if actor.control is not None:
+            # Its tokens are another node's, handed on (`step_before_sent`).
+            entry["control"] = actor.control.kind
         if replayed:
             entry["replayed"] = True
         try:
@@ -591,18 +596,13 @@ def entries_at_step(
     the trace puts after N. So an actor the trace shows replays its entries up
     to its own last step at or before N; an actor inside a nested workflow
     follows that workflow's steps (its path starts with the workflow's name).
-    An actor the trace never shows fires inside an if or a loop, or its
-    firings have no step: a top-level firing that ended as a stop at once
-    wrote the trace, a nested workflow whose own firing has no step. A firing
-    in an if or a loop is held by that control node's step, the first step
-    taken after its journal line, since a control node fires with nothing
-    else in flight; the others are held by no step (`_held_at`). A composite
-    (a nested workflow, an ``if_``, a ``loop``) is one step, at the end of its
-    own firing: a firing that ended inside one whose firing has no step (a
-    stop at once cut a firing in it), and a top-level firing whose step the
-    trace does not hold, is past every step, fired again by a run again at
-    any step, kept by a continuation (`continuation`; the record's
-    ``firingsEndedPastTheStep``).
+    The firings of an actor the trace never shows have no step: a top-level
+    firing that ended as a stop at once wrote the trace, a nested workflow
+    whose own firing has no step, which is one step, at the end of that
+    firing. A firing that ended inside one that a stop at once cut, and a
+    top-level firing whose step the trace does not hold, is past every step,
+    fired again by a run again at any step, kept by a continuation
+    (`continuation`; the record's ``firingsEndedPastTheStep``).
     """
     if step < 0:
         raise ValueError(f"at_step must be 0 or more, not {step}")
@@ -635,26 +635,73 @@ def step_before_sent(
 ) -> int:
     """The last step at or before *upto* of *run_dir*'s run whose run again
     (`entries_at_step`) replays no firing that sent the first of the *waiting*
-    tokens on the queue *queue_id* of the plan at *plan_path*. 0, the run's
-    start, where no line of the journal says who sent it: what an `if_` or a
-    `loop` sends, or the workflow's own input."""
+    tokens on the queue *queue_id* of the plan at *plan_path*. An `if_` and a
+    `loop` make no value, and hand on what they were sent: the firing that is
+    meant is the one that sent it to them. 0, the run's start, where no line of
+    the journal says who sent it (the workflow's own input)."""
     try:
         entries, steps = load_journal(run_dir)[1], _steps_of(run_dir)
     except (OSError, ValueError):
         return 0
-    here = "/".join(plan_path)
-    sent: list[int] = []
-    for entry in entries:
-        beside = str(entry["actor"]).rpartition("/")[0] == here
-        for name, values in entry.get("produced") or []:
-            if name == f"{here}:{queue_id}" or (beside and name == queue_id):
-                sent.extend([int(entry["seq"])] * len(values))
+    sent = _sent_on(entries, "/".join(plan_path), queue_id)
     if len(sent) < waiting:
         return 0
-    seq = sent[-waiting]
-    sender = [entry for entry in entries if int(entry["seq"]) == seq]
+    sender = sent[-waiting]
+    while "control" in sender:
+        taken = _handed_on(sender, queue_id)
+        if taken is None:
+            return 0
+        # Of the plan the construct is in, which may be a nested workflow's.
+        here, queue_id, place = _plan_of(sender), taken, 0
+        for entry in entries:
+            if int(entry["seq"]) >= int(sender["seq"]):
+                break
+            if _plan_of(entry) == here:
+                place += sum(n for name, n, _ in entry.get("consumed") or [] if name == queue_id)
+        sent = _sent_on(entries, here, queue_id)
+        if len(sent) <= place:
+            return 0
+        sender = sent[place]
+    seq = int(sender["seq"])
+    at = [entry for entry in entries if int(entry["seq"]) == seq]
     # What a step holds, the next ones hold too.
-    return bisect.bisect_left(range(1, upto + 1), 1, key=lambda n: len(_held_at(steps, n, sender)))
+    return bisect.bisect_left(range(1, upto + 1), 1, key=lambda n: len(_held_at(steps, n, at)))
+
+
+def _plan_of(entry: dict[str, Any]) -> str:
+    """The instance path of the plan the actor of a firing is in."""
+    return str(entry["actor"]).rpartition("/")[0]
+
+
+def _sent_on(entries: list[dict[str, Any]], here: str, queue_id: str) -> list[dict[str, Any]]:
+    """The firing that sent each token of the queue *queue_id* of the plan at
+    *here*, in their order: one of that plan, or one of a nested workflow,
+    which names the queue with its plan (`_output_names`)."""
+    return [
+        entry
+        for entry in entries
+        for name, values in entry.get("produced") or []
+        if name == f"{here}:{queue_id}" or (name == queue_id and _plan_of(entry) == here)
+        for _value in values
+    ]
+
+
+def _handed_on(entry: dict[str, Any], queue_id: str) -> str | None:
+    """Of a firing of an `if_` or a `loop`, the queue it took what it put on
+    *queue_id* from: the same connection, where it waited for the choice
+    (``s.Out-->a.In@c``), else what it read that is no condition of its own."""
+    taken = [str(name) for name, _count, _digest_of in entry.get("consumed") or []]
+    edge = (queue_id, queue_id.rpartition("@")[0])
+    waited = [name for name in taken if "@" in name and name.rpartition("@")[0] in edge]
+    if waited:
+        return waited[0]
+    name = str(entry["actor"]).rpartition("/")[2]
+    read = [q for q in taken if q.endswith(tuple(f"-->{name}.{p}" for p in _GIVES))]
+    return read[0] if read else None
+
+
+#: The ports whose tokens an `if_` or a `loop` gives, whole or item by item.
+_GIVES = ("iter", *RESULT_OF.values())
 
 
 def continuation(run_dir: Path, entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -685,36 +732,18 @@ def _held_at(
     """The firings of *entries* the trace's steps up to *step* hold, per
     actor (`entries_at_step`); none at step 0.
 
-    A firing of an actor the trace shows is held up to that actor's own last
-    step at or before *step*. A firing of an actor the trace never shows is
-    held by the step of the control node it ran inside, or by none: the
-    first step taken after its journal line (a step's ``journalSeq`` is the
-    journal's length when it was taken; the steps are taken one at a time,
-    so their ``journalSeq`` never goes down). A control node fires with
-    nothing else in flight, so that first step is its own where the firing
-    ran in its body; any other first step, or none, is a firing whose own
-    step the trace does not hold (a top-level firing that ended as a stop
-    at once wrote the trace, a firing inside a nested workflow that has no
-    step), which no step holds."""
+    A firing of an actor the trace shows, or of one inside it, is held up to
+    that actor's own last step at or before *step*, whose ``journalSeq`` is the
+    journal's length when it was taken. A firing of an actor the trace never
+    shows is one whose step it does not hold (a top-level firing that ended as
+    a stop at once wrote the trace, a firing inside a nested workflow that has
+    no step), which no step holds."""
     if step == 0:
         return []
-    traced = {entry["actorInstanceName"] for entry in steps}
     upto: dict[str, int] = {}
     for entry in steps[:step]:
         upto[entry["actorInstanceName"]] = int(entry["journalSeq"])
-    taken_at = [int(entry["journalSeq"]) for entry in steps[:step]]
-
-    def held_by_a_control_step(seq: int) -> bool:
-        first = bisect.bisect_left(taken_at, seq)
-        return first < step and str(steps[first].get("actorKind", "")).startswith("control-")
-
-    def due(entry: dict[str, Any]) -> bool:
-        top = entry["actor"].split("/", 1)[0]
-        if top in traced:
-            return int(entry["seq"]) <= upto.get(top, 0)
-        return held_by_a_control_step(int(entry["seq"]))
-
-    return [entry for entry in entries if due(entry)]
+    return [e for e in entries if int(e["seq"]) <= upto.get(e["actor"].split("/", 1)[0], 0)]
 
 
 def past_the_step(run_dir: Path, step: int, entries: list[dict[str, Any]]) -> list[dict[str, Any]]:

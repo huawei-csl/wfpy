@@ -19,8 +19,8 @@ Its lifecycle is therefore its own, and lives here:
   for another run's start of the table, stops waiting and starts no host;
 - a run that is interrupted (Ctrl-C) cancels the requests it has in flight,
   and no other run's, before its executor waits for its firings
-  (``Generations``). A Ctrl-C raised in the firing's own wait (a firing in a
-  control body runs on the scheduler's thread) does the same;
+  (``Generations``). A Ctrl-C raised in the firing's own wait (a program that
+  fires an agent on its main thread) does the same;
 - a host that dies fails every request in flight with ``ModelHostDied`` and
   the end of its stderr; the next firing that needs one starts a new one;
 - however a host ends (closed, killed or dead), its pipes are closed and its
@@ -36,8 +36,8 @@ the model and the device, from its ``waiting`` event, bounded by
 firing waits at most ``cancel_grace_s`` more for the host to end it, a write
 included, after which the host is killed.
 
-The main thread waits here too (a firing in a control body, ``wfpy models
-pull``, a run's close of its hosts), and a Ctrl-C raises KeyboardInterrupt
+The main thread waits here too (``wfpy models pull``, a run's close of its
+hosts, a program that fires an agent there), and a Ctrl-C raises KeyboardInterrupt
 between any two of its instructions. No wait of this module sleeps in a
 ``threading.Condition`` or ``threading.Event``, and no lock of it is left
 held, wherever CPython raises the interrupt (``_Guard``, ``_Wakers``,
@@ -2389,11 +2389,11 @@ def _generate_once(
         )
     except BaseException as exc:
         if not isinstance(exc, Exception):
-            # An interrupt raised in this thread's own wait: a firing in a
-            # control body runs on the scheduler's thread, which a Ctrl-C
-            # reaches. It does what an interrupt from another thread does,
-            # the run's other generations included; a second one, while the
-            # first is waited on, ends the host at once.
+            # An interrupt raised in this thread's own wait: a program fired
+            # the agent on its main thread, which a Ctrl-C reaches. It does
+            # what an interrupt from another thread does, the run's other
+            # generations included; a second one, while the first is waited
+            # on, ends the host at once.
             if generations is not None:
                 generations.interrupt()
             _stop_interrupted(host, rid, spec.cancel_grace_s, grace, stop_until)

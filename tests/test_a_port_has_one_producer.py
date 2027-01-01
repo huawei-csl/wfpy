@@ -120,8 +120,8 @@ class Form:
     """One way to connect two producers into one port: the lines of the body
     after ``HEAD``, the last ``connect()`` marked ``#!`` and the first ``#1``;
     the port and its two producers as wfpy says them: a node by its name, a
-    port by its attribute, as the file writes it; and whether the two are made
-    in the two branches of one ``if_``."""
+    port by its attribute, as the file writes it; and the ``if_`` in the two
+    branches of which the two are made, with whether the first is in ``then``."""
 
     def __init__(
         self,
@@ -130,7 +130,7 @@ class Form:
         first: str,
         second: str,
         into: str = "node",
-        branches: bool = False,
+        branches: tuple[str, bool] | None = None,
     ) -> None:
         self.branches = branches
         self.text = HEAD + "".join(f"    {line}\n" if line else "\n" for line in body.splitlines())
@@ -195,7 +195,7 @@ SHOWN = {
         '    connect("B", e.In)\n'
         '    connect(e.Out, "Out")  #!',
         *('"Out"', "t.Out", "e.Out", "output"),
-        branches=True,
+        branches=("i", True),
     ),
     "the branches of an if_ into a node": Form(
         "n = Up()\n"
@@ -207,7 +207,7 @@ SHOWN = {
         "    e = Up()\n"
         "    connect(e.Out, n.In)  #!",
         *("n.In", "t.Out", "e.Out"),
-        branches=True,
+        branches=("i", True),
     ),
     "the branches of an if_, connected below it": Form(
         "n = Up()\n"
@@ -221,7 +221,7 @@ SHOWN = {
         "connect(t.Out, n.In)  #1\n"
         "connect(e.Out, n.In)  #!",
         *("n.In", "t.Out", "e.Out"),
-        branches=True,
+        branches=("i", True),
     ),
     "a loop in each branch, into a construct": Form(
         "last = loop()\n"
@@ -233,7 +233,7 @@ SHOWN = {
         "connect(t.item, last.iter)  #1\n"
         "connect(e.item, last.iter)  #!",
         *("last.iter", "t.item", "e.item", "control"),
-        branches=True,
+        branches=("i", True),
     ),
     # Both of these may send, so a port for each is right.
     "one branch of an if_ and what is outside it": Form(
@@ -415,21 +415,19 @@ def test_the_words_of_a_refusal() -> None:
             "Only one connection can go into a port. Put a node that merges them in front of i."
         )
     )
-    # One branch never sends, so a node with a port for each would wait for
-    # ever: that is not said.
-    for form, write in (
-        ("the branches of an if_ into a node", "Put a node that merges them in front of n"),
-        (
-            "the branches of an if_ into the workflow's output",
-            "Give the workflow an output for each, or put a node that merges them in front "
-            'of "Out"',
-        ),
-        ("a loop in each branch, into a construct", "Put a node that merges them in front of last"),
+    # Two branches have a place to meet already.
+    for form, first, second, port in (
+        ("the branches of an if_ into a node", "t.Out", "e.Out", "n.In"),
+        ("the branches of an if_ into the workflow's output", "t.Out", "e.Out", '"Out"'),
+        ("a loop in each branch, into a construct", "t.item", "e.item", "last.iter"),
     ):
         assert (
             SHOWN[form]
             .said()
-            .endswith(f"go into a port. {write}, with an input port and an action for each branch.")
+            .endswith(
+                "go into a port. They are in the two branches of i: connect "
+                f"{first} to i.from_then, {second} to i.from_else, and i.result to {port}."
+            )
         )
 
 
@@ -905,7 +903,10 @@ def test_the_editor_is_told_of_the_two_branches_too(tmp_path: Path) -> None:
     path = Form(WIRED, *_AB).written(tmp_path)
     answer = _sidecar(path, "connect", **_ends("port", "e.Out", "Other"))
     assert answer.diagnostic["code"] == "second_producer"
-    assert answer.message.endswith(", with an input port and an action for each branch.")
+    assert answer.message.endswith(
+        "They are in the two branches of i: connect t.Out to i.from_then, e.Out to i.from_else, "
+        'and i.result to "Other".'
+    )
 
 
 def test_the_editor_writes_a_first_producer_and_a_fan_out(tmp_path: Path) -> None:

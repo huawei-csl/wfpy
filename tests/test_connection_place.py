@@ -1588,7 +1588,9 @@ CONTROLS: dict[str, tuple[str, dict[str, Any], str]] = {
 
 def _controls(file: Path) -> int:
     return sum(
-        {port["name"] for port in node["ports"]} >= {"out"} for node in _graph(file)["nodes"]
+        {port["name"] for port in node["ports"]} >= ports
+        for node in _graph(file)["nodes"]
+        for ports in ({"cond", "result"}, {"iter", "item"})
     )
 
 

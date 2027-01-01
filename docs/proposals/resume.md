@@ -60,11 +60,8 @@ described by:
     (the FSM state), `_wfpy_source_emitted`;
   - the `RuntimeActor`'s own: `fire_count`, `agent_fire_budget`,
     `chat_history`, `agent_cli_session_ids`;
-- **each control node's state**: `_control_initialized`, `_control_running`,
-  `_control_condition_used` / `_control_iter_used`, and a loop's position in
-  its iterable — today a live Python iterator (`_loop_iter`), which cannot be
-  saved and has to become the materialized iterable plus an index;
-- **the scheduler's**: `active_scopes`;
+- **an `if_` and a `loop` keep none**: what is left of them to do is on queues
+  (`FifoPlan.inner_queues`), saved with the others;
 - **the shared context**: `context_store`, `context_journal`,
   `context_version`, `context_commit_seq`;
 - **every nested workflow's sub-plan**, recursively — a failure inside a child
@@ -96,11 +93,8 @@ raises, each token goes back to the head of its queue, in reverse order, so
 the queue is as it was. The same log is what phase 3 records as a step's
 `consumed`.
 
-An `if` or a `loop` is not wrapped, any more than a nested workflow is. Its
-firing runs its branch to quiescence, and each firing in the branch is atomic
-on its own. Giving back the condition or the iterable after part of the
-branch had run would run that part twice. Where a control node stopped is
-its state, recorded by the checkpoint.
+An `if_` and a `loop` are wrapped as any other node is: their firings take tokens
+and give tokens, and run nothing else (`_constructs.py`).
 
 That is safe without holding the queues for the whole firing. One actor never
 fires twice at once (the scheduler keeps `running_actors`), and every queue
@@ -153,20 +147,17 @@ another wfpy, with no migration.
 sketch below in three places:
 
 - **An interrupted composite firing is marked.** A nested workflow running its
-  sub-plan, an if running its branch, and a loop running its body set
-  `RuntimeActor.pending` before they run the other firings and clear it once
-  done. A failure inside leaves it set; the checkpoint records it (for an if,
-  with the token it passes on). A resumed run finishes that firing rather than
-  starting it again: the child carries on its sub-plan without new input, the
-  if or loop runs its branch or body to quiescence, then completes. The
-  checkpoint records `controlScheme` (2): how an `if_` or a `loop` inside
-  another runs. A checkpoint without it, of a workflow that has one inside
-  another, does not say what is left of the inner one, so its run is continued
-  from the journal beside it. Where there is none and it stopped inside one, it
-  is refused in words (`_checkpoint_runtime._not_from_here`).
-- **A loop's position** is the iterable and the number of items taken. The
-  iterator is rebuilt on restore and advanced that far. A loop over something
-  that cannot be saved (a generator) makes the checkpoint not resumable.
+  sub-plan sets `RuntimeActor.pending` before it runs the other firings and clears
+  it once done. A failure inside leaves it set, and the checkpoint records it. A
+  resumed run finishes that firing rather than starting it again: the child carries
+  on its sub-plan without new input.
+- **An `if_` and a `loop` have no state.** What is left of them to do is on queues,
+  which the checkpoint has beside those of the connections (`FifoPlan.inner_queues`).
+  The checkpoint and the journal's header record `controlScheme` (3). A run of a
+  workflow with an `if_` or a `loop` that records another number, or none, was made by
+  a wfpy that ran them in another way, and is refused, with what to do
+  (`_checkpoint_runtime.refuse_another_scheme`). A run of a workflow with neither goes
+  on whatever it records.
 - **Paths are written as they are**, absolute. File tokens keep pointing into
   the failed run's `work/`, which stays where it is. `--copy-work` is not
   implemented.
@@ -260,8 +251,7 @@ A resumed run:
    actor names and kinds, and queue ids. A changed action body is expected;
    that is what was fixed. A changed graph is refused, naming what changed,
    because there would be no meaningful place to put the saved tokens;
-3. restores the queues, the actor and control state, the scopes, the context
-   and the sub-plans;
+3. restores the queues, the actors' state, the context and the sub-plans;
 4. restores chat histories and context as `--resume-chat-from` and
    `--resume-context-from` do today, without being asked to;
 5. runs the scheduler from there.
@@ -327,25 +317,20 @@ between a firing's entry and its step):
   before N;
 - an actor inside a nested workflow (path `child/leaf`) follows that
   workflow's steps;
-- an actor the trace never shows fired inside an if or a loop, or its
-  firings have no step (a top-level firing that ended as a stop at once
-  wrote the trace, a nested workflow whose own firing has no step). A control
-  node fires with nothing else in flight, so a firing in its body is held by
-  the control node's step, the first step taken after its journal line; a
-  firing whose first step after is another's, or that has none, is held by
-  no step and is past every step. The steps are taken one at a time, so
-  their `journalSeq` never goes down.
+- the firings of an actor the trace never shows have no step (a top-level firing
+  that ended as a stop at once wrote the trace, a nested workflow whose own firing
+  has no step), and are past every step.
 
 Each trace step carries `journalSeq`, the journal's length when it was
 recorded, and `replayed: true` when the firing was replayed.
 
 Step N is what the trace's first N steps hold, by this rule, for every N
 and every run, and step 0 is the run's start: nothing is replayed. A step
-is taken at the end of a top-level firing, and a composite (a nested
-workflow, an `if_`, a `loop`) is one step at the end of its own firing, none
-for the firings inside it: a stop at once that cuts a firing inside a
-composite leaves the firings that ended in it in the journal, whole, and in
-no step. A run again at any step fires them again, with the code as it is
+is taken at the end of a top-level firing, an `if_`'s, a `loop`'s and those of
+the nodes in them included. A nested workflow is one step at the end of its own
+firing, and has none for the firings inside it: a stop at once that cuts a firing
+inside one leaves the firings that ended in it in the journal, whole, and in no
+step. A run again at any step fires them again, with the code as it is
 now: an edited node runs as edited.
 
 ### Continuing a run from its journal

@@ -80,6 +80,7 @@ _NODE_CODES = (
     "not_iterable",
     "two_sources",
     "no_source",
+    "no_branch",
     *CONNECTION_CODES,
     "port_not_a_value",
     "port_never_the_same",

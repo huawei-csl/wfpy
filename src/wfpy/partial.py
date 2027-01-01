@@ -18,7 +18,8 @@ from wfpy._node_rules import NodeRuleBroken
 from wfpy._port_value import CODE as PORT_NOT_A_VALUE
 from wfpy._port_value import PortIsNoValue
 from wfpy.graph import (
-    ConnectionRefused, ControlRefused, TwoSources, WorkflowGraph, _IfContext, _LoopContext,
+    ConnectionRefused, ControlRefused, NoSuchPort, TwoSources, WorkflowGraph, _IfContext,
+    _LoopContext,
     connect, node_definition, refused_connections, two_sources
 )
 
@@ -32,7 +33,7 @@ class PartialError:
 
 
 def _format_exc(exc: BaseException) -> str:
-    if isinstance(exc, (ControlRefused, NodeRuleBroken, PortIsNoValue)):
+    if isinstance(exc, (ControlRefused, NodeRuleBroken, NoSuchPort, PortIsNoValue)):
         return str(exc)  # wfpy's words, as `wfpy run` prints them
     return f"{type(exc).__name__}: {exc}"
 

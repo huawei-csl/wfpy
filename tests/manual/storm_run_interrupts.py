@@ -9,7 +9,7 @@ or more on each Python::
 
 Each pass calls ``run()`` on a small workflow (``worker``: Src -> A -> B,
 three tokens, four workers, A sleeping 5 ms; ``loop``: A and B in a
-``loop()`` body, every firing on the scheduler's thread); a sender process,
+``loop()`` body); a sender process,
 told the pass began, waits a random time within the length of a pass and
 sends one SIGINT, now and then a second one at once after it. What each pass
 ended with is counted: the run's outputs, ``RunStopped``, another
@@ -156,7 +156,7 @@ def check(plans: list[Any]) -> list[str]:
             ("scheduler condition", plan._scheduler_condition),
             ("parallel lock", plan._parallel_lock),
             ("context lock", plan._context_lock),
-        ] + [(f"queue {q.id}", q._lock) for q in plan.all_queues]
+        ] + [(f"queue {q.id}", q._lock) for q in (*plan.all_queues, *plan.inner_queues)]
         wrong += [f"held: {name}" for name, lock in locks if not _free(lock)]
     for module, name in (
         (cft, "_global_shutdown_lock"),

@@ -48,6 +48,7 @@ import wfpy._run_artifacts as _art_runtime
 import wfpy._validation_runtime as _val_runtime
 import wfpy._agent_staging_runtime as _staging_runtime
 import wfpy._checkpoint_runtime as _checkpoint_runtime
+import wfpy._constructs as _constructs
 import wfpy._journal_runtime as _journal_runtime
 import wfpy._model_host_client as _model_host_client
 import wfpy._models_needed as _models_needed
@@ -101,8 +102,6 @@ from wfpy.graph import (
     WorkflowGraph,
     ControlRefused,
     refuse_two_sources,
-    not_a_list_message,
-    sent_no_list_message,
     refuse_connections,
     warn_unfed_constructs,
 )
@@ -555,6 +554,9 @@ class Queue:
         "to_actor",
         "to_port",
         "overlay_ast_path",
+        "edge_id",
+        "before",
+        "waits_at",
         "_lock",
     )
 
@@ -574,6 +576,14 @@ class Queue:
         self.to_actor = to_actor
         self.to_port = to_port
         self.overlay_ast_path = overlay_ast_path
+        # The id of the connection it is, or is a part of (`_constructs`): a
+        # connection into a branch of an `if_` waits for the choice on a queue
+        # of its own, before this one. None for a queue of a construct alone.
+        self.edge_id: str | None = queue_id
+        # The queues of the same connection that come before it.
+        self.before: tuple[Queue, ...] = ()
+        # The `if_` whose choice, or whose result, its tokens wait for.
+        self.waits_at: str | None = None
         self._lock = threading.Lock()
 
     def enqueue(self, value: Any) -> None:
@@ -610,6 +620,11 @@ class Queue:
         with self._lock:
             return len(self.items)
 
+    def waiting(self) -> int:
+        """How many tokens of the connection no node has taken, those that wait
+        for the choice of an `if_` among them."""
+        return self.size() + sum(part.size() for part in self.before)
+
     def clear(self) -> None:
         with self._lock:
             self.items.clear()
@@ -628,6 +643,19 @@ class Queue:
 
     def __repr__(self) -> str:
         return f"Queue({self.id!r}, len={self.size()})"
+
+
+class NoQueue(Queue):
+    """A connection into a branch that is never taken, of an `if_` with a value
+    written in its call (`_constructs`): what is sent on it is dropped."""
+
+    __slots__ = ()
+
+    def enqueue(self, value: Any) -> None:
+        _log_put(self, value)
+
+    def publish(self, value: Any) -> None:
+        """Nothing to do: nobody reads it."""
 
 
 class _Outlet(Queue):
@@ -738,9 +766,12 @@ class RuntimeActor:
         self.scope_id = scope_id
         self.control = control
 
-        # Control node runtime state
-        self._control_initialized: bool = False
-        self._control_running: bool = False
+        # The branch of an `if_`, or the body of a `loop`, it is in: the
+        # construct and the branch's name (`_constructs`).
+        self.block: tuple[RuntimeActor, str] | None = None
+        # Of an `if_` or a `loop`: how it is joined to what is in its branches.
+        # It keeps nothing between two firings that is not on its queues.
+        self.wiring: _constructs.Wiring | None = None
 
         # port_name → list[Queue]  (fan-out: one output port may feed multiple queues)
         self.in_queues: dict[str, list[Queue]] = {}
@@ -749,10 +780,10 @@ class RuntimeActor:
         # For workflow actors
         self.sub_plan: FifoPlan | None = None
 
-        # A composite firing in progress -- a nested workflow running its
-        # sub-plan, an if / loop running its branch. Set before it runs the
-        # other firings and cleared once they are done, so a firing a failure
-        # interrupted is still marked, and a resumed run finishes it.
+        # A composite firing in progress: a nested workflow running its
+        # sub-plan. Set before it runs the other firings and cleared once they
+        # are done, so a firing a failure interrupted is still marked, and a
+        # resumed run finishes it.
         self.pending: dict[str, Any] | None = None
 
         # Whether its last firing was replayed from another run's journal.
@@ -811,7 +842,10 @@ class FifoPlan:
     def __init__(self, name: str = "") -> None:
         self.name = name
         self.actors: list[RuntimeActor] = []
+        # One queue for each connection, and apart those wfpy puts in for an
+        # `if_` or a `loop` (`_constructs`).
         self.all_queues: list[Queue] = []
+        self.inner_queues: list[Queue] = []
         # The run's firing journal, shared with every sub-plan (see
         # _journal_runtime). None when the run keeps none.
         self.journal: _journal_runtime.Journal | None = None
@@ -1082,6 +1116,8 @@ def build_plan(
                 attr_name=name,
             )
 
+    _constructs.wire(plan)
+
     # 4. Build sub-plans for nested workflow actors
     for ra in plan.actors:
         if ra.kind == "workflow" and isinstance(ra.meta, WorkflowDef):
@@ -1333,8 +1369,10 @@ def _is_actor_maybe_ready(actor: RuntimeActor) -> bool:
     waste thread-pool submissions on actors that definitely can't fire yet.
     The precise readiness test happens inside ``_step_actor``.
     """
-    if actor.kind.startswith("control-"):
+    if _constructs.held(actor):
         return False
+    if actor.control is not None:
+        return _constructs.ready(actor)
 
     # A nested workflow a failure interrupted: its tokens are in its sub-plan.
     if actor.pending is not None:
@@ -1368,20 +1406,9 @@ def _is_actor_maybe_ready(actor: RuntimeActor) -> bool:
     return False
 
 
-def _collect_ready_actors(
-    plan: FifoPlan,
-    active_scopes: set[str],
-) -> list[RuntimeActor]:
-    """Return non-control actors in *active_scopes* that look ready to fire."""
-    ready: list[RuntimeActor] = []
-    for actor in plan.actors:
-        if actor.kind.startswith("control-"):
-            continue
-        if actor.scope_id not in active_scopes:
-            continue
-        if _is_actor_maybe_ready(actor):
-            ready.append(actor)
-    return ready
+def _collect_ready_actors(plan: FifoPlan) -> list[RuntimeActor]:
+    """The actors that look ready to fire."""
+    return [actor for actor in plan.actors if _is_actor_maybe_ready(actor)]
 
 
 def _copy_into(src: str, out: Any) -> None:
@@ -1476,11 +1503,11 @@ def execute_plan(
 ) -> dict[str, Any]:
     """Execute a FifoPlan using dataflow-parallel scheduling.
 
-    When *max_workers* is ``None`` (the default), ready non-control actors
-    execute concurrently via ``ThreadPoolExecutor`` (its default thread count,
-    typically ``min(32, os.cpu_count()+4)``).  Set *max_workers=1* to restore
-    the legacy sequential round-robin behaviour.  Control nodes (``if_`` /
-    ``loop``) always run in a sequential phase before each parallel round.
+    When *max_workers* is ``None`` (the default), ready actors execute
+    concurrently via ``ThreadPoolExecutor`` (its default thread count,
+    typically ``min(32, os.cpu_count()+4)``), an ``if_`` and a ``loop`` as any
+    other.  Set *max_workers=1* to restore the legacy sequential round-robin
+    behaviour.
 
     Returns a dict mapping workflow output port names to their final values.
     """
@@ -1504,8 +1531,7 @@ def execute_plan(
     plan.work_dir = str(wdir)
     plan.max_workers = max_workers
 
-    steps = 0
-    active_scopes: set[str] = {"scope:root"}
+    steps = counted = 0
     worker_limit = max_workers if max_workers is not None else min(32, (os.cpu_count() or 1) + 4)
 
     # ── Build the parallel executor (None → ThreadPoolExecutor default) ──
@@ -1533,10 +1559,13 @@ def execute_plan(
             asked_at: dict[RuntimeActor, int] = {}
 
             def _record_actor_fire(actor: RuntimeActor) -> None:
-                nonlocal steps
+                nonlocal steps, counted
                 if actor.__dict__.pop("_wf_cut", False):
                     return  # cut by the stop at once: no step (`_step_actor`)
                 steps += 1
+                # A node of a branch or a body is not counted, as before it had
+                # steps: a loop over a long list is no infinite one.
+                counted += actor.block is None
                 if plan.queue_trace:
                     plan.queue_trace.record_fire(plan, actor)
                 if verbose:
@@ -1546,49 +1575,11 @@ def execute_plan(
                         actor.name,
                         actor.fire_count,
                     )
-                if steps > MAX_STEPS:
+                if counted > MAX_STEPS:
                     raise RuntimeError(
                         f"Exceeded {MAX_STEPS} steps — possible infinite loop. "
                         f"Last actor: {actor.name}"
                     )
-
-            def _run_control_phase() -> bool:
-                control_fired = False
-                if _stop_runtime.in_force(stop):
-                    return False
-                for actor in plan.actors:
-                    if not actor.kind.startswith("control-"):
-                        continue
-                    if plan.overlay_writer:
-                        plan.overlay_writer.set_active_with_prefix(
-                            actor, plan.overlay_path_prefix
-                        )
-                    try:
-                        fired = _step_actor(actor, plan, wdir, verbose, active_scopes)
-                    except BaseException:
-                        # Ended, by raising: what is running says it no more.
-                        if plan.overlay_writer:
-                            plan.overlay_writer.remove_active_with_prefix(
-                                actor, plan.overlay_path_prefix
-                            )
-                        raise
-                    if fired:
-                        if plan.overlay_writer:
-                            plan.overlay_writer.remove_active_with_prefix(
-                                actor, plan.overlay_path_prefix
-                            )
-                        if plan.agent_context_writer and actor.kind in ("agent", "internal"):
-                            plan.agent_context_writer.write()
-                        control_fired = True
-                        _record_actor_fire(actor)
-                        plan.notify_scheduler(progress=True)
-                    else:
-                        # Clear the false-positive "maybe-ready" from the live viewer.
-                        if plan.overlay_writer:
-                            plan.overlay_writer.remove_active_with_prefix(
-                                actor, plan.overlay_path_prefix
-                            )
-                return control_fired
 
             def _fire_one(actor: RuntimeActor) -> bool:
                 """Fire *actor* (runs in thread-pool thread)."""
@@ -1599,7 +1590,7 @@ def execute_plan(
                         actor, plan.overlay_path_prefix
                     )
                 try:
-                    fired = _step_actor(actor, plan, wdir, verbose, set(active_scopes))
+                    fired = _step_actor(actor, plan, wdir, verbose)
                 except BaseException:
                     # Ended, by raising: the live file's `active` is what is
                     # running, and the other firings may go on a while.
@@ -1636,7 +1627,7 @@ def execute_plan(
                     # Stopping, or failing: a firing ended whose entry could
                     # not be written, its error not yet out of its worker.
                     return False
-                for actor in _collect_ready_actors(plan, active_scopes):
+                for actor in _collect_ready_actors(plan):
                     if len(in_flight) >= worker_limit:
                         break
                     if actor in running_actors:
@@ -1667,10 +1658,6 @@ def execute_plan(
                         # from now, it would never see the token that made.
                         blocked_until_progress[actor] = asked
 
-                control_fired = False
-                if not in_flight:
-                    control_fired = _run_control_phase()
-
                 submitted = _submit_ready_actors()
 
                 if not in_flight:
@@ -1678,7 +1665,7 @@ def execute_plan(
                         # Every firing in flight has ended: the plan is
                         # between two firings, and the run stops here.
                         raise KeyboardInterrupt
-                    if not control_fired and not submitted:
+                    if not submitted:
                         # Firings still waiting to be replayed can never come
                         # due now: the run has gone another way. Carry on live.
                         journal = plan.journal
@@ -1792,13 +1779,12 @@ def _step_actor(
     plan: FifoPlan,
     out_dir: Path,
     verbose: bool,
-    active_scopes: set[str] | None = None,
 ) -> bool:
     """Attempt to fire one action on the given actor. Returns True if fired.
     The firing has its run's folder (`_run_folder`) on whatever thread it
     runs: two runs at once in one process each see their own."""
     with _run_folder.firing(plan.options.get(_run_folder.OPTION)):
-        return _step_actor_of_the_run(actor, plan, out_dir, verbose, active_scopes)
+        return _step_actor_of_the_run(actor, plan, out_dir, verbose)
 
 
 def _step_actor_of_the_run(
@@ -1806,22 +1792,15 @@ def _step_actor_of_the_run(
     plan: FifoPlan,
     out_dir: Path,
     verbose: bool,
-    active_scopes: set[str] | None = None,
 ) -> bool:
-    if active_scopes is not None and actor.scope_id not in active_scopes:
+    if _constructs.held(actor):
         return False
-    if actor.kind.startswith("control-") and actor._control_running:
-        return False
-    # A nested workflow and an if / loop are composite: one firing of theirs
-    # runs other actors' firings to completion, and each of those is atomic on
-    # its own. Giving back theirs as well would hand a token to a firing that
-    # already consumed it, and its sub-plan or branch would see it twice.
+    # A nested workflow is composite: one firing of it runs other actors'
+    # firings to completion, and each of those is atomic on its own. Giving
+    # back its own as well would hand a token to a firing that already consumed
+    # it, and its sub-plan would see it twice.
     if actor.kind == "workflow":
         return _step_workflow(actor, plan, out_dir, verbose)
-    if actor.kind in ("control-if", "control-loop"):
-        if actor.pending is not None:
-            return _finish_control(actor, plan, out_dir, verbose, active_scopes)
-        return _dispatch_step(actor, plan, out_dir, verbose, active_scopes)
 
     journal = plan.journal
     actor.replayed = False
@@ -1857,7 +1836,7 @@ def _step_actor_of_the_run(
             lambda exc: _how_it_ended(exc, plan, actor),
             failing=plan.options.get("_wf_failing"),
         ) as firing:
-            fired = _dispatch_step(actor, plan, out_dir, verbose, active_scopes)
+            fired = _dispatch_step(actor, plan, out_dir, verbose)
             # Its end, decided once (`_atomic_firing.happened`): a firing the
             # stop at once cut writes no entry. Before its outputs are
             # queued, so that a consumer's entry follows it; a write that
@@ -1944,7 +1923,6 @@ def _dispatch_step(
     plan: FifoPlan,
     out_dir: Path,
     verbose: bool,
-    active_scopes: set[str] | None,
 ) -> bool:
     if actor.kind == "internal":
         return _step_internal(actor, out_dir, plan, verbose)
@@ -1968,10 +1946,8 @@ def _dispatch_step(
         # An ordinary task: the decorator wrote the emit action, so the normal
         # firing rules apply and the guard is what stops it after one token.
         return _step_internal(actor, out_dir, plan, verbose)
-    elif actor.kind == "control-if":
-        return _step_control_if(actor, plan, out_dir, verbose, active_scopes)
-    elif actor.kind == "control-loop":
-        return _step_control_loop(actor, plan, out_dir, verbose, active_scopes)
+    elif actor.control is not None:
+        return _constructs.fire(actor, plan)
     else:
         raise ValueError(f"Unknown actor kind: {actor.kind}")
 
@@ -2121,237 +2097,6 @@ def _step_internal(actor: RuntimeActor, out_dir: Path, plan: FifoPlan, verbose: 
 
 
 # ── Internal action execution (moved to _action_runtime.py) ────────────
-
-
-# ── Control nodes ─────────────────────────────────────────────────────────
-
-
-def _start_scope(plan: FifoPlan, scope_id: str) -> list[str]:
-    """A branch or a body about to run: the scopes that run with it.
-
-    Itself alone. An `if_` or a `loop` in it is one of its actors, and opens
-    its own branch or body when it fires: a scope opened from above it runs
-    with nobody asked, both branches of an `if_` for every item. Each of them
-    starts afresh, as the body does: a value written in the source
-    (`if_(FLAG)`, `loop([1, 2])`) is read each time the body runs.
-    """
-    for actor in plan.actors:
-        if actor.scope_id == scope_id and actor.kind.startswith("control-"):
-            actor._control_condition_used = False  # type: ignore[attr-defined]
-            actor._control_iter_used = False  # type: ignore[attr-defined]
-    return [scope_id]
-
-
-def _execute_scope_until_quiescence(
-    plan: FifoPlan,
-    out_dir: Path,
-    verbose: bool,
-    active_scopes: set[str],
-) -> bool:
-    """Run a restricted scheduler loop over active_scopes once to quiescence."""
-    fired_any = False
-    stop: _stop_runtime.StopRequest | None = plan.options.get("_wf_stop")
-    while True:
-        fired_this_round = False
-        for actor in plan.actors:
-            # A body runs on the scheduler's thread: a Ctrl-C stops it
-            # between two of its firings.
-            if _stop_runtime.in_force(stop):
-                raise KeyboardInterrupt
-            fired = _step_actor(actor, plan, out_dir, verbose, active_scopes)
-            if fired:
-                fired_this_round = True
-                fired_any = True
-        if not fired_this_round:
-            break
-    return fired_any
-
-
-def _truth(actor: RuntimeActor, plan: FifoPlan, condition: Any) -> bool:
-    """Whether *condition* is true, its own error said of the `if_`."""
-    try:
-        return bool(condition)
-    except Exception as exc:
-        _note_failed_firing(exc, plan, actor)
-        raise
-
-
-def _step_control_if(
-    actor: RuntimeActor,
-    plan: FifoPlan,
-    out_dir: Path,
-    verbose: bool,
-    active_scopes: set[str] | None,
-) -> bool:
-    if actor.control is None:
-        return False
-
-    # Initialize control node I/O queues on first visit
-    if not actor._control_initialized:
-        record = actor.control
-        # cond input: any incoming queue already wired via connect()
-        # out output: existing outgoing queues already wired
-        actor._control_initialized = True
-
-    # Determine if we can fire (need a condition token or static condition)
-    cond_value: Any | None = None
-    cond_queues = actor.in_queues.get("cond", [])
-    if cond_queues and cond_queues[0].size() >= 1:
-        # Any token is a condition, None too, which is false. It is taken
-        # once it is read: a value with no truth of its own (an array) stops
-        # the run with the token on its queue.
-        cond_value = cond_queues[0].peek()[0]
-        cond_truthy = _truth(actor, plan, cond_value)
-        cond_queues[0].dequeue()
-    else:
-        used = getattr(actor, "_control_condition_used", False)
-        if actor.control.condition is None or used:
-            return False
-        cond_value = actor.control.condition
-        if actor.out_queues.get("out"):
-            said = _tokens.port_said(plan, actor.name, "out")
-            cond_value = _tokens.sealed(cond_value, said)
-        cond_truthy = _truth(actor, plan, cond_value)
-        actor._control_condition_used = True  # type: ignore[attr-defined]
-
-    record = actor.control
-    if cond_truthy:
-        branch_scope = record.scopes.get("then")
-    else:
-        branch_scope = record.scopes.get("else")
-
-    if branch_scope is None:
-        return False
-
-    # Execute branch subgraph to quiescence (root remains active)
-    actor.pending = {
-        "scopes": _start_scope(plan, branch_scope),
-        "emit": cond_value,
-    }
-    return _finish_control(actor, plan, out_dir, verbose, active_scopes)
-
-
-def _finish_control(
-    actor: RuntimeActor,
-    plan: FifoPlan,
-    out_dir: Path,
-    verbose: bool,
-    active_scopes: set[str] | None,
-) -> bool:
-    """Run a control firing's branch or body to quiescence, and complete it.
-
-    Also how a resumed run finishes one a failure interrupted: ``pending``
-    holds the scopes it was running and, for an if, the token it passes on.
-    """
-    pending = actor.pending
-    assert pending is not None
-    base_scopes = active_scopes or {"scope:root"}
-    actor._control_running = True
-    try:
-        _execute_scope_until_quiescence(
-            plan,
-            out_dir,
-            verbose,
-            base_scopes | set(pending["scopes"]),
-        )
-    finally:
-        actor._control_running = False
-
-    if actor.kind == "control-if":
-        # Emit a token on out to signal completion (pass through cond)
-        _tokens.hand_on(plan, actor.out_queues.get("out", []), pending["emit"])
-
-    actor.pending = None
-    actor.fire_count += 1
-    return True
-
-
-def _step_control_loop(
-    actor: RuntimeActor,
-    plan: FifoPlan,
-    out_dir: Path,
-    verbose: bool,
-    active_scopes: set[str] | None,
-) -> bool:
-    if actor.control is None:
-        return False
-
-    record = actor.control
-
-    # Initialize iterator once we have an iterable token (or static iterable)
-    if not actor._control_initialized:
-        iter_queues = actor.in_queues.get("iter", [])
-        sent = iter_queues[0] if iter_queues and iter_queues[0].size() >= 1 else None
-        iterable_value: Any | None = None
-        if sent is not None:
-            # A copy, since going through a value may change it (an iterator).
-            iterable_value = _tokens.sealed(
-                sent.peek()[0], _tokens.port_said(plan, actor.name, "iter")
-            )
-        elif record.iterable is None or getattr(actor, "_control_iter_used", False):
-            return False
-        else:
-            iterable_value = record.iterable
-        try:
-            actor._loop_iter = iter(iterable_value)  # type: ignore[attr-defined]
-        except TypeError as exc:
-            # Nothing to go through: the run stops, the token on its queue.
-            if sent is None:
-                refused = ControlRefused(not_a_list_message(iterable_value, record.source))
-            else:
-                sender = record.fed_by
-                said = sent_no_list_message(iterable_value, sender, actor.name, record.fed_at)
-                # A class of the person's may be given an `__iter__`; no
-                # change of theirs makes a number a list.
-                never = type(iterable_value).__module__ == "builtins"
-                refused = ControlRefused(
-                    said,
-                    f"what {sender} sent to the loop {actor.name} is no list, and it is still "
-                    "on the loop's queue, so the run would stop there again"
-                    if never
-                    else None,
-                    (tuple(plan.overlay_path_prefix), sent.id, sent.size()) if never else None,
-                )
-            _note_failed_firing(refused, plan, actor)
-            raise refused from exc
-        if sent is not None:
-            sent.dequeue()
-        else:
-            actor._control_iter_used = True  # type: ignore[attr-defined]
-        # The iterator itself cannot be saved; what it iterates and how far it
-        # got can, and rebuild it.
-        actor._loop_source = iterable_value  # type: ignore[attr-defined]
-        actor._loop_index = 0  # type: ignore[attr-defined]
-        actor._control_initialized = True
-
-    loop_iter = getattr(actor, "_loop_iter", None)
-    if loop_iter is None:
-        return False
-
-    try:
-        item = next(loop_iter)
-    except StopIteration:
-        # Loop finished; emit completion token
-        _tokens.send(plan, actor, "out", None)
-        actor._control_initialized = False
-        for attr in ("_loop_iter", "_loop_source", "_loop_index"):
-            if hasattr(actor, attr):
-                delattr(actor, attr)
-        actor.fire_count += 1
-        return True
-    actor._loop_index = getattr(actor, "_loop_index", 0) + 1  # type: ignore[attr-defined]
-
-    # Enqueue item to loop.item port
-    _tokens.send(plan, actor, "item", item)
-
-    # Execute loop body subgraph to quiescence (root remains active)
-    body_scope = record.scopes.get("body")
-    if body_scope:
-        actor.pending = {"scopes": _start_scope(plan, body_scope)}
-        return _finish_control(actor, plan, out_dir, verbose, active_scopes)
-
-    actor.fire_count += 1
-    return True
 
 
 # ── Validators (moved to _validation_runtime.py) ──────────────────────
@@ -3935,6 +3680,7 @@ def _journal_of(
         raise ValueError(
             f"{run_dir} is a run of {header.get('workflowName')!r}, not {workflow_name!r}"
         )
+    _checkpoint_runtime.refuse_another_scheme(plan, run_dir, header.get("controlScheme"))
     if header.get("graph") != _checkpoint_runtime.graph_fingerprint(plan):
         raise ValueError(
             _checkpoint_runtime.graph_changed(
@@ -4006,18 +3752,6 @@ def _continued_from_journal(source: Path) -> bool:
     except (OSError, ValueError):
         return True  # no record whole: killed, or a stop at once gave it up
     return not isinstance(record, dict) or "error" in record
-
-
-def _journal_in_its_place(plan: FifoPlan, path: Path, checkpoint: dict[str, Any]) -> bool:
-    """Whether the run of the checkpoint at *path* is continued from the
-    journal beside it: an earlier wfpy made it, which ran a construct inside
-    another otherwise (`_checkpoint_runtime.runs_constructs_otherwise`)."""
-    return (
-        checkpoint["resumable"] is True
-        and checkpoint["graph"] == _checkpoint_runtime.graph_fingerprint(plan)
-        and _checkpoint_runtime.runs_constructs_otherwise(plan, checkpoint)
-        and _journal_runtime.continues(path.parent)
-    )
 
 
 def _continue_from_journal(
@@ -4444,8 +4178,8 @@ def run(
     if queue_trace:
         plan.journal = _journal_runtime.Journal(run_out_dir / _journal_runtime.JOURNAL)
 
-    # Carry on from where a run stopped: its queues, its actors' state, its
-    # control nodes and its sub-plans, restored into the plan just built. Or,
+    # Carry on from where a run stopped: its queues, its actors' state and
+    # its sub-plans, restored into the plan just built. Or,
     # at a step, replay the firings it had completed by then.
     resumed_from: str | None = None
     # The checkpoint file a run resumed from a checkpoint started from,
@@ -4462,12 +4196,6 @@ def run(
             if at_step is None and not continued:
                 checkpoint_path, checkpoint = _checkpoint_runtime.load_checkpoint(resume_from)
                 started_from = (checkpoint_path, checkpoint)
-                if _journal_in_its_place(plan, checkpoint_path, checkpoint):
-                    continued = True
-                    logger.info(
-                        "An earlier wfpy made this run, and ran an if_ or a loop inside another "
-                        "otherwise: its journal, not its checkpoint, says what is left to do"
-                    )
             if at_step is not None:
                 inputs = _replay_from_step(plan, wf_def.name or "", Path(resume_from), at_step)
             elif continued:
@@ -4924,6 +4652,8 @@ def run(
             control.record_written = True
             _cleanup_live_files()
 
+        if process is not None:
+            process.still_waiting = list(_constructs.still_waiting(plan))
         return outputs
 
     try:

@@ -306,9 +306,9 @@ def test_a_firing_that_fails_gives_back_across_queues() -> None:
 
 
 def test_inside_a_loop_only_the_failed_firing_gives_back(tmp_path: Path) -> None:
-    # A loop's firing runs its body: `a` succeeds on item 2, then `b` fails on
-    # it. Only `b`'s token goes back; `a` consumed its own and produced from
-    # it, so handing it back as well would run `a` on item 2 twice.
+    # The nodes of a body are ordinary nodes: `a` succeeds on item 2, then `b`
+    # fails on it. Only `b`'s token goes back, before the third item, which may
+    # have got as far as `b` by then; the loop keeps nothing of its list.
     @task
     class Pass:
         class Ports:
@@ -344,6 +344,6 @@ def test_inside_a_loop_only_the_failed_firing_gives_back(tmp_path: Path) -> None
     plan = _plan(wf)
     _fail(plan, tmp_path)
 
-    assert _queued(plan, "b", "In") == [2]
-    assert _queued(plan, "a", "In") == []
+    assert _queued(plan, "b", "In") + _queued(plan, "a", "In") == [2, 3]
+    assert _queued(plan, "b", "In")[0] == 2
     assert list(plan.wf_output_queues["Out"][0].items) == [1]
