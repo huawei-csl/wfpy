@@ -46,6 +46,16 @@ def _ext_field(ext: Any) -> dict[str, str]:
     return {"ext": ext} if isinstance(ext, str) and ext else {}
 
 
+def _place_node(node: dict[str, Any], written_at: Mapping[str, Any] | None) -> None:
+    """Say where ``node`` is written, in the field the sidecar's export has it
+    in, ``location``: a node at the line that makes it, a
+    workflow's own port where it is declared. An editor lists what is said of
+    a node (`meta.diagnostics`) at this place, and looks for none in the node's
+    ``meta``, whose ``source`` is where its own jump to a node goes."""
+    if written_at:
+        node["location"] = dict(written_at)
+
+
 def _upsert_definition_annotation(
     meta_obj: dict[str, Any],
     annotation_name: str,
@@ -1056,6 +1066,7 @@ def export_graph_json(
                 "ports": [boundary_port(node_id, name, "out", graph.input_names)],
             }
         )
+        _place_node(nodes[-1], nodes[-1]["ports"][0].get("source"))
 
     for name in sorted(wf_outputs):
         node_id = f"wf:output:{name}"
@@ -1068,6 +1079,7 @@ def export_graph_json(
                 "ports": [boundary_port(node_id, name, "in", graph.output_names)],
             }
         )
+        _place_node(nodes[-1], nodes[-1]["ports"][0].get("source"))
 
     # The nodes, listed after the workflow's own inputs and outputs in the
     # order the body made them (`_creation_order`, which the plan follows too),
@@ -1171,6 +1183,7 @@ def export_graph_json(
             source_map = rec.instance._wfpy_source
         if source_map:
             meta["source"] = source_map
+            _place_node(node_entry, source_map)
         # What the node names -- its task class, its workflow -- which the
         # diagram opens for "go to definition" and a drill-down.
         definition = getattr(rec.instance, "_wfpy_definition", None)

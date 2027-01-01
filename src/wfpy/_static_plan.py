@@ -33,7 +33,13 @@ from wfpy._connection_rules import (
     type_written,
 )
 from wfpy._drawable_source import drawable_source, fault_owner, owner_of
-from wfpy._graph_export import export_graph_json, name_ports, names_on_both_sides, port_id
+from wfpy._graph_export import (
+    _place_node,
+    export_graph_json,
+    name_ports,
+    names_on_both_sides,
+    port_id,
+)
 from wfpy._node_rules import NodeRuleBroken
 from wfpy._port_types import Form
 from wfpy._project_index import (
@@ -250,6 +256,7 @@ def _class_workflow_payload(
                     "label": name,
                     "scope": "scope:root",
                     "ports": [entry],
+                    **({"location": dict(entry["location"])} if "location" in entry else {}),
                 }
             )
     edges: list[dict[str, Any]] = []
@@ -778,6 +785,7 @@ def _document(
         place = _place(node.get("location"), file_path)
         if place:
             meta["source"] = place
+            _place_node(drawn, place)
         if defined_at:
             meta["referencedSource"] = defined_at
         _add_said(meta, node)

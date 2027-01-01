@@ -176,6 +176,12 @@ def _build_from_real_module(
     # A node whose class a run refuses is drawn all the same, with the error.
     graph.refused = []
     graph.values_asked = []
+    definition = _definition_of(module, target_fn.name)
+    if definition is not None:
+        from wfpy.runner import _declared_port_sources
+
+        # Where the workflow's own ports are declared, as a run's graph says it.
+        graph.port_sources = _declared_port_sources(definition)
     failed_connects: list[dict[str, Any]] = []
     unsound: set[str] = set()
 
@@ -248,10 +254,14 @@ def _build_from_real_module(
     return graph, failed_connects
 
 
+def _definition_of(module: Any, name: str) -> Any | None:
+    """The `WorkflowDef` of the workflow ``name`` of ``module``, if it is one."""
+    return getattr(getattr(module, name, None), "_wfpy_workflow", None)
+
+
 def _defaults_of(module: Any, name: str) -> dict[str, Any]:
     """What a run gives the parameters of the workflow function ``name``."""
-    definition = getattr(getattr(module, name, None), "_wfpy_workflow", None)
-    builder = getattr(definition, "builder_fn", None)
+    builder = getattr(_definition_of(module, name), "builder_fn", None)
     if builder is None:
         return {}
     given = inspect.signature(builder).parameters.values()
@@ -871,9 +881,10 @@ def _mark_refused_connections(
             flags.setdefault("errorMessage", refused.message)
         place = refused.connection.called_at or refused.connection.source or {}
         if isinstance(place.get("line"), int):
-            # For the Problems panel, as a failed connect's.
-            at = {"file": place["file"], "line": place["line"], "column": 1}
-            node.setdefault("location", at)
+            # For the Problems panel, as a failed connect's, whose place stays
+            # where the node has one: it has a column, a node's own has none.
+            if "column" not in (node.get("location") or {}):
+                node["location"] = {"file": place["file"], "line": place["line"], "column": 1}
         file, line = str(place.get("file", "")), place.get("line")
         errors.append(PartialError(refused.message, file, line, 1))
 

@@ -449,6 +449,14 @@ such call). Nothing is drawn for the call, and nothing more is said of the lines
 what it would have given (`with c.then:`, `connect(c.result, p.In)`): those connections
 are left out. What the file writes beside it is drawn.
 
+Each node says where it is written in its `location` (`file`, `line`), here and in
+`wfpy plan --format graph`: a node at the line that makes it, which is a helper's own line for one
+that a helper makes, and a workflow's input or output where it is declared. In a plan,
+`meta.source` of a node has the same place too. A warning or an error of a node may be about another line, which is its own
+`location` in `diagnostics`: a `node_rule` is at a line of the node's class. In the plan of
+a workflow that a run refuses for a connection, the `location` of the node that has the
+error is the line of that `connect()`, with a `column`.
+
 A nested workflow's node says the `*args` and `**kwargs` its body ran with in
 `meta.variadicParameters` (`name`, `variadic`: `positional` or `keyword`,
 `type`, `value`, `expression`), read only: they are not in `parameters` or

@@ -895,10 +895,11 @@ def test_the_static_document_of_an_example_is_the_runtime_s(
             assert node == runtime_nodes[node_id], node_id
         # Where each node is written and what it is an instance of.
         for drawn in static["graph"]["nodes"]:
+            real = next(n for n in runtime["graph"]["nodes"] if n["id"] == drawn["id"])
+            assert drawn["location"] == real["location"], drawn["id"]
             if drawn["kind"] in ("wf-input", "wf-output"):
                 continue
-            real = next(n for n in runtime["graph"]["nodes"] if n["id"] == drawn["id"])
-            assert drawn["meta"].get("source") == real["meta"].get("source"), drawn["id"]
+            assert drawn["meta"]["source"] == real["meta"]["source"] == drawn["location"]
             if drawn.get("type") not in conditional:
                 assert drawn["meta"].get("referencedSource") == real["meta"].get(
                     "referencedSource"
@@ -1316,3 +1317,93 @@ def test_a_variadic_parameter_says_the_call_s_text_in_every_export(tmp_path: Pat
         assert not any("value" in e for e in [*(static[name] or []), *(sidecar[name] or [])])
     values = {e["name"]: e["value"] for e in runtime["c"] or []}
     assert values == {"rest": "(2, 3)", "extra": "{'z': 9}"}
+
+
+PLACES = """\
+from wfpy import Port, connect, task, workflow
+
+
+@task
+class Pass:
+    class Ports:
+        In = Port[object](direction="in")
+        Out = Port[object](direction="out")
+
+    def action(self, In: object) -> object:
+        return In
+
+
+@workflow
+class Boxed:
+    class Ports:
+        Given = Port[object](direction="in")
+        Sent = Port[object](direction="out")
+
+    connections = [("Given", "Sent")]
+
+
+def passed(port):
+    made = Pass()
+    connect(port, made.In)
+    return made
+
+
+@workflow(inputs={"X": object})
+def flow() -> None:
+    p = Pass()
+    connect("X", p.In)
+    q = Pass(
+    )
+    h = passed(p.Out)
+"""
+
+# The nodes of each workflow, by what the line that each is written at says.
+WRITTEN_AT = {
+    # `h` is made in a helper, at the helper's line.
+    "flow": {"X": "@workflow(inputs=", "p": "p = Pass()", "q": "q = Pass(", "h": "made = Pass()"},
+    "Boxed": {"Given": "Given = Port", "Sent": "Sent = Port"},
+}
+
+EXPORTS = ["a run", "a body that fails", "a file that does not import", "the sidecar"]
+ENDS = {
+    "a body that fails": "    not_a_name_of_this_file()\n",
+    "a file that does not import": "\n\nimport not_a_module_of_this_test\n",
+}
+
+
+def _line(text: str, at: str) -> int:
+    return text[: text.index(at)].count("\n") + 1
+
+
+def _nodes(path: Path, text: str, export: str, workflow: str) -> list[dict[str, Any]]:
+    """The nodes of a workflow in one export of a file, which all are of it."""
+    path.write_text(text + ENDS.get(export, ""), encoding="utf-8")
+    if export == "the sidecar":
+        answer = _handle_request(
+            {"file": str(path), "op": "wfpy.exportWorkflowGraph", "args": {"workflow": workflow}}
+        )
+        document = answer.diagnostic or {}
+    else:
+        done = _plan(path, "--best-effort", "--workflow", workflow)
+        assert done.returncode == 0, done.stderr
+        document = json.loads(done.stdout)
+    nodes: list[dict[str, Any]] = document["graph"]["nodes"]
+    assert {node["location"]["file"] for node in nodes} == {str(path)}
+    return nodes
+
+
+@pytest.mark.parametrize("export", EXPORTS)
+@pytest.mark.parametrize("workflow", WRITTEN_AT)
+def test_a_node_says_where_it_is_written_in_every_export(
+    tmp_path: Path, workflow: str, export: str
+) -> None:
+    """Each node has one `location`, its file and its line, where an editor
+    lists what is said of it. In a plan, `meta.source`, where an editor's jump
+    to a node goes, is the same place."""
+    nodes = _nodes(tmp_path / "flow.py", PLACES, export, workflow)
+
+    lines = {name: _line(PLACES, at) for name, at in WRITTEN_AT[workflow].items()}
+    assert {node["id"].rsplit(":", 1)[-1]: node["location"]["line"] for node in nodes} == lines
+    for node in nodes:
+        if export != "the sidecar" and node["kind"] == "internal":
+            assert node["meta"]["source"] == node["location"]
