@@ -22,7 +22,7 @@
 ## Read First
 
 - `src/wfpy/core.py`: decorator semantics, field/port classification, agent alias normalization.
-- `src/wfpy/graph.py`: active graph context, actor registration, instance renaming, `connect()/if_()/loop()`.
+- `src/wfpy/graph.py`: active graph context, actor registration, instance renaming, `connect()`.
 - `src/wfpy/runner.py`: `_build_workflow_graph()`, FIFO scheduler, run artifacts, agent transport plumbing.
 - `src/wfpy/cli.py`: module loading and `sys.path` bootstrapping.
 - `src/wfpy/rewrite.py` and `src/wfpy/sidecar.py`: sidecar rewrite ops and nested workflow export.
@@ -32,7 +32,7 @@
 
 - Nested function-style workflow composition depends on both `core._active_wf_builder_depth` and `runner._build_workflow_graph()`. The wrapper/proxy path and the locals-snapshot rename path must stay in sync.
 - Actor instance names come from workflow locals at builder return, even without `connect()` (`tests/test_instance_names.py`). If names change, inspect locals capture/rename before touching graph export.
-- `connect()`, `if_()`, and `loop()` only work with an active `graph._current_graph`.
+- `connect()` only works with an active `graph._current_graph`. A workflow's branch is Python's own `if` and its loop its own `for`, run once when the graph is built; `if_()` and `loop()` only refuse.
 - `Port[...]()` defaults to `direction="inout"`. Names `out|output|result|report|summary` are treated as outputs; everything else defaults to input. The same heuristic drives auto-inferred actions and class-based workflow I/O.
 - Annotated fields with no default are workflow parameters. Annotated fields with defaults, or names starting with `_`, are persistent task state.
 - `@agent` accepts both snake_case and GUI/editor camelCase kwargs (`claudeAgent`, `usePrompt`, `lspServers`, `fireableWithoutInput`, etc.); camelCase wins when both are present.
