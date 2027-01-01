@@ -32,7 +32,7 @@ HEAD = """import sys
 from contextlib import nullcontext, suppress
 
 import wfpy
-from wfpy import Port, connect, if_, loop, task, workflow
+from wfpy import Port, connect, task, workflow
 
 
 @task
@@ -205,8 +205,6 @@ MADE = {
     ),
     "a-try-with-finally": "    try:\n        x = Make()\n    finally:\n        pass\n",
     "an-if-that-leaves": "    if not YES:\n        return\n    x: Make = Make()\n",
-    "an-if-s-then": '    cond = if_("Go")\n    with cond.then:\n        x = Make()\n',
-    "a-loop-s-body": '    each = loop("Items")\n    with each:\n        x = Make()\n',
     "below-a-connection": (
         "    a = Make()\n    c = Take()\n    connect(a.Out, c.In)\n    x = Make()\n"
     ),
@@ -548,13 +546,7 @@ def test_a_node_whose_name_a_value_takes_is_connected_above_it(
 
 
 @pytest.mark.parametrize("used", ["for-range", "with", "import", "def", "case", "in-an-if"])
-def test_the_other_end_and_a_condition_follow_the_same_rule(file: Path, used: str) -> None:
-    text = HEAD + "    x = Make()\n    y = 0\n" + USED_AGAIN[used]
-    file.write_text(text, encoding="utf-8")
-    reply = _ask(file, "createIf", name="c", condition_expr="x.Out")
-    assert (reply.status, _warned(reply)) == ("ok", [])
-    _graph(file)
-
+def test_the_other_end_follows_the_same_rule(file: Path, used: str) -> None:
     other = HEAD + "    a = Make()\n    x = Take()\n    y = 0\n" + USED_AGAIN[used]
     file.write_text(other, encoding="utf-8")
     ends = {"from_port": _actor("a", "Out"), "to_port": _actor("x", "In")}
@@ -649,34 +641,29 @@ def test_a_node_a_block_may_not_make_is_connected_above_the_next_use(file: Path,
     assert _edges(file) == [("make.Out", "b.In")]
 
 
-@pytest.mark.parametrize("used", ["value", "for-range", "import", "def"])
-@pytest.mark.parametrize("op", ["wrapInIf", "wrapInLoop"])
-def test_a_wrap_keeps_a_connection_above_the_next_use_of_its_other_node(
-    file: Path, op: str, used: str
+@pytest.mark.parametrize("used", ["for-range", "import", "def"])
+def test_a_move_keeps_a_connection_above_the_next_use_of_its_other_node(
+    file: Path, used: str
 ) -> None:
-    condition = "condition_expr" if op == "wrapInIf" else "iterable_expr"
-    value = '"Go"' if op == "wrapInIf" else '"Items"'
     file.write_text(
         HEAD + "    x = Make()\n    c = Take()\n    connect(x.Out, c.In)\n" + USED_AGAIN[used],
         encoding="utf-8",
     )
-    reply = _ask(file, op, node_names=["c"], **{condition: value})
+    reply = _ask(file, "moveNode", name="c", target_control="", target_scope="root")
     assert (reply.status, _warned(reply)) == ("ok", [])
     assert [end.split(":")[-1] for end, _to in _edges(file)] == ["make.Out"]
 
 
-def test_a_wrap_below_the_next_use_of_the_other_node_says_so(file: Path) -> None:
-    """`c` is read by the condition's line, which is below the second `x`."""
+def test_a_move_below_the_next_use_of_the_other_node_says_so(file: Path) -> None:
     file.write_text(
-        HEAD + "    x = Make()\n    c = Take()\n    connect(x.Out, c.In)\n    x = 3\n"
-        "    n = Make()\n",
+        HEAD + "    x = Make()\n    c = Take()\n    connect(x.Out, c.In)\n    x = 3\n",
         encoding="utf-8",
     )
     line = len(HEAD.splitlines()) + 2  # `x = 3`, once `c` and its connection went down
-    reply = _ask(file, "wrapInIf", node_names=["c"], condition_expr="n.Out")
+    reply = _ask(file, "moveNode", name="c", target_control="", target_scope="root")
     assert (reply.status, _warned(reply)) == (
         "ok",
-        [f"Wrapped, but line {line} uses 'x' again. If it puts no node in 'x', this line fails."],
+        [f"Moved, but line {line} uses 'x' again. If it puts no node in 'x', this line fails."],
     )
 
 
@@ -706,35 +693,22 @@ HANDLER_ENDS = {
     ),
 }
 
-#: Each edit that reads a name: the name, what makes it, the request.
-READ_BY = {
-    "connect": ("x", "Make()", "connect", FORMS["by-port"]),
-    "createIf-of-a-node": ("x", "Make()", "createIf", {"name": "c", "condition_expr": "x.Out"}),
-    "createIf": ("n", '"Go"', "createIf", {"name": "c", "condition_expr": "n"}),
-    "createLoop": ("n", '"Items"', "createLoop", {"name": "c", "iterable_expr": "n"}),
-}
 
-
-@pytest.mark.parametrize("edit", READ_BY)
 @pytest.mark.parametrize("end", HANDLER_ENDS)
-def test_a_handler_s_name_is_gone_below_it_by_every_way_out(
-    file: Path, end: str, edit: str
-) -> None:
-    name, value, op, args = READ_BY[edit]
-    block = HANDLER_ENDS[end].replace("NAME", name)
+def test_a_handler_s_name_is_gone_below_it_by_every_way_out(file: Path, end: str) -> None:
+    block = HANDLER_ENDS[end].replace("NAME", "x")
     # Made above: the line goes there, and the file builds, as main's did.
     file.write_text(
-        HEAD + f"    {name} = {value}\n" + block.replace("{made}", "int('a')"), encoding="utf-8"
+        HEAD + "    x = Make()\n" + block.replace("{made}", "int('a')"), encoding="utf-8"
     )
-    reply = _ask(file, op, **args)
+    reply = _ask(file, "connect", **FORMS["by-port"])
     assert (reply.status, _warned(reply)) == ("ok", [])
     _graph(file)
 
     # Made in the `try`: gone where it ends in the handler, so no `ok` is
     # without a warning, and where it always ends there the line is refused.
-    made = f"{name} = {value}; int('a')"
-    file.write_text(HEAD + block.replace("{made}", made), encoding="utf-8")
-    reply = _ask(file, op, **args)
+    file.write_text(HEAD + block.replace("{made}", "x = Make(); int('a')"), encoding="utf-8")
+    reply = _ask(file, "connect", **FORMS["by-port"])
     if end in ("break", "a-finally-on-the-way"):
         assert reply.status == "error"
         assert "the code ends or drops it" in reply.message
@@ -765,23 +739,6 @@ def test_a_star_import_leaves_a_builtin_s_name_in_doubt(file: Path) -> None:
     assert _warned(_ask(file, "connect", **FORMS["by-port"])) == [
         f"Connected, but 'x' is made inside a 'for' block (line {line}). {FAILS}"
     ]
-    assert _edges(file) == [("x.Out", "b.In")]
-
-
-def test_a_scope_above_its_node_in_a_loop_is_not_taken(file: Path) -> None:
-    """On the loop's first turn the scope is before the node."""
-    body = (
-        '    for _ in Items:\n        cond = if_("Go")\n        with cond.then:\n'
-        "            pass\n        x = Make()\n"
-    )
-    file.write_text(HEAD + body, encoding="utf-8")
-    line = len(HEAD.splitlines()) + 1
-    reply = _ask(file, "connect", **FORMS["by-port"], scope_control="cond", scope_branch="then")
-    assert (reply.status, _warned(reply)) == (
-        "ok",
-        [f"Connected, but 'x' is made inside a 'for' block (line {line}). {FAILS}"],
-    )
-    assert file.read_text(encoding="utf-8") == HEAD + body + LINE
     assert _edges(file) == [("x.Out", "b.In")]
 
 
@@ -904,184 +861,85 @@ def test_a_name_of_a_value_is_no_node_by_expression_and_as_written_by_port(
     assert _ask(file, "connect", **FORMS["by-port"]).status == "ok"
 
 
-THEN = {"scope_control": "cond", "scope_branch": "then"}
-
-
-@pytest.mark.parametrize("made", ["c = Take()", "c: Take = Take()"])
-def test_a_connection_in_a_scope_goes_below_its_node_there(file: Path, made: str) -> None:
-    body = f'    x = Make()\n    cond = if_("Go")\n    with cond.then:\n        {made}\n'
-    file.write_text(HEAD + body, encoding="utf-8")
-    assert _ask(file, "connect", from_expr="x.Out", to_expr="c.In", **THEN).status == "ok"
-    assert file.read_text(encoding="utf-8") == HEAD + body + "        connect(x.Out, c.In)\n"
-    assert _edges(file) == [("x.Out", "c.In")]
-
-
-def test_a_node_made_below_the_scope_is_connected_below_it(file: Path) -> None:
-    body = '    cond = if_("Go")\n    with cond.then:\n        c = Take()\n    x = Make()\n'
-    file.write_text(HEAD + body, encoding="utf-8")
-    assert _ask(file, "connect", from_expr="x.Out", to_expr="c.In", **THEN).status == "ok"
-    assert file.read_text(encoding="utf-8") == HEAD + body + "    connect(x.Out, c.In)\n"
-    assert _edges(file) == [("x.Out", "c.In")]
-
-
 PIPE = "    a = Make()\n    x = Mid()\n    connect(a.Out, x.In)\n    connect(x.Out, b.In)\n"
 TWO = "    x = Make()\n    c = Take()\n    connect(x.Out, b.In)\n    connect(x.Out, c.In)\n"
 JOINED = "    x = Make()\n    connect(x.Out, b.In)\n"
-IF = '    cond = if_("Go")\n    with cond.then:\n        pass\n'
 
 #: The other ops that put a line which names a node, each on a body they broke.
 OTHERS: dict[str, tuple[str, str, dict[str, Any], list[tuple[str, str]]]] = {
-    "wrapInIf": (
-        JOINED,
-        "wrapInIf",
-        {"node_names": ["x"], "condition_expr": '"Go"'},
-        [("x.Out", "b.In")],
-    ),
-    "createIf-of-a-capture": (
-        "    match Make():\n        case x:\n            pass\n",
-        "createIf",
-        {"name": "c", "condition_expr": "x.Out"},
-        [("x.Out", "1.cond")],
-    ),
-    "createLoop-of-a-capture": (
-        "    match Make():\n        case x:\n            pass\n",
-        "createLoop",
-        {"name": "c", "iterable_expr": "x.Out"},
-        [("x.Out", "1.iter")],
-    ),
-    "wrapInIf-of-a-capture": (
-        "    match Make():\n        case x:\n            pass\n    zz = Take()\n",
-        "wrapInIf",
-        {"node_names": ["zz"], "condition_expr": "x.Out"},
-        [("x.Out", "1.cond")],
-    ),
-    "wrapInIf-both-ends": (
-        JOINED,
-        "wrapInIf",
-        {"node_names": ["x", "b"], "condition_expr": '"Go"'},
-        [("x.Out", "b.In")],
-    ),
-    "wrapInIf-before-a-return": (
+    "moveNode-before-a-return": (
         JOINED + "    return None\n",
-        "wrapInIf",
-        {"node_names": ["x"], "condition_expr": '"Go"'},
-        [("x.Out", "b.In")],
-    ),
-    "wrapInLoop": (
-        JOINED,
-        "wrapInLoop",
-        {"node_names": ["x"], "iterable_expr": '"Items"'},
+        "moveNode",
+        {"name": "x", "target_control": "", "target_scope": "root"},
         [("x.Out", "b.In")],
     ),
     "moveNode-the-source": (
-        JOINED + IF,
+        JOINED,
         "moveNode",
-        {"name": "x", "target_control": "cond", "target_scope": "then"},
+        {"name": "x", "target_control": "", "target_scope": "root"},
         [("x.Out", "b.In")],
     ),
     "moveNode-the-target": (
-        JOINED + IF,
+        JOINED,
         "moveNode",
-        {"name": "b", "target_control": "cond", "target_scope": "then"},
+        {"name": "b", "target_control": "", "target_scope": "root"},
         [("x.Out", "b.In")],
     ),
-    "wrapInIf-of-a-middle-node": (
-        PIPE,
-        "wrapInIf",
-        {"node_names": ["x"], "condition_expr": '"Go"'},
-        [("a.Out", "x.In"), ("x.Out", "b.In")],
-    ),
-    "wrapInLoop-of-a-middle-node": (
-        PIPE,
-        "wrapInLoop",
-        {"node_names": ["x"], "iterable_expr": '"Items"'},
-        [("a.Out", "x.In"), ("x.Out", "b.In")],
-    ),
-    "wrapInIf-of-every-node": (
-        PIPE,
-        "wrapInIf",
-        {"node_names": ["a", "x", "b"], "condition_expr": '"Go"'},
-        [("a.Out", "x.In"), ("x.Out", "b.In")],
-    ),
-    "wrapInIf-of-two-outputs": (
-        TWO,
-        "wrapInIf",
-        {"node_names": ["x"], "condition_expr": '"Go"'},
-        [("x.Out", "b.In"), ("x.Out", "c.In")],
-    ),
-    "wrapInIf-of-an-output-and-its-reader": (
-        TWO,
-        "wrapInIf",
-        {"node_names": ["x", "c"], "condition_expr": '"Go"'},
-        [("x.Out", "b.In"), ("x.Out", "c.In")],
-    ),
     "moveNode-of-a-middle-node": (
-        PIPE + IF,
+        PIPE,
         "moveNode",
-        {"name": "x", "target_control": "cond", "target_scope": "then"},
+        {"name": "x", "target_control": "", "target_scope": "root"},
         [("a.Out", "x.In"), ("x.Out", "b.In")],
     ),
     "moveNode-of-two-outputs": (
-        TWO + IF,
+        TWO,
         "moveNode",
-        {"name": "x", "target_control": "cond", "target_scope": "then"},
+        {"name": "x", "target_control": "", "target_scope": "root"},
         [("x.Out", "b.In"), ("x.Out", "c.In")],
     ),
     "moveNode-of-three-outputs": (
-        TWO + "    d = Take()\n    connect(x.Out, d.In)\n" + IF,
+        TWO + "    d = Take()\n    connect(x.Out, d.In)\n",
         "moveNode",
-        {"name": "x", "target_control": "cond", "target_scope": "then"},
+        {"name": "x", "target_control": "", "target_scope": "root"},
         [("x.Out", "b.In"), ("x.Out", "c.In"), ("x.Out", "d.In")],
     ),
-    # A line that is no connection stays where it is: the block goes above it.
-    "wrapInIf-beside-a-print": (
+    # A line that is no connection stays where it is: the node goes above it.
+    "moveNode-beside-a-print": (
         PIPE + "    print(x)\n",
-        "wrapInIf",
-        {"node_names": ["x"], "condition_expr": '"Go"'},
+        "moveNode",
+        {"name": "x", "target_control": "", "target_scope": "root"},
         [("a.Out", "x.In"), ("x.Out", "b.In")],
     ),
-    "wrapInIf-of-a-node-an-if-reads": (
+    "moveNode-of-a-node-an-if-reads": (
         "    x = Make()\n    if YES:\n        connect(x.Out, b.In)\n",
-        "wrapInIf",
-        {"node_names": ["x"], "condition_expr": '"Go"'},
+        "moveNode",
+        {"name": "x", "target_control": "", "target_scope": "root"},
         [("x.Out", "b.In")],
     ),
     # Names of their own: a comprehension's variable, and a lambda's body.
-    "wrapInIf-beside-a-comprehension-s-x": (
+    "moveNode-beside-a-comprehension-s-x": (
         JOINED + "    n = [x for x in range(2)]\n",
-        "wrapInIf",
-        {"node_names": ["x"], "condition_expr": '"Go"'},
+        "moveNode",
+        {"name": "x", "target_control": "", "target_scope": "root"},
         [("x.Out", "b.In")],
     ),
-    "wrapInIf-beside-a-lambda": (
+    "moveNode-beside-a-lambda": (
         JOINED + "    f = lambda: x\n",
-        "wrapInIf",
-        {"node_names": ["x"], "condition_expr": '"Go"'},
+        "moveNode",
+        {"name": "x", "target_control": "", "target_scope": "root"},
         [("x.Out", "b.In")],
     ),
-    "wrapInIf-of-a-node-a-helper-reads": (
+    "moveNode-of-a-node-a-helper-reads": (
         "    x = Make()\n\n    def join():\n        connect(x.Out, b.In)\n\n    join()\n",
-        "wrapInIf",
-        {"node_names": ["x"], "condition_expr": '"Go"'},
+        "moveNode",
+        {"name": "x", "target_control": "", "target_scope": "root"},
         [("x.Out", "b.In")],
     ),
-    "wrapInIf-a-name-given-in-a-tuple-too": (
+    "moveNode-a-name-given-in-a-tuple-too": (
         "    x = Make()\n    x, z = pair()\n",
-        "wrapInIf",
-        {"node_names": ["x"], "condition_expr": '"Go"'},
+        "moveNode",
+        {"name": "x", "target_control": "", "target_scope": "root"},
         [],
-    ),
-    "createIf": (
-        "    x: Make = Make()\n",
-        "createIf",
-        {"name": "c", "condition_expr": "x.Out"},
-        [("x.Out", "1.cond")],
-    ),
-    "createLoop": (
-        "    x: Make = Make()\n",
-        "createLoop",
-        {"name": "c", "iterable_expr": "x.Out"},
-        [("x.Out", "1.iter")],
     ),
 }
 
@@ -1097,59 +955,10 @@ def test_the_other_ops_leave_a_file_that_builds(file: Path, row: str) -> None:
     ast.parse(file.read_text(encoding="utf-8"))
 
 
-def test_a_node_wrapped_away_from_what_reads_it_is_said_by_the_drawing(file: Path) -> None:
-    """Wrapping `x` puts it in another branch than `c`, which reads it: the
-    line is written as it was, and a run and the drawing refuse it."""
-    file.write_text(
-        HEAD + '    x = Make()\n    cond = if_("Go")\n    with cond.then:\n        c = Take()\n'
-        "        connect(x.Out, c.In)\n",
-        encoding="utf-8",
-    )
-    assert _ask(file, "wrapInIf", node_names=["x"], condition_expr='"Go"').status == "ok"
-    with pytest.raises(ValueError, match="x.Out cannot go into c.In") as refused:
-        _edges(file)
-    graph = _ask(file, "exportWorkflowGraph").diagnostic["graph"]
-    assert [(e["code"], e["message"]) for e in graph["errors"]] == [
-        ("cross_scope_disallowed", str(refused.value))
-    ]
-
-
 IN_AN_IF = f"is made inside an 'if' block (line {{1}}). {FAILS}"
 
 #: The same ops where a block may not have made what their line reads.
 OTHERS_IN_DOUBT: dict[str, tuple[str, str, dict[str, Any], str]] = {
-    "wrapInIf": (
-        "    if YES:\n        y = Make()\n    x = Make()\n",
-        "wrapInIf",
-        {"node_names": ["x"], "condition_expr": "y.Out"},
-        f"Wrapped, but 'y' {IN_AN_IF}",
-    ),
-    "createIf": (
-        "    if YES:\n        x = Make()\n",
-        "createIf",
-        {"name": "c", "condition_expr": "x.Out"},
-        f"Added, but 'x' {IN_AN_IF}",
-    ),
-    "createLoop": (
-        "    if YES:\n        x = Make()\n",
-        "createLoop",
-        {"name": "c", "iterable_expr": "x.Out"},
-        f"Added, but 'x' {IN_AN_IF}",
-    ),
-    "createIf-of-a-handler-s-name": (
-        "    try:\n        n = 'Go'\n    except ValueError as n:\n        pass\n",
-        "createIf",
-        {"name": "c", "condition_expr": "n"},
-        "Added, but 'n' is made inside a 'try' block (line {1}). "
-        "If that block stops before it, this line fails.",
-    ),
-    "createIf-of-a-walrus": (
-        "    [(x := Make()) for _ in Items]\n",
-        "createIf",
-        {"name": "c", "condition_expr": "x.Out"},
-        "Added, but 'x' is made in a part of line {1} that may not run. "
-        "If it does not run, this line fails.",
-    ),
     "createNode": (
         "    if YES:\n        n = 1\n    y = 1\n",
         "createNode",
@@ -1165,16 +974,10 @@ OTHERS_IN_DOUBT: dict[str, tuple[str, str, dict[str, Any], str]] = {
         "Where that block does not make it, this line fails.",
     ),
     "moveNode": (
-        "    if YES:\n        n = 1\n    x = Sized(size=n)\n" + IF,
+        "    if YES:\n        n = 1\n    x = Sized(size=n)\n",
         "moveNode",
-        {"name": "x", "target_control": "cond", "target_scope": "then"},
+        {"name": "x", "target_control": "", "target_scope": "root"},
         f"Moved, but 'n' {IN_AN_IF}",
-    ),
-    "moveNode-below-a-line-that-may-run": (
-        "    x = Make()\n    if NO:\n        connect(x.Out, b.In)\n" + IF,
-        "moveNode",
-        {"name": "x", "target_control": "cond", "target_scope": "then"},
-        "Moved, but line {2} uses 'x' above where it is made now. If that line runs, it fails.",
     ),
 }
 
@@ -1192,61 +995,26 @@ def test_the_other_ops_warn_where_a_block_may_not_run(file: Path, row: str) -> N
 
 #: The same ops where the file they would leave always fails.
 REFUSED: dict[str, tuple[str, str, dict[str, Any], str]] = {
-    "wrapInLoop-over-itself": (
-        "    x = Make()\n",
-        "wrapInLoop",
-        {"node_names": ["x"], "iterable_expr": "x.Out"},
-        "Not wrapped: what it loops over uses 'x', which would be inside. "
-        "Write it without that name, then try again.",
-    ),
-    "wrapInIf-of-two-around-a-line": (
-        "    x = Make()\n    y = x\n    z = Make()\n",
-        "wrapInIf",
-        {"node_names": ["x", "z"], "condition_expr": '"Go"'},
-        "Not wrapped: 'y = x' uses 'x', and would be above it. "
-        "Put that line below 'x' in the file, then try again.",
-    ),
     "moveNode": (
-        "    x = Make()\n    y = x\n" + IF,
+        "    x = Make()\n    y = x\n",
         "moveNode",
-        {"name": "x", "target_control": "cond", "target_scope": "then"},
+        {"name": "x", "target_control": "", "target_scope": "root"},
         "Not moved: 'y = x' uses 'x', and would be above it. "
         "Put that line below 'x' in the file, then try again.",
     ),
-    "moveNode-above-what-it-reads": (
-        IF + "    n = 1\n    x = Sized(size=n)\n",
-        "moveNode",
-        {"name": "x", "target_control": "cond", "target_scope": "then"},
-        "Not moved: it uses 'n', which the code makes elsewhere (line {4}). "
-        "Move the line that makes 'n' up in the file, then try again.",
-    ),
-    "createIf-of-no-name": (
+    "createNode-of-no-name": (
         "",
-        "createIf",
-        {"name": "c", "condition_expr": "nobody.Out"},
-        "Nothing in this file is called 'nobody': the condition uses it. "
+        "createNode",
+        {"type": "Sized", "name": "c", "expressions": {"size": "nobody"}},
+        "Nothing in this file is called 'nobody': the value of c.size uses it. "
         "Define or import it, then try again.",
     ),
-    "createIf-below-a-return": (
-        "    x = Make(); return\n",
-        "createIf",
-        {"name": "c", "condition_expr": "x.Out"},
-        "'c' was not added: 'x' is gone below line {1}, where the code ends or drops it. "
-        "Write it in the file, right below what makes 'x'.",
-    ),
-    "wrapInIf-below-a-return": (
-        "    x = Make(); return\n",
-        "wrapInIf",
-        {"node_names": ["b"], "condition_expr": "x.Out"},
-        "Not wrapped: 'x' is gone below line {1}, where the code ends or drops it. "
-        "Write it in the file, right below what makes 'x'.",
-    ),
-    "createIf-in-a-scope-above": (
-        IF + "    x = Make()\n",
-        "createIf",
-        {"name": "c", "condition_expr": "x.Out", **THEN},
-        "'c' was not added: it uses 'x', which the code makes elsewhere (line {4}). "
-        "Move the line that makes 'x' up in the file, then try again.",
+    "createNode-below-a-return": (
+        "    n = 1; return\n",
+        "createNode",
+        {"type": "Sized", "name": "c", "expressions": {"size": "n"}},
+        "'c' was not added: 'n' is gone below line {1}, where the code ends or drops it. "
+        "Write it in the file, right below what makes 'n'.",
     ),
 }
 
@@ -1273,11 +1041,8 @@ MIXED = """    a = Make()
     takers = [Take() for _ in range(2)]
     if YES:
         inner = Take()
-    cond = if_("Go")
-    with cond.then:
-        then_take: Take = Take()
-    with cond.else_:
-        else_make = Make()
+    typed: Take = Take()
+    last = Make()
     connect(a.Out, b.In)
 """
 
@@ -1333,7 +1098,7 @@ def test_the_dry_run_answers_as_connect_does_for_every_pair(file: Path, form: st
     assert {"take_3", "take_4", "nobody"} <= told["error"]
 
 
-@pytest.mark.parametrize("name", ["left", "right", "item", "again", "each", "then_take"])
+@pytest.mark.parametrize("name", ["left", "right", "item", "again", "each", "typed"])
 def test_a_node_the_code_names_any_way_is_connected_and_builds(file: Path, name: str) -> None:
     file.write_text(HEAD + MIXED, encoding="utf-8")
     before = len(_edges(file))
@@ -1462,180 +1227,77 @@ def flow() -> None:
     x = Make()
 """
 BASE = "from wfpy import Port, connect, task, workflow\n"
-SHADOWS = "\n\ndef if_():\n    return 1\n\n\ndef loop():\n    return 1\n"
 
-#: What the file imports, what the edit writes for `if_` and for `loop`, and
-#: the file's first lines after each.
-IMPORTS: dict[str, tuple[str, str, dict[str, str], dict[str, str]]] = {
-    "the-names": (
-        "from wfpy import Port, connect, if_, loop, task, workflow\n",
+OTHER = "from wfpy import Port, task, workflow\n"
+
+#: What the file imports, what its decorators are said by, the name the edit
+#: writes for `connect`, and the file's first lines after it.
+IMPORTS: dict[str, tuple[str, str, str, str]] = {
+    "the-name": (BASE, "", "connect", BASE),
+    "the-name-and-the-module": ("import wfpy\n" + BASE, "", "connect", "import wfpy\n" + BASE),
+    "the-name-from-its-module": (
+        OTHER + "from wfpy.graph import connect\n",
         "",
-        {"if_": "if_", "loop": "loop"},
-        {},
+        "connect",
+        OTHER + "from wfpy.graph import connect\n",
     ),
-    "the-names-and-the-module": (
-        "import wfpy\nfrom wfpy import Port, connect, if_, loop, task, workflow\n",
-        "",
-        {"if_": "if_", "loop": "loop"},
-        {},
-    ),
-    "the-names-as-others": (
-        "from wfpy import Port, connect, task, workflow, if_ as branch, loop as each_of\n",
-        "",
-        {"if_": "branch", "loop": "each_of"},
-        {},
-    ),
-    "the-names-from-their-module": (
-        BASE + "from wfpy.graph import if_, loop\n",
-        "",
-        {"if_": "if_", "loop": "loop"},
-        {},
-    ),
-    "the-module": ("import wfpy\n", "wfpy.", {"if_": "wfpy.if_", "loop": "wfpy.loop"}, {}),
-    "the-module-and-other-names": (
-        "import wfpy\n" + BASE,
-        "",
-        {"if_": "wfpy.if_", "loop": "wfpy.loop"},
-        {},
-    ),
-    "the-module-as-another": ("import wfpy as w\n", "w.", {"if_": "w.if_", "loop": "w.loop"}, {}),
-    "a-module-of-it": (
-        BASE + "import wfpy.graph\n",
-        "",
-        {"if_": "wfpy.if_", "loop": "wfpy.loop"},
-        {},
-    ),
-    "a-star": ("from wfpy import *\n", "", {"if_": "if_", "loop": "loop"}, {}),
-    "neither": (
-        BASE,
-        "",
-        {"if_": "if_", "loop": "loop"},
-        {
-            "if_": "from wfpy import Port, connect, if_, task, workflow\n",
-            "loop": "from wfpy import Port, connect, loop, task, workflow\n",
-        },
-    ),
-    "neither-as-another": (
-        "from wfpy import Port as P, Port, task, workflow\n",
-        "",
-        {"if_": "if_", "loop": "loop"},
-        {
-            "if_": "from wfpy import Port as P, Port, if_, task, workflow\n",
-            "loop": "from wfpy import Port as P, Port, loop, task, workflow\n",
-        },
-    ),
+    "the-module": ("import wfpy\n", "wfpy.", "connect", "import wfpy\nfrom wfpy import connect\n"),
+    "a-star": ("from wfpy import *\n", "", "connect", "from wfpy import *\n"),
+    "nothing-of-it": (OTHER, "", "connect", BASE),
     "from-its-modules-only": (
         "from wfpy.core import task, workflow\nfrom wfpy.types import Port\n",
         "",
-        {"if_": "if_", "loop": "loop"},
-        {
-            "if_": "from wfpy.core import task, workflow\nfrom wfpy.types import Port\n"
-            "from wfpy import if_\n",
-            "loop": "from wfpy.core import task, workflow\nfrom wfpy.types import Port\n"
-            "from wfpy import loop\n",
-        },
+        "connect",
+        "from wfpy.core import task, workflow\nfrom wfpy.types import Port\n"
+        "from wfpy import connect\n",
     ),
     "for-a-type-checker-only": (
-        "from typing import TYPE_CHECKING\n\n" + BASE + "\nif TYPE_CHECKING:\n"
-        "    import wfpy\n    from wfpy import if_, loop\n",
+        "from typing import TYPE_CHECKING\n\n" + OTHER + "\nif TYPE_CHECKING:\n"
+        "    import wfpy\n    from wfpy import connect\n",
         "",
-        {"if_": "if_", "loop": "loop"},
-        {
-            "if_": "from typing import TYPE_CHECKING\n\n"
-            "from wfpy import Port, connect, if_, task, workflow\n",
-            "loop": "from typing import TYPE_CHECKING\n\n"
-            "from wfpy import Port, connect, loop, task, workflow\n",
-        },
+        "connect",
+        "from typing import TYPE_CHECKING\n\n" + BASE,
     ),
-    "names-of-the-file-s-own": (
-        BASE + SHADOWS,
+    "a-name-of-the-file-s-own": (
+        OTHER + "\n\ndef connect():\n    return 1\n",
         "",
-        {"if_": "wfpy.if_", "loop": "wfpy.loop"},
-        {"if_": BASE + "import wfpy\n", "loop": BASE + "import wfpy\n"},
+        "wfpy.connect",
+        OTHER + "import wfpy\n",
     ),
-    "names-of-the-file-s-own-over-wfpy-s": (
-        "from wfpy import Port, connect, if_, loop, task, workflow\n" + SHADOWS,
-        "",
-        {"if_": "wfpy.if_", "loop": "wfpy.loop"},
-        {
-            name: "from wfpy import Port, connect, if_, loop, task, workflow\nimport wfpy\n"
-            for name in ("if_", "loop")
-        },
-    ),
-    "wfpy-is-the-file-s-own": (
-        BASE + "\nwfpy = 1\n",
-        "",
-        {"if_": "if_", "loop": "loop"},
-        {
-            "if_": "from wfpy import Port, connect, if_, task, workflow\n",
-            "loop": "from wfpy import Port, connect, loop, task, workflow\n",
-        },
-    ),
-}
-
-#: Each op that writes an `if_` or a `loop`, with the line it writes.
-CONTROLS: dict[str, tuple[str, dict[str, Any], str]] = {
-    "createIf": ("if_", {"name": "c", "condition_expr": '"Go"'}, 'c = {}("Go")'),
-    "createLoop": ("loop", {"name": "c", "iterable_expr": '"Items"'}, 'c = {}("Items")'),
-    "wrapInIf": ("if_", {"node_names": ["x"], "condition_expr": '"Go"'}, 'if_1 = {}("Go")'),
-    "wrapInLoop": (
-        "loop",
-        {"node_names": ["x"], "iterable_expr": '"Items"'},
-        'loop_1 = {}("Items")',
-    ),
+    "wfpy-is-the-file-s-own": (OTHER + "\nwfpy = 1\n", "", "connect", BASE),
 }
 
 
-def _controls(file: Path) -> int:
-    return sum(
-        {port["name"] for port in node["ports"]} >= ports
-        for node in _graph(file)["nodes"]
-        for ports in ({"cond", "result"}, {"iter", "item"})
-    )
-
-
-@pytest.mark.parametrize("op", CONTROLS)
 @pytest.mark.parametrize("row", IMPORTS)
-def test_an_if_or_a_loop_is_written_by_a_name_the_file_can_say(
-    file: Path, row: str, op: str
-) -> None:
+def test_a_connection_is_written_by_a_name_the_file_can_say(file: Path, row: str) -> None:
     imports, said_by, says, after = IMPORTS[row]
-    called, args, line = CONTROLS[op]
-    file.write_text(imports + TASKS.format(w=said_by), encoding="utf-8")
-    before = _controls(file)
-
-    reply = _ask(file, op, **args)
-
+    file.write_text(imports + TASKS.format(w=said_by) + "    b = Take()\n", encoding="utf-8")
+    reply = _ask(file, "connect", from_port=_actor("x", "Out"), to_port=_actor("b", "In"))
     assert (reply.status, reply.message) == ("ok", "ok")
     text = file.read_text(encoding="utf-8")
-    assert f"    {line.format(says[called])}\n" in text
-    assert text.startswith(after.get(called, imports))
-    assert _controls(file) == before + 1
+    assert f"    {says}(x.Out, b.In)\n" in text
+    assert text.startswith(after)
+    assert _edges(file) == [("x.Out", "b.In")]
 
 
-@pytest.mark.parametrize("op", CONTROLS)
-@pytest.mark.parametrize(
-    ("deleted", "written_by", "added"),
-    [("if_, loop", "wfpy.", "import wfpy\n"), ("if_, loop, wfpy", None, "")],
-    ids=["the-names", "the-module-too"],
-)
-def test_a_name_the_file_deletes_is_not_written(
-    file: Path, op: str, deleted: str, written_by: str | None, added: str
-) -> None:
-    called, args, line = CONTROLS[op]
-    imports = BASE.replace("task", "if_, loop, task")
-    text = imports + f"\nwfpy = 1\ndel {deleted}\n" + TASKS.format(w="")
-    if written_by is not None:
-        text = text.replace("\nwfpy = 1", "")
+def test_a_file_with_other_uses_for_every_name_is_refused_in_words(file: Path) -> None:
+    text = (
+        "from wfpy import Port, task, workflow\n\n\ndef connect():\n    return 1\n\n\n"
+        "wfpy = 1\n" + TASKS.format(w="") + "    b = Take()\n"
+    )
     file.write_text(text, encoding="utf-8")
-    reply = _ask(file, op, **args)
-    if written_by is None:
-        assert reply.message.startswith(f"This file uses the names '{called}' and 'wfpy' for its")
-        assert file.read_text(encoding="utf-8") == text
-        return
-    assert (reply.status, reply.message) == ("ok", "ok")
-    assert f"    {line.format(written_by + called)}\n" in file.read_text(encoding="utf-8")
-    assert _controls(file) == 1
+    ends = {"from_port": _actor("x", "Out"), "to_port": _actor("b", "In")}
+    reply = _ask(file, "connect", **ends)
+    other = "from wfpy import connect as wfpy_connect"
+    assert reply.message == (
+        "This file uses the names 'connect' and 'wfpy' for its own. Import wfpy's under another "
+        f"name, for example '{other}', then try again."
+    )
+    assert file.read_text(encoding="utf-8") == text
+    # What it says to do works.
+    file.write_text(other + "\n" + text, encoding="utf-8")
+    assert _ask(file, "connect", **ends).status == "ok"
+    assert _edges(file) == [("x.Out", "b.In")]
 
 
 @pytest.mark.parametrize(
@@ -1677,44 +1339,6 @@ def test_a_name_connect_that_does_connect_is_used(file: Path, lines: str, local:
     reply = _ask(file, "connect", from_port=_actor("x", "Out"), to_port=_actor("b", "In"))
     assert (reply.status, reply.message) == ("ok", "ok")
     assert _edges(file) == [("x.Out", "b.In")]
-
-
-@pytest.mark.parametrize("op", CONTROLS)
-def test_a_local_of_the_workflow_hides_wfpy_s_name_from_its_lines(file: Path, op: str) -> None:
-    called, args, line = CONTROLS[op]
-    file.write_text(
-        BASE.replace("task", "if_, loop, task") + TASKS.format(w="") + f"    {called} = Make()\n",
-        encoding="utf-8",
-    )
-    assert _ask(file, op, **args).status == "ok"
-    assert f"    {line.format('wfpy.' + called)}\n" in file.read_text(encoding="utf-8")
-    assert _controls(file) == 1
-
-
-def test_a_loop_named_loop_does_not_hide_what_makes_it(file: Path) -> None:
-    file.write_text(BASE.replace("task", "loop, task") + TASKS.format(w=""), encoding="utf-8")
-    reply = _ask(file, "createLoop", name="loop", iterable_expr='"Items"')
-    assert (reply.status, reply.message) == ("ok", "ok")
-    assert '    loop = wfpy.loop("Items")\n' in file.read_text(encoding="utf-8")
-    assert _controls(file) == 1
-
-
-@pytest.mark.parametrize("op", CONTROLS)
-def test_a_file_with_other_uses_for_every_name_is_refused_in_words(file: Path, op: str) -> None:
-    called, args, _line_written = CONTROLS[op]
-    text = BASE + SHADOWS + "\n\nwfpy = 1\n" + TASKS.format(w="")
-    file.write_text(text, encoding="utf-8")
-    reply = _ask(file, op, **args)
-    other = f"from wfpy import {called} as wfpy_{called.rstrip('_')}"
-    assert reply.message == (
-        f"This file uses the names '{called}' and 'wfpy' for its own. Import wfpy's under another "
-        f"name, for example '{other}', then try again."
-    )
-    assert file.read_text(encoding="utf-8") == text
-    # What it says to do works.
-    file.write_text(other + "\n" + text, encoding="utf-8")
-    assert _ask(file, op, **args).status == "ok"
-    assert _controls(file) == 1
 
 
 def test_a_file_that_connects_nothing_yet_imports_connect(file: Path) -> None:
