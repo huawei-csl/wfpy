@@ -290,6 +290,12 @@ class Firing:
     #: `_atomic_firing.copied`, the same object): removed by the look that
     #: cuts it (`cut_at_once`). None for a firing that copies none.
     copies: Copies | None = None
+    #: What an agent's firing that failed, or that the first stop ended, had
+    #: said and been told: its history gave these turns back with its tokens,
+    #: and no resume reads them here. Each secret masked (`_agent_text`). Kept
+    #: on the firing's own thread before its end is settled (the runner's
+    #: `_keep_turns`), so that every list of the record says the same.
+    turns: list[dict[str, Any]] = dataclasses.field(default_factory=list)
 
     def settle(self, outcome: str, error: BaseException | None = None) -> str:
         """How the firing ended, decided once: the first to say it (the
@@ -352,6 +358,9 @@ class Firing:
             entry.update(self.fields)
         if self.taken:
             entry["taken"] = [dict(queue) for queue in self.taken]
+        if self.turns and self.outcome is not None and not self.cut:
+            # One the look cut gave no turn back: its history has them.
+            entry["turns"] = list(self.turns)
         return entry
 
     def note_taken(self) -> None:

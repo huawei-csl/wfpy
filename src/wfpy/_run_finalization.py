@@ -333,11 +333,27 @@ def ledger_entry(
         "hasExternal": has_external,
     }
     if error is not None:
-        log_entry["error"] = error
+        log_entry["error"] = without_turns(error)
     if resumed_from is not None:
         log_entry["resumedFrom"] = resumed_from
     log_entry.update(extra or {})
     return log_entry
+
+
+def without_turns(error: dict[str, Any]) -> dict[str, Any]:
+    """*error*, a run's, without the ``turns`` of its firings (what an agent
+    said in one that did not happen, `_stop_runtime.Firing.turns`): a person
+    reads them in the run's record, and no other file has them, since they
+    may be long and nothing goes on from them."""
+    return {
+        name: [
+            {k: v for k, v in each.items() if k != "turns"} if isinstance(each, dict) else each
+            for each in value
+        ]
+        if name.startswith("firings") and isinstance(value, list)
+        else value
+        for name, value in error.items()
+    }
 
 
 def _token_count(value: Any) -> int:
