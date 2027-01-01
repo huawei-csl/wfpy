@@ -26,6 +26,7 @@ import pytest
 
 import diffusers_engine
 import wfpy
+from send_values import Sends
 from wfpy import (
     File,
     Port,
@@ -33,8 +34,6 @@ from wfpy import (
     agent,
     connect,
     guard,
-    if_,
-    loop,
     run,
     source,
     task,
@@ -42,7 +41,6 @@ from wfpy import (
     workflow,
 )
 from wfpy._node_rules import NodeRuleBroken
-from wfpy._stop_runtime import the_process_is_the_run
 from wfpy.cli import _load_module
 from wfpy.graph import export_graph_json
 from wfpy.runner import _build_workflow_graph
@@ -1453,8 +1451,6 @@ class TestWiring:
             ("a.OutReport", "b.Json", None),
             ("a.OutJson", "b.Report", "b.Report takes files whose name ends in .report.json"),
             ("a.OutPng", "b.Page", None),
-            ("yes.OutText", "no.Text", "different if_ branches or loops"),
-            ("one.OutText", "two.Text", "different if_ branches or loops"),
         ],
     )
     def test_a_connection_joins_two_ports_that_go_together(self, tmp_path, source, target, said):
@@ -1472,15 +1468,13 @@ class TestWiring:
         path = tmp_path / "wf.py"
         path.write_text(
             "from pathlib import Path\n"
-            "from wfpy import File, Port, action, connect, if_, loop, task, workflow\n\n\n"
+            "from wfpy import File, Port, action, connect, task, workflow\n\n\n"
             f"@task\nclass Any:\n    class Ports:\n{ports}"
             "        Either = Port[str](direction='inout')\n\n"
             "    @action(consumes={'Text': 1}, produces={'OutText': 1})\n"
             "    def go(self, value):\n        return value\n\n\n"
             "@workflow(inputs={'Kernel': str})\ndef wf():\n"
-            "    a, b, i, x, y = Any(), Any(), if_(True), loop([1]), loop([2])\n"
-            "    with i.then:\n        yes = Any()\n    with i.else_:\n        no = Any()\n"
-            "    with x:\n        one = Any()\n    with y:\n        two = Any()\n"
+            "    a, b = Any(), Any()\n"
             f"    connect({source}, {target})\n",
             encoding="utf-8",
         )
@@ -1519,202 +1513,79 @@ class TestWiring:
         assert leftovers(tmp_path, "one") == []
 
     @staticmethod
-    def branches(folder: Path, value: bool) -> Any:
-        """The skill's own two branches, as a workflow, and one that has it
-        inside."""
+    def of_the_skill(folder: Path, mark: str, before: str, after: str = "") -> Any:
+        """The module of the skill's own code that has `mark` in it, with what
+        it leaves out before and after it."""
         text = (Path(wfpy.__file__).parent / "skills/wfpy-graph-composition/SKILL.md").read_text()
-        [body] = [b for b in re.findall(r"```python\n(.*?)```", text, re.S) if ".from_then)" in b]
-        named = "".join(
-            f"@task\nclass {name}:\n    class Ports:\n"
-            '        In = Port[str](direction="in")\n        Out = Port[str](direction="out")\n\n'
-            f"    def action(self, x: str) -> str:\n        return '{name}:' + x\n\n\n"
-            for name in ("Yes", "No")
-        )
-        ports = '@workflow(inputs={"In": str}, outputs={"Out": str})\n'
-        path = folder / "branches.py"
-        path.write_text(
-            "from wfpy import Port, action, connect, if_, task, workflow\n\n"
-            f"value = {value}\n\n\n{named}{ports}def flow():\n"
-            + "".join(f"    {line}\n" if line else "\n" for line in body.splitlines())
-            + f"\n\n{ports}def outer():\n    c = flow()\n"
-            '    connect("In", c.In)\n    connect(c.Out, "Out")\n'
-        )
+        [body] = [b for b in re.findall(r"```python\n(.*?)```", text, re.S) if mark in b]
+        path = folder / f"{re.sub(r'[^a-z]', '', mark.lower())}.py"
+        start = "from wfpy import Port, action, connect, guard, task, workflow\n\n"
+        path.write_text(f"{start}{before}\n{body}{after}", encoding="utf-8")
         return _load_module(str(path))
 
-    @pytest.mark.parametrize("name", ["flow", "outer"])
-    @pytest.mark.parametrize("value, said", [(True, "Yes:x"), (False, "No:x")])
-    def test_an_if_gives_the_result_of_either_branch(self, tmp_path, name, value, said):
-        module = self.branches(tmp_path, value)
-        assert run(getattr(module, name), {"In": "x"}, out_dir=tmp_path) == {"Out": [said]}
+    STEP = (
+        "@task\nclass Step:\n    class Ports:\n"
+        '        In = Port[str](direction="in")\n        Out = Port[str](direction="out")\n\n'
+        "    def action(self, x: str) -> str:\n        return x + '+'\n\n"
+    )
 
-    @staticmethod
-    def over(limit: int) -> Any:
-        @task
-        class Over:
-            class Ports:
-                In = Port[int](direction="in")
-                Out = Port[bool](direction="out")
+    def test_a_branch_is_python_s_if_and_a_loop_is_python_s_for(self, tmp_path):
+        ports = '@workflow(inputs={"In": str}, outputs={"Out": str})\n'
+        parents = "".join(
+            f"\n{ports}def {name}():\n    c = {call}\n"
+            '    connect("In", c.In)\n    connect(c.Out, "Out")\n'
+            for name, call in {
+                "slow": "flow(fast=False)",
+                "low": "flow(limit=3)",
+                "five": "chain(n=5)",
+            }.items()
+        )
+        module = self.of_the_skill(tmp_path, "def chain(", self.STEP, parents)
+        given = {"flow": "x+", "slow": "x++", "low": "x++", "chain": "x+++", "five": "x+++++"}
+        for name, said in given.items():
+            assert run(getattr(module, name), {"In": "x"}, out_dir=tmp_path) == {"Out": [said]}
+        # Only the side that is true is made, and a plan draws what the defaults give.
+        for name, nodes in {"flow": ["only"], "chain": ["step", "step_1", "step_2"]}.items():
+            built = _build_workflow_graph(getattr(module, name)._wfpy_workflow)
+            drawn = export_graph_json(built)["graph"]["nodes"]
+            assert [n["label"] for n in drawn if n["kind"] == "internal"] == nodes
 
-            def action(self, x: int) -> bool:
-                return x > limit
+    @pytest.mark.parametrize("asked", ["p.Out", 'p.Out == "PASS"'])
+    def test_a_port_is_no_value_in_the_body(self, tmp_path, asked):
+        before = (
+            f'{self.STEP}@workflow(inputs={{"In": str}})\ndef wrong():\n    p = Step()\n'
+            f'    connect("In", p.In)\n    if {asked}:\n        q = Step()\n\n'
+        )
+        module = self.of_the_skill(tmp_path, "def chain(", before)
+        with pytest.raises(TypeError, match="^p.Out is a port, not the value it sends"):
+            run(module.wrong, {"In": "x"}, out_dir=tmp_path / "out")
+        assert not (tmp_path / "out").exists()
 
-        return Over()
-
-    def test_one_condition_lets_one_value_of_each_connection_through(self, tmp_path):
-        @workflow(outputs={"Then": object, "Other": object, "Result": object})
+    @pytest.mark.parametrize(("name", "word"), [("if_", "if"), ("loop", "for")])
+    def test_if_and_loop_are_gone(self, tmp_path, name, word):
+        @workflow
         def wf() -> None:
-            items, one = loop([30, 4, 50]), loop([30])
-            go = self.over(10)
-            connect(one.item, go.In)
-            c, d = if_(go.Out), if_(True)
-            with c.then:
-                yes = Upper(tag="a")
-                connect(items.item, yes.In)
-                connect(yes.Out, c.from_then)
-            with c.else_:
-                no = Upper(tag="b")
-                connect(items.item, no.In)
-                connect(no.Out, "Other")
-            connect(c.result, "Result")
-            with d.then:
-                each = Upper(tag="c")
-                connect(items.item, each.In)
-                connect(each.Out, "Then")
+            getattr(wfpy, name)([1])
 
-        outputs = run(wf, out_dir=tmp_path, run_id="one")
-        # A written choice holds for the whole run.
-        assert [len(outputs[port] or []) for port in ("Result", "Other", "Then")] == [1, 0, 3]
-        assert leftovers(tmp_path, "one") == [
-            {"queueId": "items.item-->yes.In", "count": 2, "waitsAt": "c"},
-            {"queueId": "items.item-->no.In", "count": 2, "waitsAt": "c"},
-        ]
+        with pytest.raises(Exception) as refused:
+            run(wf, out_dir=tmp_path / "out")
+        said = str(refused.value)
+        assert said.startswith(f'{name}() is gone from wfpy: write Python\'s own "{word}".')
+        assert not (tmp_path / "out").exists()
 
-    def test_a_node_that_sends_on_one_side_only_waits_at_an_if(self, tmp_path):
-        @task
-        class Sort:
-            class Ports:
-                In = Port[int](direction="in")
-                IsGood = Port[bool](direction="out")
-                Good = Port[int](direction="out")
-                Bad = Port[int](direction="out")
+    def test_a_choice_by_a_value_is_a_guard_and_a_node_joins_the_results(self, tmp_path):
+        self.of_the_skill(tmp_path, "class Numbers:", "")
+        before = "from classnumbers import Numbers\n\n" + "".join(
+            f"@task\nclass {name}:\n    class Ports:\n"
+            '        In = Port[int](direction="in")\n        Out = Port[str](direction="out")\n\n'
+            f"    def action(self, x: int) -> str:\n        return f'{name}{{x}}'\n\n"
+            for name in ("Slow", "Quick")
+        )
+        module = self.of_the_skill(tmp_path, "class Route:", before)
+        given = run(module.sort, out_dir=tmp_path)["Out"]
+        assert sorted(given) == ["Quick4", "Slow30", "Slow50"]
 
-            @action(consumes={"In": 1}, produces={"IsGood": 1, "Good": 1})
-            @guard(lambda self, x: x > 10)
-            def good(self, x: int) -> tuple[bool, int]:
-                return True, x
-
-            @action(consumes={"In": 1}, produces={"IsGood": 1, "Bad": 1})
-            @guard(lambda self, x: x <= 10)
-            def bad(self, x: int) -> tuple[bool, int]:
-                return False, x
-
-        def into(if_too: bool) -> Any:
-            @workflow(outputs={"Yes": int, "No": int})
-            def wf() -> None:
-                items, s = loop([30, 4, 50]), Sort()
-                connect(items.item, s.In)
-                if not if_too:
-                    connect(s.Good, "Yes")
-                    connect(s.Bad, "No")
-                    return
-                c = if_(s.IsGood)
-                connect(s.Good, c.from_then)
-                connect(s.Bad, c.from_else)
-                connect(c.result, "Yes")
-
-            return wf
-
-        assert run(into(False), out_dir=tmp_path) == {"Yes": [30, 50], "No": [4]}
-        assert run(into(True), out_dir=tmp_path, run_id="if")["Yes"] == [30]
-        assert leftovers(tmp_path, "if") == [
-            {"queueId": "s.IsGood-->c.cond", "count": 2, "waitsFor": ["s.Bad-->c.from_else"]},
-            {"queueId": "s.Good-->c.from_then", "count": 1, "waitsAt": "c"},
-        ]
-
-    @pytest.mark.parametrize("says_so", [False, True])
-    def test_a_branch_that_gives_nothing_leaves_its_place_to_its_next_value(
-        self, tmp_path, says_so
-    ):
-        @task
-        class Under:
-            """A number under 60, and for any other `None`, or nothing at all."""
-
-            class Ports:
-                In = Port[int](direction="in")
-                Out = Port[int | None](direction="out")
-
-            @action(consumes={"In": 1}, produces={"Out": 1})
-            @guard(lambda self, x: x < 60)
-            def under(self, x: int) -> int:
-                return x
-
-            @action(consumes={"In": 1}, produces={"Out": 1} if says_so else None)
-            @guard(lambda self, x: x >= 60)
-            def over(self, x: int) -> None:
-                return None
-
-        @workflow(outputs={"Out": object})
-        def wf() -> None:
-            items, go = loop([90, 4, 50, 5]), self.over(10)
-            connect(items.item, go.In)
-            c = if_(go.Out)
-            with c.then:
-                under = Under()
-                connect(items.item, under.In)
-                connect(under.Out, c.from_then)
-            connect(items.item, c.from_else)
-            connect(c.result, "Out")
-
-        with the_process_is_the_run() as process:
-            given = run(wf, out_dir=tmp_path, run_id="one")["Out"]
-        # 50 stands beside the condition of 90.
-        assert given == ([None, 4, 50, 5] if says_so else [50, 4])
-        said = 'The if_ "c" still waits: its then branch gave 1 value too few. '
-        assert [line[: len(said)] for line in process.still_waiting] == ([] if says_so else [said])
-
-    @pytest.mark.parametrize("inside", [True, False])
-    def test_a_node_between_two_of_a_branch_is_made_in_it(self, tmp_path, inside):
-        @workflow(outputs={"Out": str})
-        def wf() -> None:
-            items = loop(["x"])
-            go = loop([True])
-            c = if_(go.item)
-            with c.then:
-                first = Upper(tag="a")
-                connect(items.item, first.In)
-                if inside:
-                    middle = Upper(tag="b")
-            if not inside:
-                middle = Upper(tag="b")
-            connect(first.Out, middle.In)
-            with c.then:
-                last = Upper(tag="c")
-                connect(middle.Out, last.In)
-            connect(last.Out, "Out")
-
-        with the_process_is_the_run() as process:
-            given = run(wf, out_dir=tmp_path, run_id="one")["Out"]
-        assert (given is not None and len(given) == 1) if inside else given is None
-        waits = [e["waitsFor"] for e in leftovers(tmp_path, "one") if "waitsFor" in e]
-        assert waits == ([] if inside else [["middle.Out-->last.In"]])
-        said = 'The if_ "c" still waits: no value came from middle.Out for 1 condition. '
-        assert [line[: len(said)] for line in process.still_waiting] == ([] if inside else [said])
-
-    def test_a_loop_gives_every_item_at_once_and_a_node_counts_the_work(self, tmp_path):
-        fired: list[str] = []
-
-        @task
-        class Work:
-            name: str
-
-            class Ports:
-                In = Port[int](direction="in")
-                Out = Port[int](direction="out")
-
-            def action(self, x: int) -> int:
-                fired.append(f"{self.name}{x}")
-                return x
-
+    def test_a_node_counts_a_whole_stream(self, tmp_path):
         @task
         class Count:
             of: int
@@ -1736,20 +1607,13 @@ class TestWiring:
 
         @workflow(outputs={"Out": str})
         def wf() -> None:
-            items = loop([1, 2, 3])
-            with items:
-                a, b = Work(name="a"), Work(name="b")
-                connect(items.item, a.In)
-                connect(a.Out, b.In)
-            count = Count(of=3)
-            connect(b.Out, count.In)
+            numbers, count = Sends(values=[1, 2, 3]), Count(of=3)
+            connect(numbers.Out, count.In)
             connect(count.Out, "Out")
 
-        assert run(wf, out_dir=tmp_path, max_workers=1) == {"Out": ["done"]}
-        # The first of the two has its third item before the last has one.
-        assert fired == ["a1", "a2", "a3", "b1", "b2", "b3"]
+        assert run(wf, out_dir=tmp_path) == {"Out": ["done"]}
 
-    def test_a_value_from_outside_a_loop_is_used_once(self, tmp_path):
+    def test_a_token_is_used_once(self, tmp_path):
         @task
         class Both:
             class Ports:
@@ -1762,24 +1626,12 @@ class TestWiring:
 
         @workflow(inputs={"Word": str}, outputs={"Out": str})
         def wf() -> None:
-            items = loop([1, 2])
-            with items:
-                both = Both()
-                connect(items.item, both.Item)
-                connect("Word", both.Word)
-                connect(both.Out, "Out")
+            items, both = Sends(values=[1, 2]), Both()
+            connect(items.Out, both.Item)
+            connect("Word", both.Word)
+            connect(both.Out, "Out")
 
         assert run(wf, {"Word": "w"}, out_dir=tmp_path) == {"Out": ["w1"]}
-
-    @pytest.mark.parametrize("made", ["if", "loop"])
-    def test_there_is_no_out(self, tmp_path, made):
-        @workflow(outputs={"Out": object})
-        def wf() -> None:
-            c = if_(True) if made == "if" else loop([1])
-            connect(c.out, "Out")
-
-        with pytest.raises(ValueError, match="c.out does not exist: an? (if_|loop) does not say"):
-            run(wf, out_dir=tmp_path)
 
     def test_a_sub_workflow_s_leftovers_are_named_by_its_path(self, tmp_path):
         @task
@@ -1938,17 +1790,12 @@ class TestWiring:
         def child(held=None) -> None:
             connect(held["node"].Out, "Out")
 
-        @workflow(inputs={"A": str}, outputs={"Out": str, "Branch": str})
+        @workflow(inputs={"A": str}, outputs={"Out": str})
         def parent() -> None:
             a = Upper(tag="a")
             connect("A", a.In)
             c = child({"node": a})
             connect(c.Out, "Out")
-            each = loop(["x"])
-            with each:
-                b = Upper(tag="b")
-                connect(a.Out, b.In)  # a body of the same graph
-            connect(b.Out, "Branch")
 
         with pytest.raises(TypeError, match=r"a\.Out is a port of a node of parent's graph"):
             run(parent, {"A": "x"}, out_dir=tmp_path)
@@ -2082,8 +1929,8 @@ class TestWiring:
         trace = json.loads((tmp_path / "nothing" / "run.wf-queues.json").read_text())
         assert (trace["stepCount"], trace["steps"], trace["leftovers"]) == (0, [], [])
 
-    @pytest.mark.parametrize("where", ["loop", "if", "nested"])
-    def test_what_fires_inside_a_nested_workflow_alone_is_no_step(self, tmp_path, where):
+    @pytest.mark.parametrize("nested", [False, True])
+    def test_what_fires_inside_a_nested_workflow_alone_is_no_step(self, tmp_path, nested):
         @task
         class Fails:
             class Ports:
@@ -2104,24 +1951,17 @@ class TestWiring:
 
         @workflow(inputs={"In": int})
         def wf() -> None:
-            if where == "loop":
-                items = loop([1])
-                with items:
-                    pair(items.item)
-            elif where == "if":
-                c = if_(True)
-                with c.then:
-                    pair("In")
-            else:
+            if nested:
                 c = child()
                 connect("In", c.In)
+            else:
+                pair("In")
 
-        inputs = {} if where == "loop" else {"In": 1}
         with pytest.raises(RuntimeError, match="on purpose"):
-            run(wf, inputs, out_dir=tmp_path, run_id="one", max_workers=1)
+            run(wf, {"In": 1}, out_dir=tmp_path, run_id="one", max_workers=1)
         trace = json.loads((tmp_path / "one" / "run.wf-queues.json").read_text())
         steps = [step["actorInstanceName"] for step in trace["steps"]]
-        made = {"loop": ["items", "upper"], "if": ["c", "upper"], "nested": []}[where]
+        made = [] if nested else ["upper"]
         assert (trace["stepCount"], steps) == (len(made), made)
         assert [left["count"] for left in trace["leftovers"]] == [1]
         lines = (tmp_path / "one" / "run.wf-journal.jsonl").read_text().splitlines()[1:]
@@ -2458,7 +2298,7 @@ class TestAgents:
         assert run(outer, {}, out_dir=tmp_path, max_workers=1) == {"Out": ["1:tick"]}
         assert len(firings) == 1
 
-    def test_nor_for_each_item_of_a_loop_body(self, tmp_path, firings):
+    def test_nor_for_each_token_of_a_stream_beside_it(self, tmp_path, firings):
         @agent(prompt="Tick.", transport="mock", mock_outputs={"Out": "tick"})
         class Ticker:
             class Ports:
@@ -2477,12 +2317,10 @@ class TestAgents:
 
         @workflow(inputs={}, outputs={"Out": str})
         def wf() -> None:
-            items = loop([1, 2, 3])
-            with items:
-                ticker, join = Ticker(), Join()
-                connect(items.item, join.Number)
-                connect(ticker.Out, join.Word)
-                connect(join.Out, "Out")
+            items, ticker, join = Sends(values=[1, 2, 3]), Ticker(), Join()
+            connect(items.Out, join.Number)
+            connect(ticker.Out, join.Word)
+            connect(join.Out, "Out")
 
         assert run(wf, {}, out_dir=tmp_path, max_workers=1) == {"Out": ["1:tick"]}
         assert len(firings) == 1
