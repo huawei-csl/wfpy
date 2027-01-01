@@ -477,6 +477,9 @@ def no_port_refusal(
         use = f"Use {', '.join(ports)}, or a branch: {branches}."
     else:
         use = f"Use {_listed(tuple(ports), 'or')}."
+        if port == "body":  # written as `c.then` is
+            body = f'a loop\'s body is written "with {name}:"'
+            return f"{name}.{port} does not exist: {body}.{at} {use}"
     return f"{name}.{port} does not exist.{at} {use}"
 
 

@@ -442,15 +442,23 @@ infers, `inferred_action_without_output` (it says no return type, so its outputs
 are never written) and `inferred_action_reads_less` (it has fewer parameters than
 the class has inputs, so it never reads some of them), `no_source` (an `if_` or a
 `loop` that nothing feeds), `no_branch` (an `if_`'s `result` that is connected,
-with no connection into its `from_then` or its `from_else`), and `port_never_the_same` (a port asked whether it is
-True, False or another value or port, by the word "is": it runs, and has one answer
-whatever is sent; on the construct the statement makes, else on the port's node).
+with no connection into its `from_then` or its `from_else`), `waits_for_itself` (an
+`if_` that never chooses, since what goes into a branch of it, or into its `cond`,
+can only come of that `if_`; said where the whole body is read), and
+`port_never_the_same` (a port asked whether it is True, False or another value or
+port, by the word "is": it runs, and has one answer whatever is sent; on the
+construct the statement makes, else on the port's node).
 The codes of its errors: `syntax_error`, `port_name_shared`, `node_not_port`,
 `not_a_port`, `wrong_arguments`, `action_key`, `node_rule`, `not_iterable`,
 `two_sources` (a warning where the value written may be `None`), `port_not_a_value`
 (a port compared, tested or computed with in a workflow's body, or joined to another by
 `>>` or `<<`, which connects nothing; on the construct the statement makes, else on the
 port's node), and those of a refused connection above.
+
+`wfpy plan --format graph` has `no_source`, `no_branch` and `waits_for_itself` in the
+same words, in the construct's `meta.diagnostics`. Its `meta` has the value a call
+writes (`if_(True)`, `loop([1, 2])`) as `condition` or `iterable`, and neither where the
+call writes none.
 
 A nested workflow's node says the `*args` and `**kwargs` its body ran with in
 `meta.variadicParameters` (`name`, `variadic`: `positional` or `keyword`,
