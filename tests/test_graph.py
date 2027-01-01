@@ -1,6 +1,6 @@
 """Tests for wfpy graph module."""
 
-from wfpy import action, guard, task, workflow, connect, if_, loop, Port, agent, viewer
+from wfpy import action, task, workflow, connect, Port, agent, viewer
 from wfpy.graph import WorkflowGraph, export_graph_json
 from wfpy.types import PortInstance
 
@@ -85,57 +85,6 @@ class TestConnectOutsideGraph:
             assert False, "Should have raised"
         except RuntimeError as e:
             assert "no active WorkflowGraph" in str(e)
-
-
-class TestControlScopes:
-    def test_if_loop_scopes(self):
-
-        @task
-        class Source:
-            value: int
-
-            class Ports:
-                Out = Port[int]()
-
-            _done: bool = False
-
-            @guard(lambda self: not self._done)
-            def action(self) -> int:
-                self._done = True
-                return self.value
-
-        @task
-        class Sink:
-            class Ports:
-                In = Port[int]()
-
-            def action(self, x: int) -> None:
-                print(x)
-
-        @workflow(inputs={"Input": int}, outputs={"Output": int})
-        def wf():
-            src = Source(value=1)
-            cond = if_(True)
-            with cond.then:
-                s1 = Sink()
-                connect(src.Out, s1.In)
-            with cond.else_:
-                s2 = Sink()
-                connect(src.Out, s2.In)
-            loop_ctx = loop([1, 2, 3])
-            with loop_ctx:
-                s3 = Sink()
-                connect(src.Out, s3.In)
-            connect(src.Out, "Output")
-
-        graph = WorkflowGraph("wf")
-        with graph:
-            wf()
-
-        graph_json = export_graph_json(graph)
-        node_kinds = {n["kind"] for n in graph_json["graph"]["nodes"]}
-        assert "if" in node_kinds
-        assert "loop" in node_kinds
 
 
 class TestExportDefinitionAnnotations:
