@@ -1912,6 +1912,10 @@ and Claude Code a turn as well.
   workflow's body it is Python's own `TypeError`.
 
 ### Fixed
+- **The warning of an edit that leaves an `@agent` class refused says its
+  sentence alone.** It ended with the name of a Python class, which is now
+  its `exception` field. The drawings also refuse an agent's `@action` or
+  `@guard` that is a `@staticmethod` or a `@classmethod` too, as a run does.
 - **The drawing of a workflow that a run refuses gives its parameters their
   defaults** (`wfpy plan --format graph --best-effort`). It said that the name
   of a parameter was not defined, which no run says. It also marks a wrong
