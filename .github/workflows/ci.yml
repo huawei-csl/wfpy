@@ -1,21 +1,94 @@
 name: CI
 
+# A pull request runs the quick tests, and the slow ones only where it changes
+# a file they test (`tests/slow_tests.py` has both lists). On main, and before
+# a release (`release.yml` calls this workflow), every test runs on every
+# Python.
 on:
   push:
     branches: [main]
   pull_request:
+  workflow_call:
 
-# Cancel superseded runs on the same ref (e.g. rapid PR pushes).
+# A new push to a pull request cancels the run of the one before. On main a run
+# that has started is left to end, since only there every test runs. The next
+# one waits, and gives way to a newer one, which has its changes too.
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
 
 jobs:
+  quick:
+    name: quick tests (${{ matrix.python.name }}, part ${{ matrix.part }})
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2, 3]
+        python:
+          - { name: "py3.10", version: "3.10", extras: "dev" }
+          - { name: "py3.13", version: "3.13", extras: "dev" }
+          - { name: "agent extra", version: "3.10", extras: "dev,agent" }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python.version }}
+          cache: pip
+      - run: python -m pip install --upgrade pip
+      - run: python -m pip install -e ".[${{ matrix.python.extras }}]"
+      # A part takes ten to fourteen minutes. Past the bound pytest is interrupted
+      # and the job fails; its last lines name the files that took longest, and a
+      # new one there goes into the list of `tests/slow_tests.py`. `--foreground`:
+      # without it pytest is killed before it has written them.
+      - run: >-
+          timeout --foreground --signal=INT --kill-after=60 20m
+          python -m pytest -q -m "not slow" --part ${{ matrix.part }}/3 --durations=15
+          --ignore tests/test_acp_simple.py
+
+  slow-asked:
+    name: whether the slow tests are asked for
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    outputs:
+      slow: ${{ steps.ask.outputs.slow }}
+    steps:
+      # The pull request merged into its base, whose first parent is the base.
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+      - id: ask
+        shell: bash # with pipefail: a `git diff` that fails is no answer
+        run: >-
+          git diff --name-only --no-renames HEAD^1 HEAD
+          | python3 tests/slow_tests.py | tee -a "$GITHUB_OUTPUT"
+
+  slow:
+    name: slow tests (part ${{ matrix.part }})
+    needs: slow-asked
+    if: needs.slow-asked.outputs.slow == 'true'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2, 3, 4, 5, 6]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+      - run: python -m pip install --upgrade pip
+      - run: python -m pip install -e ".[dev,agent]"
+      - run: python -m pytest -q -m slow --part ${{ matrix.part }}/6 --durations=15
+
   test:
     name: test (py${{ matrix.python-version }})
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -35,6 +108,7 @@ jobs:
 
   test-agent:
     name: test (agent extra)
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -54,6 +128,7 @@ jobs:
 
   test-agent-newer:
     name: test (agent extra, py${{ matrix.python-version }})
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false

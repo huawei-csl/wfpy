@@ -92,7 +92,7 @@ from wfpy._validation_runtime import (
     _is_mcp_target_allowed,
 )
 from wfpy._run_artifacts import (
-    _collect_queue_snapshot,
+    leftover_queues,
     _collect_edge_overlay,
     _ViewerOverlayActive,
     _build_agent_context_entry,
@@ -1171,7 +1171,7 @@ class TestAgentOutputParsing:
 
         import pytest
 
-        with pytest.raises(ValueError, match="echoed repair example"):
+        with pytest.raises(ValueError, match="gave back the example of the request"):
             _parse_agent_outputs(
                 '{"outputs":{"Proposal":{"replace_with_real_output":true},"Optimized":"// Replace with real content\\n"}}',
                 ports,
@@ -3584,6 +3584,12 @@ class TestRunPortValidators:
 # ═══════════════════════════════════════════════════════════════════════════
 
 
+def _trace_document(collector, plan):
+    """What the trace's file says of *plan* now."""
+    parts = collector.text(collector.steps, "2025-01-01T00:00:00Z", leftover_queues(plan))
+    return json.loads("".join(parts))
+
+
 class TestQueueTraceCollector:
     def test_disabled_noop(self, make_actor):
         collector = QueueTraceCollector(enabled=False, workflow_name="test")
@@ -3610,7 +3616,7 @@ class TestQueueTraceCollector:
         actor = make_actor("a")
         actor.fire_count = 1
         collector.record_fire(plan, actor)
-        result = collector.build("2025-01-01T00:00:00Z", plan)
+        result = _trace_document(collector, plan)
         assert result["version"] == 1
         assert result["workflowName"] == "myWf"
         assert result["stepCount"] == 1
@@ -3627,7 +3633,7 @@ class TestQueueTraceCollector:
         plan.all_queues = [q_out, q_non_out]
         plan.wf_output_queues = {"Output": [q_out]}
 
-        result = collector.build("2025-01-01T00:00:00Z", plan)
+        result = _trace_document(collector, plan)
         leftovers = result["leftovers"]
         assert len(leftovers) == 1
         assert leftovers[0]["queueId"] == "q_non_out"
@@ -4681,8 +4687,14 @@ class TestExternalStepContextRecords:
         assert phases == ["request", "result"]
 
 
-class TestCollectQueueSnapshot:
-    def test_snapshot_includes_all_queues(self):
+class TestQueuesOfAStep:
+    @staticmethod
+    def _sizes(plan, actor):
+        collector = QueueTraceCollector(enabled=True, workflow_name="wf")
+        collector.record_fire(plan, actor)
+        return _trace_document(collector, plan)["steps"][0]["queueSizes"]
+
+    def test_a_step_has_all_queues(self, make_actor):
         from wfpy.runner import Queue
 
         plan = FifoPlan(name="wf")
@@ -4691,14 +4703,14 @@ class TestCollectQueueSnapshot:
         q1.enqueue("token2")
         q2 = Queue(queue_id="q2", from_actor="B", from_port="out", to_actor="C", to_port="in")
         plan.all_queues = [q1, q2]
-        sizes = _collect_queue_snapshot(plan)
+        sizes = self._sizes(plan, make_actor("a"))
         assert len(sizes) == 2
         assert sizes[0]["queueId"] == "q1"
         assert sizes[0]["size"] == 2
         assert sizes[1]["queueId"] == "q2"
         assert sizes[1]["size"] == 0
 
-    def test_snapshot_includes_last_token(self):
+    def test_a_step_has_the_last_token(self, make_actor):
         from wfpy.runner import Queue
 
         plan = FifoPlan(name="wf")
@@ -4708,7 +4720,7 @@ class TestCollectQueueSnapshot:
         plan.all_queues = [q]
         plan.edge_last_token_by_queue_id[q.id] = "/tmp/result.md"
 
-        sizes = _collect_queue_snapshot(plan)
+        sizes = self._sizes(plan, make_actor("a"))
         assert len(sizes) == 1
         assert sizes[0]["queueId"] == "a.Out-->b.In"
         assert sizes[0]["lastToken"] == "/tmp/result.md"
@@ -5136,28 +5148,17 @@ class TestViewerOverlayWriter:
         assert data["running"] is True
         assert data["version"] == 1
 
-    def test_set_active_updates(self, tmp_path, make_actor):
+    def test_a_running_firing_is_active_until_it_ends(self, tmp_path, make_actor, running_firing):
         plan = FifoPlan(name="test")
         live_path = tmp_path / "live.json"
         writer = _ViewerOverlayWriter(plan, self._base(), live_path)
-        actor = make_actor("actor1")
-        writer.set_active(actor)
-        import json
-
+        firing = running_firing(plan, make_actor("actor1"))
+        writer.mark_running()
         data = json.loads(live_path.read_text())
         assert data["active"][0]["entityInstanceName"] == "actor1"
-
-    def test_set_active_null_clears(self, tmp_path, make_actor):
-        plan = FifoPlan(name="test")
-        live_path = tmp_path / "live.json"
-        writer = _ViewerOverlayWriter(plan, self._base(), live_path)
-        actor = make_actor("actor1")
-        writer.set_active(actor)
-        writer.set_active(None)
-        import json
-
-        data = json.loads(live_path.read_text())
-        assert "active" not in data
+        firing.set_result(True)
+        writer.mark_running()
+        assert "active" not in json.loads(live_path.read_text())
 
     def test_deduplication(self, tmp_path):
         """Same active key does not rewrite."""
@@ -5179,52 +5180,43 @@ class TestViewerOverlayWriter:
         writer.cleanup()
         assert not live_path.exists()
 
-    def test_mark_stopped_clears_active_and_running(self, tmp_path, make_actor):
+    def test_a_run_that_did_not_finish_has_nothing_active(
+        self, tmp_path, make_actor, running_firing
+    ):
         plan = FifoPlan(name="test")
         live_path = tmp_path / "live.json"
         writer = _ViewerOverlayWriter(plan, self._base(), live_path)
-        writer.set_active(make_actor("actor1"))
-        writer.mark_stopped()
+        running_firing(plan, make_actor("actor1"))
+        writer.mark_running()
+        writer.finish(running=False)
 
         data = json.loads(live_path.read_text())
         assert data["running"] is False
         assert "active" not in data
 
-    def test_last_active_preserved(self, tmp_path, make_actor):
-        plan = FifoPlan(name="test")
-        live_path = tmp_path / "live.json"
-        writer = _ViewerOverlayWriter(plan, self._base(), live_path)
-        actor = make_actor("myActor", kind="external")
-        writer.set_active(actor)
-        entries = writer.active_entries
-        assert len(entries) == 1
-        assert entries[0].entity_instance_name == "myActor"
-        writer.set_active(None)
-        assert len(writer.active_entries) == 0
+    def test_multiple_parallel_active(self, tmp_path, make_actor, running_firing):
+        """Several firings run at once, a nested workflow's own among them."""
+        plan, inner = FifoPlan(name="test"), FifoPlan(name="inner")
+        inner.overlay_path_prefix = ["child"]
+        child = make_actor("child", kind="workflow")
+        child.sub_plan = inner
+        writer = _ViewerOverlayWriter(plan, self._base(), tmp_path / "live.json")
+        a = running_firing(plan, make_actor("actor_a", kind="task"))
+        nested = running_firing(plan, child)
+        b = running_firing(inner, make_actor("actor_b", kind="task"))
 
-    def test_multiple_parallel_active(self, tmp_path, make_actor):
-        """Multiple actors can be active simultaneously for parallel execution."""
-        plan = FifoPlan(name="test")
-        live_path = tmp_path / "live.json"
-        writer = _ViewerOverlayWriter(plan, self._base(), live_path)
-        actor_a = make_actor("actor_a", kind="task")
-        actor_b = make_actor("actor_b", kind="task")
-        writer.set_active_with_prefix(actor_a, [])
-        assert len(writer.active_entries) == 1
-        writer.set_active_with_prefix(actor_b, [])
-        assert len(writer.active_entries) == 2
-        import json
-        data = json.loads(live_path.read_text())
-        names = [a["entityInstanceName"] for a in data["active"]]
-        assert "actor_a" in names
-        assert "actor_b" in names
-        writer.remove_active_with_prefix(actor_a, [])
-        assert len(writer.active_entries) == 1
-        assert writer.active_entries[0].entity_instance_name == "actor_b"
-        writer.remove_active_with_prefix(actor_b, [])
-        assert len(writer.active_entries) == 0
-        data = json.loads(live_path.read_text())
-        assert "active" not in data
+        def paths():
+            return [entry.entity_instance_path for entry in writer.active_entries]
+
+        assert paths() == [["actor_a"], ["child"], ["child", "actor_b"]]
+        writer.mark_running()
+        data = json.loads((tmp_path / "live.json").read_text())
+        assert [e["entityInstancePath"] for e in data["active"]] == paths()
+        a.set_exception(RuntimeError("raised"))
+        b.set_result(True)
+        assert paths() == [["child"]]
+        nested.set_result(True)
+        assert paths() == []
 
 
 # ═══════════════════════════════════════════════════════════════════════════

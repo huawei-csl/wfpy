@@ -21,6 +21,7 @@ import pytest
 
 from wfpy import _constructs, run
 from wfpy._graph_export import export_graph_json
+from wfpy._port_value import PortIsNoValue
 from wfpy._stop_runtime import the_process_is_the_run
 from wfpy._validation_runtime import told_to_the_person
 from wfpy.cli import _find_workflows, _load_module
@@ -31,7 +32,7 @@ from wfpy.sidecar import _handle_request
 
 HEAD = '''from __future__ import annotations
 
-from wfpy import Port, action, connect, guard, if_, loop, task, workflow
+from wfpy import Port, action, agent, connect, guard, if_, loop, task, workflow
 
 
 @task
@@ -130,6 +131,13 @@ class Plain:
 
     def action(self, value: object) -> object:
         return value
+
+
+@agent(transport="mock", prompt="Say it.", mock_outputs={"Out": "said"})
+class Talk:
+    class Ports:
+        In = Port[object](direction="in")
+        Out = Port[str](direction="out")
 
 
 @task
@@ -551,8 +559,8 @@ def test_a_token_into_a_branch_is_recorded_once_on_its_edge(tmp_path: Path) -> N
 #: of the leftovers that says why, and the line of `wfpy run`, where it has one.
 #: `HOLDS` is the cure of a line that says which port sent nothing.
 HOLDS = (
-    " For each condition, c takes one value of every connection into its branches. Let {0} send "
-    "one each time, or connect another port that does."
+    " For each condition, the if_ takes one value of every connection into its branches. Let {0} "
+    "send one each time, or connect another port that does."
 )
 WAITS: dict[str, tuple[str, dict[str, Any], dict[str, Any], str | None]] = {
     "a-node-between-two-of-a-branch-made-outside": (
@@ -697,9 +705,9 @@ connect(c.result, "Result")
 """,
         {"Result": [2, 4]},
         {"queueId": "c.cond-->c.result", "count": 2, "waitsAt": "c"},
-        'The if_ "c" still waits: its then branch gave 1 value too few. The next one that it '
-        "gives takes the place, so the results may not match the conditions. Have each branch "
-        "give one value for each condition.",
+        'The if_ "c" still waits: its then branch gave 1 value too few. Its next value '
+        "is used in the place of the missing one, so the results may not match the conditions. "
+        "Have each branch give one value for each condition.",
     ),
     "the-one-branch-that-gives-and-not-each-time": (
         NUMBERS
@@ -916,6 +924,26 @@ def _sidecar(path: Path) -> dict[str, Any]:
     assert reply.status == "ok", reply.message
     graph: dict[str, Any] = (reply.diagnostic or {})["graph"]
     return graph
+
+
+def _said_in_each_drawing(file: Path, name: str) -> list[list[dict[str, Any]]]:
+    """What is said on the node `name`: in the runtime's drawing, in that of the
+    file where it does not import, whose lines are the same, and in the
+    sidecar's."""
+    broken = file.with_name("broken") / file.name
+    broken.parent.mkdir()
+    text = file.read_text()
+    broken.write_text(text.replace("from wfpy import", "import nowhere; from wfpy import", 1))
+    ran = export_graph_json(_build_workflow_graph(_flow(file)._wfpy_workflow))
+    unread = build_partial_graph(str(broken), "flow", ImportError("nowhere"), imports=False)
+    said = [
+        (node.get("meta") or {}).get("diagnostics") or []
+        for drawn in (ran, unread)
+        for node in drawn["graph"]["nodes"]
+        if node["label"] == name
+    ]
+    [node] = [node for node in _sidecar(file)["nodes"] if node["id"] == name]
+    return [*said, node.get("metadata", {}).get("diagnostics") or []]
 
 
 TWO = """
@@ -1140,11 +1168,33 @@ NO_SUCH: dict[str, tuple[str, str]] = {
         TWO + 'connect(n.items, "Result")',
         "n.items does not exist. See line {0} of wf.py. Use n.iter or n.item.",
     ),
+    "the-body-of-a-loop": (
+        TWO + 'connect(n.body, "Result")',
+        'n.body does not exist: a loop\'s body is written "with n:". See line {0} of wf.py. Use '
+        "n.iter or n.item.",
+    ),
     "given-to-an-if": (
         TWO + "d = if_(c.reslt)",
         "c.reslt does not exist. See line {0} of wf.py. " + OF_AN_IF,
     ),
 }
+
+
+@pytest.mark.parametrize("use", ["c.out == 3", "t.Out == c.out", "c.out >> t.In", "not n.out"])
+def test_the_out_that_is_gone_is_said_so_where_it_is_used_as_a_value(
+    tmp_path: Path, use: str
+) -> None:
+    """Not "Write connect(c.out, t.In)", which is refused too."""
+    body = TWO + f"x = {use}"
+    file = _file(tmp_path, body)
+    with pytest.raises(PortIsNoValue) as refused:
+        _ran(file, tmp_path)
+    of = "n.out" if "n.out" in use else "c.out"
+    line = len(written(body).splitlines())
+    said = str(refused.value)
+    assert said.startswith(f"{of} does not exist: ") and f"See line {line} of wf.py." in said
+    [error] = _sidecar(file)["errors"]
+    assert (error["message"], error["location"]["line"]) == (said, line)
 
 
 @pytest.mark.parametrize("row", NO_SUCH)
@@ -1159,7 +1209,7 @@ def test_a_name_that_a_construct_does_not_have_is_said_in_plain_words(
         _ran(file, tmp_path)
     assert str(refused.value) == words and told_to_the_person(refused.value) == words
     drawing = json.dumps(build_partial_graph(str(file), "flow", refused.value))
-    assert words in drawing and "NoSuchPort" not in drawing
+    assert json.dumps(words)[1:-1] in drawing and "NoSuchPort" not in drawing
     told = [(e["code"], e["message"], e["location"]["line"]) for e in _sidecar(file)["errors"]]
     assert told == [("port_not_found", words, line)]
     last = body.split("\n")[-1]
@@ -1312,6 +1362,25 @@ connect(f.Out, u.In)""",
         "Connect to u.In a port that does not wait for c.",
         "f.Out-->u.In",
     ),
+    "an-agent-between-two-of-a-branch-out-of-it": (
+        NUMBERS
+        + """
+with c.then:
+    t = Say(word="t")
+    connect(n.item, t.In)
+    f = Talk()
+    u = Say(word="u")
+connect(u.Out, "Result")
+connect(t.Out, f.In)
+connect(f.Out, u.In)""",
+        "moveNode",
+        {"name": "f", "target_control": "", "target_scope": "root"},
+        "waits_for_itself",
+        "Moved, but now c waits for itself: f.Out goes into a branch of c, and has no value until "
+        "one branch has run. See line {0} of wf.py. So neither branch ever runs. "
+        "Connect to u.In a port that does not wait for c.",
+        "f.Out-->u.In",
+    ),
     "two-nodes-wrapped-and-not-the-one-between": (
         """
 n = loop([30, 4])
@@ -1389,6 +1458,11 @@ def test_an_edit_says_what_it_leaves_broken(tmp_path: Path, row: str) -> None:
     warned = [w for w in (reply.diagnostic or {})["warnings"] if w["code"] == code]
     assert warned == [{"code": code, "message": words.format(line), "line": line}]
     if code == "waits_for_itself":
+        said = words.format(line).partition("but now ")[2]
+        for entries in _said_in_each_drawing(file, said.split()[0]):
+            [entry] = entries
+            assert (entry["severity"], entry["code"]) == ("warning", code)
+            assert (entry["message"], entry["location"]["line"]) == (said, line)
         out = run(_flow(file), out_dir=str(tmp_path / "out"), run_id="two", max_workers=1)
         assert out["Result"] is None
         trace = json.loads((tmp_path / "out" / "two" / "run.wf-queues.json").read_text())
@@ -1543,10 +1617,10 @@ def test_a_result_that_no_branch_gives_to_is_said(tmp_path: Path) -> None:
     with pytest.warns(UserWarning) as caught:
         assert _ran(file, tmp_path) == {}
     assert [(str(w.message), w.lineno) for w in caught] == [(said, line)]
-    [node] = [node for node in _sidecar(file)["nodes"] if node["id"] == "c"]
-    [entry] = node["metadata"]["diagnostics"]
-    assert (entry["severity"], entry["code"], entry["message"]) == ("warning", "no_branch", said)
-    assert entry["location"]["line"] == line and "isErrored" not in node["metadata"]
+    for entries in _said_in_each_drawing(file, "c"):
+        [entry] = entries
+        assert (entry["severity"], entry["code"]) == ("warning", "no_branch")
+        assert (entry["message"], entry["location"]["line"]) == (said, line)
 
 
 # ── The items of a loop ──────────────────────────────────────────────────

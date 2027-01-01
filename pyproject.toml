@@ -136,6 +136,8 @@ ignore_errors = true
 testpaths = ["tests", "engines/diffusers/tests"]
 # Each asks helpers of the other: the tests of a download run on that engine.
 pythonpath = ["tests", "engines/diffusers/tests"]
+# The tests of the files that tests/slow_tests.py names: `-m "not slow"`.
+markers = ["slow: a test of a file that takes over a minute (tests/slow_tests.py)"]
 # About a hundred ports of the suite are declared without a direction, which
 # is deprecated and still has to work until it is refused. Their warnings are
 # left out of every run's summary; tests/test_port_without_direction.py holds

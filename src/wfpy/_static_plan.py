@@ -81,6 +81,7 @@ _NODE_CODES = (
     "two_sources",
     "no_source",
     "no_branch",
+    "waits_for_itself",
     *CONNECTION_CODES,
     "port_not_a_value",
     "port_never_the_same",
@@ -663,7 +664,12 @@ def _document(
         if control:
             graph.push_scope(scope)
             try:
-                record = graph.register_control_node(control)
+                given = _value_written(node)
+                record = graph.register_control_node(
+                    control,
+                    condition=given if control == "if" else None,
+                    iterable=given if control == "loop" else None,
+                )
             finally:
                 graph.pop_scope()
             for branch in ("then", "else") if control == "if" else ("body",):
@@ -949,6 +955,17 @@ def _control_kind(ports: list[dict[str, Any]]) -> str:
         return ""
     names = {port.get("name") for port in ports}
     return "loop" if "iter" in names else "if" if "cond" in names else ""
+
+
+def _value_written(node: dict[str, Any]) -> Any:
+    """The value the call of the `if_` or the `loop` ``node`` writes out
+    (`if_(True)`, `loop([1, 2])`); None for a name or a port, which only a run
+    can say."""
+    given = [*(node.get("args") or []), *(node.get("kwargs") or {}).values()]
+    try:
+        return ast.literal_eval(str(given[0])) if len(given) == 1 else None
+    except (ValueError, TypeError, SyntaxError, MemoryError, RecursionError):
+        return None
 
 
 def _port(

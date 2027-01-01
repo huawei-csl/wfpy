@@ -2010,14 +2010,29 @@ def test_a_firing_fails_once_the_model_has_been_asked_twice_more(
     assert len(replies.asked) == 3
 
 
+@pytest.mark.parametrize("of", ["its environment", "its connector"])
 def test_a_secret_in_a_reply_is_not_shown(
-    tmp_path: Path, replies: Any, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, replies: Any, monkeypatch: pytest.MonkeyPatch, of: str
 ) -> None:
-    monkeypatch.setenv("SOME_API_KEY", "sk-made-up-0123456789")
+    """In the error, nor in the turns that the run's record keeps of it."""
+    transport, options = "http", {}
+    if of == "its environment":
+        monkeypatch.setenv("SOME_API_KEY", "sk-made-up-0123456789")
+    else:
+        transport, options = "acp", {"acp_connector": "house"}
+        (tmp_path / "config" / "wfpy").mkdir(parents=True)
+        (tmp_path / "config" / "wfpy" / "connectors.toml").write_text(
+            '[connectors.house]\ncommand = "house-acp"\n'
+            'env = { PLACE = "sk-made-up-0123456789" }\n'
+        )
+        monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
     replies.texts = ["key sk-made-up-0123456789"]
     with pytest.raises(NodeRuleBroken) as caught:
-        run(_of_an_agent("http", int), {"In": "x"}, out_dir=tmp_path)
+        run(_of_an_agent(transport, int), {"In": "x"}, out_dir=tmp_path / "out", **options)
     assert "sk-made" not in str(caught.value)
+    (record,) = (tmp_path / "out").rglob("run.wf-run.json")
+    (entry,) = json.loads(record.read_text())["error"]["firingsFailedOrStopped"]
+    assert len(entry["turns"]) == 3 and "sk-made" not in record.read_text()
 
 
 #: The ports whose type takes None: a null is a value of theirs.
@@ -2104,6 +2119,101 @@ def test_an_empty_text_for_a_file_port_is_an_empty_file(tmp_path: Path, replies:
     (made,) = run(_of_an_agent("http", wfpy.File, Note=int), {"In": "x"}, out_dir=tmp_path)["Out"]
     assert Path(str(made)).is_file() and Path(str(made)).read_bytes() == b""
     assert len(replies.asked) == 1
+
+
+#: A check that refuses a file with "bad" in it.
+BAD_IN_FILE = "import sys; sys.exit('bad' in open(sys.argv[1]).read())"
+
+
+def test_the_validator_of_a_file_port_reads_the_null_the_repair_gave(
+    tmp_path: Path, replies: Any
+) -> None:
+    """A check sends the first reply's file back, and the repair answers null
+    for the "File | None" port: the null is sent as a token, and the port's
+    own validator reads what is sent, never the file of the first reply."""
+    check = {"cmd": sys.executable, "args": ["-c", BAD_IN_FILE, "{file}"]}
+
+    @agent(prompt="Write it.", transport="http", output_validators=[check])
+    class Writer:
+        class Ports:
+            In = Port[str](direction="in")
+            Out = Port[int](direction="out")
+            Doc = Port[typing.Optional[wfpy.File]](
+                direction="out", ext=".json", validate=["json.parse"]
+            )
+
+    @workflow(inputs={"In": str}, outputs={"Out": object, "Doc": object})
+    def flow() -> None:
+        w = Writer()
+        connect("In", w.In)
+        connect(w.Out, "Out")
+        connect(w.Doc, "Doc")
+
+    replies.texts = [
+        '{"outputs": {"Out": 1, "Doc": "{bad"}}',
+        '{"outputs": {"Out": 2, "Doc": null}}',
+    ]
+    assert run(flow, {"In": "x"}, out_dir=tmp_path) == {"Out": [2], "Doc": [None]}
+    assert len(replies.asked) == 2
+
+
+#: Replies whose ports' examples are numbers or truth values: no placeholder,
+#: so each is a reply of its own, a model's zeros too.
+NO_PLACEHOLDER = {
+    "two int ports, zeros": (int, int, '{"outputs": {"Out": 0, "Note": 0}}', 0),
+    "a float and an int": (float, int, '{"outputs": {"Out": 0.0, "Note": 0}}', 0.0),
+    "two truths": (bool, bool, '{"outputs": {"Out": true, "Note": true}}', True),
+}
+
+
+@pytest.mark.parametrize("row", NO_PLACEHOLDER.values(), ids=list(NO_PLACEHOLDER))
+def test_a_reply_of_numbers_is_never_the_example(
+    tmp_path: Path, replies: Any, row: tuple[Any, Any, str, Any]
+) -> None:
+    out, note, text, gives = row
+    replies.texts = [text]
+    result = run(_of_an_agent("http", out, Note=note), {"In": "x"}, out_dir=tmp_path)
+    assert result == {"Out": [gives]}
+    assert len(replies.asked) == 1
+
+
+@pytest.mark.parametrize(("out", "gives"), [(int, 0), (float, 0.0)], ids=["int", "float"])
+def test_a_mock_of_number_ports_is_never_the_example(tmp_path: Path, out: Any, gives: Any) -> None:
+    """A mock gives 0 to a port of numbers, as the example does."""
+    result = run(_of_an_agent("mock", out, Note=int), {"In": "x"}, out_dir=tmp_path)
+    assert result == {"Out": [gives]}
+
+
+def test_a_reply_that_gives_back_the_example_is_asked_again_and_fails(
+    tmp_path: Path, replies: Any
+) -> None:
+    echo = '{"outputs": {"Out": "<replace with real value>", "Note": 0}}'
+    replies.texts = [echo]
+    with pytest.raises(NodeRuleBroken) as caught:
+        run(_of_an_agent("http", str, Note=int), {"In": "x"}, out_dir=tmp_path)
+    assert caught.value.at == (__file__, RATER)
+    assert str(caught.value) == (
+        "r's reply gives back the example wfpy showed, not values of its own. "
+        f"See line {RATER} of test_node_rules.py. wfpy asked the model again twice. "
+        "Say in the prompt what each output port gets."
+    )
+    assert len(replies.asked) == 3
+    assert "Your reply gave back the example of the request" in replies.asked[1]
+    replies.asked.clear()
+    replies.texts = [echo, '{"outputs": {"Out": "done", "Note": 0}}']
+    result = run(_of_an_agent("http", str, Note=int), {"In": "x"}, out_dir=tmp_path / "again")
+    assert result == {"Out": ["done"]} and len(replies.asked) == 2
+
+
+def test_the_example_of_a_tuple_port_is_known_in_json_s_words(tmp_path: Path, replies: Any) -> None:
+    """The prompt shows a tuple port's example as a JSON list, as a reply
+    gives it back."""
+    replies.texts = [
+        '{"outputs": {"Out": ["replace_with_real_output"], "Note": 0}}',
+        '{"outputs": {"Out": ["done"], "Note": 0}}',
+    ]
+    result = run(_of_an_agent("http", tuple, Note=int), {"In": "x"}, out_dir=tmp_path)
+    assert result == {"Out": [("done",)]} and len(replies.asked) == 2
 
 
 #: The types of one port whose reply, when it does not parse, is taken whole.
@@ -2416,6 +2526,28 @@ AN_AGENT_RUNS_NO: dict[str, tuple[str, str, str]] = {
         "N.ready has a @guard, and an agent asks no guard.{see} An agent fires on every token "
         "it is sent. Take out the @guard, or put it on a @task before the agent.",
     ),
+    # A task takes a static or a class method under wfpy's mark, in either
+    # order, as its action or guard: the run refuses it, and so do the
+    # drawings.
+    "an action over a static method": (
+        _task(
+            ONE_ACTION.replace("    def go(self, x):", "    @staticmethod\n    def go(x):"),
+            decorator=AGENT,
+        ),
+        '@action(consumes={"In": 1}',
+        f"N.go is an @action, and an agent runs no action.{{see}} {REPLY} Take out @action, "
+        f"and {TO_A_TASK}",
+    ),
+    "a guard under a class method": (
+        _task(
+            "    @classmethod\n    @guard(lambda cls: True)\n    def ready(cls):\n        pass\n",
+            IN_OUT,
+            AGENT,
+        ),
+        "@classmethod",
+        "N.ready has a @guard, and an agent asks no guard.{see} An agent fires on every token "
+        "it is sent. Take out the @guard, or put it on a @task before the agent.",
+    ),
     "a method named action": (
         _task("    def action(self, x):\n        return x\n", decorator=AGENT),
         "def action(self, x):",
@@ -2498,21 +2630,6 @@ def test_a_property_named_action_is_no_action(tmp_path: Path) -> None:
     body = _task("    @property\n    def action(self):\n        return 1\n", decorator=AGENT)
     path = _file(tmp_path, body)
     assert _ran(path)["Out"] == ["mock:Out"]
-    for graph, notes in _drawings(path):
-        assert _said(graph, notes) == []
-
-
-def test_an_action_over_a_static_method_is_refused_where_the_class_is_made(
-    tmp_path: Path,
-) -> None:
-    """A task takes it as an action, so an agent is refused for it. The
-    drawings, which do not read what two decorators make, say nothing."""
-    member = ONE_ACTION.replace("    def go(self, x):", "    @staticmethod\n    def go(x):")
-    path = _file(tmp_path, _task(member, decorator=AGENT))
-    refusal = _refused(path)
-    words = f"N.go is an @action, and an agent runs no action.{{see}} {REPLY} Take out @action, "
-    at = _line_of(path, '@action(consumes={"In": 1}')
-    assert refusal.said == _words(words + f"and {TO_A_TASK}", at)
     for graph, notes in _drawings(path):
         assert _said(graph, notes) == []
 

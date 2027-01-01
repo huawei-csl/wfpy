@@ -13,6 +13,15 @@ are not Codex's alone: the stuck detector's "continue" message cost OpenCode
 and Claude Code a turn as well.
 
 ### Added
+- **A diagram says more of an `if_` and a `loop`, and no longer `c: None`.** The
+  graph of `wfpy plan --format graph` has `condition` and `iterable` only where the
+  call writes a value. It says, as the editor's graph did, an `if_` or a `loop` that
+  nothing feeds and a `c.result` that no branch gives to. Both now also say an `if_`
+  that waits for itself (`waits_for_itself`), past an agent too, which only an edit
+  said. `c.out` used as a value (`c.out >> z.In`) is answered with what to write in
+  its place, not with a `connect()` that is refused as well. A run that an earlier
+  wfpy made of a workflow with an `if_` or a `loop` can be run again from its start
+  (`--at-step=0`).
 - Engines outside wfpy: what runs a `local` agent's model can be a folder of
   two files, `engine.toml` (what it makes, takes and needs, which wfpy reads)
   and `engine.py` (`load` and `generate`, which only the model's own process
@@ -1205,6 +1214,20 @@ and Claude Code a turn as well.
     its limits.
 
 ### Changed
+- **A run's trace and its live file cost less.** Both were made anew from the
+  whole graph at every firing. For a chain of 100 nodes and 100 values, a run took
+  65 s and 890 MB of memory, and takes 30 s and 62 MB.
+  - `run.wf-queues.json` says what it said: every queue at every step. The run now
+    keeps of a step only the queues that changed, and makes the file from that as
+    it writes it, a step a line. The file is about a third smaller, since a step is
+    no longer indented. Its size still grows with the number of queues times the
+    number of steps.
+  - `run.wf-viewer.live.json` is written by a thread of its own, where something
+    changed, four times a second at most, and once more as the run ends. No node
+    waits for it, which on a slow disk was most of a run's time. A firing that
+    begins and ends between two writes is not in its `active`: a reader that looks
+    every 400 ms seldom saw one before either. The values it sent are on their
+    edges at the next write.
 - **`if_` and `loop` are nodes as any other, and what one lets through is one
   rule.** Before, each ran the nodes in it until nothing fired, so a branch took
   whatever had come by then: of the numbers 30 and 4 sent to an `if_` by one list,
@@ -1905,6 +1928,33 @@ and Claude Code a turn as well.
   workflow's body it is Python's own `TypeError`.
 
 ### Fixed
+- **The warning of an edit that leaves an `@agent` class refused says its
+  sentence alone.** It ended with the name of a Python class, which is now
+  its `exception` field. The drawings also refuse an agent's `@action` or
+  `@guard` that is a `@staticmethod` or a `@classmethod` too, as a run does.
+- **The drawing of a workflow that a run refuses gives its parameters their
+  defaults** (`wfpy plan --format graph --best-effort`). It said that the name
+  of a parameter was not defined, which no run says. It also marks a wrong
+  `connect()` below a line with a port used as a value, where it left it out.
+- **A stateful agent no longer reads its own failed attempt after a resume.**
+  A firing that failed, or that the first Ctrl-C stopped, gives its turns
+  back with its token, so the checkpoint, the run's record and
+  `--resume-chat-from` have the history before it. An agent whose session was
+  open before that firing (`opencode-cli`, and `acp` with a connector that can
+  load a session) keeps the turns on the session's own side, and still reads
+  them. What the agent said in such a firing is in the run's record: the
+  firing's entry of `error.firingsFailedOrStopped` has its messages as `turns`,
+  the secrets of its environment masked. No resume reads them.
+- The error of an agent's reply that its port refuses shows no value that the
+  `env` of its connector gives it, as it showed none of its environment's.
+- A `null` that the repair of an agent's reply gives a `File | None` port is
+  sent, where the port's validators failed the firing for the file of the
+  reply before it.
+- An agent of several ports of numbers or truth values whose reply was `0`,
+  `0.0` or `true` for each was refused as a copy of wfpy's example, and a mock
+  of two number ports at every firing. A reply is the example only where a
+  port holds one of its placeholders, and the error says so, at the agent's
+  class.
 - **The sidecar draws the connections a helper function writes.** For
   `def wire(x, y): connect(x.Out, y.In)`, called `wire(a, b)` and
   `wire(c, d)`, the graph had one edge between `x` and `y`, on no node. A

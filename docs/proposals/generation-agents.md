@@ -4575,7 +4575,10 @@ token's value.
     take it before as far as the check can say: the edit is written, and
     the reply carries the refusal as a warning (`agent_refused`), in words
     that say what the class was: refused, not read by the check, in a file
-    this Python did not read, with no `@agent` of wfpy's, or new.
+    this Python did not read, with no `@agent` of wfpy's, or new. No
+    message of the two says the name of a Python class, which the
+    warning's `exception` has; a rule of a node (`NodeRuleBroken`) names its
+    class and its line itself, and its sentence is the whole message.
   - The source does not say what the decorator would be given: an argument
     written as a call or as a name the check does not follow, a base the
     check cannot make (one with a method, one bound more than once or

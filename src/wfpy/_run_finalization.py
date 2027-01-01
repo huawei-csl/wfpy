@@ -26,6 +26,7 @@ from wfpy._run_artifacts import (
     _ViewerOverlayBase,
     _ViewerOverlayWriter,
     _write_text_atomic,
+    leftover_queues,
 )
 
 logger = logging.getLogger("wfpy")
@@ -94,7 +95,6 @@ def _setup_run_writers(
     )
     live_overlay_path = base_out_dir / "run.wf-viewer.live.json"
     overlay_writer = _ViewerOverlayWriter(plan, overlay_base, live_overlay_path)
-    plan.overlay_writer = overlay_writer
     overlay_writer.mark_running()
 
     has_agents = _plan_has_agents(plan)
@@ -333,11 +333,27 @@ def ledger_entry(
         "hasExternal": has_external,
     }
     if error is not None:
-        log_entry["error"] = error
+        log_entry["error"] = without_turns(error)
     if resumed_from is not None:
         log_entry["resumedFrom"] = resumed_from
     log_entry.update(extra or {})
     return log_entry
+
+
+def without_turns(error: dict[str, Any]) -> dict[str, Any]:
+    """*error*, a run's, without the ``turns`` of its firings (what an agent
+    said in one that did not happen, `_stop_runtime.Firing.turns`): a person
+    reads them in the run's record, and no other file has them, since they
+    may be long and nothing goes on from them."""
+    return {
+        name: [
+            {k: v for k, v in each.items() if k != "turns"} if isinstance(each, dict) else each
+            for each in value
+        ]
+        if name.startswith("firings") and isinstance(value, list)
+        else value
+        for name, value in error.items()
+    }
 
 
 def _token_count(value: Any) -> int:
@@ -390,16 +406,18 @@ def _write_queue_trace(
     and no other file does.
     """
     if plan.queue_trace:
-        trace_json = plan.queue_trace.build(finished_at.isoformat(), plan)
+        # What waits, then the steps, both as they are now: a firing may end
+        # while they are written (a stop at once).
+        leftovers = leftover_queues(plan)
+        steps = list(plan.queue_trace.steps)
         qt_path = run_out_dir / "run.wf-queues.json"
-        steps = list(trace_json.get("steps") or [])
         from wfpy._journal_runtime import note_trace
 
         # What a resume reads of its steps kept beside the file it placed, so
         # that a stop at once reads them without parsing the trace's values.
         _write_text_atomic(
             qt_path,
-            _runtime_json_dumps(trace_json),
+            plan.queue_trace.text(steps, finished_at.isoformat(), leftovers),
             on_replaced=lambda st: note_trace(qt_path, st, steps),
         )
         if verbose:

@@ -603,6 +603,11 @@ def _run_lsp_validation(
     return errors
 
 
+def _start_of(text: str, most: int) -> str:
+    """The first *most* characters of *text*, saying where the rest was cut."""
+    return text if len(text) <= most else f"{text[:most]}... (truncated)"
+
+
 def _build_validation_repair_prompt(
     response_text: str,
     val_errors: list[dict[str, Any]],
@@ -628,7 +633,7 @@ def _build_validation_repair_prompt(
 
     error_summary = "\n".join(
         f"- Port '{e['port']}': command `{e['cmd']}` failed (exit {e['returncode']}):\n"
-        f"  {e['stderr'][:800]}"
+        f"  {_start_of(e['stderr'], 800)}"
         for e in val_errors
     )
     preview = response_text[:2000]
@@ -692,7 +697,7 @@ def _build_lsp_repair_prompt(
         for err in non_lsp_errors:
             sections.append(
                 f"- Port '{err.get('port', '?')}': `{err.get('cmd', '?')}` failed "
-                f"(exit {err.get('returncode', -1)}): {str(err.get('stderr', ''))[:800]}"
+                f"(exit {err.get('returncode', -1)}): {_start_of(str(err.get('stderr', '')), 800)}"
             )
 
     for err in val_errors:
@@ -703,7 +708,7 @@ def _build_lsp_repair_prompt(
         if not diags:
             sections.append(
                 f"\n### Port '{port}' — `{cmd}` failed (exit {err.get('returncode', -1)})\n"
-                f"```\n{err.get('stderr', '')[:800]}\n```"
+                f"```\n{_start_of(err.get('stderr', ''), 800)}\n```"
             )
             continue
 

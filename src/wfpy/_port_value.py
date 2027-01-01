@@ -103,49 +103,81 @@ def side_told(ports: Iterable[_connection_rules.PortOf], attr: str) -> str | Non
     return None if gives == takes else "out" if gives else "in"
 
 
-def control_side(attr: str) -> str:
-    """`side_told` of a port of an `if_` or a `loop`."""
+#: What `control_side` is, with the kind after it, for the ``out`` that an `if_`
+#: and a `loop` had before 1.5.0: no side of a connection.
+_GONE = "gone:"
+
+
+def control_side(attr: str, kind: str) -> str:
+    """`side_told` of a port of an `if_` or a `loop` (``kind``: ``if``, ``loop``)."""
     from wfpy._connection_rules import CONTROL_PORTS
 
     sides = {name: side for ports in CONTROL_PORTS.values() for name, side, _type in ports}
-    return sides.get(attr, "out")
+    return sides.get(attr, _GONE + kind)
+
+
+def _gone_message(ports: Iterable[tuple[str, str | None]], at: dict[str, Any] | None) -> str | None:
+    """What is said of the first of ``ports``, each a name and a side, that is
+    there no more, as of a connection with it (`_connection_rules`): a cure
+    that names it is refused again. None where none is."""
+    from wfpy._connection_rules import no_out_refusal
+
+    for name, side in ports:
+        if side is not None and side.startswith(_GONE):
+            line, file = (at or {}).get("line"), (at or {}).get("file")
+            kind, construct = side.removeprefix(_GONE), name.rpartition(".")[0]
+            return no_out_refusal(kind, construct, line=line, file=file)
+    return None
 
 
 def _side(port: object) -> str | None:
+    """The side of ``port`` in the workflow's body that is running."""
+    from wfpy import _graph_context
     from wfpy.graph import _ports_of, node_definition
 
     if not isinstance(port, NoValue):
         return None
     owner = getattr(port, "actor_instance", None)
     if owner is None:
-        return control_side(cast(Any, port).port_name)
+        made = _graph_context._current_graph.control_nodes  # type: ignore[union-attr]
+        record = made.get(cast(Any, port).control_node_id)
+        return control_side(cast(Any, port).port_name, record.kind if record else "if")
     descriptor = cast(Any, port).port_descriptor
     attr = descriptor.attr_name or descriptor.name
     return side_told(_ports_of(node_definition(owner)), attr)
 
 
-def _text_beside(frame: Any, sign: str, port_first: bool, held: str) -> str:
+def _text_beside(frame: Any, body: Any, sign: str, port_first: bool, held: str) -> str:
     """The workflow's own port beside a port in the ``>>`` at ``frame``'s line:
-    as the line writes it (``dest``), else the name it holds."""
+    the name of the workflow's body (``body``, its code) that the line writes
+    for it (``dest``), a text it makes up, else the port's own name. A name of
+    a helper, or one that may be of another ``>>`` of the line, is not said."""
     from wfpy._source_text import parsed
 
     found, line = parsed(frame.f_code.co_filename), frame.f_lineno
+    values = {**frame.f_globals, **frame.f_locals} if frame.f_code is body else {}
     written = set()
     for node in ast.walk(found[1]) if found is not None else ():
-        if isinstance(node, ast.BinOp) and _shift_sign(node.op) == sign:
+        if isinstance(node, ast.BinOp):
             sides = (node.left, node.right) if port_first else (node.right, node.left)
-            # Of a chain the first alone has a port there.
-            if node.lineno <= line <= (node.end_lineno or 0) and not isinstance(
-                sides[0], ast.BinOp
-            ):
-                beside = sides[1]
-                if isinstance(beside, ast.Name):
-                    values = {**frame.f_globals, **frame.f_locals}
-                    if values.get(beside.id) is not held:
-                        continue  # of another `>>` of the line
-                written.add(_own_port(beside))
+        elif isinstance(node, ast.AugAssign):
+            sides = (node.target, node.value) if port_first else (node.value, node.target)
+        else:
+            continue
+        # Of a chain the first alone has a port there.
+        if (
+            _shift_sign(node.op) == sign
+            and node.lineno <= line <= (node.end_lineno or 0)
+            and not isinstance(sides[0], ast.BinOp)
+            and (isinstance(sides[1], ast.JoinedStr) or _is_held(sides[1], values, held))
+        ):
+            written.add(_own_port(sides[1]))
     said = written.pop() if len(written) == 1 else ""
     return said if 0 < len(said) <= 60 else f'"{held}"'
+
+
+def _is_held(expr: ast.expr, values: dict[str, Any], held: str) -> bool:
+    return isinstance(expr, ast.Name) and values.get(expr.id) is held
 
 
 def _own_port(expr: ast.expr) -> str:
@@ -276,13 +308,17 @@ def _refuse(port: Any, use: str, other: object = None, port_first: bool = True) 
     place = {"file": frame.f_code.co_filename, "line": frame.f_lineno}
     owner = getattr(port, "actor_instance", None)
     name = _port_name(port, frame, graph.builder_code)
-    if use in _CURES:
-        said = port_value_message(name, use, place)
-    else:
-        beside = _text_beside(frame, use, port_first, other) if isinstance(other, str) else None
-        if isinstance(other, NoValue):
-            beside = _port_name(other, frame, graph.builder_code)
-        said = _shift_message(name, use, beside, port_first, (_side(port), _side(other)), place)
+    beside = None
+    if isinstance(other, str):
+        beside = _text_beside(frame, graph.builder_code, use, port_first, other)
+    if isinstance(other, NoValue):
+        beside = _port_name(other, frame, graph.builder_code)
+    sides = _side(port), _side(other)
+    said = _gone_message(((name, sides[0]), (beside or "", sides[1])), place) or (
+        port_value_message(name, use, place)
+        if use in _CURES
+        else _shift_message(name, use, beside, port_first, sides, place)
+    )
     refused = PortIsNoValue(
         said,
         owner if owner is not None else port.control_node_id,
@@ -304,7 +340,7 @@ class NoValue:
 
     def __eq__(self, other: object) -> bool:
         by = " with None" if other is None else " with a port" if isinstance(other, NoValue) else ""
-        _refuse(self, f"compared{by}")
+        _refuse(self, f"compared{by}", other if isinstance(other, NoValue) else None)
         if other.__class__ is not self.__class__ or not isinstance(other, NoValue):
             return NotImplemented
         return self._identity() == other._identity()
@@ -622,10 +658,13 @@ def _words_of(
     """What a run says of ``ask``, the port ``port``: what it is compared with,
     or beside in a ``>>``, says what to write."""
     name, use = ".".join(port[:2]), ask.use
-    if ask.other is None:
-        return port_value_message(name, use, at)
     held = _names_of(function).held(ask.other)
     other = port_read(held, function, port_of)
+    ends = [port] if other is None else [port, other]
+    if (said := _gone_message(((".".join(end[:2]), end[2]) for end in ends), at)) is not None:
+        return said
+    if ask.other is None:
+        return port_value_message(name, use, at)
     value = held.value if isinstance(held, ast.Constant) else ...
     if use in _CURES:
         by = " with None" if value is None else " with a port" if other is not None else ""
