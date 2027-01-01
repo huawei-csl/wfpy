@@ -626,7 +626,8 @@ def test_a_broken_default_engine_refuses_its_own_models_alone(
         assert fault.fix == "Update wfpy:" and fault.command.endswith("pip install -U wfpy")
     else:
         assert fault.fix.endswith("\nTo install wfpy-diffusers again:")
-        assert fault.command.endswith("pip install --force-reinstall --no-deps wfpy-diffusers")
+        # The version that is here, as its metadata say.
+        assert fault.command.endswith("pip install --force-reinstall --no-deps wfpy-diffusers==1")
     assert (tables["paint"].dtype, tables["paint"].offload) == ("float16", "model")
     assert Path(made("plain")["Out"][0]).is_file()
     before = list((tmp_path / "runs").iterdir())

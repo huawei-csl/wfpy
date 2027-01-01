@@ -40,14 +40,16 @@ def test_the_package_says_the_version_that_is_installed():
 
 
 def test_the_diffusers_engine_is_released_with_wfpy():
-    """One tag releases both, and an extra of wfpy brings no older engine than
-    its own: wfpy and an engine of one release were tested together."""
+    """One tag releases both, and an extra of wfpy brings its own engine and no
+    other: wfpy and an engine of one release were tested together. What holds
+    the two together as a model is loaded is the engine's ``contract``."""
     engine = _project(engine_package.PROJECT)
     assert engine["version"] == _project_version()
     assert engine["requires-python"] == _project()["requires-python"]
     for extra in ("diffusers", "local"):
         asked = _project()["optional-dependencies"][extra][0]
-        assert asked == f"{engine['name']}>={_project_version()},<2"
+        assert asked == f"{engine['name']}=={_project_version()}"
+    assert engine["dependencies"] == []
 
 
 def test_the_readme_installs_the_version_of_pyproject():

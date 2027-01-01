@@ -15,17 +15,20 @@ python -m pip install 'wfpy[local]'
 That brings this package and its libraries, but PyTorch: take the build for your card from
 <https://pytorch.org>.
 
-To run them on another Python, which has the libraries, install this package beside wfpy, and
-name that Python in `.wfpy/connectors.toml`:
+To run them on another Python, which has the libraries, install this package alone beside wfpy,
+and name that Python in `.wfpy/connectors.toml`:
 
 ```bash
-python -m pip install wfpy-diffusers
+python -m pip install 'wfpy[diffusers]'
 ```
 
 ```toml
 [hosts.default]
 python = "/path/to/another/python"
 ```
+
+Each of the two brings this package at wfpy's own version, and `python -m pip install -U` with the
+same name upgrades both.
 
 ## Use
 

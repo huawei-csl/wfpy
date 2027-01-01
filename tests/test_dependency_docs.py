@@ -39,7 +39,7 @@ def test_the_engine_s_command_brings_what_the_local_extra_does() -> None:
         f"{one['pip']}; python_version >= '{one['python'][2:]}'" for one in packages if "pip" in one
     ]
     [engine] = extras["diffusers"]
-    assert engine.startswith("wfpy-diffusers>=") and ";" not in engine
+    assert engine.startswith("wfpy-diffusers==") and ";" not in engine
     oldest = ">=%d.%d" % _engines.LIBRARIES_FROM
     assert {one["python"] for one in packages if "pip" in one} == {oldest}
 

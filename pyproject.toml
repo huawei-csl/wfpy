@@ -47,8 +47,9 @@ agent = ["httpx>=0.27,<1", "mcp>=1.9", "agent-client-protocol>=1.0,<2"]
 # wfpy has no engine of a model but `fake`. `diffusers` brings the one of the
 # diffusers models, a package of this repository (`engines/diffusers`) that is
 # released with wfpy and asks for nothing: for models that run on another
-# Python, which has the libraries.
-diffusers = ["wfpy-diffusers>=1.4.1,<2"]
+# Python, which has the libraries. Both extras ask for it at this version of
+# wfpy and no other (tests/test_version.py): the two are tested together.
+diffusers = ["wfpy-diffusers==1.4.1"]
 # `local` is that engine for a model host on wfpy's own interpreter, with its
 # libraries (docs/proposals/generation-agents.md, Installing). PyTorch is not
 # in it: its build depends on the GPU, and comes from pytorch.org's index. The
@@ -57,7 +58,7 @@ diffusers = ["wfpy-diffusers>=1.4.1,<2"]
 # diffusers, follows them), so on 3.10 the extra brings the engine alone, and a
 # host names an interpreter of 3.11 or newer in `[hosts.<name>] python`.
 local = [
-    "wfpy-diffusers>=1.4.1,<2",
+    "wfpy-diffusers==1.4.1",
     "diffusers>=0.43; python_version >= '3.11'",
     "transformers>=5.27; python_version >= '3.11'",
     "accelerate>=1.16; python_version >= '3.11'",

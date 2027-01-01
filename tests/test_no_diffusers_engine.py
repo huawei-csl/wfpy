@@ -38,11 +38,13 @@ from wfpy.runner import _build_workflow_graph, build_plan, execute_plan
 
 SRC = Path(_engines.__file__).parent
 INSTALL = shlex.join([sys.executable, "-m", "pip", "install"])
-#: The line for a model on wfpy's own Python, and for one on another.
+#: The line for a model on wfpy's own Python, and for one on another: an extra
+#: of wfpy's brings the engine of its own version, and the package's name alone
+#: brings the newest.
 LOCAL = f"{INSTALL} 'wfpy[local]'"
-ALONE = f"{INSTALL} wfpy-diffusers"
+ALONE = f"{INSTALL} 'wfpy[diffusers]'"
 #: pip does nothing for a package that is installed, as its metadata say.
-AGAIN = f"{INSTALL} --force-reinstall --no-deps wfpy-diffusers"
+AGAIN = f"{INSTALL} --force-reinstall --no-deps wfpy-diffusers=={engine_package.VERSION}"
 
 FLOW = """
 from wfpy import File, Port, agent, connect, workflow
@@ -397,9 +399,10 @@ def test_a_package_that_lost_its_files_is_to_be_installed_again(
     for said in (err, fault, feature["fault"]):
         assert "not installed" not in said and said.lower().count("again") == 1, said
         assert f" again:\n  {AGAIN}" in said and "author" not in said, said
-    if left == "nothing":
-        status, _, err = _wfpy(monkeypatch, capsys, "engines", "check", "diffusers")
-        assert status == 1 and f" again:\n  {AGAIN}" in err, err
+    status, out, err = _wfpy(monkeypatch, capsys, "engines", "check", "diffusers")
+    said = re.sub(r"\n +", "\n  ", out + err)
+    assert status == 1 and said.count(f" again:\n  {AGAIN}") == (2 if left[0] == "a" else 1), said
+    assert "engines new" not in said and "author" not in said
     version = engine_package.VERSION
     _, out, _ = _wfpy(monkeypatch, capsys, "engines", "list")
     assert f"installed: wfpy-diffusers {version}" in out
@@ -512,7 +515,7 @@ def test_the_line_knows_wfpys_own_python_by_any_of_its_names(
                        str(tmp_path / "nothing"))
     }  # fmt: skip
     assert [str(command).rsplit(" ", 1)[1] for command in said.values()] == [
-        "'wfpy[local]'", "'wfpy[local]'", "wfpy-diffusers", "wfpy-diffusers",
+        "'wfpy[local]'", "'wfpy[local]'", "'wfpy[diffusers]'", "'wfpy[diffusers]'",
     ]  # fmt: skip
     # The line for both has the libraries, whichever of the two comes first.
     vega, far = (_engines.not_installed(name, python=python) for name, python in (
@@ -526,7 +529,7 @@ def test_the_line_knows_wfpys_own_python_by_any_of_its_names(
     # The variable that moves the hosts of no table counts as their Python.
     monkeypatch.setenv("WFPY_MODEL_PYTHON", str(tmp_path / "other" / "bin" / "python"))
     fault = connectors.load_models(project)["vega"].engine_fault
-    assert fault is not None and str(fault).endswith("wfpy-diffusers")
+    assert fault is not None and str(fault).endswith("'wfpy[diffusers]'")
 
 
 def test_the_name_of_the_package_is_written_once_in_wfpys_code() -> None:

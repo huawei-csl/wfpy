@@ -3297,8 +3297,8 @@ released with wfpy (docs/proposals/engines.md):
 
 | Install | Package | Version | Used for |
 | --- | --- | --- | --- |
-| `wfpy[diffusers]` | `wfpy-diffusers` | `>=1.4.1,<2` | the engine alone, for a host on another interpreter |
-| `wfpy[local]` | `wfpy-diffusers` | `>=1.4.1,<2` | the engine, for a host on wfpy's own interpreter |
+| `wfpy[diffusers]` | `wfpy-diffusers` | wfpy's own version, `==` | the engine alone, for a host on another interpreter |
+| `wfpy[local]` | `wfpy-diffusers` | wfpy's own version, `==` | the engine, for a host on wfpy's own interpreter |
 | `wfpy[local]` | `diffusers` | `>=0.43`, on Python 3.11 and newer | the models' pipelines |
 | `wfpy[local]` | `transformers` | `>=5.27`, on Python 3.11 and newer | the models' text encoders |
 | `wfpy[local]` | `accelerate` | `>=1.16`, on Python 3.11 and newer | loading the weights |
@@ -3310,7 +3310,8 @@ released with wfpy (docs/proposals/engines.md):
 | `wfpy[video]` | `imageio-ffmpeg` | `>=0.8.2`, on Python 3.11 and newer | the ffmpeg that `imageio` runs |
 
 - **The bounds are the versions the build is tested with.** A lower bound is
-  lowered only after a test run at that version.
+  lowered only after a test run at that version. The engine's is wfpy's own
+  version and no other, so `pip install -U "wfpy[local]"` upgrades both.
 - **Each library carries the marker `python_version >= '3.11'`.** This
   means `pip install "wfpy[local]"` succeeds on Python 3.10 and installs
   the engine alone; the host then says what is missing (above).

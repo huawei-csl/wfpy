@@ -245,7 +245,7 @@ def check(
             yield one
     else:
         right = False
-        yield failed("code", f"There is no file {CODE_FILE} in {aim.folder}.")
+        yield _no_file("code", CODE_FILE, aim, "")
     if not real:
         yield unchecked(
             "real",
@@ -260,16 +260,21 @@ def check(
     yield from Trial(engine, table, spec, dict(given or {}), tell, workspace).checks()
 
 
+def _no_file(check: str, file: str, aim: Target, write: str) -> Check:
+    """One of the two files that is not there: to be written by who makes the
+    engine, and in an installed one by nobody here."""
+    if aim.source == "installed":
+        write = _engines.lost_by_its_package(aim.name)
+    return failed(check, f"There is no file {file} in {aim.folder}. {write}".rstrip())
+
+
 def _data_checks(aim: Target) -> Iterator[Check]:
     path = aim.folder / DATA_FILE
     try:
         text = path.read_bytes()
     except OSError:
-        yield failed(
-            "data",
-            f"There is no file {DATA_FILE} in {aim.folder}. Write one: "
-            "wfpy engines new makes a first one to change.",
-        )
+        write = "Write one: wfpy engines new makes a first one to change."
+        yield _no_file("data", DATA_FILE, aim, write)
         return
     found = _engines.faults(text, aim.name)
     for fault in found:

@@ -7,7 +7,7 @@ Python to install them on. CI runs it on the oldest and the newest.
     python -m build --outdir dist
     python -m build --outdir dist engines/diffusers
 
-- The two are of one version, and wfpy asks for no older engine.
+- The two are of one version, and wfpy asks for the engine of that one alone.
 - Plain wfpy has no engine of a model: no file of one, and no import of
   diffusers, torch or huggingface_hub in any of its files. One is let pass: the
   host file imports torch for an engine that says it uses it.
@@ -117,7 +117,7 @@ def the_wheels(dist: Path) -> tuple[str, dict[str, Path]]:
     version = str(said["Version"])
     assert engine["Version"] == version, f"wfpy is {version}, its engine {engine['Version']}"
     asks = [r for r in said.get_all("Requires-Dist") or [] if r.startswith("wfpy-diffusers")]
-    assert len(asks) == 2 and all(f">={version}" in one for one in asks), asks
+    assert len(asks) == 2 and all(f"=={version};" in one for one in asks), asks
     return version, built
 
 
@@ -187,7 +187,7 @@ def main(dist: Path, pip: list[str]) -> None:
             own = "{}.{}".format(*sys.version_info)
             first = f"First, a newer Python for its models: 3.11 or more, and wfpy's own is {own}. "
             first += "Name it in [hosts.default] python ="
-            package = "wfpy-diffusers"
+            package = "'wfpy[diffusers]'"
         assert said == (
             "Error: the model 'vega' needs the engine 'diffusers', which is not installed.\n"
             f"  {first}\n  Then, to install the engine:\n"

@@ -34,7 +34,9 @@ and Claude Code a turn as well.
   diffusers models is a package of its own, `wfpy-diffusers`, released with wfpy
   (`engines/diffusers`). `pip install "wfpy[local]"` brings it with its libraries,
   to run the models on wfpy's own Python; `pip install "wfpy[diffusers]"` brings it
-  alone, for models that run on another. Where it is not installed, a model that
+  alone, for models that run on another. Each brings the engine of wfpy's own
+  version and no other: `pip install -U "wfpy[local]"` upgrades both, and `pip
+  install -U wfpy` leaves the engine as it was. Where it is not installed, a model that
   needs it says so with the command that installs it, as you can run it, before a
   run starts, and in `wfpy models needed`, `list`, `pull`, `search` and `inspect`.
   What has to come first is said first: PyTorch, or a Python of 3.11 or newer

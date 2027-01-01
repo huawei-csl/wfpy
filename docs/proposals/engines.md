@@ -1109,8 +1109,9 @@ them require PyTorch, and `pip` would bring PyPI's build, which may not be the
 one for the card. So where that Python has no PyTorch, the line says it first,
 and there is no `command` for an editor to offer. With PyTorch there, the line is
 `To install it:` and the one command. Where the host is another Python, it names
-the package alone, `wfpy-diffusers`: that Python has the libraries, or is told of
-them at the first load.
+`wfpy[diffusers]`, which brings the engine alone: that Python has the libraries,
+or is told of them at the first load. Both extras bring the engine of wfpy's own
+version, where the package's name alone would bring the newest.
 
 The libraries need Python 3.11 or newer. Where the host runs on wfpy's own Python
 and that is 3.10, the extra would bring none of them, so the model needs another
@@ -1120,7 +1121,7 @@ Python, and there is no `command` either:
 Error: the model 'vega' needs the engine 'diffusers', which is not installed.
   First, a newer Python for its models: 3.11 or more, and wfpy's own is 3.10. Name it in [hosts.default] python =
   Then, to install the engine:
-  /home/me/flow/.venv/bin/python -m pip install wfpy-diffusers
+  /home/me/flow/.venv/bin/python -m pip install 'wfpy[diffusers]'
 ```
 
 A run names every model that needs the engine once: `the models
@@ -1145,7 +1146,14 @@ What installs what:
 | `wfpy[local]` | `wfpy-diffusers`, on every Python wfpy supports, and the libraries it brings today, on 3.11 and newer |
 | `wfpy[video]` | the writer of `.mp4`, as today |
 
-A project such as wfpy-generate lists `wfpy-diffusers` among its own
+Both ask for `wfpy-diffusers` at wfpy's own version and no other
+(`wfpy-diffusers==1.4.1` in wfpy 1.4.1), since the two are released and tested
+together: `pip install -U "wfpy[local]"` upgrades both, and `pip install -U wfpy`
+leaves the engine as it was. The two versions are not compared as a model is
+loaded: what is installed from a checkout can say an old one of itself. What is
+held there is the engine's `contract`.
+
+A project such as wfpy-generate lists `wfpy[diffusers]` among its own
 requirements. The driver's code is read by the host's Python and never imported
 by wfpy's, so it is the same package on 3.10. Should this ever be decided
 otherwise, one requirement in `pyproject.toml` is the whole change.
