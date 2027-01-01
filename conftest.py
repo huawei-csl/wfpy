@@ -9,6 +9,7 @@ from __future__ import annotations
 import os
 import shutil
 import tempfile
+from collections import Counter
 from concurrent.futures import Future
 from pathlib import Path
 from typing import Any, Iterator
@@ -16,6 +17,7 @@ from typing import Any, Iterator
 import pytest
 
 import engine_package
+import slow_tests
 from wfpy.core import AgentSpec, TaskMeta
 from wfpy.runner import FifoPlan, RuntimeActor
 from wfpy.types import PortDescriptor
@@ -27,6 +29,47 @@ def pytest_configure(config: pytest.Config) -> None:
     folder = tempfile.mkdtemp(prefix="wfpy-tests-")
     config.add_cleanup(lambda: shutil.rmtree(folder, ignore_errors=True))
     engine_package.put_on_the_path(Path(folder))
+
+
+def pytest_addoption(parser: pytest.Parser) -> None:
+    parser.addoption(
+        "--part",
+        default="1/1",
+        metavar="N/ALL",
+        help="of the tests asked for, every ALL-th from the Nth: the slow tests in ALL jobs",
+    )
+
+
+def pytest_collectstart(collector: pytest.Collector) -> None:
+    """The tests of a file that `slow_tests.SLOW` names are ``slow``."""
+    if isinstance(collector, pytest.Module) and collector.path in slow_tests.FILES:
+        collector.add_marker("slow")
+
+
+@pytest.hookimpl(trylast=True)  # after ``-m`` and ``-k`` have left theirs out
+def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
+    part, parts = map(int, config.getoption("part").split("/"))
+    if not 1 <= part <= parts:
+        raise pytest.UsageError(f"--part {part}/{parts}: there is no such part")
+    if parts > 1:
+        of_others = [item for at, item in enumerate(items) if at % parts != part - 1]
+        config.hook.pytest_deselected(items=of_others)
+        items[:] = items[part - 1 :: parts]
+
+
+def pytest_terminal_summary(terminalreporter: Any, config: pytest.Config) -> None:
+    """With ``--durations N``, the N files that took longest as well: of a
+    quick job that is over its time, the new one goes into `slow_tests.SLOW`."""
+    if not (most := config.getoption("durations")):
+        return
+    took: Counter[str] = Counter()
+    for reports in terminalreporter.stats.values():
+        for report in reports:
+            if isinstance(report, pytest.TestReport):
+                took[report.nodeid.split("::")[0]] += report.duration
+    terminalreporter.section(f"slowest {most} files")
+    for file, seconds in took.most_common(most):
+        terminalreporter.write_line(f"{seconds:7.1f}s {file}")
 
 
 # ── PortDescriptor factory ──────────────────────────────────────────────

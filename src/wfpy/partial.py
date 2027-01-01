@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ast
+import inspect
 from dataclasses import dataclass
 from pathlib import Path
 from types import ModuleType
@@ -181,6 +182,7 @@ def _build_from_real_module(
     # Shared namespace seeded from the module globals, used as both globals and
     # locals so statements can reference names bound by earlier statements.
     ns: dict[str, Any] = dict(getattr(module, "__dict__", {}))
+    ns.update(_defaults_of(module, target_fn.name))
 
     # Mark that we're inside a workflow builder body so that sub-workflow calls
     # (e.g. ``turnus_trace_project()``) compose as actor proxies (with real
@@ -207,9 +209,10 @@ def _build_from_real_module(
                 endpoints = _connect_endpoints(stmt, ns)
                 before = len(errors)
                 asked = len(graph.values_asked)
+                had = dict(ns)
                 _exec_stmt(stmt, ns, file_path, errors, graph)
                 stopped = len(graph.values_asked) > asked
-                _drop_what_follows(stmt, ns, errors, before, unsound, stopped)
+                _drop_what_follows(stmt, had, ns, errors, before, unsound, stopped)
                 if endpoints is not None and len(errors) > before:
                     failed_connects.append({
                         "from": endpoints[0],
@@ -254,6 +257,16 @@ def _build_from_real_module(
     )
 
     return graph, failed_connects
+
+
+def _defaults_of(module: Any, name: str) -> dict[str, Any]:
+    """What a run gives the parameters of the workflow function ``name``."""
+    definition = getattr(getattr(module, name, None), "_wfpy_workflow", None)
+    builder = getattr(definition, "builder_fn", None)
+    if builder is None:
+        return {}
+    given = inspect.signature(builder).parameters.values()
+    return {one.name: one.default for one in given if one.default is not one.empty}
 
 
 _End = tuple["str | None", "str | None"]
@@ -328,6 +341,7 @@ def _exec_stmt(
 
 def _drop_what_follows(
     stmt: ast.stmt,
+    had: dict[str, Any],
     ns: dict[str, Any],
     errors: list[PartialError],
     before: int,
@@ -337,7 +351,8 @@ def _drop_what_follows(
     """Leave out of ``errors`` (``before`` the statement ``stmt``) what it
     failed on for the answer that the drawing gave in the place of a run, which
     stops at a port used as a value: in ``stmt`` itself (``stopped``), or by a
-    name of ``unsound``, which holds such an answer or was not bound for one."""
+    name of ``unsound``, which holds such an answer or was not bound for one.
+    ``had`` is what the names held before ``stmt``, and ``ns`` after it."""
     names = [node for node in ast.walk(stmt) if isinstance(node, ast.Name)]
     reads = {name.id for name in names if isinstance(name.ctx, ast.Load)}
     if isinstance(stmt, ast.AugAssign) and isinstance(stmt.target, ast.Name):
@@ -346,12 +361,24 @@ def _drop_what_follows(
     failed = len(errors) > before
     if follows:
         del errors[before:]
+    # The names of a comprehension are its own.
+    own = {
+        id(name)
+        for part in ast.walk(stmt) if isinstance(part, ast.comprehension)
+        for name in ast.walk(part.target)
+    }
+    for part in ast.walk(stmt) if follows else ():
+        # `d["a"] = p.Out >> q.In`: what `d` holds now.
+        if isinstance(part, ast.Subscript) and isinstance(part.ctx, ast.Store):
+            if isinstance(part.value, ast.Name):
+                unsound.add(part.value.id)
     for name in names:
-        if isinstance(name.ctx, ast.Store):
-            # A node, or a construct, is one whatever its condition is.
+        if isinstance(name.ctx, ast.Store) and id(name) not in own:
+            # A node, or a construct, is one whatever its condition is, but one
+            # that the name held before a statement that failed.
             held = ns.get(name.id)
             made = node_definition(held) or isinstance(held, (_IfContext, _LoopContext))
-            if follows and (failed or not made):
+            if follows and (not made or failed and held is had.get(name.id)):
                 unsound.add(name.id)
             else:
                 unsound.discard(name.id)

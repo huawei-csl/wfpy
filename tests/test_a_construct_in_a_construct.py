@@ -451,7 +451,7 @@ def test_a_run_of_another_wfpy_with_a_construct_is_refused(
     _made_by_another_wfpy(folder, scheme, graph="another")
     if how == "journal":
         (folder / "run.wf-checkpoint.json").unlink()
-    step = 0 if how == "at-a-step" else None
+    step = 1 if how == "at-a-step" else None
     with pytest.raises(ValueError) as refused:
         run(flow, out_dir=str(tmp_path), run_id="again", resume_from=str(folder), at_step=step)
     said = str(refused.value)
@@ -459,6 +459,14 @@ def test_a_run_of_another_wfpy_with_a_construct_is_refused(
     assert f"and {when} wfpy made it" in said
     assert "Run the workflow again from its start." in said and str(folder) in said
     assert not FIRED and not (tmp_path / "again").exists()
+
+
+def test_a_run_of_another_wfpy_with_a_construct_runs_again_from_its_start(tmp_path: Path) -> None:
+    """Nothing of it is replayed: its inputs alone are taken."""
+    flow, folder = _stopped(one_if, tmp_path, "n:[1, 2]")
+    _made_by_another_wfpy(folder, None, graph="another")
+    outputs = run(flow, out_dir=str(tmp_path), run_id="again", resume_from=str(folder), at_step=0)
+    assert outputs["Then"] == [[1, 2]] and FIRED == ["n:[1, 2]", "then:[1, 2]"]
 
 
 @pytest.mark.parametrize("how", ["checkpoint", "journal"])

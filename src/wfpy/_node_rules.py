@@ -1350,7 +1350,8 @@ def static_agent_members(
     source: ``chain`` is the class and its bases, each with its file, the
     class first, and ``tree_of`` gives a file's module. The faults, in the
     order a run finds them, and whether the source tells every member a run
-    reads: a method under a decorator that is not wfpy's, a name given a value
+    reads: a method under a decorator that is not wfpy's (but a static or a class
+    method under wfpy's mark, which a run reads), a name given a value
     that may be a function, or a ``Schedule`` that is no class statement is
     not told."""
     from wfpy._action_keys import _is_a_builtin_kind, _may_be_an_action
@@ -1374,10 +1375,16 @@ def static_agent_members(
         if name in _ORDERS:
             continue
         if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            words = {wfpy_name(tree_of(file), d) for d in stmt.decorator_list}
+            named = [(wfpy_name(tree_of(file), d), d) for d in stmt.decorator_list]
+            words = {word for word, _d in named}
+            marks = words & {"action", "guard"}
+            # Beside wfpy's marks, a static or class method is read by a run
+            # as the marks say (`refuse_agent_members` reads the function in
+            # it); a property is no function of the class, and is not read.
+            beside = [d for word, d in named if word not in ("action", "guard")]
             at = (str(file), (stmt.decorator_list[0] if stmt.decorator_list else stmt).lineno)
-            if words and words <= {"action", "guard"}:
-                what = "action" if "action" in words else "guard"
+            if marks and all(_a_kind_of_method(d) for d in beside):
+                what = "action" if "action" in marks else "guard"
                 faults.append(_fault(_agent_runs_no(owner, name, what, base), at))
             elif not all(_is_a_builtin_kind(d) for d in stmt.decorator_list):
                 sure = False  # what the decorator makes of it is not known
@@ -1399,6 +1406,12 @@ def static_agent_members(
         else:
             sure = False
     return faults, sure
+
+
+def _a_kind_of_method(decorator: ast.expr) -> bool:
+    """Whether a decorator is Python's ``staticmethod`` or ``classmethod``,
+    whose function a run reads as a method's."""
+    return isinstance(decorator, ast.Name) and decorator.id in ("staticmethod", "classmethod")
 
 
 def _a_property(stmt: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:

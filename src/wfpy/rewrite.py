@@ -72,9 +72,9 @@ from wfpy._connection_rules import (
     end_of_node,
     end_of_workflow,
     refusal,
-    see,
     type_written,
 )
+from wfpy._constructs import WAITS_FOR_ITSELF, waiting_for_itself, waits_for_itself_notice
 from wfpy._node_rules import static_faults, static_warnings
 from wfpy._port_types import Form, feeds, said_apart
 from wfpy._source_text import python_literal, writable_between
@@ -3264,13 +3264,24 @@ def _written_line(edge: dict[str, Any]) -> int | None:
     return line if isinstance(line, int) else None
 
 
+def _reads_to_fire(agent: ast.AST | None) -> bool:
+    """Whether no decorator of the class `agent` may let it fire without input."""
+    return isinstance(agent, ast.ClassDef) and not any(
+        word.arg in (None, "fireable_without_input", "fireableWithoutInput")
+        for decorator in agent.decorator_list
+        if isinstance(decorator, ast.Call)
+        for word in decorator.keywords
+    )
+
+
 class _Broken(NamedTuple):
     """A connection of a static graph under which the workflow does not run: its
-    edge, the code and the words."""
+    edge, the code and the words, and the `if_` they are about."""
 
     edge: dict[str, Any]
     code: str
     message: str
+    about: str = ""
 
 
 def _refused_edges(
@@ -5807,8 +5818,8 @@ class RewriteEngine:
             kind = self._control_kind(ref)
             if kind is not None:
                 ports = _control_ports("if_" if kind == "if" else kind) or []
-                if any(attr == port["attr"] for port in ports):
-                    return name, attr, control_side(attr)
+                if attr == "out" or any(attr == port["attr"] for port in ports):
+                    return name, attr, control_side(attr, kind)
                 return None
             found = declared_as(index, self.file_path, ref)
             if found is not None and found[0] != "workflow":
@@ -8959,6 +8970,17 @@ class RewriteEngine:
         kept: list[dict[str, Any]] = []
         pairs: set[str] = set()
         unknown = _bound_more_than_once(nodes) | _named_unknown(nodes)
+        # Said where all is read: what is not may feed a node that else waits.
+        for one in self._waits_for_itself(nodes, edges) if not (unread or elsewhere) else ():
+            for node in nodes:
+                if node.get("id") == one.about and one.about not in unknown:
+                    noted = node.setdefault("metadata", {}).setdefault("diagnostics", [])
+                    noted.append({
+                        "severity": "warning",
+                        "code": one.code,
+                        "message": one.message,
+                        "location": _written_at(one.edge),
+                    })
         for edge in edges:
             if "edgeId" in edge and not _touches(edge, unknown):
                 if edge["edgeId"] in pairs:
@@ -10268,70 +10290,49 @@ class RewriteEngine:
     def _waits_for_itself(
         self, nodes: list[dict[str, Any]], edges: list[dict[str, Any]]
     ) -> Iterator[_Broken]:
-        """Each connection into a branch of an `if_`, or into its `cond`, whose
-        first value can only come of that `if_`: of its own result, or of a node
-        outside it that reads nothing but what comes of its branches; for its
-        `cond`, of any node in a branch too, since none fires before the branch
-        was taken once. It takes a condition and a value of every connection into
-        its branches before it chooses one, so it never does."""
+        """Each connection under which an `if_` waits for itself, in the words of
+        the runtime's drawing (`_constructs.waiting_for_itself`)."""
         refs = {str(node.get("id", "")): str(node.get("ref", "")) for node in nodes}
-        inside_of: dict[str, set[str]] = {}
+        made = {
+            f"{id(node)}:if-{branch}": str(node.get("id", ""))
+            for node in nodes
+            for branch in RESULT_OF
+        }
+        joins = []
+        for edge in edges:
+            taker = str(edge["to"].get("nodeId") or "")
+            giver, port = str(edge["from"].get("nodeId") or ""), str(edge["to"].get("port", ""))
+            joins.append((giver, taker if taker in refs else "", port))
+        # A value written in its call is a choice that waits for nothing.
+        inside: dict[str, set[str]] = {
+            taker: set()
+            for _giver, taker, port in joins
+            if taker and port == "cond" and self._control_kind(refs[taker]) == "if"
+        }
+        if not inside:
+            return
         for node in nodes:
             for block in self._blocks_of.get(id(node), (None, None))[1] or ():
-                inside_of.setdefault(block, set()).add(str(node.get("id", "")))
-        sources: dict[str, set[str]] = {}
-        readers: dict[str, list[dict[str, Any]]] = {}
-        for edge in edges:
-            # A port of the workflow itself is of no node: "".
-            giver = str(edge["from"].get("nodeId") or "")
-            if edge["to"].get("nodeId") in refs:
-                sources.setdefault(edge["to"]["nodeId"], set()).add(giver)
-                readers.setdefault(giver, []).append(edge)
-        chooses = {edge["to"].get("nodeId") for edge in edges if edge["to"].get("port") == "cond"}
+                if (around := made.get(block, "")) in inside:
+                    inside[around].add(str(node.get("id", "")))
         reads: dict[str, bool] = {}
-        for node in nodes:
-            name = str(node.get("id", ""))
-            if name not in chooses or self._control_kind(refs[name]) != "if":
-                continue  # a value written in its call is a choice that waits for nothing
-            inside = set().union(
-                *(inside_of.get(f"{id(node)}:if-{branch}", ()) for branch in RESULT_OF)
-            )
-            after, left = {name}, [name, *inside]
-            while left:
-                for edge in readers.get(left.pop(), ()):
-                    of = edge["to"]["nodeId"]
-                    if of in after or of in inside or not sources[of] <= after | inside:
-                        continue
-                    if refs[of] not in reads:
-                        reads[refs[of]] = self._only_reads(refs[of])
-                    if reads[refs[of]]:
-                        after.add(of)
-                        left.append(of)
-            takes_of_it = set(RESULT_OF.values())
-            for giver in sorted(after | inside):
-                for edge in readers.get(giver, ()):
-                    target = edge["to"]
-                    port = target.get("port") if target["nodeId"] == name else None
-                    gives, takes = _written_end(edge["from"]), _written_end(target)
-                    if port == "cond":
-                        does = f"{gives} gives its conditions"
-                    elif giver in after and (target["nodeId"] in inside or port in takes_of_it):
-                        does = f"{gives} goes into a branch of {name}"
-                    else:
-                        continue
-                    at = see((_written_line(edge),), _written_at(edge).get("file"))
-                    yield _Broken(
-                        edge,
-                        "waits_for_itself",
-                        f"{name} waits for itself: {does}, and has no value until one branch has "
-                        f"run.{at} So neither branch ever runs. Connect to {takes} a port that "
-                        f"does not wait for {name}.",
-                    )
+
+        def only_reads(name: str) -> bool:
+            if refs[name] not in reads:
+                reads[refs[name]] = self._only_reads(refs[name])
+            return reads[refs[name]]
+
+        for number, name, into_cond in waiting_for_itself(joins, inside, only_reads):
+            edge = edges[number]
+            gives, takes = _written_end(edge["from"]), _written_end(edge["to"])
+            said = waits_for_itself_notice(name, gives, takes, into_cond, _written_at(edge))
+            yield _Broken(edge, WAITS_FOR_ITSELF, said, name)
 
     def _only_reads(self, ref: str) -> bool:
         """Whether a node of `ref` is known to give nothing before it is given
-        something: a class of the project, each action of which reads a port. An
-        action that does not say what it reads reads every input (`core.action`)."""
+        something: a class of the project, each action of which reads a port, or
+        an agent that is not let fire without input. An action that does not say
+        what it reads reads every input (`core.action`)."""
         from wfpy._action_keys import _static_actions
         from wfpy._node_rules import _inferred_of
         from wfpy._project_index import declared_as, declared_ports
@@ -10343,6 +10344,8 @@ class RewriteEngine:
         if found is None or found[0] == "workflow":
             return False
         kind, definition = found
+        if kind == "agent":
+            return _reads_to_fire(index.definition_node(definition))
         ports = declared_ports(index, self.file_path, ref)
         if ports and _inferred_of(index, definition, kind, ports) is not None:
             return True
@@ -11562,7 +11565,12 @@ class RewriteEngine:
                 continue
             if verdict.refusal is None:
                 continue
-            said = f"{verdict.exception}: {verdict.refusal}"
+            # What a person reads is the decorator's words, never the name of
+            # a Python class, which is the warning's `exception`. A rule of a
+            # node names its class and its line itself: its sentence is the
+            # whole message.
+            said = verdict.refusal
+            whole = verdict.exception == "NodeRuleBroken"
             was = (
                 check_agent_class(before_text, before_tree, previous, self.file_path)
                 if previous is not None and before_tree is not None
@@ -11584,7 +11592,10 @@ class RewriteEngine:
                     {
                         "code": "agent_broken_by_edit",
                         "entity": name,
-                        "message": (
+                        "exception": verdict.exception,
+                        "message": said
+                        if whole
+                        else (
                             f"the decorator took {name} before this edit and refuses it as "
                             f"the edit leaves it: {said}"
                         ),
@@ -11611,7 +11622,12 @@ class RewriteEngine:
                     "no @agent of wfpy's"
                 )
             self.warnings.append(
-                {"code": "agent_refused", "entity": name, "message": f"{words}: {said}"}
+                {
+                    "code": "agent_refused",
+                    "entity": name,
+                    "exception": verdict.exception,
+                    "message": said if whole else f"{words}: {said}",
+                }
             )
 
     def _ensure_wfpy_decorator_import(self, decorator: cst.BaseExpression) -> None:

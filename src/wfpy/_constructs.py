@@ -38,14 +38,20 @@ each connection:
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Sized
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence, Sized
 from typing import TYPE_CHECKING, Any
 
 from wfpy import _tokens
 from wfpy._action_keys import listed, quoted
-from wfpy._connection_rules import RESULT, RESULT_OF
+from wfpy._connection_rules import RESULT, RESULT_OF, see
+from wfpy.core import TaskMeta
 from wfpy.graph import (
+    ControlPortInstance,
     ControlRefused,
+    WorkflowGraph,
+    _blocks,
+    _endpoint_text,
+    _said_at,
     endless_list_message,
     no_truth_message,
     not_a_list_message,
@@ -54,6 +60,9 @@ from wfpy.graph import (
 
 if TYPE_CHECKING:
     from wfpy.runner import FifoPlan, Queue, RuntimeActor
+
+#: The code of an `if_` that waits for itself (`waiting_for_itself`).
+WAITS_FOR_ITSELF = "waits_for_itself"
 
 #: How many items a `loop` takes of a value that does not say its length (an
 #: iterator, a generator). It gives a list whole, in one firing, and nothing
@@ -295,6 +304,117 @@ def _due(construct: RuntimeActor) -> str | None:
     return None
 
 
+def waiting_for_itself(
+    joins: Sequence[tuple[str, str, str]],
+    inside: Mapping[str, Collection[str]],
+    only_reads: Callable[[str], bool],
+) -> Iterator[tuple[int, str, bool]]:
+    """Each connection under which an `if_` never chooses, by its number in
+    ``joins``, with the `if_` and whether it goes into its ``cond``: one into a
+    branch of it, or into its ``cond``, whose first value can only come of that
+    `if_`. That is its own result, or what a node outside it gives that reads
+    nothing but what comes of its branches; for its ``cond``, what any node in a
+    branch gives too, since none fires before the branch was taken once. It takes
+    a condition and a value of every connection into its branches before it
+    chooses one, so it never does.
+
+    ``joins`` are a graph's connections, each the node that gives, the node that
+    takes, ``""`` for the workflow itself, and the port it goes into. ``inside``
+    has the nodes in the branches of each `if_` that reads its conditions, and
+    ``only_reads`` says whether a node is known to give nothing before it is
+    given something."""
+    gives: dict[str, set[str]] = {}
+    readers: dict[str, list[str]] = {}
+    for giver, taker, _port in joins:
+        if taker:
+            gives.setdefault(taker, set()).add(giver)
+            readers.setdefault(giver, []).append(taker)
+    for name, branches in inside.items():
+        own = set(branches)
+        after, left = {name}, [name, *own]
+        while left:
+            for of in readers.get(left.pop(), ()):
+                if of not in after | own and gives[of] <= after | own and only_reads(of):
+                    after.add(of)
+                    left.append(of)
+        for number, (giver, taker, port) in enumerate(joins):
+            if (taker, port) == (name, "cond"):
+                if giver in after | own:
+                    yield number, name, True
+            elif giver in after and (
+                taker in own or (taker == name and port in RESULT_OF.values())
+            ):
+                yield number, name, False
+
+
+def waits_for_itself_notice(
+    name: str, gives: str, takes: str, into_cond: bool, at: Mapping[str, Any]
+) -> str:
+    """What is said of the `if_` ``name`` and the connection of ``gives`` to
+    ``takes``, made ``at`` a line, for which it waits for itself."""
+    does = "gives its conditions" if into_cond else f"goes into a branch of {name}"
+    return (
+        f"{name} waits for itself: {gives} {does}, and has no value until one branch has "
+        f"run.{see((at.get('line'),), at.get('file'))} So neither branch ever runs. Connect to "
+        f"{takes} a port that does not wait for {name}."
+    )
+
+
+def note_waiting_for_itself(graph: WorkflowGraph) -> None:
+    """Keep for the drawing of ``graph``, whose builder has returned, each `if_`
+    that waits for itself (`waiting_for_itself`). A run says it at its end
+    (`still_waiting`)."""
+
+    def node_of(port: object) -> str:
+        if isinstance(port, ControlPortInstance):
+            return port.control_node_id
+        owner = getattr(port, "actor_instance", None)
+        return str(id(owner)) if owner is not None else ""
+
+    joins = [
+        (node_of(conn.from_port), node_of(conn.to_port), getattr(conn.to_port, "port_name", ""))
+        for conn in graph.connections
+    ]
+    inside: dict[str, set[str]] = {
+        taker: set()
+        for _giver, taker, port in joins
+        if port == "cond" and taker in graph.control_nodes
+    }
+    if not inside:
+        return
+    nodes = {str(id(record.instance)): record for record in graph.actors.values()}
+    scopes = {name: record.scope_id for name, record in nodes.items()}
+    scopes.update((name, made.parent_scope_id) for name, made in graph.control_nodes.items())
+    for name, scope in scopes.items():
+        for block in _blocks(graph, scope):
+            if (around := block.partition(":if-")[0]) in inside:
+                inside[around].add(name)
+
+    def only_reads(name: str) -> bool:
+        if name in graph.control_nodes:
+            return True
+        meta = nodes[name].meta if name in nodes else None
+        if not isinstance(meta, TaskMeta):
+            return False  # a nested workflow, which may have a source of its own
+        if meta.agent_spec is not None:
+            return not meta.agent_spec.fireable_without_input
+        return bool(meta.actions) and all(one.consumes != {} for one in meta.actions)
+
+    for number, name, into_cond in waiting_for_itself(joins, inside, only_reads):
+        conn, made = graph.connections[number], graph.control_nodes[name]
+        names, at = graph.control_local_names, _said_at(conn)
+        said = waits_for_itself_notice(
+            names.get(name, made.name),
+            _endpoint_text(conn.from_port, names),
+            _endpoint_text(conn.to_port, names),
+            into_cond,
+            at,
+        )
+        made.notices.append(
+            {"severity": "warning", "code": WAITS_FOR_ITSELF, "message": said, "location": at}
+        )
+
+
 def waits_for(plan: FifoPlan) -> list[tuple[RuntimeActor, Queue, list[Queue]]]:
     """Each `if_` of *plan* that has a condition and cannot choose, the queue the
     condition waits on, and the parts of the connections into its branches that
@@ -347,7 +467,7 @@ def still_waiting(plan: FifoPlan, within: tuple[str, ...] = ()) -> Iterator[str]
             froms = listed(dict.fromkeys(_end_said(q.from_actor, q.from_port) for q in lacks))
             yield (
                 f"{waits} no value came from {froms} for "
-                f"{_counted(condition.size(), 'condition')}. For each condition, {name} takes one "
+                f"{_counted(condition.size(), 'condition')}. For each condition, the if_ takes one "
                 f"value of every connection into its branches. Let {froms} send one each time, "
                 f"or connect another port that does."
             )
@@ -372,9 +492,9 @@ def still_waiting(plan: FifoPlan, within: tuple[str, ...] = ()) -> Iterator[str]
             if owed:
                 few = _counted(owed.count(owed[0]), "value")
                 yield (
-                    f"{waits} its {owed[0]} branch gave {few} too few. The next one that it "
-                    f"gives takes the place, so the results may not match the conditions. Have "
-                    f"each branch give one value for each condition."
+                    f"{waits} its {owed[0]} branch gave {few} too few. Its next value is used "
+                    f"in the place of the missing one, so the results may not match the "
+                    f"conditions. Have each branch give one value for each condition."
                 )
                 continue
         for branch, port in RESULT_OF.items():

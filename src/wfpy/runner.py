@@ -1357,6 +1357,7 @@ def _build_workflow_graph(
     warn_unfed_constructs(graph, getattr(definition, "__module__", None))
     refuse_two_sources(graph)
     refuse_connections(graph)
+    _constructs.note_waiting_for_itself(graph)
     return graph
 
 
@@ -3653,16 +3654,22 @@ def _run_folder_of(source: Path) -> Path:
 
 
 def _journal_of(
-    plan: FifoPlan, workflow_name: str, run_dir: Path
+    plan: FifoPlan, workflow_name: str, run_dir: Path, *, from_its_start: bool = False
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
-    """*run_dir*'s journal, checked to be a run of this workflow and graph."""
+    """*run_dir*'s journal, checked to be a run of this workflow and graph. A run
+    again ``from_its_start`` takes its inputs alone, so a run whose wfpy ran an
+    `if_` or a `loop` in another way, and wrote its graph in another way, does too."""
     header, entries = _journal_runtime.load_journal(run_dir)
     if header.get("workflowName") != workflow_name:
         raise ValueError(
             f"{run_dir} is a run of {header.get('workflowName')!r}, not {workflow_name!r}"
         )
-    _checkpoint_runtime.refuse_another_scheme(plan, run_dir, header.get("controlScheme"))
-    if header.get("graph") != _checkpoint_runtime.graph_fingerprint(plan):
+    scheme = header.get("controlScheme")
+    if not from_its_start:
+        _checkpoint_runtime.refuse_another_scheme(plan, run_dir, scheme)
+    if not _checkpoint_runtime.of_another_scheme(plan, scheme) and (
+        header.get("graph") != _checkpoint_runtime.graph_fingerprint(plan)
+    ):
         raise ValueError(
             _checkpoint_runtime.graph_changed(
                 run_dir, header.get("wfpyVersion"), header.get("graphScheme")
@@ -3706,7 +3713,7 @@ def _replay_from_step(plan: FifoPlan, workflow_name: str, source: Path, step: in
     run_dir = _run_folder_of(source)
     if step < 0:
         raise ValueError(f"at_step must be 0 or more, not {step}")
-    header, entries = _journal_of(plan, workflow_name, run_dir)
+    header, entries = _journal_of(plan, workflow_name, run_dir, from_its_start=step == 0)
     if "inputs" not in header:
         reason = header.get("inputsNotSaved") or (
             f"it was itself resumed from {header.get('resumedFrom')!r}; resume at a step "
@@ -3717,7 +3724,10 @@ def _replay_from_step(plan: FifoPlan, workflow_name: str, source: Path, step: in
         raise ValueError(f"{run_dir} cannot be resumed at a step: {reason}")
     assert plan.journal is not None
     plan.journal.load_replay(_journal_runtime.entries_at_step(run_dir, step, entries))
-    return _checkpoint_runtime.decode(header["inputs"]) or None
+    inputs = _checkpoint_runtime.decode(header["inputs"]) or None
+    # Of a graph that could not be compared, an input may be gone since.
+    _val_runtime.check_input_names(workflow_name, plan.wf_input_queues, inputs or {})
+    return inputs
 
 
 def _continued_from_journal(source: Path) -> bool:

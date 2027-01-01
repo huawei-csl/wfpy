@@ -200,16 +200,23 @@ def _endpoint_text(endpoint: Any, control_names: dict[str, str] | None = None) -
 
 def warn_unfed_constructs(graph: WorkflowGraph, module: str | None = None) -> None:
     """Warn of each ``if_()`` and ``loop()`` with nothing to read, which does
-    nothing, and of each ``result`` that no branch gives anything to. Called
-    once the builder has returned, when the constructs have the names the
-    workflow's locals give them.
+    nothing, and of each ``result`` that no branch gives anything to, and keep
+    it for the drawing (``ControlNodeRecord.notices``). Called once the builder
+    has returned, when the constructs have the names the workflow's locals give
+    them.
 
     ``module`` is the name of the module of the workflow's function, whose
     registry counts the warning as one raised there would be."""
     import sys
     import warnings
 
-    def warn(message: str, where: dict[str, Any] | None) -> None:
+    def warn(
+        made: ControlNodeRecord, code: str, message: str, where: dict[str, Any] | None
+    ) -> None:
+        notice: dict[str, Any] = {"severity": "warning", "code": code, "message": message}
+        if where:
+            notice["location"] = dict(where)
+        made.notices.append(notice)
         file, line = (where or {}).get("file"), (where or {}).get("line")
         if not isinstance(file, str) or not isinstance(line, int):
             warnings.warn(message, UserWarning, stacklevel=3)
@@ -232,7 +239,7 @@ def warn_unfed_constructs(graph: WorkflowGraph, module: str | None = None) -> No
     for node_id, made in graph.control_nodes.items():
         if made.empty and node_id not in fed:
             name = graph.control_local_names.get(node_id, made.name)
-            warn(no_source_notice(made.kind, name), made.source)
+            warn(made, "no_source", no_source_notice(made.kind, name), made.source)
     given = {
         conn.to_port.control_node_id
         for conn in graph.connections
@@ -247,7 +254,7 @@ def warn_unfed_constructs(graph: WorkflowGraph, module: str | None = None) -> No
             given.add(port.control_node_id)
             made = graph.control_nodes[port.control_node_id]
             name = graph.control_local_names.get(made.node_id, made.name)
-            warn(no_branch_notice(name), _said_at(conn))
+            warn(made, "no_branch", no_branch_notice(name), _said_at(conn))
 
 
 def _said_at(conn: Connection) -> dict[str, Any]:
@@ -525,6 +532,9 @@ class ControlNodeRecord:
     fed_by: str = ""
     #: Whether its call gives it nothing at all (``if_()``; ``if_(None)`` does).
     empty: bool = False
+    #: What a run warns of it (`warn_unfed_constructs`), as a drawing says it on
+    #: its node: none before the body has returned, when it may still be fed.
+    notices: list[dict[str, Any]] = dataclasses.field(default_factory=list)
 
 
 class WorkflowGraph:
