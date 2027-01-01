@@ -388,7 +388,9 @@ sinks as actors inside.
     condition.
   - An `if_` that still waits as the run ends is said by `wfpy run`, in a line below the
     outputs: `The if_ "c" still waits: no value came from f.Out for 2 conditions.` In
-    the trace's `leftovers`, `waitsFor` names the connection.
+    the trace's `leftovers`, `waitsFor` names the connection. A branch that gave more
+    values than it had conditions is said too. The last value of a feedback, which
+    stays on its queue after a run that did all its work, is not.
 - **Iteration.** `l = loop(s.Out)` gives the items of each list `s` sends, on
   `l.item`. It gives them all at once, as a source does, and the nodes made under
   `with l:` are ordinary nodes: the first may have its third item while the last has
