@@ -19,7 +19,11 @@ wfpy is fully typed and ships `py.typed` for IDE support.
 ```bash
 pip install wfpy             # the core: workflows, tasks, the CLI
 pip install "wfpy[agent]"    # + the @agent transports: HTTP API, MCP tools, ACP
+pip install "wfpy[local]"    # + pictures, video and sound made on your own machine
 ```
+
+For `wfpy[local]`, install PyTorch first, the build for your card, from
+https://pytorch.org.
 
 Each [release](https://github.com/huawei-csl/wfpy/releases) is published to
 [PyPI](https://pypi.org/project/wfpy/) and also attaches the built wheel. Use
@@ -34,6 +38,8 @@ pip install "git+https://github.com/huawei-csl/wfpy@v1.4.1"
 ```
 
 For local development, clone and install editable: `pip install -e ".[dev]"`.
+The engine of the diffusers models is a package of its own in there; with it:
+`pip install -e ".[dev,local]" -e engines/diffusers`.
 
 ```bash
 wfpy run my_workflow.py          # run a workflow
@@ -147,7 +153,9 @@ extra:
 | `wfpy[agent]` | `httpx` | `>=0.27,<1` | the HTTP API transport of an `@agent`, and the `http-media` transport of a generation agent (an image server or a hosted image API) |
 | `wfpy[agent]` | `mcp` | `>=1.9` | MCP tools for an agent |
 | `wfpy[agent]` | `agent-client-protocol` | `>=1.0,<2` | the ACP transport (the package is imported as `acp`) |
-| `wfpy[local]` | `diffusers` | `>=0.43`, on Python 3.11 and newer | the diffusers engine of a model host on wfpy's own interpreter |
+| `wfpy[diffusers]` | `wfpy-diffusers` | `>=1.4.1,<2` | the engine of the diffusers models, for a model host on another Python, which has the libraries |
+| `wfpy[local]` | `wfpy-diffusers` | `>=1.4.1,<2` | the same engine, for a model host on wfpy's own Python |
+| `wfpy[local]` | `diffusers` | `>=0.43`, on Python 3.11 and newer | the models' pipelines |
 | `wfpy[local]` | `transformers` | `>=5.27`, on Python 3.11 and newer | the models' text encoders |
 | `wfpy[local]` | `accelerate` | `>=1.16`, on Python 3.11 and newer | loading the weights |
 | `wfpy[local]` | `safetensors` | `>=0.8`, on Python 3.11 and newer | reading the weights |
@@ -163,8 +171,14 @@ extra:
 A workflow of tasks and tools needs the core only. The `agent` extra adds what
 an `@agent` needs for the HTTP API transport, for MCP tools and for the ACP
 transport, and what a generation agent needs on the `http-media` transport,
-which asks an image server or a hosted API for its pictures. The `local` extra
-adds the diffusers engine of a generation agent on the `local` transport. The
+which asks an image server or a hosted API for its pictures.
+
+wfpy itself runs no model of pictures, video or sound: an engine does, which is
+a package of its own. The one of the diffusers models is `wfpy-diffusers`, a
+part of this repository (`engines/diffusers`) that is released with wfpy. The
+`local` extra adds it with its libraries, to run the models on wfpy's own
+Python; the `diffusers` extra adds it alone, for models on another Python. A
+workflow that needs it where it is not installed says how to install it. The
 `video` extra adds what that engine needs to write a video agent's `.mp4`
 files; a `.gif` needs the `local` extra alone. Install both for video:
 `pip install "wfpy[local,video]"`.
@@ -184,7 +198,7 @@ firings left need none); `--allow-missing-models` is the way past it.
 
 To choose such a model, `wfpy models search [WORDS] --task text-to-image`
 lists the hub's diffusers models for a task, most downloaded first, each
-with whether wfpy's engine runs its pipeline (with `--engine NAME`, those of
+with whether the engine runs its pipeline (with `--engine NAME`, those of
 another engine); `wfpy models inspect org/name`
 says whether this machine runs one: the commit to pin, the load's own checks
 of its files, its licence and whether it is gated, what a pull would fetch,
@@ -290,7 +304,7 @@ the CPU, `memory_mb` counts the weights only.
 The `local` extra does not install PyTorch: install the build for your GPU from
 https://pytorch.org first; on a Volta or older NVIDIA GPU that is
 `torch==2.14.1` from the CUDA 12.6 index. Its packages need Python 3.11 or
-newer, so on Python 3.10 `pip install "wfpy[local]"` installs nothing more.
+newer, so on Python 3.10 `pip install "wfpy[local]"` installs the engine alone.
 There, make an environment of Python 3.11 or newer with PyTorch and
 `diffusers transformers accelerate safetensors Pillow sentencepiece protobuf ftfy`, and
 `imageio imageio-ffmpeg` for video (wfpy need not be

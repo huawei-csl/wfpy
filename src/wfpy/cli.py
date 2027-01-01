@@ -32,7 +32,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterator, NoReturn, TypeAlias
 
 from wfpy._agent_text import in_one_line
-from wfpy._project_imports import from_source, import_from_source
+from wfpy._project_imports import from_source, import_from_source, put_on_the_path
 from wfpy._source_bytes import lenient_text
 from wfpy._stdio_runtime import (
     _POLL_S,
@@ -249,10 +249,7 @@ def _load_module(filepath: str) -> Any:
     import_from_source(search_paths)
     importlib.invalidate_caches()
 
-    for search_path in reversed(search_paths):
-        search_path_str = str(search_path)
-        if search_path_str and search_path_str not in sys.path:
-            sys.path.insert(0, search_path_str)
+    put_on_the_path(search_paths)
 
     module_name, package_name = _resolve_module_name_and_package(path)
     spec = from_source(importlib.util.spec_from_file_location(module_name, str(path)))

@@ -116,24 +116,23 @@ def target(what: str, workspace: str) -> Target:
             table = tables[what]
             source = "project" if table.source == "workspace" else "user"
             return Target(what, Path(table.path), source, table.origin)
-        if what in (_engines.DEFAULT, "fake"):
-            if what == _engines.DEFAULT and not _engines.default_is_here():
-                _engines.Finder(workspace).find(what)  # says how to install it
+        if what == "fake":
             return Target(what, _engines.OWN_FOLDER / what, "wfpy", "wfpy's own")
         shipped = _engines._shipped().get(what)
-        if shipped and what != _engines.DEFAULT:
-            found = _engines._installed(what, shipped)
-            return Target(what, Path(found.folder), "installed", found.where)
+        if what == _engines.DEFAULT and not shipped:
+            _engines.Finder(workspace).find(what)  # says how to install it
+        if shipped:
+            # Its data file is not read: the check says each mistake of it.
+            _, its_folder = _engines._its_package(what, shipped)
+            where = _engines._packages_said(shipped)
+            return Target(what, Path(os.path.realpath(its_folder)), "installed", where)
     if folder.is_dir():
         real = Path(os.path.realpath(folder))
         for name, table in tables.items():
             if Path(os.path.realpath(table.path)) == real:
                 return Target(name, real, "project", table.origin)
         return Target(real.name, real, "project", "")
-    own = {"fake", *([_engines.DEFAULT] if _engines.default_is_here() else [])}
-    # One that a package calls as wfpy's is not looked for there (`Finder.find`).
-    shipped_here = {name for name in _engines._shipped() if name != _engines.DEFAULT}
-    here = _engines.engines_here({*tables, *shipped_here, *own})
+    here = _engines.engines_here({*tables, *_engines._shipped(), "fake"})
     raise NotFound(
         f"There is no engine or folder '{what}'. {here} "
         "wfpy engines list says more."

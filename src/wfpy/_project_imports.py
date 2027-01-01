@@ -14,6 +14,9 @@ of the ``wfpy`` command, for whatever is imported from the project's folders
 (`import_from_source`), as it starts or in a firing. The standard library and
 the installed packages are imported as ever, compiled. A program that calls
 ``run()`` imports its modules itself, and nothing here touches that.
+
+The folders it puts on ``sys.path`` for that (`put_on_the_path`) are the
+project's, and none where a package is installed (`installed_paths`).
 """
 
 from __future__ import annotations
@@ -59,6 +62,9 @@ def from_source(spec: ModuleSpec | None) -> ModuleSpec | None:
 #: on the import path for a workflow, each with all it holds.
 _folders: frozenset[Path] = frozenset()
 
+#: What `put_on_the_path` added to `sys.path`.
+_added: set[str] = set()
+
 _find_in = FileFinder.path_hook(
     (ExtensionFileLoader, EXTENSION_SUFFIXES),
     (_FromSource, SOURCE_SUFFIXES),
@@ -80,6 +86,22 @@ def import_from_source(folders: Iterable[Path]) -> None:
     for entry in list(sys.path_importer_cache):
         if _is_the_persons(entry):
             sys.path_importer_cache.pop(entry, None)
+
+
+def put_on_the_path(folders: Iterable[Path]) -> None:
+    """Import from *folders* first, in their order. One that is on
+    ``sys.path`` stays where it is: whoever put it there did so."""
+    for folder in reversed(list(folders)):
+        if str(folder) not in sys.path:
+            sys.path.insert(0, str(folder))
+            _added.add(str(folder))
+
+
+def installed_paths() -> list[str]:
+    """Where this Python's packages are: ``sys.path``, but for the folders of
+    a project that `put_on_the_path` added. What a project has beside its
+    workflow is no installed package, whatever it calls itself."""
+    return [entry for entry in sys.path if entry not in _added]
 
 
 def _finder_of(entry: str) -> Any:

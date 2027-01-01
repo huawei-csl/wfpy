@@ -96,4 +96,24 @@ jobs:
       - run: python -m pip install --upgrade pip
       - run: python -m pip install -e ".[dev]"
       # strict=true lives in pyproject; the bare command is already strict.
-      - run: python -m mypy src/wfpy
+      - run: python -m mypy src/wfpy engines/diffusers/src/wfpy_diffusers
+
+  installs:
+    name: installs (py${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+      # The two packages as a release builds them, and what each way to install
+      # wfpy brings: plain wfpy has no engine of a model.
+      - run: python -m pip install --upgrade pip build
+      - run: python -m build --outdir dist
+      - run: python -m build --outdir dist engines/diffusers
+      - run: python tests/manual/check_installs.py dist

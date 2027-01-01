@@ -1107,14 +1107,16 @@ def _here(name: str, work: Path, pythons: dict[str, str]) -> None:
         (work / "said.json").write_text(json.dumps(said, default=str))
 
 
-def _record_one(name: str, work: Path, pythons: dict[str, str], folder: Path) -> str:
+def _record_one(
+    name: str, work: Path, pythons: dict[str, str], path: list[str], folder: Path
+) -> str:
     for made in (work, work / "at", work / "home", work / "tmp"):
         made.mkdir()
     of_ours = ("WFPY_", "WF_", "HF_", "HUGGINGFACE_", "XDG_", "PYTEST_")
     env = {k: v for k, v in os.environ.items() if not k.startswith(of_ours)}
     env.update(
         HOME=str(work / "home"), XDG_CONFIG_HOME=str(work / "config"), TMPDIR=str(work / "tmp"),
-        PYTHONPATH=str(REPOSITORY / "src"), PYTHONUNBUFFERED="1", COLUMNS="100",
+        PYTHONPATH=os.pathsep.join(path), PYTHONUNBUFFERED="1", COLUMNS="100",
     )  # fmt: skip
     out, err = work / "out.txt", work / "err.txt"
     with open(out, "w") as says, open(err, "w") as warns:
@@ -1150,6 +1152,7 @@ def _root(kept: Path | None) -> Iterator[Path]:
 def record(folder: Path, words: list[str], jobs: int, kept: Path | None) -> int:
     folder.mkdir()
     sys.path.insert(0, str(TESTS))
+    import engine_package
     from test_generation_diffusers import _venv
 
     names, faults = _named(words), []
@@ -1159,9 +1162,10 @@ def record(folder: Path, words: list[str], jobs: int, kept: Path | None) -> int:
             name: _venv(root / "pythons" / name, **{"stubs": True, **lacks})
             for name, lacks in PYTHONS.items()
         }
+        path = [*engine_package.paths_with(root / "site"), str(REPOSITORY / "src")]
         with concurrent.futures.ThreadPoolExecutor(jobs) as pool:
             ran = {
-                pool.submit(_record_one, name, root / f"{number:03}", pythons, folder): name
+                pool.submit(_record_one, name, root / f"{number:03}", pythons, path, folder): name
                 for number, name in enumerate(names)
             }
             for done in concurrent.futures.as_completed(ran):

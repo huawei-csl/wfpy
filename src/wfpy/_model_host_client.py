@@ -2706,9 +2706,8 @@ def ask_hub(
             spec = host.spec
             ended = _stop(host, rid, spec.cancel_grace_s, spec.limit("cancel_grace_s"))
             engine = request.get("engine") or {}
-            # wfpy's own engine, which has no folder here, asks the hub alone.
             whose = "the hub's answer"
-            if engine.get("folder"):
+            if not engine.get("hub"):
                 whose = f"the answer of the engine '{engine['name']}'"
             raise ModelHostTimeout(
                 f"{whose} took longer than {HUB_ANSWER_S:g} s, wfpy's bound on {what}; "

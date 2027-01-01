@@ -1,5 +1,5 @@
 """Which processes load the code of the diffusers engine, wfpy's driver of
-those models (`engines/diffusers/engine.py`).
+those models (the package `wfpy-diffusers`, `engines/diffusers`).
 
 wfpy runs with no driver for a model of any other engine: its run, the check
 before it, `wfpy models needed`, `models list --check`, `models pull` and
@@ -34,6 +34,7 @@ from typing import Any
 import pytest
 
 import diffusers_engine
+import engine_package
 import test_generation_diffusers as diffusers_tests
 from test_engine_door import _engine
 from test_engine_pull import NET, PART, Project, _data
@@ -54,7 +55,7 @@ _no_host_interpreter_from_the_tester = diffusers_tests._no_host_interpreter_from
 #: The check with the real libraries, which is run by hand, on a card.
 MANUAL = Path(__file__).parent / "manual" / "check_real_model.py"
 REPO = Path(__file__).resolve().parent.parent
-ENGINE = Path(host_program.DRIVER_FOLDER) / "engine.py"
+ENGINE = engine_package.FOLDER / "engine.py"
 
 #: A workflow of one agent, which makes a file of ``EXT`` with ``MODEL``.
 FLOW = """
@@ -78,7 +79,7 @@ def flow():
 
 def _driver_loads(trace: Path) -> list[dict[str, Any]]:
     lines = [json.loads(line) for line in trace.read_text().splitlines()] if trace.exists() else []
-    return [line for line in lines if line["engine"] == "diffusers"]
+    return [line for line in lines if line["engine"] == ENGINE.parent.name]
 
 
 def _loads(tmp_path: Path, source: str, *argv: str, status: int = 0) -> collections.Counter[str]:
@@ -289,11 +290,11 @@ def test_the_driver_imports_the_standard_library_alone_when_it_is_loaded() -> No
         "spec = importlib.util.spec_from_file_location('h', sys.argv[1])\n"
         "host = sys.modules['h'] = importlib.util.module_from_spec(spec)\n"
         "spec.loader.exec_module(host)\n"
-        "host.FolderEngine(host.DRIVER_FOLDER)._load_code()\n"
+        "host.FolderEngine(sys.argv[2])._load_code()\n"
         "print(json.dumps(sorted({m.split('.')[0] for m in set(sys.modules) - before})))\n"
     )
     done = subprocess.run(
-        [sys.executable, "-I", "-c", code, host_program.__file__],
+        [sys.executable, "-I", "-c", code, host_program.__file__, diffusers_engine.FOLDER],
         capture_output=True,
         text=True,
         timeout=60,
@@ -307,10 +308,13 @@ def test_the_driver_imports_the_standard_library_alone_when_it_is_loaded() -> No
 
 
 def _copy_of_wfpy(tmp_path: Path) -> Path:
-    """wfpy's folder as an installation has it, for a test to change."""
+    """wfpy's folder as an installation has it, and the engine's package
+    beside it, for a test to change."""
     copy = tmp_path / "site" / "wfpy"
-    real = Path(host_program.__file__).parent
-    shutil.copytree(real, copy, ignore=shutil.ignore_patterns("__pycache__"))
+    ignored = shutil.ignore_patterns("__pycache__")
+    shutil.copytree(Path(host_program.__file__).parent, copy, ignore=ignored)
+    shutil.copytree(engine_package.FOLDER, copy.parent / "wfpy_diffusers", ignore=ignored)
+    engine_package.metadata_in(copy.parent)
     return copy
 
 
@@ -330,26 +334,30 @@ def _shut_in(tmp_path: Path, copy: Path, python: str) -> str:
     return str(script)
 
 
-_FAULTS = ["absent", "unreadable", "broken", "shut in"]
+#: One whose file is gone is refused before a host (`_engines.read`).
+_FAULTS = ["unreadable", "broken", "shut in"]
+#: As of any engine's code.
+_MISTAKE = "the engine 'diffusers' has a mistake in its code. Nothing was downloaded or loaded."
 
 
 def _break(copy: Path, fault: str) -> str:
-    """Do ``fault`` to the driver of ``copy``: what is said of its file."""
-    file = copy / "engines" / "diffusers" / "engine.py"
+    """Do ``fault`` to the driver beside ``copy``: what is said of its file,
+    ``FILE``."""
+    file = copy.parent / "wfpy_diffusers" / "engine.py"
     if fault == "unreadable":
         if os.geteuid() == 0:
             pytest.skip("root reads every file")
         file.chmod(0)
-        return "cannot be read: Permission denied."
+        return "the file FILE of the engine 'diffusers' cannot be read: Permission denied."
     if fault == "broken":
         lines = file.read_text(encoding="utf-8").split("\n")
         at = lines.index("import math")
         lines[at] = "import math math"
         file.write_text("\n".join(lines), encoding="utf-8")
-        return f"does not load: line {at + 1}: invalid syntax."
+        return _MISTAKE
     if fault == "absent":
         file.unlink()
-    return "is not there."
+    return "the file FILE of the engine 'diffusers' is not there."
 
 
 @pytest.mark.parametrize("fault", _FAULTS)
@@ -361,14 +369,17 @@ def test_a_driver_that_does_not_load_is_said_with_its_reason(
     _publish(tmp_path, "org/vega")
     copy = _copy_of_wfpy(tmp_path)
     python = _shut_in(tmp_path, copy, stub_python) if fault == "shut in" else stub_python
-    seen = tmp_path / "alone" if fault == "shut in" else copy
-    why = f"wfpy's file {seen / 'engines' / 'diffusers' / 'engine.py'} {_break(copy, fault)}"
-    fix = "Install wfpy again."
-    if fault != "broken":
-        fix = (
-            "If this model host is shut in (a container, bwrap), let it see wfpy's whole "
-            f"folder, {seen}, not _model_host.py alone. Otherwise, install wfpy again."
-        )
+    # Beside the wfpy that the host is shown.
+    seen = (tmp_path if fault == "shut in" else copy.parent) / "wfpy_diffusers"
+    why = _break(copy, fault).replace("FILE", str(seen / "engine.py"))
+    fix = (
+        "If this model host is shut in (a container, bwrap), let it see the engine's "
+        f"folder, {seen}. Otherwise, install the engine 'diffusers' again."
+    )
+    if fault == "broken":
+        lines = (copy.parent / "wfpy_diffusers" / "engine.py").read_text().split("\n")
+        at = lines.index("import math math") + 1
+        fix = f"{seen / 'engine.py'}, line {at}: invalid syntax"
     table = '[models.m]\nmodel = "org/vega"\nvariant = "fp16"\n'
     source = _project(tmp_path, python, table)
     Path(source).write_text(FLOW.replace("MODEL", "m").replace("EXT", ".png"))
@@ -401,8 +412,10 @@ def test_a_driver_that_does_not_load_is_said_with_its_reason(
     [record] = out.glob("*/run.wf-run.json")
     error = json.loads(record.read_text())["error"]
     assert f"{why}\n  {fix}" in error["message"]
-    assert (error["code"], error["case"]) == ("engine-missing", "wfpy-file")
-    assert (error["reason"], error["fix"]) == (why, fix)
+    broken = fault == "broken"
+    case, told_in = ("engine-code", "detail") if broken else ("wfpy-file", "fix")
+    assert (error["code"], error["case"]) == ("engine-missing", case)
+    assert (error["reason"], error[told_in]) == (why, fix)
     assert (error["engine"], error["host"]) == ("diffusers", "default")
     assert "packages" not in error and "command" not in error
 
@@ -430,22 +443,22 @@ def test_each_process_of_a_host_answers_why_and_where(
 ) -> None:
     """A status alone says no reason. The line is for whoever changed it."""
     copy = _copy_of_wfpy(tmp_path)
-    why = f"wfpy's file {copy / 'engines' / 'diffusers' / 'engine.py'} {_break(copy, fault)}\n"
+    folder = str(copy.parent / "wfpy_diffusers")
+    why = _break(copy, fault).replace("FILE", f"{folder}/engine.py") + "\n"
     if process == "model":
-        setup = {"id": 1, "op": "setup", "host": "default"}
-        folder = str(copy / "engines" / "diffusers")
+        setup = {"id": 1, "op": "setup", "host": "default", "about": {"name": "diffusers"}}
         error = _answer(copy, host_program.WORKER_ARG, setup, folder)["error"]
     else:
-        # As wfpy says its own engine: with no folder.
+        # As wfpy says an engine that is installed beside it.
         request = {
             "fetch": {"what": "model"}, "host": {"host": "default"},
-            "engine": {"name": "diffusers", "folder": ""},
+            "engine": {"name": "diffusers", "folder": "wfpy_diffusers"},
         }  # fmt: skip
         error = _answer(copy, host_program.DOWNLOAD_ARG, request)
         assert error["ok"] is False
     assert error["code"] == "engine-missing" and error["message"].startswith(why)
     if fault == "broken":
-        assert error["where"] == {"file": "engine.py", "line": int(why.split()[-3][:-1])}
+        assert error["where"]["file"] == "engine.py" and error["where"]["line"]
     else:
         assert "where" not in error
 
@@ -509,7 +522,7 @@ def test_a_host_writes_no_file_into_wfpys_folder(tmp_path: Path, stub_python: st
     removes; and ``-I`` has it read no ``PYTHONDONTWRITEBYTECODE``."""
     _publish(tmp_path, "org/vega")
     copy = _copy_of_wfpy(tmp_path)
-    before = sorted(copy.rglob("*"))
+    before = sorted(copy.parent.rglob("*"))
     source = _project(tmp_path, stub_python, '[models.m]\nmodel = "org/vega"\nvariant = "fp16"\n')
     Path(source).write_text(FLOW.replace("MODEL", "m").replace("EXT", ".png"))
     environ = {
@@ -529,21 +542,25 @@ def test_a_host_writes_no_file_into_wfpys_folder(tmp_path: Path, stub_python: st
             check=True,
         )
     assert len(_made(tmp_path / "out", ".png")) == 1
-    assert sorted(copy.rglob("*")) == before
+    assert sorted(copy.parent.rglob("*")) == before
 
 
 @pytest.mark.parametrize(
     ("file", "loads"),
     [
-        ("engines/diffusers/engine.py", "FolderEngine(DRIVER_FOLDER)._load_code()"),
-        ("_listed_files.py", "_ListedFiles().store"),
+        (
+            "wfpy_diffusers/engine.py",
+            "FolderEngine(_folder_said({'folder': 'wfpy_diffusers'}))._load_code()",
+        ),
+        ("wfpy/_listed_files.py", "_ListedFiles().store"),
     ],
 )
 def test_the_code_that_runs_is_the_files(tmp_path: Path, file: str, loads: str) -> None:
     """An edit of the same size, within the same second as the last load: the
     time and the size by which Python knows old bytecode say nothing of it."""
     copy = _copy_of_wfpy(tmp_path)
-    before = sorted(copy.rglob("*"))
+    site = copy.parent
+    before = sorted(site.rglob("*"))
     code = (
         "import importlib.util, sys\n"
         "spec = importlib.util.spec_from_file_location('h', sys.argv[1])\n"
@@ -561,13 +578,13 @@ def test_the_code_that_runs_is_the_files(tmp_path: Path, file: str, loads: str) 
             check=True,
         ).stdout.strip()
 
-    text = (copy / file).read_text(encoding="utf-8")
-    at = (copy / file).stat().st_mtime_ns
+    text = (site / file).read_text(encoding="utf-8")
+    at = (site / file).stat().st_mtime_ns
     assert loaded() == text[3:6]
-    (copy / file).write_text(text[:3] + "NEW" + text[6:], encoding="utf-8")
-    os.utime(copy / file, ns=(at, at))
+    (site / file).write_text(text[:3] + "NEW" + text[6:], encoding="utf-8")
+    os.utime(site / file, ns=(at, at))
     assert loaded() == "NEW"
-    assert sorted(copy.rglob("*")) == before
+    assert sorted(site.rglob("*")) == before
 
 
 def test_the_check_with_the_real_libraries_asks_for_names_the_driver_has() -> None:

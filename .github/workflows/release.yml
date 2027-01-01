@@ -1,16 +1,21 @@
 name: Release
 
 # Cutting a release (maintainers):
-#   1. Bump `version` in pyproject.toml (PEP 440, e.g. 1.1.0b1 or 1.1.0).
+#   1. Bump `version` in pyproject.toml and in engines/diffusers/pyproject.toml,
+#      and the engine's bound in the extras (PEP 440, e.g. 1.1.0b1 or 1.1.0).
+#      tests/test_version.py holds them to one.
 #   2. Merge that to main.
 #   3. Tag it and push:  git tag v1.1.0 && git push origin v1.1.0
 # Pushing the `v<version>` tag runs this workflow: it builds the sdist +
-# wheel once, publishes them as a GitHub Release, and uploads them to PyPI.
-# The tag must match the pyproject version, or the run fails.
+# wheel of wfpy and of its diffusers engine once, publishes them as a GitHub
+# Release, and uploads them to PyPI: the engine first, so that no wfpy is there
+# whose `wfpy[local]` asks for an engine that is not.
+# The tag must match the version of both, or the run fails.
 #
 # PyPI is published to with Trusted Publishing (OpenID Connect): no token is
 # stored. PyPI trusts this repository's `release.yml` in the `pypi`
-# environment; the `testpypi` environment the same for test.pypi.org.
+# environment, for each of the two projects (`wfpy`, `wfpy-diffusers`); the
+# `testpypi` environment the same for test.pypi.org.
 #
 # A dry run: run this workflow by hand (Actions > Release > Run workflow). It
 # builds and uploads to TestPyPI only -- no GitHub Release, nothing on PyPI.
@@ -33,32 +38,41 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Check the tag matches the pyproject version
+      - name: Check the tag matches the version of both packages
         if: github.event_name == 'push'
         run: |
           tag="${GITHUB_REF_NAME#v}"
-          ver="$(python -c "import tomllib; print(tomllib.load(open('pyproject.toml','rb'))['project']['version'])")"
-          echo "tag=v$tag  pyproject=$ver"
-          if [ "$tag" != "$ver" ]; then
-            echo "::error::tag v$tag does not match pyproject version $ver — bump pyproject.toml first"
-            exit 1
-          fi
+          for file in pyproject.toml engines/diffusers/pyproject.toml; do
+            ver="$(python -c "import sys, tomllib; print(tomllib.load(open(sys.argv[1],'rb'))['project']['version'])" "$file")"
+            echo "tag=v$tag  $file=$ver"
+            if [ "$tag" != "$ver" ]; then
+              echo "::error::tag v$tag does not match version $ver of $file — bump it first"
+              exit 1
+            fi
+          done
 
-      - name: Build sdist + wheel
+      - name: Build sdist + wheel of both
         run: |
           python -m pip install --upgrade pip build twine
-          python -m build
-          python -m twine check --strict dist/*
+          python -m build --outdir dist/wfpy
+          python -m build --outdir dist/engine engines/diffusers
+          python -m twine check --strict dist/*/*
 
       - name: Smoke-test the built wheel
         run: |
           python -m venv /tmp/smoke
-          /tmp/smoke/bin/pip install --quiet dist/*.whl
+          /tmp/smoke/bin/pip install --quiet dist/wfpy/*.whl
           /tmp/smoke/bin/python -c "import wfpy; print('import OK:', wfpy.__doc__.splitlines()[0])"
           # The wheel says the version it was built as (it said 0.1.0 in 1.1.0).
           ver="$(python -c "import tomllib; print(tomllib.load(open('pyproject.toml','rb'))['project']['version'])")"
           /tmp/smoke/bin/python -c "import sys, wfpy; print('version:', wfpy.__version__); sys.exit(wfpy.__version__ != '$ver')"
           /tmp/smoke/bin/wfpy --help > /dev/null && echo "CLI OK"
+
+      - name: Check what each way to install wfpy brings
+        run: |
+          mkdir /tmp/both
+          cp dist/*/* /tmp/both
+          python tests/manual/check_installs.py /tmp/both
 
       - uses: actions/upload-artifact@v4
         with:
@@ -87,14 +101,32 @@ jobs:
           case "$GITHUB_REF_NAME" in
             *a* | *b* | *rc*) prerelease="--prerelease" ;;
           esac
-          gh release create "$GITHUB_REF_NAME" dist/* \
+          gh release create "$GITHUB_REF_NAME" dist/*/* \
             --repo "$GITHUB_REPOSITORY" \
             --title "$GITHUB_REF_NAME" \
             --generate-notes \
             $prerelease
 
-  pypi:
+  pypi-engine:
     needs: build
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/project/wfpy-diffusers/
+    permissions:
+      id-token: write # Trusted Publishing
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist/
+      - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist/engine/
+
+  pypi:
+    needs: pypi-engine
     if: github.event_name == 'push'
     runs-on: ubuntu-latest
     environment:
@@ -108,9 +140,30 @@ jobs:
           name: dist
           path: dist/
       - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist/wfpy/
+
+  testpypi-engine:
+    needs: build
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    environment:
+      name: testpypi
+      url: https://test.pypi.org/project/wfpy-diffusers/
+    permissions:
+      id-token: write # Trusted Publishing
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist/
+      - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          repository-url: https://test.pypi.org/legacy/
+          packages-dir: dist/engine/
 
   testpypi:
-    needs: build
+    needs: testpypi-engine
     if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     environment:
@@ -126,3 +179,4 @@ jobs:
       - uses: pypa/gh-action-pypi-publish@release/v1
         with:
           repository-url: https://test.pypi.org/legacy/
+          packages-dir: dist/wfpy/

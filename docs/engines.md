@@ -717,7 +717,9 @@ wfpy keeps the files in `~/.cache/wfpy/models`, or in the folder that
 `WFPY_MODEL_CACHE` names. Where the host's `python` is a script that shuts the
 process in (a container, `bwrap`), let it see that folder, the engine's own
 folder, the run's folder and the whole folder of wfpy, not `_model_host.py` alone.
-`python -c "import wfpy; print(wfpy.__path__[0])"` says where that one is.
+`python -c "import wfpy; print(wfpy.__path__[0])"` says where that one is. An
+engine that is installed beside wfpy, in the same `site-packages`, is looked for
+beside the wfpy that the process sees. Any other is looked for at its path here.
 
 **A person who has the files already** can put them there by hand. They go in the
 folder `files` inside that one, each with its sha256 as its whole name, and no
@@ -837,7 +839,9 @@ tones = "my_tones"
 `my_tones` is the package whose folder holds the two files. Install it beside
 wfpy. The model's library goes in the Python of the model's host, which can be
 another one: `[hosts.*] python = "/path/to/python"`. A project's own engine of
-the same name comes first, and `wfpy engines list` says so.
+the same name comes first, and `wfpy engines list` says so. The name `diffusers`
+is taken: wfpy knows the package it belongs to, and passes over any other that
+has an engine of that name.
 
 ## What the check tries
 

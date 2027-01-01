@@ -1020,8 +1020,14 @@ mmaudio = "wfpy_mmaudio"
 
 The value names the package whose folder holds the two files. wfpy finds that
 folder without importing the package: none of its code runs. This works for an
-installed package and for an editable one. Where two packages give one name,
-wfpy refuses it and names both.
+installed package and for an editable one. The folder is the package's own, and
+not one of that name that a project has beside its workflow: `wfpy run` puts the
+project's folders first on `sys.path`, and wfpy looks for no package there, nor
+for a package's metadata. A folder that you put on `PYTHONPATH` yourself counts as a place
+of packages, as it does for Python. Where two packages give one name, wfpy refuses
+it and names both. The name `diffusers` is the package `wfpy-diffusers`'s alone,
+since the hub's token goes to that engine (Trust and safety): the entry point of
+any other package that takes it is passed over.
 
 The package goes in the Python that runs **wfpy**. The host's Python needs the
 model's library only, and wfpy sends it the folder's path. So one environment
@@ -1053,8 +1059,8 @@ process.
 
 ### What the host is told
 
-Every request that names an engine carries `engine`: its `name`, the real path
-of its `folder`, its `contract`, `version`, `python`, `packages`, `answers`,
+Every request that names an engine carries `engine`: its `name`, its `folder`
+(below), its `contract`, `version`, `python`, `packages`, `answers`,
 the `defaults` of its options, the `extensions` it writes, `writesSound` (its
 `writes`), `takes` (the names of its options and table keys) and `dtypes` (the
 values of its table's `dtype`), both for the advice of an error, and the `files` of the model where the data file lists them. The
@@ -1062,6 +1068,14 @@ host needs no table of engines of its own, and its first greeting (`hello`)
 does not change. A model's process is started as
 `_model_host.py --worker <folder> <host pid>`, one for each model, as today.
 The download process gets the same `engine` with its request.
+
+The `folder` is its real path. An engine inside the folder that holds wfpy, as
+one that is installed in the same `site-packages`, is said from there
+(`wfpy_diffusers`): a host that is shown that folder at another path, in a
+container, finds the engine beside its own wfpy. Any other has to be at the same
+path in there, an engine installed by `pip install -e` too. It is always a path,
+never a name to look up on the host's Python, which needs nothing of wfpy. A file
+that is not there is said with its path and what to do.
 
 ### The contract's number
 
@@ -1094,17 +1108,30 @@ too, it names `wfpy[local]`, which brings the engine and its libraries. Some of
 them require PyTorch, and `pip` would bring PyPI's build, which may not be the
 one for the card. So where that Python has no PyTorch, the line says it first,
 and there is no `command` for an editor to offer. With PyTorch there, the line is
-`To install it:` and the one command. Where the host is another Python, it names the package
-alone, `wfpy-diffusers`: that Python has the libraries, or is told of them at the
-first load. A run names every model that needs the engine once: `the models
+`To install it:` and the one command. Where the host is another Python, it names
+the package alone, `wfpy-diffusers`: that Python has the libraries, or is told of
+them at the first load.
+
+The libraries need Python 3.11 or newer. Where the host runs on wfpy's own Python
+and that is 3.10, the extra would bring none of them, so the model needs another
+Python, and there is no `command` either:
+
+```
+Error: the model 'vega' needs the engine 'diffusers', which is not installed.
+  First, a newer Python for its models: 3.11 or more, and wfpy's own is 3.10. Name it in [hosts.default] python =
+  Then, to install the engine:
+  /home/me/flow/.venv/bin/python -m pip install wfpy-diffusers
+```
+
+A run names every model that needs the engine once: `the models
 'vega' and 'wan' need ...`, with `wfpy[local]` where any of them runs on wfpy's
 own Python. One function makes the sentence (`_engines.not_installed`).
 
 | Where | How it is said |
 | --- | --- |
 | the check before a run | `Error: ` and the text, exit 1, before the run's folder is made. `--allow-missing-models` does not pass it: such a model can never run |
-| `wfpy models needed` | the text once, then each agent; in `--json`, each agent is in `unread`, with a `refusal` of kind `engine` that has the command, alone in `command` or, after PyTorch, in `fix` |
-| `wfpy models list` | under the model; in `--json`, `engineMissing: true`, `reason` and `install`, the command (null where PyTorch comes first). `--check` gives the state `no-engine` it has today, a LoRA of the hub too |
+| `wfpy models needed` | the text once, then each agent; in `--json`, each agent is in `unread`, with a `refusal` of kind `engine` that has the command, alone in `command` or, after what comes first, in `fix` |
+| `wfpy models list` | under the model; in `--json`, `engineMissing: true`, `reason` and `install`, the command (null where something else comes first). `--check` gives the state `no-engine` it has today, a LoRA of the hub too |
 | `wfpy models pull`, `inspect`, `search`, `wfpy engines check diffusers` | `Error: ` and the text |
 | `wfpy engines list` and the feature `agentTransports` | the engine `diffusers`, with the text as its `fault`. An option of an agent is held to what every engine's is |
 | the firing | the same text as the firing's error, for a plan run without `run()` |
@@ -1724,7 +1751,10 @@ What limits who runs what:
   name one. An engine whose server is the hub itself may be given the hub's own
   variable by a project's file, as a model of the hub is: that pair is wfpy's.
   An engine with a `fetch` names no server, and sends the token where its code
-  says. So no such pair is wfpy's, `HF_TOKEN` included, and the user's file
+  says. So no such pair is wfpy's, `HF_TOKEN` included, but for one engine:
+  `diffusers`, of the package that calls itself `wfpy-diffusers` in the metadata
+  that pip keeps of it, in wfpy's own Python. Its models are the hub's, and its
+  `fetch` asks the hub alone. For any other, the user's file
   names the variable, the engine and, for a project's, its folder. Its code
   chooses the server by what it is given, so the user's file also gives each text
   of the project's that reaches it: a key of its `[table]`, the `model`, and of a

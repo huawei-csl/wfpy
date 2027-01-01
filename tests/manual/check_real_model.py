@@ -84,7 +84,8 @@ Run it::
         [--only download|over-budget|video|seed|budget]
 
 The host's interpreter needs PyTorch and ``diffusers transformers accelerate
-safetensors Pillow``; this one needs wfpy. ``segmind/Segmind-Vega`` at
+safetensors Pillow``; this one needs wfpy, and takes the engine of this tree
+(`engines/diffusers`). ``segmind/Segmind-Vega`` at
 revision 7714c43 must be in the Hugging Face cache of the host's
 environment (``HF_HOME``), unless ``--pull-cache`` comes first and the
 network is there. The prompts describe landscapes only.
@@ -120,6 +121,8 @@ from typing import Any, Iterator
 HERE = Path(__file__).resolve().parent
 STUBS = HERE.parent / "model_host_stubs"
 HOST_FILE = HERE.parents[1] / "src" / "wfpy" / "_model_host.py"
+#: The package of the engine, in this same tree.
+ENGINE_FOLDER = HERE.parents[1] / "engines" / "diffusers" / "src" / "wfpy_diffusers"
 MODEL = "segmind/Segmind-Vega"
 REVISION = "7714c4363e5856ff974a4f4b068e8691f26d0b40"
 PROMPT = "a lighthouse on a rocky coast at dusk, watercolor"
@@ -1480,7 +1483,7 @@ def _driver_module() -> Any:
     assert spec is not None and spec.loader is not None
     module = sys.modules[spec.name] = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    return module.FolderEngine(module.DRIVER_FOLDER)._load_code()
+    return module.FolderEngine(str(ENGINE_FOLDER))._load_code()
 
 
 # ── The runs (on wfpy's python) ──────────────────────────────────────────
@@ -2850,6 +2853,10 @@ def main() -> int:
     args = parser.parse_args()
     work = args.work.resolve()
     work.mkdir(parents=True, exist_ok=True)
+    sys.path.insert(0, str(HERE.parent))
+    import engine_package
+
+    engine_package.put_on_the_path(work / "site")
     SCRUB.add(work, "<work>")
     SCRUB.add(args.python, "<host python>")
     SCRUB.add(sys.executable, "<wfpy python>")

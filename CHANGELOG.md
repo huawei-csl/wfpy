@@ -21,16 +21,31 @@ and Claude Code a turn as well.
   model's table), or an installed package gives it by an entry point of the
   group `wfpy.engines`. A model whose engine is not there, or whose
   `engine.toml` has a mistake, is refused before the run, with what to write;
-  the other models of the file are read. So it is of wfpy's own `diffusers`
-  engine, in an installation whose copy of its `engine.toml` is broken or not
-  there. A package an engine needs and the
-  host lacks is named with the command that installs it. An engine that cannot
-  be used stops nothing but the models that name it, and `[engines.fake]` is
-  refused, since `fake` is wfpy's own. A project's engine that takes the place
-  of an installed one, or of `diffusers`, is said once a run. `engine =
+  the other models of the file are read. So it is of the `diffusers` engine,
+  in an installation whose copy of its `engine.toml` is broken. A package an
+  engine needs and the host lacks is named with the command that installs it.
+  An engine that cannot be used stops nothing but the models that name it, and
+  `[engines.fake]` is refused, since `fake` is wfpy's own. A project's engine
+  that takes the place of an installed one is said once a run. `engine =
   "diffusers"`, and a table with no `engine`, are as before. The fake engine
   is the first such folder, `wfpy/engines/fake`. The contract is
   docs/proposals/engines.md.
+- **wfpy installs no engine of a model but `fake`.** The one that runs the
+  diffusers models is a package of its own, `wfpy-diffusers`, released with wfpy
+  (`engines/diffusers`). `pip install "wfpy[local]"` brings it with its libraries,
+  to run the models on wfpy's own Python; `pip install "wfpy[diffusers]"` brings it
+  alone, for models that run on another. Where it is not installed, a model that
+  needs it says so with the command that installs it, as you can run it, before a
+  run starts, and in `wfpy models needed`, `list`, `pull`, `search` and `inspect`.
+  What has to come first is said first: PyTorch, or a Python of 3.11 or newer
+  for the models. `wfpy models list --json` has the command in `install`. If you
+  run wfpy from its repository, install the engine from there too, in each
+  environment that runs diffusers models: `pip install -e engines/diffusers`.
+  The token of the Hugging Face hub goes to this package's engine alone: another
+  package that gives an engine the name `diffusers` is passed over. A project's
+  folder may still take the name, by `[engines.diffusers]`. A folder beside a
+  workflow that has the name of an installed engine's package is never taken for
+  it.
 - **wfpy downloads the files an engine lists**, from the addresses in its
   `engine.toml`, into `WFPY_MODEL_CACHE` (`~/.cache/wfpy/models`). `wfpy models
   pull NAME`, `--json-lines`, `--discard`, `models needed`, `list --check` and
@@ -593,9 +608,9 @@ and Claude Code a turn as well.
   prints the `[models.*]` and `[hosts.*]` tables and the file of each, and
   `wfpy models pull <name>` downloads a model. What would otherwise
   surprise:
-  - `pip install "wfpy[local]"` installs diffusers, transformers,
+  - `pip install "wfpy[local]"` installs the engine, diffusers, transformers,
     accelerate, safetensors and Pillow, and no PyTorch: install the build
-    for the GPU first. On Python 3.10 it installs nothing at all, since
+    for the GPU first. On Python 3.10 it installs the engine alone, since
     diffusers needs 3.11 or newer: the host then runs on an interpreter of
     Python 3.11 or newer, named in `[hosts.<name>] python`, which needs no
     wfpy. A host whose interpreter lacks a package fails the firing with

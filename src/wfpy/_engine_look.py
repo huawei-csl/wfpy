@@ -410,7 +410,7 @@ def of_a_hub_lora(host: HostSpec, lora: LoraTable, **of: Any) -> Look:
     from wfpy._engines import default_engine
     from wfpy._generation_runtime import _download_said, _lora_id
 
-    engine, model = default_engine(host.python), _lora_id(lora)
+    engine, model = default_engine(host), _lora_id(lora)
     request = {
         "op": "pull",
         "engine": engine.host_said(model),
