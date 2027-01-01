@@ -1,8 +1,8 @@
 """wfpy.sidecar — libcst-based rewrite service for diagram edits.
 
 Implements a JSONL protocol over stdin/stdout so editors can issue semantic
-graph edits (create node, connect, wrap in if/loop, etc.) and receive file
-rewrite results.
+graph edits (create node, connect, rename, etc.) and receive file rewrite
+results.
 """
 
 from __future__ import annotations
@@ -160,6 +160,29 @@ _MUTATION_OPS = {
     "unwrapControl": "unwrap_control",
     "moveNode": "move_node",
 }
+
+#: The ops that would write an `if_()` or a `loop()`, or take one away. They
+#: stay in `_MUTATION_OPS`, so that an editor that still sends one is told
+#: what to write, and not that its op is unknown.
+_CONSTRUCT_OPS = frozenset({"createIf", "createLoop", "wrapInIf", "wrapInLoop", "unwrapControl"})
+
+CONSTRUCT_GONE = "construct_gone"
+
+
+def _refuse_construct(op: str, args: dict[str, Any]) -> None:
+    """A branch of a workflow is Python's own `if` and a loop its own `for`,
+    which a person writes: refused are the ops of `_CONSTRUCT_OPS`, and a
+    `moveNode` into a block of an `if_` or a `loop` that an old file has. One
+    to the workflow's own body, with no control named, is a move as any."""
+    if op in _CONSTRUCT_OPS or (op == "moveNode" and args.get("target_control")):
+        raise RewriteError(
+            message=(
+                "wfpy has no if_() or loop() any more. Write Python's own "
+                '"if" or "for" in the workflow\'s file.'
+            ),
+            diagnostic={"code": CONSTRUCT_GONE},
+        )
+
 
 # Legacy bare op name → canonical name advertised in getCapabilities.supportedOps.
 _BARE_TO_CANONICAL = {"exportWorkflowGraph": "exportGraph"}
@@ -687,6 +710,7 @@ def _handle_request(payload: dict[str, Any]) -> SidecarResponse:
                 message=f"Unknown op: {op}",
                 diagnostic={"code": "unknown_operation"},
             )
+        _refuse_construct(op, args)
 
         # Accept canonical / shorthand connection args (sourceId/targetId/source/target).
         if op == "deleteEdge":

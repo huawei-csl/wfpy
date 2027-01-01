@@ -150,7 +150,8 @@ def test_a_workflow_s_own_port_and_a_control_are_ends_too(file: Path) -> None:
 def test_a_node_only_the_runtime_sees_is_connected_as_before(file: Path, body: str) -> None:
     """The IDE draws the runtime's graph, which has nodes the static reading
     does not: an edge drawn from one is right, and is not refused."""
-    file.write_text(HEAD + body, encoding="utf-8")
+    head = HEAD.partition("    each = loop()\n")[0]  # a run has no `loop`, nor `if_`
+    file.write_text(head + body, encoding="utf-8")
     ends = {"from_port": _actor("x", "Out"), "to_port": _actor("b", "In")}
     assert _ask(file, "connect", **ends).status == "ok"
     assert file.read_text(encoding="utf-8").endswith(body + "    connect(x.Out, b.In)\n")
@@ -178,10 +179,7 @@ def test_a_check_with_an_end_left_out_is_no_connection_that_is_fine(
         ("deleteNode", {"name": "nobody"}),
         ("renameNode", {"old": "nobody", "new": "c"}),
         ("updateNodeParameter", {"entity": "nobody", "parameterName": "k", "newValue": "1"}),
-        ("moveNode", {"name": "nobody", "target_control": "each", "target_scope": "body"}),
-        ("wrapInIf", {"node_names": ["nobody"], "condition_expr": "True"}),
-        ("wrapInLoop", {"node_names": ["nobody"], "iterable_expr": "[1]"}),
-        ("unwrapControl", {"name": "nobody"}),
+        ("moveNode", {"name": "nobody", "target_control": "", "target_scope": "root"}),
         (
             "createNode",
             {"type": "Make", "name": "c", "scope_control": "nobody", "scope_branch": "then"},

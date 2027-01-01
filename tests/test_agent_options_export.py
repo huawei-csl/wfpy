@@ -51,7 +51,7 @@ PORTS = """    class Ports:
 FORMS = (
     '''"""Every form of a generation agent that an example does not write."""
 
-from wfpy import File, Port, agent, connect, if_, loop, workflow
+from wfpy import File, Port, agent, connect, workflow
 
 from gen_forms_agents import Imported
 
@@ -158,14 +158,6 @@ def forms() -> None:
         connect("Subject", node.Subject)
     for node in (transport_by_name, ext_by_name, imported, clip, talk, nested):
         connect("Subject", node.Subject)
-    stream = loop(["a", "b"])
-    with stream:
-        in_loop = ByName()
-        connect(stream.item, in_loop.Subject)
-    cond = if_(True)
-    with cond.then:
-        in_if = Clip()
-        connect("Subject", in_if.Subject)
 """
 )
 
@@ -361,8 +353,7 @@ EXPECTED: dict[str, tuple[dict[str, Any], dict[str, Any]]] = {
     # A conversing agent: its prompt and model, as before.
     "talk": ({"prompt": "{in.Subject}", "model": None},) * 2,
 }
-EXPECTED["in_loop"] = EXPECTED["inner"] = EXPECTED["by_name"]
-EXPECTED["in_if"] = EXPECTED["clip"]
+EXPECTED["inner"] = EXPECTED["by_name"]
 
 
 @pytest.fixture
@@ -499,8 +490,6 @@ _CLASS_OF = {
     "imported": "Imported",
     "clip": "Clip",
     "talk": "Talk",
-    "in_loop": "ByName",
-    "in_if": "Clip",
 }
 
 

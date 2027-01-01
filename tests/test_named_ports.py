@@ -18,7 +18,7 @@ from wfpy.cli import _find_workflows, _load_module
 from wfpy.runner import _build_workflow_graph, run
 from wfpy.sidecar import _handle_request
 
-HEAD = "from wfpy import Port, action, connect, if_, loop, task, workflow\n\n\n"
+HEAD = "from wfpy import Port, action, connect, task, workflow\n\n\n"
 
 # `Both` has an input and an output drawn as `X`, `Plain` ports of no `name=`,
 # `Two` two inputs and an output each drawn by another word than it is written.
@@ -375,21 +375,6 @@ def test_a_name_python_could_not_write_is_written_by_the_attribute(
     assert _run(path, P="x", Q="q") == {"Res": ["xp|q"]}
     assert _edit(path, "deleteEdge", from_expr="a.Out", to_expr=f"t.{name}") == []
     assert "t.Left" not in Path(path).read_text(encoding="utf-8")
-
-
-@pytest.mark.parametrize(
-    ("op", "args", "written"),
-    [
-        ("createIf", {"name": "c", "condition_expr": "b.X"}, "c = if_(b.B)"),
-        ("createLoop", {"name": "c", "iterable_expr": "b.X"}, "c = loop(b.B)"),
-        ("wrapInIf", {"node_names": ["t"], "condition_expr": "b.X"}, "if_1 = if_(b.B)"),
-        ("wrapInLoop", {"node_names": ["t"], "iterable_expr": "b.X"}, "loop_1 = loop(b.B)"),
-    ],
-)
-def test_a_construct_reads_the_output_of_the_name(
-    tmp_path: Path, op: str, args: dict[str, Any], written: str
-) -> None:
-    assert written in _edit(_file(tmp_path, NAMED), op, **args)
 
 
 @pytest.mark.parametrize("form", ["port", "object", "expression", "id"])
