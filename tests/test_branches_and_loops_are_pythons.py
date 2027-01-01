@@ -8,6 +8,7 @@ gone, and a call of either is refused in words that say what to write.
 
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import sys
@@ -22,6 +23,7 @@ from wfpy._validation_runtime import told_to_the_person
 from wfpy.cli import _load_module
 from wfpy.graph import ControlRefused, if_gone_message, loop_gone_message
 from wfpy.runner import _build_workflow_graph, build_plan
+from wfpy.sidecar import _handle_request
 
 FILE = """\
 from wfpy import Port, action, connect, if_, loop, task, workflow
@@ -95,18 +97,49 @@ def joined(fast: bool = True):
 
 @workflow(inputs={"Text": str}, outputs={"Result": str})
 def an_if_():
-    step = Praise()
+    step, last = Praise(), Praise()
     connect("Text", step.In)
     c = if_(step.Out)
-    connect(step.Out, "Result")
+    with c.then:
+        short = Shorten()
+        connect(step.Out, short.In)
+        connect(short.Out, c.from_then)
+    given = c.result
+    connect(given, last.In)
+    connect(c.then.Out, last.In)
+    connect(last.Out, "Result")
 
 
 @workflow(inputs={"Text": str}, outputs={"Result": str})
 def a_loop():
-    step = Praise()
+    step, last = Praise(), Praise()
     connect("Text", step.In)
     each = loop([1, 2, 3])
-    connect(step.Out, "Result")
+    with each:
+        connect(each.item, last.In)
+    connect(last.Out, "Result")
+
+
+def choose(step):
+    return if_(step.Out)
+
+
+@workflow(inputs={"Text": str}, outputs={"Result": str})
+def by_a_helper():
+    step, last = Praise(), Praise()
+    connect("Text", step.In)
+    chosen = choose(step)
+    connect(chosen.result, last.In)
+    connect(last.Out, "Result")
+
+
+@workflow(inputs={"Text": str}, outputs={"Result": str})
+def one_that_may_not_run(fast: bool = False):
+    step, last = Praise(), Praise()
+    connect("Text", step.In)
+    if fast:
+        c = if_(step.Out)
+    connect(last.Out, "Result")
 """
 
 
@@ -126,6 +159,7 @@ def _kinds(graph: Any) -> list[str]:
 GONE = {
     "if_": ("an_if_", "c = if_(step.Out)", if_gone_message),
     "loop": ("a_loop", "each = loop([1, 2, 3])", loop_gone_message),
+    "if_ in a helper": ("by_a_helper", "return if_(step.Out)", if_gone_message),
 }
 
 
@@ -152,6 +186,76 @@ def test_a_call_of_a_construct_says_what_to_write(path: Path, name: str) -> None
     assert done.returncode == 1, done.stderr
     assert done.stderr.splitlines()[-1] == f"Error: {said}"
     assert "Traceback" not in done.stderr
+
+
+def _sidecars(path: Path, flow: str) -> tuple[list[str], list[dict[str, Any]], dict[str, Any]]:
+    """The nodes, the edges and what is said of them, as the sidecar reads the
+    source: the labels, and each error as its severity, line and words."""
+    args = {"workflow": flow}
+    reply = _handle_request({"file": str(path), "op": "wfpy.exportGraph", "args": args})
+    graph = reply.diagnostic["graph"]
+    said = [(e["severity"], e["location"]["line"], e["message"]) for e in graph.get("errors", [])]
+    about = [n for n in graph["nodes"] if (n.get("metadata") or {}).get("diagnostics")]
+    return [n["id"] for n in graph["nodes"]], graph["edges"], {"graph": said, "nodes": about}
+
+
+def _plans(path: Path, flow: str) -> tuple[list[str], list[dict[str, Any]], dict[str, Any]]:
+    """The same of `wfpy plan --format graph --best-effort`."""
+    env = {**os.environ, "PYTHONPATH": str(Path(wfpy.__file__).resolve().parents[1])}
+    done = subprocess.run(
+        [sys.executable, "-m", "wfpy.cli", "plan", path.name, "--workflow", flow]
+        + ["--format", "graph", "--best-effort"],
+        capture_output=True,
+        text=True,
+        env=env,
+        cwd=path.parent,
+        timeout=120,
+    )
+    assert done.returncode == 0, done.stderr
+    document = json.loads(done.stdout)
+    graph = document["graph"]
+    said = [
+        (e.get("severity", "error"), e["line"], e["message"]) for e in document.get("errors", [])
+    ]
+    about = [n for n in graph["nodes"] if (n.get("meta") or {}).get("diagnostics")]
+    return [n["label"] for n in graph["nodes"]], graph["edges"], {"graph": said, "nodes": about}
+
+
+#: The line that keeps a file from being imported, which a drawing says too.
+NO_IMPORT = "import nothing_of_this_name\n"
+
+
+@pytest.mark.parametrize("drawing", ["sidecar", "best-effort", "does-not-import"])
+@pytest.mark.parametrize("name", GONE)
+def test_a_drawing_says_the_call_in_the_words_of_the_run(
+    path: Path, name: str, drawing: str
+) -> None:
+    """One error, at the line of the call, and nothing of the lines that fail
+    only because it gave nothing (`with c.then:`, `c.result`). No part of the
+    construct is drawn, and the nodes and the connections beside it are."""
+    flow, call, message = GONE[name]
+    if drawing == "does-not-import":
+        path.write_text(FILE + NO_IMPORT, encoding="utf-8")
+    line = [text.strip() for text in FILE.splitlines()].index(call) + 1
+    nodes, edges, said = (_sidecars if drawing == "sidecar" else _plans)(path, flow)
+    of_the_call = ("error", line, message({"file": str(path), "line": line}))
+    found = [one for one in said["graph"] if "nothing_of_this_name" not in one[2]]
+    assert (found, said["nodes"]) == ([of_the_call], [])
+    assert len(said["graph"]) == (2 if drawing == "does-not-import" else 1)
+    assert {"step", "last"} <= set(nodes)
+    assert not {"c", "each", "given", "chosen", "if", "loop"} & set(nodes)
+    # Those of the node `short`, in the block of `c.then`, are the source's.
+    beside = 3 if name == "if_" and drawing != "best-effort" else 2
+    assert len(edges) == beside
+
+
+def test_a_call_that_a_run_may_not_make_is_a_warning_of_the_source(path: Path) -> None:
+    assert _build_workflow_graph(_load_module(str(path)).one_that_may_not_run._wfpy_workflow)
+    line = FILE.splitlines().index("        c = if_(step.Out)") + 1
+    said = if_gone_message({"file": str(path), "line": line})
+    assert _sidecars(path, "one_that_may_not_run")[2]["graph"] == [("warning", line, said)]
+    path.write_text(FILE + NO_IMPORT, encoding="utf-8")
+    assert ("warning", line, said) in _plans(path, "one_that_may_not_run")[2]["graph"]
 
 
 def test_an_if_makes_the_nodes_of_the_side_it_takes(path: Path) -> None:
