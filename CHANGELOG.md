@@ -1879,8 +1879,11 @@ and Claude Code a turn as well.
   The warnings and errors of a node of `wfpy plan --format graph` were at line 1 of
   the file in an editor's list of problems, since the node had no `location`. Each
   node has it now (`file` and `line`): a task, an agent or a nested workflow at the
-  line that makes it, a workflow's own port where it is declared. A warning that is
-  about another line than its node's is listed at the line of its node.
+  line of the workflow's body that makes it, a workflow's own port where it is
+  declared. A node that a helper makes is at the line that calls the helper, and the
+  nodes that a `for` makes have one line. `meta.source` stays what it was, the line
+  that makes the node, in the helper too. A warning that is about another line than
+  its node's is listed at the line of its node.
 - **The warning of an edit that leaves an `@agent` class refused says its
   sentence alone.** It ended with the name of a Python class, which is now
   its `exception` field. The drawings also refuse an agent's `@action` or

@@ -450,9 +450,12 @@ what it would have given (`with c.then:`, `connect(c.result, p.In)`): those conn
 are left out. What the file writes beside it is drawn.
 
 Each node says where it is written in its `location` (`file`, `line`), here and in
-`wfpy plan --format graph`: a node at the line that makes it, which is a helper's own line for one
-that a helper makes, and a workflow's input or output where it is declared. In a plan,
-`meta.source` of a node has the same place too. A warning or an error of a node may be about another line, which is its own
+`wfpy plan --format graph`: a node at the line that makes it, in a block of the body too
+(the nodes that a `for` makes have one line), and a workflow's input or output where it is
+declared. A node that a helper makes is, in the plan of a file that imports, at the line of
+the body that calls the helper; here, and in the plan of a file that does not import, at
+the line in the helper. In a plan, `meta.source` is the line that makes the node, in the
+helper too. A warning or an error of a node may be about another line, which is its own
 `location` in `diagnostics`: a `node_rule` is at a line of the node's class. In the plan of
 a workflow that a run refuses for a connection, the `location` of the node that has the
 error is the line of that `connect()`, with a `column`.

@@ -48,12 +48,24 @@ def _ext_field(ext: Any) -> dict[str, str]:
 
 def _place_node(node: dict[str, Any], written_at: Mapping[str, Any] | None) -> None:
     """Say where ``node`` is written, in the field the sidecar's export has it
-    in, ``location``: a node at the line that makes it, a
-    workflow's own port where it is declared. An editor lists what is said of
-    a node (`meta.diagnostics`) at this place, and looks for none in the node's
-    ``meta``, whose ``source`` is where its own jump to a node goes."""
+    in, ``location``: a node at the line of the body that makes it
+    (`_line_of_the_body`), a workflow's own port where it is declared. An
+    editor lists what is said of a node (`meta.diagnostics`) at this place, and
+    looks for none in the node's ``meta``, whose ``source`` is where its own
+    jump to a node goes."""
     if written_at:
         node["location"] = dict(written_at)
+
+
+def _line_of_the_body(graph: Any, rec: Any) -> dict[str, Any] | None:
+    """The line of the workflow's own body that made a node: for one that a
+    helper made, the body's call of the helper, since the helper's own line
+    (``_wfpy_source``) is the same for each call of it. The nodes that a `for`
+    makes have one line."""
+    code = graph.builder_code
+    if code is None or rec.made_at is None:
+        return None
+    return {"file": code.co_filename, "line": rec.made_at[0]}
 
 
 def _upsert_definition_annotation(
@@ -1183,7 +1195,7 @@ def export_graph_json(
             source_map = rec.instance._wfpy_source
         if source_map:
             meta["source"] = source_map
-            _place_node(node_entry, source_map)
+        _place_node(node_entry, _line_of_the_body(graph, rec) or source_map)
         # What the node names -- its task class, its workflow -- which the
         # diagram opens for "go to definition" and a drill-down.
         definition = getattr(rec.instance, "_wfpy_definition", None)

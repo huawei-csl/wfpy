@@ -1356,15 +1356,33 @@ def flow() -> None:
     )
     h = passed(p.Out)
 """
+BLOCKS = f"""{PLACES}
+
+@workflow
+def blocks(n: int = 2, fast: bool = True) -> None:
+    if fast:
+        a = Pass()
+        b = passed(a.Out)
+    for i in range(n):
+        c = Pass()
+"""
 
 # The nodes of each workflow, by what the line that each is written at says.
 WRITTEN_AT = {
-    # `h` is made in a helper, at the helper's line.
-    "flow": {"X": "@workflow(inputs=", "p": "p = Pass()", "q": "q = Pass(", "h": "made = Pass()"},
+    "flow": {"X": "@workflow(inputs=", "p": "p = Pass()", "q": "q = Pass("},
     "Boxed": {"Given": "Given = Port", "Sent": "Sent = Port"},
 }
 
-EXPORTS = ["a run", "a body that fails", "a file that does not import", "the sidecar"]
+# A node that a helper makes, `h` of `flow`, in each export: the line of the
+# body that calls the helper, since the helper's own is the same for each call.
+# The last two are made of the sidecar's reading of the source, which still
+# says the helper's own line.
+HELPERS_NODE = {
+    "a run": "h = passed(p.Out)",
+    "a body that fails": "h = passed(p.Out)",
+    "a file that does not import": "made = Pass()",
+    "the sidecar": "made = Pass()",
+}
 ENDS = {
     "a body that fails": "    not_a_name_of_this_file()\n",
     "a file that does not import": "\n\nimport not_a_module_of_this_test\n",
@@ -1392,18 +1410,33 @@ def _nodes(path: Path, text: str, export: str, workflow: str) -> list[dict[str, 
     return nodes
 
 
-@pytest.mark.parametrize("export", EXPORTS)
+@pytest.mark.parametrize("export", HELPERS_NODE)
 @pytest.mark.parametrize("workflow", WRITTEN_AT)
 def test_a_node_says_where_it_is_written_in_every_export(
     tmp_path: Path, workflow: str, export: str
 ) -> None:
     """Each node has one `location`, its file and its line, where an editor
     lists what is said of it. In a plan, `meta.source`, where an editor's jump
-    to a node goes, is the same place."""
+    to a node goes, is the line that makes the node, a helper's own too."""
     nodes = _nodes(tmp_path / "flow.py", PLACES, export, workflow)
 
     lines = {name: _line(PLACES, at) for name, at in WRITTEN_AT[workflow].items()}
+    if workflow == "flow":
+        lines["h"] = _line(PLACES, HELPERS_NODE[export])
     assert {node["id"].rsplit(":", 1)[-1]: node["location"]["line"] for node in nodes} == lines
     for node in nodes:
         if export != "the sidecar" and node["kind"] == "internal":
-            assert node["meta"]["source"] == node["location"]
+            made_at = _line(PLACES, "made = ") if node["label"] == "h" else lines[node["label"]]
+            assert node["meta"]["source"] == {**node["location"], "line": made_at}
+
+
+@pytest.mark.parametrize("export", ["a run", "a body that fails"])
+def test_a_node_made_in_a_block_says_the_line_of_its_statement(
+    tmp_path: Path, export: str
+) -> None:
+    """A node in an arm of an `if`; one that a helper makes, called in the arm,
+    at the line of the call; and those of a `for`, which have one line."""
+    nodes = _nodes(tmp_path / "flow.py", BLOCKS, export, "blocks")
+
+    made_by = ["a = Pass()", "b = passed(a.Out)", "c = Pass()", "c = Pass()"]
+    assert [node["location"]["line"] for node in nodes] == [_line(BLOCKS, at) for at in made_by]
