@@ -3,7 +3,8 @@
 `if_(p.Out == "PASS")` compares the port: a body runs once, before any node
 fires, so the condition was `False` for the whole run, and `not p.Out` and
 `p.Out and q.Out` were constants too, without a word. A run refuses each at
-its line, and both drawings and the edits say the same words.
+its line, and both drawings and the edits say the same words. So is
+`p.Out >> q.In`, which connects nothing.
 """
 
 from __future__ import annotations
@@ -136,7 +137,7 @@ HOW = {
 
 #: What a body writes, the port it is said of, its use and its line in the
 #: body; the node a drawing shows it on.
-REFUSED: dict[str, tuple[str, str, str, int, str]] = {
+REFUSED: dict[str, tuple[str, str, Any, int, str]] = {
     "equal": ('c = if_(p.Out == "PASS")', "p.Out", "compared", 1, "c"),
     "a-value-first": ('c = if_("PASS" == p.Out)', "p.Out", "compared", 1, "c"),
     "unequal": ("c = if_(p.Out != 3)", "p.Out", "compared", 1, "c"),
@@ -190,8 +191,59 @@ REFUSED: dict[str, tuple[str, str, str, int, str]] = {
     ),
 }  # fmt: skip
 
+#: `>>` and `<<`: the sign and what the refusal says to write, as `use`.
+INTO = ", where b.In is the port it goes into"
+FROM = ", where a.Out is the port it comes from"
+SHIFTS = {
+    "a-shift": ("p.Out >> t.In", "p.Out", (">>", "connect(p.Out, t.In)"), 1, "p"),
+    "a-shift-to-the-left": ("t.In << p.Out", "t.In", ("<<", "connect(p.Out, t.In)"), 1, "t"),
+    "a-chain": ("p.Out >> t.In >> t.Out", "p.Out", (">>", "connect(p.Out, t.In)"), 1, "p"),
+    "a-chain-from-the-right": (
+        "p.Out >> (q.Out >> t.In)", "q.Out", (">>", "connect(q.Out, t.In)"), 1, "q",
+    ),
+    "into-the-workflow-s-own": (
+        'p.Out >> "Seen"', "p.Out", (">>", 'connect(p.Out, "Seen")'), 1, "p",
+    ),
+    "from-the-workflow-s-own": (
+        '"Go" >> t.In', "t.In", (">>", 'connect("Go", t.In)'), 1, "t",
+    ),
+    "the-workflow-s-own-to-the-left": (
+        '"Seen" << p.Out', "p.Out", ("<<", 'connect(p.Out, "Seen")'), 1, "p",
+    ),
+    "a-name-of-the-workflow-s-own": (
+        'o = "Seen"\np.Out >> o', "p.Out", (">>", 'connect(p.Out, "Seen")'), 2, "p",
+    ),
+    "into-an-if": (
+        "i = if_(True)\np.Out >> i.cond", "p.Out", (">>", "connect(p.Out, i.cond)"), 2, "p",
+    ),
+    "from-a-loop": (
+        "l = loop([1])\nl.item >> t.In", "l.item", (">>", "connect(l.item, t.In)"), 2, "l",
+    ),
+    "a-shift-by-names": (
+        "o = p.Out\nn = t.In\no >> n", "p.Out", (">>", "connect(p.Out, t.In)"), 3, "p",
+    ),
+    "a-node-for-its-port": ("p.Out >> t", "p.Out", (">>", f"connect(p.Out, b.In){INTO}"), 1, "p"),
+    "many-ports": ("p.Out >> [t.In]", "p.Out", (">>", f"connect(p.Out, b.In){INTO}"), 1, "p"),
+    "nothing-to-the-right": ("None >> t.In", "t.In", (">>", f"connect(a.Out, t.In){FROM}"), 1, "t"),
+    "given-to-an-if": ("c = if_(p.Out >> t.In)", "p.Out", (">>", "connect(p.Out, t.In)"), 1, "c"),
+    "a-shift-in-a-branch": (
+        "i = if_(True)\nwith i.then:\n    p.Out >> t.In\n    k = Send(given=1)",
+        "p.Out", (">>", "connect(p.Out, t.In)"), 3, "p",
+    ),
+    "by-a-number": ("c = if_(p.Out >> 2)", "p.Out", "computed with", 1, "c"),
+    "a-number-by-it": ("c = if_(2 << p.Out)", "p.Out", "computed with", 1, "c"),
+}  # fmt: skip
+REFUSED |= {
+    form: (f"t = Two()\n{body}", port, use, line + 1, on)
+    for form, (body, port, use, line, on) in SHIFTS.items()
+}
 
-def _said(port: str, use: str, line: int, file: str = "flow.py") -> str:
+
+def _said(port: str, use: str | tuple[str, str], line: int, file: str = "flow.py") -> str:
+    if isinstance(use, tuple):
+        sign, write = use
+        see = f"See line {FIRST + line - 1} of {file}."
+        return f'"{sign}" connects no ports. {see} Write {write}.'
     return (
         f"{port} is a port, not the value it sends. See line {FIRST + line - 1} of {file}. "
         f"{HOW[use]}"
@@ -273,6 +325,26 @@ def test_a_port_used_as_a_value_is_refused_and_drawn_so(tmp_path: Path, form: st
     assert _shown(drawn["graph"]["nodes"], "meta", "label") == {on: [said]}
 
 
+def test_ports_joined_by_an_operator_have_no_edge_in_a_drawing(tmp_path: Path) -> None:
+    """And what follows in the block is drawn, by the replay too."""
+    body = (
+        "t = Two()\ni = if_(True)\nwith i.then:\n    p.Out >> t.In >> t.Out\n"
+        "    t.In << q.Out\n    k = Send(given=1)"
+    )
+    path = _file(tmp_path, body)
+    said = [
+        _said("p.Out", (">>", "connect(p.Out, t.In)"), 4),
+        _said("t.In", ("<<", "connect(q.Out, t.In)"), 5),
+    ]
+    replayed = build_partial_graph(str(path), "flow", _refused(path))
+    assert [e["message"] for e in replayed["errors"]] == said
+    assert "k" in {node["label"] for node in replayed["graph"]["nodes"]}
+    assert replayed["graph"]["edges"] == []
+    graph = _sidecar(path)
+    assert [message for message, _line in _errors(graph)] == said
+    assert graph["edges"] == []
+
+
 #: What says nothing of the port's value, or only some runs come to.
 LEFT = {
     "is-none": "c = if_(p.Out is None)",
@@ -284,7 +356,7 @@ LEFT = {
     "given-to-a-node": "k = Send(given=p.Out)",
     "given-to-a-nested-workflow": "k = child(k=p.Out)",
     "in-a-list": "ports = [p.Out, q.Out]\nl = loop(ports)",
-    "connected": 'p.Out >> "Seen"',
+    "connected": 'connect(p.Out, "Seen")',
     "a-helper-that-asks-for-none": "wired_well(p.Out)\nwired_well()",
     "a-field-of-the-name": 'n = Named()\nc = if_(n.Out == "x")',
 }
@@ -390,6 +462,14 @@ UNREAD = {
     "a-frozen-library-s-frame": ("\n3 in Row(p.Out)", "p.Out", "compared", 2),
     "a-generated-method": ("\nPair(p.Out) == Pair(3)", "p.Out", "compared", 2),
     "the-index-of-a-port": ("[q.Out].index(p.Out)", "q.Out", "compared with a port", 1),
+    "a-shift-by-a-function": (
+        "operator.rshift(p.Out, q.Out)", "p.Out", (">>", "connect(p.Out, q.Out)"), 1,
+    ),
+    "a-shift-in-a-block": (
+        "for x in [q]:\n    p.Out >> x.Out", "p.Out", (">>", "connect(p.Out, q.Out)"), 2,
+    ),
+    "a-shift-in-place": ("o = p.Out\no >>= q.Out", "p.Out", (">>", "connect(p.Out, q.Out)"), 2),
+    "a-node-shifted": ("p >> q.Out", "q.Out", (">>", f"connect(a.Out, q.Out){FROM}"), 1),
     "a-node-of-two-names": ("_n = Send(given=1)\nn = _n\nn.Out == 3", "n.Out", "compared", 3),
 }  # fmt: skip
 
@@ -674,10 +754,12 @@ def test_a_port_is_what_it_was_outside_a_body() -> None:
             hash(port)
         for ask in (
             lambda p: p < 1, lambda p: 1 + p, lambda p: p % 2, lambda p: -p, lambda p: 1 in p,
+            lambda p: p >> m.In, lambda p: m.In << p, lambda p: p >> "Out", lambda p: "In" >> p,
         ):  # fmt: skip
             with pytest.raises(TypeError) as python_s:
                 ask(port)
             assert not isinstance(python_s.value, PortIsNoValue)
+    assert graph.connections == []
 
 
 # ── The edits ──────────────────────────────────────────────────────────
@@ -713,6 +795,27 @@ def test_an_edit_that_would_use_a_port_as_a_value_is_refused(
     assert (reply.diagnostic or {}).get("code") == CODE
     assert reply.message.startswith("p.Out is a port, not the value it sends. ")
     assert path.read_bytes() == before
+
+
+def test_an_edit_that_would_join_ports_by_an_operator_is_refused(tmp_path: Path) -> None:
+    path = _file(tmp_path, "t = Two()\nc = if_(True)\nk = Send(given=1)")
+    before = path.read_bytes()
+    for op, args in (
+        ("createIf", {"name": "d", "condition_expr": "p.Out >> t.In"}),
+        ("createNode", {"name": "d", "type": "Send", "expressions": {"given": "[t.In << p.Out]"}}),
+        (
+            "updateNodeParameter",
+            {"entity": "k", "parameterName": "given", "newValue": "p.Out >> t.In"},
+        ),
+    ):
+        reply = _handle_request(
+            {"file": str(path), "op": f"wfpy.{op}", "args": {"workflow": "flow", **args}}
+        )
+        assert reply.status == "error", reply
+        assert (reply.diagnostic or {}).get("code") == CODE
+        sign = "<<" if "<<" in str(args) else ">>"
+        assert reply.message == f'"{sign}" connects no ports. Write connect(p.Out, t.In).'
+        assert path.read_bytes() == before
 
 
 def test_an_edit_takes_a_value_and_a_port(tmp_path: Path) -> None:
