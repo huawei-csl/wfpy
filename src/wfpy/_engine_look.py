@@ -214,12 +214,24 @@ class Look:
         elif (
             self.failed
             and said["state"] != "no-engine"  # it says what of the engine is missing
-            and f"'{self.engine.name}'" not in said["reason"]
         ):
             # Whose code it was, where its process ended.
-            whose = f"This was the engine '{self.engine.name}'"
-            said["reason"] = f"{said['reason'].rstrip('.')}. {whose}"
+            said["reason"] = self._whose(said["reason"]).removesuffix(".")
         return {**said, "misfits": [self._refused(no) for no in refusals]}
+
+    def _whose(self, said: str) -> str:
+        """An error of a request, with whose word it is where it does not say."""
+        if self.of_the_hub or f"'{self.engine.name}'" in said:
+            return said
+        its = f"This was the engine '{self.engine.name}'."
+        if "\n" in said:  # its last line may be a command
+            return f"{said}\n  {its}"
+        return f"{said}{'' if said.endswith(('.', '!', '?')) else '.'} {its}"
+
+    def say_whose(self, failed: Exception) -> None:
+        """That of a ``pull`` that failed: the line names no engine else, as
+        that of a run does."""
+        failed.args = (self._whose(str(failed)),)
 
     def pulled(self, before: _ready_notes.Question, reply: dict[str, Any]) -> None:
         """What the look of a ``pull`` said, asked as ``before``: that the model
@@ -425,10 +437,13 @@ def of_a_hub_lora(host: HostSpec, lora: LoraTable, **of: Any) -> Look:
     return Look(engine, host, request, table=lora, of=of)
 
 
-def of_table(name: str, workspace: str, revision: str | None = None) -> Look:
+def of_table(
+    name: str, workspace: str, revision: str | None = None, variant: str | None = None
+) -> Look:
     """The look for the model of a table that no agent is named with (``wfpy
-    models list --check``, ``wfpy models pull``): one ask, of no agent. Its
-    process ends with it."""
+    models list --check``, ``wfpy models pull``, whose ``revision`` and
+    ``variant`` come before the table's): one ask, of no agent. Its process
+    ends with it."""
     import types
 
     from wfpy._engines import engine_of
@@ -440,7 +455,8 @@ def of_table(name: str, workspace: str, revision: str | None = None) -> Look:
     # What it is to make is the agent's to say: known where there is one thing.
     kind = makes[0] if len(makes) == 1 else ""
     revision = revision or table.revision
-    look = of_model(resolved, load_request(resolved, kind, revision, table.variant, False))
+    variant = variant or table.variant
+    look = of_model(resolved, load_request(resolved, kind, revision, variant, False))
     del look.request["key"]
     look.asks = [{"agent": None, "inputs": [], "options": {}}]
     return look

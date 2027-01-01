@@ -382,7 +382,7 @@ def test_a_note_is_one_line_and_runs_nothing(tmp_path: Path, host: ModelHost) ->
             "job.write_sound({**request['outputs'][0], 'path': '/no/such/folder.wav'}, "
             "[0.5, -0.5] * 4000, 8000)",
             "failed",
-            "FileNotFoundError: ",
+            "the file of 'Sound' was not written: FileNotFoundError: ",
             True,
         ),
         (

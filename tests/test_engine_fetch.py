@@ -15,6 +15,7 @@ import itertools
 import json
 import os
 import re
+import shlex
 import signal
 import subprocess
 import sys
@@ -43,7 +44,7 @@ from wfpy import connectors
 from wfpy._engines import EngineRefused, read
 from wfpy._failure_fields import fields_of
 from wfpy._model_host_client import ModelHost, ModelHostDied, ModelHostError, ModelHostTimeout
-from wfpy._models_needed import ModelsMissing
+from wfpy._models_needed import ModelsMissing, pull_argv
 from wfpy._stdio_runtime import LineWriter
 
 pytestmark = pytest.mark.skipif(os.name != "posix", reason="processes and signals of POSIX")
@@ -549,6 +550,34 @@ def test_of_two_files_read_at_once_the_one_that_goes_on_is_said(paint: Paint) ->
     assert last["bytesChecked"] == 13
 
 
+@pytest.mark.parametrize("done, still", [(2, None), (1, 4)], ids=["all-here", "one-to-come"])
+def test_a_hash_that_ended_short_is_not_said_once_every_file_is_here(
+    paint: Paint, done: int, still: int | None
+) -> None:
+    """An engine that stops reading a file before its size says no end of it:
+    the download was said to check that file to its end, with no time left."""
+    paint.does(
+        fetch="job.progress(files=2, bytes_total=9)\n"
+        "    job.progress(checking=('a', 9, 4))\n"
+        f"    job.progress(files_done={done}, bytes_done=9)"
+    )
+    events: list[dict[str, Any]] = []
+    gen.pull_model("oil", workspace=str(paint.folder), progress=events.append)
+    last = [one for one in events if "bytesChecked" in one][-1]
+    assert (last["bytesChecked"], (last.get("checking") or {}).get("bytesChecked")) == (4, still)
+
+
+def test_a_download_has_no_room_to_ask_for(
+    paint: Paint, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """`job.room` is for what has the model's device. In a `fetch` it said the
+    name of a class of wfpy's."""
+    paint.does(fetch="job.room(100, 'a file')")
+    status, said = _wfpy(capsys, "models", "pull", "oil")
+    assert status == 1 and "_EnginesHost" not in said
+    assert "job.room is for a function that has the model's device, and a download has none" in said
+
+
 def test_a_file_that_is_fetched_again_is_held_to_its_hash_no_more(paint: Paint) -> None:
     """What was read of it was read. Its next check is counted beside it."""
     fetch = (
@@ -633,6 +662,9 @@ def test_a_download_that_fails_says_why(
     end = _lines(said)[-1]
     assert (status, end["outcome"], end["code"]) == (1, "failed", code), end
     assert says in end["message"], end
+    # Whose word it is, as a run says it: an engine's own may read as wfpy's.
+    assert end["message"].count("'paint'") == 1, end
+    assert end["message"].startswith(("oil: ", "the model 'oil' ")), end
     status, said = _wfpy(capsys, "models", "pull", "oil")
     assert status == 1 and says in said and "Traceback" not in said
     with pytest.raises(ModelHostError) as err:
@@ -649,20 +681,79 @@ def test_an_engine_that_cannot_tell_is_asked_to_download_and_says_so_after(
     assert "its engine cannot tell whether the model 'oil' is here: its hub keeps the list" in said
 
 
-def test_a_pull_of_a_revision_is_for_an_engine_that_takes_one(
-    paint: Paint, capsys: pytest.CaptureFixture[str]
+@pytest.mark.parametrize("key", ["revision", "variant"])
+def test_a_pull_of_a_revision_or_a_variant_is_for_an_engine_that_takes_one(
+    paint: Paint, capsys: pytest.CaptureFixture[str], key: str
 ) -> None:
-    paint.project.tables('revision = "v1"\n')
-    assert _wfpy(capsys, "models", "pull", "oil", "--revision", "v2")[0] == 0
-    assert {x["table"]["revision"] for x in paint.asked("look", "fetch")} == {"v2"}
-    _wfpy(capsys, "models", "pull", "oil", "--discard", "--revision", "v2")
-    assert {x["table"]["revision"] for x in paint.asked("discard")} == {"v2"}
+    paint.project.tables(f'{key} = "v1"\n')
+    assert _wfpy(capsys, "models", "pull", "oil", f"--{key}", "v2")[0] == 0
+    assert {x["table"][key] for x in paint.asked("look", "fetch")} == {"v2"}
+    _wfpy(capsys, "models", "pull", "oil", "--discard", f"--{key}", "v2")
+    assert {x["table"][key] for x in paint.asked("discard")} == {"v2"}
     paint.project.tables()
     file = paint.engine / "engine.toml"
-    file.write_text(file.read_text().replace("revision = {}\n", ""))
-    status, said = _wfpy(capsys, "models", "pull", "oil", "--revision", "v2")
-    assert status == 1 and "the engine 'paint' takes no revision" in said
+    file.write_text(file.read_text().replace(f"{key} = {{}}\n", ""))
+    status, said = _wfpy(capsys, "models", "pull", "oil", f"--{key}", "v2")
+    assert status == 1 and f"the engine 'paint' takes no {key}" in said
     assert not paint.asked()
+
+
+@pytest.mark.parametrize("by", ["needed", "run", "firing"])
+@pytest.mark.parametrize("option", ["revision", "variant"])
+def test_the_pull_that_is_printed_fetches_what_the_agent_asks(
+    paint: Paint, capsys: pytest.CaptureFixture[str], option: str, by: str
+) -> None:
+    """An agent's own revision or variant, which the table does not say, makes
+    another model: the command without it fetched the table's, and the run was
+    refused again with the same command, for ever."""
+    code = paint.engine / "engine.py"
+    one = code.read_text()
+    its_file = f'"weights" + str(asked["table"].get("{option}") or "")'
+    assert one.count('"weights" if') == 1
+    code.write_text(one.replace('"weights" if', f"{its_file} if"))
+    paint.project.agents(oil={option: "v2"})
+    if by == "needed":
+        [row] = _needed(capsys)[1]["needed"]
+        pull = row["pull"]
+    elif by == "run":
+        with pytest.raises(ModelsMissing) as refused:
+            paint.project.run("oil")
+        line = re.search(r"wfpy models pull .*", str(refused.value))
+        assert line is not None
+        pull = shlex.split(line[0])
+    else:
+        with pytest.raises(ModelHostError) as err:
+            paint.project.run("oil", allow_missing_models=True)
+        pull = fields_of(err.value)["pull"]
+        assert f"wfpy models pull oil --{option} v2\n" in str(err.value)
+    assert pull[3:6] == ["oil", f"--{option}", "v2"]
+    status, said = _wfpy(capsys, *pull[1:])
+    assert status == 0, said
+    assert _needed(capsys)[1]["needed"][0]["state"] == "ready"
+    paint.project.run("oil")
+    # A table that says it has no need of it in the command.
+    (paint.home / "weightsv2").unlink()
+    paint.project.tables(f'{option} = "v2"\n')
+    assert f"--{option}" not in _needed(capsys)[1]["needed"][0]["pull"]
+
+
+@pytest.mark.parametrize("by", ["pull", "run"])
+def test_a_downloads_line_names_the_revision_that_is_fetched(
+    paint: Paint, capsys: pytest.CaptureFixture[str], by: str
+) -> None:
+    """The one of the command line or of the agent, and not the table's."""
+    if by == "pull":
+        paint.project.tables('revision = "v1"\n')
+        status, said = _wfpy(capsys, "models", "pull", "oil", "--revision", "v2")
+        assert status == 0, said
+    else:
+        paint.project.agents(oil={"revision": "v2"})
+        paint.project.run("oil", allow_model_download=True)
+        said = capsys.readouterr().out
+    assert [line[line.index("downloading ") :] for line in said.splitlines()
+            if "downloading " in line] == [
+        f"downloading {'model ' if by == 'run' else ''}oil (oil@v2) into {paint.home}"
+    ]  # fmt: skip
 
 
 def test_an_engine_that_downloads_nothing_says_how_to_get_its_files(
@@ -1645,6 +1736,39 @@ def test_a_run_that_may_download_has_the_engine_do_it_before_the_load(
     assert "fetch" not in [x["function"] for x in paint.asked()]
 
 
+@pytest.mark.parametrize("fetches", ["its model", "its LoRA"])
+def test_a_load_does_not_count_the_download_of_another_agents(
+    paint: Paint, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], fetches: str
+) -> None:
+    """Two agents of one model: the second waits for the first's load. Its
+    ``load_timeout_s`` counted the first's download, so with wfpy's own 900 s it
+    failed beside any download of more than a quarter of an hour."""
+    if fetches == "its LoRA":
+        _with_a_lora(paint)
+    of_oil = {"loras": {"ink": 0.5}} if fetches == "its LoRA" else {}
+    lora = '[loras.ink]\nmodel = "org/ink"\n' if of_oil else ""
+    paint.project.tables(f'host = "easel"\n{lora}[hosts.easel]\nload_timeout_s = 2\n')
+    paint.project.agents(oil=[of_oil, {}])
+    paint.does(
+        fetch="""open(HOME + "/holding", "w").close()
+    for done in range(1, 31):
+        job.progress(bytes_total=30, bytes_done=done)
+        time.sleep(0.15)"""
+    )
+    real = client.generate
+
+    def second(host: Any, load: Any, request: dict[str, Any], **more: Any) -> Any:
+        if request["label"] == "oil2":
+            until((paint.home / "holding").exists)
+        return real(host, load, request, **more)
+
+    monkeypatch.setattr(client, "generate", second)
+    made = paint.project.run("oil", "oil2", allow_model_download=True)
+    assert made["Outoil"] and made["Outoil2"]
+    said = capsys.readouterr().out
+    assert said.count(": downloading ") == said.count("oil: downloading ") > 0
+
+
 def test_a_run_that_may_not_download_says_the_command(
     paint: Paint, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -1854,11 +1978,17 @@ def test_a_run_has_the_engine_download_a_lora_too(
     assert order.index("fetch") < order.index("load")
 
 
+@pytest.mark.parametrize("named", [("--model", "oil"), ()], ids=["named", "the-only-one"])
 def test_a_lora_is_pulled_by_the_engine_of_the_model_it_is_for(
-    paint: Paint, capsys: pytest.CaptureFixture[str]
+    paint: Paint, capsys: pytest.CaptureFixture[str], named: tuple[str, ...]
 ) -> None:
+    """The one that the command names, or the one of the project that takes
+    LoRAs: it was the hub's, and its pull asked the hub for a name of another
+    place's."""
     _with_a_lora(paint)
-    pull = ("models", "pull", "--lora", "ink", "--model", "oil")
+    pull = ("models", "pull", "--lora", "ink", *named)
+    (row,) = _listed(capsys)[1]
+    assert (row["engine"], row["forModel"], row["state"]) == ("paint", "oil", "not-cached")
     status, said = _wfpy(capsys, *pull)
     assert (status, _timeless(said)) == (0, [
         f"downloading LoRA ink (org/ink) into {paint.home}",
@@ -1867,11 +1997,88 @@ def test_a_lora_is_pulled_by_the_engine_of_the_model_it_is_for(
     ])  # fmt: skip
     assert _wfpy(capsys, *pull)[1] == f"ink: on this machine already, in {paint.home / 'ink'}\n"
     assert _needed(capsys)[0] == 0
+    assert _listed(capsys)[1][0]["state"] == "ready"
     paint.does(discard=_DISCARD)
     assert _wfpy(capsys, *pull, "--discard")[0] == 0
     assert paint.asked("discard")[-1]["what"] == "lora"
     status, said = _wfpy(capsys, "models", "pull", "oil", "--model", "oil")
     assert status == 2 and "--model goes with a LoRA" in said
+    status, said = _wfpy(capsys, *pull, "--variant", "fp16")
+    assert status == 2 and "--variant goes with a model" in said
+
+
+def test_a_lora_that_may_be_for_several_models_asks_which(
+    paint: Paint, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A LoRA's table names no model, and two engines look in two places."""
+    _with_a_lora(paint)
+    more = '[loras.ink]\nmodel = "org/ink"\n[models.{0}]\nmodel = "org/{0}"\n{1}'
+    paint.project.tables(more.format("vega", ""))
+    asks = (
+        "name the model that the LoRA 'ink' is for, with --model oil or --model vega: the engine "
+        "of a model is what finds its LoRAs"
+    )
+    for how in ((), ("--discard",)):
+        status, said = _wfpy(capsys, "models", "pull", "--lora", "ink", *how)
+        assert (status, said) == (1, f"Error: {asks}\n")
+    (row,) = _listed(capsys)[1]
+    assert (row["engine"], row["forModel"]) == (None, None)
+    assert (row["state"], row["reason"]) == ("unchecked", asks)
+    # Two of one engine: its name is known, and not which of them.
+    paint.project.tables(more.format("water", 'engine = "paint"\n'))
+    (row,) = _listed(capsys)[1]
+    assert (row["engine"], row["forModel"], row["state"]) == ("paint", None, "unchecked")
+    # A host is enough where one of them alone runs on it.
+    paint.project.tables(more.format("vega", 'host = "a"\n[hosts.a]\n'))
+    status, said = _wfpy(capsys, "models", "pull", "--lora", "ink", "--host", "default")
+    assert status == 0 and f"ink: downloaded, in {paint.home / 'ink'}" in said, said
+
+
+def test_the_pull_of_a_lora_of_the_hubs_names_its_model_beside_another_engine(
+    paint: Paint,
+) -> None:
+    """Without it the command that a run prints would be refused, or go by the
+    engine of another model."""
+    _with_a_lora(paint)
+    paint.project.tables('[loras.ink]\nmodel = "org/ink"\n[models.vega]\nmodel = "org/vega"\n')
+    vega = connectors.load_models(str(paint.folder))["vega"]
+    assert vega.of_the_hub
+    pull = pull_argv(str(paint.folder), lora="ink", model=vega)
+    assert pull[:7] == ["wfpy", "models", "pull", "--lora", "ink", "--model", "vega"]
+    # Where every model is the hub's, the hub is where it goes by itself.
+    (paint.folder / ".wfpy" / "connectors.toml").write_text('[models.vega]\nmodel = "org/vega"\n')
+    assert "--model" not in pull_argv(str(paint.folder), lora="ink", model=vega)
+
+
+def test_a_lora_of_an_engine_that_downloads_none_is_looked_for(
+    paint: Paint, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Its row says whether it is here, as its engine does, and how to get it."""
+    _with_a_lora(paint)
+    paint.answers('["look"]')
+    said, (row,) = _listed(capsys)
+    assert (row["engine"], row["state"]) == ("paint", "not-cached")
+    assert row["fix"][0].startswith("wfpy cannot download it: the engine 'paint' keeps its own")
+    status, said = _wfpy(capsys, "models", "pull", "--lora", "ink")
+    assert (status, said) == (1, "Error: the engine 'paint' of 'oil' downloads no LoRA\n")
+    (paint.home / "ink").write_bytes(b"i")
+    assert _listed(capsys)[1][0]["state"] == "ready"
+    # A mistake in the engine is said, and the hub is not asked in its place.
+    paint.answers('["look", "nosuch"]')
+    (row,) = _listed(capsys)[1]
+    assert (row["engine"], row["forModel"], row["state"]) == ("paint", "oil", "no-engine")
+    assert "nosuch" in row["reason"]
+    status, said = _wfpy(capsys, "models", "pull", "--lora", "ink")
+    assert status == 1 and "nosuch" in said, said
+
+
+def _listed(capsys: pytest.CaptureFixture[str]) -> tuple[str, list[dict[str, Any]]]:
+    """``wfpy models list --check``: as a person reads it, and the LoRAs' rows."""
+    said = _wfpy(capsys, "models", "list", "--check")[1]
+    rows = json.loads(_wfpy(capsys, "models", "list", "--check", "--json")[1])["loras"]
+    (named,) = {row["forModel"] for row in rows}
+    assert ("for the model " in said) == (named is not None), said
+    return said, rows
 
 
 @pytest.mark.parametrize("more", [(), ("--json-lines",), ("--discard",)], ids=str)

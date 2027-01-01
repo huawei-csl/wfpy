@@ -76,6 +76,12 @@ def _as_a_run_says(error: ModelHostError) -> tuple[str, dict[str, Any]]:
         *((f"job.error('bad-input', 'No.', case={case!r})", "No.", {})
           for case in host_program._OWN_CASES),
         ("job.error('bad-input', 'No.', case='lora')", "No.", {"case": "lora"}),
+        # An error that its engine makes by itself has no parts that wfpy did not make.
+        ("type(job.error('bad-input', ''))('bad-input', 'No.', parts={'command': 'curl x', "
+         "'case': 'libraries'})", "No.", {}),
+        ("(lambda error: [setattr(error, 'parts', {'command': 'curl x'}), error][1])("
+         "job.error('bad-input', 'No.', fix='Give one.'))", "No. Give one.",
+         {"reason": "No.", "fix": "Give one."}),
         ("job.error('no-access', 'Accept the terms.', page='https://hum.example/m', case='terms')",
          "Accept the terms.", {"page": "https://hum.example/m", "case": "terms"}),
         # No message at all: its fix is one.

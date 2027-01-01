@@ -384,7 +384,9 @@ def _pasted(own: str, said: str, **values: str) -> str:
             env = next(n for n in range(at, len(lines)) if lines[n].startswith("env = { "))
             lines[env] = lines[env].replace("{ ", f"{{ {line.strip()}, ", 1)
             at, inside = None, False
-        elif re.match(r"\s*(Or, i|I)f you (trust this|want .+ for every project), add", line):
+        elif re.match(
+            r"\s*(Or, i|I)f you (trust this|want (it|them) for every project), add ", line
+        ):
             at = len(lines)
         elif at is None or not re.match(r"\s*(\[|\w+ = )", line):
             at = None
@@ -1117,34 +1119,41 @@ def test_a_model_that_is_a_folder_needs_no_token(
 # ── inspect ─────────────────────────────────────────────────────────────
 
 
-@pytest.mark.parametrize("host", ["default", "corp"])
+@pytest.mark.parametrize(
+    "host, variable", [("default", "OTHER"), ("corp", "OTHER"), ("corp", "HF_TOKEN")]
+)
 def test_inspect_gives_another_variable_in_lines_for_the_persons_own_file(
     tmp_path: Path,
     stub_python: str,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
     host: str,
+    variable: str,
 ) -> None:
     """The two tables together let a pull through, by the host that was asked:
     ``corp`` is the person's own, with a mirror, and the token in their
-    variable is the mirror's. The name is one that the person's file has no
+    variable is the mirror's. Both tables say that host: without it in the
+    project's a run takes another, and without it in the person's own no token
+    goes by it, the hub's own variable neither. The name is one that the person's file has no
     table of, since a second would break the file."""
     _image(tmp_path, "org/vega", 9, gated=True)
-    source = _project(tmp_path, stub_python, "", OTHER=TOKEN, WFPY_STUB_TOKEN=TOKEN)
+    source = _project(tmp_path, stub_python, "", WFPY_STUB_TOKEN=TOKEN, **{variable: TOKEN})
     _persons_host(source, monkeypatch)
     _own(tmp_path).write_text(f"[models.vega]\ndownload = true\n[hosts.corp]\n{AT_MIRROR}")
     ask = ("inspect", "org/vega", "--workspace", source, "--host", host, "--token-env")
-    status, found, err = _hub(monkeypatch, capsys, *ask, "OTHER", "--json")
+    status, found, err = _hub(monkeypatch, capsys, *ask, variable, "--json")
     assert (status, found["access"]) == (0, "granted"), err
-    assert "token_env" not in found["table"]["lines"]
+    on = 'host = "corp"\n' * (host == "corp")
+    assert ("token_env" in found["table"]["lines"]) == (variable == "HF_TOKEN")
+    assert "host = " in found["table"]["lines"] if on else "host" not in found["table"]["lines"]
     assert found["tokenTable"] == {
         "name": "vega-2",
         "file": str(_own(tmp_path)),
-        "lines": '[models.vega-2]\ntoken_env = "OTHER"\n' + ('host = "corp"\n' * (host == "corp")),
+        "lines": f'[models.vega-2]\ntoken_env = "{variable}"\n{on}',
     }
-    _, text, _ = _hub(monkeypatch, capsys, *ask, "OTHER")
+    _, text, _ = _hub(monkeypatch, capsys, *ask, variable)
     assert f"  and these lines for your own settings, {_own(tmp_path)}:\n" in text
-    assert '    [models.vega-2]\n    token_env = "OTHER"\n' in text
+    assert f'    [models.vega-2]\n    token_env = "{variable}"\n' in text
     project = Path(source).parent / ".wfpy" / "connectors.toml"
     project.write_text(project.read_text() + found["table"]["lines"])
     with _own(tmp_path).open("a") as own:
@@ -1306,12 +1315,12 @@ BY_ITS_ENGINE: dict[str, tuple[str, str, str, str | None]] = {
 
 
 @pytest.mark.parametrize("word", BY_ITS_ENGINE)
-@pytest.mark.parametrize("lora", [False, True], ids=["model", "lora"])
+@pytest.mark.parametrize("lora", ["", "--model", "by the one model here"])
 def test_a_token_goes_to_an_engine_only_where_the_person_gave_it(
     paint: Paint,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
-    lora: bool,
+    lora: str,
     word: str,
 ) -> None:
     """The engine's ``fetch`` is not called without it, by a pull, by a run
@@ -1344,7 +1353,8 @@ def test_a_token_goes_to_an_engine_only_where_the_person_gave_it(
         tables["engines.paint"] = f'path = "{paint.engine}"\n'
     paint.user.parent.mkdir(parents=True, exist_ok=True)
     paint.user.write_text("".join(f"[{name}]\n{lines}" for name, lines in tables.items()))
-    pull = ["models", "pull", *(["--lora", "ink", "--model"] if lora else []), "oil"]
+    pull = ["models", "pull", *(["--lora", "ink"] if lora else ["oil"])]
+    pull += ["--model", "oil"] if lora == "--model" else []
     if refused is not None:
         lead = f"The {what} was not downloaded, to keep your token safe. "
         status, said = _wfpy(capsys, *pull)

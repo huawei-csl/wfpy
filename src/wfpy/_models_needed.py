@@ -176,15 +176,25 @@ def _hosts_of_the_hub(source: str) -> set[str]:
 
 
 def pull_argv(
-    source: str, *, model: Any = None, revision: Any = None, lora: str = "", host: str = "default"
+    source: str,
+    *,
+    model: Any = None,
+    revision: Any = None,
+    variant: Any = None,
+    lora: str = "",
+    host: str = "default",
 ) -> list[str]:
     """The ``wfpy models pull`` of a model's table (``model``), or of a LoRA
-    (its name) into the cache of ``host``, or by the engine of the ``model``
-    it is for: what ``models needed --json`` and a failed firing give as
-    ``pull``."""
+    (its name) for that model, on ``host``: what ``models needed --json`` and a
+    failed firing give as ``pull``. It names the LoRA's model where the command
+    would not go to the hub by itself (`loras_are_the_hubs`). A ``revision`` or
+    a ``variant`` that its table does not say, an agent's own, is in it: without
+    it the command fetches another model, and the run is refused again."""
+    from wfpy._generation_runtime import loras_are_the_hubs
+
     if lora:
         pull = ["wfpy", "models", "pull", "--lora", lora]
-        if model is not None:
+        if model is not None and not (model.of_the_hub and loras_are_the_hubs(source or ".")):
             pull += ["--model", model.name]
         elif host != "default" or _hosts_of_the_hub(source) - {host}:
             pull += ["--host", host]
@@ -192,6 +202,8 @@ def pull_argv(
         pull = ["wfpy", "models", "pull", model.name]
         if revision and revision != model.revision:
             pull += ["--revision", str(revision)]
+        if variant and variant != model.variant:
+            pull += ["--variant", str(variant)]
     return pull + _workspace_flag(source)
 
 
@@ -338,7 +350,7 @@ def _model_entry(
 
     model_id = gen._model_id(table)
     local = Path(model_id).is_absolute()
-    pull = None if local else pull_argv(source, model=table, revision=revision)
+    pull = None if local else pull_argv(source, model=table, revision=revision, variant=variant)
     row: dict[str, Any] = {
         "kind": "model",
         "name": table.name,
@@ -376,9 +388,8 @@ def _lora_entry(
     lora_id = gen._lora_id(lora)
     local = Path(lora_id).is_absolute()
     table = resolved.model
-    # A hub's LoRA is pulled into a host's cache, an engine's own by its model.
-    whose = {"host": resolved.host.name} if table.of_the_hub else {"model": table}
-    pull = None if local else pull_argv(source, lora=lora.name, **whose)
+    its = {"lora": lora.name, "model": table, "host": resolved.host.name}
+    pull = None if local else pull_argv(source, **its)
     row: dict[str, Any] = {
         "kind": "lora",
         "name": lora.name,

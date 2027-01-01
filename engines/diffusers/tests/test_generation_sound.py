@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import struct
+import time
 import wave
 from pathlib import Path
 from typing import Any
@@ -215,6 +216,32 @@ def test_a_sound_agent_makes_one_sound_per_port_each_with_its_seed(
     said = capsys.readouterr().out
     assert f"generated Sound: 1.5 s, 44100 Hz, stereo, seed {seeds[0]}," in said
     assert f"generated Sound1: 1.5 s, 44100 Hz, stereo, seed {seeds[1]}," in said
+
+
+def test_a_cancel_between_two_sounds_starts_no_call_of_the_next(
+    tmp_path: Path, stub_python: str
+) -> None:
+    """It comes as the first is written, after that call's last step. The next
+    call's first step would end it too, once the model had begun again."""
+    folder, gate = _audio_pipeline(tmp_path / "models" / "a"), tmp_path / "gate"
+    gate.mkdir()
+    held = {"WFPY_STUB_GATE": gate, "WFPY_STUB_GATED": "write-1"}
+    with _stub_host(tmp_path, stub_python, **held) as host:
+        host.request(_audio_load(folder), timeout=60)
+        rid = host.submit(_sound_request(tmp_path, folder, {"steps": 2}, (".wav", ".wav")))
+        deadline = time.monotonic() + 60
+        while not (gate / "write-1.reached").exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        host.cancel(rid)
+        # A second request answered: the cancel, sent before it, is there.
+        host.request(_audio_load(folder), timeout=60)
+        (gate / "write-1.open").touch()
+        with pytest.raises(ModelHostError) as err:
+            host.wait(rid, 30)
+        host.forget(rid)
+    assert err.value.code == "cancelled"
+    assert len(_events(tmp_path, "pipe.call")) == 1
+    assert not (tmp_path / "s0.wav").exists() and not (tmp_path / "s1.wav").exists()
 
 
 def test_a_sound_without_seconds_is_the_pipelines_own_length(

@@ -98,8 +98,11 @@ holds there; Windows has no fork.
 from __future__ import annotations
 
 import array
+import builtins
 import collections
 import contextlib
+import errno
+import functools
 import gc
 import importlib.util
 import io
@@ -223,9 +226,12 @@ DOWNLOAD_ARG = "--download"
 #: host is gone (``_end_download_main``).
 END_DOWNLOAD_ARG = "--end-download"
 #: How long such a download waits for that process to end it, its start
-#: included, before it ends by itself (``_end_from_outside``): longer than
-#: the process's own bound (``DOWNLOAD_END_S``, and ``END_LATE_S`` past it).
-END_FROM_OUTSIDE_S = 10.0
+#: included, before it ends by itself (``_end_from_outside``), which can leave
+#: a file: longer than the process's own bound (``DOWNLOAD_END_S``, and
+#: ``END_LATE_S`` past it), and than its start on a computer with far too much
+#: to do, which took more than 10 s where the threads of ten downloads shared
+#: one processor.
+END_FROM_OUTSIDE_S = 30.0
 #: How long a host that ends (the end of its stdin, or its parent gone) waits,
 #: in all, for its downloads to end and their partial files to be removed
 #: (``_end_downloads``): well within the ten seconds wfpy gives a closing host
@@ -446,6 +452,27 @@ def _pip(packages: list[str]) -> str:
     return shlex.join([sys.executable, "-m", "pip", "install", *packages])
 
 
+class _SaidByAnEngine(HostError):
+    """What ``job.error`` gives an engine. Its parts are what `_in_its_parts`
+    made of what the engine said: one that it makes of this class by itself,
+    or changes, has no others, since an editor offers a ``command`` as
+    wfpy's."""
+
+    def __init__(
+        self, code: str, message: str | InParts, *, made: Any = None, parts: Any = None, **more: Any
+    ) -> None:
+        self._made = made
+        super().__init__(code, message, **more)
+
+    @property
+    def parts(self) -> dict[str, Any] | None:
+        return dict(self._made) if self._made is not None else None
+
+    @parts.setter
+    def parts(self, parts: Any) -> None:
+        pass
+
+
 class Cancelled(Exception):
     """Raised at the end of a step of a request that was cancelled."""
 
@@ -581,9 +608,14 @@ class Job:
         #: The time the download of its model or LoRAs took, which the
         #: download's own line says (``answer_ask``), not the load's.
         self.download_s = 0.0
+        #: Told how far that download is, for the loads that wait for this one
+        #: (``Host._note_download``).
+        self.heard: Callable[[str, dict[str, Any]], None] | None = None
 
     def send(self, event: str, **fields: Any) -> None:
         self.host.send({"id": self.cancel.id, "event": event, **fields})
+        if self.heard is not None:
+            self.heard(event, fields)
 
 
 class Engine:
@@ -1416,9 +1448,13 @@ def _oom_message(
 ) -> str:
     """The message of an out-of-memory error; what is loaded besides
     ``model``, which the host releases. A download's process knows none of what
-    is loaded, and a search is of no model, so neither is said."""
+    is loaded, and a search is of no model, so neither is said. The computer's
+    own memory is told from the device's, of which the rest is."""
     on = f" ({device})" if device else ""  # of an engine that chose none by wfpy
     what = f"{doing} '{name}'" if name else doing
+    if _of_the_computer(exc):
+        head = f"the computer of host '{host.name}' ran out of memory {what}: {_first_line(exc)}. "
+        return head + (advice or "Close other programs on it.")
     head = f"host '{host.name}'{on} ran out of memory {what}: {_first_line(exc)}. "
     entries = host.loaded_entries()
     if entries is not None:
@@ -1429,6 +1465,11 @@ def _oom_message(
     return head + (
         f"Give the host more memory, ask for a smaller size, or set an offload in [models.{name}]."
     )
+
+
+def _of_the_computer(exc: BaseException) -> bool:
+    """Whether the computer's own memory ran out, and not its card's."""
+    return isinstance(exc, MemoryError) or getattr(exc, "errno", None) == errno.ENOMEM
 
 
 def _free_memory(torch: Any, device: str) -> None:
@@ -3018,7 +3059,12 @@ class _Fetching:
         kept, checks = now.get("bytes_kept", 0), list(self._checks.values())
         checked = self._read_before + sum(one["bytesChecked"] for one in checks)
         reading = [one for one in checks if one["bytesChecked"] < one["bytes"]]
-        largest = None if files is not None and now.get("files_done") == files else self._largest
+        if files is not None and now.get("files_done") == files:
+            # Every file is here: none is left, and one whose reading ended
+            # short of its size is not read on.
+            largest, reading = None, []
+        else:
+            largest = self._largest
         self._sent_at, self._unsent = time.monotonic(), False
         self.send({"progress": {
             "filesTotal": files,
@@ -3055,6 +3101,12 @@ class _EnginesHost:
 
     def loaded_entries(self) -> None:
         """The models of the host, which this process does not know."""
+
+    def make_room(self, *_asked: Any, **_of: Any) -> None:
+        """``job.room``: there is no model beside which to ask for it."""
+        raise RuntimeError(
+            "job.room is for a function that has the model's device, and a download has none"
+        )
 
 
 def _fetch_by_its_engine(
@@ -3471,7 +3523,10 @@ def _load_in_the_worker(whost: _WorkerHost, engine: Engine, job: Job) -> Any:
     try:
         return engine.load(job.request, job)
     except _oom_of(engine) as exc:
-        said = _oom_message(host, engine.room_device(host)[1], "loading", whost.label, exc)
+        said = _oom_message(
+            host, engine.room_device(host)[1], "loading", whost.label, exc,
+            advice="" if _of_the_computer(exc) else "Give the host more memory.",
+        )  # fmt: skip
         failed = HostError("out-of-memory", said)
     except Exception as exc:  # noqa: BLE001 - raised below
         failed = _without_its_frames(exc)
@@ -3734,6 +3789,17 @@ _BY_NAME = re.compile(
 _A_FILE = re.compile(
     r"\.(whl|zip|t[bglx]z|tar(\.\w+)?)\s*(\[[^\]]*\])?\s*(;.*)?\Z", re.ASCII | re.IGNORECASE
 )
+#: One at an address: a folder or a file by its path, which may have spaces, or
+#: an address that has none, with a name before it and a marker after it as pip
+#: reads them. Two addresses, or a line for a shell, are none.
+_AT_AN_ADDRESS = re.compile(
+    r"(\.{0,2}/|~|[A-Z]:\\).*|([A-Z0-9][\w.\-]*\s*(\[[\w.\-,\s]*\])?\s*@\s*)?"
+    r"[^\s|<>`$;&]*[/:][^\s|<>`$]*(\s+;[^|`$&]*)?",
+    re.ASCII | re.IGNORECASE,
+)
+#: The longest command that is printed: a message's middle is cut
+#: (``MAX_ERROR_CHARS``), and half a command is none.
+MOST_COMMAND_CHARS = 2500
 #: How a package that is none of these is said, which `wfpy engines check` reads.
 NOT_INSTALLED = "wfpy has no command for "
 #: What wfpy alone says that a host lacks. Every other word of
@@ -3747,7 +3813,7 @@ def _is_a_package(text: str) -> bool:
     it too."""
     if re.search(r"(?:^|\s)-", text) or _shown(text) != text or len(text) > MOST_FILE_CHARS:
         return False
-    return _by_name(text) or bool(re.search("[/:]", text))
+    return _by_name(text) or bool(_AT_AN_ADDRESS.fullmatch(text))
 
 
 def _by_name(package: str) -> bool:
@@ -3864,6 +3930,12 @@ def _to_install(
         among = "" if len(every) == 1 else "one or more "
         whose = f", {among}from an address that the engine '{engine}' gives and wfpy does not know"
     also = ", and what only some models need" if some else ""
+    if len(command) > MOST_COMMAND_CHARS:
+        return (
+            f"{lead} install {them}{also}, run {_pip([])} with the names of the {len(every)} "
+            f"packages that the engine '{engine}' gives, which are too long to show here.",
+            None,
+        )
     return f"{lead} install {them}{also}{whose}: {command}", command if known else None
 
 
@@ -4915,6 +4987,8 @@ class _EngineJob:
         #: What wfpy knows of each file it wrote itself (`write_sound`), and
         #: which file that was.
         self._of_wfpy: dict[str, tuple[dict[str, Any], Any]] = {}
+        #: The function that runs (`FolderEngine._call`).
+        self._function = ""
         #: What was said and not read, and what there is still room for.
         self._left_out: list[str] = []
         self._room_left = SAID_BYTES
@@ -4956,10 +5030,10 @@ class _EngineJob:
             name = str(self._asked.get("name") or getattr(self._model, "label", ""))
             said = _oom_message(
                 self._host, self.device or self._engine._device, said, name, cause, self._model,
-                advice=self._engine._advice(name, self),
+                advice=self._engine._advice(name, self, cause),
             )  # fmt: skip
         said, parts = _in_its_parts(said, given, code, self._engine.name)
-        return HostError(str(code), said, untrusted=untrusted, lora=lora, parts=parts)
+        return _SaidByAnEngine(str(code), said, untrusted=untrusted, lora=lora, made=parts)
 
     def option(self, name: str) -> Any:
         options = self._asked.get("options") or {}
@@ -5174,7 +5248,8 @@ class _EngineJob:
         try:
             made = self._sound_written(output, samples, rate)
         except OSError as exc:
-            raise HostError("failed", _error_words(exc)) from exc
+            said = f"the file of '{output['port']}' was not written: {_error_words(exc)}"
+            raise HostError("failed", said) from exc
         except MemoryError as exc:
             traceback.print_exc()
             said = "the computer has too little memory left to write this sound. "
@@ -5389,8 +5464,10 @@ def _inspect_takes(found: dict[str, Any]) -> str:
 
 #: What an engine that ran out of memory was doing, by its function.
 _DOING = {
-    "load": "loading", "generate": "generating with", "fetch": "downloading",
-    "search": "searching",
+    "start": "starting the engine for", "look": "looking for", "fetch": "downloading",
+    "discard": "removing the files of", "weights_mb": "reading the size of",
+    "load": "loading", "generate": "generating with", "search": "searching",
+    "inspect": "reading about",
 }  # fmt: skip
 #: What a loop that gives its work step by step is, and its frame while it can
 #: go on.
@@ -5401,17 +5478,23 @@ _LOOPS = {
 }
 
 
+#: ``BaseExceptionGroup``, of Python 3.11 on.
+_A_GROUP: Any = getattr(builtins, "BaseExceptionGroup", ())
+
+
 def _empty_its_frames(exc: BaseException) -> None:
-    """The frames of the engine's that ``exc``, and each error it was raised
-    in, holds by its traceback: emptied, and the tensors in them go. A frame
-    that has a name for its own error (``failed = ...``, ``raise failed``, or
-    ``kept = error``) is held by it as it holds it, and the two would stay on
-    the device until Python's collector runs. What is still running is left,
-    and so is a loop that the engine keeps for its next call. From Python 3.13
-    its frame says so itself. Before it the end of the frame would be the
-    loop's own, so the loops are looked for, once for the whole error, and one
-    that is still kept when the other frames are empty is left.
-    Called once the error is said: its place is read from these."""
+    """The frames of the engine's that ``exc``, each error it was raised in and
+    each of a group's (``ExceptionGroup``) holds by its traceback: emptied, and
+    the tensors in them go. A frame that has a name for its own error
+    (``failed = ...``, ``raise failed``, or ``kept = error``) is held by it as
+    it holds it, and the two would stay on the device until Python's collector
+    runs. What is still running is left, and so is a loop that the engine keeps
+    for its next call. From Python 3.13 its frame says so itself. Before it the
+    end of the frame would be the loop's own, so the loops are looked for, once
+    for the whole error, and one that is still kept when the other frames are
+    empty is left. One that ``gc.freeze`` has put out of Python's own sight is
+    not found, and is left too: a loop ended by mistake fails its engine's next
+    call. Called once the error is said: its place is read from these."""
     seen: set[int] = set()
     left: list[BaseException | None] = [exc]
     loops: list[Any] = []
@@ -5420,6 +5503,8 @@ def _empty_its_frames(exc: BaseException) -> None:
         if one is not None and id(one) not in seen:
             seen.add(id(one))
             left += [one.__context__, one.__cause__]
+            if isinstance(one, _A_GROUP):
+                left += one.exceptions
             for frame, _ in traceback.walk_tb(one.__traceback__):
                 # The code of one of the three.
                 if sys.version_info < (3, 13) and frame.f_code.co_flags & 0x2A0:
@@ -5427,9 +5512,10 @@ def _empty_its_frames(exc: BaseException) -> None:
                 else:
                     _empty(frame)
     kept = _loops_by_frame() if loops else {}
+    frozen = bool(loops) and gc.get_freeze_count() > 0
     for frame in loops:
         loop = kept.get(id(frame))
-        if loop is None or loop() is None:
+        if loop() is None if loop is not None else not frozen:
             _empty(frame)
 
 
@@ -5593,6 +5679,7 @@ class FolderEngine(Engine):
         ``code`` of the contract's and a ``message``; PyTorch out of memory;
         and any other, `SystemExit` included, after which its process is not
         used again."""
+        given[-1]._function = function
         try:
             return getattr(self._module, function)(*given)
         except Cancelled as exc:
@@ -5677,17 +5764,22 @@ class FolderEngine(Engine):
             f"Detail: {function} returned {said}, of type {type(answer).__name__}"
         )
 
-    def _advice(self, name: str, job: _EngineJob) -> str:
+    def _advice(self, name: str, job: _EngineJob, exc: BaseException) -> str:
         """What makes what a ``job`` was asked fit, of what this engine takes
-        and the model's table does not have yet."""
-        takes, kind = self.about.get("takes") or [], str(job._asked.get("kind") or "")
+        and the model's table does not have yet. What an agent asks for takes
+        its memory as it is made: less of it does not load a model. An offload
+        takes more of the computer's own."""
+        takes = self.about.get("takes") or []
+        makes = job._function == "generate"
+        kind = str(job._asked.get("kind") or "") if makes else ""
+        computer = _of_the_computer(exc)
         # A search is of no model, and a LoRA has no table of a model's.
         of_a_model = bool(name) and job._asked.get("what") != "lora"
         table = (job._asked.get("table") or {}) if job._model is None else job._model.table
         offload, dtype = table.get("offload", "none"), table.get("dtype")
         dtype = dtype.get("default") if isinstance(dtype, dict) else dtype
         halves = {"float16", "bfloat16"} & {*(self.about.get("dtypes") or [])}
-        ways = ["give the host more memory"]
+        ways = ["close other programs on it" if computer else "give the host more memory"]
         if kind == "video":
             # Its decode takes the most: 32 GB is not enough for one of some
             # models where the VAE does not tile.
@@ -5696,7 +5788,7 @@ class FolderEngine(Engine):
             ways += ["ask for fewer frames"] if "frames" in takes else []
         ways += ["ask for a smaller size"] if "size" in takes and kind not in ("", "audio") else []
         ways += ["ask for fewer seconds"] if "seconds" in takes and kind == "audio" else []
-        if "offload" in takes and offload == "none" and of_a_model:
+        if "offload" in takes and offload == "none" and of_a_model and not computer:
             ways.append(f"set an offload in [models.{name}]")
         if halves and dtype == "float32" and of_a_model:
             ways.append(f"set a smaller dtype in [models.{name}]")
@@ -6914,6 +7006,8 @@ class Host:
         self._queue: list[_Waiter] = []
         self.reserved_s = float(os.environ.get("WFPY_MODEL_HOST_RESERVED_S") or RESERVED_S)
         self._load_locks: dict[str, threading.Lock] = {}
+        #: How far the download is of the load that holds that lock.
+        self._downloads: dict[str, dict[str, Any]] = {}
         self._requests: dict[Any, Request] = {}
         # A cancel can be read before the request it names has started.
         self._early_cancels: collections.OrderedDict[Any, None] = collections.OrderedDict()
@@ -7495,6 +7589,7 @@ class Host:
             # the second waits on the first's load, not on every other
             # model's, and stops waiting when cancelled.
             self._acquire_load_lock(job, key, lock)
+            job.heard = functools.partial(self._note_download, key)
             was: tuple[str, str, float] | None = None
             try:
                 with self._guard:
@@ -7561,12 +7656,15 @@ class Host:
                 if loras:
                     # The LoRAs' files, after the model's: the model stays
                     # loaded when one of them is not there.
-                    engine.fetch_loras(message, Job(self, request, message))
+                    of_loras = Job(self, request, message)
+                    of_loras.heard = job.heard
+                    engine.fetch_loras(message, of_loras)
             except HostError as exc:
                 if exc.untrusted:
                     self._not_used_again(key)
                 raise
             finally:
+                self._downloads.pop(key, None)
                 lock.release()
         finally:
             self._end(rid)
@@ -7592,14 +7690,25 @@ class Host:
             reply["reload"] = {"why": was[1], "agoS": int(time.monotonic() - was[2])}
         return reply
 
+    def _note_download(self, key: str, event: str, fields: dict[str, Any]) -> None:
+        """What a load of ``key`` says of its download, by its last event."""
+        if event == "downloading":
+            of_its_own = ("cache", "partials", "keep")
+            self._downloads[key] = {k: v for k, v in fields.items() if k not in of_its_own}
+        elif event == "downloaded":
+            self._downloads.pop(key, None)
+
     def _acquire_load_lock(self, job: Job, key: str, lock: Any) -> None:
         """Take the load lock of ``key``, saying what the load waits for:
         ``loading`` once the load starts, or once it joins another load of
         the model that has started (wfpy's ``load_timeout_s`` counts from
         there); ``waiting`` for room while that other load waits for room
         (``wait_timeout_s``), so that no load's own limit is spent on
-        another's wait."""
+        another's wait; nor on another's download, whose events it has too
+        (``joined``), so that it is bounded as that download is, by its
+        progress."""
         said = ""
+        download: dict[str, Any] | None = None
         while not lock.acquire(timeout=0 if not said else _POLL_S):
             with self._guard:
                 ahead = next((w for w in self._queue if w.key == key), None)
@@ -7616,8 +7725,17 @@ class Host:
                     # one's process says no ``building``.
                     job.send("loading", joined=True)
                 said = now
+            its = self._downloads.get(key)
+            if its is not download:
+                if its is not None:
+                    job.send("downloading", **its, joined=True)
+                else:
+                    job.send("downloaded", joined=True)
+                download = its
             if job.cancel.cancelled.is_set():
                 raise Cancelled()
+        if download is not None:
+            job.send("downloaded", joined=True)
         if said != "loading":
             job.send("loading")
 

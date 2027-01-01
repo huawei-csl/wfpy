@@ -847,9 +847,11 @@ therefore reads the exception and not its class:
   the engine lists: `offload` and a smaller `dtype` where they are in
   `[table]`, a smaller `size` of a picture or a video, a video's `vae_tiling`
   where it was off and fewer `frames`, and fewer `seconds` of a sound, where
-  they are in `[options]`. The model's process is ended, since the error can
-  leave tensors on the device. An engine that knows that the error came from
-  beside its model (the writing of a file) raises
+  they are in `[options]`. What an agent asks for is named of a generation
+  alone: less of it does not make a model load. Python's `MemoryError` is the
+  computer's memory, and is said as that. The model's process is ended, since
+  the error can leave tensors on the device. An engine that knows that the error
+  came from beside its model (the writing of a file) raises
   `job.error("out-of-memory", "generating with", cause=exc)`: the same sentence,
   the model kept, and PyTorch's cache given back. `job.write_sound` does so by
   itself. Neither needs `job.torch_device` to have been called: the PyTorch that
@@ -1547,7 +1549,7 @@ engine's `fetch`.
 | `models list --check` | from the disk | the note, else `look` |
 | `models pull` | wfpy's fetch | `fetch`, then `look` |
 | `models pull --discard` | wfpy removes the partial files | `discard`, in 180 s at most |
-| `models pull --lora ink --model oil` | wfpy looks for no LoRA of such an engine | the same, with `what` `lora`. Without `--model` a LoRA is the hub's |
+| `models pull --lora ink --model oil` | wfpy looks for no LoRA of such an engine | the same, with `what` `lora`. Without `--model` it goes by the one model that can take a LoRA, and asks where several can (docs/model-downloads.md) |
 | `models search --engine mmaudio` | the models of the data file | `search` |
 | `models inspect large_44k_v2 --engine mmaudio` | kinds, inputs, options, files, sizes, the table's lines | `inspect` |
 

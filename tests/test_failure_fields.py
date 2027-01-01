@@ -354,6 +354,8 @@ def test_what_a_host_lacks_is_in_fields(
     assert fields["code"] == "engine-missing"
     assert fields["reason"].startswith(reason) and fields["fix"].startswith(fix), fields
     assert fields["python"]["path"] == sys.executable
+    # Which Python it is, in a command or beside the host.
+    assert sys.executable in line
     held_to_its_line(fields, line)
 
 

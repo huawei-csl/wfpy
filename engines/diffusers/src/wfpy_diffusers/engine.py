@@ -2702,6 +2702,7 @@ def weights_mb(request: dict[str, Any], job: Any) -> float:
     for of in ("inputs", "task", IMAGE_TO_VIDEO, "packages", "dtype"):
         if of in errors:
             raise errors[of]
+    _check_tokenizers(job, folder, index, label)
     if offload != "none":
         return 0
     # 0 would say that the model is kept off the device.
@@ -2886,7 +2887,8 @@ def _pictures(model: DiffusersModel, request: dict[str, Any], job: Any) -> str |
     job.record(steps=steps)
     png, its = importlib.import_module("PIL.PngImagePlugin"), {**request, "loras": loras}
     for output, image in zip(outputs, pictures):
-        _save_image(png, image, output, its, options, model.label, form, steps)
+        with _writes(output):
+            _save_image(png, image, output, its, options, model.label, form, steps)
         job.wrote(output, width=image.size[0], height=image.size[1], frames=1)
     return _negative_prompt_unused(pipe, request["negative_prompt"])
 
@@ -2954,7 +2956,8 @@ def _videos(model: DiffusersModel, request: dict[str, Any], job: Any) -> str | N
                     raise Refused("failed", f"{name} made no frame for output {output['port']!r}")
                 _check_not_blank_video(frames, output, model, name, request["name"])
                 made.add(len(frames))
-                facts = _write_video(utils, pil, frames, output, fps)
+                with _writes(output):
+                    facts = _write_video(utils, pil, frames, output, fps)
                 del frames
                 ms = int((time.monotonic() - began) * 1000)
                 job.wrote(output, **facts, fpsFrom=origin, ms=ms)
@@ -3833,6 +3836,20 @@ def _sound_dropped(pipeline: str, whose: str = "its") -> str:
         f"{whose} .mp4 has no sound. Detail: {pipeline} gives its sound as `audio`, which wfpy "
         "does not write."
     )
+
+
+@contextlib.contextmanager
+def _writes(output: dict[str, Any]) -> Iterator[None]:
+    """Around the writing of a file: its error names the output it is of,
+    which the system's (``[Errno 27] File too large``) does not."""
+    try:
+        yield
+    except _oom_types(sys.modules["torch"]):
+        raise
+    except Exception as exc:  # noqa: BLE001 - the disk's, or an encoder's own
+        traceback.print_exc()
+        said = f"the file of '{output['port']}' was not written: {_error_words(exc)}"
+        raise Refused("failed", said) from exc
 
 
 def _write_video(

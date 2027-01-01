@@ -302,6 +302,7 @@ def test_the_list_says_it_of_the_models_that_need_it_alone(
     assert {name for name, state in states.items() if state == "no-engine"} == {
         "vega", "far", "ink",
     }  # fmt: skip
+    assert [(row["engine"], row["forModel"]) for row in checked["loras"]] == [("diffusers", None)]
     assert states["plain"] == "ready"
     # A person reads each line of it under its model, whole.
     for argv in (["models", "list"], ["models", "list", "--check"]):

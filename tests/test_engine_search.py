@@ -306,6 +306,26 @@ def test_the_models_a_data_file_lists_are_said_with_no_host(
     assert not project.hosts
 
 
+def test_the_lines_say_the_host_that_was_asked(
+    project: Project, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Without it a run takes the default one. With a token the person's own
+    lines say it too, for the hub's own variable as for any other."""
+    data = f'token_origin = "https://huggingface.co"\n{_LISTED}[table]\ntoken_env = {{}}\n'
+    _engine(project.engine, "raise SystemExit('nobody asks it')", data)
+    project.user.write_text("[hosts.corp]\nthreads = 1\n")
+    found = _json(capsys, "inspect", "small", "--host", "corp")
+    its = '[models.small]\nmodel = "small"\nengine = "tones"\n'
+    assert found["table"]["lines"] == f'{its}host = "corp"\n' and "tokenTable" not in found
+    found = _json(capsys, "inspect", "small", "--host", "corp", "--token-env", "HF_TOKEN")
+    assert found["tokenTable"]["lines"] == f'{its}token_env = "HF_TOKEN"\nhost = "corp"\n'
+    with project.user.open("a") as own:
+        own.write(found["tokenTable"]["lines"])
+    table = _writes(project, found)
+    corp = connectors.load_hosts(str(project.folder))["corp"]
+    assert table.host == "corp" and token_held_back(table, corp) is None
+
+
 @pytest.mark.parametrize(
     "variable, server",
     [("HF_TOKEN", "huggingface.co"), ("MINE", "huggingface.co"), ("HF_TOKEN", "example.org")],

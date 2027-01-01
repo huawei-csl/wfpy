@@ -283,6 +283,19 @@ def test_out_of_memory_that_no_function_of_the_engine_raised_keeps_the_model() -
     assert "untrusted" not in error
 
 
+def test_a_load_out_of_memory_is_never_told_to_ask_for_less() -> None:
+    """A size is an agent's, and the model is as large at any."""
+    bench = _Bench("cuda:0")
+
+    def loads() -> None:
+        raise OutOfMemoryError("CUDA out of memory")
+
+    bench.engine.loads = loads
+    said = bench.ask("load")["error"]["message"]
+    assert "ran out of memory loading 'm': CUDA out of memory. " in said
+    assert said.endswith("Give the host more memory."), said
+
+
 def test_weights_loaded_during_a_generation_are_not_in_its_figure() -> None:
     """A new LoRA's: they are the model's from then on."""
     bench = _Bench("cuda:0")

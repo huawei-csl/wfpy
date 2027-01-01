@@ -72,9 +72,10 @@ _written = 0
 def writes() -> None:
     """The writing of a file: this process's first one raises as
     ``WFPY_STUB_WRITE_FAILS`` says (``oom``: PyTorch's error, ``error``: one
-    of the encoder's own)."""
+    of the encoder's own, ``disk``: the system's, which names no file)."""
     global _written
     _written += 1
+    gate(f"write-{_written}")
     fails = setting("WRITE_FAILS")
     if not fails or _written > 1:
         return
@@ -82,6 +83,8 @@ def writes() -> None:
         import torch
 
         raise torch.OutOfMemoryError("CUDA out of memory. Tried to allocate 64.00 MiB")
+    if fails == "disk":
+        raise OSError(27, "File too large")
     raise RuntimeError("the stand-in's encoder failed")
 
 
