@@ -1903,6 +1903,10 @@ and Claude Code a turn as well.
   workflow's body it is Python's own `TypeError`.
 
 ### Fixed
+- **The drawing of a workflow that a run refuses gives its parameters their
+  defaults** (`wfpy plan --format graph --best-effort`). It said that the name
+  of a parameter was not defined, which no run says. It also marks a wrong
+  `connect()` below a line with a port used as a value, where it left it out.
 - **The sidecar draws the connections a helper function writes.** For
   `def wire(x, y): connect(x.Out, y.In)`, called `wire(a, b)` and
   `wire(c, d)`, the graph had one edge between `x` and `y`, on no node. A
