@@ -236,7 +236,7 @@ def negative(self, x: int) -> int:
 ```
 
 `@action` on the outside, `@guard` directly above the method. This is how you
-route on data without a control node — several actions, each guarded (see
+route on data: several actions, each guarded (see
 [`04_guarded_actions.py`](../examples/04_guarded_actions.py)).
 
 ## State versus parameters

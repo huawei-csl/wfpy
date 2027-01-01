@@ -1912,12 +1912,11 @@ waiter all the same (first come, first served). A load or a generation of a
 model that the first waits for, sent without that model's token, waits
 behind it (`waiting`, for `room`, the holder with `holds` `turn`). Without
 that, two models that do not
-fit together, fired in parallel in a `loop()`, could each be released by the
+fit together, fired in parallel many times, could each be released by the
 other's load between its own load and its generation, again and again, or
 one could keep the room by firing again and again while the other waited for
 `wait_timeout_s`. The tests fire two such models in parallel three times
-each, in the workflow's scope and in a `loop()` body: every firing gives its
-file, in seconds.
+each: every firing gives its file, in seconds.
 
 **What a release keeps.** A model's figures (its weights on the device, its
 largest generation, its load's time) outlive its release: the estimate gives
@@ -1957,18 +1956,17 @@ release of Vega or of CogVideoX-2b on the GV100 (below); 10 MB on the Mac
 
 **What the run says.** Before a host's first load, the run tells it the
 models the run can ask for, with a new request, `estimate`: every `local`
-agent of the plan, in nested workflows and in `loop()` and `if_()` bodies
-included, grouped by host. A nested workflow's agents are resolved with the
-run's options, as they are when they fire; an agent whose model the run
-cannot resolve is said in one line ("not in the estimate of the run's local
-models: ..."), and its firing fails with the same error. A host with one
-model of the run is not asked, and nothing is said: nothing is released for
-room there. The host answers without loading or downloading anything. The
-firings of the run that reach the host while the estimate is asked wait for
-it, so that every load on the host comes after it; the wait is bounded as
-the estimate is. The room the estimate gives is less the weights of the
-models of other runs in the host. The run prints two lines, once per host
-(the figures here are placeholders; the measured lines are below):
+agent of the plan, those of nested workflows included, grouped by host. A
+nested workflow's agents are resolved with the run's options, as they are when
+they fire; an agent whose model the run cannot resolve is said in one line
+("not in the estimate of the run's local models: ..."), and its firing fails
+with the same error. A host with one model of the run is not asked, and nothing
+is said: nothing is released for room there. The host answers without loading
+or downloading anything. The firings of the run that reach the host while the
+estimate is asked wait for it, so that every load on the host comes after it;
+the wait is bounded as the estimate is. The room the estimate gives is less the
+weights of the models of other runs in the host. The run prints two lines, once
+per host (the figures here are placeholders; the measured lines are below):
 
 ```
 [wfpy][agent] model host 'gpu' (cuda), the run's local models: vega (<W> MB
@@ -1988,7 +1986,7 @@ is not known, and why. A model not in the cache is said as such (its weights
 are not known before its download), one with an offload as counting no
 weights on the device, and a model whose files the host cannot read with the
 reason. The host is still started at the first firing that needs it, the
-estimate is sent then, and a model on a branch not taken is never loaded.
+estimate is sent then, and a model whose agent never fires is never loaded.
 The estimate counts no generation of a model that has not run: "no
 generation seen yet". A model that has run in the same host is given with its
 generation and its load's time.
@@ -2125,7 +2123,7 @@ model of longer loads costs more each firing.
 
 - **A host starts at the first firing that needs it, never at plan build.**
   `wfpy plan`, the sidecar, and a run that fails before the agent fires load
-  nothing. A model on an `if_` branch that is not taken is never loaded. A
+  nothing. A model whose agent never fires is never loaded. A
   resume that replays every firing of a model from the journal never starts its
   host. The first firing pays for the start and the load: the host's start, the
   start of the model's process with its libraries (4.6 to 4.8 s on the
@@ -4759,8 +4757,7 @@ token's value.
   options or in the decorator, a value computed at import, camelCase
   keywords beside snake_case ones, a transport and an `ext=` given by a
   name, an agent class imported from another file, the agent in a nested
-  workflow, a `loop()` and an `if_()`, two agents sharing a model, and a
-  cut decorator.
+  workflow, two agents sharing a model, and a cut decorator.
 
 ### The IDE
 
