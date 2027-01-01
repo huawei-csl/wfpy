@@ -222,6 +222,43 @@ def if_loop_if() -> None:
             connect(x.item, n.In)
 
 
+def rejoined() -> None:
+    """The branches come back through the `if_`, in the order of the conditions."""
+    items = loop([1, 2, 3, 4])
+    c = _over(2, items.item)
+    with c.then:
+        t = Say(name="then")
+        connect(items.item, t.In)
+        connect(t.Out, c.from_then)
+    connect(items.item, c.from_else)
+    last = Say(name="else")
+    connect(c.result, last.In)
+    connect(last.Out, "Else")
+    connect(t.Out, "Then")
+
+
+def rejoined_in_a_loop() -> None:
+    """An `if_` in the body, with a node before its branches and one after."""
+    items = loop([3, 1, 2])
+    with items:
+        n, c = Say(name="n"), _over(1, items.item)
+        connect(items.item, n.In)
+        with c.then:
+            m = loop(["x"])
+            with m:
+                t = Say(name="then")
+                connect(m.item, t.In)
+                connect(t.Out, c.from_then)
+            connect(t.Out, "Then")
+        with c.else_:
+            e = Say(name="e")
+            connect(n.Out, e.In)
+            connect(e.Out, c.from_else)
+        last = Say(name="else")
+        connect(c.result, last.In)
+    connect(last.Out, "Else")
+
+
 #: Each shape, and what its two outputs give.
 SHAPES: dict[str, tuple[Callable[[], None], list[Any], list[Any]]] = {
     "if-in-a-loop": (if_in_a_loop, [1, 2, 3], []),
@@ -234,6 +271,8 @@ SHAPES: dict[str, tuple[Callable[[], None], list[Any], list[Any]]] = {
     "loop-of-a-value-in-a-loop": (loop_of_a_value_in_a_loop, [1, 2, 1, 2], ["a", "b"]),
     "loop-if-loop": (loop_if_loop, [7, 8, 7, 8], [9]),
     "if-loop-if": (if_loop_if, [1, 2], []),
+    "rejoined": (rejoined, [3, 4], [1, 2, 3, 4]),
+    "rejoined-in-a-loop": (rejoined_in_a_loop, ["x", "x"], ["x", 1, "x"]),
     "loop-loop-if-given-ports": (loop_loop_if_given_ports, [1, 3], [2]),
 }
 

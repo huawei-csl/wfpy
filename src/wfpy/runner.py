@@ -474,7 +474,7 @@ class _atomic_firing:
                 for q in _final_queues(queue)
             )  # fmt: skip
         if actor is not None:
-            self._counters = (actor.fire_count, actor.agent_fire_budget, actor.taken)
+            self._counters = (actor.fire_count, actor.agent_fire_budget)
         _firing_log.taken = self.taken
         _firing_log.put = self.put
         _firing_log.holds = holds
@@ -524,8 +524,7 @@ class _atomic_firing:
         for queue, value in reversed(self.taken):
             queue.give_back(value)
         if self._actor is not None:
-            counters = self._counters
-            self._actor.fire_count, self._actor.agent_fire_budget, self._actor.taken = counters
+            self._actor.fire_count, self._actor.agent_fire_budget = self._counters
 
     def _remove_copies(self) -> None:
         """The files copied for outputs that are not queued: gone with them."""
@@ -763,10 +762,9 @@ class RuntimeActor:
         # The branch of an `if_`, or the body of a `loop`, it is in: the
         # construct and the branch's name (`_constructs`).
         self.block: tuple[RuntimeActor, str] | None = None
-        # Of an `if_` or a `loop`: how it is joined to what is in its branches,
-        # and the branches it has taken, its only state.
+        # Of an `if_` or a `loop`: how it is joined to what is in its branches.
+        # It keeps nothing between two firings that is not on its queues.
         self.wiring: _constructs.Wiring | None = None
-        self.taken: frozenset[str] = frozenset()
 
         # port_name → list[Queue]  (fan-out: one output port may feed multiple queues)
         self.in_queues: dict[str, list[Queue]] = {}

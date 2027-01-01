@@ -200,7 +200,7 @@ def _endpoint_text(endpoint: Any, control_names: dict[str, str] | None = None) -
 
 def warn_unfed_constructs(graph: WorkflowGraph, module: str | None = None) -> None:
     """Warn of each ``if_()`` and ``loop()`` with nothing to read, which does
-    nothing. Called once the builder has returned, when the constructs have the
+    nothing, and of each ``result`` that no branch gives anything to. Called once the builder has returned, when the constructs have the
     names the workflow's locals give them.
 
     ``module`` is the name of the module of the workflow's function, whose
@@ -232,6 +232,21 @@ def warn_unfed_constructs(graph: WorkflowGraph, module: str | None = None) -> No
         if made.empty and node_id not in fed:
             name = graph.control_local_names.get(node_id, made.name)
             warn(no_source_notice(made.kind, name), made.source)
+    given = {
+        conn.to_port.control_node_id
+        for conn in graph.connections
+        if isinstance(conn.to_port, ControlPortInstance)
+        and conn.to_port.port_name in (FROM_THEN, FROM_ELSE)
+    }
+    for conn in graph.connections:
+        port = conn.from_port
+        if not isinstance(port, ControlPortInstance) or port.port_name != RESULT:
+            continue
+        if port.control_node_id not in given:
+            given.add(port.control_node_id)
+            made = graph.control_nodes[port.control_node_id]
+            name = graph.control_local_names.get(made.node_id, made.name)
+            warn(no_branch_notice(name), _said_at(conn))
 
 
 def _said_at(conn: Connection) -> dict[str, Any]:
@@ -1568,6 +1583,15 @@ def refuse_two_sources(graph: WorkflowGraph) -> None:
             record.fed_by = _endpoint_text(conn.from_port, graph.control_local_names)
     for _record, conn, said in two_sources(graph):
         raise TwoSources(said, graph, conn)
+
+
+def no_branch_notice(name: str) -> str:
+    """What is said of the ``result`` of the `if_` called ``name`` that is
+    connected, and that neither branch gives anything to."""
+    return (
+        f"{name}.{RESULT} gives nothing, since no branch is connected to it. Connect a port to "
+        f"{name}.{FROM_THEN} or {name}.{FROM_ELSE}."
+    )
 
 
 def no_source_notice(kind: str, name: str) -> str:

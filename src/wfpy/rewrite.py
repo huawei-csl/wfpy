@@ -47,6 +47,7 @@ from wfpy._source_repair import SourceFault
 from wfpy.graph import (
     SECOND_PRODUCER,
     in_two_branches,
+    no_branch_notice,
     no_source_notice,
     second_producer_refusal,
     two_sources_message,
@@ -54,8 +55,11 @@ from wfpy.graph import (
 )
 from wfpy._action_keys import port_of_key, rows_declared
 from wfpy._connection_rules import (
+    CONTROL_PORTS,
     CROSS_SCOPE,
     DUPLICATE,
+    RESULT,
+    RESULT_OF,
     THE_WORKFLOW,
     TYPE_MISMATCH,
     WRONG_SOURCE,
@@ -3188,6 +3192,11 @@ _NEVER_NONE = (
 )
 
 
+#: The scope of each `with` of a construct (`c.then`, `c.else_`, `l`), as
+#: `graph.in_two_branches` reads it.
+_BLOCKS = {"then": "if-then", "else_": "if-else", "": "loop-body"}
+
+
 def _is_port_of(end: dict[str, Any], node: dict[str, Any]) -> str:
     """What the port an edge goes into is of (`graph.second_producer_refusal`):
     the workflow, a control construct, or a node."""
@@ -3259,11 +3268,13 @@ def _refused_edges(
     comes_to: Callable[[int], bool],
     end_of: Callable[[dict[str, Any], bool], End],
     said_line: Callable[[dict[str, Any]], int | None] = _written_line,
+    block_of: Callable[[str], str] = str,
 ) -> list[_RefusedEdge]:
     """The edges of a static graph that a run refuses
     (`graph.refused_connections`), each at its `connect()`, in the run's words,
     with the lines ``said_line`` gives. ``end_of`` describes an end as the
-    source declares its port, a source where it is asked with True.
+    source declares its port, a source where it is asked with True, and
+    ``block_of`` names the `if_` a scope is a branch of.
 
     Only what the source shows is said: nothing at a line a run may not come to
     (``comes_to``), of a helper it calls too, and nothing of two connections that
@@ -3296,12 +3307,13 @@ def _refused_edges(
         if said is not None:
             found.append(_RefusedEdge(edge, *said))
         elif before is not None and before is not edge:
+            apart = in_two_branches(end_of(before["from"], True).scopes, giver.scopes)
             message = second_producer_refusal(
                 port,
                 _written_end(before["from"]),
                 producer,
                 _is_port_of(target, drawn.get(str(target.get("nodeId")), {})),
-                branches=in_two_branches(end_of(before["from"], True).scopes, giver.scopes),
+                branches=(block_of(apart[0]), apart[1]) if apart is not None else None,
                 lines=(said_line(before), said_line(edge)),
                 file=file,
             )
@@ -5482,6 +5494,8 @@ class RewriteEngine:
         for port in declared:
             if attr == port["attr"] or attr in cast(list[str], port.get("aliases") or []):
                 return True
+            if attr == "out" and port.get("control"):
+                return True  # it had one: what names it is refused as a connection
         found = declared_as(index, self.file_path, ref)
         if found is None or found[0] == "workflow" or reads_every_port(index, self.file_path, ref):
             return False
@@ -5609,8 +5623,7 @@ class RewriteEngine:
     ) -> dict[str, Any] | None:
         """What a run warns of the `if_()` or the `loop()` (`kind`) drawn as
         `node` that nothing feeds (`graph.no_source_notice`). Said where the
-        source shows it: the body does no more with the construct, in any block
-        of it, than enter its blocks and read its outputs."""
+        source shows it (`_only_wired`)."""
         call = self._call_of(node)
         name = str(node.get("id", ""))
         if call is None or call[0].args:
@@ -5621,22 +5634,9 @@ class RewriteEngine:
         ends = [edge.get("to") or {} for edge in edges]
         if any((to.get("nodeId"), to.get("port")) == (name, port) for to in ends):
             return None
-        try:
-            body = _ast_parse(cst.Module([fn]).code)
-        except (SyntaxError, ValueError):
+        others = {word for word, _side, _type in CONTROL_PORTS[kind] if word != port}
+        if not self._only_wired(fn, name, {"then", "else_", "out", *others}):
             return None
-        plain = {
-            id(part.value)
-            for part in ast.walk(body)
-            if isinstance(part, ast.Attribute) and part.attr in ("then", "else_", "out", "item")
-        }
-        for part in ast.walk(body):
-            if isinstance(part, ast.With):
-                plain |= {id(item.context_expr) for item in part.items}
-        for part in ast.walk(body):
-            if isinstance(part, ast.Name) and part.id == name:
-                if isinstance(part.ctx, ast.Load) and id(part) not in plain:
-                    return None
         notice: dict[str, Any] = {
             "severity": "warning",
             "code": "no_source",
@@ -5645,6 +5645,63 @@ class RewriteEngine:
         if isinstance(node.get("location"), dict):
             notice["location"] = dict(node["location"])
         return notice
+
+    def _only_wired(self, fn: cst.FunctionDef, name: str, attributes: set[str]) -> bool:
+        """Whether the body does no more with the construct `name`, in any block
+        of it, than enter its blocks and name one of `attributes` of it."""
+        try:
+            body = _ast_parse(cst.Module([fn]).code)
+        except (SyntaxError, ValueError):
+            return False
+        plain = {
+            id(part.value)
+            for part in ast.walk(body)
+            if isinstance(part, ast.Attribute) and part.attr in attributes
+        }
+        for part in ast.walk(body):
+            if isinstance(part, ast.With):
+                plain |= {id(item.context_expr) for item in part.items}
+        return not any(
+            isinstance(part, ast.Name)
+            and part.id == name
+            and isinstance(part.ctx, ast.Load)
+            and id(part) not in plain
+            for part in ast.walk(body)
+        )
+
+    def _no_branch_notice(
+        self, fn: cst.FunctionDef, node: dict[str, Any], kind: str, edges: list[dict[str, Any]]
+    ) -> dict[str, Any] | None:
+        """The warning a run gives of the `result` of the `if_` `node` that is
+        connected, and that neither branch gives anything to
+        (`graph.no_branch_notice`). Said where the source shows it, as
+        `_no_source_notice` is."""
+        name = str(node.get("id", ""))
+        if kind != "if":
+            return None
+        sides = set(RESULT_OF.values())
+        for edge in edges:
+            to = edge.get("to") or {}
+            if to.get("nodeId") == name and to.get("port") in sides:
+                return None
+        reads = next(
+            (
+                edge
+                for edge in edges
+                if (edge.get("from") or {}).get("nodeId") == name
+                and (edge.get("from") or {}).get("port") == RESULT
+            ),
+            None,
+        )
+        # A name of a side written anywhere may be a connection that is not read.
+        if reads is None or not self._only_wired(fn, name, {"then", "else_", "cond", RESULT}):
+            return None
+        return {
+            "severity": "warning",
+            "code": "no_branch",
+            "message": no_branch_notice(name),
+            "location": _written_at(reads),
+        }
 
     def _refuse_a_second_source(
         self, from_expr: str, to_expr: str, workflow: str | None
@@ -6046,9 +6103,13 @@ class RewriteEngine:
         key = flow.lookup(head)
         made = flow.made.get(key) if key is not None else None
         outside = self._blocks_of.get(id(made), (None, None))[1]
-        if outside is None or branch not in ("", "then", "else_"):
+        if outside is None or branch not in _BLOCKS:
             return None
-        return (*outside, f"{key}:{branch}")
+        return (*outside, f"{id(made)}:{_BLOCKS[branch]}")
+
+    def _construct_named(self, made: str) -> str:
+        """The name of the construct a scope of `_blocks_inside` says."""
+        return str(self._blocks_of[int(made)][0].get("id", ""))
 
     def _collect_static_graph_items(
         self,
@@ -7531,8 +7592,10 @@ class RewriteEngine:
             )
 
         if workflow or (ports and "control" in ports[0]):
-            # A construct's port, or a workflow's, is written by its name.
-            if any(p["name"] == given for p in ports):
+            # A construct's port, or a workflow's, is written by its name. The
+            # `out` a construct had is one still to an edit: a connection of it
+            # is deleted, and a new one refused as what it is (`NO_OUT`).
+            if any(p["name"] == given for p in ports) or (given == "out" and not workflow):
                 return by_its_name()
             if ports_told(index, self.file_path, ref) is not None:
                 raise RewriteError(
@@ -8866,7 +8929,12 @@ class RewriteEngine:
         _say_sides(nodes, edges)
         ends = self._static_ends(fn, nodes)
         elsewhere.extend(
-            _say_refused_edges(nodes, _refused_edges(nodes, edges, self._comes_to(fn), ends))
+            _say_refused_edges(
+                nodes,
+                _refused_edges(
+                    nodes, edges, self._comes_to(fn), ends, block_of=self._construct_named
+                ),
+            )
         )
         # A pair of ports connected twice is one edge, as at run time
         # (`graph.WorkflowGraph.add_connection`): no two edges of one
@@ -9255,6 +9323,18 @@ class RewriteEngine:
                 alone = self._no_source_notice(fn, node, control_kind, edges)
                 if alone is not None:
                     notices.append(alone)
+                ungiven = self._no_branch_notice(fn, node, control_kind, edges)
+                if ungiven is not None:
+                    notices.append(ungiven)
+                if any(
+                    (end.get("nodeId"), end.get("port")) == (name, "out")
+                    for edge in edges
+                    for end in (edge["from"], edge["to"])
+                ):
+                    # What it had before 1.5.0: its connection is refused
+                    # (`_connection_rules.no_out_refusal`), and drawn.
+                    gone = port(f"n:{name}:p:out", "out", "out", "any", "control")
+                    ports.append({**gone, "isErrored": True})
                 twice = self._two_sources_notice(fn, node, control_kind, edges)
                 if twice is not None:
                     notices.append(twice)
@@ -10086,6 +10166,7 @@ class RewriteEngine:
                     lambda line: line == at or comes_to(line),
                     ends,
                     lambda edge: None if edge is written else lines.get(edge.get("edgeId")),
+                    self._construct_named,
                 )
                 if one.edge is written
             ),
@@ -10199,14 +10280,16 @@ class RewriteEngine:
             if of in withheld:
                 return End(f"{of}.{port}", of)
             scopes: tuple[str, ...] = ()
+            branches: dict[str, str] | None = None
             if len(held) == 1:
+                branches = {name: f"{id(held[0])}:if-{name}" for name in RESULT_OF}
                 _node, blocks = self._blocks_of.get(id(held[0]), (None, None))
                 scopes = ("scope:root", *blocks) if blocks is not None else ()
             if found is None:
                 return End(f"{of}.{port}", of, scopes=scopes)
             kind, ports = found
             if kind in ("if", "loop"):
-                return end_of_control(f"{of}.{port}", of, port, kind, scopes)
+                return end_of_control(f"{of}.{port}", of, port, kind, scopes, branches)
             return end_of_node(of, port, giving, ports, scopes)
 
         return end

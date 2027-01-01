@@ -19,16 +19,18 @@ journal and its step in the trace, beside whatever else is ready.
 - **A value written in a construct that is inside another** is read each time
   that one takes the branch, or gives an item.
 
-So what a construct keeps between two of its firings is which of its branches it
-has taken (`RuntimeActor.taken`), and everything else is on a queue. `wire` puts
-in the queues that are no connection of the person's. They are on
-`FifoPlan.inner_queues`, and never on `all_queues`, which has one queue for each
-connection:
+So a construct keeps nothing between two of its firings: what is left to do is on
+queues, which a checkpoint, a journal and a firing that fails keep whole as they
+do any other. `wire` puts in those that are no connection of the person's. They
+are on `FifoPlan.inner_queues`, and never on `all_queues`, which has one queue for
+each connection:
 
 - the part of a connection that waits at an `if_` (``s.Out-->a.In@c``), whose
   other part is the connection's own queue (`Queue.before`, `Queue.waiting`);
 - the branches an `if_` has chosen and not yet given a result for
   (``c.cond-->c.result``);
+- the branches a construct has taken, each once (``c-->``), which nobody takes
+  off: what `held` reads;
 - the turns of a construct with a written value (``c.then-->d``), one for each
   time the branch around it is taken, and a single one (``-->d``) where there is
   none around it.
@@ -60,7 +62,7 @@ MOST_OF_AN_ITERATOR = 100_000
 
 #: The names a construct's own queues have among its ports, which no port of a
 #: person's can have.
-_ENTERS, _ORDER, _TURNS = "(enters)", "(order)", "(turns)"
+_ENTERS, _ORDER, _TURNS, _TAKEN = "(enters)", "(order)", "(turns)", "(taken)"
 
 #: A branch or a body, by its construct and its name (`then`, `else`, `body`).
 Block = tuple["RuntimeActor", str]
@@ -69,7 +71,9 @@ Block = tuple["RuntimeActor", str]
 class Wiring:
     """What `wire` found of one construct."""
 
-    def __init__(self) -> None:
+    def __init__(self, taken: Queue) -> None:
+        #: The branches it has taken, each once.
+        self.taken = taken
         #: The branch a written value chooses; None where a connection feeds it.
         self.choice: str | None = None
         #: What waits for its choice: the queue it waits on, the one it goes to,
@@ -98,7 +102,9 @@ def wire(plan: FifoPlan) -> None:
     for actor in plan.actors:
         actor.block = blocks.get(actor.scope_id)
     for construct in constructs:
-        construct.wiring = Wiring()
+        taken = _inner(plan, f"{construct.name}-->")
+        construct.wiring = Wiring(taken)
+        construct.out_queues[_TAKEN] = [taken]
         record = _record(construct)
         if record.condition is not None:
             construct.wiring.choice = _choice(record)
@@ -238,7 +244,10 @@ def _put_in_its_place(queues: list[Queue], old: Queue, new: Queue) -> None:
 def held(actor: RuntimeActor) -> bool:
     """Whether *actor* is in a branch that was not taken yet, or in the body of a
     loop that gave no item yet."""
-    return actor.block is not None and actor.block[1] not in actor.block[0].taken
+    if actor.block is None:
+        return False
+    construct, branch = actor.block
+    return branch not in _wiring(construct).taken.peek(2)
 
 
 def ready(construct: RuntimeActor) -> bool:
@@ -324,11 +333,13 @@ def _choose(construct: RuntimeActor, plan: FifoPlan) -> None:
 
 def _take(construct: RuntimeActor, branch: str, times: int = 1) -> None:
     """Let what is in *branch* go: the constructs in it have a turn for each of
-    *times*, and its nodes fire from here on. The last thing a firing does."""
+    *times*, and its nodes fire once this firing has ended."""
     for turns in _wiring(construct).gives_turns.get(branch, []):
         for _ in range(times):
             turns.enqueue(True)
-    construct.taken |= {branch}
+    taken = _wiring(construct).taken
+    if branch not in taken.peek(2):
+        taken.enqueue(branch)
 
 
 def _give_the_items(construct: RuntimeActor, plan: FifoPlan) -> None:

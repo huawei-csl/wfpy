@@ -1,8 +1,8 @@
 """Checkpoints: the state of a run between two firings, saved and restored.
 
 Between two firings a run is fully described by its queues, each actor's
-state (an `if_`'s or a `loop`'s: the branches it has taken), the shared context
-and, recursively, the same for every nested workflow. A run that fails writes that state to
+state (an `if_` and a `loop` have none), the shared context and, recursively,
+the same for every nested workflow. A run that fails writes that state to
 ``run.wf-checkpoint.json``; ``run(..., resume_from=...)`` builds the plan from
 the current source, restores it, and carries on. See
 ``docs/proposals/resume.md``.
@@ -356,13 +356,14 @@ def resumes_conversation(actor: Any, saved: dict[str, Any]) -> bool:
 def actor_state(actor: Any, enc: Any, at: str) -> dict[str, Any]:
     """An actor's own state, written with *enc*.
 
-    Of an `if_` and a `loop`, the branches it has taken. Of any other, its task fields and the runtime attributes wfpy keeps on the instance, and
-    an agent's budget, conversation and CLI sessions, with whose conversation
-    it is. Shared by the checkpoint and the firing journal, so both carry the
+    An `if_` and a `loop` have none: what is left of them to do is on their
+    queues (`_constructs`). Of any other, its task fields and the runtime
+    attributes wfpy keeps on the instance, and an agent's budget, conversation
+    and CLI sessions, with whose conversation it is. Shared by the checkpoint and the firing journal, so both carry the
     same state.
     """
     if actor.control is not None:
-        return {"control": {"taken": sorted(actor.taken)}}
+        return {}
     entry: dict[str, Any] = {
         "state": {
             name: enc(value, f"{at}.{name}") for name, value in _instance_state(actor).items()
@@ -395,7 +396,6 @@ def restore_actor_state(actor: Any, entry: dict[str, Any]) -> None:
     `--resume-chat-from` put there before this stays.
     """
     if actor.control is not None:
-        actor.taken = frozenset((entry.get("control") or {}).get("taken") or ())
         return
     for field, value in (entry.get("state") or {}).items():
         setattr(actor.instance, field, decode(value))
@@ -571,10 +571,10 @@ def wfpy_version() -> str:
 GRAPH_SCHEME = 3
 
 #: How wfpy runs an `if_` and a `loop`, recorded in the checkpoint and in the
-#: journal's header (`controlScheme`). 3: each is an ordinary actor, whose state
-#: is its queues and the branches it has taken (`_constructs`). A run that
-#: records another number, or none, ran them as something that is open for a
-#: while, and its files say what was open then (`refuse_another_scheme`).
+#: journal's header (`controlScheme`). 3: each is an ordinary actor, and all it
+#: has left to do is on its queues (`_constructs`). A run that records another
+#: number, or none, ran them as something that is open for a while, and its files
+#: say what was open then (`refuse_another_scheme`).
 CONTROL_SCHEME = 3
 
 
