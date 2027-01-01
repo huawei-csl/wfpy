@@ -1229,8 +1229,16 @@ and Claude Code a turn as well.
     may have any length.
   - Each has its line in the journal and its step in `run.wf-queues.json`, and so
     have the nodes in a branch or a body, which had none. In `leftovers`, a value that
-    waits for the choice of an `if_` says which (`waitsAt`), and
-    `c.cond-->c.result` counts the conditions whose result did not come.
+    waits for the choice of an `if_` says which (`waitsAt`), a condition that waits
+    names the connections that brought no value for it (`waitsFor`), and
+    `c.cond-->c.result` counts the conditions whose result did not come. `wfpy run`
+    says each `if_` that still waits in a line below the outputs, with what to do.
+  - A branch given for a port, `connect(x.Out, c.then)`, and a name that an `if_` or a
+    `loop` does not have, `c.from_the`, are said with their line and what to write
+    (code `port_not_found`). The first named an object of wfpy's by its address, and
+    `if_(c.then)` ran, as `if_(True)`.
+  - An edit of a diagram that leaves a connection a run refuses, or an `if_` that waits
+    for itself, says so in its answer's warnings (`moveNode`, a wrap, `connect`).
   - A run of a workflow with an `if_` or a `loop` that an earlier wfpy stopped is
     not resumed, and the refusal says why: run the workflow again from its start.
     The checkpoint and the journal say `controlScheme` 3.

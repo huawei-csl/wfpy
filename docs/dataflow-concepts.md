@@ -381,8 +381,14 @@ sinks as actors inside.
     two branches of an `if_`, its values wait for one on the other port.
   - A node that stands between two nodes of a branch is made in that branch. Made
     outside, it waits for the branch while the `if_` waits for it, and neither fires.
-  - A branch gives one value for each condition. Two values of one branch go as one
-    (a dict, a tuple), or through a second `if_` on the same condition.
+  - A branch gives one value for each condition. One that gives nothing for a
+    condition leaves its place to its next value, and the results no longer stand
+    beside their conditions: give a value that says so, such as `None`. Two values of
+    one branch go as one (a dict, a tuple), or through a second `if_` on the same
+    condition.
+  - An `if_` that still waits as the run ends is said by `wfpy run`, in a line below the
+    outputs: `The if_ "c" still waits: no value came from f.Out for 2 conditions.` In
+    the trace's `leftovers`, `waitsFor` names the connection.
 - **Iteration.** `l = loop(s.Out)` gives the items of each list `s` sends, on
   `l.item`. It gives them all at once, as a source does, and the nodes made under
   `with l:` are ordinary nodes: the first may have its third item while the last has

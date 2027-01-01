@@ -238,6 +238,7 @@ the graph says it as an error, in the run's words and at the `connect()`:
 | `second_producer` | goes into a port that has a connection: an input of a node of any kind, a viewer included, an `if_`'s `cond`, `from_then` or `from_else`, a `loop`'s `iter`, an output of the workflow. Of two producers in the two branches of an `if_`, the message names the `if_`'s ports to use |
 | `duplicate_connection` | joins two ports that are connected already |
 | `control_out_removed` | names the `out` of an `if_` or a `loop`, which is gone since 1.5.0. `deleteEdge` takes such a connection out |
+| `port_not_found` | names a branch of an `if_` for a port (`c.then`), or a name that an `if_` or a `loop` does not have (`c.from_the`). `deleteEdge` takes it out |
 
 The graph is then `partial`. The error is in its `errors`, in
 `metadata.diagnostics` of the node the connection goes into (the output's own
@@ -1013,6 +1014,18 @@ line always runs, and has a warning if it is in a block that may not:
 ```text
 Not moved: 'print(x)' uses 'x', and would be above it. Put that line below 'x' in the file, then try again.
 Moved, but line 48 uses 'x' above where it is made now. If that line runs, it fails.
+```
+
+`moveNode`, a wrap and `connect` are written with a warning where a connection
+that was right before the edit no longer is: one that a run now refuses, by the
+code of its rule, or one for which an `if_` waits for itself and never chooses
+(`waits_for_itself`). The message has the run's words, and `line` is the
+`connect()`'s. The edit is not refused, since a group of nodes is moved one at a
+time:
+
+```text
+Moved, but now e.Out cannot go into c.from_else: e is in the then branch of c. See line 24 of flow.py. Connect it to c.from_then.
+Moved, but now c waits for itself: c.result goes into a branch of c, and has no value until one branch has run. See line 26 of flow.py. So neither branch ever runs. Connect to z.In a port that does not wait for c.
 ```
 
 A wrap also goes there where a connection would else come below a line that
