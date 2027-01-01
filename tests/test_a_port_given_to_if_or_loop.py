@@ -76,7 +76,8 @@ def child() -> None:
 
 def chosen(port):
     c = if_(port)
-    connect(c.out, "Seen")
+    connect(port, c.from_else)
+    connect(c.result, "Seen")
 
 
 def through(port):
@@ -105,6 +106,11 @@ with l:
     connect(l.item, k.In)
     connect(k.Out, "Item")
 """
+#: What a loop gives, whatever the condition it is.
+EITHER = """
+connect(l.item, c.from_then)
+connect(l.item, c.from_else)
+connect(c.result, "Seen")"""
 
 
 def written(body: str, head: str = HEAD) -> str:
@@ -156,16 +162,16 @@ FORMS: dict[str, tuple[str, str, dict[str, Any]]] = {
         {"Item": ["k1", "k2"]},
     ),
     "each-token-sent": (
-        's = Send(values=[[1], [2, 3]])\nl = loop(s.Out)\nc = if_(l.item)\nconnect(c.out, "Seen")'
-        + BODY,
+        "s = Send(values=[[1], [2, 3]])\nl = loop(s.Out)\nc = if_(l.item)" + EITHER + BODY,
         "s = Send(values=[[1], [2, 3]])\nl = loop(); connect(s.Out, l.iter)\n"
-        'c = if_(); connect(l.item, c.cond)\nconnect(c.out, "Seen")' + BODY,
+        "c = if_(); connect(l.item, c.cond)" + EITHER + BODY,
         {"Item": ["k1", "k2", "k3"], "Seen": [1, 2, 3]},
     ),
     "a-construct-s-port": (
-        "p = Send(values=[0])\nc0 = if_(p.Out)\nc = if_(c0.out)" + BRANCHES,
+        "p = Send(values=[0])\nc0 = if_(p.Out)\nconnect(p.Out, c0.from_else)\n"
+        "c = if_(c0.result)" + BRANCHES,
         "p = Send(values=[0])\nc0 = if_(); connect(p.Out, c0.cond)\n"
-        "c = if_(); connect(c0.out, c.cond)" + BRANCHES,
+        "connect(p.Out, c0.from_else)\nc = if_(); connect(c0.result, c.cond)" + BRANCHES,
         {"Else": ["e'b'"]},
     ),
     "a-nested-workflow-s-port": (
@@ -228,7 +234,8 @@ FORMS: dict[str, tuple[str, str, dict[str, Any]]] = {
     ),
     "in-a-helper": (
         "p = Send(values=[0])\nchosen(p.Out)",
-        'p = Send(values=[0])\nc = if_(); connect(p.Out, c.cond); connect(c.out, "Seen")',
+        "p = Send(values=[0])\nc = if_(); connect(p.Out, c.cond); "
+        'connect(p.Out, c.from_else); connect(c.result, "Seen")',
         {"Seen": [0]},
     ),
     "a-helper-that-returns-it": (
@@ -237,13 +244,13 @@ FORMS: dict[str, tuple[str, str, dict[str, Any]]] = {
         {"Item": ["k6"]},
     ),
     "a-construct-made-in-a-connect": (
-        'p = Send(values=[0])\nconnect(if_(p.Out).out, "Seen")',
-        'p = Send(values=[0])\nc = if_(); connect(p.Out, c.cond); connect(c.out, "Seen")',
+        's = Send(values=[[0]])\nconnect(loop(s.Out).item, "Seen")',
+        's = Send(values=[[0]])\nl = loop(); connect(s.Out, l.iter); connect(l.item, "Seen")',
         {"Seen": [0]},
     ),
     "the-name-of-its-producer-again": (
-        'x = Send(values=[0])\nx = if_(x.Out)\nconnect(x.out, "Seen")',
-        'y = Send(values=[0])\nx = if_(); connect(y.Out, x.cond)\nconnect(x.out, "Seen")',
+        'x = Send(values=[[0]])\nx = loop(x.Out)\nconnect(x.item, "Seen")',
+        'y = Send(values=[[0]])\nx = loop(); connect(y.Out, x.iter)\nconnect(x.item, "Seen")',
         {"Seen": [0]},
     ),
 }
@@ -344,13 +351,11 @@ def test_an_if_given_a_port_takes_the_branch_of_what_it_sends(tmp_path: Path, va
     assert _ran(file, tmp_path) == ({"Then": ["t'a'"]} if branch == "then" else {"Else": ["e'b'"]})
 
 
-@pytest.mark.parametrize("wired", ["c = if_(n.{0})", "c = if_(None)\nconnect(n.{0}, c.cond)"])
-@pytest.mark.parametrize("port", ["item", "out"])
-def test_a_none_an_if_is_sent_is_false(tmp_path: Path, wired: str, port: str) -> None:
+@pytest.mark.parametrize("wired", ["c = if_(n.item)", "c = if_(None)\nconnect(n.item, c.cond)"])
+def test_a_none_an_if_is_sent_is_false(tmp_path: Path, wired: str) -> None:
     """A task may send None, on a port whose type takes it; a loop sends an
-    item that is None, and None from its `out` once it is done. Each was taken
-    off its queue and no branch ran."""
-    file = _file(tmp_path, "n = loop([None])\n" + wired.format(port) + BRANCHES)
+    item that is None."""
+    file = _file(tmp_path, "n = loop([None])\n" + wired + BRANCHES)
     assert _ran(file, tmp_path) == {"Else": ["e'b'"]}
     nothing = _file(tmp_path, "p = Send(values=[None])\nc = if_(p.Out)" + BRANCHES, "nothing")
     assert _ran(nothing, tmp_path) == {"Else": ["e'b'"]}
@@ -399,11 +404,11 @@ def test_each_form_is_drawn_alike_and_as_its_connect_is(tmp_path: Path, form: st
 
 def test_a_construct_made_in_the_list_of_a_for_is_drawn_as_it_runs(tmp_path: Path) -> None:
     """The nodes such a list makes are drawn, its body is not read."""
-    body = "p = Send(values=[0])\nfor c in [if_(p.Out)]:\n    pass\nconnect(c.out, 'Seen')"
+    body = "p = Send(values=[[0]])\nfor c in [loop(p.Out)]:\n    pass\nconnect(c.item, 'Seen')"
     file = _file(tmp_path, body)
     assert _ran(file, tmp_path) == {"Seen": [0]}
     drawn = _shape(_runtime(file))
-    assert (("p", "Sent"), ("c", "cond")) in [edge[:2] for edge in drawn[1]]
+    assert (("p", "Sent"), ("c", "iter")) in [edge[:2] for edge in drawn[1]]
     assert _shape(_static(tmp_path, body)) == drawn
     assert _shape_of_sidecar(_sidecar(file))[1] == drawn[1]
 
@@ -449,9 +454,9 @@ def test_a_value_is_a_value_a_parameter_and_a_text_too(tmp_path: Path) -> None:
     file = _file(
         tmp_path,
         's = Send(values=["v"])\nl = loop(s.values)\nm = loop("xy")\nc = if_("Go")\n'
-        'connect(c.out, "Seen")\nconnect(m.item, "Then")' + BODY,
+        'connect(m.item, c.from_then)\nconnect(c.result, "Seen")' + BODY,
     )
-    assert _ran(file, tmp_path) == {"Item": ["k'v'"], "Then": ["x", "y"], "Seen": ["Go"]}
+    assert _ran(file, tmp_path) == {"Item": ["k'v'"], "Seen": ["x", "y"]}
     into = [to for _from, to, _line in _shape(_runtime(file))[1]]
     assert not {name for _node, name in into} & {"iter", "cond"}
     assert _shape_of_sidecar(_sidecar(file))[1] == _shape(_runtime(file))[1]
@@ -492,7 +497,7 @@ REFUSED = {
     ),
     "a-construct": (
         "l = loop([1])\nc = if_(l)",
-        "if_() is given the node 'l', not one of its ports: give an output port (l.item, l.out).",
+        "if_() is given the node 'l', not one of its ports: give an output port (l.item).",
         "node_not_port",
     ),
     "a-nested-workflow": (
@@ -620,7 +625,13 @@ def test_a_construct_made_of_a_port_runs_and_is_read_back(tmp_path: Path, word: 
     made = _edit(file, "createLoop", workflow="flow", name="l", iterable_expr=f"s.{word}")
     assert made.status == "ok", made.message
     assert "c = if_(p.Out)" in _body(file) and "l = loop(s.Out)" in _body(file)
-    for source, target in (("c.out", '"Seen"'), ("l.item", "t.In"), ("t.Out", '"Item"')):
+    wires = [
+        (f"p.{word}", "c.from_else"),
+        ("c.result", '"Seen"'),
+        ("l.item", "t.In"),
+        ("t.Out", '"Item"'),
+    ]
+    for source, target in wires:
         done = _edit(file, "connect", workflow="flow", from_expr=source, to_expr=target)
         assert done.status == "ok", done.message
     assert _ran(file, tmp_path) == {"Seen": [0], "Item": ["t1", "t2"]}
@@ -725,9 +736,12 @@ def test_a_port_given_is_held_to_the_rules_of_a_connection(tmp_path: Path, row: 
     assert file.read_bytes() == kept
 
 
-GIVEN = (
-    'p, s = Send(values=[0]), Send(values=[[1, 2]])\nc = if_(p.Out)  # by p\nconnect(c.out, "Seen")'
-)
+GIVEN = """p = Send(values=[0])
+s = Send(values=[[1, 2]])
+c = if_(p.Out)  # by p
+connect(s.Out, c.from_then)
+connect(s.Out, c.from_else)
+connect(c.result, "Seen")"""
 
 DELETES: dict[str, dict[str, Any]] = {
     "by-expressions": {"from_expr": "p.Out", "to_expr": "c.cond"},
@@ -771,7 +785,7 @@ def test_connecting_what_it_is_given_again_is_refused(tmp_path: Path, op: str) -
     reply = _edit(file, op, workflow="flow", from_expr="p.Sent", to_expr="c.cond")
     said = reply.diagnostic or {}
     assert (reply.status, said["code"]) == ("error", "duplicate_connection")
-    assert said["details"]["line"] == len(written("").splitlines()) + 1
+    assert said["details"]["line"] == len(written("").splitlines()) + 2
 
 
 def test_deleting_and_renaming_its_producer_leave_a_file_that_runs(tmp_path: Path) -> None:
@@ -779,15 +793,11 @@ def test_deleting_and_renaming_its_producer_leave_a_file_that_runs(tmp_path: Pat
     reply = _edit(file, "renameNode", workflow="flow", old="p", new="q")
     assert reply.status == "ok", reply.message
     assert "c = if_(q.Out)" in _body(file)
-    assert _ran(file, tmp_path) == {"Seen": [0]}
-    # `q, s = ...` is one line of two nodes, which the edit does not take.
-    apart = _file(
-        tmp_path,
-        GIVEN.replace("p, s = Send(values=[0]), Send(values=[[1, 2]])", "p = Send(values=[0])"),
-    )
+    assert _ran(file, tmp_path) == {"Seen": [[1, 2]]}
+    apart = _file(tmp_path, GIVEN)
     reply = _edit(apart, "deleteNode", workflow="flow", name="p")
     assert reply.status == "ok", reply.message
-    assert _body(apart) == 'c = if_()  # by p\nconnect(c.out, "Seen")'
+    assert _body(apart) == GIVEN.partition("\n")[2].replace("if_(p.Out)", "if_()")
     assert _ran(apart, tmp_path) == {}
 
 
@@ -799,7 +809,7 @@ def test_a_port_a_construct_is_given_is_connected_to_a_rename_and_a_delete(tmp_p
     file = _file(
         tmp_path,
         'p = Send(values=[0])\nt = Tag(tag="t")\nconnect(p.Out, t.In)\n'
-        'c = if_(t.Out)\nconnect(c.out, "Seen")',
+        'c = if_(t.Out)\nconnect(t.Out, c.from_then)\nconnect(c.result, "Seen")',
     )
     renamed = _edit(
         file,
@@ -1035,17 +1045,6 @@ def test_an_input_port_given_to_a_construct_is_refused(tmp_path: Path, call: str
         _ran(file, tmp_path)
 
 
-def test_a_body_that_sends_to_the_loop_s_out_is_no_second_source(tmp_path: Path) -> None:
-    body = 'l = loop([1, 2])\nwith l:\n    k = Tag(tag="k")\n    connect(l.item, k.In)\n'
-    file = _file(tmp_path, body + '    connect(k.Out, l.out)\nconnect(l.out, "Seen")')
-    # It is refused for what it is: a connection into an output, whose tokens
-    # nothing reads.
-    with pytest.raises(ConnectionRefused) as refused:
-        _runtime(file)
-    assert refused.value.code == "invalid_target_direction"
-    assert [error["code"] for error in _sidecar(file)["errors"]] == ["invalid_target_direction"]
-
-
 @pytest.mark.parametrize("call", ["if_()", "if_(None)", "loop()", "loop(None)"])
 def test_a_call_with_nothing_written_is_connected(tmp_path: Path, call: str) -> None:
     file = _file(tmp_path, SOURCES + f'x = {call}\nconnect(p.Out, "Then")')
@@ -1253,10 +1252,10 @@ def test_a_loop_goes_through_an_object_with_getitem_alone(tmp_path: Path) -> Non
 
 @pytest.mark.parametrize("name", ["c", "d"])
 def test_the_edge_of_a_construct_of_two_names_is_deleted(tmp_path: Path, name: str) -> None:
-    file = _file(tmp_path, 'p = Send(values=[0])\nc = d = if_(p.Out)\nconnect(c.out, "Seen")')
+    file = _file(tmp_path, 'p = Send(values=[0])\nc = d = if_(p.Out)\nconnect(c.result, "Seen")')
     reply = _edit(file, "deleteEdge", workflow="flow", from_expr="p.Out", to_expr=f"{name}.cond")
     assert reply.status == "ok", reply.message
-    assert _body(file) == 'p = Send(values=[0])\nc = d = if_()\nconnect(c.out, "Seen")'
+    assert _body(file) == 'p = Send(values=[0])\nc = d = if_()\nconnect(c.result, "Seen")'
 
 
 def test_a_port_of_a_type_the_source_does_not_tell_is_connected(tmp_path: Path) -> None:
@@ -1275,11 +1274,6 @@ def test_deleting_the_producer_of_two_constructs_empties_both(tmp_path: Path, be
     reply = _edit(file, "deleteNode", workflow="flow", name="p")
     assert reply.status == "ok", reply.message
     assert _body(file) == f"c = if_(){between}d = if_()"
-
-
-def test_the_out_of_a_finished_loop_is_a_none_which_is_false(tmp_path: Path) -> None:
-    file = _file(tmp_path, "l = loop([1])\nc = if_(l.out)" + BRANCHES)
-    assert _ran(file, tmp_path) == {"Else": ["e'b'"]}
 
 
 # ── A run stopped by what a loop was sent ─────────────────────────────

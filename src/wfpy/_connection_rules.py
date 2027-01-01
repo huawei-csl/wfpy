@@ -7,8 +7,9 @@ text. Each side describes an end as an `End`, which says what is not known of it
 and nothing is refused for what is not known.
 
 - An end that gives is an output of a node, an input of the workflow itself, a
-  `loop`'s `item` or a control construct's `out`; one that takes is an input of a
-  node, an output of the workflow itself, a `cond` or an `iter`.
+  `loop`'s `item` or an `if_`'s `result`; one that takes is an input of a node, an
+  output of the workflow itself, or another port of an `if_` or a `loop`
+  (`CONTROL_PORTS`).
 - A workflow that declares its inputs has no other input, and one that declares
   its outputs no other output.
 - Two nodes in two branches of an `if_`, or in two loops, are not connected:
@@ -48,6 +49,8 @@ NOT_DECLARED = "port_not_declared"
 CROSS_SCOPE = "cross_scope_disallowed"
 TYPE_MISMATCH = "type_mismatch"
 DUPLICATE = "duplicate_connection"
+#: The ``out`` that an `if_` and a `loop` had before 1.5.0 (`no_out_refusal`).
+NO_OUT = "control_out_removed"
 
 #: Every code of a connection that a run refuses.
 CONNECTION_CODES = (
@@ -58,7 +61,27 @@ CONNECTION_CODES = (
     CROSS_SCOPE,
     TYPE_MISMATCH,
     DUPLICATE,
+    NO_OUT,
 )
+
+#: The ports of an `if_` by which its two branches give one result: what the
+#: branch that ran gives goes into its own, and comes out of the last.
+FROM_THEN, FROM_ELSE, RESULT = "from_then", "from_else", "result"
+
+#: The branch each of them is in, as a node of the branch is (`End.scopes`).
+RESULT_OF = {"then": FROM_THEN, "else": FROM_ELSE}
+
+#: The ports of an `if_` and of a `loop`, each its name, which is what a
+#: ``connect()`` writes, its direction and its type: the one place they are said.
+CONTROL_PORTS: dict[str, tuple[tuple[str, str, str], ...]] = {
+    "if": (
+        ("cond", "in", "bool"),
+        (FROM_THEN, "in", "any"),
+        (FROM_ELSE, "in", "any"),
+        (RESULT, "out", "any"),
+    ),
+    "loop": (("iter", "in", "iterable"), ("item", "out", "any")),
+}
 
 #: What the body calls the ports it names by a string.
 THE_WORKFLOW = "the workflow"
@@ -95,6 +118,11 @@ class End:
     known: bool = False
     #: The scopes the node is in, the workflow's own first; none where not known.
     scopes: tuple[str, ...] = ()
+    #: Of an `if_`'s `from_then`: the other branch, as a scope, its name, and the
+    #: port that takes what it gives. Of its `from_else` likewise.
+    other: tuple[str, str, str] | None = None
+    #: The kind of the construct it was the ``out`` of (`NO_OUT`).
+    was_out: str = ""
 
 
 def see(lines: Iterable[int | None], file: str | None) -> str:
@@ -131,6 +159,9 @@ def refusal(
     """Why ``source`` is not connected to ``target``, as a code and the words
     a person reads; None where nothing known of the two forbids it."""
     at = see((line,), file)
+    for end in (source, target):
+        if end.was_out:
+            return NO_OUT, no_out_refusal(end.was_out, end.of, line=line, file=file)
     for end, giving in ((source, True), (target, False)):
         if end.declared:
             continue
@@ -150,6 +181,12 @@ def refusal(
         return WRONG_SOURCE, _wrong_side(source, True, at)
     if not target.takes:
         return WRONG_TARGET, _wrong_side(target, False, at)
+    if target.other is not None and target.other[0] in source.scopes:
+        _scope, branch, port = target.other
+        return CROSS_SCOPE, (
+            f"{source.text} cannot go into {target.text}: {source.of} is in the {branch} branch "
+            f"of {target.of}.{at} Connect it to {port}."
+        )
     shared = min(len(source.scopes), len(target.scopes))
     if source.scopes[:shared] != target.scopes[:shared]:
         return CROSS_SCOPE, (
@@ -339,22 +376,58 @@ def end_of_node(
     )
 
 
-def end_of_control(text: str, of: str, port: str, kind: str, scopes: tuple[str, ...] = ()) -> End:
-    """An end on a port of a control construct: ``cond`` and ``iter`` take, a
-    ``loop``'s ``item`` and the ``out`` of either give. None has a type."""
-    taking = "cond" if kind == "if" else "iter"
-    giving = ("out",) if kind == "if" else ("item", "out")
-    if port != taking and port not in giving:
+def end_of_control(
+    text: str,
+    of: str,
+    port: str,
+    kind: str,
+    scopes: tuple[str, ...] = (),
+    branches: Mapping[str, str] | None = None,
+) -> End:
+    """An end on a port of a control construct (`CONTROL_PORTS`), which is in
+    ``scopes``. None has a type. What a branch gives is in the branch:
+    ``branches`` are the two of an `if_`, each as a scope, by their names."""
+    sides = {name: side for name, side, _type in CONTROL_PORTS[kind]}
+    if port == "out":
+        return End(text, of, was_out=kind)
+    if port not in sides:
         return End(text, of, scopes=scopes)
+    other = None
+    branch = next((name for name, takes in RESULT_OF.items() if takes == port), None)
+    if branch is not None and branches and scopes:
+        across = "else" if branch == "then" else "then"
+        scopes = (*scopes, branches[branch])
+        other = (branches[across], across, f"{of}.{RESULT_OF[across]}")
     return End(
         text,
         of,
         known=True,
-        gives=port != taking,
-        takes=port == taking,
-        givers=tuple(f"{of}.{name}" for name in giving),
-        takers=(f"{of}.{taking}",),
+        gives=sides[port] == "out",
+        takes=sides[port] == "in",
+        givers=tuple(f"{of}.{name}" for name, side in sides.items() if side == "out"),
+        takers=tuple(f"{of}.{name}" for name, side in sides.items() if side == "in"),
         scopes=scopes,
+        other=other,
+    )
+
+
+def no_out_refusal(
+    kind: str, name: str, *, line: int | None = None, file: str | None = None
+) -> str:
+    """Why a workflow that names the ``out`` of the `if_` or the `loop` (``kind``:
+    ``if``, ``loop``) called ``name`` is refused. It said that the work inside had
+    ended, which an actor that only chooses, or only gives its items, never
+    knows."""
+    at = see((line,), file)
+    if kind == "if":
+        return (
+            f"{name}.out does not exist: an if_ does not say when its work has ended.{at} To use "
+            f"what the branches give, connect them to {name}.{FROM_THEN} and {name}.{FROM_ELSE}, "
+            f"and read {name}.{RESULT}."
+        )
+    return (
+        f"{name}.out does not exist: a loop does not say when its work has ended.{at} To wait for "
+        "the work, connect what the body gives to a node that counts the results."
     )
 
 

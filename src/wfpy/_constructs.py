@@ -1,0 +1,393 @@
+"""`if_` and `loop` in a run: two actors, with nothing that is ever "open".
+
+Each fires as any other node does: whole or not at all, with its line in the
+journal and its step in the trace, beside whatever else is ready.
+
+- **An `if_` that a connection feeds** takes one condition, and one token of
+  each connection that goes into one of its branches from outside it. The branch
+  that is chosen gets its own, and the other tokens are dropped.
+- **An `if_` with a value written in its call** is a choice made as the plan is
+  built. What goes into the branch that is chosen goes there, as on any other
+  connection, and what goes into the other is dropped as it is sent.
+- **What the two branches give** comes back through the `if_`: for each
+  condition, in their order, one token of `from_then` or of `from_else` goes out
+  on `result`. Where nothing is connected to the side that was chosen, nothing
+  goes out.
+- **A `loop`** takes one list and gives its items.
+- **The nodes of a branch or of a body** are ordinary nodes. None fires before
+  its branch was taken once, or its loop has given an item (`held`).
+- **A value written in a construct that is inside another** is read each time
+  that one takes the branch, or gives an item.
+
+So what a construct keeps between two of its firings is which of its branches it
+has taken (`RuntimeActor.taken`), and everything else is on a queue. `wire` puts
+in the queues that are no connection of the person's. They are on
+`FifoPlan.inner_queues`, and never on `all_queues`, which has one queue for each
+connection:
+
+- the part of a connection that waits at an `if_` (``s.Out-->a.In@c``), whose
+  other part is the connection's own queue (`Queue.before`, `Queue.waiting`);
+- the branches an `if_` has chosen and not yet given a result for
+  (``c.cond-->c.result``);
+- the turns of a construct with a written value (``c.then-->d``), one for each
+  time the branch around it is taken, and a single one (``-->d``) where there is
+  none around it.
+"""
+
+from __future__ import annotations
+
+import itertools
+from collections.abc import Iterator, Sized
+from typing import TYPE_CHECKING, Any
+
+from wfpy import _tokens
+from wfpy._connection_rules import RESULT, RESULT_OF
+from wfpy.graph import (
+    ControlRefused,
+    endless_list_message,
+    no_truth_message,
+    not_a_list_message,
+    sent_no_list_message,
+)
+
+if TYPE_CHECKING:
+    from wfpy.runner import FifoPlan, Queue, RuntimeActor
+
+#: How many items a `loop` takes of a value that does not say its length (an
+#: iterator, a generator). It gives a list whole, in one firing, and nothing
+#: says whether an iterator ends.
+MOST_OF_AN_ITERATOR = 100_000
+
+#: The names a construct's own queues have among its ports, which no port of a
+#: person's can have.
+_ENTERS, _ORDER, _TURNS = "(enters)", "(order)", "(turns)"
+
+#: A branch or a body, by its construct and its name (`then`, `else`, `body`).
+Block = tuple["RuntimeActor", str]
+
+
+class Wiring:
+    """What `wire` found of one construct."""
+
+    def __init__(self) -> None:
+        #: The branch a written value chooses; None where a connection feeds it.
+        self.choice: str | None = None
+        #: What waits for its choice: the queue it waits on, the one it goes to,
+        #: and the branch it goes into.
+        self.enters: list[tuple[Queue, Queue, str]] = []
+        #: The branches it has chosen and not yet given a result for.
+        self.order: Queue | None = None
+        #: The turns of its written value.
+        self.turns: Queue | None = None
+        #: The turns of the constructs directly in each of its branches.
+        self.gives_turns: dict[str, list[Queue]] = {}
+
+
+def wire(plan: FifoPlan) -> None:
+    """Join the constructs of *plan*, whose queues are its connections, to what
+    is in their branches. Before the sub-plans are built, which put their output
+    on the queues as they are here."""
+    constructs = [actor for actor in plan.actors if actor.control is not None]
+    if not constructs:
+        return
+    blocks: dict[str, Block] = {
+        scope: (construct, branch)
+        for construct in constructs
+        for branch, scope in _record(construct).scopes.items()
+    }
+    for actor in plan.actors:
+        actor.block = blocks.get(actor.scope_id)
+    for construct in constructs:
+        construct.wiring = Wiring()
+        record = _record(construct)
+        if record.condition is not None:
+            construct.wiring.choice = _choice(record)
+    actors = {actor.name: actor for actor in plan.actors}
+    for queue in list(plan.all_queues):
+        _wire_connection(plan, queue, actors)
+    for construct in constructs:
+        _wire_itself(plan, construct)
+
+
+def _record(construct: RuntimeActor) -> Any:
+    return construct.control
+
+
+def _wiring(construct: RuntimeActor) -> Wiring:
+    assert construct.wiring is not None
+    return construct.wiring
+
+
+def _choice(record: Any) -> str:
+    """The branch the value written in an `if_` chooses."""
+    try:
+        return "then" if record.condition else "else"
+    except Exception as exc:
+        raise ControlRefused(no_truth_message(record.condition, record.source)) from exc
+
+
+def _blocks_around(actor: RuntimeActor | None) -> list[Block]:
+    """The branches and bodies *actor* is in, the outermost first."""
+    around: list[Block] = []
+    while actor is not None and actor.block is not None:
+        around.append(actor.block)
+        actor = actor.block[0]
+    return around[::-1]
+
+
+def _wire_connection(plan: FifoPlan, queue: Queue, actors: dict[str, RuntimeActor]) -> None:
+    """Have *queue* wait at each `if_` whose branch it goes into from outside,
+    the outermost first. Into a loop's body it goes as it is: a node of a body
+    waits for the loop itself (`held`)."""
+    sender, reader = actors.get(queue.from_actor), actors.get(queue.to_actor)
+    if reader is None:
+        return  # an output of the workflow, which is in no branch
+    came_from, goes_into = _blocks_around(sender), _blocks_around(reader)
+    if sender is not None and sender.kind == "control-loop" and queue.from_port == "item":
+        came_from.append((sender, "body"))
+    if reader.kind == "control-if":
+        # What a branch gives is in the branch, wherever it was made.
+        goes_into += [(reader, branch) for branch, p in RESULT_OF.items() if p == queue.to_port]
+
+    waits: list[tuple[RuntimeActor, str, Queue]] = []
+    last = queue
+    for construct, branch in goes_into:
+        if (construct, branch) in came_from or construct.kind == "control-loop":
+            continue
+        choice = _wiring(construct).choice
+        if choice is not None and choice != branch:
+            last = _nowhere(plan, queue, reader)
+            break
+        if choice is None and construct.in_queues.get("cond"):
+            part = _inner(plan, f"{queue.id}@{construct.name}", queue)
+            part.waits_at = construct.name
+            waits.append((construct, branch, part))
+
+    parts = [part for _construct, _branch, part in waits] + [last]
+    for index, part in enumerate(parts):
+        part.before = tuple(parts[:index])
+    for index, (construct, branch, part) in enumerate(waits):
+        onward = parts[index + 1]
+        _wiring(construct).enters.append((part, onward, branch))
+        construct.in_queues.setdefault(_ENTERS, []).append(part)
+        construct.out_queues.setdefault(_ENTERS, []).append(onward)
+    if parts[0] is not queue:
+        sends = plan.wf_input_queues if sender is None else sender.out_queues
+        _put_in_its_place(sends[queue.from_port], queue, parts[0])
+
+
+def _wire_itself(plan: FifoPlan, construct: RuntimeActor) -> None:
+    """The queues *construct* keeps its own work on."""
+    wiring, record = _wiring(construct), _record(construct)
+    if construct.in_queues.get("cond") and any(
+        construct.in_queues.get(port) for port in RESULT_OF.values()
+    ):
+        wiring.order = _inner(plan, f"{construct.name}.cond-->{construct.name}.{RESULT}")
+        wiring.order.waits_at = construct.name
+        construct.in_queues[_ORDER] = construct.out_queues[_ORDER] = [wiring.order]
+    if record.condition is None and record.iterable is None:
+        return  # a connection feeds it, or nothing does
+    around = construct.block
+    said = f"{around[0].name}.{around[1]}" if around is not None else ""
+    wiring.turns = _inner(plan, f"{said}-->{construct.name}")
+    construct.in_queues[_TURNS] = [wiring.turns]
+    if around is None:
+        wiring.turns.items.append(True)
+    else:
+        holder, branch = around
+        _wiring(holder).gives_turns.setdefault(branch, []).append(wiring.turns)
+        holder.out_queues.setdefault(_TURNS, []).append(wiring.turns)
+
+
+def _inner(plan: FifoPlan, name: str, of: Queue | None = None) -> Queue:
+    """A queue that is no connection of the person's: a part of the connection
+    *of*, or a construct's own. Its id is no other's."""
+    from wfpy.runner import Queue
+
+    taken = {queue.id for queue in (*plan.all_queues, *plan.inner_queues)}
+    while name in taken:
+        name += "@"
+    if of is None:
+        queue = Queue(name)
+        queue.edge_id = None
+    else:
+        queue = Queue(name, of.from_actor, of.from_port, of.to_actor, of.to_port)
+        queue.edge_id = of.id
+    plan.inner_queues.append(queue)
+    return queue
+
+
+def _nowhere(plan: FifoPlan, queue: Queue, reader: RuntimeActor) -> Queue:
+    """*queue*, a connection into a branch that is never taken, as one that keeps
+    nothing of what is sent on it."""
+    from wfpy.runner import NoQueue
+
+    drops = NoQueue(queue.id, queue.from_actor, queue.from_port, queue.to_actor, queue.to_port)
+    _put_in_its_place(plan.all_queues, queue, drops)
+    _put_in_its_place(reader.in_queues[queue.to_port], queue, drops)
+    return drops
+
+
+def _put_in_its_place(queues: list[Queue], old: Queue, new: Queue) -> None:
+    queues[:] = [new if queue is old else queue for queue in queues]
+
+
+# ── What the scheduler asks ──────────────────────────────────────────────
+
+
+def held(actor: RuntimeActor) -> bool:
+    """Whether *actor* is in a branch that was not taken yet, or in the body of a
+    loop that gave no item yet."""
+    return actor.block is not None and actor.block[1] not in actor.block[0].taken
+
+
+def ready(construct: RuntimeActor) -> bool:
+    """Whether *construct* has what one of its firings takes."""
+    return _due(construct) is not None
+
+
+# ── A firing ─────────────────────────────────────────────────────────────
+
+
+def fire(construct: RuntimeActor, plan: FifoPlan) -> bool:
+    """One firing of *construct*, if it has what one takes."""
+    due = _due(construct)
+    if due == "result":
+        _give_a_result(construct, plan)
+    elif due == "choose":
+        _choose(construct, plan)
+    elif due == "items":
+        _give_the_items(construct, plan)
+    elif due == "turn":
+        wiring = _wiring(construct)
+        assert wiring.turns is not None and wiring.choice is not None
+        wiring.turns.dequeue()
+        _take(construct, wiring.choice)
+    else:
+        return False
+    construct.fire_count += 1
+    return True
+
+
+def _due(construct: RuntimeActor) -> str | None:
+    """What the next firing of *construct* does; None where it waits."""
+    wiring = construct.wiring
+    if wiring is None:
+        return None
+    turn = wiring.turns is not None and wiring.turns.size() > 0
+    if construct.kind == "control-loop":
+        fed = construct.in_queues.get("iter")
+        return "items" if turn or (fed and fed[0].size()) else None
+    if _result_due(construct) is not None:
+        return "result"
+    if turn:
+        return "turn"
+    fed = construct.in_queues.get("cond")
+    if fed and fed[0].size() and all(part.size() for part, _onward, _branch in wiring.enters):
+        return "choose"
+    return None
+
+
+def _result_due(construct: RuntimeActor) -> Queue | None:
+    """The queue of the next result, which is there: of the branch whose turn it
+    is, or of the one that a written value chose."""
+    wiring = _wiring(construct)
+    branch = wiring.choice
+    if wiring.order is not None:
+        branch = next(iter(wiring.order.peek()), None)
+    queues = construct.in_queues.get(RESULT_OF[branch]) if branch is not None else None
+    return queues[0] if queues and queues[0].size() else None
+
+
+def _give_a_result(construct: RuntimeActor, plan: FifoPlan) -> None:
+    given, order = _result_due(construct), _wiring(construct).order
+    assert given is not None
+    if order is not None:
+        order.dequeue()
+    _tokens.hand_on(plan, construct.out_queues.get(RESULT, []), given.dequeue())
+
+
+def _choose(construct: RuntimeActor, plan: FifoPlan) -> None:
+    wiring = _wiring(construct)
+    condition = construct.in_queues["cond"][0].dequeue()
+    # Any token is a condition, None too, which is false. One with no truth of
+    # its own (an array) fails the firing, which gives it back.
+    branch = "then" if condition else "else"
+    for waits, onward, into in wiring.enters:
+        token = waits.dequeue()
+        if into == branch:
+            onward.enqueue(token)
+    if wiring.order is not None and construct.in_queues.get(RESULT_OF[branch]):
+        wiring.order.enqueue(branch)
+    _take(construct, branch)
+
+
+def _take(construct: RuntimeActor, branch: str, times: int = 1) -> None:
+    """Let what is in *branch* go: the constructs in it have a turn for each of
+    *times*, and its nodes fire from here on. The last thing a firing does."""
+    for turns in _wiring(construct).gives_turns.get(branch, []):
+        for _ in range(times):
+            turns.enqueue(True)
+    construct.taken |= {branch}
+
+
+def _give_the_items(construct: RuntimeActor, plan: FifoPlan) -> None:
+    items = _items(construct, plan)
+    for item in items:
+        _tokens.send(plan, construct, "item", item)
+    if items:
+        _take(construct, "body", len(items))
+
+
+def _items(construct: RuntimeActor, plan: FifoPlan) -> list[Any]:
+    """The items of the next list of a loop, whole: of the value written in its
+    call, whose turn it is, or of the one it is sent."""
+    record, turns = _record(construct), _wiring(construct).turns
+    if turns is not None:
+        turns.dequeue()
+        value, at = record.iterable, record.source
+        try:
+            iterator = iter(value)
+        except TypeError as exc:
+            raise ControlRefused(not_a_list_message(value, at)) from exc
+        items = _every_item(value, iterator)
+        if items is None:
+            raise ControlRefused(endless_list_message(construct.name, MOST_OF_AN_ITERATOR, at))
+        return items
+
+    queue, at = construct.in_queues["iter"][0], record.fed_at
+    waits = (tuple(plan.overlay_path_prefix), queue.id, queue.size())
+    # A copy, since going through a value may change it (an iterator). A firing
+    # that fails gives the token back, so the run stops with it on the queue.
+    value = _tokens.sealed(queue.dequeue(), _tokens.port_said(plan, construct.name, "iter"))
+
+    def refused(said: str, why: str) -> ControlRefused:
+        # A class of the person's may be given an `__iter__` or a `__len__`; no
+        # change of theirs makes a number a list.
+        if type(value).__module__ not in ("builtins", "itertools"):
+            return ControlRefused(said)
+        stays = (
+            f"what {record.fed_by} sent to the loop {construct.name} {why}, and it is still on "
+            "the loop's queue, so the run would stop there again"
+        )
+        return ControlRefused(said, stays, waits)
+
+    try:
+        iterator = iter(value)
+    except TypeError as exc:
+        said = sent_no_list_message(value, record.fed_by, construct.name, at)
+        raise refused(said, "is no list") from exc
+    items = _every_item(value, iterator)
+    if items is None:
+        said = endless_list_message(construct.name, MOST_OF_AN_ITERATOR, at)
+        raise refused(said, f"is an iterator of more than {MOST_OF_AN_ITERATOR} items")
+    return items
+
+
+def _every_item(value: Any, iterator: Iterator[Any]) -> list[Any] | None:
+    """Every item of *value*, whatever its length, where it says one; None where
+    it says none and gives more than `MOST_OF_AN_ITERATOR`."""
+    if isinstance(value, Sized):
+        return list(iterator)
+    items = list(itertools.islice(iterator, MOST_OF_AN_ITERATOR + 1))
+    return items if len(items) <= MOST_OF_AN_ITERATOR else None

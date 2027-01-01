@@ -29,6 +29,7 @@ import warnings
 from pathlib import Path
 from typing import TYPE_CHECKING, Iterable, Iterator, Mapping, Sequence, cast
 
+from wfpy._connection_rules import CONTROL_PORTS
 from wfpy._source_bytes import SourceError
 from wfpy._source_bytes import source_text as read_source_text
 from wfpy._source_repair import SourceFault, repair_source
@@ -1179,13 +1180,9 @@ def type_parameters(file_path: str, type_name: str) -> dict[str, object]:
 
 # ── Ports, as the source declares them ─────────────────────────────────
 
-# wfpy's control constructs, as the runtime graph draws them
-# (`_graph_export.export_graph_json`): the kind the runtime names one by, and
-# its ports by name, direction, type.
-_CONTROL_PORTS: dict[str, tuple[str, tuple[tuple[str, str, str], ...]]] = {
-    "if_": ("if", (("cond", "in", "bool"), ("out", "out", "any"))),
-    "loop": ("loop", (("iter", "in", "iterable"), ("item", "out", "any"), ("out", "out", "any"))),
-}
+#: wfpy's control constructs, by the name a file calls: the kind the runtime
+#: graph names one by. Their ports are `_connection_rules.CONTROL_PORTS`.
+_CONTROL_KINDS = {"if_": "if", "loop": "loop"}
 
 
 def declared_ports(
@@ -1438,9 +1435,10 @@ def workflow_ports(text: str, file: Path, fn: ast.FunctionDef) -> list[dict[str,
 
 
 def _control_ports(name: str) -> list[dict[str, object]] | None:
-    if name not in _CONTROL_PORTS:
+    if name not in _CONTROL_KINDS:
         return None
-    control, ports = _CONTROL_PORTS[name]
+    control = _CONTROL_KINDS[name]
+    ports = CONTROL_PORTS[control]
     return [
         {
             "attr": port,
@@ -1460,7 +1458,7 @@ def control_kind(index: ProjectIndex, file: str | Path, ref: str) -> str | None:
     bound, called = _ref_binding(index, file, ref)
     if called or not isinstance(bound, External) or bound.module.split(".")[0] != "wfpy":
         return None
-    return _CONTROL_PORTS[bound.name][0] if bound.name in _CONTROL_PORTS else None
+    return _CONTROL_KINDS.get(bound.name)
 
 
 def _dotted_module(index: ProjectIndex, file: Path, dotted: str) -> Path | None:

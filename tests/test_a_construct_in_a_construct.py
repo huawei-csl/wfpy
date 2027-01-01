@@ -1,13 +1,12 @@
 """An `if_` or a `loop` in the branch or the body of another.
 
-A construct that runs opens its own branch or body, and nothing below it: an
-`if_` in a loop's body is one node of that body, and runs one of its branches
-when it fires. Its two branches were open for as long as the loop's body ran,
-so both ran for every item, whatever the condition.
+A construct is one node of the branch or the body it is in, and nothing is ever
+"open": an `if_` in a loop's body takes one condition at a time, and lets one
+token of each connection into the branch it chooses.
 
-Each shape runs whole, and then stopped by a failure at each of its firings
-in turn: a construct is one step of the run, at its end, and what had ended
-inside it is kept by a continuation, from the checkpoint and from the journal.
+Each shape runs whole, and then stopped by a failure at each of its firings in
+turn: what had ended, a construct's own firings among it, is kept by a
+continuation, from the checkpoint and from the journal.
 """
 
 from __future__ import annotations
@@ -20,8 +19,6 @@ from typing import Any
 
 import pytest
 
-import wfpy._checkpoint_runtime as checkpoints
-import wfpy.runner as runner
 from wfpy import Port, action, connect, guard, if_, loop, run, task, workflow
 
 #: The firings of the run, `name:value`, and the one that fails.
@@ -121,6 +118,10 @@ def if_in_a_loop_never_true() -> None:
 
 
 def if_in_a_loop_by_item() -> None:
+    """A node that sends each value to one side only, into both branches of an
+    `if_`, which takes one token of each connection for a condition: the third
+    value waits for one on the other side. Such a node has chosen already, and
+    needs no `if_`."""
     items = loop([1, 2, 3])
     with items:
         s, c = Sort(), if_(None)
@@ -205,7 +206,7 @@ def loop_loop_if_given_ports() -> None:
         with m:
             s = Sort()
             connect(m.item, s.In)
-            _branches(if_(s.IsOdd), s.Odd, s.Even)
+            _branches(if_(s.IsOdd), m.item, m.item)
 
 
 def if_loop_if() -> None:
@@ -225,7 +226,7 @@ def if_loop_if() -> None:
 SHAPES: dict[str, tuple[Callable[[], None], list[Any], list[Any]]] = {
     "if-in-a-loop": (if_in_a_loop, [1, 2, 3], []),
     "if-in-a-loop-never-true": (if_in_a_loop_never_true, [], [1, 2, 3]),
-    "if-in-a-loop-by-item": (if_in_a_loop_by_item, [1, 3], [2]),
+    "if-in-a-loop-by-item": (if_in_a_loop_by_item, [1], []),
     "if-of-a-value-in-a-loop": (if_of_a_value_in_a_loop, [1, 2, 3], []),
     "loop-in-an-if": (loop_in_an_if, [1, 2], []),
     "if-in-an-if": (if_in_an_if, [], [5]),
@@ -307,169 +308,93 @@ def test_a_run_stopped_inside_goes_on_where_it_stopped(
                 assert not Counter(FIRED) - Counter(whole), said
 
 
-# ── A checkpoint of an earlier wfpy ──────────────────────────────────────
+# ── A run of an earlier wfpy ─────────────────────────────────────────────
 
 
-def _opened_from_above(plan: Any, scope_id: str) -> list[str]:
-    """What an earlier wfpy ran for a body or a branch: every scope below it
-    too, a value written in a construct there read once in the run."""
-    scopes = [scope_id]
-    for scope in plan.scopes.values():
-        if scope.parent_id in scopes:
-            scopes.append(scope.id)
-    return scopes
+def one_if() -> None:
+    n = Say(name="n")
+    connect("In", n.In)
+    _branches(if_(True), n.Out, n.Out)
 
 
-def written_if() -> None:
-    items = loop([1, 2, 3])
+def one_loop() -> None:
+    n, items = Say(name="n"), loop(None)
+    connect("In", n.In)
+    connect(n.Out, items.iter)
     with items:
-        a, c, z = Say(name="a"), if_(True), Say(name="z")
-        connect(items.item, a.In)
-        with c.then:
-            t = Say(name="then")
-            connect(a.Out, t.In)
-            connect(t.Out, "Then")
-        connect(items.item, z.In)
-        connect(z.Out, "Else")
-
-
-def written_loop() -> Any:
-    items = loop([1, 2, 3])
-    with items:
-        a, m = Say(name="a"), loop(["x", "y"])
-        connect(items.item, a.In)
-        connect(a.Out, "Else")
-        with m:
-            t = Say(name="then")
-            connect(m.item, t.In)
-            connect(t.Out, "Then")
-    return items
+        k = Say(name="then")
+        connect(items.item, k.In)
+        connect(k.Out, "Then")
 
 
 def in_a_child() -> None:
-    c = workflow(outputs={"Then": object, "Else": object})(written_if)()
-    connect(c.Then, "Then")
+    c = workflow(outputs={"Then": object, "Else": object})(if_in_a_loop)()
+    n = Say(name="n")
+    connect("In", n.In)
+    connect(n.Out, "Then")
     connect(c.Else, "Else")
 
 
-#: Each shape, and its two outputs.
-EARLIER = {
-    "if": (written_if, [1, 2, 3], [1, 2, 3]),
-    "loop": (written_loop, ["x", "y"] * 3, [1, 2, 3]),
-    "if-in-a-child": (in_a_child, [1, 2, 3], [1, 2, 3]),
-}
+def no_construct() -> None:
+    n, t = Say(name="n"), Say(name="then")
+    connect("In", n.In)
+    connect(n.Out, t.In)
+    connect(t.Out, "Then")
 
 
-def _stopped_by_an_earlier_wfpy(flow: Any, out: Path, at: str, **options: Any) -> Path:
-    """The folder of a run an earlier wfpy made, *at* the firing that failed."""
+def _stopped(body: Callable[[], None], out: Path, at: str, **options: Any) -> tuple[Any, Path]:
+    flow = workflow(inputs={"In": object}, outputs={"Then": object, "Else": object})(body)
     FAILS[:] = [at]
-    with pytest.MonkeyPatch.context() as earlier:
-        earlier.setattr(runner, "_start_scope", _opened_from_above)
-        earlier.setattr(checkpoints, "CONTROL_SCHEME", None)
-        with pytest.raises(RuntimeError, match="is not ready"):
-            run(flow, out_dir=str(out), run_id="stopped", max_workers=1, **options)
-    FAILS.clear()
-    return out / "stopped"
-
-
-@pytest.mark.parametrize("item", [1, 2, 3])
-@pytest.mark.parametrize("given", ["folder", "file"])
-@pytest.mark.parametrize("shape", EARLIER)
-def test_a_run_an_earlier_wfpy_stopped_inside_goes_on_from_its_journal(
-    tmp_path: Path, shape: str, given: str, item: int
-) -> None:
-    """Its checkpoint holds the scopes below the loop's body as running, and a
-    value written in an inner construct as used. Taken as it stands, nothing
-    ran the inner construct for the item the run stopped at, and the run ended
-    as if it had."""
-    body, then, else_ = EARLIER[shape]
-    flow = workflow(outputs={"Then": object, "Else": object})(body)
-    folder = _stopped_by_an_earlier_wfpy(flow, tmp_path, f"a:{item}")
-    held = (folder / "run.wf-checkpoint.json").read_text()
-    before = list(FIRED)
-    FIRED.clear()
-    source = folder if given == "folder" else folder / "run.wf-checkpoint.json"
-    outputs = run(
-        flow, out_dir=str(tmp_path), run_id="again", resume_from=str(source), max_workers=1
-    )
-    record = json.loads((tmp_path / "again" / "run.wf-run.json").read_text())
-    assert "resumedFromJournal" in record and "resumedFromCheckpoint" not in record
-    assert (folder / "run.wf-checkpoint.json").read_text() == held
-    trace = json.loads((tmp_path / "again" / "run.wf-queues.json").read_text())
-    assert trace["leftovers"] == []
-    # Every firing once, across the stop and the continuation; and the inner
-    # list for each item, which the earlier wfpy read for the first alone.
-    assert _given(outputs) == (then, else_)
-    fired = Counter(said.split(":")[0] for said in before + FIRED)
-    assert (fired["a"], fired["then"]) == (3, len(then))
-
-
-def test_what_an_earlier_wfpy_left_out_of_an_ended_loop_is_done(tmp_path: Path) -> None:
-    """The failure comes after the loop ended, so nothing is running: its
-    checkpoint looks as this wfpy's would."""
-
-    @task
-    class Last:
-        class Ports:
-            In = Port[object](direction="in")
-
-        @action(consumes={"In": 1})
-        def end(self, value: object) -> None:
-            _fire(f"last:{value}")
-
-    def flow() -> None:
-        n = Last()
-        connect(written_loop().out, n.In)
-
-    made = workflow(outputs={"Then": object, "Else": object})(flow)
-    folder = _stopped_by_an_earlier_wfpy(made, tmp_path, "last:None")
-    assert FIRED == ["a:1", "then:x", "then:y", "a:2", "a:3"]
-    outputs = run(made, out_dir=str(tmp_path), resume_from=str(folder), max_workers=1)
-    assert _given(outputs) == (["x", "y"] * 3, [1, 2, 3])
-
-
-def test_with_no_journal_such_a_run_is_refused(tmp_path: Path) -> None:
-    flow = workflow(outputs={"Then": object, "Else": object})(written_if)
-    folder = _stopped_by_an_earlier_wfpy(flow, tmp_path, "a:3", queue_trace=False)
-    FIRED.clear()
-    with pytest.raises(ValueError, match="this wfpy cannot go on from this checkpoint") as refused:
-        run(flow, out_dir=str(tmp_path), run_id="again", resume_from=str(folder))
-    assert "The run has no journal beside it to go on from." in str(refused.value)
-    assert "or run the workflow again from its start" in str(refused.value)
-    assert not FIRED and not (tmp_path / "again").exists()
-
-
-def test_a_run_that_went_on_from_such_a_checkpoint_names_the_first(tmp_path: Path) -> None:
-    """The earlier wfpy continued it itself, and stopped again: its second
-    journal starts at the first checkpoint, which this wfpy cannot take."""
-    flow = workflow(outputs={"Then": object, "Else": object})(written_if)
-    first = _stopped_by_an_earlier_wfpy(flow, tmp_path, "a:2")
-    FAILS[:] = ["a:3"]
-    with pytest.MonkeyPatch.context() as earlier:
-        earlier.setattr(runner, "_start_scope", _opened_from_above)
-        earlier.setattr(checkpoints, "CONTROL_SCHEME", None)
-        earlier.setattr(checkpoints, "_stopped_in_scopes_below", lambda *_: False)
-        with pytest.raises(RuntimeError, match="is not ready"):
-            run(flow, out_dir=str(tmp_path), run_id="second", resume_from=str(first))
-    FAILS.clear()
-    FIRED.clear()
-    with pytest.raises(ValueError, match="this wfpy cannot go on from this checkpoint") as refused:
-        run(flow, out_dir=str(tmp_path), run_id="again", resume_from=str(tmp_path / "second"))
-    assert f"Continue the run that made it, {first}, whose journal" in str(refused.value)
-    assert not FIRED and not (tmp_path / "again").exists()
-    outputs = run(flow, out_dir=str(tmp_path), run_id="again", resume_from=str(first))
-    assert _given(outputs) == ([1, 2, 3], [1, 2, 3])
-
-
-def test_this_wfpys_own_checkpoint_is_taken(tmp_path: Path) -> None:
-    flow = workflow(outputs={"Then": object, "Else": object})(written_if)
-    FAILS[:] = ["a:3"]
     with pytest.raises(RuntimeError, match="is not ready"):
-        run(flow, out_dir=str(tmp_path), run_id="stopped", max_workers=1)
+        run(flow, {"In": [1, 2]}, out_dir=str(out), run_id="stopped", max_workers=1, **options)
     FAILS.clear()
-    outputs = run(
-        flow, out_dir=str(tmp_path), run_id="again", resume_from=str(tmp_path / "stopped")
-    )
-    assert _given(outputs) == ([1, 2, 3], [1, 2, 3])
-    record = json.loads((tmp_path / "again" / "run.wf-run.json").read_text())
-    assert "resumedFromCheckpoint" in record and "resumedFromJournal" not in record
+    FIRED.clear()
+    return flow, out / "stopped"
+
+
+def _made_by_another_wfpy(folder: Path, scheme: int | None, **changed: Any) -> None:
+    """Its checkpoint and its journal record how its wfpy ran a construct: by a
+    number that is not this one's, or, before there was one, by none."""
+    checkpoint = folder / "run.wf-checkpoint.json"
+    journal = folder / "run.wf-journal.jsonl"
+    saved = json.loads(checkpoint.read_text())
+    head, *lines = journal.read_text().splitlines()
+    first = json.loads(head)
+    for said in (saved, first["header"]):
+        assert said.pop("controlScheme") == 3
+        said.update({"controlScheme": scheme} if scheme is not None else {}, **changed)
+    checkpoint.write_text(json.dumps(saved))
+    journal.write_text("\n".join([json.dumps(first), *lines]) + "\n")
+
+
+@pytest.mark.parametrize(
+    "scheme, when", [(None, "an earlier"), (2, "an earlier"), (99, "a later")]
+)
+@pytest.mark.parametrize("how", ["checkpoint", "journal", "at-a-step"])
+@pytest.mark.parametrize("body", [one_if, one_loop, in_a_child])
+def test_a_run_of_another_wfpy_with_a_construct_is_refused(
+    tmp_path: Path, body: Callable[[], None], how: str, scheme: int | None, when: str
+) -> None:
+    """What it had left to do its files say in another way."""
+    flow, folder = _stopped(body, tmp_path, "n:[1, 2]")
+    _made_by_another_wfpy(folder, scheme, graph="another")
+    if how == "journal":
+        (folder / "run.wf-checkpoint.json").unlink()
+    step = 0 if how == "at-a-step" else None
+    with pytest.raises(ValueError) as refused:
+        run(flow, out_dir=str(tmp_path), run_id="again", resume_from=str(folder), at_step=step)
+    said = str(refused.value)
+    assert said.startswith("This run cannot go on: it has an if_ or a loop, and ")
+    assert f"and {when} wfpy made it" in said
+    assert "Run the workflow again from its start." in said and str(folder) in said
+    assert not FIRED and not (tmp_path / "again").exists()
+
+
+@pytest.mark.parametrize("how", ["checkpoint", "journal"])
+def test_a_run_of_another_wfpy_with_no_construct_goes_on(tmp_path: Path, how: str) -> None:
+    flow, folder = _stopped(no_construct, tmp_path, "then:[1, 2]")
+    _made_by_another_wfpy(folder, None)
+    if how == "journal":
+        (folder / "run.wf-checkpoint.json").unlink()
+    outputs = run(flow, out_dir=str(tmp_path), run_id="again", resume_from=str(folder))
+    assert outputs["Then"] == [[1, 2]] and FIRED == ["then:[1, 2]"]

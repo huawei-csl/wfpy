@@ -16,9 +16,8 @@ and its live files are gone.
 
 The first request stops the run: a watcher thread (``wfpy-stop``) cancels
 the run's generations (``Generations.interrupt``, the local ones and the
-``http-media`` requests), and the scheduler submits nothing more, fires no
-control node and checks the request between two firings of a ``loop()`` or
-``if_()`` body; it waits for the firings in flight, whose results are kept,
+``http-media`` requests), and the scheduler submits nothing more; it waits for
+the firings in flight, whose results are kept,
 and raises ``KeyboardInterrupt``, so that the run writes its record, its
 trace and its checkpoint as a run that failed does. Within a second the
 watcher says, in one line, which firings the run waits for.
@@ -359,7 +358,12 @@ class Firing:
         counted: dict[str, dict[str, Any]] = {}
         nested = list(self.path[:-1])
         for queue, _value in list(self.tokens or ()):
-            qid = str(getattr(queue, "id", queue))
+            # A connection into a branch is one, whatever part of it the token
+            # was on; the turns of a construct are no connection (`_constructs`).
+            edge = getattr(queue, "edge_id", "")
+            if edge is None and not queue.waits_at:
+                continue
+            qid = str(edge or getattr(queue, "id", queue))
             key = f"{'/'.join(nested)}:{qid}" if nested else qid
             entry = counted.setdefault(
                 key,
@@ -1013,6 +1017,8 @@ def describe(actor: Any) -> str:
         return "a streamblocks run"
     if kind == "viewer":
         return "a viewer"
+    if kind in ("control-if", "control-loop"):
+        return "an if_" if kind == "control-if" else "a loop"
     return "an action"
 
 

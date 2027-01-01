@@ -1,8 +1,8 @@
 """Checkpoints: the state of a run between two firings, saved and restored.
 
 Between two firings a run is fully described by its queues, each actor's
-state, each control node's progress, the shared context and, recursively, the
-same for every nested workflow. A run that fails writes that state to
+state (an `if_`'s or a `loop`'s: the branches it has taken), the shared context
+and, recursively, the same for every nested workflow. A run that fails writes that state to
 ``run.wf-checkpoint.json``; ``run(..., resume_from=...)`` builds the plan from
 the current source, restores it, and carries on. See
 ``docs/proposals/resume.md``.
@@ -291,7 +291,8 @@ def _graph_shape(plan: Any) -> dict[str, Any]:
     workflow's output edges (`runner._Outlet`, which are no queue), each
     with the queues it puts on, so that a child whose output port another
     node feeds is another graph. A plan with no such edge says none, as
-    before them."""
+    before them. Of a plan with an `if_` or a `loop`, the queues wfpy put in for
+    them, the block each node is in, and the branch a written value chooses."""
     shape: dict[str, Any] = {
         "actors": [
             [a.name, a.kind, type(a.instance).__name__]
@@ -303,6 +304,13 @@ def _graph_shape(plan: Any) -> dict[str, Any]:
     outlets = getattr(plan, "outlets", None)
     if outlets:
         shape["outlets"] = [[o.id, [t.id for t in o.targets]] for o in outlets]
+    constructs = [a for a in plan.actors if a.wiring is not None]
+    if constructs:
+        shape["constructs"] = [[a.name, a.wiring.choice] for a in constructs]
+        shape["inner"] = [q.id for q in plan.inner_queues]
+        shape["blocks"] = [
+            [a.name, a.block[0].name, a.block[1]] for a in plan.actors if a.block is not None
+        ]
     return shape
 
 
@@ -346,13 +354,15 @@ def resumes_conversation(actor: Any, saved: dict[str, Any]) -> bool:
 
 
 def actor_state(actor: Any, enc: Any, at: str) -> dict[str, Any]:
-    """An actor's own state -- not a control node's -- written with *enc*.
+    """An actor's own state, written with *enc*.
 
-    Its task fields and the runtime attributes wfpy keeps on the instance, and
+    Of an `if_` and a `loop`, the branches it has taken. Of any other, its task fields and the runtime attributes wfpy keeps on the instance, and
     an agent's budget, conversation and CLI sessions, with whose conversation
     it is. Shared by the checkpoint and the firing journal, so both carry the
     same state.
     """
+    if actor.control is not None:
+        return {"control": {"taken": sorted(actor.taken)}}
     entry: dict[str, Any] = {
         "state": {
             name: enc(value, f"{at}.{name}") for name, value in _instance_state(actor).items()
@@ -384,6 +394,9 @@ def restore_actor_state(actor: Any, entry: dict[str, Any]) -> None:
     entry that carries neither leaves the actor as it is, so a conversation
     `--resume-chat-from` put there before this stays.
     """
+    if actor.control is not None:
+        actor.taken = frozenset((entry.get("control") or {}).get("taken") or ())
+        return
     for field, value in (entry.get("state") or {}).items():
         setattr(actor.instance, field, decode(value))
     if "agentFireBudget" in entry:
@@ -446,7 +459,7 @@ def capture(plan: Any, problems: list[str], where: str = "") -> dict[str, Any]:
             "id": q.id,
             "tokens": [enc(token, f"{where}{q.id}[{i}]") for i, token in enumerate(list(q.items))],
         }
-        for q in plan.all_queues
+        for q in (*plan.all_queues, *plan.inner_queues)
     ]
     actors: dict[str, Any] = {}
     for actor in plan.actors:
@@ -454,18 +467,7 @@ def capture(plan: Any, problems: list[str], where: str = "") -> dict[str, Any]:
         entry: dict[str, Any] = {"fireCount": actor.fire_count}
         if actor.pending is not None:
             entry["pending"] = enc(actor.pending, f"{at}.pending")
-        if actor.kind.startswith("control-"):
-            control = {
-                "initialized": actor._control_initialized,
-                "conditionUsed": getattr(actor, "_control_condition_used", False),
-                "iterUsed": getattr(actor, "_control_iter_used", False),
-            }
-            if hasattr(actor, "_loop_source"):
-                control["loopSource"] = enc(actor._loop_source, f"{at}.iterable")
-                control["loopIndex"] = actor._loop_index
-            entry["control"] = control
-        else:
-            entry.update(actor_state(actor, enc, at))
+        entry.update(actor_state(actor, enc, at))
         if actor.sub_plan is not None:
             entry["subPlan"] = capture(actor.sub_plan, problems, f"{at}/")
         actors[actor.name] = entry
@@ -475,7 +477,7 @@ def capture(plan: Any, problems: list[str], where: str = "") -> dict[str, Any]:
 def restore(plan: Any, saved: dict[str, Any]) -> None:
     """Put *saved* (from :func:`capture`) back into a freshly built *plan*."""
     by_id: dict[str, list[Any]] = {}
-    for q in plan.all_queues:
+    for q in (*plan.all_queues, *plan.inner_queues):
         by_id.setdefault(q.id, []).append(q)
     seen: dict[str, int] = {}
     for entry in saved["queues"]:
@@ -490,19 +492,6 @@ def restore(plan: Any, saved: dict[str, Any]) -> None:
         actor = actors[name]
         actor.fire_count = entry["fireCount"]
         actor.pending = decode(entry["pending"]) if "pending" in entry else None
-        control = entry.get("control")
-        if control is not None:
-            actor._control_initialized = control["initialized"]
-            actor._control_condition_used = control["conditionUsed"]
-            actor._control_iter_used = control["iterUsed"]
-            if "loopSource" in control:
-                source = decode(control["loopSource"])
-                iterator = iter(source)
-                for _ in range(control["loopIndex"]):
-                    next(iterator)
-                actor._loop_source = source
-                actor._loop_index = control["loopIndex"]
-                actor._loop_iter = iterator
         restore_actor_state(actor, entry)
         if "subPlan" in entry and actor.sub_plan is not None:
             restore(actor.sub_plan, entry["subPlan"])
@@ -581,11 +570,12 @@ def wfpy_version() -> str:
 #: made before both.
 GRAPH_SCHEME = 3
 
-#: How wfpy runs an `if_` or a `loop` inside another, recorded in the
-#: checkpoint (`controlScheme`). 2: each opens its own scope alone, and reads
-#: a value written in it each time the scope around it runs
-#: (`runner._start_scope`). A checkpoint that records none was made before it.
-CONTROL_SCHEME = 2
+#: How wfpy runs an `if_` and a `loop`, recorded in the checkpoint and in the
+#: journal's header (`controlScheme`). 3: each is an ordinary actor, whose state
+#: is its queues and the branches it has taken (`_constructs`). A run that
+#: records another number, or none, ran them as something that is open for a
+#: while, and its files say what was open then (`refuse_another_scheme`).
+CONTROL_SCHEME = 3
 
 
 def graph_changed(where: Path, recorded: Any, scheme: Any = None) -> str:
@@ -679,63 +669,24 @@ def _read_whole(checkpoint_path: Path) -> dict[str, Any]:
     return checkpoint
 
 
-def runs_constructs_otherwise(plan: Any, checkpoint: dict[str, Any]) -> bool:
-    """Whether the run of *checkpoint* ran the workflow's `if_` and `loop`
-    inside others by another rule than this wfpy's (`CONTROL_SCHEME`). What it
-    left out of an inner one its checkpoint does not say; its journal says
-    which firings ended, and this wfpy's rule the ones that are left."""
-    return checkpoint.get("controlScheme") != CONTROL_SCHEME and _constructs_in_constructs(plan)
+def refuse_another_scheme(plan: Any, where: Path, scheme: Any) -> None:
+    """Refuse a run of a workflow with an `if_` or a `loop` that a wfpy made
+    which ran them in another way (``scheme``, its `controlScheme`): neither its
+    checkpoint nor its journal says what this wfpy has to know."""
+    if scheme == CONTROL_SCHEME or not _has_constructs(plan):
+        return
+    when = "a later" if isinstance(scheme, int) and scheme > CONTROL_SCHEME else "an earlier"
+    raise ValueError(
+        f"This run cannot go on: it has an if_ or a loop, and {when} wfpy made it, which ran "
+        f"them in another way. Run the workflow again from its start. The run is {where}."
+    )
 
 
-def _constructs_in_constructs(plan: Any) -> bool:
+def _has_constructs(plan: Any) -> bool:
     return any(
-        (actor.control is not None and plan.scopes[actor.scope_id].parent_id is not None)
-        or (actor.sub_plan is not None and _constructs_in_constructs(actor.sub_plan))
+        actor.control is not None
+        or (actor.sub_plan is not None and _has_constructs(actor.sub_plan))
         for actor in plan.actors
-    )
-
-
-def _stopped_in_scopes_below(plan: Any, saved: dict[str, Any]) -> bool:
-    """Whether *saved* (from :func:`capture`) stopped a construct running a
-    scope that is not its own.
-
-    A wfpy before `CONTROL_SCHEME` 2 opened, with a loop's body or a branch,
-    every scope below it. A value written in an inner construct reads as used
-    there, and the scope it was running in is held by the outer one: nothing
-    says whether it is still to run for this item, and a resume that took it
-    as it stands left its nodes out."""
-    actors = saved.get("actors") or {}
-    for actor in plan.actors:
-        entry = actors.get(actor.name) or {}
-        if actor.control is not None and "pending" in entry:
-            if not set(entry["pending"]["scopes"]) <= set(actor.control.scopes.values()):
-                return True
-        if actor.sub_plan is not None and "subPlan" in entry:
-            if _stopped_in_scopes_below(actor.sub_plan, entry["subPlan"]):
-                return True
-    return False
-
-
-def _not_from_here(checkpoint_path: Path) -> str:
-    """Why a run `_stopped_in_scopes_below` is not continued from its
-    checkpoint, and what to do. The run's own journal is taken in its place
-    where it has one (`runner.run`): what comes here has none, or is where
-    the run being continued started."""
-    from wfpy._journal_runtime import continues
-
-    said = (
-        f"{checkpoint_path}: this wfpy cannot go on from this checkpoint. An earlier wfpy made "
-        "it, inside a loop or a branch that holds another if_ or loop, and it does not say "
-        "which of the inner ones were still to run. "
-    )
-    if continues(checkpoint_path.parent):
-        return said + (
-            f"Continue the run that made it, {checkpoint_path.parent}, whose journal says what "
-            "it had done; or run the workflow again from its start."
-        )
-    return said + (
-        "The run has no journal beside it to go on from. Continue it with the wfpy that made "
-        "it, or run the workflow again from its start."
     )
 
 
@@ -756,6 +707,7 @@ def restore_checkpoint(
             "(its journal could not restore that state either): run it again at a step "
             "(--at-step), every firing after it run again, or from its start"
         )
+    refuse_another_scheme(plan, checkpoint_path, checkpoint.get("controlScheme"))
     if checkpoint.get("graph") != graph_fingerprint(plan):
         raise ValueError(
             graph_changed(
@@ -768,8 +720,6 @@ def restore_checkpoint(
             "workflow again from its start, or at a step before it was sent (--at-step; the "
             "record's resumableAtStep is the last one)"
         )
-    if _stopped_in_scopes_below(plan, checkpoint["plan"]):
-        raise ValueError(_not_from_here(checkpoint_path))
     context = checkpoint.get("context") or {}
     try:
         restore(plan, checkpoint["plan"])
