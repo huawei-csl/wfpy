@@ -1,11 +1,9 @@
 """A node belongs to one graph, and a connection joins ports of the graph
 being built.
 
-The graph being built is the graph of the workflow whose body runs; an
-``if_``'s branches and a ``loop``'s body are scopes of that graph, not
-graphs of their own, so a node of the enclosing body is used in them as
-anywhere in it. A sub-workflow's body builds a graph of its own, when the
-parent's plan is built.
+The graph being built is the graph of the workflow whose body runs. A
+sub-workflow's body builds a graph of its own, when the parent's plan is
+built.
 
 Before, ``connect()`` registered a node of another graph in the graph being
 built: a sub-workflow handed a parent's node in a dataclass (or reaching it
@@ -26,7 +24,7 @@ from unittest import mock
 
 import pytest
 
-from wfpy import Port, action, connect, guard, if_, loop, run, task, workflow
+from wfpy import Port, action, connect, guard, run, task, workflow
 from wfpy.runner import _build_workflow_graph, build_plan
 
 
@@ -259,63 +257,6 @@ def test_the_same_workflow_builds_and_runs_again(tmp_path: Path) -> None:
     for i in range(2):
         _build_workflow_graph(keeps_its_node._wfpy_workflow)
         assert run(keeps_its_node, out_dir=tmp_path / str(i)) == {"Out": [4]}
-
-
-def test_an_if_and_a_loop_body_use_a_node_of_the_enclosing_body(tmp_path: Path) -> None:
-    @workflow(outputs={"Then": int, "Each": int})
-    def flow() -> None:
-        s = Once()
-        cond = if_(True)
-        with cond.then:
-            t = Pass()
-            connect(s.Out, t.In)
-            connect(t.Out, "Then")
-        each = loop([1, 2])
-        with each:
-            q = Pass()
-            connect(each.item, q.In)
-            connect(q.Out, "Each")
-
-    outputs = run(flow, out_dir=tmp_path)
-    assert outputs["Then"] == [4]
-
-
-def test_a_control_construct_of_the_parent_is_refused_in_the_child() -> None:
-    @workflow(outputs={"Out": int})
-    def parent() -> None:
-        each = loop([1, 2])
-
-        @workflow(outputs={"Out": int})
-        def inner() -> None:
-            p = Pass()
-            connect(each.item, p.In)
-            connect(p.Out, "Out")
-
-        c = inner()
-        connect(c.Out, "Out")
-
-    graph = _build_workflow_graph(parent._wfpy_workflow)
-    with pytest.raises(TypeError, match=r"is a port of a control construct of another workflow"):
-        build_plan(graph, parent._wfpy_workflow)
-
-
-def test_a_branch_of_the_parent_s_if_is_refused_in_the_child() -> None:
-    @workflow(outputs={"Out": int})
-    def parent() -> None:
-        cond = if_(True)
-
-        @workflow(outputs={"Out": int})
-        def inner() -> None:
-            with cond.then:
-                p = Once()
-                connect(p.Out, "Out")
-
-        c = inner()
-        connect(c.Out, "Out")
-
-    graph = _build_workflow_graph(parent._wfpy_workflow)
-    with pytest.raises(TypeError, match=r"this if_ or loop was made in parent's body"):
-        build_plan(graph, parent._wfpy_workflow)
 
 
 class Lookalike:

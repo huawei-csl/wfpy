@@ -3,15 +3,14 @@
 An output port may be connected to any number of input ports, and each gets
 its own copy of every token. An input port has one connection into it: a
 second producer refuses the workflow as it is built, whatever the kind of its
-node, and so it does for an ``if_``'s ``cond``, a ``loop``'s ``iter`` and an
-output of the workflow itself. A run, ``wfpy plan``, each drawing and the
-sidecar's ``connect`` say it in one text (``graph.second_producer_refusal``),
-at the line of the later ``connect()``.
+node, and so it does for an output of the workflow itself. A run, ``wfpy
+plan``, each drawing and the sidecar's ``connect`` say it in one text
+(``graph.second_producer_refusal``), at the line of the later ``connect()``.
 
-Before, a task, an agent, a tool, a nested workflow and a construct read the
-producer connected first and wfpy only warned of the other; a viewer and an
-output of the workflow took the tokens of both, and a ``streamblocks`` node
-took one of each and used the last.
+Before, a task, an agent, a tool and a nested workflow read the producer
+connected first and wfpy only warned of the other; a viewer and an output of
+the workflow took the tokens of both, and a ``streamblocks`` node took one of
+each and used the last.
 """
 
 from __future__ import annotations
@@ -31,9 +30,7 @@ from wfpy.graph import ConnectionRefused, second_producer_refusal
 from wfpy.sidecar import _handle_request
 
 HEAD = """\
-from wfpy import (
-    Port, action, agent, connect, if_, loop, streamblocks, task, tool, viewer, workflow
-)
+from wfpy import Port, action, agent, connect, streamblocks, task, tool, viewer, workflow
 
 
 @task
@@ -119,20 +116,10 @@ def flow():
 class Form:
     """One way to connect two producers into one port: the lines of the body
     after ``HEAD``, the last ``connect()`` marked ``#!`` and the first ``#1``;
-    the port and its two producers as wfpy says them: a node by its name, a
-    port by its attribute, as the file writes it; and the ``if_`` in the two
-    branches of which the two are made, with whether the first is in ``then``."""
+    and the port and its two producers as wfpy says them: a node by its name, a
+    port by its attribute, as the file writes it."""
 
-    def __init__(
-        self,
-        body: str,
-        port: str,
-        first: str,
-        second: str,
-        into: str = "node",
-        branches: tuple[str, bool] | None = None,
-    ) -> None:
-        self.branches = branches
+    def __init__(self, body: str, port: str, first: str, second: str, into: str = "node") -> None:
         self.text = HEAD + "".join(f"    {line}\n" if line else "\n" for line in body.splitlines())
         self.names = (port, first, second, into)
 
@@ -142,7 +129,7 @@ class Form:
 
     def said(self, file: str = "flow.py") -> str:
         lines = (self.line("#1"), self.line("#!"))
-        return second_producer_refusal(*self.names, branches=self.branches, lines=lines, file=file)
+        return second_producer_refusal(*self.names, lines=lines, file=file)
 
     def written(self, folder: Path, *, imports: bool = True) -> Path:
         path = folder / "flow.py"
@@ -172,106 +159,9 @@ SHOWN = {
             ("streamblocks design", "Design"),
         )
     },
-    "an if_'s cond": Form(
-        "i = if_(None)\nconnect(a.Out, i.cond)  #1\nconnect(b.Out, i.cond)  #!",
-        *("i.cond", "a.Out", "b.Out", "control"),
-    ),
-    "a loop's iter": Form(
-        "each = loop()\nconnect(a.Out, each.iter)  #1\nconnect(b.Out, each.iter)  #!",
-        *("each.iter", "a.Out", "b.Out", "control"),
-    ),
     "the workflow's own output": Form(
         'connect(a.Out, "Out")  #1\nconnect(b.Out, "Out")  #!',
         *('"Out"', "a.Out", "b.Out", "output"),
-    ),
-    "the branches of an if_ into the workflow's output": Form(
-        "i = if_(True)\n"
-        "with i.then:\n"
-        "    t = Up()\n"
-        '    connect("A", t.In)\n'
-        '    connect(t.Out, "Out")  #1\n'
-        "with i.else_:\n"
-        "    e = Up()\n"
-        '    connect("B", e.In)\n'
-        '    connect(e.Out, "Out")  #!',
-        *('"Out"', "t.Out", "e.Out", "output"),
-        branches=("i", True),
-    ),
-    "the branches of an if_ into a node": Form(
-        "n = Up()\n"
-        "i = if_(True)\n"
-        "with i.then:\n"
-        "    t = Up()\n"
-        "    connect(t.Out, n.In)  #1\n"
-        "with i.else_:\n"
-        "    e = Up()\n"
-        "    connect(e.Out, n.In)  #!",
-        *("n.In", "t.Out", "e.Out"),
-        branches=("i", True),
-    ),
-    "the branches of an if_, connected below it": Form(
-        "n = Up()\n"
-        "i = if_(True)\n"
-        "with i.then:\n"
-        "    t = Up()\n"
-        "with i.else_:\n"
-        "    j = if_(True)\n"
-        "    with j.then:\n"
-        "        e = Up()\n"
-        "connect(t.Out, n.In)  #1\n"
-        "connect(e.Out, n.In)  #!",
-        *("n.In", "t.Out", "e.Out"),
-        branches=("i", True),
-    ),
-    "a loop in each branch, into a construct": Form(
-        "last = loop()\n"
-        "i = if_(True)\n"
-        "with i.then:\n"
-        "    t = loop([1])\n"
-        "with i.else_:\n"
-        "    e = loop([2])\n"
-        "connect(t.item, last.iter)  #1\n"
-        "connect(e.item, last.iter)  #!",
-        *("last.iter", "t.item", "e.item", "control"),
-        branches=("i", True),
-    ),
-    # Both of these may send, so a port for each is right.
-    "one branch of an if_ and what is outside it": Form(
-        "n = Up()\n"
-        "i = if_(True)\n"
-        "with i.then:\n"
-        "    t = Up()\n"
-        "connect(a.Out, n.In)  #1\n"
-        "connect(t.Out, n.In)  #!",
-        *("n.In", "a.Out", "t.Out"),
-    ),
-    "the branches of two if_s": Form(
-        "n = Up()\n"
-        "i, j = if_(True), if_(True)\n"
-        "with i.then:\n"
-        "    t = Up()\n"
-        "with j.else_:\n"
-        "    e = Up()\n"
-        "connect(t.Out, n.In)  #1\n"
-        "connect(e.Out, n.In)  #!",
-        *("n.In", "t.Out", "e.Out"),
-    ),
-    "two outer nodes, connected in the branches": Form(
-        "n = Up()\n"
-        "i = if_(True)\n"
-        "with i.then:\n"
-        "    connect(a.Out, n.In)  #1\n"
-        "with i.else_:\n"
-        "    connect(b.Out, n.In)  #!",
-        *_AB,
-    ),
-    "a loop's entry and its body": Form(
-        "n = Up()\n"
-        "connect(a.Out, n.In)  #1\n"
-        "each = loop([1, 2])\n"
-        "with each:\n"
-        "    connect(each.item, n.In)  #!",
-        *("n.In", "a.Out", "each.item"),
     ),
     "an input of the workflow and a node": Form(
         'n = Up()\nconnect("A", n.In)  #1\nconnect(b.Out, n.In)  #!', *("n.In", '"A"', "b.Out")
@@ -408,27 +298,6 @@ def test_the_words_of_a_refusal() -> None:
             'put a node that merges them in front of "Out".'
         )
     )
-    assert (
-        SHOWN["an if_'s cond"]
-        .said()
-        .endswith(
-            "Only one connection can go into a port. Put a node that merges them in front of i."
-        )
-    )
-    # Two branches have a place to meet already.
-    for form, first, second, port in (
-        ("the branches of an if_ into a node", "t.Out", "e.Out", "n.In"),
-        ("the branches of an if_ into the workflow's output", "t.Out", "e.Out", '"Out"'),
-        ("a loop in each branch, into a construct", "t.item", "e.item", "last.iter"),
-    ):
-        assert (
-            SHOWN[form]
-            .said()
-            .endswith(
-                "go into a port. They are in the two branches of i: connect "
-                f"{first} to i.from_then, {second} to i.from_else, and i.result to {port}."
-            )
-        )
 
 
 @pytest.mark.parametrize("form", SHOWN)
@@ -545,14 +414,12 @@ def test_a_file_with_another_fault_says_both(tmp_path: Path) -> None:
 
 ONE_EACH = """\
 n, m, other, show, c = Up(), Up(), child(), Show(), child()
-i, each = if_(None), loop([1])
 connect(a.Out, n.In)
 connect(a.Out, m.In)
 connect(a.Out, other.In)
 connect(a.Out, show.In)
 connect(a.Out, "Out")
 connect(a.Out, "Other")
-connect(b.Out, i.cond)
 connect(b.Out, c.In)
 if flow.__name__ == "flow":
     late = Up()
@@ -563,8 +430,8 @@ else:
 
 
 def test_one_output_goes_into_any_number_of_inputs(tmp_path: Path) -> None:
-    """Fan-out is not touched, nor the two sides of a Python `if` (one of
-    them runs), nor a construct given a value and one producer."""
+    """Fan-out is not touched, nor the two sides of a Python `if`, of which
+    one alone runs."""
     path = Form(ONE_EACH, *_AB).written(tmp_path)
     module = _load_module(str(path))
     out = run(module.flow, {"A": "x", "B": "y"}, out_dir=tmp_path / "out")
@@ -624,14 +491,7 @@ def _nested(form: str, depth: int) -> str:
 
 
 @pytest.mark.parametrize("depth", [1, 2])
-@pytest.mark.parametrize(
-    "form",
-    [
-        "a task",
-        "the workflow's own output",
-        "the branches of an if_ into the workflow's output",
-    ],
-)
+@pytest.mark.parametrize("form", ["a task", "the workflow's own output"])
 def test_a_child_s_own_wiring_refuses_its_parent(tmp_path: Path, form: str, depth: int) -> None:
     """Said with the child's file and lines, whoever starts the parent. Two
     producers of a child's output were merged into the one queue of the
@@ -688,16 +548,15 @@ def test_every_connection_of_a_graph_is_checked_however_it_was_made(tmp_path: Pa
     from wfpy.graph import Connection
     from wfpy.runner import _build_workflow_graph
 
-    module = _load_module(str(SHOWN["an if_'s cond"].written(tmp_path)))
+    module = _load_module(str(SHOWN["a task"].written(tmp_path)))
 
     @module.workflow
     def flow() -> None:
-        a, b = module.Up(), module.Up()
-        i = module.if_(None)
-        context._current_graph.add_connection(Connection(a.Out, i.cond))
-        module.connect(b.Out, i.cond)
+        a, b, n = module.Up(), module.Up(), module.Up()
+        context._current_graph.add_connection(Connection(a.Out, n.In))
+        module.connect(b.Out, n.In)
 
-    with pytest.raises(ConnectionRefused, match=r"^b\.Out cannot go into i\.cond: a\.Out is "):
+    with pytest.raises(ConnectionRefused, match=r"^b\.Out cannot go into n\.In: a\.Out is "):
         _build_workflow_graph(flow._wfpy_workflow)
 
 
@@ -752,19 +611,6 @@ def test_the_command_line_says_the_refusal_in_one_line(tmp_path: Path, argv: lis
     done = _plan(path, *argv[:command], "flow.py", "--workflow", "flow", *argv[command:])
     assert (done.returncode, done.stdout) == (2 if argv[0] == "models" else 1, "")
     assert done.stderr == f"Error: {case.said()}\n"
-
-
-@pytest.mark.parametrize("argv", COMMANDS, ids=" ".join)
-def test_the_command_line_says_two_sources_of_a_construct_in_one_line(
-    tmp_path: Path, argv: list[str]
-) -> None:
-    """A value written in `if_(...)` beside a connection into it."""
-    path = Form("i = if_(True)\nconnect(a.Out, i.cond)", *_AB).written(tmp_path)
-    command = 2 if argv[0] == "models" else 1
-    done = _plan(path, *argv[:command], "flow.py", "--workflow", "flow", *argv[command:])
-    assert (done.returncode, done.stdout) == (2 if argv[0] == "models" else 1, "")
-    assert done.stderr.startswith("Error: a.Out cannot go into i.cond: i already has the condition")
-    assert done.stderr.count("\n") == 1
 
 
 # --- a resume of a run whose file has a second producer now ----------------------
@@ -823,23 +669,16 @@ def test_a_resume_is_refused_in_the_same_words(
 
 WIRED = """\
 n = Up()
-i = if_(None)
-each = loop()
 show = Show()
 named = Named()
 m = n
 c = Up()
 connect(a.Out, n.In)
-connect(a.Out, i.cond)
-connect(a.Out, each.iter)
 connect(a.Out, show.In)
 connect(a.Out, named.A)
 connect(a.Out, "Out")
-with i.then:
-    t = Up()
-    connect(t.Out, "Other")
-with i.else_:
-    e = Up()
+t = Up()
+connect(t.Out, "Other")
 """
 
 
@@ -872,8 +711,6 @@ def _ends(form: str, source: str, target: str) -> dict[str, Any]:
         ("show.In", "show.In", "node", "connect(a.Out, show.In)"),
         ("named.A", "named.A", "node", "connect(a.Out, named.A)"),
         ("named.Also", "named.A", "node", "connect(a.Out, named.A)"),
-        ("i.cond", "i.cond", "control", "connect(a.Out, i.cond)"),
-        ("each.iter", "each.iter", "control", "connect(a.Out, each.iter)"),
         ("Out", '"Out"', "output", 'connect(a.Out, "Out")'),
         ("Other", '"Other"', "output", 'connect(t.Out, "Other")'),
         # The producer it has is an input of the workflow.
@@ -897,16 +734,6 @@ def test_the_editor_s_connect_and_its_check_refuse_it_alike(
         details = answer.diagnostic["details"]
         assert (details["producer"], details["line"]) == (first, line)
         assert path.read_text(encoding="utf-8") == before
-
-
-def test_the_editor_is_told_of_the_two_branches_too(tmp_path: Path) -> None:
-    path = Form(WIRED, *_AB).written(tmp_path)
-    answer = _sidecar(path, "connect", **_ends("port", "e.Out", "Other"))
-    assert answer.diagnostic["code"] == "second_producer"
-    assert answer.message.endswith(
-        "They are in the two branches of i: connect t.Out to i.from_then, e.Out to i.from_else, "
-        'and i.result to "Other".'
-    )
 
 
 def test_the_editor_writes_a_first_producer_and_a_fan_out(tmp_path: Path) -> None:
