@@ -1285,9 +1285,13 @@ and Claude Code a turn as well.
     every port already, and still does. A reply that names no port, or names
     one the agent has not, fails the same way. An agent of one port that takes
     a text still takes a plain reply whole, but never the wrapper
-    `{"outputs": {}}` as its text, and a bare `null` is `None` there. An empty
-    text is never replaced by another file of the run's folder, and the
-    `opencode-cli` transport does not ask again for a file a reply left empty.
+    `{"outputs": {}}` as its text, nor one that names its port beside one it has
+    not, and a bare `null` is `None` there. An empty text of an agent of
+    several ports is never replaced by another file of the run's folder, and
+    for such an agent the `opencode-cli` transport does not ask again for a
+    file a reply left empty. An agent of one port is as it was in both: a
+    source file of the run's folder may stand for a reply that is no code, and
+    `opencode-cli` asks again for an empty file.
   - An `@agent` class with an `@action`, a `@guard`, a method named `action`, a
     `Schedule` or a `Priority`, its own or a base's, is refused where the class
     is made, since an agent's firing is its model's reply and runs none of them;

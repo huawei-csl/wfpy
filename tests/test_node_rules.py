@@ -2262,6 +2262,27 @@ def test_the_opencode_loop_asks_for_no_file_the_reply_left_empty(
     assert len(asked) == asks
 
 
+@pytest.mark.parametrize("port_type", TAKES_TEXT.values(), ids=list(TAKES_TEXT))
+def test_a_wrapper_that_names_a_port_the_agent_has_not_is_no_text_of_its_one_port(
+    tmp_path: Path, replies: Any, port_type: Any
+) -> None:
+    """The wrapper's own text is no value of the port: a reply that names
+    a port the agent has not is asked again, as for several ports."""
+    replies.texts = ['{"outputs": {"Out": "a", "Z": "b"}}']
+    with pytest.raises(NodeRuleBroken) as caught:
+        run(_of_an_agent("http", port_type), {"In": "x"}, out_dir=tmp_path)
+    assert str(caught.value).startswith(
+        f"r's reply gives \"Z\", which is not one of its output ports. See line {RATER} of "
+    )
+    assert len(replies.asked) == 3
+    # A document of the port's own that names none of its ports is its text, as on main.
+    replies.asked.clear()
+    replies.texts = ['{"outputs": {"a": 1, "b": 2}}']
+    (given,) = run(_of_an_agent("http", port_type), {"In": "x"}, out_dir=tmp_path / "text")["Out"]
+    text = Path(str(given)).read_text() if port_type is wfpy.File else given
+    assert text == replies.texts[0] and len(replies.asked) == 1
+
+
 def test_a_firing_that_fills_a_port_with_nothing_fails_after_the_reply(
     tmp_path: Path, replies: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:

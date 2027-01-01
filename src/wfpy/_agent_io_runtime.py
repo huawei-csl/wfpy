@@ -797,8 +797,11 @@ class ReplyNamesOther(ValueError):
     ports. The message is for the model, which is asked again with it; the
     person reads `_node_rules.reply_names_other`."""
 
-    def __init__(self, key: str) -> None:
+    def __init__(self, key: str, beside_a_port: bool = False) -> None:
         self.key = key
+        #: Whether the reply names one of the ports too: it is then the
+        #: wrapper, and no text of a port.
+        self.beside_a_port = beside_a_port
         super().__init__(f"Agent returned undeclared output '{key}'.")
 
 
@@ -943,11 +946,14 @@ def _single_output_plain_text_fallback_allowed(
     ``.json`` file outputs do not, because falling back to raw text bypasses
     parse-repair and writes malformed JSON directly to disk; nor does a port
     of a type that takes no text, nor a reply that gave the port a value of
-    another type or left the port out (``exc``): the wrapper's own text is
-    no value of the port.
+    another type, left it out or named beside it a port it has not (``exc``):
+    the wrapper's own text is no value of the port.
     """
 
     if len(output_ports) != 1 or isinstance(exc, (ReplyNotOfPort, ReplyLacksPorts)):
+        return False
+    if isinstance(exc, ReplyNamesOther) and exc.beside_a_port:
+        # The wrapper, since it names the port too: its text is no value.
         return False
     port_name, desc = next(iter(output_ports.items()))
     del port_name
@@ -1027,7 +1033,7 @@ def _validate_agent_output_keys(
         if key not in declared_set:
             if single and len(outputs) == 1:
                 return {single: outputs[key]}
-            raise ReplyNamesOther(key)
+            raise ReplyNamesOther(key, any(k in declared_set for k in outputs))
 
     # Every port: a firing of an agent fills each one.
     if required_ports is None:
