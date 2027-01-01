@@ -2526,6 +2526,28 @@ AN_AGENT_RUNS_NO: dict[str, tuple[str, str, str]] = {
         "N.ready has a @guard, and an agent asks no guard.{see} An agent fires on every token "
         "it is sent. Take out the @guard, or put it on a @task before the agent.",
     ),
+    # A task takes a static or a class method under wfpy's mark, in either
+    # order, as its action or guard: the run refuses it, and so do the
+    # drawings.
+    "an action over a static method": (
+        _task(
+            ONE_ACTION.replace("    def go(self, x):", "    @staticmethod\n    def go(x):"),
+            decorator=AGENT,
+        ),
+        '@action(consumes={"In": 1}',
+        f"N.go is an @action, and an agent runs no action.{{see}} {REPLY} Take out @action, "
+        f"and {TO_A_TASK}",
+    ),
+    "a guard under a class method": (
+        _task(
+            "    @classmethod\n    @guard(lambda cls: True)\n    def ready(cls):\n        pass\n",
+            IN_OUT,
+            AGENT,
+        ),
+        "@classmethod",
+        "N.ready has a @guard, and an agent asks no guard.{see} An agent fires on every token "
+        "it is sent. Take out the @guard, or put it on a @task before the agent.",
+    ),
     "a method named action": (
         _task("    def action(self, x):\n        return x\n", decorator=AGENT),
         "def action(self, x):",
@@ -2608,21 +2630,6 @@ def test_a_property_named_action_is_no_action(tmp_path: Path) -> None:
     body = _task("    @property\n    def action(self):\n        return 1\n", decorator=AGENT)
     path = _file(tmp_path, body)
     assert _ran(path)["Out"] == ["mock:Out"]
-    for graph, notes in _drawings(path):
-        assert _said(graph, notes) == []
-
-
-def test_an_action_over_a_static_method_is_refused_where_the_class_is_made(
-    tmp_path: Path,
-) -> None:
-    """A task takes it as an action, so an agent is refused for it. The
-    drawings, which do not read what two decorators make, say nothing."""
-    member = ONE_ACTION.replace("    def go(self, x):", "    @staticmethod\n    def go(x):")
-    path = _file(tmp_path, _task(member, decorator=AGENT))
-    refusal = _refused(path)
-    words = f"N.go is an @action, and an agent runs no action.{{see}} {REPLY} Take out @action, "
-    at = _line_of(path, '@action(consumes={"In": 1}')
-    assert refusal.said == _words(words + f"and {TO_A_TASK}", at)
     for graph, notes in _drawings(path):
         assert _said(graph, notes) == []
 

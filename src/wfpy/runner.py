@@ -934,16 +934,18 @@ class FifoPlan:
         # How many tokens each queue has written to edge-tokens/, numbering the files.
         self.edge_token_counts: dict[str, int] = {}
 
-        # Viewer overlay writer (set by run(), None in standalone execute_plan)
-        self.overlay_writer: _ViewerOverlayWriter | None = None
-        # Workflow-instance path prefix used by the shared overlay writer.
+        # The firings its scheduler has in flight, each with its actor's fire
+        # count as it began: written by that scheduler alone, and read by the
+        # live overlay's writer (`_run_artifacts._running_now`).
+        self.in_flight: dict[concurrent.futures.Future[Any], tuple[RuntimeActor, int]] = {}
+        # The instance path of the nested workflow it is the plan of.
         self.overlay_path_prefix: list[str] = []
         # Agent context writer (set by run())
         self.agent_context_writer: _AgentContextWriter | None = None
         # Live SSE event stream for read-only observers (set by run()).
         self.event_stream: Any | None = None
 
-        # Shared lock for concurrent writer access (overlay, agent ctx, queue trace)
+        # Shared lock for concurrent writer access (agent ctx, queue trace)
         self._parallel_lock = threading.Lock()
 
         # Scheduler wakeups let nested workflows stream outputs to their parent
@@ -1387,6 +1389,7 @@ def _build_workflow_graph(
     warn_unfed_constructs(graph, getattr(definition, "__module__", None))
     refuse_two_sources(graph)
     refuse_connections(graph)
+    _constructs.note_waiting_for_itself(graph)
     return graph
 
 
@@ -1584,7 +1587,8 @@ def execute_plan(
 
     try:
         with executor_ctx as executor, _cancel_generations_on_interrupt(plan):
-            in_flight: dict[concurrent.futures.Future[Any], RuntimeActor] = {}
+            in_flight: dict[concurrent.futures.Future[Any], tuple[RuntimeActor, int]] = {}
+            plan.in_flight = in_flight
             running_actors: set[RuntimeActor] = set()
             blocked_until_progress: dict[RuntimeActor, int] = {}
             # The progress count when each actor in flight was asked to fire.
@@ -1616,39 +1620,14 @@ def execute_plan(
             def _fire_one(actor: RuntimeActor) -> bool:
                 """Fire *actor* (runs in thread-pool thread)."""
 
-                # Mark actor active in viewer overlay (best-effort, cosmetic)
-                if plan.overlay_writer:
-                    plan.overlay_writer.set_active_with_prefix(
-                        actor, plan.overlay_path_prefix
-                    )
-                try:
-                    fired = _step_actor(actor, plan, wdir, verbose)
-                except BaseException:
-                    # Ended, by raising: the live file's `active` is what is
-                    # running, and the other firings may go on a while.
-                    if plan.overlay_writer:
-                        plan.overlay_writer.remove_active_with_prefix(
-                            actor, plan.overlay_path_prefix
-                        )
-                    raise
-                if fired:
-                    with plan._parallel_lock:
-                        if plan.overlay_writer:
-                            plan.overlay_writer.remove_active_with_prefix(
-                                actor, plan.overlay_path_prefix
-                            )
-                        if plan.agent_context_writer and actor.kind in ("agent", "internal"):
-                            plan.agent_context_writer.write()
-                        _record_actor_fire(actor)
-                    plan.notify_scheduler(progress=True)
-                    return True
-
-                # Clear the false-positive "maybe-ready" from the live viewer.
-                if plan.overlay_writer:
-                    plan.overlay_writer.remove_active_with_prefix(
-                        actor, plan.overlay_path_prefix
-                    )
-                return False
+                if not _step_actor(actor, plan, wdir, verbose):
+                    return False
+                with plan._parallel_lock:
+                    if plan.agent_context_writer and actor.kind in ("agent", "internal"):
+                        plan.agent_context_writer.write()
+                    _record_actor_fire(actor)
+                plan.notify_scheduler(progress=True)
+                return True
 
             def _wake_when_done(_future: concurrent.futures.Future[Any]) -> None:
                 plan.notify_scheduler()
@@ -1667,8 +1646,9 @@ def execute_plan(
                     if blocked_until_progress.get(actor) == plan._scheduler_progress_seq:
                         continue
                     asked_at[actor] = plan._scheduler_progress_seq
+                    fire = actor.fire_count
                     future = executor.submit(_fire_one, actor)
-                    in_flight[future] = actor
+                    in_flight[future] = (actor, fire)
                     running_actors.add(actor)
                     future.add_done_callback(_wake_when_done)
                     submitted = True
@@ -1677,7 +1657,7 @@ def execute_plan(
             while True:
                 completed = [future for future in list(in_flight) if future.done()]
                 for future in completed:
-                    actor = in_flight.pop(future)
+                    actor, _fire = in_flight.pop(future)
                     running_actors.discard(actor)
                     asked = asked_at.pop(actor)
                     fired = future.result()  # propagate any exception
@@ -1729,6 +1709,9 @@ def execute_plan(
             raise KeyboardInterrupt from exc
         raise
     finally:
+        # Every firing has ended: an error one of them raised, with what its
+        # frames hold, is kept no longer than the run's own.
+        plan.in_flight = {}
         if local_models is not None:
             for line in local_models.reload_lines():
                 say(f"[wfpy][agent] {line}")
@@ -3617,7 +3600,6 @@ def _run_sub_plan(
     # validator its ports declare, in silence.
     sub_plan.validator_registry = _nested_validator_registry(actor, parent_plan)
 
-    sub_plan.overlay_writer = parent_plan.overlay_writer
     sub_plan.journal = parent_plan.journal
     sub_plan.overlay_path_prefix = [*parent_plan.overlay_path_prefix, actor.name]
     sub_plan.agent_context_writer = parent_plan.agent_context_writer
@@ -3745,16 +3727,22 @@ def _run_folder_of(source: Path) -> Path:
 
 
 def _journal_of(
-    plan: FifoPlan, workflow_name: str, run_dir: Path
+    plan: FifoPlan, workflow_name: str, run_dir: Path, *, from_its_start: bool = False
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
-    """*run_dir*'s journal, checked to be a run of this workflow and graph."""
+    """*run_dir*'s journal, checked to be a run of this workflow and graph. A run
+    again ``from_its_start`` takes its inputs alone, so a run whose wfpy ran an
+    `if_` or a `loop` in another way, and wrote its graph in another way, does too."""
     header, entries = _journal_runtime.load_journal(run_dir)
     if header.get("workflowName") != workflow_name:
         raise ValueError(
             f"{run_dir} is a run of {header.get('workflowName')!r}, not {workflow_name!r}"
         )
-    _checkpoint_runtime.refuse_another_scheme(plan, run_dir, header.get("controlScheme"))
-    if header.get("graph") != _checkpoint_runtime.graph_fingerprint(plan):
+    scheme = header.get("controlScheme")
+    if not from_its_start:
+        _checkpoint_runtime.refuse_another_scheme(plan, run_dir, scheme)
+    if not _checkpoint_runtime.of_another_scheme(plan, scheme) and (
+        header.get("graph") != _checkpoint_runtime.graph_fingerprint(plan)
+    ):
         raise ValueError(
             _checkpoint_runtime.graph_changed(
                 run_dir, header.get("wfpyVersion"), header.get("graphScheme")
@@ -3798,7 +3786,7 @@ def _replay_from_step(plan: FifoPlan, workflow_name: str, source: Path, step: in
     run_dir = _run_folder_of(source)
     if step < 0:
         raise ValueError(f"at_step must be 0 or more, not {step}")
-    header, entries = _journal_of(plan, workflow_name, run_dir)
+    header, entries = _journal_of(plan, workflow_name, run_dir, from_its_start=step == 0)
     if "inputs" not in header:
         reason = header.get("inputsNotSaved") or (
             f"it was itself resumed from {header.get('resumedFrom')!r}; resume at a step "
@@ -3809,7 +3797,10 @@ def _replay_from_step(plan: FifoPlan, workflow_name: str, source: Path, step: in
         raise ValueError(f"{run_dir} cannot be resumed at a step: {reason}")
     assert plan.journal is not None
     plan.journal.load_replay(_journal_runtime.entries_at_step(run_dir, step, entries))
-    return _checkpoint_runtime.decode(header["inputs"]) or None
+    inputs = _checkpoint_runtime.decode(header["inputs"]) or None
+    # Of a graph that could not be compared, an input may be gone since.
+    _val_runtime.check_input_names(workflow_name, plan.wf_input_queues, inputs or {})
+    return inputs
 
 
 def _continued_from_journal(source: Path) -> bool:
@@ -4389,7 +4380,8 @@ def run(
         # ── Error overlay ─────────────────────────────────────────────
         finished_at_err = datetime.now(timezone.utc)
         last_active_entries = overlay_writer.active_entries
-        overlay_writer.mark_stopped()
+        # At a stop at once no wait for the write, which `cleanup` gives up.
+        overlay_writer.finish(running=False, wait=checkpoint)
         error_message = str(exc).strip() or type(exc).__name__
         error_info: dict[str, Any] = {
             "message": error_message,
@@ -4670,6 +4662,7 @@ def run(
         if not _model_host_client.REGISTRY.take_over(check_hold.token, counted):
             _model_host_client.REGISTRY.run_started(counted)
         try:
+            overlay_writer.start()
             outputs = execute_plan(
                 plan,
                 inputs=inputs,
@@ -4678,6 +4671,8 @@ def run(
                 work_dir=wdir,
                 verbose=verbose,
             )
+            # Before the run's files are written, which may take a while.
+            overlay_writer.finish(running=True)
         except BaseException as exc:
             # A stop at once wrote the record already, and the plan is not
             # between two firings: nothing more is written.

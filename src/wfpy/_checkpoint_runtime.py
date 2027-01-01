@@ -673,13 +673,19 @@ def refuse_another_scheme(plan: Any, where: Path, scheme: Any) -> None:
     """Refuse a run of a workflow with an `if_` or a `loop` that a wfpy made
     which ran them in another way (``scheme``, its `controlScheme`): neither its
     checkpoint nor its journal says what this wfpy has to know."""
-    if scheme == CONTROL_SCHEME or not _has_constructs(plan):
+    if not of_another_scheme(plan, scheme):
         return
     when = "a later" if isinstance(scheme, int) and scheme > CONTROL_SCHEME else "an earlier"
     raise ValueError(
         f"This run cannot go on: it has an if_ or a loop, and {when} wfpy made it, which ran "
         f"them in another way. Run the workflow again from its start. The run is {where}."
     )
+
+
+def of_another_scheme(plan: Any, scheme: Any) -> bool:
+    """Whether the run of *plan*'s workflow that recorded ``scheme`` ran an `if_`
+    or a `loop` in another way than this wfpy."""
+    return scheme != CONTROL_SCHEME and _has_constructs(plan)
 
 
 def _has_constructs(plan: Any) -> bool:
