@@ -488,19 +488,26 @@ def test_the_parse_error_keeps_its_type_with_the_reason_added(
         "Expecting value: line 1 column 2 (char 1) (the reply was cut at the token limit "
         "(finish reason length, 64 completion tokens))"
     )
-    with pytest.raises(ValueError) as cut:
+    # A reply that is no JSON object gives no port a value: the firing fails
+    # as a node's rule, the reason said beside what is wrong.
+    from wfpy._node_rules import NodeRuleBroken
+
+    with pytest.raises(NodeRuleBroken) as cut:
         _run(_flow(_writer(stand_in.endpoint, outputs=("A", "B")), outputs=("A", "B")), tmp_path)
     stand_in.default = lambda n, body: (200, _openai("{not json"))
-    with pytest.raises(ValueError) as whole:
+    with pytest.raises(NodeRuleBroken) as whole:
         _run(
             _flow(_writer(stand_in.endpoint, outputs=("A", "B")), outputs=("A", "B")),
             tmp_path,
             "r2",
         )
-    assert type(cut.value) is type(whole.value)
-    assert str(cut.value) == (
-        f"{whole.value} (the reply was cut at the token limit (finish reason length, 64 "
-        "completion tokens))"
+    lacks = "w.A and w.B have no value in the agent's reply"
+    assert str(whole.value).startswith(lacks + ". ")
+    assert str(cut.value) == str(whole.value).replace(
+        lacks,
+        f"{lacks} (the reply was cut at the token limit (finish reason length, 64 "
+        "completion tokens))",
+        1,
     )
 
 
@@ -518,9 +525,11 @@ def test_the_reason_is_in_the_parse_failure_and_in_the_error_it_ends_in(
 ) -> None:
     """Two output ports need a JSON reply: an empty one fails the parse,
     each re-prompt says why, and so does the error at the end."""
+    from wfpy._node_rules import NodeRuleBroken
+
     stand_in.default = _cut
     with pytest.raises(
-        ValueError,
+        NodeRuleBroken,
         match=r"\(the reply was cut at the token limit, its text "
         r"only in its reasoning \(finish reason length, 4096 completion tokens\)\)",
     ):

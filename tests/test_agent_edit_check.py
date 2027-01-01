@@ -269,6 +269,32 @@ class Gen:
         Subject = Port[str](direction="in")
         Image = Port[File](direction="out", ext=".png")
 """,
+    "guard": """from wfpy import File, Port, agent, guard
+
+
+@agent(prompt="{in.Subject}", transport="local", model="fake")
+class Gen:
+    class Ports:
+        Subject = Port[str](direction="in")
+        Image = Port[File](direction="out", ext=".png")
+
+    @guard(lambda self: True)
+    def go(self, Subject: str) -> None:
+        pass
+""",
+    "schedule": """from wfpy import File, Port, agent
+
+
+@agent(prompt="{in.Subject}", transport="local", model="fake")
+class Gen:
+    class Ports:
+        Subject = Port[str](direction="in")
+        Image = Port[File](direction="out", ext=".png")
+
+    class Schedule:
+        initial = "a"
+        transitions = []
+""",
     "action-by-name": """from wfpy import File, Port, agent
 
 
@@ -875,15 +901,17 @@ def test_the_check_says_what_an_import_of_the_edit_says(
         assert before is None, "the decorator took the class before the edit"
 
 
-#: The forms the check does not read, whatever the edit: a method that may
-#: be an action, an argument computed at import, a class made in a function
-#: (whose decorator runs only if it is called), a base class with a method
+#: The forms the check does not read, whatever the edit: an argument
+#: computed at import, a class made in a function (whose decorator runs
+#: only if it is called), a base class with a method
 #: (``__init_subclass__``, which the check does not run), a metaclass or a
 #: decorator, one bound below the class, again by a function, or under a
 #: condition, or that the file uses between its statement and the class's,
 #: a metaclass, a decorator applied before ``@agent``, a star import of
-#: another module, ``__slots__`` (a stand-in class is not made with it). A
-#: base that is a class of the file with no method is read
+#: another module, ``__slots__`` (a stand-in class is not made with it). An
+#: ``@action``, a ``@guard``, a method named ``action`` and a ``Schedule``
+#: are read, and refused as the decorator refuses them. A base that is a
+#: class of the file with no method is read
 #: (``base-class``, ``agent-base`` and the ``heir-`` forms).
 _NOT_READ = {
     "base-below",
@@ -892,8 +920,6 @@ _NOT_READ = {
     "base-with-a-hook",
     "base-with-a-metaclass",
     "base-with-a-decorator",
-    "action",
-    "action-by-name",
     "computed",
     "in-a-function",
     "init-subclass-base",

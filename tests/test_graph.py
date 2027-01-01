@@ -155,9 +155,6 @@ class TestExportDefinitionAnnotations:
                 In = Port[str](direction="in")
                 Out = Port[str](direction="out")
 
-            def action(self, x: str) -> str:
-                return x
-
         @workflow(inputs={"Input": str}, outputs={"Output": str})
         def wf():
             a = AnnotatedAgent()
@@ -215,9 +212,6 @@ class TestExportDefinitionAnnotations:
                 In = Port[str](direction="in")
                 Out = Port[str](direction="out")
 
-            def action(self, x: str) -> str:
-                return x
-
         @workflow(inputs={"Input": str}, outputs={"Output": str})
         def wf():
             a = McpAgent()
@@ -259,9 +253,6 @@ class TestExportDefinitionAnnotations:
             class Ports:
                 In = Port[str](direction="in")
                 Out = Port[str](direction="out")
-
-            def action(self, x: str) -> str:
-                return x
 
         @workflow(inputs={"Input": str}, outputs={"Output": str})
         def wf():
@@ -363,9 +354,6 @@ class TestExportDefinitionAnnotations:
                 In = Port[str](direction="in")
                 Out = Port[str](direction="out")
 
-            def action(self, x: str) -> str:
-                return x
-
         @workflow(inputs={"Input": str}, outputs={"Output": str})
         def wf():
             a = ValidatedAgent()
@@ -413,9 +401,6 @@ class TestExportDefinitionAnnotations:
             class Ports:
                 In = Port[str](direction="in")
                 Out = Port[str](direction="out")
-
-            def action(self, x: str) -> str:
-                return x
 
         @workflow(inputs={"Input": str}, outputs={"Output": str})
         def wf():

@@ -11276,7 +11276,7 @@ class RewriteEngine:
             previous = previous_nodes[position] if position < len(previous_nodes) else None
             if (name, position) not in changed:
                 continue
-            verdict = check_agent_class(after_text, after_tree, node)
+            verdict = check_agent_class(after_text, after_tree, node, self.file_path)
             if verdict is None:
                 continue
             if verdict.unchecked is not None:
@@ -11299,7 +11299,7 @@ class RewriteEngine:
                 continue
             said = f"{verdict.exception}: {verdict.refusal}"
             was = (
-                check_agent_class(before_text, before_tree, previous)
+                check_agent_class(before_text, before_tree, previous, self.file_path)
                 if previous is not None and before_tree is not None
                 else None
             )

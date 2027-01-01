@@ -1285,7 +1285,37 @@ and Claude Code a turn as well.
   - Three things are as they were: a `@tool`'s output port is given the path of
     the file the command wrote, whatever its type says (`Port[int]`); a key of
     `mock_outputs` that names no port is not refused on an agent with one output
-    port; and an agent leaves an output port without a value by a `null` for it.
+    port.
+  - An agent fills every output port at each firing, one that nothing reads
+    too. A reply that leaves a port out, or gives `null` to a port whose type
+    takes no `None`, is sent back to the model, twice at most, and then the
+    firing fails, naming the agent and the port: `Error: r.Note has no value in
+    the agent's reply.` An agent left a port without a value by a `null`, and a
+    `File` port by an empty text, which the prompt told the model to send. Now a
+    `null` is a token, sent like any value, on a port that takes `None`
+    (`Port[int | None]`, `Port[Any]`, `Port[object]`, a port of no type), the
+    prompt says `null allowed` beside such a port, and an empty text is an empty
+    file. The prompt says to give every port a value. A `None` in
+    `mock_outputs` is sent where the port takes it and fails the firing where
+    it does not. A generation agent (`local`, `http-media`) gave a file for
+    every port already, and still does. A reply that names no port, or names
+    one the agent has not, fails the same way. An agent of one port that takes
+    a text still takes a plain reply whole, but never the wrapper
+    `{"outputs": {}}` as its text, nor one that names its port beside one it has
+    not, and a bare `null` is `None` there. An empty text of an agent of
+    several ports is never replaced by another file of the run's folder, and
+    for such an agent the `opencode-cli` transport does not ask again for a
+    file a reply left empty. An agent of one port is as it was in both: a
+    source file of the run's folder may stand for a reply that is no code, and
+    `opencode-cli` asks again for an empty file.
+  - An `@agent` class with an `@action`, a `@guard`, a method named `action`, a
+    `Schedule` or a `Priority`, its own or a base's, is refused where the class
+    is made, since an agent's firing is its model's reply and runs none of them;
+    an action put on the class after it is made is refused as its node joins a
+    workflow. Put that work in a `@task` before or after the agent. The sidecar's graph
+    and `wfpy plan --best-effort` say the same words on the node, and an edit
+    of such a class says them as the check of its decorator (`agent_refused`,
+    exception `NodeRuleBroken`).
   - The `out` of a `loop` still sends `None` at the loop's end. A node that hands
     it on sends it, on a port that takes `None`, and fails on one that does not. It
     sent nothing.

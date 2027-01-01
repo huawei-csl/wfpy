@@ -691,7 +691,10 @@ class Summarizer:
 
 Ports absent from `mock_outputs` are filled in from their declared type, so an
 `int` port receives an `int` and a `File` port is materialized as a real file.
-Swapping back to a real transport changes nothing else about the graph.
+Swapping back to a real transport changes nothing else about the graph: a real
+model, too, gives a value on every output port at each firing, or is asked
+again, twice at most, and then the firing fails. A `None` is a token of a port
+that takes it (`Port[int | None]`), in `mock_outputs` as in a reply.
 
 ## Shared context decorator
 

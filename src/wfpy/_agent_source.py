@@ -246,8 +246,8 @@ class _Facts:
         self.binders: list[tuple[ast.AST, str]] | None = None
         #: What is read of the tree's text once (``resource_names``).
         self.read: dict[str, Any] = {}
-        #: `_decorated` of a class, by the class and its decorator.
-        self.decorated: dict[tuple[ast.ClassDef, ast.expr], tuple[Verdict, type | None]] = {}
+        #: `_decorated` of a class, by the class, its decorator and its file.
+        self.decorated: dict[tuple[ast.ClassDef, ast.expr, str], tuple[Verdict, type | None]] = {}
         #: A class of the module made as a base (`_made_base`), or why not.
         self.bases: dict[ast.ClassDef, type | _Unread] = {}
 
@@ -1157,12 +1157,16 @@ def _value(text: str, tree: ast.Module, node: ast.ClassDef, written: ast.expr, l
 _ACTION_NAMES = ("action", "Schedule", "Priority", "Ports")
 
 
-def _stand_in(text: str, tree: ast.Module, node: ast.ClassDef) -> type:
+def _stand_in(text: str, tree: ast.Module, node: ast.ClassDef, checked: bool = False) -> type:
     """A class with the bases, ports, fields and attributes class ``node``
     writes, made without running the file: what wfpy's decorator reads of
     the class (`core.task`) is what it would read of the file's. A base is
     a class of the module made the same way (`_made_base`). Raises
-    `_Unread` for a body or a base it is not sure of."""
+    `_Unread` for a body or a base it is not sure of. ``checked``: the class
+    the check decorates, whose methods under wfpy's ``@action`` or
+    ``@guard``, a method ``action``, and its ``Schedule`` and ``Priority``,
+    are read by the rule of an agent's members
+    (`_node_rules.static_agent_members`), and stand here as nothing."""
     import wfpy
 
     types = _Types(text, tree)
@@ -1191,8 +1195,23 @@ def _stand_in(text: str, tree: ast.Module, node: ast.ClassDef) -> type:
             namespace["Ports"] = _ports(text, tree, types, node, stmt, wfpy, tuple(ports_bases))
             continue
         if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            marks = {wfpy_name(tree, d) for d in stmt.decorator_list}
+            if checked and (
+                (marks and marks <= {"action", "guard"})
+                or (stmt.name == "action" and not stmt.decorator_list)
+            ):
+                namespace[stmt.name] = None
+                continue
             if stmt.decorator_list or stmt.name in _ACTION_NAMES:
                 raise _Unread(f"{node.name} has the method {stmt.name}, which may be an action")
+            namespace[stmt.name] = None
+            continue
+        if (
+            checked
+            and isinstance(stmt, ast.ClassDef)
+            and stmt.name in ("Schedule", "Priority")
+            and not stmt.decorator_list
+        ):
             namespace[stmt.name] = None
             continue
         if isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
@@ -1660,7 +1679,9 @@ def _c3(sequences: list[list[Any]]) -> list[Any] | None:
     return merged
 
 
-def check_agent_class(text: str, tree: ast.Module, node: ast.ClassDef) -> Verdict | None:
+def check_agent_class(
+    text: str, tree: ast.Module, node: ast.ClassDef, file: str = ""
+) -> Verdict | None:
     """What wfpy's decorator does with class ``node`` of ``tree`` (the text
     ``text``), found by running it on a class made of what the source
     writes, in the order Python runs them: the decorator's arguments, the
@@ -1675,30 +1696,32 @@ def check_agent_class(text: str, tree: ast.Module, node: ast.ClassDef) -> Verdic
     it). No warning is given: the decorator's (a port of no stated
     direction) is marked given on the stand-in's ports, and no warning
     filter is changed. None when the class has no decorator bound to wfpy's
-    ``agent``."""
+    ``agent``. ``file`` is the path of the file the text is of: a refusal
+    that says a line says it of that file, as the import does."""
     decorator, _why = find_agent(text, tree, node)
     if decorator is None:
         return None
-    return _decorated(text, tree, node, decorator)[0]
+    return _decorated(text, tree, node, decorator, file)[0]
 
 
 def _decorated(
-    text: str, tree: ast.Module, node: ast.ClassDef, decorator: ast.expr
+    text: str, tree: ast.Module, node: ast.ClassDef, decorator: ast.expr, file: str = ""
 ) -> tuple[Verdict, type | None]:
     """`check_agent_class`'s verdict, and the class wfpy's decorator made
     when it took it (None otherwise): once for each class of a tree
     (`_Facts`), as the import makes it once."""
     facts = _facts(tree)
-    key = (node, decorator)
+    key = (node, decorator, file)
     if key not in facts.decorated:
-        facts.decorated[key] = _decorate(text, tree, node, decorator)
+        facts.decorated[key] = _decorate(text, tree, node, decorator, file)
     return facts.decorated[key]
 
 
 def _decorate(
-    text: str, tree: ast.Module, node: ast.ClassDef, decorator: ast.expr
+    text: str, tree: ast.Module, node: ast.ClassDef, decorator: ast.expr, file: str
 ) -> tuple[Verdict, type | None]:
     import wfpy
+    from wfpy._node_rules import NodeRuleBroken, static_agent_members
 
     try:
         nested = node not in [b.stmt for b in module_bindings(tree, node.name)]
@@ -1731,7 +1754,7 @@ def _decorate(
     except Exception as exc:
         return _refused(exc), None
     try:
-        made = _stand_in(text, tree, node)
+        made = _stand_in(text, tree, node, checked=True)
     except _BaseRefused as exc:
         return Verdict(unchecked=f"{node.name}: {exc}", unmade=True), None
     except _Unread as exc:
@@ -1740,6 +1763,13 @@ def _decorate(
         # The stand-in is not made (a Port[...] given what it does not take):
         # not the decorator's verdict, which the import gives.
         return Verdict(unchecked=f"{node.name}: its body is not read ({exc})"), None
+    # The decorator's first refusal: what no firing of an agent runs (its
+    # bases, which the stand-in made, have none of it).
+    faults, sure = static_agent_members([(file, node)], lambda _file: tree)
+    if faults:
+        return _refused(NodeRuleBroken(faults[0].said, faults[0].at, tuple(faults))), None
+    if not sure:
+        return Verdict(unchecked=f"{node.name}: a member may be an action"), None
     try:
         decorated = applied(made)
     except Exception as exc:
