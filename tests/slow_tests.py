@@ -36,6 +36,7 @@ SLOW: tuple[str, ...] = (
     "tests/test_engine_tools.py",
     "tests/test_generation_agents.py",
     "tests/test_hub_token.py",
+    "tests/test_model_host_client_interrupts.py",
     "tests/test_model_residency.py",
     "tests/test_models_needed.py",
     "tests/test_run_interrupts.py",
