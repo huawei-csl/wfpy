@@ -15,8 +15,8 @@ reads. Both ends of a queue hold that, by copies and not by a convention:
 The token itself is what a failed firing gives back, what the checkpoint and
 the journal write and what the journal's digest is made of, so each of them
 says what was sent, whatever the action did to its copy. wfpy's own hand-overs
-(a nested workflow's feed, its output, an ``if_``'s token) pass the token on
-with no copy (`hand_on`).
+(a nested workflow's feed, its output) pass the token on with no copy
+(`hand_on`).
 
 A value that nothing can change is handed on as it is, at both ends
 (`_AS_IT_IS`). Everything else is copied as Python copies it (`copy.deepcopy`:

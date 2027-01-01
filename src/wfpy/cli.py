@@ -519,26 +519,6 @@ def cmd_run(args: argparse.Namespace) -> None:
         _end_if_told(exc, args.verbose)
         raise
     _print_outputs(outputs, process.viewer_files)
-    _say_what_waits(process.still_waiting, traced=getattr(args, "queue_trace", True))
-
-
-#: How many of the constructs that wait are said, each in a line.
-_WAITING_SAID = 5
-
-
-def _say_what_waits(lines: list[str], traced: bool = True) -> None:
-    """Say on stderr, below the outputs that lack what did not come, each `if_`
-    that a finished run left waiting (`_constructs.still_waiting`)."""
-    for line in lines[:_WAITING_SAID]:
-        say(line, file=sys.stderr)
-    more = len(lines) - _WAITING_SAID
-    if more > 0:
-        names = f"names {'it' if more == 1 else 'them'} under leftovers."
-        where = f" The run's run.wf-queues.json {names}"
-        say(
-            f"{more} more if_ still wait{'s' if more == 1 else ''}.{where if traced else ''}",
-            file=sys.stderr,
-        )
 
 
 def _end_if_told(exc: Exception, verbose: bool) -> None:
@@ -986,9 +966,7 @@ def _stopped_line(exc: RunStopped, args: argparse.Namespace) -> str:
     # where its journal holds its inputs (the record's `resumableAtStep`).
     why = _not_continued_why(run_dir)
     if _journal_runtime.has_inputs(run_dir):
-        step = _step_said(run_dir)
-        if step is None:
-            step = _journal_runtime.resumable_step(run_dir)
+        step = _journal_runtime.resumable_step(run_dir)
         command.append(_option_word("--resume-from", run_dir.resolve()))
         command.append(_option_word("--at-step", step))
         return (
@@ -996,20 +974,6 @@ def _stopped_line(exc: RunStopped, args: argparse.Namespace) -> str:
             f"{step}, every firing after it run again: {shlex.join(command)}"
         )
     return f"{stopped}, and it cannot be continued ({why}): {run_dir}"
-
-
-def _step_said(run_dir: Path) -> int | None:
-    """The step a run's record says it is run again at (`resumableAtStep`),
-    which may be before the last one: a value sent to a `loop` that is no list
-    stops every step after it was sent. None where the record says none."""
-    import json as _json
-
-    try:
-        record = _json.loads((run_dir / "run.wf-run.json").read_text("utf-8"))
-        step = record["error"]["resumableAtStep"]
-    except (OSError, ValueError, KeyError, TypeError):
-        return None
-    return step if isinstance(step, int) else None
 
 
 def _not_continued_why(run_dir: Path) -> str:
@@ -1024,8 +988,7 @@ def _not_continued_why(run_dir: Path) -> str:
     reasons = checkpoint.get("notResumable") if isinstance(checkpoint, dict) else None
     if isinstance(reasons, list) and reasons:
         return "its checkpoint holds state that cannot be saved: " + "; ".join(map(str, reasons))
-    stays = checkpoint.get("stopsAgain") if isinstance(checkpoint, dict) else None
-    return str(stays) if stays else "its checkpoint cannot be resumed"
+    return "its checkpoint cannot be resumed"
 
 
 def _run_from_cli(

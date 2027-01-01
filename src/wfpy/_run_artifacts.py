@@ -321,7 +321,7 @@ def _materialize_edge_token(plan: Any, q: Any, value: Any) -> Any:
     token_dir = Path(work_dir) / "edge-tokens"
     token_dir.mkdir(parents=True, exist_ok=True)
     # `a.Out-->b.In` is `a.Out--_b.In`: a `>` is in no file's name on Windows.
-    safe_queue_id = name_part(q.edge_id.replace("-->", "--_", 1))
+    safe_queue_id = name_part(q.id.replace("-->", "--_", 1))
     # One file per token, numbered per queue. One file per queue was rewritten
     # by every token, so the queue trace's last token at an early step -- what
     # the IDE's stepper opens -- read as the run's final one.
@@ -329,8 +329,8 @@ def _materialize_edge_token(plan: Any, q: Any, value: Any) -> Any:
     if counts is None:
         counts = {}
         plan.edge_token_counts = counts
-    index = counts.get(q.edge_id, 0)
-    counts[q.edge_id] = index + 1
+    index = counts.get(q.id, 0)
+    counts[q.id] = index + 1
     token_path = token_dir / f"{safe_queue_id}__{index}.json"
     token_path.write_text(_runtime_json_dumps(value))
     return str(token_path)
@@ -339,11 +339,9 @@ def _materialize_edge_token(plan: Any, q: Any, value: Any) -> Any:
 def _record_edge_token(plan: Any, q: Any, value: Any) -> None:
     """Update the last-token map for a queue (used by viewer overlay). A
     nested workflow's output edge records itself, on its own edge and its
-    parent's, as it is put on (`runner._Outlet`). A connection into a branch is
-    one edge, whose token is recorded where it is sent, and not again where the
-    `if_` lets it through; a construct's own queue is no edge (`_constructs`)."""
+    parent's, as it is put on (`runner._Outlet`)."""
 
-    if getattr(q, "records_itself", False) or q.before or q.edge_id is None:
+    if getattr(q, "records_itself", False):
         return
     _record_edge(plan, q, value)
 
@@ -352,7 +350,7 @@ def _record_edge(plan: Any, q: Any, value: Any) -> None:
     """The last token of the edge *q* is in *plan*, for the viewer."""
 
     token_value = _materialize_edge_token(plan, q, value)
-    plan.edge_last_token_by_queue_id[q.edge_id] = token_value
+    plan.edge_last_token_by_queue_id[q.id] = token_value
     if q.overlay_ast_path:
         plan.edge_last_token_by_ast_path[q.overlay_ast_path] = token_value
 
@@ -966,7 +964,7 @@ class QueueTraceCollector:
         changed: list[tuple[int, int, Any]] = []
         for at, traced in enumerate(self._queues):
             queue = traced.queue
-            size = queue.waiting()
+            size = queue.size()
             token = traced.last_tokens.get(queue.id, _NO_TOKEN)
             was = seen[at]
             if size != was[0] or token is not was[1]:
@@ -1054,36 +1052,18 @@ def leftover_queues(plan: Any, instance_path: list[str] | None = None) -> list[d
     not find a nested one there. The run's output queues are left out:
     their tokens are its outputs. A nested workflow's output port has no
     queue (`runner._Outlet`): its tokens are on its parent's queues.
-
-    A connection into a branch of an ``if_`` is one entry, whose count has the
-    tokens that wait for the choice, and ``waitsAt`` is then that ``if_``. The
-    conditions whose result did not come are an entry of their own
-    (``c.cond-->c.result``, ``waitsAt`` ``c``).
-
-    The entry of a condition that waits, since a connection into a branch of its
-    ``if_`` brought no value for it, names each such connection, as ``queueId``
-    names one (``waitsFor``, ``["f.Out-->u.In"]``).
     """
-    from wfpy import _constructs
 
     path = instance_path or []
     found: list[dict[str, Any]] = []
-    unanswered = [q for q in plan.inner_queues if q.edge_id is None and q.waits_at]
-    lacking = {id(q): lacks for _if, q, lacks in _constructs.waits_for(plan)}
-    for q in (*plan.all_queues, *unanswered):
-        count = q.waiting()
+    for q in plan.all_queues:
+        count = q.size()
         if count <= 0 or any(q in queues for queues in plan.wf_output_queues.values()):
             continue
         entry: dict[str, Any] = {"queueId": q.id, "count": count}
         if path:
             entry["queueId"] = f"{'/'.join(path)}:{q.id}"
             entry["instancePath"] = list(path)
-        waits_at = q.waits_at or next((part.waits_at for part in q.before if part.size()), None)
-        if waits_at:
-            entry["waitsAt"] = waits_at
-        if id(q) in lacking:
-            at = f"{'/'.join(path)}:" if path else ""
-            entry["waitsFor"] = [f"{at}{part.edge_id}" for part in lacking[id(q)]]
         found.append(entry)
     for actor in plan.actors:
         if actor.kind == "workflow" and actor.sub_plan:
