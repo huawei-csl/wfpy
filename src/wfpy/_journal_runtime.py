@@ -649,7 +649,8 @@ def step_before_sent(
     for entry in entries:
         for name, values in entry.get("produced") or []:
             if beside(entry) or str(name).startswith(f"{here}:"):
-                sent.setdefault(str(name).removeprefix(f"{here}:"), []).extend([entry] * len(values))
+                queue = str(name).removeprefix(f"{here}:")
+                sent.setdefault(queue, []).extend([entry] * len(values))
     if len(sent.get(queue_id, [])) < waiting:
         return 0
     sender = sent[queue_id][-waiting]

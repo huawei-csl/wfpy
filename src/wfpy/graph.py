@@ -200,8 +200,9 @@ def _endpoint_text(endpoint: Any, control_names: dict[str, str] | None = None) -
 
 def warn_unfed_constructs(graph: WorkflowGraph, module: str | None = None) -> None:
     """Warn of each ``if_()`` and ``loop()`` with nothing to read, which does
-    nothing, and of each ``result`` that no branch gives anything to. Called once the builder has returned, when the constructs have the
-    names the workflow's locals give them.
+    nothing, and of each ``result`` that no branch gives anything to. Called
+    once the builder has returned, when the constructs have the names the
+    workflow's locals give them.
 
     ``module`` is the name of the module of the workflow's function, whose
     registry counts the warning as one raised there would be."""

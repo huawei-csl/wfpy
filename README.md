@@ -635,6 +635,43 @@ def double_pipeline():
     connect(d2.Out, "Output")
 ```
 
+## Choose and repeat
+
+`if_` chooses between two branches, and `loop` gives the items of a list one by one:
+
+```python
+@workflow(inputs={"Numbers": list[int]}, outputs={"Result": int})
+def fit():
+    numbers = loop()
+    connect("Numbers", numbers.iter)
+
+    big = Big()                       # a task that returns `number > 10`
+    connect(numbers.item, big.In)
+
+    c = if_(big.Out)
+    with c.then:
+        halve = Halve()
+        connect(numbers.item, halve.In)
+        connect(halve.Out, c.from_then)
+    with c.else_:
+        double = Double()
+        connect(numbers.item, double.In)
+        connect(double.Out, c.from_else)
+    connect(c.result, "Result")       # 30, 4 gives 15, 8
+```
+
+- Each value sent to `c.cond` (here by `if_(big.Out)`) is one condition. It lets one value of
+  each connection into the branch it chooses, and drops the one meant for the other branch.
+- `c.result` gives, for each condition and in their order, what the branch that ran gave.
+  `connect(numbers.item, c.from_else)` would hand the number on as it is.
+- `if_(FAST)` with a value chooses one branch for the whole run, and `loop([1, 2])` has the
+  list itself.
+- A loop gives all its items at once. The nodes of its body are ordinary nodes, and do not
+  wait for one item to be done before the next. To wait for the work, connect what they give
+  to a node that counts it.
+
+[docs/dataflow-concepts.md](docs/dataflow-concepts.md#building-networks) says the rest.
+
 ## Features
 
 | Feature | Status |
@@ -650,6 +687,7 @@ def double_pipeline():
 | `@viewer(action_name=..., inputs=[...], viewType=...)` sink/view tasks | ✅ |
 | `@source(viewType=...)` one resource — file, folder or URL — emitted once | ✅ |
 | Nested workflows | ✅ |
+| `if_(...)` and `loop(...)` | ✅ |
 | CLI (`wfpy run`) | ✅ |
 | JSON plan IR export | ✅ |
 

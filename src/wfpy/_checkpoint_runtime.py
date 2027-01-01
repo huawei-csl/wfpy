@@ -359,8 +359,8 @@ def actor_state(actor: Any, enc: Any, at: str) -> dict[str, Any]:
     An `if_` and a `loop` have none: what is left of them to do is on their
     queues (`_constructs`). Of any other, its task fields and the runtime
     attributes wfpy keeps on the instance, and an agent's budget, conversation
-    and CLI sessions, with whose conversation it is. Shared by the checkpoint and the firing journal, so both carry the
-    same state.
+    and CLI sessions, with whose conversation it is. Shared by the checkpoint
+    and the firing journal, so both carry the same state.
     """
     if actor.control is not None:
         return {}

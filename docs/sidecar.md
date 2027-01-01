@@ -185,7 +185,10 @@ an input is where tokens come out. A port whose direction the source leaves
 open (`Port[int]()`) is an output by the names `out`, `output`, `result`,
 `report` and `summary`, and an input by any other, as at run time. A `loop` or
 `if_` node carries the `label` the runtime names it by (`loop`, `loop_1`,
-`if`); its `id` is the name the source binds it to, which the ops go by.
+`if`); its `id` is the name the source binds it to, which the ops go by. Its
+ports are an `if_`'s `cond`, `from_then`, `from_else` and `result`, and a `loop`'s
+`iter` and `item`. The `out` both had before 1.5.0 is a port of it only where a
+connection of the source still names it, and has `isErrored`.
 
 Such a port is deprecated, and the graph says so as the runtime does when the
 class is defined. Every node of a class that declares one has a warning for
@@ -230,10 +233,11 @@ the graph says it as an error, in the run's words and at the `connect()`:
 | `invalid_source_direction` | comes from a port that only takes |
 | `invalid_target_direction` | goes into a port that only gives |
 | `port_not_declared` | names a port of the workflow by a string that is none of its `inputs=` (a source) or its `outputs=` (a target); a workflow that declares none of a side has those it connects |
-| `cross_scope_disallowed` | joins two nodes in different branches of an `if_` or in different loops |
+| `cross_scope_disallowed` | joins two nodes in different branches of an `if_` or in different loops, or what one branch gives to the `if_`'s port for the other (`from_then`, `from_else`) |
 | `type_mismatch` | joins two types that do not go together, or two extensions of which the source's does not end in the target's (a `.tar.gz` file goes into a `.gz` port, a `.gz` file into no `.tar.gz` port) |
-| `second_producer` | goes into a port that has a connection: an input of a node of any kind, a viewer included, an `if_`'s `cond`, a `loop`'s `iter`, an output of the workflow |
+| `second_producer` | goes into a port that has a connection: an input of a node of any kind, a viewer included, an `if_`'s `cond`, `from_then` or `from_else`, a `loop`'s `iter`, an output of the workflow. Of two producers in the two branches of an `if_`, the message names the `if_`'s ports to use |
 | `duplicate_connection` | joins two ports that are connected already |
+| `control_out_removed` | names the `out` of an `if_` or a `loop`, which is gone since 1.5.0. `deleteEdge` takes such a connection out |
 
 The graph is then `partial`. The error is in its `errors`, in
 `metadata.diagnostics` of the node the connection goes into (the output's own
@@ -431,7 +435,8 @@ The codes of a graph's warnings: `port_without_direction`, `name_withheld`,
 infers, `inferred_action_without_output` (it says no return type, so its outputs
 are never written) and `inferred_action_reads_less` (it has fewer parameters than
 the class has inputs, so it never reads some of them), `no_source` (an `if_` or a
-`loop` that nothing feeds), and `port_never_the_same` (a port asked whether it is
+`loop` that nothing feeds), `no_branch` (an `if_`'s `result` that is connected,
+with no connection into its `from_then` or its `from_else`), and `port_never_the_same` (a port asked whether it is
 True, False or another value or port, by the word "is": it runs, and has one answer
 whatever is sent; on the construct the statement makes, else on the port's node).
 The codes of its errors: `syntax_error`, `port_name_shared`, `node_not_port`,
@@ -862,8 +867,8 @@ is refused (`name_exists`), with the import to add.
 A condition or a list given as a port is a connection: `c = if_(p.Out)` is
 `c = if_()` with `connect(p.Out, c.cond)`, and `l = loop(s.Out)` is `l =
 loop()` with `connect(s.Out, l.iter)`. The graph has the edge, at the line of
-the call, and a run takes the branch of each value `p` sends and goes through
-each list `s` sends. `deleteEdge` of it leaves `if_()` or `loop()`, and so does
+the call, and a run chooses a branch for each value `p` sends and gives the items
+of each list `s` sends. `deleteEdge` of it leaves `if_()` or `loop()`, and so does
 a `deleteNode` of the node the port is on. `connect` of the same two ports
 again is `duplicate_connection`. Anything else is the value itself, a string
 too: `if_("Go")` is always true, and an input of the workflow is connected

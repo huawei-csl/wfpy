@@ -1187,6 +1187,37 @@ and Claude Code a turn as well.
     its limits.
 
 ### Changed
+- **`if_` and `loop` are nodes as any other, and what one lets through is one
+  rule.** Before, each ran the nodes in it until nothing fired, so a branch took
+  whatever had come by then: of the numbers 30 and 4 sent to an `if_` by one list,
+  the branch of the first took both.
+  - One condition lets one value of each connection into the branch it chooses,
+    and drops the one meant for the other branch. Values go by their order, the
+    first condition with the first value of each connection. A condition for many
+    values is written in the call, `if_(FAST)`, or sent once for each. A node that
+    sends each value on one side only, wired into both branches, waits, and the
+    trace's `leftovers` say so: it needs no `if_`.
+  - **The two branches give one result through the `if_`**: connect them to
+    `c.from_then` and `c.from_else`, and read `c.result`, which gives a value for
+    each condition, in their order. A value may go past a branch
+    (`connect(x.Out, c.from_else)`). Two outputs of two branches connected into one
+    port are refused with these lines to write. A `c.result` that no branch is
+    connected to gives nothing, and is warned of (code `no_branch`).
+  - **The `out` of both is gone**, and a connection that names it is refused before
+    the run (`c.out does not exist: ...`, code `control_out_removed`), with what to
+    write. An `if_` has `result`, and a node that must wait for a loop's work
+    counts the results.
+  - A loop gives all its items at once, and the nodes of its body work side by side
+    when the run has several workers. It waited until the body was quiet before the
+    next item. An iterator of more than 100,000 items, such as one with no end,
+    stops the run, since a loop takes its items at once; a list may have any length.
+  - Each has its line in the journal and its step in `run.wf-queues.json`, and so
+    have the nodes in a branch or a body, which had none. In `leftovers`, a value that
+    waits for the choice of an `if_` says which (`waitsAt`), and
+    `c.cond-->c.result` counts the conditions whose result did not come.
+  - A run of a workflow with an `if_` or a `loop` that an earlier wfpy stopped is
+    not resumed, and the refusal says why: run the workflow again from its start.
+    The checkpoint and the journal say `controlScheme` 3.
 - **A node that breaks a rule of the model stops the run.** Each of these ran
   with a wrong result, and with one line, one warning or no word; each is now an
   error that says what is wrong, the line, and what to write. `wfpy run` prints
@@ -1270,9 +1301,6 @@ and Claude Code a turn as well.
     the file the command wrote, whatever its type says (`Port[int]`); a key of
     `mock_outputs` that names no port is not refused on an agent with one output
     port; and an agent leaves an output port without a value by a `null` for it.
-  - The `out` of a `loop` still sends `None` at the loop's end. A node that hands
-    it on sends it, on a port that takes `None`, and fails on one that does not. It
-    sent nothing.
 - **A value that cannot be copied stops the run where it is sent on a port**: a
   generator, an open file, a lock, a socket, a database connection, or an
   object that holds one. Each node has its own copy of a token now (see Fixed),
@@ -1309,11 +1337,9 @@ and Claude Code a turn as well.
   is refused when the graph is built (`loop() needs a list, and it was given
   5.`), and a number or `None` sent to `iter` stops the run (`s.Out sent 5 to
   the loop l, which needs a list.`), the value still on its queue. Each was
-  taken for an empty list, without a word. The `out` of an `if_` or a `loop`
-  may send `None`, so one connected into `iter` can now stop a run. Going on
-  from the checkpoint of such a run would stop there again, so it is refused
-  in those words, and the run's record names the last step before the value was
-  sent (`resumableAtStep`).
+  taken for an empty list, without a word. Going on from the checkpoint of such
+  a run would stop there again, so it is refused in those words, and the run's
+  record names the last step before the value was sent (`resumableAtStep`).
 - An `if_` with a condition written in its call and a producer connected into
   its `cond`, and a `loop` with a list and a producer into its `iter`, are
   refused before the run: `p.Out cannot go into c.cond: c already has the
@@ -1346,20 +1372,15 @@ and Claude Code a turn as well.
 - A node given to `if_()` or `loop()` in place of one of its ports is refused
   when the graph is built (`if_() is given the node 'p', not one of its ports:
   give an output port (p.Out)`). `if_(p)` was always true.
-- `None` sent to an `if_`'s `cond` is false: the `else_` block runs. It was
-  taken off its queue and neither block ran. The `out` of a finished `loop`
-  sends `None`, so `if_(l.out)` runs `else_`; it always ran `then`.
-- A run of a workflow with a port given to `if_()` or `loop()` that an earlier
-  build of wfpy stopped is not resumed: the graph has a connection more, and
-  the refusal says that another build made it.
+- `None` sent to an `if_`'s `cond` is false: the `else_` branch is chosen. It was
+  taken off its queue and neither ran.
 - A run stopped at once is continued from its journal: `wfpy run
   --resume-from <run>` with no `--at-step` (`run(resume_from=<run folder>)`)
   of a run with no checkpoint keeps every firing whose journal line is
   whole, at any depth, as a checkpoint keeps what ended, and runs only the
   firings the stop cut. Before, the line printed `--at-step` at the record's
   step, which fired again every firing that had ended inside a nested
-  workflow, an `if_` branch or a `loop` body the stop cut (a composite is one
-  step, at the end of its own firing): a nested workflow of five agent turns
+  workflow the stop cut (it is one step, at the end of its own firing): a nested workflow of five agent turns
   stopped in the fifth lost the five. A continuation keeps an edited node's
   old firings, as a checkpoint does; to run the edit, run again at a step.
   `error.resumeBy` says the continuation, one of `checkpoint`, `journal`,
@@ -1434,27 +1455,9 @@ and Claude Code a turn as well.
   - Give the node an input port for each output. A viewer with two input ports
     shows what comes on either.
   - Give the workflow an output for each.
-  - For the two branches of an `if_` that give one result, add a node that
-    merges them, with a port and an action for each branch. The message says
-    this alone for two such branches. The node passes on whichever comes:
-
-    ```python
-    @task
-    class Merge:
-        class Ports:
-            Then = Port[str](direction="in")
-            Else = Port[str](direction="in")
-            Out = Port[str](direction="out")
-
-        @action(consumes={"Then": 1}, produces={"Out": 1})
-        def from_then(self, value): return value
-
-        @action(consumes={"Else": 1}, produces={"Out": 1})
-        def from_else(self, value): return value
-    ```
-
-    One action that takes both ports is wrong here, and wfpy cannot see it: it
-    waits for a token on each, only one branch runs, and nothing comes out.
+  - For the two branches of an `if_` that give one result, connect them to the
+    `if_`'s `from_then` and `from_else`, and its `result` into the port. The
+    message says this alone for two such branches, with the three connections.
 - **A connection is held to the two ports it joins. A workflow with one that
   breaks a rule below does not start.** Before, a run checked none of them: the
   value was lost, or came as another type, and the run ended as if it had
@@ -1474,7 +1477,8 @@ and Claude Code a turn as well.
     outputs. A workflow that declares no input, or no output, still gets those
     it connects.
   - Not from one branch of an `if_` into the other, nor from one `loop` into
-    another (`cross_scope_disallowed`): the one may run without the other. A
+    another (`cross_scope_disallowed`): the one may run without the other. So is
+    what one branch gives to the `if_`'s port for the other. A
     node in a block still goes with every node outside of it.
   - Two ports of types that go together (`type_mismatch`). A `str` does not go
     into an `int`, nor a `list[str]` into a `list[int]`, nor a `bool` into a
@@ -1561,8 +1565,7 @@ and Claude Code a turn as well.
   (`wfpy-run`) and waits for it: a Ctrl-C is a request to stop, never an
   exception raised inside the run. The first stops the run once the
   firings in flight have ended: it cancels the run's `local` and
-  `http-media` generations, submits nothing more, stops a `loop()` or
-  `if_()` body between two of its firings, and says in one line which
+  `http-media` generations, submits nothing more, and says in one line which
   firings it waits for; the run then writes its record, its trace and its
   checkpoint as before, and `--resume-from` carries it on. A firing that
   fails meanwhile is kept in the record as the stop's cause
@@ -1589,10 +1592,10 @@ and Claude Code a turn as well.
     still its descendant gets a SIGTERM, then a SIGKILL (found by parent,
     in `/proc` on Linux and by `ps` elsewhere; with neither, one line says
     that nothing was ended).
-  - A firing of a control body runs on the run's thread, not the main
-    thread: plain Python in an action there is no longer interrupted by the
-    first Ctrl-C (the run names it and waits for it; the second ends the
-    process), and a `ContextVar` it sets stays the run's.
+  - A firing in the body of a `loop` or in a branch runs on a worker's thread, as
+    every other, not on the main thread: plain Python in an action there is no
+    longer interrupted by the first Ctrl-C (the run names it and waits for it; the
+    second ends the process), and a `ContextVar` it sets is that thread's.
   - `wfpy run` interrupted prints two lines (a third where a firing fails
     while the first stop waits for it), the second a command that resumes
     the run as a shell runs it (its paths quoted, its `--workflow` kept),
@@ -1802,12 +1805,9 @@ and Claude Code a turn as well.
   refused because it completed no step, and not because it "kept no queue
   trace".
 - A value written in an `if_()` or a `loop()` that is in a loop's body or in a
-  branch is read each time that body or branch runs. `loop([1, 2])` in the
-  body of a loop over two items goes through its list twice; it did for the
-  first item only. A failed run of an earlier build, of a workflow with an
-  `if_` or a `loop` inside another, is continued from its journal, not from
-  its checkpoint, which does not say what is left of the inner one; with no
-  journal, one that stopped inside such a construct is refused.
+  branch is read for each item, or each time the branch is chosen. `loop([1, 2])`
+  in the body of a loop over two items goes through its list twice; it did for the
+  first item only.
 - An input called `Out`, `Output`, `Result`, `Report` or `Summary` gives no value
   of a class whose `action` wfpy infers. The action gives its value to the output
   ports alone, and such a port is now an input, as it declares (see "The direction
@@ -2320,14 +2320,12 @@ and Claude Code a turn as well.
   holds where it should have fired it again with the code as it is: a
   top-level firing that ended as a stop at once wrote the trace, and a
   firing inside a nested workflow whose own firing has no step. Such a
-  firing was taken for one in the body of an `if_` or a `loop` and held by
-  the step's journal position, so the same stopped run gave a different run
+  firing was held by the step's journal position, so the same stopped run gave a different run
   again depending on which thread wrote its journal line first, and its
   record left `firingsEndedPastTheStep` out in one of the two orders (CI,
-  once, on Python 3.12). A firing of an actor the trace never shows is now
-  held only by the step of the control node it ran in, the first step taken
-  after its journal line; any other is past every step: the record names
-  it, a run again fires it again and the continuation keeps it.
+  once, on Python 3.12). A firing of an actor the trace never shows is now past
+  every step: the record names it, a run again fires it again and the
+  continuation keeps it.
 - A download is bounded by its progress, never by its length. A pull of a
   33 GB model (`image-turbo`, 18 files) that was receiving well was stopped
   at 900 s: `load_timeout_s` counted a download and the load after it, and a

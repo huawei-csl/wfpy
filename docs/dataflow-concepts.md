@@ -349,36 +349,79 @@ sinks as actors inside.
 - **Fan-out.** Connect one output to several consumers; each gets its own copy
   of every token (see [below](#a-token-is-a-value-of-its-own)). Fan-out is a
   property of *outputs*.
-- **Choice and iteration.** `c = if_(p.Out)` runs its `then` or its `else_`
-  block for each value `p` sends, and `l = loop(s.Out)` its body for each item
-  of each list `s` sends (`l.item`). A port given so is a connection: the same
-  as `c = if_()` with `connect(p.Out, c.cond)`, and `l = loop()` with
-  `connect(s.Out, l.iter)`. A workflow's own input is connected by its name,
-  `connect("Go", c.cond)`; `if_("Go")` is a text, which is always true. `None`
-  sent to a condition is false. A value sent to a `loop` that is no list or
-  other iterable stops the run with an error. A construct has one source: a
-  value written in its call, or a connection, and both are an error before the
-  run.
+- **Choice.** `c = if_(p.Out)` chooses between two branches, once for each value `p`
+  sends. The nodes made under `with c.then:` and `with c.else_:` are the branches,
+  and what each gives comes back through the `if_`:
 
-  A port is given as it is. The body of a workflow runs once, before any value
-  is sent, so `if_(p.Out == "PASS")` would compare the port, not what `p` sends,
-  and is refused before the run. A condition on a value is a node's work:
+  ```python
+  c = if_(big.Out)
+  with c.then:
+      halve = Halve()
+      connect("Number", halve.In)
+      connect(halve.Out, c.from_then)
+  with c.else_:
+      double = Double()
+      connect("Number", double.In)
+      connect(double.Out, c.from_else)
+  connect(c.result, "Result")
+  ```
+
+  One condition lets one value of each connection into the branch it chooses, and
+  drops the value that was meant for the other branch. `c.result` gives, for each
+  condition and in their order, the value of the branch that ran. What follows from
+  this:
+
+  - A value may go past a branch: `connect("Number", c.from_else)` gives the number
+    as it is where `else_` is chosen. A branch may be left out: with `from_then`
+    alone, a false condition gives nothing.
+  - For a list of values, send a condition for each. To choose one branch for the
+    whole run, write the value: `if_(FAST)`.
+  - A node that sends each value on one side only, to a `Good` or a `Bad` port, has
+    chosen already, and needs no `if_`: connect each port to its own node. Into the
+    two branches of an `if_`, its values wait for one on the other port.
+  - A node that stands between two nodes of a branch is made in that branch. Made
+    outside, it waits for the branch while the `if_` waits for it, and neither fires.
+  - A branch gives one value for each condition. Two values of one branch go as one
+    (a dict, a tuple), or through a second `if_` on the same condition.
+- **Iteration.** `l = loop(s.Out)` gives the items of each list `s` sends, on
+  `l.item`. It gives them all at once, as a source does, and the nodes made under
+  `with l:` are ordinary nodes: the first may have its third item while the last has
+  its first. To wait for the work, connect what the body gives to a node that counts
+  it, as a node that waits for any other number of values does. A value from outside
+  the loop is one value, and is used once: to have it with each item, keep it in the
+  state of a node, or send it with the items. A value sent to a `loop` that is no list
+  or other iterable stops the run with an error, and so does an iterator of more than
+  100,000 items, since wfpy cannot tell whether it ends. A list may have any length.
+- **What both have in common.** A port given to `if_()` or `loop()` is a connection:
+  `c = if_(p.Out)` is `c = if_()` with `connect(p.Out, c.cond)`, and `l = loop(s.Out)`
+  is `l = loop()` with `connect(s.Out, l.iter)`. A workflow's own input is connected by
+  its name, `connect("Go", c.cond)`; `if_("Go")` is a text, which is always true. `None`
+  sent to a condition is false. Each has one source: a value written in its call, or a
+  connection, and both are an error before the run.
+
+  A port is given as it is. The body of a workflow runs once, before any value is sent,
+  so `if_(p.Out == "PASS")` would compare the port, not what `p` sends, and is refused
+  before the run. A condition on a value is a node's work:
 
   ```python
   passed = IsPass()  # a task whose action returns `verdict == "PASS"`
   connect(p.Out, passed.In)
   c = if_(passed.Out)
   ```
+
+  Each is a node like any other: it fires, it has its line in the run's journal and its
+  step in the queue trace, and a run that failed goes on from it. Neither says when the
+  work in it has ended: `c.out` and `l.out` are refused since 1.5.0.
 - **Feedback.** An edge from a later actor back to an earlier one, seeded by a
   delay ("initial token") actor — this is how a running-sum ring, or an agent
   generate→check→revise loop, is built. See
   [`08_networks.py`](../examples/08_networks.py).
-- **A choice in a loop.** An `if_()` or a `loop()` in a loop's body or in a
-  branch is one node of it. It runs one branch, or its own body, when it
-  fires, and a value written in it (`if_(FAST)`, `loop([1, 2])`) is read each
-  time the body around it runs. Write a list there, not an iterator: an
-  iterator is empty the second time. A value written inside a nested workflow
-  is read once in the run, also when the nested workflow is in a loop's body.
+- **A choice in a loop.** An `if_()` or a `loop()` in a loop's body or in a branch is
+  one node of it. A value written in it (`if_(FAST)`, `loop([1, 2])`) is read for each
+  item of the loop around it, or each time its branch is chosen. Write a list there,
+  not an iterator: an iterator is empty the second time. A value written inside a
+  nested workflow is read once in the run, also when the nested workflow is in a loop's
+  body.
 
 ## A token is a value of its own
 
@@ -468,7 +511,7 @@ Behaviours that are easy to trip over, all verified against the current version.
 - **A port is no value.** In a workflow's body these are an error before the
   run: a port in `==`, `!=`, `<`, `<=`, `>`, `>=` or `in`, a port tested as true
   or false (`not p.Out`, `p.Out and q.Out`, `if p.Out:`), and a port computed
-  with (`p.Out + 1`). See *Choice and iteration* above.
+  with (`p.Out + 1`). See *What both have in common* above.
 
   `is` cannot be an error, since Python asks the port nothing. Only `is None`
   and `is not None` mean anything, for a helper that may be given no port.
@@ -495,8 +538,9 @@ Behaviours that are easy to trip over, all verified against the current version.
   both ports say an extension, the name of the file that comes must end in the one
   the input says: `.report.json` goes into `.json`, and `.png` does not. A node in
   one branch of an `if_` is not connected to one in the other, nor one `loop`'s to
-  another's. The same
-  connection is written once. Say `Port[object]` for a port that takes any value.
+  another's. To have one result of two branches, connect them to the `if_`'s own
+  `from_then` and `from_else`, and read its `result`. The same connection is written
+  once. Say `Port[object]` for a port that takes any value.
 - **No backpressure.** Queues are unbounded, so a feedback loop must
   *self-terminate* (a guard eventually stops production).
 - **Parameters can't have defaults.** A default makes the field state. Parameters

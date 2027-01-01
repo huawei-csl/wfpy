@@ -1519,9 +1519,9 @@ def _fire(
             error.__cause__ = exc
         return "", [], error, debug_meta
     except BaseException:
-        # An interrupt raised in this thread (a firing of a control body
-        # runs on the scheduler's): the sockets are shut below, the outputs
-        # removed, and the interrupt goes on to the run.
+        # An interrupt raised in this thread (a program that fires an agent on
+        # its main thread): the sockets are shut below, the outputs removed,
+        # and the interrupt goes on to the run.
         for output in outputs:
             Path(output["path"]).unlink(missing_ok=True)
         raise

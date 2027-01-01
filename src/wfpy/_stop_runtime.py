@@ -17,10 +17,10 @@ and its live files are gone.
 The first request stops the run: a watcher thread (``wfpy-stop``) cancels
 the run's generations (``Generations.interrupt``, the local ones and the
 ``http-media`` requests), and the scheduler submits nothing more; it waits for
-the firings in flight, whose results are kept,
-and raises ``KeyboardInterrupt``, so that the run writes its record, its
-trace and its checkpoint as a run that failed does. Within a second the
-watcher says, in one line, which firings the run waits for.
+the firings in flight, whose results are kept, and raises
+``KeyboardInterrupt``, so that the run writes its record, its trace and its
+checkpoint as a run that failed does. Within a second the watcher says, in one
+line, which firings the run waits for.
 
 The second request stops it at once (``hard_stop``): the run's generations
 are cancelled, and the record and the trace are written as they stand (no
