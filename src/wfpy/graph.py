@@ -1702,84 +1702,48 @@ class _Nothing:
 _NOTHING: Any = _Nothing()
 
 
-def if_(condition: Any = _NOTHING) -> _IfContext:
-    """Choose one of two branches, for each condition.
-
-    ``c = if_(p.Out)`` reads a port: each value ``p`` sends is a condition, as
-    with ``connect(p.Out, c.cond)``. One condition lets one value of each
-    connection into the branch it chooses (``with c.then:``, ``with c.else_:``),
-    and drops the one meant for the other branch. ``if_(FAST)`` has any other
-    value, which chooses one branch for the whole run. With nothing, the
-    conditions are what a ``connect()`` sends to ``cond``. A string is a value: a
-    workflow's own input is connected, ``connect("Go", c.cond)``.
-
-    The branches rejoin through the `if_`: what each gives is connected to
-    ``c.from_then`` and ``c.from_else``, and ``c.result`` gives, for each
-    condition, what the branch that ran gave.
-    """
-    graph = _graph_context._current_graph
-    if graph is None:
-        raise RuntimeError(
-            "if_() can only be called inside a @workflow function body "
-            "(no active WorkflowGraph context)"
-        )
-    caller = _caller_frame()
-    empty = condition is _NOTHING
-    condition = None if empty else condition
-    port = _given_a_port(graph, "if_()", condition, caller)
-
-    record = graph.register_control_node("if", condition=None if port else condition)
-    record.source, record.empty = _place_of(caller), empty
-    then_scope = graph.register_scope(
-        "if-then", parent_id=record.parent_scope_id, control_node_id=record.node_id
+def if_gone_message(at: dict[str, Any] | None = None) -> str:
+    """What a call of `if_()` is answered with, at the line ``at``."""
+    return (
+        f"if_() is gone from wfpy: write Python's own \"if\".{seen_at(at)} "
+        "A workflow's body runs when the network is built, so the nodes and the "
+        "connections under \"if fast:\" are made only where it is true."
     )
-    else_scope = graph.register_scope(
-        "if-else", parent_id=record.parent_scope_id, control_node_id=record.node_id
+
+
+def loop_gone_message(at: dict[str, Any] | None = None) -> str:
+    """What a call of `loop()` is answered with, at the line ``at``."""
+    return (
+        f"loop() is gone from wfpy: write Python's own \"for\".{seen_at(at)} "
+        "A workflow's body runs when the network is built, so \"for i in range(n):\" "
+        "makes its nodes once for each item. To send values one after another, "
+        "use a node that sends them."
     )
-    record.scopes = {"then": then_scope, "else": else_scope}
-    made = _IfContext(graph, record, then_scope, else_scope)
-    if port:
-        graph.connect(condition, made.cond, caller_frame=caller)
-    return made
 
 
-def loop(iterable: Any = _NOTHING) -> _LoopContext:
-    """Give the items of a list, one by one, to what is in the loop's body.
+def if_(*given: Any, **named: Any) -> Any:
+    """Gone: a workflow's branch is Python's own ``if``.
 
-    ``l = loop(s.Out)`` reads a port: each value ``s`` sends is a list, as with
-    ``connect(s.Out, l.iter)``. ``loop([1, 2])`` has the list itself. With
-    nothing, the lists are what a ``connect()`` sends to ``iter``. A string is a
-    value: a workflow's own input is connected, ``connect("Items", l.iter)``.
+    A workflow is a network, and its body runs when the network is built. What
+    the network has is said there, by Python: the nodes and the connections
+    under ``if fast and limit > 3:`` are made where the condition, an
+    expression of the workflow's arguments, is true. A choice by a value that
+    arrives as a token is a node's own: an action with a guard.
 
-    ``l.item`` gives all the items of a list at once. The nodes made in ``with
-    l:`` are ordinary nodes, which start with the first item and do not wait
-    for one item to be done before the next. To wait for the work, connect what
-    the body gives to a node that counts it.
-    """
-    graph = _graph_context._current_graph
-    if graph is None:
-        raise RuntimeError(
-            "loop() can only be called inside a @workflow function body "
-            "(no active WorkflowGraph context)"
-        )
-    caller = _caller_frame()
-    empty = iterable is _NOTHING
-    iterable = None if empty else iterable
-    port = _given_a_port(graph, "loop()", iterable, caller)
-    if not port and iterable is not None:
-        if not any(hasattr(type(iterable), name) for name in _ITERATED_BY):
-            raise ControlRefused(not_a_list_message(iterable, _place_of(caller)))
+    A call is refused in words that say so (`ControlRefused`)."""
+    raise ControlRefused(if_gone_message(_place_of(_caller_frame())))
 
-    record = graph.register_control_node("loop", iterable=None if port else iterable)
-    record.source, record.empty = _place_of(caller), empty
-    body_scope = graph.register_scope(
-        "loop-body", parent_id=record.parent_scope_id, control_node_id=record.node_id
-    )
-    record.scopes = {"body": body_scope}
-    made = _LoopContext(graph, record, body_scope)
-    if port:
-        graph.connect(iterable, made.iter, caller_frame=caller)
-    return made
+
+def loop(*given: Any, **named: Any) -> Any:
+    """Gone: a workflow's loop is Python's own ``for``.
+
+    ``for i in range(n):`` in a workflow's body makes the nodes and the
+    connections under it once for each item, when the network is built; the
+    item is a value there. Values sent one after another are a node's own:
+    a task whose action sends the next one.
+
+    A call is refused in words that say so (`ControlRefused`)."""
+    raise ControlRefused(loop_gone_message(_place_of(_caller_frame())))
 
 
 from wfpy._graph_export import export_graph_json
