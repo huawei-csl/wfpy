@@ -1195,9 +1195,13 @@ def _stand_in(text: str, tree: ast.Module, node: ast.ClassDef, checked: bool = F
             namespace["Ports"] = _ports(text, tree, types, node, stmt, wfpy, tuple(ports_bases))
             continue
         if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            marks = {wfpy_name(tree, d) for d in stmt.decorator_list}
+            from wfpy._node_rules import _a_kind_of_method
+
+            named = [(wfpy_name(tree, d), d) for d in stmt.decorator_list]
+            marked = {word for word, _d in named} & {"action", "guard"}
+            beside = [d for word, d in named if word not in ("action", "guard")]
             if checked and (
-                (marks and marks <= {"action", "guard"})
+                (marked and all(_a_kind_of_method(d) for d in beside))
                 or (stmt.name == "action" and not stmt.decorator_list)
             ):
                 namespace[stmt.name] = None

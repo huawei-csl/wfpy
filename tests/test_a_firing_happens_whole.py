@@ -27,6 +27,7 @@ import wfpy._tokens as tokens
 import wfpy.runner as runner
 from wfpy import File, Port, action, agent, connect, guard, if_, loop, run, task, tool, workflow
 from wfpy._checkpoint_runtime import decode
+from wfpy._node_rules import NodeRuleBroken
 
 
 class Broken(Exception):
@@ -322,6 +323,93 @@ def test_an_agents_turn_whose_entry_fails_is_not_asked_again(
     outputs = run(talked, out_dir=str(out), run_id="second", resume_from=str(out / "first"))
     assert outputs == {"Out": ["said?"]}
     assert calls == ["call"]
+
+
+class Conversing:
+    """Stands in for a model: answers the item n with 10 times n, and the item
+    ``fail_on`` with a text no port of numbers takes while ``broken`` is set,
+    to the repair prompts too; records the history each firing's first request
+    was sent."""
+
+    def __init__(self, fail_on: int) -> None:
+        self.broken = True
+        self.fail_on = fail_on
+        self.sent: list[tuple[int, list[str]]] = []
+        self.item = 0
+
+    def __call__(self, _spec: Any, payload_text: str, _verbose: bool, **kwargs: Any) -> Any:
+        try:
+            self.item = json.loads(payload_text)["inputs"]["In"]
+            history = kwargs.get("prior_history") or []
+            self.sent.append((self.item, [m["content"] for m in history]))
+        except (ValueError, KeyError, TypeError):
+            pass  # a repair prompt, of the item before
+        wrong = self.broken and self.item == self.fail_on
+        reply = "about twenty" if wrong else str(10 * self.item)
+        messages = [
+            {"role": "user", "content": f"item {self.item}"},
+            {"role": "assistant", "content": reply},
+        ]
+        return reply, messages, None, {}
+
+
+@task
+class Two:
+    _n: int = 0
+
+    class Ports:
+        Out = Port[int](direction="out")
+
+    @action(consumes={}, produces={"Out": 1})
+    @guard(lambda self: self._n < 2)
+    def emit(self) -> int:
+        self._n += 1
+        return self._n
+
+
+@agent(prompt="Answer.", use_skill=False, transport="http", stateful=True)
+class Keeps:
+    class Ports:
+        In = Port[int](direction="in")
+        Out = Port[int](direction="out")
+
+
+@workflow(outputs={"Out": int})
+def kept() -> None:
+    t, k = Two(), Keeps()
+    connect(t.Out, k.In)
+    connect(k.Out, "Out")
+
+
+@pytest.mark.parametrize("by", ["checkpoint", "journal"])
+def test_a_stateful_agents_firing_that_failed_leaves_no_turn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, by: str
+) -> None:
+    """Its second firing is refused after the model was asked three times:
+    the firing did not happen, so its six messages go back with its token,
+    and a resume fires it again with the history of the first firing alone.
+    The agent no longer reads its own failed attempt."""
+    model = Conversing(fail_on=2)
+    monkeypatch.setattr(runner, "_invoke_agent", model)
+    out = tmp_path / "wf-out"
+    with pytest.raises(NodeRuleBroken, match="^k.Out takes int"):
+        run(kept, out_dir=str(out), run_id="first")
+    checkpoint = _checkpoint(out / "first")
+    assert _queues(checkpoint["plan"])["t.Out-->k.In"] == [2]
+    history = decode(checkpoint["plan"]["actors"]["k"]["chatHistory"])
+    assert [m["content"] for m in history] == ["item 1", "10"]
+    record = json.loads((out / "first" / "run.wf-run.json").read_text())
+    (saved,) = [a for a in record["actors"] if a["instanceName"] == "k"]
+    assert [m["content"] for m in saved["chatHistory"]] == ["item 1", "10"]
+    if by == "journal":
+        (out / "first" / "run.wf-checkpoint.json").unlink()
+
+    model.broken = False
+    outputs = run(kept, out_dir=str(out), run_id="second", resume_from=str(out / "first"))
+    assert outputs == {"Out": [10, 20]}
+    resumed = json.loads((out / "second" / "run.wf-run.json").read_text())
+    assert ("resumedFromJournal" in resumed) == (by == "journal")
+    assert model.sent == [(1, []), (2, ["item 1", "10"]), (2, ["item 1", "10"])]
 
 
 def test_no_firing_starts_on_the_output_of_a_firing_whose_entry_failed(
@@ -633,6 +721,9 @@ def test_a_firing_that_happened_queues_its_outputs_in_the_order_it_put_them() ->
     a producer of another actor appends at once, as before."""
 
     class Actor:
+        chat_history: list[Any] = []
+        reply_ends: list[Any] = []
+        agent_cli_session_ids: dict[str, str] = {}
         fire_count = 0
         agent_fire_budget = None
 

@@ -8,7 +8,8 @@
 ## Fast Checks
 
 ```bash
-.venv/bin/python -m pytest -q   # tests/ and engines/diffusers/tests/
+.venv/bin/python -m pytest -q -m "not slow"   # the quick tests, which a pull request runs
+.venv/bin/python -m pytest -q   # all of them, tests/ and engines/diffusers/tests/: over an hour
 .venv/bin/python -m pytest tests/test_runner.py -k nested_function_workflow_composition -q
 .venv/bin/python -m pytest tests/test_cli.py -q
 .venv/bin/python -m pytest tests/test_rewrite.py -q

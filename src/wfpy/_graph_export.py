@@ -1065,8 +1065,15 @@ def export_graph_json(graph: Any) -> dict[str, Any]:
     # (`_creation_order`, which the plan follows too), whatever it is named.
     made_nodes: dict[tuple[str, str], dict[str, Any]] = {}
 
-    # Control nodes
+    # Control nodes. The value of one is there where its call writes it: an
+    # editor shows it beside the name.
     for record in graph.control_nodes.values():
+        control_meta: dict[str, Any] = {"controlKind": record.kind}
+        for key, value in (("condition", record.condition), ("iterable", record.iterable)):
+            if value is not None:
+                control_meta[key] = repr(value)
+        if record.notices:
+            control_meta["diagnostics"] = [dict(notice) for notice in record.notices]
         if record.kind == "if":
             made_nodes["control", record.node_id] = (
                 {
@@ -1076,10 +1083,7 @@ def export_graph_json(graph: Any) -> dict[str, Any]:
                     "scope": record.parent_scope_id,
                     "ports": _control_ports(graph, record.node_id, "if"),
                     "branches": dict(record.scopes),
-                    "meta": {
-                        "controlKind": "if",
-                        "condition": repr(record.condition),
-                    },
+                    "meta": control_meta,
                 }
             )
         elif record.kind == "loop":
@@ -1091,10 +1095,7 @@ def export_graph_json(graph: Any) -> dict[str, Any]:
                     "scope": record.parent_scope_id,
                     "ports": _control_ports(graph, record.node_id, "loop"),
                     "body": record.scopes.get("body"),
-                    "meta": {
-                        "controlKind": "loop",
-                        "iterable": repr(record.iterable),
-                    },
+                    "meta": control_meta,
                 }
             )
 
