@@ -460,6 +460,15 @@ same words, in the construct's `meta.diagnostics`. Its `meta` has the value a ca
 writes (`if_(True)`, `loop([1, 2])`) as `condition` or `iterable`, and neither where the
 call writes none.
 
+Each node says where it is written in its `location` (`file`, `line`), here and in
+`wfpy plan --format graph`: a task, an `if_` and a `loop` at the line that makes it, which
+is a helper's own line for one that a helper makes, and a workflow's input or output
+where it is declared. In the plan, a task, an `if_` and a `loop` have the same place as
+`meta.source` too. A warning or an error of a node may be about another line, which is its
+own `location` in `diagnostics`: `no_branch` is at the line that connects the `result`. In
+the plan of a workflow that a run refuses for a connection, the `location` of the node that
+has the error is the line of that `connect()`, with a `column`.
+
 A nested workflow's node says the `*args` and `**kwargs` its body ran with in
 `meta.variadicParameters` (`name`, `variadic`: `positional` or `keyword`,
 `type`, `value`, `expression`), read only: they are not in `parameters` or

@@ -893,10 +893,11 @@ def test_the_static_document_of_an_example_is_the_runtime_s(example: Path) -> No
             assert node == runtime_nodes[node_id], node_id
         # Where each node is written and what it is an instance of.
         for drawn in static["graph"]["nodes"]:
-            if drawn["kind"] in ("wf-input", "wf-output", "loop", "if"):
-                continue
             real = next(n for n in runtime["graph"]["nodes"] if n["id"] == drawn["id"])
-            assert drawn["meta"].get("source") == real["meta"].get("source"), drawn["id"]
+            assert drawn["location"] == real["location"], drawn["id"]
+            if drawn["kind"] in ("wf-input", "wf-output"):
+                continue
+            assert drawn["meta"]["source"] == real["meta"]["source"] == drawn["location"]
             if drawn.get("type") not in conditional:
                 assert drawn["meta"].get("referencedSource") == real["meta"].get(
                     "referencedSource"
@@ -1314,3 +1315,104 @@ def test_a_variadic_parameter_says_the_call_s_text_in_every_export(tmp_path: Pat
         assert not any("value" in e for e in [*(static[name] or []), *(sidecar[name] or [])])
     values = {e["name"]: e["value"] for e in runtime["c"] or []}
     assert values == {"rest": "(2, 3)", "extra": "{'z': 9}"}
+
+
+PLACES = """\
+from wfpy import Port, action, connect, if_, loop, task, workflow
+
+
+@task
+class Pass:
+    class Ports:
+        In = Port[object](direction="in")
+        Out = Port[object](direction="out")
+
+    @action(consumes={"In": 1}, produces={"Out": 1})
+    def go(self, value: object) -> object:
+        return value
+
+
+@workflow
+class Boxed:
+    class Ports:
+        Given = Port[object](direction="in")
+        Sent = Port[object](direction="out")
+
+    connections = [("Given", "Sent")]
+
+
+def chosen(port):
+    return if_(port)
+
+
+def passed(port):
+    made = Pass()
+    connect(port, made.In)
+    return made
+
+
+@workflow(inputs={"X": object})
+def flow() -> None:
+    p = Pass()
+    connect("X", p.In)
+    c = if_(
+        p.Out,
+    )
+    with c.then:
+        inner = loop(p.Out)
+    each = loop()
+    d = chosen(p.Out)
+    e = passed(p.Out)
+"""
+
+# The nodes of each workflow, by what the line that each is written at says.
+WRITTEN_AT = {
+    "flow": {
+        "X": "@workflow(inputs=",
+        "p": "p = Pass()",
+        "c": "c = if_(",
+        "inner": "inner = loop(",
+        "each": "each = loop()",
+        # In a helper, the helper's line.
+        "d": "return if_(port)",
+        "e": "made = Pass()",
+    },
+    "Boxed": {"Given": "Given = Port", "Sent": "Sent = Port"},
+}
+
+
+@pytest.mark.parametrize("workflow", WRITTEN_AT)
+def test_a_node_says_where_it_is_written_in_every_export(tmp_path: Path, workflow: str) -> None:
+    """Each node has one `location`, the file and the line, in the runtime's
+    graph, in the document of a file that does not import, in that of one
+    whose body fails, and in the sidecar's static export: an editor lists what
+    is said of a node there. `meta.source`, where its jump to a node goes, is
+    the same place."""
+    files = {
+        "good": PLACES,
+        "broken": PLACES + "\n\nimport not_a_module_of_this_test\n",
+        "fails": PLACES + "    not_a_name_of_this_file()\n",
+    }
+    lines = {
+        name: PLACES[: PLACES.index(text)].count("\n") + 1
+        for name, text in WRITTEN_AT[workflow].items()
+    }
+    for name, text in files.items():
+        path = tmp_path / f"{name}.py"
+        path.write_text(text, encoding="utf-8")
+        done = _plan(path, "--best-effort", "--workflow", workflow)
+        assert done.returncode == 0, done.stderr
+        nodes = json.loads(done.stdout)["graph"]["nodes"]
+        said = {node["label"]: node["location"] for node in nodes}
+        assert said == {label: {"file": str(path), "line": at} for label, at in lines.items()}, name
+        made = [node for node in nodes if node["kind"] not in ("wf-input", "wf-output")]
+        assert [node["meta"]["source"] for node in made] == [node["location"] for node in made]
+
+    good = str(tmp_path / "good.py")
+    answer = _handle_request(
+        {"file": good, "op": "wfpy.exportWorkflowGraph", "args": {"workflow": workflow}}
+    )
+    nodes = (answer.diagnostic or {})["graph"]["nodes"]
+    drawn = {node["id"].rsplit(":", 1)[-1]: node["location"]["line"] for node in nodes}
+    assert drawn == lines
+    assert {node["location"]["file"] for node in nodes} == {good}

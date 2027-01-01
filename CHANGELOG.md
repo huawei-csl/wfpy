@@ -1928,6 +1928,14 @@ and Claude Code a turn as well.
   workflow's body it is Python's own `TypeError`.
 
 ### Fixed
+- **A diagram's node says where it is written, and its warnings are listed there.**
+  The warnings and errors of a node of `wfpy plan --format graph` were at line 1 of
+  the file in an editor's list of problems, since the node had no `location`. Each
+  node has it now (`file` and `line`), as in the sidecar's graph: a task, an `if_`
+  and a `loop` at the line that makes it, a workflow's own port where it is
+  declared. An `if_` and a `loop` also have the `meta.source` that a task has, so
+  that an editor's jump goes to their line. A warning that is about another line
+  (an `if_` whose `result` no branch gives to) is listed at the line of its node.
 - **The warning of an edit that leaves an `@agent` class refused says its
   sentence alone.** It ended with the name of a Python class, which is now
   its `exception` field. The drawings also refuse an agent's `@action` or

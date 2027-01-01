@@ -44,6 +44,16 @@ def _ext_field(ext: Any) -> dict[str, str]:
     return {"ext": ext} if isinstance(ext, str) and ext else {}
 
 
+def _place_node(node: dict[str, Any], written_at: Mapping[str, Any] | None) -> None:
+    """Say where ``node`` is written, in the field the sidecar's export has it
+    in, ``location``: a task, an `if_` and a `loop` at the line that makes it,
+    a workflow's own port where it is declared. An editor lists what is said
+    of a node (`meta.diagnostics`) at this place, and looks for none in the
+    node's ``meta``, whose ``source`` is where its own jump to a node goes."""
+    if written_at:
+        node["location"] = dict(written_at)
+
+
 def _upsert_definition_annotation(
     meta_obj: dict[str, Any],
     annotation_name: str,
@@ -1046,6 +1056,7 @@ def export_graph_json(graph: Any) -> dict[str, Any]:
                 "ports": [boundary_port(node_id, name, "out", graph.input_names)],
             }
         )
+        _place_node(nodes[-1], nodes[-1]["ports"][0].get("source"))
 
     for name in sorted(wf_outputs):
         node_id = f"wf:output:{name}"
@@ -1059,6 +1070,7 @@ def export_graph_json(graph: Any) -> dict[str, Any]:
                 "ports": [boundary_port(node_id, name, "in", graph.output_names)],
             }
         )
+        _place_node(nodes[-1], nodes[-1]["ports"][0].get("source"))
 
     # The nodes and the `if_` and `loop` constructs, each listed after the
     # workflow's own inputs and outputs in the order the body made them
@@ -1072,6 +1084,8 @@ def export_graph_json(graph: Any) -> dict[str, Any]:
         for key, value in (("condition", record.condition), ("iterable", record.iterable)):
             if value is not None:
                 control_meta[key] = repr(value)
+        if record.source:
+            control_meta["source"] = dict(record.source)
         if record.notices:
             control_meta["diagnostics"] = [dict(notice) for notice in record.notices]
         if record.kind == "if":
@@ -1098,6 +1112,7 @@ def export_graph_json(graph: Any) -> dict[str, Any]:
                     "meta": control_meta,
                 }
             )
+        _place_node(made_nodes["control", record.node_id], record.source)
 
     # Actor nodes, and the names each has on both sides.
     both_sides: dict[str, Collection[str]] = {}
@@ -1196,6 +1211,7 @@ def export_graph_json(graph: Any) -> dict[str, Any]:
             source_map = rec.instance._wfpy_source
         if source_map:
             meta["source"] = source_map
+            _place_node(node_entry, source_map)
         # What the node names -- its task class, its workflow -- which the
         # diagram opens for "go to definition" and a drill-down.
         definition = getattr(rec.instance, "_wfpy_definition", None)
