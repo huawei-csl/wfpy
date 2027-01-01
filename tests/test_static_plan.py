@@ -33,7 +33,7 @@ EXAMPLE_FILES = sorted(EXAMPLES_DIR.glob("[0-9][0-9]_*.py")) + sorted(
     (EXAMPLES_DIR / "advanced").glob("*.py")
 )
 
-PIPELINE = '''from wfpy import Port, action, connect, loop, task, workflow
+PIPELINE = '''from wfpy import Port, action, connect, task, workflow
 
 LIMIT = int("10")
 
@@ -67,9 +67,7 @@ class Add:
 def scaled_sum():
     scale_a = Scale(scale=2)
     scale_b, add = Scale(scale=3), Add()
-    stream = loop([1, 2, 3])
-    with stream:
-        connect(stream.item, scale_b.In)
+    connect(scale_a.Out, scale_b.In)
     connect("A", scale_a.In)
     connect(scale_a.Out, add.A)
     connect(scale_b.Out, add.B)
@@ -288,7 +286,7 @@ def test_a_syntax_fault_on_a_connection_s_line_is_on_that_edge(
     assert _flagged(document) == [
         "edge:port:node:scope:root:scale_a:Out->port:node:scope:root:add:A"
     ]
-    assert [e["line"] for e in document["errors"]] == [39]
+    assert [e["line"] for e in document["errors"]] == [37]
 
 
 def test_a_fault_on_a_later_line_of_a_node_s_statement_is_on_that_node(
@@ -563,24 +561,22 @@ def flow() -> None:
     connect(f.Out, t.In)
     connect(t.Out, "res")
 """,
-    # The name `z` is bound in both branches: two nodes, and each connection
-    # ends on the one its name stood for where it is written.
-    "a name bound in both branches": "from wfpy import Port, action, connect, if_, task, workflow\n"
+    # The name `z` is bound twice: two nodes, and each connection ends on the
+    # one its name stood for where it is written.
+    "a name bound twice": "from wfpy import Port, action, connect, task, workflow\n"
     + UP
     + """
-@workflow(inputs={"data": str}, outputs={"res": str})
+@workflow(inputs={"data": str}, outputs={"res": str, "other": str})
 def flow() -> None:
     a = Up()
     b = Up()
     connect("data", a.In)
     connect("data", b.In)
-    cond = if_(True)
-    with cond.then:
-        z = Up()
-        connect(a.Out, z.In)
-    with cond.else_:
-        z = Up()
-        connect(b.Out, z.In)
+    z = Up()
+    connect(a.Out, z.In)
+    connect(z.Out, "other")
+    z = Up()
+    connect(b.Out, z.In)
     connect(z.Out, "res")
 """,
     # A node made in the `connect()` itself has the name the runtime gives it.
@@ -893,7 +889,7 @@ def test_the_static_document_of_an_example_is_the_runtime_s(example: Path) -> No
             assert node == runtime_nodes[node_id], node_id
         # Where each node is written and what it is an instance of.
         for drawn in static["graph"]["nodes"]:
-            if drawn["kind"] in ("wf-input", "wf-output", "loop", "if"):
+            if drawn["kind"] in ("wf-input", "wf-output"):
                 continue
             real = next(n for n in runtime["graph"]["nodes"] if n["id"] == drawn["id"])
             assert drawn["meta"].get("source") == real["meta"].get("source"), drawn["id"]

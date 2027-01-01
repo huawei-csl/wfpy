@@ -28,7 +28,7 @@ from wfpy.sidecar import _handle_request
 FLOW = """\
 import json
 
-from wfpy import Port, action, connect, loop, task, workflow
+from wfpy import Port, action, connect, task, workflow
 
 
 @task
