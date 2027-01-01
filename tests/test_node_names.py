@@ -449,6 +449,19 @@ def the_name_is_never_a_nodes() -> None:
 
 
 @workflow(inputs={"data": str}, outputs={"res": str})
+def names_that_name_no_node() -> None:
+    global kept
+    previous = "data"
+    for _ in range(2):
+        _stage = Up()
+        connect(previous, _stage.In)
+        kept = Up()
+        connect(_stage.Out, kept.In)
+        previous = kept.Out
+    connect(previous, "res")
+
+
+@workflow(inputs={"data": str}, outputs={"res": str})
 def put_in_a_list() -> None:
     stages = []
     previous = "data"
@@ -498,6 +511,7 @@ IN_A_LOOP = {
     # A statement that gives its name to no node: the names they were made
     # with, as before.
     "the_name_is_never_a_nodes": ["up", "up_1", "up_2"],
+    "names_that_name_no_node": ["up", "up_1", "up_2", "up_3"],
     "put_in_a_list": ["up", "up_1", "up_2"],
     "a_comprehension": ["up", "up_1", "up_2"],
     # Before Python 3.13 a look at the body's names would end this loop.
