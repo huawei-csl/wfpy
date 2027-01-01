@@ -463,6 +463,32 @@ with c.then:
     ).items()
 
 
+def test_a_token_into_a_branch_is_recorded_once_on_its_edge(tmp_path: Path) -> None:
+    """As it is sent, and not again where the `if_` lets it through: in a run, and
+    in one that replays it."""
+    file = _file(tmp_path, GIVES["the-two-branches-rejoin"][0])
+    _ran(file, tmp_path)
+
+    def recorded(folder: Path) -> list[str]:
+        return sorted(path.name for path in folder.rglob("edge-tokens/*.json"))
+
+    first = recorded(tmp_path / "out" / "one")
+    assert [name for name in first if "t.In" in name] == [
+        f"n.item--_t.In__{n}.json" for n in range(4)
+    ]
+    assert not [name for name in first if "@" in name or name.startswith("c--_")]
+    steps = _trace(tmp_path)["stepCount"]
+    run(
+        _flow(file),
+        out_dir=str(tmp_path / "again"),
+        run_id="two",
+        max_workers=1,
+        resume_from=str(tmp_path / "out" / "one"),
+        at_step=steps,
+    )
+    assert recorded(tmp_path / "again" / "two") == first
+
+
 def test_a_condition_whose_branch_gives_nothing_says_so(tmp_path: Path) -> None:
     """The branch has a node that gives one value for three: the conditions whose
     result did not come are waiting, by the name of the `if_`."""
