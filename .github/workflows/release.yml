@@ -10,7 +10,9 @@ name: Release
 # wheel of wfpy and of its diffusers engine once, publishes them as a GitHub
 # Release, and uploads them to PyPI: the engine first, so that no wfpy is there
 # whose `wfpy[local]` asks for an engine that is not.
-# The tag must match the version of both, or the run fails.
+# The tag must match the version of both, or the run fails. Nothing is published
+# before every test has passed on every Python (`ci.yml`, called here), which
+# takes about an hour and a half: a pull request ran the quick ones alone.
 #
 # If an upload fails: open the run and choose "Re-run failed jobs". It uploads
 # the files this run built and checked, and wfpy after its engine. Not "Re-run
@@ -85,8 +87,14 @@ jobs:
           path: dist/
           if-no-files-found: error
 
+  # All of CI, on the commit of the tag. Not for a dry run, which publishes
+  # nothing but to TestPyPI.
+  tests:
+    if: github.event_name == 'push'
+    uses: ./.github/workflows/ci.yml
+
   github-release:
-    needs: build
+    needs: [build, tests]
     if: github.event_name == 'push'
     runs-on: ubuntu-latest
     permissions:
@@ -113,7 +121,7 @@ jobs:
             $prerelease
 
   pypi-engine:
-    needs: build
+    needs: [build, tests]
     if: github.event_name == 'push'
     runs-on: ubuntu-latest
     environment:
