@@ -1,6 +1,6 @@
 ---
 name: wfpy-graph-composition
-description: "Wire wfpy nodes into a graph - nest sub-workflows, declare boundary ports, build a feedback loop that terminates, and join streams when a port takes one connection only. Use when composing a workflow from actors, nesting workflows, adding a loop or a retry edge, or deciding what becomes a sub-workflow. Triggers: connect, sub-workflow, nested workflow, boundary port, feedback edge, loop, retry, fan in, merge node, quiescence, workflow outputs."
+description: "Wire wfpy nodes into a graph - nest sub-workflows, declare boundary ports, branch and repeat with Python's own if and for, build a feedback loop that terminates, and join streams when a port takes one connection only. Use when composing a workflow from actors, nesting workflows, adding a branch, a loop or a retry edge, or deciding what becomes a sub-workflow. Triggers: connect, sub-workflow, nested workflow, boundary port, branch, if, for, feedback edge, loop, retry, fan in, merge node, quiescence, workflow outputs."
 ---
 
 # Composing a wfpy graph
@@ -57,16 +57,131 @@ at import, and on the body's own thread: a node made on a thread the body starts
 `ThreadPoolExecutor`) belongs to no graph, and `connect()` refuses it. Give each call on
 such a helper a copy of the body's context of its own,
 `pool.submit(contextvars.copy_context().run, Node, ...)` (one copy cannot be entered by two
-threads at once); `asyncio.to_thread` copies it. An `if_`'s branches and a `loop`'s body
-are part of the body around them and use its nodes freely.
+threads at once); `asyncio.to_thread` copies it.
 
 A phase earns a sub-workflow when it has its own inputs and outputs and could be swapped
 out. A step that only transforms one token is a task. Nesting one task is noise; nesting a
 four-actor measurement phase that two top-level workflows share is the point.
 
+## A branch is Python's `if`, and a loop is Python's `for`
+
+The body of a workflow runs once, when the network is built and before any value is sent.
+What the network has is said there, by Python, over the workflow's arguments:
+
+```python
+@workflow(inputs={"In": str}, outputs={"Out": str})
+def flow(limit: int = 5, fast: bool = True):
+    if fast and limit > 3:
+        last = Step()
+        connect("In", last.In)
+    else:
+        first, last = Step(), Step()
+        connect("In", first.In)
+        connect(first.Out, last.In)
+    connect(last.Out, "Out")
+
+@workflow(inputs={"In": str}, outputs={"Out": str})
+def chain(n: int = 3):
+    stages = []
+    for i in range(n):
+        stages.append(Step())
+    connect("In", stages[0].In)
+    for i in range(n - 1):
+        connect(stages[i].Out, stages[i + 1].In)
+    connect(stages[-1].Out, "Out")
+```
+
+- **Only the side that is true is made**, and a `for` makes its nodes once for each item. Two
+  sides may each connect into one port, since one of them alone is there.
+- **The condition is an expression of the arguments.** A workflow that is run by itself has
+  their defaults, and a parent gives others in its call: `chain(n=5)`. `wfpy plan` draws the
+  network that the defaults give.
+- **A port is no value.** `if p.Out:` and `if p.Out == "PASS":` ask the port, not what `p`
+  sends, and are refused. A choice by a value is a node's own (below).
+- **`if_()` and `loop()` are gone** since 1.5.0. A call of either is refused, with what to
+  write.
+
+## Several values come from a node that sends them
+
+`run(inputs=...)` gives one token on each input. A stream comes from a task that reads
+nothing and has a guard that says there is one more:
+
+```python
+@task
+class Numbers:
+    values: list
+    sent: int = 0
+
+    class Ports:
+        Out = Port[int](direction="out")
+
+    @action(consumes={}, produces={"Out": 1})
+    @guard(lambda self: self.sent < len(self.values))
+    def send(self):
+        self.sent += 1
+        return self.values[self.sent - 1]
+```
+
+- **To wait for a whole stream, count.** Connect it to a node that knows how many values it
+  waits for, with two guarded actions: one counts and sends nothing, the other sends at the
+  last value.
+- **A token is used once.** A node that takes a stream on one port and a single value on
+  another fires once. Keep the value in the state of a node, or send it with the items.
+
+## A choice by a value is an action's guard
+
+Give the task that decides an output port for each way, and an action for each with a guard.
+Each port goes to its own node, and a node with a port and an action for each way joins the
+results:
+
+```python
+@task
+class Route:
+    class Ports:
+        In = Port[int](direction="in")
+        Big = Port[int](direction="out")
+        Small = Port[int](direction="out")
+
+    @action(consumes={"In": 1}, produces={"Big": 1})
+    @guard(lambda self, x: x > 10)
+    def big(self, x): return x
+
+    @action(consumes={"In": 1}, produces={"Small": 1})
+    @guard(lambda self, x: x <= 10)
+    def small(self, x): return x
+
+@task
+class Merge:
+    class Ports:
+        Big = Port[str](direction="in")
+        Small = Port[str](direction="in")
+        Out = Port[str](direction="out")
+
+    @action(consumes={"Big": 1}, produces={"Out": 1})
+    def from_big(self, x): return x
+
+    @action(consumes={"Small": 1}, produces={"Out": 1})
+    def from_small(self, x): return x
+
+@workflow(outputs={"Out": str})
+def sort():
+    numbers, route, merge = Numbers(values=[30, 4, 50]), Route(), Merge()
+    slow, quick = Slow(), Quick()
+    connect(numbers.Out, route.In)
+    connect(route.Big, slow.In)
+    connect(route.Small, quick.In)
+    connect(slow.Out, merge.Big)
+    connect(quick.Out, merge.Small)
+    connect(merge.Out, "Out")
+```
+
+**The results come as they are made, not in the order of the values.** Where the order
+matters, send a number with each value.
+
 ## When the input determines the number of stages
 
-Keep a single executor in the parent when the stage count comes from a plan. The
+A count that is an argument of the workflow is a `for` in its body. When the stage count
+comes from a plan, which is a token, keep a single executor in the parent. The
 executor can consume a generated workflow file as a token and run a child graph
 with one worker per planned stage. `examples/advanced/03_data_shaped_workflow.py`
 shows the same pattern with one counting node per input file.
@@ -85,16 +200,15 @@ of every token. An input port has **exactly one** connection into it. A second o
 error, and the workflow does not start: `wfpy run` and `wfpy plan` print
 `Error: b.Out cannot go into t.In: a.Out is already connected to it. See lines 20 and 21 of
 flow.py. ...`, and `run()` raises it as a `ValueError`. This is the most common wiring
-mistake. The rule has no exception: it holds for every kind of node, a `@viewer` too, for an
-`if_`'s `cond`, a `loop`'s `iter`, and an output of the workflow itself
-(`connect(a.Out, "Out")` and `connect(b.Out, "Out")`), in a nested workflow as at the top.
-The same `connect(a.Out, t.In)` written twice is an error too.
+mistake. The rule has no exception: it holds for every kind of node, a `@viewer` too, and for
+an output of the workflow itself (`connect(a.Out, "Out")` and `connect(b.Out, "Out")`), in a
+nested workflow as at the top. The same `connect(a.Out, t.In)` written twice is an error too.
 
 **To join streams, give the node one input port for each producer.** A `@viewer` with two
 input ports shows what comes on either.
 
-So a loop head needs **two input ports on one actor**, and a schedule that says in which
-order they are read:
+So the head of a feedback loop needs **two input ports on one actor**, and a schedule that
+says in which order they are read:
 
 ```python
 @task
@@ -132,22 +246,6 @@ connect(merge.Out, simulate.Kernel)
 connect(candidate.Kernel, merge.Retry)   # the feedback edge
 ```
 
-**The two branches of an `if_` give one result through the `if_` itself**, which has an input
-port for each branch and one output, so they need no such node:
-
-```python
-branch = if_(value)
-with branch.then:
-    yes = Yes()
-    connect("In", yes.In)
-    connect(yes.Out, branch.from_then)
-with branch.else_:
-    no = No()
-    connect("In", no.In)
-    connect(no.Out, branch.from_else)
-connect(branch.result, "Out")
-```
-
 Note the asymmetry: a `@task` can have two input ports consumed by two different actions
 (OR), **and** two consumed together by one action (`consumes={"A": 1, "B": 1}`, AND). An
 `@agent` only has the AND form; see `wfpy-agent-nodes`.
@@ -170,40 +268,10 @@ the line of the `connect()` and what to write:
   refused. `.report.json` into `.json` goes, since the name ends in `.json`, and `.json` into
   `.report.json` does not. A port that says no extension goes with every one, so a node that
   reads any file declares `Port[File]`.
-- **Not across the branches of an `if_`, nor from one `loop` into another.** To have one result
-  of two branches, connect them to the `if_`'s `from_then` and `from_else`.
 
 Declare what a port really gives, since nothing converts a value on its way.
 
-## `if_` chooses once for each condition, and `loop` gives its items at once
-
-Both are nodes that fire as any other does. Neither runs what is in it, and neither knows
-when the work in it has ended.
-
-- **One condition lets one value of each connection through.** `c = if_(p.Out)` takes a
-  condition and one value of each connection into its branches. The branch it chooses gets its
-  own, and the value meant for the other is dropped. So send a condition for each value, or
-  write the choice, `if_(FAST)`, which holds for the whole run.
-- **`c.result` keeps the order of the conditions**, whichever branch is quicker. A value goes
-  past a branch with `connect(x.Out, c.from_else)`. With one side alone connected, a condition
-  that chooses the other gives nothing.
-- **A node that sends each value on one side only has chosen already.** A task with a `Good`
-  and a `Bad` port needs no `if_`: connect each port to its own node. Into the two branches of
-  an `if_`, its values wait for one on the other port.
-- **Make a node that stands between two nodes of a branch in that branch.** Made outside, it
-  waits for the branch while the `if_` waits for it, and neither fires.
-- **A branch gives one value for each condition.** One that gives nothing for a condition leaves
-  its place to its next value, so the results no longer match the conditions. Give a value that
-  says so, such as `None`, on a port that takes it.
-- **A loop gives every item at once.** The nodes in its body work side by side, and one may
-  have its third item while another has its first. To wait for the work, count: connect what the
-  body gives to a node that knows how many values it waits for, with two guarded actions: one
-  counts and sends nothing, the other sends at the last value.
-- **A value from outside a loop is used once**, not for each item. Keep it in the state of a
-  node, or send it with the items.
-- **There is no `out`.** `c.out` and `l.out` are refused, with what to write.
-
-## A loop has no backpressure, so it must stop itself
+## A feedback loop has no backpressure, so it must stop itself
 
 A feedback edge is just an edge. Nothing throttles it, and nothing ends it. **Every cycle
 needs a counter that only goes up**, checked by the guard that re-enters the loop:
@@ -258,12 +326,12 @@ shows with no edges. The workflow's own boundary ports are listed too, as `wf-in
 `wf-output`; leave them out of the count. Counting `"kind"` occurrences in the raw text
 does **not** give a node count; parse `graph.nodes`.
 
-The nodes come after those ports in the order the body makes them, `if_` and `loop`
-included. A node is named by the name the statement that makes it binds it to
-(`painter = Painter()`), never by a later second name (`q = painter`, a loop variable);
-if that name is bound again before the body returns, the node takes the first-written
-name that still holds it, and a node with none keeps its class's name (`painter_1`). The
-run's records, the journal and the leftovers use the same names.
+The nodes come after those ports in the order the body makes them. A node is named by the
+name the statement that makes it binds it to (`painter = Painter()`), never by a later second
+name (`q = painter`, a loop variable); if that name is bound again before the body returns,
+the node takes the first-written name that still holds it. A node with none, such as one kept
+in a list, keeps its class's name (`painter`, `painter_1`). The run's records, the journal and
+the leftovers use the same names.
 
 ## When a run does nothing
 
@@ -273,14 +341,8 @@ that emitted nothing is immediately visible, and `leftovers` names the queues th
 held tokens at the end: a node waiting on its other inputs, or a queue nothing reads. A
 queue inside a sub-workflow is there too, named by the path of the instance it is in, as
 the firing journal names that instance's nodes: `child/inner:copy.Out-->two.A`, with
-`"instancePath": ["child", "inner"]`. A value that waits for the choice of an `if_` has the
-name of that `if_` beside it, `"waitsAt": "branch"`: no condition came for it, or a value of
-another connection into its branches did not. A condition that waits names each such
-connection, `"waitsFor": ["f.Out-->u.In"]`. `branch.cond-->branch.result` counts the
-conditions whose result did not come. `wfpy run` says an `if_` that still waits in a line
-below the outputs: `The if_ "branch" still waits: ...`, with what to do. A nested workflow is one step, as it ends, and what
+`"instancePath": ["child", "inner"]`. A nested workflow is one step, as it ends, and what
 fires inside it has none. So a `stepCount` of 0 says that no step was completed, not that
 nothing fired. `run.wf-journal.jsonl` has a line for each firing that ended, and `leftovers`
-says what waits. Work backwards from the first empty queue to the
-action that should have filled it, and check it against the action-return rules in
-`wfpy-actor-authoring`.
+says what waits. Work backwards from the first empty queue to the action that should have
+filled it, and check it against the action-return rules in `wfpy-actor-authoring`.

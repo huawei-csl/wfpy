@@ -223,9 +223,9 @@ class Propose:
 
 - The count is for the run, not for each token of the workflow around it. Measured: such
   an agent inside a sub-workflow that received three tokens fired once, and the node that
-  joined its output with them fired once too. A `loop()` body is the same: over three
-  items, one firing. An agent that has to answer each token needs that token on an input
-  port.
+  joined its output with them fired once too. Beside a node that sends three tokens it is
+  the same: one firing. An agent that has to answer each token needs that token on an
+  input port.
 - The count is 1 or more. Writing 0 on such an agent is refused when the class is made,
   since the agent would never fire: `TypeError: Propose: fireable_without_input=0 on an
   agent with no input port.` Leave the option out for one firing.

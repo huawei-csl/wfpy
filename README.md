@@ -202,8 +202,8 @@ before its folder is made, with the command that fetches it;
 `--allow-model-download` lets the run download it at its firing, and
 `--allow-missing-models` starts the run all the same. The check asks for
 every model the workflow's agents name, whether or not a firing of this run
-will need it (an agent no token reaches, a branch not taken, a resume whose
-firings left need none); `--allow-missing-models` is the way past it.
+will need it (an agent no token reaches, a resume whose firings left need
+none); `--allow-missing-models` is the way past it.
 
 To choose such a model, `wfpy models search [WORDS] --task text-to-image`
 lists the hub's diffusers models for a task, most downloaded first, each
@@ -367,7 +367,7 @@ wfpy skills src/flow.py              # what a run of that workflow finds
 |---|---|
 | `wfpy-workflow-builder` | the entry point: which skill to read, and the project layout a new project starts from |
 | `wfpy-actor-authoring` | one node: a field with a default is state not a parameter, a returned dict is a port map, `File` ports need `ext=`, and a `Schedule` and a `Priority` say which action fires |
-| `wfpy-graph-composition` | wiring and nesting: boundary ports, an output goes to many inputs but a port takes one connection, a loop must stop itself |
+| `wfpy-graph-composition` | wiring and nesting: boundary ports, a branch is Python's own `if` and a loop its own `for`, an output goes to many inputs but a port takes one connection, a feedback loop must stop itself |
 | `wfpy-agent-nodes` | an agent in the graph: transport, the connector's model names, loading a skill and matching its inputs and outputs onto ports |
 | `wfpy-generation-models` | a picture or video model: finding one wfpy runs here with `wfpy models search` and `inspect`, its pinned `[models.*]` table, and its agent with only the options its call takes |
 | `wfpy-engine-authoring` | a model wfpy does not run: its engine of two files, from `wfpy engines new` to `wfpy engines check --real`, and the mistakes that fail without a word |
@@ -660,42 +660,66 @@ def double_pipeline():
     connect(d2.Out, "Output")
 ```
 
-## Choose and repeat
+## Branches and loops
 
-`if_` chooses between two branches, and `loop` gives the items of a list one by one:
+A workflow's body runs once, when the network is built. So a branch is Python's own `if`, and
+a loop is Python's own `for`, over the workflow's arguments:
 
 ```python
-@workflow(inputs={"Numbers": list[int]}, outputs={"Result": int})
-def fit():
-    numbers = loop()
-    connect("Numbers", numbers.iter)
+from wfpy import Port, connect, task, workflow
 
-    big = Big()                       # a task that returns `number > 10`
-    connect(numbers.item, big.In)
+@task
+class Mark:
+    sign: str
 
-    c = if_(big.Out)
-    with c.then:
-        halve = Halve()
-        connect(numbers.item, halve.In)
-        connect(halve.Out, c.from_then)
-    with c.else_:
-        double = Double()
-        connect(numbers.item, double.In)
-        connect(double.Out, c.from_else)
-    connect(c.result, "Result")       # 30, 4 gives 15, 8
+    class Ports:
+        In  = Port[str](direction="in")
+        Out = Port[str](direction="out")
+
+    def action(self, text: str) -> str:
+        return text + self.sign
+
+@workflow(inputs={"Text": str}, outputs={"Result": str})
+def flow(limit: int = 5, fast: bool = True):
+    if fast and limit > 3:
+        last = Mark(sign="!")
+        connect("Text", last.In)
+    else:
+        first, last = Mark(sign="?"), Mark(sign="!")
+        connect("Text", first.In)
+        connect(first.Out, last.In)
+    connect(last.Out, "Result")
+
+@workflow(inputs={"Text": str}, outputs={"Result": str})
+def chain(n: int = 3):
+    stages = []
+    for i in range(n):
+        stages.append(Mark(sign=str(i)))
+    connect("Text", stages[0].In)
+    for i in range(n - 1):
+        connect(stages[i].Out, stages[i + 1].In)
+    connect(stages[-1].Out, "Result")
+
+@workflow(inputs={"Text": str}, outputs={"A": str, "B": str})
+def parent():
+    short, long = flow(limit=2), chain(n=5)
+    connect("Text", short.Text)
+    connect("Text", long.Text)
+    connect(short.Result, "A")        # x gives x?!
+    connect(long.Result, "B")         # x gives x01234
 ```
 
-- Each value sent to `c.cond` (here by `if_(big.Out)`) is one condition. It lets one value of
-  each connection into the branch it chooses, and drops the one meant for the other branch.
-- `c.result` gives, for each condition and in their order, what the branch that ran gave.
-  `connect(numbers.item, c.from_else)` would hand the number on as it is.
-- `if_(FAST)` with a value chooses one branch for the whole run, and `loop([1, 2])` has the
-  list itself.
-- A loop gives all its items at once. The nodes of its body are ordinary nodes, and do not
-  wait for one item to be done before the next. To wait for the work, connect what they give
-  to a node that counts it.
+- Only the nodes of the side that is true are made, and a `for` makes its nodes once for each
+  item. `flow` run by itself has the defaults of its arguments, and a parent gives others in
+  its call.
+- No value has been sent when the body runs, so `if last.Out:` asks the port, not the value,
+  and is refused. A choice by a value is a node's: a task with two output ports, and a guard
+  on the action of each.
+- Values sent one after another come from a node too: a task that sends the next one at each
+  firing.
 
-[docs/dataflow-concepts.md](docs/dataflow-concepts.md#building-networks) says the rest.
+[docs/dataflow-concepts.md](docs/dataflow-concepts.md#building-networks) has both nodes to
+copy. `if_()` and `loop()` are gone since 1.5.0, and a call of either says what to write.
 
 ## Features
 
@@ -712,7 +736,7 @@ def fit():
 | `@viewer(action_name=..., inputs=[...], viewType=...)` sink/view tasks | ✅ |
 | `@source(viewType=...)` one resource — file, folder or URL — emitted once | ✅ |
 | Nested workflows | ✅ |
-| `if_(...)` and `loop(...)` | ✅ |
+| Branches and loops with Python's own `if` and `for` | ✅ |
 | CLI (`wfpy run`) | ✅ |
 | JSON plan IR export | ✅ |
 
