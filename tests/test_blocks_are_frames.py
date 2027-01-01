@@ -274,6 +274,20 @@ BODIES = {
         block:1.else else - not built: the condition is true
         """,
     ),
+    "a for left by a break, whose else no condition chose": (
+        "n=2",
+        """
+        for i in range(n):
+            a = A()
+            break
+        else:
+            b = B()
+        """,
+        """
+        block:1 for i in range(n): A - n = 2
+        block:1.else else
+        """,
+    ),
     "a pass": (
         "fast=True",
         """
@@ -318,7 +332,7 @@ BODIES = {
         """,
     ),
     "the values a header names, and those not known": (
-        'n=2, k=3, kinds=("a", "b"), long="x" * 50, other=object()',
+        'n=2, k=3, kinds=("a", "b"), long=("x" * 50,), other=object()',
         """
         k = k + 1
         for i, kind in zip(range(n), kinds):
