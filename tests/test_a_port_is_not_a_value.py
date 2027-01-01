@@ -130,10 +130,9 @@ FIRST = len(HEAD.splitlines()) + 1
 NONE = 'To ask whether there is a port at all, write "is not None".'
 ONE_PORT = "To ask whether both are the same port, compare their texts: str(a) == str(b)."
 HOW = {
-    "compared": "It cannot be compared here. Let a node compare the value and send the result, "
-    "and give if_() that node's port.",
-    "tested": "It is neither true nor false here. Give if_() the port itself, or let a node test "
-    f"the value and send the result. {NONE}",
+    "compared": "It cannot be compared here. Let a node compare the value and send the result.",
+    "tested": "It is neither true nor false here. To choose by a value it sends, write a node "
+    f"whose action has a guard. {NONE}",
     "compared with None": NONE,
     "compared with a port": "It cannot be compared here. Let a node compare the two values and "
     f"send the result. {ONE_PORT}",
@@ -483,9 +482,9 @@ def test_a_port_that_is_a_value_is_warned_of_in_the_drawings(tmp_path: Path, for
         f"'p.Out {word} {other}' is always {answer}, for one port too. {see} {ONE_PORT}"
         if other
         else f'p.Out is a port, not the value it sends. {see} "{word}" is {answer} here for every '
-        "value it sends. Let a node compare the value and send the result, and give if_() that "
-        "node's port."
+        "value it sends. Let a node compare the value and send the result."
     )
+
     def warned(nodes: list[dict[str, Any]], meta: str, name: str) -> dict[str, list[str]]:
         found = {
             node[name]: [

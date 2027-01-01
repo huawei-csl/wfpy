@@ -572,9 +572,9 @@ def test_a_port_compared_is_one_line_with_the_file_s_line(tmp_path: Path) -> Non
     done = _wfpy(tmp_path, "run", "flow.py", "--out-dir", "out", "--run-id", "r")
     assert done.returncode == 1, done.stderr
     assert "Traceback" not in done.stderr, done.stderr
-    assert done.stderr.splitlines()[-1].startswith(
+    assert done.stderr.splitlines()[-1] == (
         f"Error: p.Out is a port, not the value it sends. See line {line} of flow.py. "
-        "It cannot be compared here. Let a node compare the value and send the result"
+        "It cannot be compared here. Let a node compare the value and send the result."
     )
     assert _folders(tmp_path / "out") == []
 

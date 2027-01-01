@@ -41,10 +41,10 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from send_values import Sends
 
 import wfpy
 import wfpy._tokens as tokens
+from send_values import Sends
 from wfpy import (
     File,
     Port,

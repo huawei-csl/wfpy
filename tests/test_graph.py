@@ -1,6 +1,6 @@
 """Tests for wfpy graph module."""
 
-from wfpy import action, guard, task, workflow, connect, Port, agent, viewer
+from wfpy import action, task, workflow, connect, Port, agent, viewer
 from wfpy.graph import WorkflowGraph, export_graph_json
 from wfpy.types import PortInstance
 

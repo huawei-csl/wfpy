@@ -1123,7 +1123,7 @@ def test_a_broken_node_and_a_port_used_as_a_value_are_each_drawn(tmp_path: Path)
     fine = _task(GO).replace("class N:", "class Fine:")
     rest = '    f = Fine()\n    if f.Out == "PASS":\n        pass\n'
     path = _file(tmp_path, f"{fine}\n\n{body}", FLOW + rest)
-    broken = f'N.go consumes "Inn", which is no port of N. See line {_line_of(path, "@action(")} '
+    broken = f'N.go consumes "Inn", which is no port of N. See line {_line_of(path, "Inn")} '
     asked = "f.Out is a port, not the value it sends. "
     asked += f"See line {_line_of(path, 'if f.Out')} of flow.py."
     assert str(_refused(path)).startswith(broken)
