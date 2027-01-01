@@ -29,7 +29,7 @@ Run it::
 
 Expected output — all six tokens, in *some* order (one possibility)::
 
-    {'Out': [1, 10, 20, 30, 2, 3]}
+    {'Out': [1, 10, 2, 3, 20, 30]}
 
 Next: 04_guarded_actions.py — firing conditions on token values.
 """
