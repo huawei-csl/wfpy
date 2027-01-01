@@ -382,29 +382,6 @@ def test_an_input_of_a_node_made_in_a_block_is_written_by_its_attribute(
     assert _edges(file) == 1
 
 
-@pytest.mark.parametrize(
-    ("op", "args", "line"),
-    [
-        ("createIf", {"name": "c", "condition_expr": "x.X"}, "    c = wfpy.if_(x.A)\n"),
-        ("createLoop", {"name": "c", "iterable_expr": "x.X"}, "    c = wfpy.loop(x.A)\n"),
-        ("wrapInIf", {"node_names": ["y"], "condition_expr": "x.X"}, "    if_1 = wfpy.if_(x.A)\n"),
-        (
-            "wrapInLoop",
-            {"node_names": ["y"], "iterable_expr": "x.X"},
-            "    loop_1 = wfpy.loop(x.A)\n",
-        ),
-    ],
-)
-def test_a_construct_reads_the_port_of_a_node_made_in_a_block(
-    file: Path, op: str, args: dict[str, Any], line: str
-) -> None:
-    text = HEAD.replace("import copy\n", "import copy\n\nimport wfpy\n") + READ["if"]
-    file.write_text(text, encoding="utf-8")
-    reply = _ask(file, op, **args)
-    assert reply.status == "ok", reply.message
-    assert line in file.read_text(encoding="utf-8")
-
-
 @pytest.mark.parametrize("made", ["if", "not-read"])
 def test_a_construct_with_a_value_takes_no_port_of_such_a_node(file: Path, made: str) -> None:
     """The port is written by its attribute, or warned of, and the construct
@@ -729,28 +706,6 @@ def test_a_word_one_class_lacks_and_another_may_have_is_not_refused(
     assert said.startswith("Connected, but wfpy cannot read ") and "says 'x.More'" in said
 
 
-CONTROLS = {
-    "createIf": {"name": "c", "condition_expr": "x.X"},
-    "createLoop": {"name": "c", "iterable_expr": "x.X"},
-    "wrapInIf": {"node_names": ["y"], "condition_expr": "x.X"},
-    "wrapInLoop": {"node_names": ["y"], "iterable_expr": "x.X"},
-}
-
-
-@pytest.mark.parametrize("op", CONTROLS)
-def test_a_construct_of_a_port_that_is_not_read_is_said(file: Path, op: str) -> None:
-    text = HEAD.replace("import copy\n", "import copy\n\nimport wfpy\n")
-    text += NOT_READ["helper-of-two"][0]
-    file.write_text(text, encoding="utf-8")
-    reply = _ask(file, op, **CONTROLS[op])
-    did = "Added" if op.startswith("create") else "Wrapped"
-    after = file.read_text(encoding="utf-8")
-    line = after.splitlines().index("    x, z = both()") + 1
-    assert reply.status == "ok", reply.message
-    assert _said(reply) == [f"{did}, but wfpy cannot read how 'x' is made (line {line}). " + USE]
-    assert "(x.X)\n" in after
-
-
 def test_a_condition_changed_to_a_port_is_written_as_a_new_one(file: Path) -> None:
     text = HEAD.replace("import copy\n", "import copy\n\nimport wfpy\n")
     for made, port, said in ((READ["if"], "x.A", 0), (NOT_READ["helper-of-two"][0], "x.X", 1)):
@@ -781,19 +736,18 @@ MADE_AT = {
 }
 
 
-@pytest.mark.parametrize("op", ["connect", *CONTROLS])
 @pytest.mark.parametrize("made", MADE_AT)
 @pytest.mark.parametrize("head", HEADS)
 def test_a_line_that_is_said_is_one_of_the_file_as_the_edit_leaves_it(
-    file: Path, head: str, made: str, op: str
+    file: Path, head: str, made: str
 ) -> None:
-    """The edit adds an import above it, or moves a node from above it."""
+    """The edit adds an import above it."""
     text = HEAD.replace("action, connect, task", "action, task").replace(
         "connect(", "wfpy.connect("
     )
     text = text.replace(*HEADS[head]) + MADE_AT[made] + "    last = Take()\n"
     file.write_text(text, encoding="utf-8")
-    reply = _ask(file, op, **(PORTS["port"] if op == "connect" else CONTROLS[op]))
+    reply = _ask(file, "connect", **PORTS["port"])
     assert reply.status == "ok", reply.message
     lines = file.read_text(encoding="utf-8").splitlines()
     assert lines != text.splitlines()

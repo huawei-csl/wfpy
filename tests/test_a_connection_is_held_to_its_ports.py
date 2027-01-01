@@ -2,9 +2,8 @@
 
 What wfpy refuses of a ``connect()``, beside a second producer into one port
 (``tests/test_a_port_has_one_producer.py``): a port on the wrong side, a port
-of the workflow that it does not declare, two nodes of two branches of an
-``if_`` or of two loops, two types or two extensions that do not go together,
-and two ports connected twice. The rules are in ``wfpy._connection_rules``, and
+of the workflow that it does not declare, two types or two extensions that do
+not go together, and two ports connected twice. The rules are in ``wfpy._connection_rules``, and
 one table holds every reading to them: a run, the sidecar's drawing, the drawing
 of ``wfpy plan --best-effort``, the drawing of a file that does not import, and
 the sidecar's ``connect`` and ``checkConnection`` in each form of an end.
@@ -36,7 +35,7 @@ from wfpy.sidecar import _handle_request
 HEAD = """\
 from pathlib import Path
 
-from wfpy import File, Port, Resource, action, connect, if_, loop, task, workflow
+from wfpy import File, Port, Resource, action, connect, task, workflow
 from wfpy import File as Document
 
 OUT = "out"
@@ -132,23 +131,10 @@ def make():
 )
 def flow():
     a, b, g, t, c, u = Up(), Up(), Gives(), Takes(), child(), Unread()
-    i, each, other = if_(True), loop([1]), loop([2])
-    with i.then:
-        yes = Up()
-        j = if_(True)
-        with j.then:
-            deep = Up()
-    with i.else_:
-        no = Up()
-        inner = loop([1])
-    with each:
-        one = Up()
-    with other:
-        two = Up()
 """
 
 SOURCE, TARGET = "invalid_source_direction", "invalid_target_direction"
-UNDECLARED, SCOPE = "port_not_declared", "cross_scope_disallowed"
+UNDECLARED = "port_not_declared"
 TYPE, TWICE = "type_mismatch", "duplicate_connection"
 ONE_TYPE = "Give the two ports one type, or put a node between them that converts the value."
 ONE_EXTENSION = "Declare the same extension on both ports, or leave one of them without."
@@ -180,17 +166,6 @@ def _extensions(source: str, one: str, target: str, other: str) -> Row:
     words = f"{source} ({one}) cannot go into {target} ({other}): "
     words += f"{target} takes files whose name ends in {other}."
     return Row(source, target, TYPE, f"{words}SEE {ONE_EXTENSION}")
-
-
-def _scopes(source: str, target: str) -> Row:
-    one, other = source.split(".")[0], target.split(".")[0]
-    return Row(
-        source,
-        target,
-        SCOPE,
-        f"{source} cannot go into {target}: {one} and {other} are in different if_ branches or "
-        "loops.SEE One may run without the other. Connect each to a node outside both.",
-    )
 
 
 _GIVES_OF_UP = "a.Out, a.Both or a.Result"
@@ -236,24 +211,6 @@ REFUSED = {
     "an input of a nested workflow as a source": Row(
         "c.X", "a.In", SOURCE, "c.X cannot give a value: it is an input of c.SEE Use c.Y or c.Pic."
     ),
-    "an iter as a source": Row(
-        "each.iter",
-        "a.In",
-        SOURCE,
-        "each.iter cannot give a value: it is an input of each.SEE Use each.item.",
-    ),
-    "a cond as a source": Row(
-        "i.cond",
-        "a.In",
-        SOURCE,
-        "i.cond cannot give a value: it is an input of i.SEE Use i.result.",
-    ),
-    "a loop's item as a target": Row(
-        "a.Out",
-        "each.item",
-        TARGET,
-        "each.item cannot take a value: it is an output of each.SEE Use each.iter.",
-    ),
     "a port of no direction, against its name": Row(
         "a.Data",
         "b.In",
@@ -282,12 +239,6 @@ REFUSED = {
         'The workflow has no input "Nope".SEE It has "A", "N" and "Doc". '
         'Connect one it has, or add "Nope" to inputs=.',
     ),
-    "one branch into the other": _scopes("yes.Out", "no.In"),
-    "a branch in a branch into the other": _scopes("deep.Out", "no.In"),
-    "one loop into another": _scopes("one.Out", "two.In"),
-    "a branch into a loop": _scopes("yes.Out", "two.In"),
-    "a branch into a construct of the other": _scopes("yes.Out", "inner.iter"),
-    "a construct of a branch into the other": _scopes("inner.item", "yes.In"),
     "a text into a number": _types("a.Out", "t.Whole", "str", "int"),
     "a number into a text": _types("g.Whole", "a.In", "int", "str"),
     "a real into a whole number": _types("g.Real", "t.Whole", "float", "int"),
@@ -336,15 +287,6 @@ RIGHT = {
     "a port of no direction by its name": ("a.Out", "b.Data"),
     "an output by its name": ("a.Result", "b.In"),
     "a direction by a name": ("u.Named", "b.In"),
-    "a node into a branch": ("a.Out", "deep.In"),
-    "a branch into a branch in it": ("yes.Out", "deep.In"),
-    "a branch into what is outside it": ("deep.Out", "b.In"),
-    "a loop's item": ("each.item", "one.In"),
-    "a loop's item outside it": ("each.item", "b.In"),
-    "a node into a construct in its branch": ("yes.Out", "j.cond"),
-    "a loop's item outside the branch it is in": ("inner.item", "b.In"),
-    "a number into a cond": ("g.Whole", "i.cond"),
-    "a text into an iter": ("a.Out", "each.iter"),
     "an int into a float": ("g.Whole", "t.Real"),
     "an optional number into a number": ("g.Maybe", "t.Whole"),
     "any value into a number": ("g.Open", "t.Whole"),
@@ -370,26 +312,11 @@ RUN_ONLY = {
 }
 
 
-#: The constructs of the body that a row feeds, and how each is made.
-FED = {
-    "i.cond": ("if_(True), loop([1])", "if_(), loop([1])"),
-    "each.iter": ("loop([1]), loop([2])", "loop(), loop([2])"),
-    "j.cond": ("j = if_(True)", "j = if_()"),
-    "inner.iter": ("inner = loop([1])", "inner = loop()"),
-}
-
-
-def _written(folder: Path, *lines: str, imports: bool = True, into: str = "") -> tuple[Path, int]:
+def _written(folder: Path, *lines: str, imports: bool = True) -> tuple[Path, int]:
     """``flow.py`` with ``lines`` at the end of the body, and the last one's
-    line. A construct that a line feeds, or an edit that connects ``into`` it,
-    has no value in its call: that would be its source already."""
+    line."""
     path = folder / "flow.py"
-    text = HEAD
-    for end, (valued, empty) in FED.items():
-        if end == into or any(line.endswith(f", {end})") for line in lines):
-            assert text.count(valued) == 1
-            text = text.replace(valued, empty)
-    text += "".join(f"    {line}\n" for line in lines)
+    text = HEAD + "".join(f"    {line}\n" for line in lines)
     end = "" if imports else "\n\nimport no_module_has_this_name\n"
     path.write_text(text + end, encoding="utf-8")
     return path, len(text.splitlines())
@@ -496,8 +423,6 @@ def _forms(source: str, target: str) -> list[dict[str, Any]]:
         owner, _, port = end.rpartition(".")
         if not owner:
             return {"type": "workflow", "name": port.strip('"')}
-        if owner in ("i", "each"):
-            return {"type": "control", "control": owner, "port": port}
         return {"type": "actor", "actor": owner, "port": port}
 
     def of_an_id(end: str) -> str:
@@ -515,7 +440,7 @@ def _forms(source: str, target: str) -> list[dict[str, Any]]:
 def test_an_edit_refuses_it_in_every_form_of_an_end(tmp_path: Path, name: str) -> None:
     """In the run's words, without a line: the file does not have it yet."""
     row = REFUSED[name]
-    path, _line = _written(tmp_path, into=row.target)
+    path, _line = _written(tmp_path)
     before = path.read_text(encoding="utf-8")
     for ends in _forms(row.source, row.target):
         for op in ("checkConnection", "connect"):
@@ -528,7 +453,7 @@ def test_an_edit_refuses_it_in_every_form_of_an_end(tmp_path: Path, name: str) -
 @pytest.mark.parametrize("name", RIGHT)
 def test_what_goes_together_is_refused_by_nothing(tmp_path: Path, name: str) -> None:
     source, target = RIGHT[name]
-    path, _line = _written(tmp_path, into=target)
+    path, _line = _written(tmp_path)
     before = path.read_text(encoding="utf-8")
     for ends in _forms(source, target):
         path.write_text(before, encoding="utf-8")
@@ -566,7 +491,6 @@ def test_what_the_source_does_not_tell_is_left_to_the_run(tmp_path: Path, name: 
         ("connect(a.Out, b.In)", "connect(a.Out, b.In)"),
         ('connect("A", a.In)', 'connect("A", a.In)'),
         ('connect(a.Out, "Out")', "connect(a.Out, '''Out''')"),
-        ("connect(a.Out, i.cond)", "connect(a.Out, i.cond)"),
         ("connect(a.Out, b.In)", 'connect(getattr(a, "Out"), b.In)'),
         ("connect(a.Out, b.In)", "x = a; connect(x.Out, b.In)"),
         ("connect(a.Out, b.In)", "connect(target=b.In, source=a.Out)"),
@@ -665,71 +589,6 @@ def test_a_connection_that_is_refused_twice_over_is_said_once(tmp_path: Path) ->
     assert [e["code"] for e in _drawn(path)["errors"]] == [TYPE]
 
 
-# ── The block a node is in ─────────────────────────────────────────────
-
-#: The end of a body, and whether a run refuses its last line. A block is where
-#: its construct was made, not where its `with` is written.
-BLOCKS = {
-    "a construct made in the branch, entered below it": (
-        ("with i.then:", "    k = if_(True)", "with k.then:", "    x = Up()"),
-        ("yes.Out", "x.In"),
-        False,
-    ),
-    "a construct made outside, entered in the branch": (
-        ("k = if_(True)", "with i.then:", "    with k.then:", "        x = Up()"),
-        ("yes.Out", "x.In"),
-        True,
-    ),
-    "a construct by its second name": (
-        ("k = i", "with k.then:", "    x = Up()"),
-        ("yes.Out", "x.In"),
-        False,
-    ),
-    "a name bound to a second construct": (
-        ("k = if_(True)", "with k.then:", "    x = Up()", "k = if_(True)", "with k.then:")
-        + ("    y = Up()",),
-        ("x.Out", "y.In"),
-        True,
-    ),
-    "a branch entered again": (
-        ("with i.then:", "    x = Up()"),
-        ("yes.Out", "x.In"),
-        False,
-    ),
-    "a node a helper makes": (
-        ("with i.else_:", "    x = make()"),
-        ("yes.Out", "x.In"),
-        True,
-    ),
-}
-
-
-@pytest.mark.parametrize("name", BLOCKS)
-def test_a_block_is_where_its_construct_was_made(tmp_path: Path, name: str) -> None:
-    lines, (source, target), crossed = BLOCKS[name]
-    path, _line = _written(tmp_path, *lines, f"connect({source}, {target})")
-    said = {SCOPE: str(_refused(path))} if crossed else {}
-    if not crossed:
-        _built(path)
-    graph = _drawn(path)
-    assert {e["code"]: e["message"] for e in graph.get("errors") or []} == said
-    path, _line = _written(tmp_path, *lines)
-    status = _ask(path, "checkConnection", from_expr=source, to_expr=target).status
-    assert status == ("error" if crossed else "ok")
-
-
-def test_the_block_of_a_node_of_a_class_not_followed_is_known(tmp_path: Path) -> None:
-    (tmp_path / "parts.py").write_text(
-        HEAD[: HEAD.index("\n\n@task\nclass Gives")] + "\n\ndef named(kind):\n    return kind\n",
-        encoding="utf-8",
-    )
-    lines = ("import parts", "Other = parts.named(parts.Up)", "with i.else_:", "    x = Other()")
-    path, line = _written(tmp_path, *lines, "connect(yes.Out, x.In)")
-    refused = _refused(path)
-    assert (refused.code, refused.line) == (SCOPE, line)
-    assert [e["message"] for e in _drawn(path).get("errors") or []][-1:] == [str(refused)]
-
-
 def test_a_line_no_run_comes_to_is_said_by_no_drawing(tmp_path: Path) -> None:
     path, _line = _written(tmp_path, "return", "connect(a.Out, b.Out)")
     assert _built(path).connections == []
@@ -754,17 +613,6 @@ def test_a_port_with_two_attributes_is_named_once(tmp_path: Path) -> None:
     path.write_text(f"{text}    connect(a.Out, b.Text)\n", encoding="utf-8")
     _built(path)
     assert _said(_drawn(path)["nodes"], "metadata") == {}
-
-
-def test_a_block_that_is_not_known_is_left_to_the_run(tmp_path: Path) -> None:
-    path, _line = _written(tmp_path, "with loop([1]):", "    x = Up()", "connect(yes.Out, x.In)")
-    assert _refused(path).code == SCOPE
-    assert not _drawn(path).get("partial")
-    # `then` of `i`, by a call: `yes` and `z` are both in it.
-    lines = ("with max([i], key=id).then:", "    k = if_(True)", "with k.then:", "    z = Up()")
-    path, _line = _written(tmp_path, *lines, "connect(yes.Out, z.In)")
-    _built(path)
-    assert not _drawn(path).get("partial")
 
 
 # ── What a workflow declares, and does not ─────────────────────────────
@@ -1192,17 +1040,13 @@ def test_a_nested_workflow_s_own_connection_refuses_its_parent(tmp_path: Path) -
             "two extensions, one by ext=",
             {"sourceType": "File", "targetType": "File", "sourceExt": ".PNG", "targetExt": ".json"},
         ),
-        (
-            "one branch into the other",
-            {"sourceScope": "scope:i:then", "targetScope": "scope:i:else"},
-        ),
     ],
 )
 def test_an_edit_says_the_two_ends_apart(
     tmp_path: Path, name: str, details: dict[str, str]
 ) -> None:
     row = REFUSED[name]
-    path, _line = _written(tmp_path, into=row.target)
+    path, _line = _written(tmp_path)
     answer = _ask(path, "connect", from_expr=row.source, to_expr=row.target)
     given = answer.diagnostic["details"]
     assert (given["source"], given["target"]) == (row.source, row.target)

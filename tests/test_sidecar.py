@@ -6,7 +6,7 @@ from typing import Any
 import pytest
 
 from wfpy.rewrite import RewriteEngine, RewriteError, load_module
-from wfpy.sidecar import _MUTATION_OPS, _handle_request
+from wfpy.sidecar import _MUTATION_OPS, SUPPORTED_OPS, _handle_request
 
 
 def test_sidecar_update_node_parameter_rewrites_source(tmp_path: Path) -> None:
@@ -451,6 +451,43 @@ def test_sidecar_graph_emits_control_flow_scopes(tmp_path: Path) -> None:
     assert by_id["a"] == "scope:ctrl:then"
     assert by_id["b"] == "scope:ctrl:else"
     assert by_id["top"] == "scope:root"
+
+
+#: The ops that wrote an `if_()` or a `loop()`, and a move into a block of one
+#: that an old file has.
+_CONSTRUCT_OPS = {
+    "createIf": {"name": "c", "condition_expr": "flag"},
+    "createLoop": {"name": "c", "iterable_expr": "[1]"},
+    "wrapInIf": {"node_names": ["top"], "condition_expr": "flag"},
+    "wrapInLoop": {"node_names": ["top"], "iterable_expr": "[1]"},
+    "unwrapControl": {"name": "ctrl"},
+    "moveNode": {"name": "top", "target_control": "ctrl", "target_scope": "then"},
+}
+
+
+@pytest.mark.parametrize("op", _CONSTRUCT_OPS)
+def test_an_op_that_wrote_an_if_or_a_loop_is_refused_in_words(tmp_path: Path, op: str) -> None:
+    src = tmp_path / "wf.py"
+    src.write_text(_WF_SCOPED, encoding="utf-8")
+    args = {"workflow": "demo", **_CONSTRUCT_OPS[op]}
+    reply = _handle_request({"file": str(src), "op": f"wfpy.{op}", "args": args})
+    assert (reply.status, reply.diagnostic) == ("error", {"code": "construct_gone"})
+    assert reply.message == (
+        "wfpy has no if_() or loop() any more. Write Python's own \"if\" or \"for\" in the "
+        "workflow's file."
+    )
+    assert src.read_text(encoding="utf-8") == _WF_SCOPED
+    # An editor that asks for it is told so, and not that the op is unknown.
+    assert op in SUPPORTED_OPS
+
+
+def test_a_node_of_an_old_file_s_branch_is_moved_out_of_it(tmp_path: Path) -> None:
+    src = tmp_path / "wf.py"
+    src.write_text(_WF_SCOPED, encoding="utf-8")
+    args = {"workflow": "demo", "name": "a", "target_control": "", "target_scope": "root"}
+    reply = _handle_request({"file": str(src), "op": "wfpy.moveNode", "args": args})
+    assert reply.status == "ok", reply.message
+    assert "\n    a = P()\n" in src.read_text(encoding="utf-8")
 
 
 _WF_BAD_EDGE = '''

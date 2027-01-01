@@ -292,48 +292,6 @@ def demo():
     assert "connect(a.out, b.inp)" not in updated
 
 
-def test_unwrap_control_nested_in_if(tmp_path: Path) -> None:
-    source = """
-from wfpy import workflow
-
-
-@workflow
-def demo():
-    if flag:
-        ctrl = wfpy.if_(flag)
-        with ctrl.then:
-            a = A()
-"""
-    engine = _engine_from_source(tmp_path, source)
-    engine.unwrap_control(workflow="demo", name="ctrl")
-    engine.save()
-    updated = Path(engine.file_path).read_text(encoding="utf-8")
-    assert "with ctrl.then" not in updated
-    assert "a = A()" in updated
-
-
-def test_move_node_into_else_scope(tmp_path: Path) -> None:
-    source = """
-from wfpy import workflow
-
-
-@workflow
-def demo():
-    ctrl = wfpy.if_(flag)
-    with ctrl.then:
-        pass
-    with ctrl.else_:
-        pass
-    a = A()
-"""
-    engine = _engine_from_source(tmp_path, source)
-    engine.move_node(workflow="demo", name="a", target_control="ctrl", target_scope="else")
-    engine.save()
-    updated = Path(engine.file_path).read_text(encoding="utf-8")
-    assert "a = A()" in updated
-    assert updated.index("with ctrl.else_:") < updated.index("a = A()")
-
-
 def test_delete_node_scoped_to_workflow(tmp_path: Path) -> None:
     source = """
 from wfpy import workflow

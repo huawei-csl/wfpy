@@ -1,14 +1,13 @@
 """A workflow's graph lists its nodes in the order its body makes them.
 
-The workflow's own inputs, then its outputs, then each node and each `if_`
-or `loop` in the order the body makes it, whatever it is named and whenever
-it is renamed: in the runtime's export (`wfpy plan --format graph`, the
-hierarchy's graph of a nested instance), in the sidecar's static export, and
-in the document of a file that does not import; and the plan (the scheduler's
-round) has the same order. Before, a node the body names otherwise than its
-class's default (`first = Copy()`, default `copy`) was renamed at the body's
-return and moved to the end of the runtime's table, and an `if_` or a `loop`
-came before every node.
+The workflow's own inputs, then its outputs, then each node in the order the
+body makes it, whatever it is named and whenever it is renamed: in the
+runtime's export (`wfpy plan --format graph`, the hierarchy's graph of a
+nested instance), in the sidecar's static export, and in the document of a file
+that does not import; and the plan (the scheduler's round) has the same order.
+Before, a node the body names otherwise than its class's default (`first =
+Copy()`, default `copy`) was renamed at the body's return and moved to the end
+of the runtime's table.
 """
 
 from __future__ import annotations
@@ -26,7 +25,7 @@ from wfpy.sidecar import _handle_request
 ROOT = Path(__file__).resolve().parent.parent
 
 ORDER = """\
-from wfpy import Port, action, agent, connect, if_, loop, task, workflow
+from wfpy import Port, action, agent, connect, task, workflow
 
 
 @task
@@ -95,37 +94,6 @@ def nested_named_as_default() -> None:
 
 
 @workflow(inputs={"X": str}, outputs={"Out": str})
-def with_if() -> None:
-    first = Copy()
-    speaker = Speaker()
-    connect("X", first.In)
-    cond = if_(True)
-    with cond.then:
-        yes = Copy()
-        connect(first.Out, yes.In)
-        connect(yes.Out, speaker.In)
-    with cond.else_:
-        no = Copy()
-        connect(first.Out, no.In)
-    last = Copy()
-    connect(speaker.Out, last.In)
-    connect(last.Out, "Out")
-
-
-@workflow(inputs={"X": str}, outputs={"Out": str})
-def with_loop() -> None:
-    first = Copy()
-    speaker = Speaker()
-    connect("X", first.In)
-    stream = loop(["a", "b"])
-    with stream:
-        each = Copy()
-        connect(stream.item, each.In)
-        connect(each.Out, speaker.In)
-    connect(speaker.Out, "Out")
-
-
-@workflow(inputs={"X": str}, outputs={"Out": str})
 def with_helper() -> None:
     first = Copy()
     speaker = Speaker()
@@ -161,8 +129,6 @@ EXPECTED: dict[str, list[str]] = {
     "nested_first": ["nested", "speaker"],
     "nested_named_as_default": ["child_1", "speaker"],
     "renamed_inside": ["second", "speaker"],
-    "with_if": ["first", "speaker", "cond", "yes", "no", "last"],
-    "with_loop": ["first", "speaker", "stream", "each"],
     "with_helper": ["first", "speaker", "made"],
     "two_names": ["p", "speaker"],
     "nested_renamed_inside": ["speaker", "inside"],
@@ -195,13 +161,10 @@ def _plan(path: Path, workflow: str, *flags: str) -> dict[str, Any]:
 
 
 def _names(document: dict[str, Any]) -> list[str]:
-    """Each node of a graph document by its name: a node's id ends in it, a
-    control construct's is its label."""
+    """Each node of a graph document by its name: a node's id ends in it."""
     names = []
     for node in document["graph"]["nodes"]:
-        if node["kind"] in ("if", "loop"):
-            names.append(node["label"])
-        elif node["id"].startswith("node:"):
+        if node["id"].startswith("node:"):
             names.append(node["id"].rsplit(":", 1)[-1])
         else:
             names.append(node["id"])
@@ -257,10 +220,8 @@ def test_the_plan_s_round_is_the_same_order(files: tuple[Path, Path], workflow: 
     graph = _build_workflow_graph(wf)
     assert [actor.name for actor in build_plan(graph, wf).actors] == EXPECTED[workflow]
     # The graph's own table, which `summary()` and the exports read.
-    controls = {record.node_id: record.name for record in graph.control_nodes.values()}
-    made = [controls.get(name, name) for _kind, name in graph._creation_order]
-    assert made == EXPECTED[workflow]
-    assert list(graph.actors) == [n for n in EXPECTED[workflow] if n not in controls.values()]
+    assert [name for _kind, name in graph._creation_order] == EXPECTED[workflow]
+    assert list(graph.actors) == EXPECTED[workflow]
 
 
 def test_a_nested_instance_s_graph_lists_its_own_nodes_as_its_body_makes_them(
