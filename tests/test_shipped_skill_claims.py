@@ -1545,7 +1545,7 @@ class TestWiring:
         for name, said in given.items():
             assert run(getattr(module, name), {"In": "x"}, out_dir=tmp_path) == {"Out": [said]}
         # Only the side that is true is made, and a plan draws what the defaults give.
-        for name, nodes in {"flow": ["last"], "chain": ["step", "step_1", "step_2"]}.items():
+        for name, nodes in {"flow": ["only"], "chain": ["step", "step_1", "step_2"]}.items():
             built = _build_workflow_graph(getattr(module, name)._wfpy_workflow)
             drawn = export_graph_json(built)["graph"]["nodes"]
             assert [n["label"] for n in drawn if n["kind"] == "internal"] == nodes

@@ -72,13 +72,14 @@ What the network has is said there, by Python, over the workflow's arguments:
 @workflow(inputs={"In": str}, outputs={"Out": str})
 def flow(limit: int = 5, fast: bool = True):
     if fast and limit > 3:
-        last = Step()
-        connect("In", last.In)
+        only = Step()
+        connect("In", only.In)
+        connect(only.Out, "Out")
     else:
         first, last = Step(), Step()
         connect("In", first.In)
         connect(first.Out, last.In)
-    connect(last.Out, "Out")
+        connect(last.Out, "Out")
 
 @workflow(inputs={"In": str}, outputs={"Out": str})
 def chain(n: int = 3):
