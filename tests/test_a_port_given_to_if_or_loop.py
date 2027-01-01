@@ -1115,6 +1115,11 @@ def test_a_construct_that_nothing_feeds_is_said(tmp_path: Path, call: str) -> No
     assert [(str(w.message), w.lineno) for w in caught] == [(said, line)]
     [node] = [n for n in _sidecar(file)["nodes"] if n["id"] == "c"]
     assert [d["message"] for d in _said(node)] == [said]
+    for drawn in (_runtime(file), _static(tmp_path, SOURCES + f"c = {call}()")):
+        [node] = [n for n in drawn["graph"]["nodes"] if n["label"] == "c"]
+        [entry] = _said(node)
+        assert (entry["code"], entry["message"]) == ("no_source", said)
+        assert entry["location"]["line"] == line
     # Nothing is said where a value is written as None, nor where a line the
     # drawing does not read may feed it.
     quiet = _file(tmp_path, SOURCES + f"c = {call}(None)", "quiet")
@@ -1125,6 +1130,29 @@ def test_a_construct_that_nothing_feeds_is_said(tmp_path: Path, call: str) -> No
             _build_workflow_graph(_wf(path)._wfpy_workflow)
             [node] = [n for n in _sidecar(path)["nodes"] if n["id"] == "c"]
             assert "no_source" not in [d["code"] for d in _said(node)]
+
+
+@pytest.mark.parametrize(
+    ("body", "value"),
+    [
+        ("c = if_(p.Out)", None),
+        ("c = if_()\nconnect(p.Out, c.cond)", None),
+        ("c = loop(s.Out)", None),
+        ("c = if_(True)", ("condition", "True")),
+        ("c = if_(condition=False)", ("condition", "False")),
+        ("c = loop([1, 2])", ("iterable", "[1, 2]")),
+    ],
+)
+def test_a_drawing_says_the_value_a_construct_is_written_with(
+    tmp_path: Path, body: str, value: tuple[str, str] | None
+) -> None:
+    """And no value where there is none: an editor shows what is there, and
+    showed `c: None` for an `if_` that reads a port."""
+    file = _file(tmp_path, SOURCES + body)
+    for drawn in (_runtime(file), _static(tmp_path, SOURCES + body)):
+        [node] = [n for n in drawn["graph"]["nodes"] if n["label"] == "c"]
+        held = {key: node["meta"][key] for key in ("condition", "iterable") if key in node["meta"]}
+        assert held == dict([value] if value else [])
 
 
 def test_a_drawing_looks_at_the_value_before_it_walks_the_body(
