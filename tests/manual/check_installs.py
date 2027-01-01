@@ -15,6 +15,10 @@ Python to install them on. CI runs it on the oldest and the newest.
 - Each install is made in an environment of its own, and wfpy's commands are
   run there. One that brings large libraries is only resolved (pip's
   ``--dry-run``), and each package it would bring is held to `EXTRAS`.
+- What is installed is the two wheels of ``DIST``, by their paths. An index may
+  have a wfpy of the same version, the last release's, and any package under
+  the name of the engine: pip's own report says where it took each from, and the
+  check fails where it is another place. wfpy's requirements come from an index.
 """
 
 from __future__ import annotations
@@ -83,11 +87,16 @@ def imported(text: bytes) -> set[str]:
     return {name.split(".")[0] for name in found}
 
 
-def the_wheels(dist: Path) -> str:
-    """Both, read and not installed; the version they are of."""
+def the_wheels(dist: Path) -> tuple[str, dict[str, Path]]:
+    """Both, read and not installed: the version they are of, and each by the
+    name of its package."""
     for source in ("wfpy-[0-9]*.tar.gz", "wfpy_diffusers-*.tar.gz"):
         the_one(dist, source)
-    with zipfile.ZipFile(the_one(dist, "wfpy-[0-9]*.whl")) as wheel:
+    built = {
+        "wfpy": the_one(dist, "wfpy-[0-9]*.whl").resolve(),
+        "wfpy-diffusers": the_one(dist, "wfpy_diffusers-*.whl").resolve(),
+    }
+    with zipfile.ZipFile(built["wfpy"]) as wheel:
         said = metadata(wheel)
         names = wheel.namelist()
         assert not [n for n in names if "diffusers" in n], "plain wfpy has files of the engine"
@@ -98,7 +107,7 @@ def the_wheels(dist: Path) -> str:
             for package in imported(wheel.read(name)) & NOT_WFPYS
         }  # fmt: skip
         assert kept == KEPT, f"wfpy imports a model's libraries: {sorted(kept - KEPT)}"
-    with zipfile.ZipFile(the_one(dist, "wfpy_diffusers-*.whl")) as wheel:
+    with zipfile.ZipFile(built["wfpy-diffusers"]) as wheel:
         engine = metadata(wheel)
         code = {n for n in wheel.namelist() if ".dist-info/" not in n}
         assert code == {f"wfpy_diffusers/{n}" for n in ("__init__.py", "engine.py", "engine.toml")}
@@ -109,19 +118,23 @@ def the_wheels(dist: Path) -> str:
     assert engine["Version"] == version, f"wfpy is {version}, its engine {engine['Version']}"
     asks = [r for r in said.get_all("Requires-Dist") or [] if r.startswith("wfpy-diffusers")]
     assert len(asks) == 2 and all(f">={version}" in one for one in asks), asks
-    return version
+    return version, built
 
 
 class Place:
     """An environment of its own, with a project that has one model."""
 
-    def __init__(self, folder: Path, pip: list[str]) -> None:
+    def __init__(self, folder: Path, built: dict[str, Path], pip: list[str]) -> None:
         self.python = str(folder / "env" / ("Scripts" if os.name == "nt" else "bin") / "python")
         venv.create(folder / "env", with_pip=True)
         self.project = folder / "flow"
         (self.project / ".wfpy").mkdir(parents=True)
         (self.project / ".wfpy" / "connectors.toml").write_text(MODEL)
-        self.pip = pip
+        self.built = {name: wheel.as_uri() for name, wheel in built.items()}
+        # For the engine that an extra of wfpy's asks for by its name.
+        constraints = folder / "built.txt"
+        constraints.write_text("".join(f"{name} @ {at}\n" for name, at in self.built.items()))
+        self.pip = ["--constraint", str(constraints), *pip]
         self.env = {**os.environ, "HOME": str(folder), "XDG_CONFIG_HOME": str(folder)}
         self.env.pop("PYTHONPATH", None)
 
@@ -134,33 +147,38 @@ class Place:
         assert done.returncode == status, f"{shlex.join(argv)}: {done.returncode}\n{said}"
         return said
 
-    def install(self, asked: str) -> None:
-        self.run("-m", "pip", "install", "--quiet", *self.pip, asked)
-
-    def would_install(self, asked: str) -> dict[str, str]:
-        """The packages pip would bring for ``asked``, by name, with versions."""
+    def install(self, package: str, extra: str = "", *options: str) -> set[str]:
+        """The names of the packages pip brings for the wheel of ``package``
+        that was built, with its ``extra``."""
         report = self.project.parent / "report.json"
-        options = ["--quiet", "--dry-run", "--ignore-installed", "--report", str(report)]
+        asked = f"{package}{extra and f'[{extra}]'} @ {self.built[package]}"
+        options = ("--quiet", "--report", str(report), *options)
         self.run("-m", "pip", "install", *options, *self.pip, asked)
         found: list[dict[str, Any]] = json.loads(report.read_text())["install"]
-        return {
-            of_one_name(one["metadata"]["name"]): str(one["metadata"]["version"]) for one in found
-        }
+        taken = {of_one_name(one["metadata"]["name"]): one["download_info"]["url"] for one in found}
+        for name in taken.keys() & self.built.keys():
+            assert taken[name] == self.built[name], (
+                f"pip took {name} from {taken[name]}, and not what was built, {self.built[name]}"
+            )
+        return set(taken)
+
+    def would_install(self, package: str, extra: str = "") -> set[str]:
+        """The same with nothing installed, and whatever is there passed over."""
+        return self.install(package, extra, "--dry-run", "--ignore-installed")
 
     def wfpy(self, *argv: str, status: int = 0) -> str:
         return self.run("-c", "from wfpy.cli import main; main()", *argv, status=status)
 
 
 def main(dist: Path, pip: list[str]) -> None:
-    version = the_wheels(dist)
+    version, built = the_wheels(dist)
     print(f"The two packages are of {version}, and plain wfpy has no engine of a model.")
-    pip = ["--find-links", str(dist.resolve()), *pip]
     newer = sys.version_info >= (3, 11)
     with tempfile.TemporaryDirectory(prefix="wfpy-installs-") as folder:
-        place = Place(Path(folder), pip)
+        place = Place(Path(folder), built, pip)
         # `pip install wfpy`, then the line it says for a model.
-        place.install(f"wfpy=={version}")
-        plain = set(place.would_install(f"wfpy=={version}"))
+        assert "wfpy" in place.install("wfpy")
+        plain = place.would_install("wfpy")
         said = place.wfpy("models", "pull", "vega", status=1)
         first = "First, PyTorch, the build for your card: https://pytorch.org"
         package = "'wfpy[local]'"
@@ -178,16 +196,16 @@ def main(dist: Path, pip: list[str]) -> None:
         assert "not installed" in place.wfpy("engines", "list")
         print("wfpy: no engine but `fake`. A model says how to get one.")
         for extra, (engine, libraries) in EXTRAS.items():
-            brings = place.would_install(f"wfpy[{extra}]=={version}")
-            missing = (libraries if newer else set()) - set(brings)
+            brings = place.would_install("wfpy", extra)
+            missing = (libraries if newer else set()) - brings
             assert not missing, f"wfpy[{extra}] does not bring {sorted(missing)}"
-            assert (brings.get("wfpy-diffusers") == version) == engine, brings
+            assert ("wfpy-diffusers" in brings) == engine, sorted(brings)
             if not newer or not libraries:
-                more = set(brings) - plain
+                more = brings - plain
                 assert more == ({"wfpy-diffusers"} if engine else set()), sorted(more)
-            print(f"wfpy[{extra}]: {', '.join(sorted(set(brings) - plain)) or 'nothing more'}.")
+            print(f"wfpy[{extra}]: {', '.join(sorted(brings - plain)) or 'nothing more'}.")
         # The engine is found once it is there, by an install beside wfpy too.
-        place.install("wfpy-diffusers")
+        assert place.install("wfpy-diffusers") == {"wfpy-diffusers"}
         assert f"installed: wfpy-diffusers {version}" in place.wfpy("engines", "list")
         listed = json.loads(place.wfpy("engines", "list", "--json"))["engines"]["diffusers"]
         assert "fault" not in listed and Path(listed["folder"]).name == "wfpy_diffusers"
