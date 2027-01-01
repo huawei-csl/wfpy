@@ -208,7 +208,7 @@ DRAWN: dict[str, Form] = {
     "comprehension-of-a-port-s-name": ("", "[connect(a.Out, In.In) for In in (b, c)]"),
     "comprehension-of-a-keyword-s-name": (
         "",
-        "[connect(loop(iterable=iterable).out, b.In) for iterable in (a.Out,)]",
+        "[connect(loop(iterable=iterable).item, b.In) for iterable in (a.Out,)]",
     ),
     "helper-of-ends": (WIRE, "wire(a.Out, b.In)"),
     "helper-of-nodes": (NODES, "wire(a, b)"),
@@ -235,8 +235,8 @@ DRAWN: dict[str, Form] = {
     ),
     # A port given to a construct is a connection too.
     "into-a-construct": ("", "i = if_()\n    k = wfpy.connect(a.Out, i.cond)"),
-    "from-a-construct-made-there": ("", "k = wfpy.connect(loop(a.Out).out, b.In)"),
-    "comprehension-of-constructs-ends": ("", "[connect(loop(x.Out).out, c.In) for x in (a,)]"),
+    "from-a-construct-made-there": ("", "k = wfpy.connect(loop(a.Out).item, b.In)"),
+    "comprehension-of-constructs-ends": ("", "[connect(loop(x.Out).item, c.In) for x in (a,)]"),
     "construct-of-a-helper": (PICK, "i = pick(a.Out)"),
     "construct-of-a-helper-s-node": ("def pick(x):\n    return if_(x.Out)\n", "i = pick(a)"),
     "construct-of-a-helper-swapped": ("def pick(a, b):\n    return if_(a.Out)\n", "i = pick(b, a)"),

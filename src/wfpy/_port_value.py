@@ -105,7 +105,10 @@ def side_told(ports: Iterable[_connection_rules.PortOf], attr: str) -> str | Non
 
 def control_side(attr: str) -> str:
     """`side_told` of a port of an `if_` or a `loop`."""
-    return "in" if attr in ("cond", "iter") else "out"
+    from wfpy._connection_rules import CONTROL_PORTS
+
+    sides = {name: side for ports in CONTROL_PORTS.values() for name, side, _type in ports}
+    return sides.get(attr, "out")
 
 
 def _side(port: object) -> str | None:

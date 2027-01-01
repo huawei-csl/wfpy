@@ -2164,8 +2164,8 @@ model of longer loads costs more each firing.
   does after 1.0 s, the two steps of 200 ms before the interrupt included.
   Another run in the same process keeps its host and its generations, unless
   a host ignores the cancel and has to be killed. A Ctrl-C raised in a
-  generation's own wait does the same: a firing in a `loop()` or `if_()`
-  body runs on the scheduler's thread, which the signal reaches. The cancel
+  generation's own wait does the same, where a program fires one on its main
+  thread (every firing of `run()` is on a worker's). The cancel
   is sent, the generation is waited for up to the grace, the model's
   process is killed if it ignores the cancel (the host if the host does not
   answer), the outputs are removed, and the interrupt goes
@@ -3858,9 +3858,8 @@ How the request is built:
 - **A cancel.** A Ctrl-C, or the end of the run, closes the connection at
   once (`_http_media_client.Session.cancel` shuts the socket down from the
   interrupting thread; closing an `httpx.Client` from another thread does
-  not wake a blocked read), on a worker thread and on the scheduler's thread
-  alike. **A server may still finish, and bill, a cancelled request**: the
-  error says so.
+  not wake a blocked read). **A server may still finish, and bill, a cancelled
+  request**: the error says so.
 - **Cost.**
   - wfpy computes no money. OpenAI returns token counts and no cost. Prices
     change: the first study's price table already names models that are now

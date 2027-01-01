@@ -132,41 +132,21 @@ connect(merge.Out, simulate.Kernel)
 connect(candidate.Kernel, merge.Retry)   # the feedback edge
 ```
 
-**The two branches of an `if_` that give one result need such a node too**, with a port and
-an action for each branch, since only one of them runs:
+**The two branches of an `if_` give one result through the `if_` itself**, which has an input
+port for each branch and one output, so they need no such node:
 
 ```python
-@task
-class Merge:
-    class Ports:
-        Then = Port[str](direction="in")
-        Else = Port[str](direction="in")
-        Out  = Port[str](direction="out")
-
-    @action(consumes={"Then": 1}, produces={"Out": 1})
-    def from_then(self, value): return value
-
-    @action(consumes={"Else": 1}, produces={"Out": 1})
-    def from_else(self, value): return value
-
-# in the workflow's body:
-merge = Merge()
 branch = if_(value)
 with branch.then:
     yes = Yes()
     connect("In", yes.In)
-    connect(yes.Out, merge.Then)
+    connect(yes.Out, branch.from_then)
 with branch.else_:
     no = No()
     connect("In", no.In)
-    connect(no.Out, merge.Else)
-connect(merge.Out, "Out")
+    connect(no.Out, branch.from_else)
+connect(branch.result, "Out")
 ```
-
-Do not write one action that takes both ports (`consumes={"Then": 1, "Else": 1}`, or an
-`action` with a parameter for each): it waits for a token on each, the branch that does not
-run never sends one, and nothing comes out. wfpy does not warn of it. The token stays under
-`leftovers` in `run.wf-queues.json`, as `{"queueId": "yes.Out-->merge.Then", "count": 1}`.
 
 Note the asymmetry: a `@task` can have two input ports consumed by two different actions
 (OR), **and** two consumed together by one action (`consumes={"A": 1, "B": 1}`, AND). An
@@ -190,10 +170,38 @@ the line of the `connect()` and what to write:
   refused. `.report.json` into `.json` goes, since the name ends in `.json`, and `.json` into
   `.report.json` does not. A port that says no extension goes with every one, so a node that
   reads any file declares `Port[File]`.
-- **Not across the branches of an `if_`, nor from one `loop` into another.** Connect both to a
-  node outside, which gets a port for each.
+- **Not across the branches of an `if_`, nor from one `loop` into another.** To have one result
+  of two branches, connect them to the `if_`'s `from_then` and `from_else`.
 
 Declare what a port really gives, since nothing converts a value on its way.
+
+## `if_` chooses once for each condition, and `loop` gives its items at once
+
+Both are nodes that fire as any other does. Neither runs what is in it, and neither knows
+when the work in it has ended.
+
+- **One condition lets one value of each connection through.** `c = if_(p.Out)` takes a
+  condition and one value of each connection into its branches. The branch it chooses gets its
+  own, and the value meant for the other is dropped. So send a condition for each value, or
+  write the choice, `if_(FAST)`, which holds for the whole run.
+- **`c.result` keeps the order of the conditions**, whichever branch is quicker. A value goes
+  past a branch with `connect(x.Out, c.from_else)`. With one side alone connected, a condition
+  that chooses the other gives nothing.
+- **A node that sends each value on one side only has chosen already.** A task with a `Good`
+  and a `Bad` port needs no `if_`: connect each port to its own node. Into the two branches of
+  an `if_`, its values wait for one on the other port.
+- **Make a node that stands between two nodes of a branch in that branch.** Made outside, it
+  waits for the branch while the `if_` waits for it, and neither fires.
+- **A branch gives one value for each condition.** One that gives nothing for a condition leaves
+  its place to its next value, so the results no longer match the conditions. Give a value that
+  says so, such as `None`, on a port that takes it.
+- **A loop gives every item at once.** The nodes in its body work side by side, and one may
+  have its third item while another has its first. To wait for the work, count: connect what the
+  body gives to a node that knows how many values it waits for, with two guarded actions: one
+  counts and sends nothing, the other sends at the last value.
+- **A value from outside a loop is used once**, not for each item. Keep it in the state of a
+  node, or send it with the items.
+- **There is no `out`.** `c.out` and `l.out` are refused, with what to write.
 
 ## A loop has no backpressure, so it must stop itself
 
@@ -265,10 +273,14 @@ that emitted nothing is immediately visible, and `leftovers` names the queues th
 held tokens at the end: a node waiting on its other inputs, or a queue nothing reads. A
 queue inside a sub-workflow is there too, named by the path of the instance it is in, as
 the firing journal names that instance's nodes: `child/inner:copy.Out-->two.A`, with
-`"instancePath": ["child", "inner"]`. A loop (each item), an `if_` and a nested workflow
-are one step, as they end. What fires while one runs has none: its own nodes, and with a
-loop or an `if_` any other node that is ready. So a `stepCount` of 0 says that no step was
-completed, not that nothing fired. `run.wf-journal.jsonl` has a line for each firing that
-ended, and `leftovers` says what waits. Work backwards from the first empty queue to the
+`"instancePath": ["child", "inner"]`. A value that waits for the choice of an `if_` has the
+name of that `if_` beside it, `"waitsAt": "branch"`: no condition came for it, or a value of
+another connection into its branches did not. A condition that waits names each such
+connection, `"waitsFor": ["f.Out-->u.In"]`. `branch.cond-->branch.result` counts the
+conditions whose result did not come. `wfpy run` says an `if_` that still waits in a line
+below the outputs: `The if_ "branch" still waits: ...`, with what to do. A nested workflow is one step, as it ends, and what
+fires inside it has none. So a `stepCount` of 0 says that no step was completed, not that
+nothing fired. `run.wf-journal.jsonl` has a line for each firing that ended, and `leftovers`
+says what waits. Work backwards from the first empty queue to the
 action that should have filled it, and check it against the action-return rules in
 `wfpy-actor-authoring`.

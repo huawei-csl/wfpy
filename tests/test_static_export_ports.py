@@ -306,7 +306,6 @@ def outer() -> None:
     assert _ports(stream) == [
         ("iter", "in", "iterable"),
         ("item", "out", "any"),
-        ("out", "out", "any"),
     ]
     assert {port["role"] for port in stream["ports"]} == {"control"}
     # It is shown by the name the runtime gives it, the one the body binds

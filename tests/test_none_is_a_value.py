@@ -217,12 +217,11 @@ def _an_if() -> None:
     connect(e.Out, "Out")
 
 
-def _an_ifs_out() -> None:
+def _an_ifs_result() -> None:
     g = Give(values=[None])
     c = if_(g.Out)
-    with c.then:
-        Word(word="then")
-    connect(c.out, "Out")
+    connect(g.Out, c.from_else)
+    connect(c.result, "Out")
 
 
 def _a_loops_items() -> None:
@@ -249,7 +248,7 @@ THROUGH: dict[str, tuple[Callable[[], None], Any]] = {
     "a nested workflow, in and out": (_a_nested_workflow, [None, "a"]),
     "a nested workflow's output of files": (_a_nested_workflows_file, [None]),
     "an if_, as a condition: false": (_an_if, ["else"]),
-    "an if_'s out": (_an_ifs_out, [None]),
+    "an if_'s result": (_an_ifs_result, [None]),
     "a loop's items": (_a_loops_items, [None, "a"]),
     "a list sent to a loop": (_a_list_with_none_sent_to_a_loop, ["a", None]),
 }

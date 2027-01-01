@@ -7,6 +7,7 @@ from collections.abc import Collection, Iterable, Mapping
 from typing import Any
 
 from wfpy import _source_text
+from wfpy._connection_rules import CONTROL_PORTS
 from wfpy._workflow_instance import UnresolvedWorkflowInstance
 from wfpy.core import TaskMeta, WorkflowDef, declared_port_exts
 from wfpy.types import Resource, infer_resource_kind, port_side
@@ -954,6 +955,42 @@ def name_ports(node_id: str, ports: list[dict[str, Any]]) -> frozenset[str]:
     return both
 
 
+def _control_ports(graph: Any, node_id: str, kind: str) -> list[dict[str, Any]]:
+    """The ports of an `if_` or a `loop`, and, marked, each that it does not have
+    and that a connection of a workflow refused for it names: the ``out`` it had
+    before 1.5.0, a branch."""
+    from wfpy.graph import ControlPortInstance
+
+    ports: list[dict[str, Any]] = [
+        {
+            "id": f"port:{node_id}:{name}",
+            "name": name,
+            "direction": direction,
+            "type": type_name,
+            "role": "control",
+        }
+        for name, direction, type_name in CONTROL_PORTS[kind]
+    ]
+    named = {port["name"] for port in ports}
+    for conn in graph.connections:
+        for end, direction in ((conn.from_port, "out"), (conn.to_port, "in")):
+            if not isinstance(end, ControlPortInstance) or end.control_node_id != node_id:
+                continue
+            if end.port_name not in named:
+                named.add(end.port_name)
+                ports.append(
+                    {
+                        "id": f"port:{node_id}:{end.port_name}",
+                        "name": end.port_name,
+                        "direction": "out" if end.port_name == "out" else direction,
+                        "type": "any",
+                        "role": "control",
+                        "isErrored": True,
+                    }
+                )
+    return ports
+
+
 def export_graph_json(graph: Any) -> dict[str, Any]:
     """Export a WorkflowGraph as a JSON-serializable dict (diagram IR)."""
     from wfpy.graph import ControlPortInstance
@@ -1037,22 +1074,7 @@ def export_graph_json(graph: Any) -> dict[str, Any]:
                     "kind": "if",
                     "label": record.name,
                     "scope": record.parent_scope_id,
-                    "ports": [
-                        {
-                            "id": f"port:{record.node_id}:cond",
-                            "name": "cond",
-                            "direction": "in",
-                            "type": "bool",
-                            "role": "control",
-                        },
-                        {
-                            "id": f"port:{record.node_id}:out",
-                            "name": "out",
-                            "direction": "out",
-                            "type": "any",
-                            "role": "control",
-                        },
-                    ],
+                    "ports": _control_ports(graph, record.node_id, "if"),
                     "branches": dict(record.scopes),
                     "meta": {
                         "controlKind": "if",
@@ -1067,29 +1089,7 @@ def export_graph_json(graph: Any) -> dict[str, Any]:
                     "kind": "loop",
                     "label": record.name,
                     "scope": record.parent_scope_id,
-                    "ports": [
-                        {
-                            "id": f"port:{record.node_id}:iter",
-                            "name": "iter",
-                            "direction": "in",
-                            "type": "iterable",
-                            "role": "control",
-                        },
-                        {
-                            "id": f"port:{record.node_id}:item",
-                            "name": "item",
-                            "direction": "out",
-                            "type": "any",
-                            "role": "control",
-                        },
-                        {
-                            "id": f"port:{record.node_id}:out",
-                            "name": "out",
-                            "direction": "out",
-                            "type": "any",
-                            "role": "control",
-                        },
-                    ],
+                    "ports": _control_ports(graph, record.node_id, "loop"),
                     "body": record.scopes.get("body"),
                     "meta": {
                         "controlKind": "loop",

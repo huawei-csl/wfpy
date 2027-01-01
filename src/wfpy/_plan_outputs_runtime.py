@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from wfpy._agent_validation_runtime import _is_resource_type
+from wfpy._connection_rules import CONTROL_PORTS
 from wfpy._file_names import name_part
 from wfpy.core import TaskMeta
 from wfpy.graph import ControlNodeRecord
@@ -167,17 +168,11 @@ def export_plan_json(plan: Any) -> dict[str, Any]:
                     "model": actor.meta.agent_spec.model,
                 }
         elif actor.kind.startswith("control-"):
-            if actor.kind == "control-if":
-                actor_info["ports"] = {
-                    "cond": {"name": "cond", "type": "bool", "direction": "in"},
-                    "out": {"name": "out", "type": "any", "direction": "out"},
-                }
-            elif actor.kind == "control-loop":
-                actor_info["ports"] = {
-                    "iter": {"name": "iter", "type": "iterable", "direction": "in"},
-                    "item": {"name": "item", "type": "any", "direction": "out"},
-                    "out": {"name": "out", "type": "any", "direction": "out"},
-                }
+            kind = actor.kind.removeprefix("control-")
+            actor_info["ports"] = {
+                name: {"name": name, "type": type_name, "direction": direction}
+                for name, direction, type_name in CONTROL_PORTS[kind]
+            }
             record = control_by_name.get(actor.name)
             if record:
                 actor_info["control"] = {

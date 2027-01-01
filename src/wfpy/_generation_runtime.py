@@ -2434,8 +2434,8 @@ def invoke_generation(
         )
         return "", [], error, debug_meta
     except BaseException:
-        # An interrupt raised in this thread (a firing of a control body runs
-        # on the scheduler's): the generation was ended as above, and the
+        # An interrupt raised in this thread (a program that fires an agent on
+        # its main thread): the generation was ended as above, and the
         # interrupt goes on to the run.
         _remove_outputs(outputs)
         raise

@@ -2063,6 +2063,7 @@ def test_a_restore_of_a_generation_agent_does_not_bound_its_history_by_the_budge
     cls = _illustrator(context_budget="abc")
     actor = SimpleNamespace(
         kind="agent",
+        control=None,
         meta=cls._wfpy_meta,
         instance=cls(),
         chat_history=[],
@@ -3814,8 +3815,7 @@ class One:
         self._sent = True
         return 1
 
-# A generation in a control body fires on the scheduler's thread, which
-# the Ctrl-C reaches in the generation's own wait.
+# A generation in a loop's body or in a branch.
 @workflow(outputs={"Image": File})
 def slow():
     if body == "loop":
@@ -3934,7 +3934,7 @@ _SLOW_MODEL = {
     ("body", "times", "model"),
     [("loop", 1, "steps"), ("if", 1, "steps"), ("loop", 2, "stubborn"), ("loop", 1, "decode")],
 )
-def test_an_interrupt_in_a_generation_of_a_control_body_cancels_it(
+def test_an_interrupt_in_a_generation_of_a_body_or_a_branch_cancels_it(
     tmp_path: Path, body: str, times: int, model: str
 ) -> None:
     """Once: the generation is cancelled, its model let go, and another run

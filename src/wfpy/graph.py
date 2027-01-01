@@ -11,6 +11,7 @@ import inspect
 import weakref
 
 from wfpy import _connection_rules, _graph_context
+from wfpy._connection_rules import CONTROL_PORTS, FROM_ELSE, FROM_THEN, RESULT
 from wfpy._node_names import BodyNames, frame_position, numbered_on
 from wfpy._node_rules import NodeRuleBroken, check_node
 from wfpy._port_types import Names, names_where, read
@@ -86,12 +87,18 @@ def _definition_location(definition: Any) -> dict[str, Any]:
     return {"file": file, "line": start}
 
 
-def in_two_branches(one: Sequence[str], other: Sequence[str]) -> bool:
-    """Whether two nodes are in the two branches of one ``if_``, of which a run
-    takes one: ``one`` and ``other`` are the blocks each is in, the outermost
-    first, each the construct's name and its branch (``i:then``)."""
-    parted = next(((a, b) for a, b in zip(one, other) if a != b), None)
-    return parted is not None and len({block.rpartition(":")[0] for block in parted}) == 1
+def in_two_branches(one: Sequence[str], other: Sequence[str]) -> tuple[str, bool] | None:
+    """The ``if_`` in the two branches of which two nodes are, of which a run
+    takes one, and whether the first node is in its ``then``: ``one`` and
+    ``other`` are the blocks each is in, the outermost first, each the
+    construct's name and its branch (``i:then``)."""
+    for first, second in zip(one, other):
+        if first != second:
+            construct, _, branch = first.rpartition(":")
+            if construct and construct == second.rpartition(":")[0]:
+                return construct, branch.rpartition("-")[2] == "then"
+            return None
+    return None
 
 
 def second_producer_refusal(
@@ -100,7 +107,7 @@ def second_producer_refusal(
     second: str,
     into: str,
     *,
-    branches: bool = False,
+    branches: tuple[str, bool] | None = None,
     lines: Iterable[int | None] = (),
     file: str | None = None,
 ) -> str:
@@ -110,22 +117,29 @@ def second_producer_refusal(
     (``a.Out``, or a boundary input as ``"A"``), ``into`` what the port is of:
     ``node``, ``output`` (the workflow's own) or ``control`` (an ``if_``'s
     ``cond``, a ``loop``'s ``iter``). ``branches`` is `in_two_branches` of the
-    two producers: only one of them sends, so a node with a port for each would
-    wait for both, and it is not told to be made. ``lines`` are those of the two
-    ``connect()`` calls and ``file`` the file they are in, as far as known.
-    A run, a drawing and the sidecar's ``connect`` say this one text."""
+    two producers, with the ``if_``'s name: it has a port for each of its
+    branches, and gives on one what the branch that ran gives. ``lines`` are
+    those of the two ``connect()`` calls and ``file`` the file they are in, as
+    far as known. A run, a drawing and the sidecar's ``connect`` say this one
+    text."""
     known = list(dict.fromkeys(line for line in lines if isinstance(line, int)))
     where = ""
     if known:
         where = "line " + str(known[0]) if len(known) == 1 else f"lines {known[0]} and {known[1]}"
         where = f" See {where}{f' of {Path(file).name}' if file else ''}."
     merge = "a node that merges them in front of"
-    each = ", with an input port and an action for each branch" if branches else ""
     owner = port.split(".", 1)[0]
-    if into == "output":
-        write = f"Give the workflow an output for each, or put {merge} {port}{each}."
-    elif into == "control" or branches:
-        write = f"Put {merge} {owner}{each}."
+    if branches is not None:
+        name, first_in_then = branches
+        one, other = (FROM_THEN, FROM_ELSE) if first_in_then else (FROM_ELSE, FROM_THEN)
+        write = (
+            f"They are in the two branches of {name}: connect {first} to {name}.{one}, {second} "
+            f"to {name}.{other}, and {name}.{RESULT} to {port}."
+        )
+    elif into == "output":
+        write = f"Give the workflow an output for each, or put {merge} {port}."
+    elif into == "control":
+        write = f"Put {merge} {owner}."
     else:
         write = f"Give {owner} an input port for each, or put {merge} it."
     return (
@@ -186,8 +200,9 @@ def _endpoint_text(endpoint: Any, control_names: dict[str, str] | None = None) -
 
 def warn_unfed_constructs(graph: WorkflowGraph, module: str | None = None) -> None:
     """Warn of each ``if_()`` and ``loop()`` with nothing to read, which does
-    nothing. Called once the builder has returned, when the constructs have the
-    names the workflow's locals give them.
+    nothing, and of each ``result`` that no branch gives anything to. Called
+    once the builder has returned, when the constructs have the names the
+    workflow's locals give them.
 
     ``module`` is the name of the module of the workflow's function, whose
     registry counts the warning as one raised there would be."""
@@ -218,6 +233,21 @@ def warn_unfed_constructs(graph: WorkflowGraph, module: str | None = None) -> No
         if made.empty and node_id not in fed:
             name = graph.control_local_names.get(node_id, made.name)
             warn(no_source_notice(made.kind, name), made.source)
+    given = {
+        conn.to_port.control_node_id
+        for conn in graph.connections
+        if isinstance(conn.to_port, ControlPortInstance)
+        and conn.to_port.port_name in (FROM_THEN, FROM_ELSE)
+    }
+    for conn in graph.connections:
+        port = conn.from_port
+        if not isinstance(port, ControlPortInstance) or port.port_name != RESULT:
+            continue
+        if port.control_node_id not in given:
+            given.add(port.control_node_id)
+            made = graph.control_nodes[port.control_node_id]
+            name = graph.control_local_names.get(made.node_id, made.name)
+            warn(no_branch_notice(name), _said_at(conn))
 
 
 def _said_at(conn: Connection) -> dict[str, Any]:
@@ -276,12 +306,16 @@ def refused_connections(graph: WorkflowGraph) -> list[RefusedConnection]:
             into = "control" if isinstance(conn.to_port, ControlPortInstance) else "node"
         before = _said_at(earlier)
         same_file = before.get("file") == at.get("file")
+        apart = in_two_branches(ends.of(earlier.from_port, True).scopes, source.scopes)
+        if apart is not None:
+            made = graph.control_nodes[apart[0]]
+            apart = graph.control_local_names.get(made.node_id, made.name), apart[1]
         message = second_producer_refusal(
             names(conn.to_port),
             names(earlier.from_port),
             names(conn.from_port),
             into,
-            branches=in_two_branches(ends.of(earlier.from_port, True).scopes, source.scopes),
+            branches=apart,
             lines=(before.get("line") if same_file else None, at.get("line")),
             file=at.get("file"),
         )
@@ -330,6 +364,7 @@ class _Ends:
                 name,
                 record.kind,
                 _blocks(graph, record.parent_scope_id),
+                {name: _block(graph.scopes[scope]) for name, scope in record.scopes.items()},
             )
         instance, port = endpoint.actor_instance, endpoint.port_descriptor
         meta = node_definition(instance)
@@ -399,9 +434,13 @@ def _blocks(graph: WorkflowGraph, scope: str | None) -> tuple[str, ...]:
     by the construct's id and its branch, as `in_two_branches` reads them."""
     chain: list[str] = []
     while scope is not None and (held := graph.scopes.get(scope)) is not None:
-        chain.insert(0, f"{held.control_node_id}:{held.kind}" if held.control_node_id else scope)
+        chain.insert(0, _block(held))
         scope = held.parent_id
     return tuple(chain)
+
+
+def _block(scope: ScopeRecord) -> str:
+    return f"{scope.control_node_id}:{scope.kind}" if scope.control_node_id else scope.id
 
 
 def refuse_connections(graph: WorkflowGraph) -> None:
@@ -864,6 +903,7 @@ class WorkflowGraph:
         - A ``str`` — workflow-level input/output port name
         """
 
+        source, target = _branch_as_port(source), _branch_as_port(target)
         for role, endpoint in (("source", source), ("target", target)):
             if not isinstance(endpoint, (PortInstance, ControlPortInstance, str)):
                 raise TypeError(_endpoint_error(role, endpoint, caller_frame))
@@ -1188,10 +1228,8 @@ def _endpoint_error(role: str, endpoint: Any, caller: Any | None) -> str:
         ports: Any = [pd.attr_name for pd in side_ports.values()]
     elif wf_def is not None:
         ports = getattr(wf_def, "output_names" if role == "source" else "input_names", None)
-    elif isinstance(endpoint, _LoopContext):
-        ports = ["item", "out"] if role == "source" else ["iter"]
-    elif isinstance(endpoint, _IfContext):
-        ports = ["out"] if role == "source" else ["cond"]
+    elif isinstance(endpoint, (_LoopContext, _IfContext)):
+        ports = _control_ports(endpoint, "out" if role == "source" else "in")
     else:
         return no_port_message(role, type(endpoint).__name__, repr(endpoint))
     # The node is named by the variable that holds it: it is registered, and
@@ -1200,6 +1238,12 @@ def _endpoint_error(role: str, endpoint: Any, caller: Any | None) -> str:
     if isinstance(endpoint, (_LoopContext, _IfContext)):
         made_of = "loop" if isinstance(endpoint, _LoopContext) else "if_"
     return node_not_port_message(role, _name_said(endpoint, caller) or made_of, list(ports or ()))
+
+
+def _control_ports(construct: _LoopContext | _IfContext, side: str) -> list[str]:
+    """The ports of an `if_` or of a `loop` on one side (``in``, ``out``)."""
+    kind = "loop" if isinstance(construct, _LoopContext) else "if"
+    return [name for name, direction, _type in CONTROL_PORTS[kind] if direction == side]
 
 
 def no_port_message(role: str, kind: str, text: str) -> str:
@@ -1266,9 +1310,15 @@ def _in_its_graph(graph: WorkflowGraph) -> None:
 
 
 class _IfScope:
-    def __init__(self, graph: WorkflowGraph, scope_id: str) -> None:
+    def __init__(self, graph: WorkflowGraph, scope_id: str, port: ControlPortInstance) -> None:
         self._graph = graph
         self._scope_id = scope_id
+        #: The branch as the end of a connection, which is refused as what it is
+        #: (`_connection_rules.no_port_refusal`).
+        self._port = port
+
+    def __repr__(self) -> str:
+        return f"<the {self._port.port_name.rstrip('_')} branch of an if_>"
 
     def __enter__(self) -> _IfScope:
         _in_its_graph(self._graph)
@@ -1277,6 +1327,31 @@ class _IfScope:
 
     def __exit__(self, *exc: Any) -> None:
         self._graph.pop_scope()
+
+
+class NoSuchPort(AttributeError):
+    """A name that an `if_` or a `loop` does not have (`c.from_the`), in words
+    that `wfpy run` prints with no traceback."""
+
+
+def _no_such_port(
+    construct: _IfContext | _LoopContext, kind: str, name: str, caller: Any | None
+) -> AttributeError:
+    """What reading `name` of `construct` raises, at the line of ``caller``."""
+    if name.startswith("_"):  # asked by Python, or by a library: `copy`, `hasattr`
+        return AttributeError(f"{type(construct).__name__!r} object has no attribute {name!r}")
+    at = _place_of(caller) or {}
+    called = _name_said(construct, caller) or construct._record.name
+    return NoSuchPort(
+        _connection_rules.no_port_refusal(
+            kind, called, name, line=at.get("line"), file=at.get("file")
+        )
+    )
+
+
+def _branch_as_port(end: Any) -> Any:
+    """`c.then` given for an end of a connection, as the port it is not."""
+    return end._port if isinstance(end, _IfScope) else end
 
 
 class _IfContext:
@@ -1289,23 +1364,46 @@ class _IfContext:
     ) -> None:
         self._graph = graph
         self._record = record
-        self.then = _IfScope(graph, then_scope)
-        self.else_ = _IfScope(graph, else_scope)
+        self.then = _IfScope(graph, then_scope, self._port("then"))
+        self.else_ = _IfScope(graph, else_scope, self._port("else_"))
+
+    def __repr__(self) -> str:
+        return "<an if_>"
+
+    def __getattr__(self, name: str) -> Any:
+        raise _no_such_port(self, "if", name, _caller_frame())
 
     @property
     def cond(self) -> ControlPortInstance:
-        return ControlPortInstance(
-            control_node_id=self._record.node_id,
-            control_name=self._record.name,
-            port_name="cond",
-        )
+        """Each value sent here is a condition, and chooses one branch."""
+        return self._port("cond")
+
+    @property
+    def from_then(self) -> ControlPortInstance:
+        """What the ``then`` branch gives, for ``result``."""
+        return self._port(FROM_THEN)
+
+    @property
+    def from_else(self) -> ControlPortInstance:
+        """What the ``else_`` branch gives, for ``result``."""
+        return self._port(FROM_ELSE)
+
+    @property
+    def result(self) -> ControlPortInstance:
+        """For each condition, in their order, what the branch it chose gives."""
+        return self._port(RESULT)
 
     @property
     def out(self) -> ControlPortInstance:
+        """Gone since 1.5.0: a connection that names it is refused
+        (`_connection_rules.no_out_refusal`)."""
+        return self._port("out")
+
+    def _port(self, name: str) -> ControlPortInstance:
         return ControlPortInstance(
             control_node_id=self._record.node_id,
             control_name=self._record.name,
-            port_name="out",
+            port_name=name,
         )
 
 
@@ -1315,28 +1413,33 @@ class _LoopContext:
         self._record = record
         self._body_scope = body_scope
 
+    def __repr__(self) -> str:
+        return "<a loop>"
+
+    def __getattr__(self, name: str) -> Any:
+        raise _no_such_port(self, "loop", name, _caller_frame())
+
     @property
     def iter(self) -> ControlPortInstance:
-        return ControlPortInstance(
-            control_node_id=self._record.node_id,
-            control_name=self._record.name,
-            port_name="iter",
-        )
+        """Each value sent here is a list, whose items the loop gives."""
+        return self._port("iter")
 
     @property
     def item(self) -> ControlPortInstance:
-        return ControlPortInstance(
-            control_node_id=self._record.node_id,
-            control_name=self._record.name,
-            port_name="item",
-        )
+        """Each item of each list, in their order."""
+        return self._port("item")
 
     @property
     def out(self) -> ControlPortInstance:
+        """Gone since 1.5.0: a connection that names it is refused
+        (`_connection_rules.no_out_refusal`)."""
+        return self._port("out")
+
+    def _port(self, name: str) -> ControlPortInstance:
         return ControlPortInstance(
             control_node_id=self._record.node_id,
             control_name=self._record.name,
-            port_name="out",
+            port_name=name,
         )
 
     def __enter__(self) -> _LoopContext:
@@ -1401,6 +1504,24 @@ def sent_no_list_message(
     return f"{sender} sent {_shown(value)} to the loop {loop}, which needs a list.{seen_at(at)}"
 
 
+def no_truth_message(value: Any, at: dict[str, Any] | None = None) -> str:
+    """`if_()` given a value that is neither true nor false (an array), at the
+    line ``at``."""
+    return (
+        f"if_() needs a value that is true or false, and it was given {_shown(value)}."
+        f"{seen_at(at)} Write the question, as in if_(len(rows) > 0)."
+    )
+
+
+def endless_list_message(loop: str, most: int, at: dict[str, Any] | None = None) -> str:
+    """The loop ``loop`` given an iterator with more than ``most`` items."""
+    return (
+        f"The loop {loop} was given an iterator that gave more than {most} items."
+        f"{seen_at(at)} A loop takes its items at once, so wfpy cannot tell whether an iterator "
+        "ends. Give it a list."
+    )
+
+
 def given_node_message(
     call: str, node: str, ports: list[str], at: dict[str, Any] | None = None
 ) -> str:
@@ -1461,7 +1582,7 @@ class TwoSources(ValueError):
 
 def _construct_fed(conn: Connection) -> str | None:
     """The `if_` or the `loop` that reads what ``conn`` sends, by its ``cond``
-    or its ``iter``; none for its ``out``, which takes nothing."""
+    or its ``iter``; none for its other ports, which choose nothing."""
     into = conn.to_port
     if isinstance(into, ControlPortInstance) and into.port_name in ("cond", "iter"):
         return into.control_node_id
@@ -1509,6 +1630,15 @@ def refuse_two_sources(graph: WorkflowGraph) -> None:
         raise TwoSources(said, graph, conn)
 
 
+def no_branch_notice(name: str) -> str:
+    """What is said of the ``result`` of the `if_` called ``name`` that is
+    connected, and that neither branch gives anything to."""
+    return (
+        f"{name}.{RESULT} gives nothing, since no branch is connected to it. Connect a port to "
+        f"{name}.{FROM_THEN} or {name}.{FROM_ELSE}."
+    )
+
+
 def no_source_notice(kind: str, name: str) -> str:
     """An `if_()` or a `loop()` given nothing, with nothing connected into it."""
     call, port = ("if_", "cond") if kind == "if" else ("loop", "iter")
@@ -1524,11 +1654,12 @@ def _given_a_port(graph: WorkflowGraph, call: str, given: Any, caller: Any | Non
     ``connect(p.Out, c.cond)``. Refused before the construct is made: a port
     of another graph, as `connect()` refuses it, and a node given for one of
     its ports, which is no value either."""
+    given = _branch_as_port(given)
     if isinstance(given, (PortInstance, ControlPortInstance)):
         graph.refuse_foreign_port(given, caller, call)
         return True
     if isinstance(given, (_IfContext, _LoopContext)):
-        ports = ["item", "out"] if isinstance(given, _LoopContext) else ["out"]
+        ports = _control_ports(given, "out")
         name = "loop" if isinstance(given, _LoopContext) else "if_"
     else:
         definition = node_definition(given)
@@ -1562,13 +1693,19 @@ _NOTHING: Any = _Nothing()
 
 
 def if_(condition: Any = _NOTHING) -> _IfContext:
-    """Create a control-flow if node in the current workflow graph.
+    """Choose one of two branches, for each condition.
 
-    ``condition`` is what the branch is chosen by: a port (``p.Out``), each
-    token of which is read, as with ``connect(p.Out, c.cond)``, or any other
-    value, read once. With none, the condition is what a ``connect()``
-    sends to ``cond``. A string is a value: a workflow's own input is
-    connected, ``connect("Go", c.cond)``.
+    ``c = if_(p.Out)`` reads a port: each value ``p`` sends is a condition, as
+    with ``connect(p.Out, c.cond)``. One condition lets one value of each
+    connection into the branch it chooses (``with c.then:``, ``with c.else_:``),
+    and drops the one meant for the other branch. ``if_(FAST)`` has any other
+    value, which chooses one branch for the whole run. With nothing, the
+    conditions are what a ``connect()`` sends to ``cond``. A string is a value: a
+    workflow's own input is connected, ``connect("Go", c.cond)``.
+
+    The branches rejoin through the `if_`: what each gives is connected to
+    ``c.from_then`` and ``c.from_else``, and ``c.result`` gives, for each
+    condition, what the branch that ran gave.
     """
     graph = _graph_context._current_graph
     if graph is None:
@@ -1597,13 +1734,17 @@ def if_(condition: Any = _NOTHING) -> _IfContext:
 
 
 def loop(iterable: Any = _NOTHING) -> _LoopContext:
-    """Create a control-flow loop node in the current workflow graph.
+    """Give the items of a list, one by one, to what is in the loop's body.
 
-    ``iterable`` is what the loop goes through: a port (``s.Out``), each
-    token of which is a list it goes through, as with ``connect(s.Out,
-    l.iter)``, or a list or another iterable, gone through once. With none,
-    it goes through what a ``connect()`` sends to ``iter``. A string is a
+    ``l = loop(s.Out)`` reads a port: each value ``s`` sends is a list, as with
+    ``connect(s.Out, l.iter)``. ``loop([1, 2])`` has the list itself. With
+    nothing, the lists are what a ``connect()`` sends to ``iter``. A string is a
     value: a workflow's own input is connected, ``connect("Items", l.iter)``.
+
+    ``l.item`` gives all the items of a list at once. The nodes made in ``with
+    l:`` are ordinary nodes, which start with the first item and do not wait
+    for one item to be done before the next. To wait for the work, connect what
+    the body gives to a node that counts it.
     """
     graph = _graph_context._current_graph
     if graph is None:

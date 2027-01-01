@@ -240,16 +240,19 @@ REFUSED = {
         "each.iter",
         "a.In",
         SOURCE,
-        "each.iter cannot give a value: it is an input of each.SEE Use each.item or each.out.",
+        "each.iter cannot give a value: it is an input of each.SEE Use each.item.",
     ),
     "a cond as a source": Row(
-        "i.cond", "a.In", SOURCE, "i.cond cannot give a value: it is an input of i.SEE Use i.out."
+        "i.cond",
+        "a.In",
+        SOURCE,
+        "i.cond cannot give a value: it is an input of i.SEE Use i.result.",
     ),
-    "a loop's out as a target": Row(
+    "a loop's item as a target": Row(
         "a.Out",
-        "each.out",
+        "each.item",
         TARGET,
-        "each.out cannot take a value: it is an output of each.SEE Use each.iter.",
+        "each.item cannot take a value: it is an output of each.SEE Use each.iter.",
     ),
     "a port of no direction, against its name": Row(
         "a.Data",
