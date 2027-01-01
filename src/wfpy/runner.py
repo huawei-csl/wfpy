@@ -4616,6 +4616,8 @@ def run(
             control.record_written = True
             _cleanup_live_files()
 
+        if process is not None:
+            process.still_waiting = list(_constructs.still_waiting(plan))
         return outputs
 
     try:

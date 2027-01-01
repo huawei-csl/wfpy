@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import json
 import re
+import subprocess
+import sys
 import textwrap
 import warnings
 from pathlib import Path
@@ -19,8 +21,10 @@ import pytest
 
 from wfpy import _constructs, run
 from wfpy._graph_export import export_graph_json
+from wfpy._stop_runtime import the_process_is_the_run
+from wfpy._validation_runtime import told_to_the_person
 from wfpy.cli import _find_workflows, _load_module
-from wfpy.graph import ConnectionRefused
+from wfpy.graph import ConnectionRefused, NoSuchPort
 from wfpy.partial import build_partial_graph
 from wfpy.runner import _build_workflow_graph
 from wfpy.sidecar import _handle_request
@@ -117,6 +121,39 @@ class Back:
 
 
 @task
+class Plain:
+    """What it is given, by an action that wfpy infers."""
+
+    class Ports:
+        In = Port[object](direction="in")
+        Out = Port[object](direction="out")
+
+    def action(self, value: object) -> object:
+        return value
+
+
+@task
+class First:
+    """One, and then what it is given."""
+
+    sent: bool = False
+
+    class Ports:
+        In = Port[int](direction="in")
+        Out = Port[int](direction="out")
+
+    @action(consumes={}, produces={"Out": 1})
+    @guard(lambda self: not self.sent)
+    def first(self) -> int:
+        self.sent = True
+        return 1
+
+    @action(consumes={"In": 1}, produces={"Out": 1})
+    def then(self, number: int) -> int:
+        return number
+
+
+@task
 class Once:
     """A source: its word, once."""
 
@@ -131,6 +168,27 @@ class Once:
     def send(self) -> object:
         self.sent = True
         return self.word
+
+
+@task
+class Sort:
+    """A number over 10 on one port, any other on another, and which it was."""
+
+    class Ports:
+        In = Port[int](direction="in")
+        Good = Port[int](direction="out")
+        Bad = Port[int](direction="out")
+        Is = Port[bool](direction="out")
+
+    @action(consumes={"In": 1}, produces={"Good": 1, "Is": 1})
+    @guard(lambda self, number: number > 10)
+    def good(self, number: int) -> tuple[int, bool]:
+        return number, True
+
+    @action(consumes={"In": 1}, produces={"Bad": 1, "Is": 1})
+    @guard(lambda self, number: number <= 10)
+    def bad(self, number: int) -> tuple[int, bool]:
+        return number, False
 
 
 @task
@@ -489,10 +547,145 @@ def test_a_token_into_a_branch_is_recorded_once_on_its_edge(tmp_path: Path) -> N
     assert recorded(tmp_path / "again" / "two") == first
 
 
-def test_a_condition_whose_branch_gives_nothing_says_so(tmp_path: Path) -> None:
-    """The branch has a node that gives one value for three: the conditions whose
-    result did not come are waiting, by the name of the `if_`."""
-    body = (
+#: Each body whose run ends with an `if_` that waits: what it gives, the entry
+#: of the leftovers that says why, and the line of `wfpy run`, where it has one.
+#: `HOLDS` is the cure of a line that says which port sent nothing.
+HOLDS = (
+    " For each condition, c takes one value of every connection into its branches. Let {0} send "
+    "one each time, or connect another port that does."
+)
+WAITS: dict[str, tuple[str, dict[str, Any], dict[str, Any], str | None]] = {
+    "a-node-between-two-of-a-branch-made-outside": (
+        NUMBERS
+        + """
+f = Say(word="f")
+with c.then:
+    t = Say(word="t")
+    connect(n.item, t.In)
+    connect(t.Out, f.In)
+    u = Say(word="u")
+    connect(f.Out, u.In)
+connect(u.Out, "Result")
+""",
+        {},
+        {"queueId": "o.Out-->c.cond", "count": 4, "waitsFor": ["f.Out-->u.In"]},
+        'The if_ "c" still waits: no value came from f.Out for 4 conditions.'
+        + HOLDS.format("f.Out"),
+    ),
+    "a-node-that-sends-to-one-side": (
+        """
+n = loop([30, 4, 50])
+s = Sort()
+connect(n.item, s.In)
+c = if_(s.Is)
+with c.then:
+    t = Say(word="then")
+    connect(s.Good, t.In)
+    connect(t.Out, "Result")
+with c.else_:
+    e = Say(word="else")
+    connect(s.Bad, e.In)
+    connect(e.Out, "Other")
+""",
+        {"Result": ["then30"]},
+        {"queueId": "s.Is-->c.cond", "count": 2, "waitsFor": ["s.Bad-->e.In"]},
+        'The if_ "c" still waits: no value came from s.Bad for 2 conditions.'
+        + HOLDS.format("s.Bad"),
+    ),
+    "its-result-into-its-own-branch": (
+        NUMBERS
+        + """
+with c.then:
+    t = Say(word="then")
+    connect(n.item, t.In)
+    connect(t.Out, c.from_then)
+    z = Say(word="z")
+    connect(c.result, z.In)
+connect(z.Out, "Result")
+""",
+        {},
+        {"queueId": "o.Out-->c.cond", "count": 4, "waitsFor": ["c.result-->z.In"]},
+        'The if_ "c" still waits: no value came from c.result for 4 conditions.'
+        + HOLDS.format("c.result"),
+    ),
+    "two-connections-of-two-ports": (
+        NUMBERS
+        + """
+f = Say(word="f")
+k = loop([1])
+with c.then:
+    t = Back()
+    connect(k.item, t.New)
+    connect(n.item, t.Again)
+    u = Say(word="u")
+    connect(t.Out, f.In)
+    connect(f.Out, u.In)
+with c.else_:
+    e = Say(word="else")
+    connect(f.Out, e.In)
+""",
+        {},
+        {
+            "queueId": "o.Out-->c.cond",
+            "count": 4,
+            "waitsFor": ["f.Out-->u.In", "f.Out-->e.In"],
+        },
+        'The if_ "c" still waits: no value came from f.Out for 4 conditions.'
+        + HOLDS.format("f.Out"),
+    ),
+    "an-input-of-the-workflow-given-once": (
+        NUMBERS
+        + """
+with c.then:
+    t = Say(word="t")
+    connect("Number", t.In)
+connect(t.Out, "Result")
+""",
+        {"Result": ["t7"]},
+        {"queueId": "o.Out-->c.cond", "count": 3, "waitsFor": ["WF.Number-->t.In"]},
+        'The if_ "c" still waits: no value came from "Number" for 3 conditions.'
+        + HOLDS.format('"Number"'),
+    ),
+    "a-branch-in-a-branch": (
+        NUMBERS
+        + """
+f = Say(word="f")
+with c.then:
+    p = Over()
+    connect(n.item, p.In)
+    d = if_(p.Out)
+    with d.then:
+        t = Say(word="t")
+        connect(n.item, t.In)
+        connect(t.Out, f.In)
+        u = Say(word="u")
+        connect(f.Out, u.In)
+connect(u.Out, "Result")
+""",
+        {},
+        {"queueId": "o.Out-->c.cond", "count": 4, "waitsFor": ["f.Out-->u.In"]},
+        'The if_ "c" still waits: no value came from f.Out for 4 conditions.'
+        + HOLDS.format("f.Out"),
+    ),
+    "fewer-conditions-than-values": (
+        """
+n = loop([30, 4, 50])
+one = loop([30])
+o = Over()
+connect(one.item, o.In)
+c = if_(o.Out)
+with c.then:
+    t = Say(word="then")
+    connect(n.item, t.In)
+    connect(t.Out, "Result")
+""",
+        {"Result": ["then30"]},
+        {"queueId": "n.item-->t.In", "count": 2, "waitsAt": "c"},
+        'The if_ "c" still waits: no condition came for 2 values of n.item. Each condition lets '
+        "one value of a connection into a branch. Connect a port to c.cond that sends one "
+        "condition for each value.",
+    ),
+    "a-branch-that-gives-nothing-for-a-condition": (
         NUMBERS
         + """
 with c.then:
@@ -501,12 +694,115 @@ with c.then:
     connect(t.Out, c.from_then)
 connect(n.item, c.from_else)
 connect(c.result, "Result")
-"""
+""",
+        {"Result": [2, 4]},
+        {"queueId": "c.cond-->c.result", "count": 2, "waitsAt": "c"},
+        'The if_ "c" still waits: its then branch gave 1 value too few. The next one that it '
+        "gives takes the place, so the results may not match the conditions. Have each branch "
+        "give one value for each condition.",
+    ),
+    "the-one-branch-that-gives-and-not-each-time": (
+        NUMBERS
+        + """
+with c.then:
+    t = Count(of=2)
+    connect(n.item, t.In)
+    connect(t.Out, c.from_then)
+connect(c.result, "Result")
+""",
+        {"Result": [2]},
+        {"queueId": "c.cond-->c.result", "count": 1, "waitsAt": "c"},
+        None,
+    ),
+}
+
+
+def _wfpy_run(file: Path, *more: str) -> subprocess.CompletedProcess[str]:
+    """`wfpy run` of a file, in a process of its own."""
+    return subprocess.run(
+        [sys.executable, "-c", "from wfpy.cli import main; main()", "run", file.name, *more],
+        capture_output=True,
+        text=True,
+        cwd=file.parent,
+        timeout=120,
     )
-    assert _ran(_file(tmp_path, body), tmp_path) == {"Result": [2, 4]}
-    assert {"queueId": "c.cond-->c.result", "count": 2, "waitsAt": "c"} in _trace(tmp_path)[
-        "leftovers"
+
+
+@pytest.mark.parametrize("row", WAITS)
+def test_an_if_that_still_waits_says_for_what(tmp_path: Path, row: str) -> None:
+    """In the leftovers, and in one line below the outputs of `wfpy run`, its
+    point in the first 65 characters, which an editor shows."""
+    body, gives, entry, line = WAITS[row]
+    given = {"Number": 7} if '"Number"' in body else None
+    file = _file(tmp_path, body)
+    with the_process_is_the_run() as process:
+        out = _ran(file, tmp_path, inputs=given)
+    assert out == gives
+    assert [e for e in _trace(tmp_path)["leftovers"] if e["queueId"] == entry["queueId"]] == [entry]
+    assert process.still_waiting == ([] if line is None else [line])
+    done = _wfpy_run(file, "--out-dir", "cli", *(["-i", "Number=7"] if given else []))
+    assert done.returncode == 0, done.stderr
+    said = [one for one in done.stderr.splitlines() if "still wait" in one]
+    assert said == process.still_waiting and "still wait" not in done.stdout
+
+
+def test_an_if_of_a_nested_workflow_that_still_waits_says_which(tmp_path: Path) -> None:
+    child = WAITS["a-node-between-two-of-a-branch-made-outside"][0].strip("\n").split("\n")
+    nested = '@workflow(outputs={"Result": object})\ndef child() -> None:\n'
+    nested += "".join(f"    {line}\n" for line in child)
+    file = tmp_path / "wf.py"
+    file.write_text(written('m = child()\nconnect(m.Result, "Result")', HEAD + nested + "\n\n"))
+    with the_process_is_the_run() as process:
+        assert _ran(file, tmp_path) == {}
+    waits = [e for e in _trace(tmp_path)["leftovers"] if "waitsFor" in e]
+    assert waits == [
+        {
+            "queueId": "m:o.Out-->c.cond",
+            "count": 4,
+            "instancePath": ["m"],
+            "waitsFor": ["m:f.Out-->u.In"],
+        }
     ]
+    assert [line[: line.index(" For")] for line in process.still_waiting] == [
+        'The if_ "c" in "m" still waits: no value came from f.Out for 4 conditions.'
+    ]
+
+
+@pytest.mark.parametrize(
+    "number, rest",
+    [
+        (5, []),
+        (6, ["1 more if_ still waits. The run's run.wf-queues.json names it under leftovers."]),
+        (7, ["2 more if_ still wait. The run's run.wf-queues.json names them under leftovers."]),
+    ],
+)
+def test_many_that_wait_are_said_by_their_number(
+    tmp_path: Path, number: int, rest: list[str]
+) -> None:
+    """Five lines, and one for the rest."""
+    lines = ["n = loop([30, 4])", "f = Say(word='f')"]
+    for c in (f"c{n}" for n in range(number)):
+        lines += [f"{c} = if_(n.item)", f"with {c}.then:", f"    t{c} = Say(word='t')"]
+        lines += [f"    connect(f.Out, t{c}.In)"]
+    done = _wfpy_run(_file(tmp_path, "\n".join(lines)), "--out-dir", "cli")
+    said = [line for line in done.stderr.splitlines() if "still wait" in line]
+    assert [line[:12] for line in said[:5]] == [f'The if_ "c{n}"' for n in range(5)]
+    assert said[5:] == rest
+
+
+def test_a_run_that_failed_says_what_its_condition_lacks(tmp_path: Path) -> None:
+    """In its leftovers, which say what was on the queues as it ended; no line
+    of a construct beside the error."""
+    body = WAITS["a-node-between-two-of-a-branch-made-outside"][0]
+    file = _file(
+        tmp_path,
+        body.replace('f = Say(word="f")', 'f = Say(word="f")\nx = Slow()\nconnect("Number", x.In)'),
+    )
+    with the_process_is_the_run() as process, pytest.raises(ZeroDivisionError):
+        _ran(file, tmp_path, inputs={"Number": 0})
+    entry = next(e for e in _trace(tmp_path)["leftovers"] if e["queueId"] == "o.Out-->c.cond")
+    assert entry["waitsFor"] == ["f.Out-->u.In"]
+    assert process.still_waiting == []
 
 
 def test_a_written_choice_keeps_nothing_of_what_goes_into_the_other(tmp_path: Path) -> None:
@@ -651,6 +947,30 @@ REFUSED: dict[str, tuple[str, str, str]] = {
         "c.result cannot take a value: it is an output of c. See line {0} of wf.py. Use c.cond, "
         "c.from_then or c.from_else.",
     ),
+    "a-branch-for-the-port-of-what-it-gives": (
+        TWO + "connect(n.item, c.then)",
+        "port_not_found",
+        "c.then is a branch, not a port. See line {0} of wf.py. Use c.from_then for what the "
+        "branch gives, or connect to a node in the branch.",
+    ),
+    "the-else-branch-for-a-port": (
+        TWO + "connect(t.Out, c.else_)",
+        "port_not_found",
+        "c.else_ is a branch, not a port. See line {0} of wf.py. Use c.from_else for what the "
+        "branch gives, or connect to a node in the branch.",
+    ),
+    "a-branch-for-the-result": (
+        TWO + 'connect(c.then, "Result")',
+        "port_not_found",
+        "c.then is a branch, not a port. See line {0} of wf.py. Connect what the branch gives to "
+        "c.from_then, and use c.result.",
+    ),
+    "a-branch-given-to-a-loop": (
+        TWO + "l = loop(c.else_)",
+        "port_not_found",
+        "c.else_ is a branch, not a port. See line {0} of wf.py. Connect what the branch gives "
+        "to c.from_else, and use c.result.",
+    ),
     "a-side-is-no-value": (
         TWO + "connect(c.from_then, t.In)",
         "invalid_source_direction",
@@ -710,10 +1030,19 @@ def test_a_run_and_each_drawing_refuse_it_in_one_text(tmp_path: Path, row: str) 
     ports = {port["id"] for node in sidecar["nodes"] for port in node["ports"]}
     for edge in sidecar["edges"]:
         assert {edge["from"]["portId"], edge["to"]["portId"]} <= ports
+    # One that the construct does not have is marked, and no other port is.
+    lacks = (
+        {re.split(r"[. ]", said)[1]} if code in ("port_not_found", "control_out_removed") else set()
+    )
+    for document in (drawn["graph"], unread["graph"], sidecar):
+        marked = [
+            port for node in document["nodes"] for port in node["ports"] if port.get("isErrored")
+        ]
+        assert {port["name"] for port in marked} == lacks
 
 
 @pytest.mark.parametrize("op", ["connect", "checkConnection"])
-@pytest.mark.parametrize("row", [row for row in REFUSED if row != "the-out-given-to-an-if"])
+@pytest.mark.parametrize("row", [row for row in REFUSED if "-given-to-a" not in row])
 def test_an_edit_refuses_it_in_that_text(tmp_path: Path, row: str, op: str) -> None:
     body, code, words, line = _said(row)
     lines = body.split("\n")
@@ -740,6 +1069,356 @@ def test_an_edit_takes_the_out_of_an_older_workflow_away(tmp_path: Path) -> None
     reply = _handle_request({"file": str(file), "op": "wfpy.deleteEdge", "args": args})
     assert reply.status == "ok", reply.message
     assert ".out" not in file.read_text() and "errors" not in _sidecar(file)
+
+
+# ── A branch given for a port, and a name that is none ───────────────────
+
+#: What a body has in its last line that an `if_` or a `loop` does not have, and
+#: what a run says of it there; `{0}` is the line.
+OF_AN_IF = "Use c.cond, c.from_then, c.from_else, c.result, or a branch: c.then or c.else_."
+NO_SUCH: dict[str, tuple[str, str]] = {
+    "the-side-of-a-branch-mistyped": (
+        TWO + "connect(t.Out, c.from_the)",
+        "c.from_the does not exist. See line {0} of wf.py. " + OF_AN_IF,
+    ),
+    "the-result-mistyped": (
+        TWO + 'connect(c.results, "Result")',
+        "c.results does not exist. See line {0} of wf.py. " + OF_AN_IF,
+    ),
+    "the-item-of-a-loop-mistyped": (
+        TWO + 'connect(n.items, "Result")',
+        "n.items does not exist. See line {0} of wf.py. Use n.iter or n.item.",
+    ),
+    "given-to-an-if": (
+        TWO + "d = if_(c.reslt)",
+        "c.reslt does not exist. See line {0} of wf.py. " + OF_AN_IF,
+    ),
+}
+
+
+@pytest.mark.parametrize("row", NO_SUCH)
+def test_a_name_that_a_construct_does_not_have_is_said_in_plain_words(
+    tmp_path: Path, row: str
+) -> None:
+    body, words = NO_SUCH[row]
+    line = len(written(body).splitlines())
+    words = words.format(line)
+    file = _file(tmp_path, body)
+    with pytest.raises(NoSuchPort) as refused:
+        _ran(file, tmp_path)
+    assert str(refused.value) == words and told_to_the_person(refused.value) == words
+    drawing = json.dumps(build_partial_graph(str(file), "flow", refused.value))
+    assert words in drawing and "NoSuchPort" not in drawing
+    told = [(e["code"], e["message"], e["location"]["line"]) for e in _sidecar(file)["errors"]]
+    assert told == [("port_not_found", words, line)]
+    last = body.split("\n")[-1]
+    if not last.startswith("connect("):
+        return
+    source, target = last[len("connect(") : -1].split(", ")
+    ends = {"workflow": "flow", "from_expr": source, "to_expr": target}
+    edited = _file(tmp_path, body.rpartition("\n")[0], "edited")
+    before = edited.read_bytes()
+    for op in ("connect", "checkConnection"):
+        reply = _handle_request({"file": str(edited), "op": f"wfpy.{op}", "args": ends})
+        assert reply.status == "error" and edited.read_bytes() == before
+        assert reply.message == words.replace(f" See line {line} of wf.py.", "")
+    reply = _handle_request({"file": str(file), "op": "wfpy.deleteEdge", "args": ends})
+    assert reply.status == "ok", reply.message
+    assert last not in file.read_text()
+
+
+def test_a_mistyped_branch_is_said_as_it_is_read(tmp_path: Path) -> None:
+    """By `wfpy run`, with no traceback."""
+    file = _file(tmp_path, TWO + "with c.thn:\n    x = Say(word='x')")
+    done = _wfpy_run(file)
+    line = len(file.read_text().splitlines()) - 1
+    assert done.returncode == 1
+    assert done.stderr.splitlines()[-1] == (
+        f"Error: c.thn does not exist. See line {line} of wf.py. {OF_AN_IF}"
+    )
+    assert "Traceback" not in done.stderr
+
+
+def test_a_construct_is_asked_for_a_name_as_any_object_is(tmp_path: Path) -> None:
+    """By `hasattr` and `copy`, and for one that a line gave it, of which a
+    drawing says nothing."""
+    body = (
+        TWO
+        + """
+assert not hasattr(c, "nothing") and not hasattr(n, "nothing")
+assert getattr(c, "nothing", 3) == 3
+assert [str(x) for x in (c, n, c.then)] == ["<an if_>", "<a loop>", "<the then branch of an if_>"]
+assert str(c.else_) == "<the else branch of an if_>"
+import copy
+copy.copy(c)
+assert not hasattr(type(c).__new__(type(c)), "_record")  # as `copy` makes one, empty
+c.mine = t.Out
+connect(c.mine, "Result")
+"""
+    )
+    file = _file(tmp_path, body)
+    assert _ran(file, tmp_path) == {"Result": ["t30", "t4"]}
+    assert not _sidecar(file).get("errors")
+
+
+# ── What an edit leaves ──────────────────────────────────────────────────
+
+#: A body, an edit that leaves one that gives nothing or that a run refuses,
+#: and what the edit says of it: the code, the words, and the connection.
+LEAVES: dict[str, tuple[str, str, dict[str, Any], str, str, str]] = {
+    "a-node-into-the-other-branch": (
+        TWO + "connect(e.Out, c.from_else)",
+        "moveNode",
+        {"name": "e", "target_control": "c", "target_scope": "then"},
+        "cross_scope_disallowed",
+        "Moved, but now e.Out cannot go into c.from_else: e is in the then branch of c. See line "
+        "{0} of wf.py. Connect it to c.from_then.",
+        "e.Out-->c.from_else",
+    ),
+    "a-node-out-of-a-branch-into-another-if": (
+        TWO + "d = if_(False)\nwith d.then:\n    pass\nz = Say(word='z')\nconnect(t.Out, z.In)",
+        "moveNode",
+        {"name": "z", "target_control": "d", "target_scope": "then"},
+        "cross_scope_disallowed",
+        "Moved, but now t.Out cannot go into z.In: t and z are in different if_ branches or "
+        "loops. See line {0} of wf.py. One may run without the other. Connect each to a node "
+        "outside both.",
+        "t.Out-->z.In",
+    ),
+    "the-reader-of-the-result-into-a-branch": (
+        NUMBERS
+        + """
+with c.then:
+    t = Say(word="then")
+    connect(n.item, t.In)
+connect(t.Out, c.from_then)
+z = Say(word="z")
+connect(z.Out, "Result")
+connect(c.result, z.In)""",
+        "moveNode",
+        {"name": "z", "target_control": "c", "target_scope": "then"},
+        "waits_for_itself",
+        "Moved, but now c waits for itself: c.result goes into a branch of c, and has no value "
+        "until one branch has run. See line {0} of wf.py. So neither branch ever runs. "
+        "Connect to z.In a port that does not wait for c.",
+        "c.result-->z.In",
+    ),
+    "a-node-between-two-of-a-branch-out-of-it": (
+        NUMBERS
+        + """
+with c.then:
+    t = Say(word="t")
+    connect(n.item, t.In)
+    f = Say(word="f")
+    u = Say(word="u")
+connect(u.Out, "Result")
+connect(t.Out, f.In)
+connect(f.Out, u.In)""",
+        "moveNode",
+        {"name": "f", "target_control": "", "target_scope": "root"},
+        "waits_for_itself",
+        "Moved, but now c waits for itself: f.Out goes into a branch of c, and has no value until "
+        "one branch has run. See line {0} of wf.py. So neither branch ever runs. "
+        "Connect to u.In a port that does not wait for c.",
+        "f.Out-->u.In",
+    ),
+    "a-plain-node-between-two-of-a-branch-out-of-it": (
+        NUMBERS
+        + """
+with c.then:
+    t = Say(word="t")
+    connect(n.item, t.In)
+    f = Plain()
+    u = Say(word="u")
+connect(u.Out, "Result")
+connect(t.Out, f.In)
+connect(f.Out, u.In)""",
+        "moveNode",
+        {"name": "f", "target_control": "", "target_scope": "root"},
+        "waits_for_itself",
+        "Moved, but now c waits for itself: f.Out goes into a branch of c, and has no value until "
+        "one branch has run. See line {0} of wf.py. So neither branch ever runs. "
+        "Connect to u.In a port that does not wait for c.",
+        "f.Out-->u.In",
+    ),
+    "two-nodes-wrapped-and-not-the-one-between": (
+        """
+n = loop([30, 4])
+o = Over()
+connect(n.item, o.In)
+t = Say(word="t")
+f = Say(word="f")
+u = Say(word="u")
+connect(n.item, t.In)
+connect(u.Out, "Result")
+connect(t.Out, f.In)
+connect(f.Out, u.In)""",
+        "wrapInIf",
+        {"node_names": ["t", "u"], "condition_expr": "o.Out"},
+        "waits_for_itself",
+        "Wrapped, but now if_1 waits for itself: f.Out goes into a branch of if_1, and has no "
+        "value until one branch has run. See line {0} of wf.py. So neither branch ever runs. "
+        "Connect to u.In a port that does not wait for if_1.",
+        "f.Out-->u.In",
+    ),
+    "the-node-of-the-condition-into-a-branch": (
+        """
+n = loop([30, 4])
+c = if_()
+with c.then:
+    t = Say(word="t")
+connect(n.item, t.In)
+connect(t.Out, "Result")
+o = Over()
+connect(n.item, o.In)
+connect(o.Out, c.cond)""",
+        "moveNode",
+        {"name": "o", "target_control": "c", "target_scope": "then"},
+        "waits_for_itself",
+        "Moved, but now c waits for itself: o.Out gives its conditions, and has no value until "
+        "one branch has run. See line {0} of wf.py. So neither branch ever runs. Connect to "
+        "c.cond a port that does not wait for c.",
+        "o.Out-->c.cond",
+    ),
+    "the-connection-itself": (
+        NUMBERS
+        + """
+with c.then:
+    t = Say(word="then")
+    connect(n.item, t.In)
+    z = Say(word="z")
+connect(t.Out, c.from_then)
+connect(z.Out, "Result")""",
+        "connect",
+        {"from_expr": "c.result", "to_expr": "z.In"},
+        "waits_for_itself",
+        "Connected, but now c waits for itself: c.result goes into a branch of c, and has no "
+        "value until one branch has run. See line {0} of wf.py. So neither branch ever runs. "
+        "Connect to z.In a port that does not wait for c.",
+        "c.result-->z.In",
+    ),
+}
+
+
+@pytest.mark.parametrize("row", LEAVES)
+def test_an_edit_says_what_it_leaves_broken(tmp_path: Path, row: str) -> None:
+    """The body runs before the edit; after it a run refuses it in the words of
+    the edit, or leaves the condition waiting for that very connection."""
+    body, op, args, code, words, join = LEAVES[row]
+    file = _file(tmp_path, body)
+    _ran(file, tmp_path)
+    assert not [e for e in _trace(tmp_path)["leftovers"] if "waitsFor" in e]
+    reply = _handle_request(
+        {"file": str(file), "op": f"wfpy.{op}", "args": {**args, "workflow": "flow"}}
+    )
+    assert reply.status == "ok", reply.message
+    source, _, target = join.partition("-->")
+    text = file.read_text()
+    line = text[: text.index(f"connect({source}, {target})")].count("\n") + 1
+    warned = [w for w in (reply.diagnostic or {})["warnings"] if w["code"] == code]
+    assert warned == [{"code": code, "message": words.format(line), "line": line}]
+    if code == "waits_for_itself":
+        out = run(_flow(file), out_dir=str(tmp_path / "out"), run_id="two", max_workers=1)
+        assert out["Result"] is None
+        trace = json.loads((tmp_path / "out" / "two" / "run.wf-queues.json").read_text())
+        waits = [e["waitsFor"] for e in trace["leftovers"] if "waitsFor" in e]
+        assert waits == ([] if target.endswith(".cond") else [[join]])
+        named = {step["actorInstanceName"]: step["actorKind"] for step in trace["steps"]}
+        assert "control-if" not in named.values()
+    else:
+        with pytest.raises(ConnectionRefused) as refused:
+            _flow(file)
+            run(_flow(file), out_dir=str(tmp_path / "out"), run_id="two", max_workers=1)
+        assert words.format(line).endswith(f"but now {refused.value}")
+
+
+def test_a_connection_that_is_asked_for_says_what_it_would_leave(tmp_path: Path) -> None:
+    """In the words of the one that is made, and the file is left as it is."""
+    body, _op, args, code, words, _join = LEAVES["the-connection-itself"]
+    file = _file(tmp_path, body)
+    before = file.read_bytes()
+    asked = {"file": str(file), "op": "wfpy.checkConnection", "args": {**args, "workflow": "flow"}}
+    reply = _handle_request(asked)
+    [warned] = (reply.diagnostic or {})["warnings"]
+    start = words[: words.index(" See line")].replace(
+        "Connected, but now", "Can be connected, but then"
+    )
+    assert (reply.status, warned["code"]) == ("ok", code)
+    assert warned["message"].startswith(start) and file.read_bytes() == before
+
+
+#: The nearest edits that leave a body that runs: a node outside that has a
+#: value of its own first, one whose ports another connection feeds, a choice
+#: written in the call, and a body that was broken before.
+LEAVES_RIGHT: dict[str, tuple[str, str, dict[str, Any], dict[str, Any]]] = {
+    "a-node-that-has-another-source": (
+        """
+n = loop([3])
+o = Over()
+b = Back()
+connect(n.item, b.New)
+connect(b.Out, o.In)
+c = if_(o.Out)
+with c.then:
+    done = Say(word="done")
+with c.else_:
+    t = Keep()
+connect(b.Out, done.In)
+connect(t.Out, b.Again)
+connect(done.Out, "Result")""",
+        "connect",
+        {"from_expr": "b.Out", "to_expr": "t.In"},
+        {"Result": ["done12"]},
+    ),
+    "a-choice-written-in-the-call": (
+        """
+n = loop([30, 4])
+c = if_(True)
+with c.then:
+    t = Say(word="then")
+connect(n.item, t.In)
+connect(t.Out, c.from_then)
+z = Say(word="z")
+connect(c.result, z.In)
+connect(z.Out, "Result")""",
+        "moveNode",
+        {"name": "z", "target_control": "c", "target_scope": "then"},
+        {"Result": ["zthen30", "zthen4"]},
+    ),
+    "a-node-that-gives-a-value-of-its-own-first": (
+        """
+n = loop([30, 40])
+c = if_(n.item)
+with c.then:
+    t = Keep()
+    first = First()
+connect(t.Out, first.In)
+connect(first.Out, t.In)
+connect(t.Out, "Result")""",
+        "moveNode",
+        {"name": "first", "target_control": "", "target_scope": "root"},
+        {"Result": [1, 1]},
+    ),
+}
+
+
+@pytest.mark.parametrize("row", LEAVES_RIGHT)
+def test_an_edit_says_nothing_of_a_body_that_runs(tmp_path: Path, row: str) -> None:
+    body, op, args, gives = LEAVES_RIGHT[row]
+    file = _file(tmp_path, body)
+    reply = _handle_request(
+        {"file": str(file), "op": f"wfpy.{op}", "args": {**args, "workflow": "flow"}}
+    )
+    assert (reply.status, (reply.diagnostic or {}).get("warnings")) == ("ok", None), reply
+    assert _ran(file, tmp_path) == gives
+
+
+def test_an_edit_says_nothing_of_what_was_broken_before_it(tmp_path: Path) -> None:
+    body = TWO + "connect(e.Out, c.from_then)\nz = Say(word='z')\nconnect(n.item, z.In)"
+    file = _file(tmp_path, body)
+    args = {"workflow": "flow", "name": "z", "target_control": "c", "target_scope": "then"}
+    reply = _handle_request({"file": str(file), "op": "wfpy.moveNode", "args": args})
+    assert (reply.status, (reply.diagnostic or {}).get("warnings")) == ("ok", None)
 
 
 @pytest.mark.parametrize("op", ["connect", "checkConnection"])

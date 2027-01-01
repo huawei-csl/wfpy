@@ -956,8 +956,9 @@ def name_ports(node_id: str, ports: list[dict[str, Any]]) -> frozenset[str]:
 
 
 def _control_ports(graph: Any, node_id: str, kind: str) -> list[dict[str, Any]]:
-    """The ports of an `if_` or a `loop`, and the ``out`` it had before 1.5.0 where
-    a connection of a workflow that is refused for it names that."""
+    """The ports of an `if_` or a `loop`, and, marked, each that it does not have
+    and that a connection of a workflow refused for it names: the ``out`` it had
+    before 1.5.0, a branch."""
     from wfpy.graph import ControlPortInstance
 
     ports: list[dict[str, Any]] = [
@@ -970,22 +971,23 @@ def _control_ports(graph: Any, node_id: str, kind: str) -> list[dict[str, Any]]:
         }
         for name, direction, type_name in CONTROL_PORTS[kind]
     ]
-    ends = (end for conn in graph.connections for end in (conn.from_port, conn.to_port))
-    if any(
-        isinstance(end, ControlPortInstance)
-        and (end.control_node_id, end.port_name) == (node_id, "out")
-        for end in ends
-    ):
-        ports.append(
-            {
-                "id": f"port:{node_id}:out",
-                "name": "out",
-                "direction": "out",
-                "type": "any",
-                "role": "control",
-                "isErrored": True,
-            }
-        )
+    named = {port["name"] for port in ports}
+    for conn in graph.connections:
+        for end, direction in ((conn.from_port, "out"), (conn.to_port, "in")):
+            if not isinstance(end, ControlPortInstance) or end.control_node_id != node_id:
+                continue
+            if end.port_name not in named:
+                named.add(end.port_name)
+                ports.append(
+                    {
+                        "id": f"port:{node_id}:{end.port_name}",
+                        "name": end.port_name,
+                        "direction": "out" if end.port_name == "out" else direction,
+                        "type": "any",
+                        "role": "control",
+                        "isErrored": True,
+                    }
+                )
     return ports
 
 

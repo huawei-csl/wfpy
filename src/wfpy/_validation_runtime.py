@@ -508,7 +508,8 @@ def told_to_the_person(exc: BaseException) -> str | None:
       (``_node_rules.NodeRuleBroken``), which says its place in the source;
     - a port a workflow's body used as a value (``_port_value.PortIsNoValue``);
     - a connection that a rule of the model forbids, refused as the workflow
-      is built, before anything is made (``graph.ConnectionRefused``).
+      is built, before anything is made (``graph.ConnectionRefused``), and a
+      name that an ``if_`` or a ``loop`` does not have (``graph.NoSuchPort``).
     """
     from wfpy._generation_runtime import InputRefused
     from wfpy._http_media_runtime import Failure
@@ -523,7 +524,7 @@ def told_to_the_person(exc: BaseException) -> str | None:
     from wfpy._port_value import PortIsNoValue
     from wfpy._tokens import TokenNotCopied
     from wfpy.connectors import SettingRefused
-    from wfpy.graph import ConnectionRefused, ControlRefused, TwoSources
+    from wfpy.graph import ConnectionRefused, ControlRefused, NoSuchPort, TwoSources
 
     said = refusal(exc)
     if said is not None:
@@ -545,6 +546,7 @@ def told_to_the_person(exc: BaseException) -> str | None:
         TwoSources,
         PortIsNoValue,
         ConnectionRefused,
+        NoSuchPort,
     )
     return str(exc) if isinstance(exc, told) else None
 

@@ -192,6 +192,9 @@ when the work in it has ended.
   an `if_`, its values wait for one on the other port.
 - **Make a node that stands between two nodes of a branch in that branch.** Made outside, it
   waits for the branch while the `if_` waits for it, and neither fires.
+- **A branch gives one value for each condition.** One that gives nothing for a condition leaves
+  its place to its next value, so the results no longer match the conditions. Give a value that
+  says so, such as `None`, on a port that takes it.
 - **A loop gives every item at once.** The nodes in its body work side by side, and one may
   have its third item while another has its first. To wait for the work, count: connect what the
   body gives to a node that knows how many values it waits for, with two guarded actions: one
@@ -272,8 +275,10 @@ queue inside a sub-workflow is there too, named by the path of the instance it i
 the firing journal names that instance's nodes: `child/inner:copy.Out-->two.A`, with
 `"instancePath": ["child", "inner"]`. A value that waits for the choice of an `if_` has the
 name of that `if_` beside it, `"waitsAt": "branch"`: no condition came for it, or a value of
-another connection into its branches did not. `branch.cond-->branch.result` counts the
-conditions whose result did not come. A nested workflow is one step, as it ends, and what
+another connection into its branches did not. A condition that waits names each such
+connection, `"waitsFor": ["f.Out-->u.In"]`. `branch.cond-->branch.result` counts the
+conditions whose result did not come. `wfpy run` says an `if_` that still waits in a line
+below the outputs: `The if_ "branch" still waits: ...`, with what to do. A nested workflow is one step, as it ends, and what
 fires inside it has none. So a `stepCount` of 0 says that no step was completed, not that
 nothing fired. `run.wf-journal.jsonl` has a line for each firing that ended, and `leftovers`
 says what waits. Work backwards from the first empty queue to the

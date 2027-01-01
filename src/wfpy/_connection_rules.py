@@ -51,6 +51,9 @@ TYPE_MISMATCH = "type_mismatch"
 DUPLICATE = "duplicate_connection"
 #: The ``out`` that an `if_` and a `loop` had before 1.5.0 (`no_out_refusal`).
 NO_OUT = "control_out_removed"
+#: A branch given for a port, or a name that an `if_` or a `loop` does not have
+#: (`no_port_refusal`).
+NO_PORT = "port_not_found"
 
 #: Every code of a connection that a run refuses.
 CONNECTION_CODES = (
@@ -62,6 +65,7 @@ CONNECTION_CODES = (
     TYPE_MISMATCH,
     DUPLICATE,
     NO_OUT,
+    NO_PORT,
 )
 
 #: The ports of an `if_` by which its two branches give one result: what the
@@ -70,6 +74,10 @@ FROM_THEN, FROM_ELSE, RESULT = "from_then", "from_else", "result"
 
 #: The branch each of them is in, as a node of the branch is (`End.scopes`).
 RESULT_OF = {"then": FROM_THEN, "else": FROM_ELSE}
+
+#: Each branch as a ``with`` names it, which is no port, with the port that takes
+#: what it gives.
+BRANCHES = {"then": FROM_THEN, "else_": FROM_ELSE}
 
 #: The ports of an `if_` and of a `loop`, each its name, which is what a
 #: ``connect()`` writes, its direction and its type: the one place they are said.
@@ -123,6 +131,8 @@ class End:
     other: tuple[str, str, str] | None = None
     #: The kind of the construct it was the ``out`` of (`NO_OUT`).
     was_out: str = ""
+    #: Of a construct that has no such port: its kind, and the name (`NO_PORT`).
+    no_port: tuple[str, str] | None = None
 
 
 def see(lines: Iterable[int | None], file: str | None) -> str:
@@ -159,9 +169,12 @@ def refusal(
     """Why ``source`` is not connected to ``target``, as a code and the words
     a person reads; None where nothing known of the two forbids it."""
     at = see((line,), file)
-    for end in (source, target):
+    for end, giving in ((source, True), (target, False)):
         if end.was_out:
             return NO_OUT, no_out_refusal(end.was_out, end.of, line=line, file=file)
+        if end.no_port is not None:
+            kind, name = end.no_port
+            return NO_PORT, no_port_refusal(kind, end.of, name, giving, line=line, file=file)
     for end, giving in ((source, True), (target, False)):
         if end.declared:
             continue
@@ -397,7 +410,7 @@ def end_of_control(
     if port == "out":
         return End(text, of, was_out=kind)
     if port not in sides:
-        return End(text, of, scopes=scopes)
+        return End(text, of, no_port=(kind, port))
     other = None
     branch = next((name for name, takes in RESULT_OF.items() if takes == port), None)
     if branch is not None and branches and scopes:
@@ -435,6 +448,36 @@ def no_out_refusal(
         f"{name}.out does not exist: a loop does not say when its work has ended.{at} To wait for "
         "the work, connect what the body gives to a node that counts the results."
     )
+
+
+def no_port_refusal(
+    kind: str,
+    name: str,
+    port: str,
+    giving: bool = True,
+    *,
+    line: int | None = None,
+    file: str | None = None,
+) -> str:
+    """What is said of ``port``, which the `if_` or the `loop` (``kind``) called
+    ``name`` does not have: a branch given for a port, as the source of a
+    connection where ``giving``, or a name mistyped."""
+    at = see((line,), file)
+    if kind == "if" and port in BRANCHES:
+        takes = f"{name}.{BRANCHES[port]}"
+        use = (
+            f"Connect what the branch gives to {takes}, and use {name}.{RESULT}."
+            if giving
+            else f"Use {takes} for what the branch gives, or connect to a node in the branch."
+        )
+        return f"{name}.{port} is a branch, not a port.{at} {use}"
+    ports = [f"{name}.{one}" for one, _side, _type in CONTROL_PORTS[kind]]
+    if kind == "if":
+        branches = _listed(tuple(f"{name}.{branch}" for branch in BRANCHES), "or")
+        use = f"Use {', '.join(ports)}, or a branch: {branches}."
+    else:
+        use = f"Use {_listed(tuple(ports), 'or')}."
+    return f"{name}.{port} does not exist.{at} {use}"
 
 
 def end_of_workflow(

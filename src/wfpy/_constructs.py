@@ -42,6 +42,7 @@ from collections.abc import Iterator, Sized
 from typing import TYPE_CHECKING, Any
 
 from wfpy import _tokens
+from wfpy._action_keys import listed, quoted
 from wfpy._connection_rules import RESULT, RESULT_OF
 from wfpy.graph import (
     ControlRefused,
@@ -292,6 +293,70 @@ def _due(construct: RuntimeActor) -> str | None:
     if fed and fed[0].size() and all(part.size() for part, _onward, _branch in wiring.enters):
         return "choose"
     return None
+
+
+def waits_for(plan: FifoPlan) -> list[tuple[RuntimeActor, Queue, list[Queue]]]:
+    """Each `if_` of *plan* that has a condition and cannot choose, the queue the
+    condition waits on, and the parts of the connections into its branches that
+    have no value for it."""
+    return [
+        (actor, fed[0], lacks)
+        for actor in plan.actors
+        if actor.wiring is not None and (fed := actor.in_queues.get("cond")) and fed[0].size()
+        if (lacks := [part for part, _onward, _branch in actor.wiring.enters if not part.size()])
+    ]
+
+
+def still_waiting(plan: FifoPlan, within: tuple[str, ...] = ()) -> Iterator[str]:
+    """What `wfpy run` says at its end of each `if_`, at any depth, that still
+    waits, for which nothing more comes: one line each."""
+    lacking = {id(actor): (condition, lacks) for actor, condition, lacks in waits_for(plan)}
+    for actor in plan.actors:
+        if actor.kind == "workflow" and actor.sub_plan:
+            yield from still_waiting(actor.sub_plan, (*within, actor.name))
+        if actor.wiring is None or actor.kind != "control-if":
+            continue
+        inside = f" in {quoted('/'.join(within))}" if within else ""
+        name, waits = actor.name, f"The if_ {quoted(actor.name)}{inside} still waits:"
+        if id(actor) in lacking:
+            condition, lacks = lacking[id(actor)]
+            froms = listed(dict.fromkeys(_end_said(q.from_actor, q.from_port) for q in lacks))
+            yield (
+                f"{waits} no value came from {froms} for "
+                f"{_counted(condition.size(), 'condition')}. For each condition, {name} takes one "
+                f"value of every connection into its branches. Let {froms} send one each time, "
+                f"or connect another port that does."
+            )
+            continue
+        enters = {part.size(): part for part, _onward, _branch in actor.wiring.enters}
+        if most := max(enters, default=0):
+            sent = _end_said(enters[most].from_actor, enters[most].from_port)
+            yield (
+                f"{waits} no condition came for {_counted(most, 'value')} of {sent}. "
+                f"Each condition lets one value of a connection into a branch. Connect a port "
+                f"to {name}.cond that sends one condition for each value."
+            )
+            continue
+        # With one side connected, a result that did not come moves no other.
+        order = actor.wiring.order
+        if order is not None and all(actor.in_queues.get(p) for p in RESULT_OF.values()):
+            owed = order.peek(order.size())
+            if owed:
+                few = _counted(owed.count(owed[0]), "value")
+                yield (
+                    f"{waits} its {owed[0]} branch gave {few} too few. The next one that it "
+                    f"gives takes the place, so the results may not match the conditions. Have "
+                    f"each branch give one value for each condition."
+                )
+
+
+def _end_said(actor: str, port: str) -> str:
+    """A port as the workflow's body writes it: a node's, or the workflow's own."""
+    return f"{actor}.{port}" if actor else quoted(port)
+
+
+def _counted(number: int, of: str) -> str:
+    return f"{number} {of}{'' if number == 1 else 's'}"
 
 
 def _result_due(construct: RuntimeActor) -> Queue | None:

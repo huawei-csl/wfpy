@@ -293,7 +293,13 @@ def _told() -> dict[str, tuple[BaseException, bool]]:
     from wfpy._tokens import TokenNotCopied
     from wfpy._validation_runtime import FileGone, refused
     from wfpy.connectors import Refusal, SettingRefused
-    from wfpy.graph import SECOND_PRODUCER, Connection, ConnectionRefused, WorkflowGraph
+    from wfpy.graph import (
+        SECOND_PRODUCER,
+        Connection,
+        ConnectionRefused,
+        NoSuchPort,
+        WorkflowGraph,
+    )
 
     rows: dict[str, tuple[BaseException, bool]] = {
         "refused by run()": (refused(ValueError("no such input")), True),
@@ -331,11 +337,13 @@ def _told() -> dict[str, tuple[BaseException, bool]]:
             ),
             True,
         ),
+        "a name an if_ does not have": (NoSuchPort("c.from_the does not exist."), True),
         "a value that cannot be copied, on a port": (TokenNotCopied("A lock cannot go on"), True),
         "wfpy's own request to its host": (client.ModelHostError("bad-request", "?"), False),
         "a ValueError of a task": (ValueError("a task's own"), False),
         "a RuntimeError of wfpy": (RuntimeError("a bug"), False),
         "a KeyError": (KeyError("k"), False),
+        "an AttributeError": (AttributeError("no such name"), False),
     }
     for code in ERROR_CODES:
         if code != "bad-request":
@@ -358,11 +366,13 @@ _TOLD_ROWS = [
     "a file a token names, gone",
     "a node that breaks a rule",
     "a connection a rule forbids",
+    "a name an if_ does not have",
     "a value that cannot be copied, on a port",
     "wfpy's own request to its host",
     "a ValueError of a task",
     "a RuntimeError of wfpy",
     "a KeyError",
+    "an AttributeError",
     "the host's codes",
 ]
 

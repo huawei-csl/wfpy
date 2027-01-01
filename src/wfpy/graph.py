@@ -903,6 +903,7 @@ class WorkflowGraph:
         - A ``str`` — workflow-level input/output port name
         """
 
+        source, target = _branch_as_port(source), _branch_as_port(target)
         for role, endpoint in (("source", source), ("target", target)):
             if not isinstance(endpoint, (PortInstance, ControlPortInstance, str)):
                 raise TypeError(_endpoint_error(role, endpoint, caller_frame))
@@ -1309,9 +1310,15 @@ def _in_its_graph(graph: WorkflowGraph) -> None:
 
 
 class _IfScope:
-    def __init__(self, graph: WorkflowGraph, scope_id: str) -> None:
+    def __init__(self, graph: WorkflowGraph, scope_id: str, port: ControlPortInstance) -> None:
         self._graph = graph
         self._scope_id = scope_id
+        #: The branch as the end of a connection, which is refused as what it is
+        #: (`_connection_rules.no_port_refusal`).
+        self._port = port
+
+    def __repr__(self) -> str:
+        return f"<the {self._port.port_name.rstrip('_')} branch of an if_>"
 
     def __enter__(self) -> _IfScope:
         _in_its_graph(self._graph)
@@ -1320,6 +1327,31 @@ class _IfScope:
 
     def __exit__(self, *exc: Any) -> None:
         self._graph.pop_scope()
+
+
+class NoSuchPort(AttributeError):
+    """A name that an `if_` or a `loop` does not have (`c.from_the`), in words
+    that `wfpy run` prints with no traceback."""
+
+
+def _no_such_port(
+    construct: _IfContext | _LoopContext, kind: str, name: str, caller: Any | None
+) -> AttributeError:
+    """What reading `name` of `construct` raises, at the line of ``caller``."""
+    if name.startswith("_"):  # asked by Python, or by a library: `copy`, `hasattr`
+        return AttributeError(f"{type(construct).__name__!r} object has no attribute {name!r}")
+    at = _place_of(caller) or {}
+    called = _name_said(construct, caller) or construct._record.name
+    return NoSuchPort(
+        _connection_rules.no_port_refusal(
+            kind, called, name, line=at.get("line"), file=at.get("file")
+        )
+    )
+
+
+def _branch_as_port(end: Any) -> Any:
+    """`c.then` given for an end of a connection, as the port it is not."""
+    return end._port if isinstance(end, _IfScope) else end
 
 
 class _IfContext:
@@ -1332,8 +1364,14 @@ class _IfContext:
     ) -> None:
         self._graph = graph
         self._record = record
-        self.then = _IfScope(graph, then_scope)
-        self.else_ = _IfScope(graph, else_scope)
+        self.then = _IfScope(graph, then_scope, self._port("then"))
+        self.else_ = _IfScope(graph, else_scope, self._port("else_"))
+
+    def __repr__(self) -> str:
+        return "<an if_>"
+
+    def __getattr__(self, name: str) -> Any:
+        raise _no_such_port(self, "if", name, _caller_frame())
 
     @property
     def cond(self) -> ControlPortInstance:
@@ -1374,6 +1412,12 @@ class _LoopContext:
         self._graph = graph
         self._record = record
         self._body_scope = body_scope
+
+    def __repr__(self) -> str:
+        return "<a loop>"
+
+    def __getattr__(self, name: str) -> Any:
+        raise _no_such_port(self, "loop", name, _caller_frame())
 
     @property
     def iter(self) -> ControlPortInstance:
@@ -1610,6 +1654,7 @@ def _given_a_port(graph: WorkflowGraph, call: str, given: Any, caller: Any | Non
     ``connect(p.Out, c.cond)``. Refused before the construct is made: a port
     of another graph, as `connect()` refuses it, and a node given for one of
     its ports, which is no value either."""
+    given = _branch_as_port(given)
     if isinstance(given, (PortInstance, ControlPortInstance)):
         graph.refuse_foreign_port(given, caller, call)
         return True

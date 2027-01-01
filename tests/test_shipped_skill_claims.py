@@ -42,6 +42,7 @@ from wfpy import (
     workflow,
 )
 from wfpy._node_rules import NodeRuleBroken
+from wfpy._stop_runtime import the_process_is_the_run
 from wfpy.cli import _load_module
 from wfpy.graph import export_graph_json
 from wfpy.runner import _build_workflow_graph
@@ -1625,9 +1626,51 @@ class TestWiring:
 
         assert run(into(False), out_dir=tmp_path) == {"Yes": [30, 50], "No": [4]}
         assert run(into(True), out_dir=tmp_path, run_id="if")["Yes"] == [30]
-        assert {"queueId": "s.Good-->c.from_then", "count": 1, "waitsAt": "c"} in leftovers(
-            tmp_path, "if"
-        )
+        assert leftovers(tmp_path, "if") == [
+            {"queueId": "s.IsGood-->c.cond", "count": 2, "waitsFor": ["s.Bad-->c.from_else"]},
+            {"queueId": "s.Good-->c.from_then", "count": 1, "waitsAt": "c"},
+        ]
+
+    @pytest.mark.parametrize("says_so", [False, True])
+    def test_a_branch_that_gives_nothing_leaves_its_place_to_its_next_value(
+        self, tmp_path, says_so
+    ):
+        @task
+        class Under:
+            """A number under 60, and for any other `None`, or nothing at all."""
+
+            class Ports:
+                In = Port[int](direction="in")
+                Out = Port[int | None](direction="out")
+
+            @action(consumes={"In": 1}, produces={"Out": 1})
+            @guard(lambda self, x: x < 60)
+            def under(self, x: int) -> int:
+                return x
+
+            @action(consumes={"In": 1}, produces={"Out": 1} if says_so else None)
+            @guard(lambda self, x: x >= 60)
+            def over(self, x: int) -> None:
+                return None
+
+        @workflow(outputs={"Out": object})
+        def wf() -> None:
+            items, go = loop([90, 4, 50, 5]), self.over(10)
+            connect(items.item, go.In)
+            c = if_(go.Out)
+            with c.then:
+                under = Under()
+                connect(items.item, under.In)
+                connect(under.Out, c.from_then)
+            connect(items.item, c.from_else)
+            connect(c.result, "Out")
+
+        with the_process_is_the_run() as process:
+            given = run(wf, out_dir=tmp_path, run_id="one")["Out"]
+        # 50 stands beside the condition of 90.
+        assert given == ([None, 4, 50, 5] if says_so else [50, 4])
+        said = 'The if_ "c" still waits: its then branch gave 1 value too few. '
+        assert [line[: len(said)] for line in process.still_waiting] == ([] if says_so else [said])
 
     @pytest.mark.parametrize("inside", [True, False])
     def test_a_node_between_two_of_a_branch_is_made_in_it(self, tmp_path, inside):
@@ -1649,8 +1692,13 @@ class TestWiring:
                 connect(middle.Out, last.In)
             connect(last.Out, "Out")
 
-        given = run(wf, out_dir=tmp_path, run_id="one")["Out"]
+        with the_process_is_the_run() as process:
+            given = run(wf, out_dir=tmp_path, run_id="one")["Out"]
         assert (given is not None and len(given) == 1) if inside else given is None
+        waits = [e["waitsFor"] for e in leftovers(tmp_path, "one") if "waitsFor" in e]
+        assert waits == ([] if inside else [["middle.Out-->last.In"]])
+        said = 'The if_ "c" still waits: no value came from middle.Out for 1 condition. '
+        assert [line[: len(said)] for line in process.still_waiting] == ([] if inside else [said])
 
     def test_a_loop_gives_every_item_at_once_and_a_node_counts_the_work(self, tmp_path):
         fired: list[str] = []

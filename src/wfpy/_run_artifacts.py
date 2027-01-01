@@ -891,10 +891,17 @@ def leftover_queues(plan: Any, instance_path: list[str] | None = None) -> list[d
     tokens that wait for the choice, and ``waitsAt`` is then that ``if_``. The
     conditions whose result did not come are an entry of their own
     (``c.cond-->c.result``, ``waitsAt`` ``c``).
+
+    The entry of a condition that waits, since a connection into a branch of its
+    ``if_`` brought no value for it, names each such connection, as ``queueId``
+    names one (``waitsFor``, ``["f.Out-->u.In"]``).
     """
+    from wfpy import _constructs
+
     path = instance_path or []
     found: list[dict[str, Any]] = []
     unanswered = [q for q in plan.inner_queues if q.edge_id is None and q.waits_at]
+    lacking = {id(q): lacks for _if, q, lacks in _constructs.waits_for(plan)}
     for q in (*plan.all_queues, *unanswered):
         count = q.waiting()
         if count <= 0 or any(q in queues for queues in plan.wf_output_queues.values()):
@@ -906,6 +913,9 @@ def leftover_queues(plan: Any, instance_path: list[str] | None = None) -> list[d
         waits_at = q.waits_at or next((part.waits_at for part in q.before if part.size()), None)
         if waits_at:
             entry["waitsAt"] = waits_at
+        if id(q) in lacking:
+            at = f"{'/'.join(path)}:" if path else ""
+            entry["waitsFor"] = [f"{at}{part.edge_id}" for part in lacking[id(q)]]
         found.append(entry)
     for actor in plan.actors:
         if actor.kind == "workflow" and actor.sub_plan:
