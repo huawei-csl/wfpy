@@ -2151,19 +2151,11 @@ def test_every_use_of_a_queue_is_one_that_keeps_a_token_whole() -> None:
         "_tokens.hand_on",  # the token itself, from `send` or wfpy's own hand-over
         "runner.enqueue",  # `_Outlet`: a nested workflow's output, on its parent's queues
         "runner._feed_sub_plan",
-        "_constructs._choose",  # into the branch that is chosen; the other's is dropped
-        "_constructs._give_a_result",
-        "_constructs._take",  # a word of wfpy's own, the branch's name or True
-        "_constructs.fire",  # the same, taken
         "runner._step_workflow_instance",  # read from the record, its own already
         "_journal_runtime.replay_firing",  # read from the journal, its own already
     }
     reads = {
         "_action_runtime._try_fire_action",  # sealed again for the guard, and for the action
-        "_constructs._items",  # sealed again: going through it may change it
-        "_constructs.held",  # the names of the branches that were taken
-        "_constructs._result_due",  # the same
-        "_constructs.still_waiting",  # the same, for the line at the run's end
         "runner.execute_plan",  # the outputs, sealed again for the caller
         "runner._given_outputs",  # to the run's record, as JSON
         "runner._step_viewer",  # shown

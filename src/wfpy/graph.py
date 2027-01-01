@@ -345,7 +345,7 @@ class Connection:
 
     from_port: PortInstance | str  # str = workflow-level input port name
     to_port: PortInstance | str  # str = workflow-level output port name
-    scope_id: str = "scope:root"
+    scope_id: str = "scope:root"  # the editor's files' alone (`_constructs`)
     source: dict[str, Any] | None = None
     # For a `connect()` written in a helper the workflow's body calls, the
     # line of that call in the body, which a refusal names
@@ -360,7 +360,7 @@ class ActorRecord:
     instance_name: str
     instance: Any  # the @task/@tool/@agent decorated object
     meta: Any  # TaskMeta from the instance
-    scope_id: str = "scope:root"
+    scope_id: str = "scope:root"  # the editor's files' alone (`_constructs`)
     # Where the workflow's body was when the node was made: the line, and
     # from 3.11 the column (`_node_names.frame_position`); the rule of its
     # name reads the statement there (`WorkflowGraph.name_from_the_body`).

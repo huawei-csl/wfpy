@@ -97,7 +97,6 @@ class FakeQueue:
         self.items = list(items)
         self.enqueued = []
         self.id = id
-        self.before = ()
         self.overlay_ast_path = None
 
     def size(self):
