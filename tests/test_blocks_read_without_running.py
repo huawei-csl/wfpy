@@ -515,6 +515,36 @@ def test_a_rule_that_a_class_breaks_is_said_of_its_node_in_a_part(tmp_path: Path
     assert said["message"].startswith('B.go consumes "Inn", which is no port of B.')
 
 
+@pytest.mark.parametrize(
+    ("op", "source", "target", "gone", "written"),
+    [
+        ("connect", "n:block:1.then:model:p:More", "wf:S", "", '    connect(model.More, "S")'),
+        ("connect", "a.More", "n:block:1.else:model:p:In", "", "    connect(a.More, model.In)"),
+        ("deleteEdge", "n:a:p:Out", "n:block:1.then:model:p:In", "a.Out, model.In", ""),
+        ("deleteEdge", "n:block:1.else:model:p:Out", "wf:R", "model.Out, 'R'", ""),
+    ],
+)
+def test_an_edit_takes_the_id_of_a_port_in_a_part(
+    tmp_path: Path, op: str, source: str, target: str, gone: str, written: str
+) -> None:
+    body = (
+        "a = A()\nif f:\n    model = B()\n    connect(a.Out, model.In)\n"
+        "else:\n    model = C()\nconnect(model.Out, 'R')"
+    )
+    file = tmp_path / "flow.py"
+    file.write_text(_flow(body), encoding="utf-8")
+    before = file.read_text(encoding="utf-8").splitlines()
+
+    args = {"workflow": "flow", "source": source, "target": target}
+    answer = _handle_request({"file": str(file), "op": f"wfpy.{op}", "args": args})
+
+    assert answer.status == "ok", answer.message
+    after = file.read_text(encoding="utf-8").splitlines()
+    assert [line for line in after if line not in before] == ([written] if written else [])
+    left = [line.strip() for line in before if line not in after]
+    assert left == ([f"connect({gone})"] if gone else [])
+
+
 # ── The side that a run did not build ─────────────────────────────────
 
 SKETCH = HEAD.replace('"X": str, "Y": str', '"Text": str').replace(
