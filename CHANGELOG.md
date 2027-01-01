@@ -1203,6 +1203,20 @@ and Claude Code a turn as well.
     its limits.
 
 ### Changed
+- **A run's trace and its live file cost less.** Both were made anew from the
+  whole graph at every firing. For a chain of 100 nodes and 100 values, a run took
+  79 s of processor time and 927 MB of memory, and takes 31 s and 63 MB.
+  - `run.wf-queues.json` says what it said: every queue at every step. The run now
+    keeps of a step only the queues that changed, and makes the file from that as
+    it writes it, a step a line. The file is a third smaller, since a step is no
+    longer indented. Its size still grows with the number of queues times the
+    number of steps.
+  - `run.wf-viewer.live.json` is written by a thread of its own, where something
+    changed, four times a second at most, and once more as the run ends. No node
+    waits for it, which on a slow disk was most of a run's time. A firing that
+    begins and ends between two writes is not in its `active`, as a reader that
+    looked every 400 ms seldom saw it before. The values it sent are on their
+    edges at the next write.
 - **`if_` and `loop` are nodes as any other, and what one lets through is one
   rule.** Before, each ran the nodes in it until nothing fired, so a branch took
   whatever had come by then: of the numbers 30 and 4 sent to an `if_` by one list,
