@@ -14,7 +14,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 .venv/bin/python -m pip install -e ".[dev,agent]"    # + agent/MCP features
 
 # Tests
-.venv/bin/python -m pytest -q                        # tests/ and engines/diffusers/tests/
+.venv/bin/python -m pytest -q -m "not slow"          # the quick set, what a pull request runs
+.venv/bin/python -m pytest -q                        # all: tests/ and engines/diffusers/tests/
 .venv/bin/python -m pytest tests/test_runner.py -k nested_function_workflow_composition -q
 .venv/bin/python -m pytest tests/test_cli.py -q
 .venv/bin/python -m pytest tests/test_rewrite.py -q
@@ -335,11 +336,22 @@ model of its own.
   the stop and download tests leaves about 130,000 files there, in a
   temporary folder every session on the machine shares. A test or fixture
   never reads a `tmp_path` folder after its test has passed.
+- `tests/slow_tests.py` names the slow test files (`SLOW`) and the files that ask
+  for them (`TESTED`); the top `conftest.py` marks their tests `slow`. A pull
+  request runs the quick set (`-m "not slow"`) on 3.10, on 3.13 and once with the
+  `agent` extra, and the slow set, on 3.13, where it changes a file of either
+  list; each set is shared out between jobs (`--part N/ALL`), so a test may not
+  rely on the one before it in its file. Every test runs on every Python on main
+  and before a release (`release.yml` calls `ci.yml`): a slow test that a file
+  outside `TESTED` broke is red there, after the merge, so look at main's run, and
+  add that file to `TESTED`. A new test file of a run, a model host or a download
+  that takes over a minute goes in `SLOW`, and what it tests in `TESTED`: each
+  quick job ends with the files that took longest, and fails past its bound.
 - `test_acp_simple.py` is skipped unless the optional `agent` extra is installed.
   With the extra, it drives a real OpenCode agent (three tests, real model
-  turns); pass `--ignore tests/test_acp_simple.py` to leave it out. CI runs the
-  suite with `.[dev]` on every Python (the `agent` tests skip) and once with
-  `.[dev,agent]` without that file (`test-agent`, on 3.10). The test files
+  turns); pass `--ignore tests/test_acp_simple.py` to leave it out. On main CI
+  runs the suite with `.[dev]` on every Python (the `agent` tests skip) and once
+  with `.[dev,agent]` without that file (`test-agent`, on 3.10). The test files
   that need the extra run on 3.12 and 3.13 too (`test-agent-newer`, a list in
   `ci.yml`): a new test file that needs httpx or acp goes in that list.
 - `tests/test_dependency_docs.py` holds the README's Dependencies table to the
