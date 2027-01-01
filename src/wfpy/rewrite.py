@@ -10257,7 +10257,8 @@ class RewriteEngine:
         said = self._said(did)
         when = "now" if said == did else "then"  # asked, and not made
         for ends, one in broken.items():
-            if already is not None and ends not in already:
+            was = None if already is None else already.get(ends)
+            if already is not None and (was is None or was.code != one.code):
                 self.warnings.append({
                     "code": one.code,
                     "message": f"{said}, but {when} {one.message}",
@@ -10400,15 +10401,27 @@ class RewriteEngine:
             cached = self._ports_index_cache = (self.module, index)
         return cached[1]
 
-    def _may_be_given(self, name: str) -> bool:
-        """Whether a line of this file may give an object an attribute `name`."""
+    def _may_be_given(self, name: str, of: str) -> bool:
+        """Whether a line of this file may give an object an attribute `name`, or
+        code that is not in it may give `of` one: what `of` is handed to."""
         tree = self._drawn_index().tree(Path(self.file_path).resolve())
-        return tree is None or any(
+        if tree is None:
+            return True
+        here = {part.name for part in tree.body if isinstance(part, ast.FunctionDef)}
+        return any(
             isinstance(part, ast.Name) and part.id in ("setattr", "vars")
             or isinstance(part, ast.Attribute)
             and (
                 part.attr in ("__dict__", "__setattr__")
                 or part.attr == name and isinstance(part.ctx, ast.Store)
+            )
+            or isinstance(part, ast.Call)
+            and not (isinstance(part.func, ast.Name) and part.func.id in {"connect", *here})
+            and any(
+                isinstance(given, ast.Name) and given.id == of
+                for arg in (*part.args, *(keyword.value for keyword in part.keywords))
+                for given in ast.walk(arg)
+                if not isinstance(arg, ast.Attribute)  # `c.cond`: a port of it
             )
             for part in ast.walk(tree)
         )
@@ -10461,7 +10474,7 @@ class RewriteEngine:
             kind, ports = found
             if kind in ("if", "loop"):
                 control = end_of_control(f"{of}.{port}", of, port, kind, scopes, branches)
-                if control.no_port and port not in BRANCHES and self._may_be_given(port):
+                if control.no_port and port not in BRANCHES and self._may_be_given(port, of):
                     return End(f"{of}.{port}", of, scopes=scopes)
                 return control
             return end_of_node(of, port, giving, ports, scopes)

@@ -1247,7 +1247,9 @@ and Claude Code a turn as well.
     waits for the choice of an `if_` says which (`waitsAt`), a condition that waits
     names the connections that brought no value for it (`waitsFor`), and
     `c.cond-->c.result` counts the conditions whose result did not come. `wfpy run`
-    says each `if_` that still waits in a line below the outputs, with what to do.
+    says each `if_` that still waits in a line below the outputs, with what to do,
+    and a branch that gave too many values; it says nothing of the last value of a
+    feedback, which stays on its queue after a run that did all its work.
   - A branch given for a port, `connect(x.Out, c.then)`, and a name that an `if_` or a
     `loop` does not have, `c.from_the`, are said with their line and what to write
     (code `port_not_found`). The first named an object of wfpy's by its address, and

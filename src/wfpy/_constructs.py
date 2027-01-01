@@ -307,9 +307,31 @@ def waits_for(plan: FifoPlan) -> list[tuple[RuntimeActor, Queue, list[Queue]]]:
     ]
 
 
+def _came_round(plan: FifoPlan, construct: RuntimeActor, queue: Queue) -> bool:
+    """Whether what waits on *queue* was sent for what *construct* did before: the
+    last token of a feedback, which a run that did all its work leaves there."""
+    if not _wiring(construct).taken.size():
+        return False  # it chose nothing yet
+    goes_to: dict[str, list[str]] = {}
+    for one in plan.all_queues:
+        goes_to.setdefault(one.from_actor, []).append(one.to_actor)
+    for actor in plan.actors:
+        if actor.block is not None:
+            goes_to.setdefault(actor.block[0].name, []).append(actor.name)
+    found, left = {construct.name}, [construct.name]
+    while left:
+        for name in goes_to.get(left.pop(), ()):
+            if name and name not in found:  # "": an output of the workflow
+                found.add(name)
+                left.append(name)
+    return queue.from_actor in found
+
+
 def still_waiting(plan: FifoPlan, within: tuple[str, ...] = ()) -> Iterator[str]:
     """What `wfpy run` says at its end of each `if_`, at any depth, that still
-    waits, for which nothing more comes: one line each."""
+    waits, for which nothing more comes: one line each. Nothing of what came
+    round to it by a feedback (`_came_round`), whose last token waits at every
+    end."""
     lacking = {id(actor): (condition, lacks) for actor, condition, lacks in waits_for(plan)}
     for actor in plan.actors:
         if actor.kind == "workflow" and actor.sub_plan:
@@ -320,6 +342,8 @@ def still_waiting(plan: FifoPlan, within: tuple[str, ...] = ()) -> Iterator[str]
         name, waits = actor.name, f"The if_ {quoted(actor.name)}{inside} still waits:"
         if id(actor) in lacking:
             condition, lacks = lacking[id(actor)]
+            if _came_round(plan, actor, condition):
+                continue
             froms = listed(dict.fromkeys(_end_said(q.from_actor, q.from_port) for q in lacks))
             yield (
                 f"{waits} no value came from {froms} for "
@@ -328,7 +352,11 @@ def still_waiting(plan: FifoPlan, within: tuple[str, ...] = ()) -> Iterator[str]
                 f"or connect another port that does."
             )
             continue
-        enters = {part.size(): part for part, _onward, _branch in actor.wiring.enters}
+        enters = {
+            part.size(): part
+            for part, _onward, _branch in actor.wiring.enters
+            if part.size() and not _came_round(plan, actor, part)
+        }
         if most := max(enters, default=0):
             sent = _end_said(enters[most].from_actor, enters[most].from_port)
             yield (
@@ -348,6 +376,16 @@ def still_waiting(plan: FifoPlan, within: tuple[str, ...] = ()) -> Iterator[str]
                     f"gives takes the place, so the results may not match the conditions. Have "
                     f"each branch give one value for each condition."
                 )
+                continue
+        for branch, port in RESULT_OF.items():
+            over = sum(fed.size() for fed in actor.in_queues.get(port, ()))
+            if over and not (order is not None and order.size()):
+                yield (
+                    f"{waits} its {branch} branch gave {_counted(over, 'value')} too many, "
+                    f"so the results may not match the conditions. "
+                    f"Have each branch give one value for each condition."
+                )
+                break
 
 
 def _end_said(actor: str, port: str) -> str:

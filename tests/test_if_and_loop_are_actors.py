@@ -714,6 +714,53 @@ connect(c.result, "Result")
         {"queueId": "c.cond-->c.result", "count": 1, "waitsAt": "c"},
         None,
     ),
+    "a-branch-that-gives-two-for-a-condition": (
+        NUMBERS
+        + """
+with c.then:
+    i = loop([1, 2])
+    connect(i.item, c.from_then)
+connect(n.item, c.from_else)
+connect(c.result, "Result")
+""",
+        {"Result": [1, 4, 2, 6]},
+        {"queueId": "i.item-->c.from_then", "count": 2},
+        'The if_ "c" still waits: its then branch gave 2 values too many, so the results '
+        "may not match the conditions. Have each branch give one value for each condition.",
+    ),
+    "the-last-value-of-a-feedback": (
+        """
+n = loop([30, 40])
+c = if_(n.item)
+first = First()
+with c.then:
+    t = Keep()
+    connect(first.Out, t.In)
+connect(t.Out, c.from_then)
+connect(c.result, first.In)
+connect(c.result, "Result")
+""",
+        {"Result": [1, 1]},
+        {"queueId": "first.Out-->t.In", "count": 1, "waitsAt": "c"},
+        None,
+    ),
+    "the-last-condition-of-a-feedback": (
+        """
+n = loop([30, 40])
+c = if_()
+first = First()
+with c.then:
+    t = Keep()
+    connect(n.item, t.In)
+connect(t.Out, c.from_then)
+connect(c.result, first.In)
+connect(first.Out, c.cond)
+connect(c.result, "Result")
+""",
+        {"Result": [30, 40]},
+        {"queueId": "first.Out-->c.cond", "count": 1, "waitsFor": ["n.item-->t.In"]},
+        None,
+    ),
 }
 
 
@@ -784,10 +831,14 @@ def test_many_that_wait_are_said_by_their_number(
     for c in (f"c{n}" for n in range(number)):
         lines += [f"{c} = if_(n.item)", f"with {c}.then:", f"    t{c} = Say(word='t')"]
         lines += [f"    connect(f.Out, t{c}.In)"]
-    done = _wfpy_run(_file(tmp_path, "\n".join(lines)), "--out-dir", "cli")
+    file = _file(tmp_path, "\n".join(lines))
+    done = _wfpy_run(file, "--out-dir", "cli")
     said = [line for line in done.stderr.splitlines() if "still wait" in line]
     assert [line[:12] for line in said[:5]] == [f'The if_ "c{n}"' for n in range(5)]
     assert said[5:] == rest
+    if rest:  # no trace is written: nothing is said of a file that is not there
+        done = _wfpy_run(file, "--out-dir", "bare", "--no-queue-trace")
+        assert "still wait" in done.stderr and "run.wf-queues.json" not in done.stderr
 
 
 def test_a_run_that_failed_says_what_its_condition_lacks(tmp_path: Path) -> None:
@@ -1152,6 +1203,16 @@ assert str(c.else_) == "<the else branch of an if_>"
 import copy
 copy.copy(c)
 assert not hasattr(type(c).__new__(type(c)), "_record")  # as `copy` makes one, empty
+for x in (c, n):
+    for name in ("_nothing", "__len__"):  # asked by Python or a library: no port mistyped
+        try:
+            getattr(x, name)
+        except AttributeError as exc:
+            assert (type(exc), str(exc).split("object ")[-1]) == (
+                AttributeError, f"has no attribute {name!r}"
+            )
+        else:
+            raise AssertionError(name)
 c.mine = t.Out
 connect(c.mine, "Result")
 """
@@ -1159,6 +1220,16 @@ connect(c.mine, "Result")
     file = _file(tmp_path, body)
     assert _ran(file, tmp_path) == {"Result": ["t30", "t4"]}
     assert not _sidecar(file).get("errors")
+
+
+def test_a_name_that_another_file_gives_a_construct_is_no_error(tmp_path: Path) -> None:
+    """A drawing says no error that a run does not raise."""
+    (tmp_path / "marks.py").write_text("def mark(c, port):\n    c.mine = port\n")
+    body = "from marks import mark\n" + TWO + 'mark(c, t.Out)\nconnect(c.mine, "Result")'
+    file = _file(tmp_path, body)
+    assert not _sidecar(file).get("errors")
+    done = _wfpy_run(file, "--out-dir", "out")
+    assert done.returncode == 0, done.stderr
 
 
 # ── What an edit leaves ──────────────────────────────────────────────────
@@ -1411,6 +1482,32 @@ def test_an_edit_says_nothing_of_a_body_that_runs(tmp_path: Path, row: str) -> N
     )
     assert (reply.status, (reply.diagnostic or {}).get("warnings")) == ("ok", None), reply
     assert _ran(file, tmp_path) == gives
+
+
+def test_an_edit_says_of_a_connection_that_waited_that_it_is_now_refused(tmp_path: Path) -> None:
+    """One for which `c` waited for itself, and the edit puts its node in a branch
+    of another `if_`: the run gave nothing, and is now refused."""
+    body = (
+        NUMBERS
+        + """
+with c.then:
+    t = Say(word="t")
+    connect(n.item, t.In)
+    u = Say(word="u")
+f = Say(word="f")
+connect(t.Out, f.In)
+connect(f.Out, u.In)"""
+    )
+    file = _file(tmp_path, body)
+    args = {"workflow": "flow", "node_names": ["f"], "condition_expr": "True"}
+    reply = _handle_request({"file": str(file), "op": "wfpy.wrapInIf", "args": args})
+    warned = [w["message"] for w in (reply.diagnostic or {}).get("warnings") or []]
+    refused = [e["message"] for e in _sidecar(file)["errors"]]
+    assert [words.split(":")[0] for words in refused] == [
+        "t.Out cannot go into f.In",
+        "f.Out cannot go into u.In",
+    ]
+    assert warned == [f"Wrapped, but now {words}" for words in refused]
 
 
 def test_an_edit_says_nothing_of_what_was_broken_before_it(tmp_path: Path) -> None:
