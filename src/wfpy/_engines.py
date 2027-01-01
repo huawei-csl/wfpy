@@ -24,7 +24,6 @@ import json
 import math
 import os
 import re
-import shlex
 import shutil
 import sys
 from importlib.machinery import BuiltinImporter, FrozenImporter, PathFinder
@@ -170,7 +169,7 @@ class NotInstalled(EngineRefused):
             package = DEFAULT_EXTRA
             if not _has_pytorch():
                 first = "First, PyTorch, the build for your card: https://pytorch.org"
-        command = shlex.join([sys.executable, "-m", "pip", "install", package])
+        command = _pip(package)
         if first:
             super().__init__(need, f"{first}\nThen, to install the engine:\n{command}")
         else:
@@ -194,6 +193,19 @@ def not_installed(*models: str, host: str = "default", python: str = "") -> NotI
     an engine. ``python`` is that of the ``host`` of the ``models``: where it
     is wfpy's own, the line brings the libraries too."""
     return NotInstalled(models, (host,) if _is_this_python(python or sys.executable) else ())
+
+
+def _pip(*asked: str) -> str:
+    """The line that installs for the Python wfpy runs on."""
+    from wfpy import _model_host
+
+    return _model_host._pip(list(asked))
+
+
+def _install_again() -> str:
+    """The line for a `DEFAULT_PACKAGE` that lost files: pip leaves alone a
+    package that is installed, as its metadata say."""
+    return _pip("--force-reinstall", "--no-deps", DEFAULT_PACKAGE)
 
 
 def _has_pytorch() -> bool:
@@ -1151,7 +1163,10 @@ def _beside_wfpy(folder: str) -> str:
     shown that folder at another path (a container) finds it beside its own
     wfpy. Any other is said whole."""
     around = os.path.dirname(os.path.realpath(OWN_FOLDER.parent))
-    inside = os.path.relpath(folder, around)
+    try:
+        inside = os.path.relpath(folder, around)
+    except ValueError:  # on another drive than wfpy, which only Windows has
+        return folder
     return folder if inside.split(os.sep, 1)[0] in (os.pardir, os.curdir) else inside
 
 
@@ -1234,11 +1249,13 @@ def _its_package(name: str, shipped: list[_Shipped]) -> tuple[_Shipped, str]:
         )
     package = shipped[0]
     if package.folder is None:
-        raise EngineRefused(
+        reason = (
             f"The package {_packages_said(shipped)} names an engine '{name}' and has no folder "
-            "for it.",
-            "Install the package again, or tell its author.",
+            "for it."
         )
+        if _same_package(package.named, DEFAULT_PACKAGE):
+            raise EngineRefused(reason, "To install it again:", command=_install_again())
+        raise EngineRefused(reason, "Install the package again, or tell its author.")
     return package, package.folder
 
 
@@ -1386,11 +1403,12 @@ def driver() -> Engine:
     try:
         return _installed(DEFAULT, package)
     except EngineRefused as exc:
-        # Where there is a command, it installs the file again.
-        its = exc.detail and not exc.command
-        again = f"\nThe file is a part of {DEFAULT_PACKAGE}: install it again." if its else ""
-        fix = f"{exc.fix}{again}"
-        raise EngineRefused(exc.reason, fix, command=exc.command, detail=exc.detail) from None
+        if exc.command:
+            raise
+        # What is wrong is in a file of the package.
+        fix = f"{exc.fix}\nTo install {DEFAULT_PACKAGE} again:".lstrip()
+        again = _install_again()
+        raise EngineRefused(exc.reason, fix, command=again, detail=exc.detail) from None
 
 
 def _is_a_sampler(name: Any) -> bool:

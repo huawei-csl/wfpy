@@ -13,7 +13,7 @@ second Mac kit's probes check on the machine.
 
 A model host's interpreter runs it from a ``.pth`` file when
 ``WFPY_EMULATE_MACOS=1`` is in its environment (``macos_stub_python`` of
-``tests/test_generation_diffusers.py``); a wfpy process by importing it
+``engines/diffusers/tests/test_generation_diffusers.py``); a wfpy process by importing it
 first.
 """
 

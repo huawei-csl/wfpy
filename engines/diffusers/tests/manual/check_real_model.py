@@ -5,7 +5,7 @@ file of this name, and CI has no GPU, no model and no network.
 
 What it does, and prints, with every local path replaced by a name:
 
-1. compares the stand-ins of ``tests/model_host_stubs`` with the real
+1. compares the stand-ins of ``engines/diffusers/tests/model_host_stubs`` with the real
    libraries of the host's interpreter: every name they define exists there,
    every parameter of theirs is one the real function takes, and the image
    pipelines take the same arguments the engine looks for (``height``,
@@ -77,7 +77,7 @@ and 9b, which run the card out of memory, do not.
 
 Run it::
 
-    python tests/manual/check_real_model.py --python <interpreter of the host> \\
+    python engines/diffusers/tests/manual/check_real_model.py --python <interpreter of the host> \\
         --device cuda --gpu-index <the GPU as nvidia-smi numbers it> \\
         --work <an empty folder> [--pull-cache <a folder>] [--memory-cases] \\
         [--over-budget] [--video] [--shared-card] \\
@@ -120,9 +120,10 @@ from typing import Any, Iterator
 
 HERE = Path(__file__).resolve().parent
 STUBS = HERE.parent / "model_host_stubs"
-HOST_FILE = HERE.parents[1] / "src" / "wfpy" / "_model_host.py"
+ROOT = HERE.parents[3]
+HOST_FILE = ROOT / "src" / "wfpy" / "_model_host.py"
 #: The package of the engine, in this same tree.
-ENGINE_FOLDER = HERE.parents[1] / "engines" / "diffusers" / "src" / "wfpy_diffusers"
+ENGINE_FOLDER = HERE.parents[1] / "src" / "wfpy_diffusers"
 MODEL = "segmind/Segmind-Vega"
 REVISION = "7714c4363e5856ff974a4f4b068e8691f26d0b40"
 PROMPT = "a lighthouse on a rocky coast at dusk, watercolor"
@@ -1443,7 +1444,7 @@ def _download_progress_holds() -> list[str]:
         if name not in info_fields:
             differences.append(f"huggingface_hub.DryRunFileInfo has no {name}")
     driver = _driver_module()
-    scratch = HERE.parents[1] / ".tmp"
+    scratch = ROOT / ".tmp"
     scratch.mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(dir=scratch) as cache:
         commit = "a" * 40
@@ -2853,7 +2854,7 @@ def main() -> int:
     args = parser.parse_args()
     work = args.work.resolve()
     work.mkdir(parents=True, exist_ok=True)
-    sys.path.insert(0, str(HERE.parent))
+    sys.path[:0] = [str(HERE.parent), str(ROOT / "tests")]
     import engine_package
 
     engine_package.put_on_the_path(work / "site")

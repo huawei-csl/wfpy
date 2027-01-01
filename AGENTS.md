@@ -8,7 +8,7 @@
 ## Fast Checks
 
 ```bash
-.venv/bin/python -m pytest tests/ -q
+.venv/bin/python -m pytest -q   # tests/ and engines/diffusers/tests/
 .venv/bin/python -m pytest tests/test_runner.py -k nested_function_workflow_composition -q
 .venv/bin/python -m pytest tests/test_cli.py -q
 .venv/bin/python -m pytest tests/test_rewrite.py -q
@@ -25,7 +25,7 @@
 - `src/wfpy/runner.py`: `_build_workflow_graph()`, FIFO scheduler, run artifacts, agent transport plumbing.
 - `src/wfpy/cli.py`: module loading and `sys.path` bootstrapping.
 - `src/wfpy/rewrite.py` and `src/wfpy/sidecar.py`: sidecar rewrite ops and nested workflow export.
-- `tests/conftest.py`: env cleanup fixtures and `mock_invoke_agent`.
+- `conftest.py`: env cleanup fixtures and `mock_invoke_agent`.
 
 ## Gotchas
 
@@ -35,7 +35,7 @@
 - `Port[...]()` defaults to `direction="inout"`. Names `out|output|result|report|summary` are treated as outputs; everything else defaults to input. The same heuristic drives auto-inferred actions and class-based workflow I/O.
 - Annotated fields with no default are workflow parameters. Annotated fields with defaults, or names starting with `_`, are persistent task state.
 - `@agent` accepts both snake_case and GUI/editor camelCase kwargs (`claudeAgent`, `usePrompt`, `lspServers`, `fireableWithoutInput`, etc.); camelCase wins when both are present.
-- `_invoke_agent()` must keep returning `(response_text, firing_messages, error, debug_meta)`; `tests/conftest.py::mock_invoke_agent` and runner tests patch that exact 4-tuple.
+- `_invoke_agent()` must keep returning `(response_text, firing_messages, error, debug_meta)`; `conftest.py::mock_invoke_agent` and runner tests patch that exact 4-tuple.
 - `cli._load_module()` prepends the workflow module dir, its package parents, and the nearest project root to `sys.path`. Prefer fixing that logic over adding per-example `sys.path` hacks.
 - `wfpy plan --format graph --best-effort` falls back to the AST partial-graph builder in `src/wfpy/partial.py`; plain `plan` format does not.
 - `RewriteEngine.export_workflow_graph()` resolves nested child workflows recursively, including `from ... import ...` imports, with recursion guards.

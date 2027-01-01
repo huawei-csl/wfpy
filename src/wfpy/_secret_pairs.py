@@ -202,7 +202,7 @@ def question(
 ) -> Secret:
     """The token a command's ``--token-env`` names, for a question to the hub:
     the command line is the person's word, on the variable and on the host. An
-    ``engine`` it names, which is not wfpy's own, sends the token where its code
+    ``engine`` it names, which is not the hub's, sends the token where its code
     says: the name is the person's word, and the code of a project's is not."""
     from wfpy import connectors
 

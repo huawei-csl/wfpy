@@ -89,7 +89,7 @@ and Claude Code a turn as well.
   and in `wfpy models needed --sizes`, its look may ask its own hub, so what the
   model cannot do is said before the download. `job.scratch()` gives any
   function a folder to work in that is gone afterwards.
-- **wfpy's own diffusers engine is asked as every other engine is.** Its look,
+- **The diffusers engine is asked as every other engine is.** Its look,
   its download, its load, `wfpy models search` and `inspect` go through the same
   functions as another engine's (`look`, `fetch`, `discard`, `start`,
   `weights_mb`, `load`, `generate`, `release`, `search`, `inspect`), in the
@@ -124,8 +124,8 @@ and Claude Code a turn as well.
   from the last download. `start` is called before the model is looked for, so that a
   library that does not import is said before a download. A library or a Python that a
   host lacks is one sentence for every engine, with the command that installs
-  it and what only some models need (`for` in a `[[packages]]` block). And wfpy's
-  own diffusers engine is now a folder like any other: `engine.toml` and
+  it and what only some models need (`for` in a `[[packages]]` block). And the
+  diffusers engine is now a folder like any other: `engine.toml` and
   `engine.py`, which asks nothing of wfpy that the guide does not name.
 - **`wfpy models search` and `inspect` say the models of any engine**, with
   `--engine NAME`. For an engine that lists its models' files they answer from its
@@ -1176,8 +1176,9 @@ and Claude Code a turn as well.
     clean, with nothing held back, one file of six, the same. That is one
     machine and stack (GV100, CUDA 12.6, PyTorch 2.14.1, diffusers 0.43);
     `mps`, the CPU, other pipelines, offload, video and other drivers were
-    not measured. `tests/manual/check_real_model.py --only seed` makes one
-    seed three times in three hosts and three times in one host, and
+    not measured. `engines/diffusers/tests/manual/check_real_model.py
+    --only seed` makes one seed three times in three hosts and three times in
+    one host, and
     compares the files. Nothing in wfpy changes for it; the setting asked
     for (PyTorch's deterministic algorithms) did not make the files equal
     on that card.

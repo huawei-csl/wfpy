@@ -2906,7 +2906,8 @@ def stub_python(tmp_path_factory):
 class TestGenerationModels:
     """Each sentence of `wfpy-generation-models` that says what wfpy does,
     on the stand-in hub and the stand-in libraries' host
-    (`tests/model_host_stubs`), as `tests/test_hub_models.py` runs them."""
+    (`engines/diffusers/tests/model_host_stubs`), as `test_hub_models.py` beside
+    them runs them."""
 
     @pytest.fixture(autouse=True)
     def _a_machine_of_its_own(self, tmp_path, monkeypatch):
@@ -2926,6 +2927,28 @@ class TestGenerationModels:
         for host in left:
             host.kill()
         assert not left, "a model host outlived its test"
+
+    def test_search_and_inspect_say_what_to_install_where_the_engine_is_not(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        """They end with `Error: the engine 'diffusers' is not installed.`, and
+        the lines after it say what to install, in order."""
+        from test_hub_models import _hub
+        from wfpy import _engines
+
+        monkeypatch.setattr(_engines, "installed_paths", lambda: [])
+        monkeypatch.setattr(_engines, "_has_pytorch", lambda: False)
+        monkeypatch.setattr(_engines, "LIBRARIES_FROM", (3, 10))
+        _engines.driver.cache_clear()
+        for asked in (["search", "vega"], ["inspect", "org/vega"]):
+            status, out, err = _hub(
+                monkeypatch, capsys, *asked, "--workspace", str(tmp_path), "--json"
+            )
+            assert (status, out) == (1, "")
+            error, first, then, command = err.splitlines()
+            assert error == "Error: the engine 'diffusers' is not installed."
+            assert "First, PyTorch" in first and "Then, to install the engine:" in then
+            assert command.strip().startswith(sys.executable) and "-m pip install" in command
 
     def test_search_drops_code_of_its_own_and_lists_text_to_image_models_for_a_form(
         self, tmp_path, stub_python, monkeypatch, capsys

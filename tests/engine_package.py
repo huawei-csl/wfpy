@@ -12,6 +12,8 @@ ROOT = Path(__file__).resolve().parent.parent
 PROJECT = ROOT / "engines" / "diffusers"
 #: The engine: its two files.
 FOLDER = PROJECT / "src" / "wfpy_diffusers"
+#: The stand-ins of its libraries, for a host's path.
+STUBS = PROJECT / "tests" / "model_host_stubs"
 _SAID = dict(
     re.findall(
         r'^(name|version|diffusers) = "([^"]+)"$',

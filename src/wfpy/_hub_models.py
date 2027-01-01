@@ -16,8 +16,9 @@ the hub's own login by themselves). The table then names the hub's own
 variable as ``token_env``; any other goes in the person's own file
 (``tokenTable``), since no project's file may name it.
 
-This is of wfpy's own engine ``diffusers``. The models of another, named with
-``--engine``, are `_engine_search`'s, which asks and says by the same functions.
+This is of the engine ``diffusers``, the hub's. The models of another, named
+with ``--engine``, are `_engine_search`'s, which asks and says by the same
+functions.
 """
 
 from __future__ import annotations

@@ -132,7 +132,9 @@ module = "wfpy.acp_client"
 ignore_errors = true
 
 [tool.pytest.ini_options]
-testpaths = ["tests"]
+testpaths = ["tests", "engines/diffusers/tests"]
+# Each asks helpers of the other: the tests of a download run on that engine.
+pythonpath = ["tests", "engines/diffusers/tests"]
 # About a hundred ports of the suite are declared without a direction, which
 # is deprecated and still has to work until it is refused. Their warnings are
 # left out of every run's summary; tests/test_port_without_direction.py holds
@@ -140,7 +142,7 @@ testpaths = ["tests"]
 filterwarnings = [
     "ignore:.*a port declared without direction:FutureWarning",
 ]
-# A run of tests/test_generation_diffusers.py leaves about 130,000 small
+# A run of engines/diffusers/tests/test_generation_diffusers.py leaves about 130,000 small
 # files in its tmp_path folders (a stop or a download test makes tens of
 # thousands a case), and pytest's default keeps the last three runs. The
 # system's temporary folder is shared by every session on the machine, and
@@ -153,7 +155,7 @@ tmp_path_retention_count = 1
 [tool.ruff]
 target-version = "py310"
 line-length = 100
-src = ["src", "engines/diffusers/src", "tests"]
+src = ["src", "engines/diffusers/src", "tests", "engines/diffusers/tests"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I"]

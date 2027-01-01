@@ -37,6 +37,10 @@ pip install "wfpy @ https://github.com/huawei-csl/wfpy/releases/download/v1.4.1/
 pip install "git+https://github.com/huawei-csl/wfpy@v1.4.1"
 ```
 
+These bring wfpy alone. A diffusers model needs its engine too, whose wheel is in
+the same release: `wfpy_diffusers-<version>-py3-none-any.whl`. Install it in the same
+way. wfpy then says which libraries the model lacks.
+
 For local development, clone and install editable: `pip install -e ".[dev]"`.
 The engine of the diffusers models is a package of its own in there; with it:
 `pip install -e ".[dev,local]" -e engines/diffusers`.
@@ -291,7 +295,7 @@ is PyTorch's, the pipeline's and the card's, not wfpy's. On one machine
 (Quadro GV100, CUDA 12.6, PyTorch 2.14.1, diffusers 0.43) SDXL and Vega with
 VegaRT gave the same file for one seed in three hosts and in every call of
 one, where the card's memory kept what was written to it; a card with ECC off
-and a fault did not (`tests/manual/check_real_model.py --only seed` shows
+and a fault did not (`engines/diffusers/tests/manual/check_real_model.py --only seed` shows
 the symptom). The journal keeps each firing's file.
 
 On a Mac (MPS) each model's process says what the Metal driver holds for it,

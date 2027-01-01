@@ -1,4 +1,4 @@
-"""Shared pytest fixtures for wfpy tests.
+"""Shared pytest fixtures for wfpy's tests and those of its diffusers engine.
 
 Factory fixtures that reduce boilerplate when constructing runtime objects
 like RuntimeActor, FifoPlan, TaskMeta, AgentSpec, and PortDescriptor.

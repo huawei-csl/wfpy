@@ -16,8 +16,9 @@ from pathlib import Path
 
 import pytest
 
+import engine_package
+
 TESTS = Path(__file__).resolve().parent
-STUBS = TESTS / "model_host_stubs"
 
 #: Tests that write where wfpy and a host's hub do: before any test, in a test,
 #: in a process a test starts, with a variable taken away or set to nothing,
@@ -113,9 +114,9 @@ def test_a_session_of_the_tests_leaves_the_persons_home_as_it_was(
     sets = {name: str(home / folder) for name, folder in PERSONS[person].items()}
     theirs = {"HOME": str(home), **sets}
     env = {name: value for name, value in os.environ.items() if name not in _NAMES}
-    env.update(theirs, STUBS=str(STUBS), THEIR_NAMES=" ".join(_NAMES))
+    env.update(theirs, STUBS=str(engine_package.STUBS), THEIR_NAMES=" ".join(_NAMES))
     env.update({f"THEIR_{name}": value for name, value in theirs.items()})
-    env["PYTHONPATH"] = os.pathsep.join([str(TESTS.parent / "src"), str(TESTS)])
+    env["PYTHONPATH"] = os.pathsep.join([str(TESTS.parent / "src"), str(TESTS.parent), str(TESTS)])
     # What the person has there stays, to the byte.
     settings = Path(sets.get("XDG_CONFIG_HOME", home / ".config"))
     for file in (settings / "wfpy/connectors.toml", *(Path(x) / "theirs" for x in sets.values())):
@@ -146,8 +147,9 @@ def test_the_stand_in_hub_refuses_the_cache_of_whoever_runs_it(tmp_path: Path) -
     def imported(**env: str) -> subprocess.CompletedProcess[str]:
         code = "from huggingface_hub import constants; print(constants.HF_HUB_CACHE)"
         return subprocess.run(
-            [sys.executable, "-c", code], cwd=STUBS, env=env, capture_output=True, text=True
-        )
+            [sys.executable, "-c", code],
+            cwd=engine_package.STUBS, env=env, capture_output=True, text=True,
+        )  # fmt: skip
 
     refused = imported()
     assert refused.returncode == 1 and "the cache of whoever runs it, " in refused.stderr

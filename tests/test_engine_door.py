@@ -14,6 +14,7 @@ import importlib.metadata
 import importlib.util
 import inspect
 import json
+import ntpath
 import os
 import py_compile
 import re
@@ -53,7 +54,7 @@ from wfpy.runner import _build_workflow_graph, build_plan
 DOCUMENT = Path(__file__).resolve().parents[1] / "docs" / "proposals" / "engines.md"
 
 #: The tests' stand-in of PyTorch, which no test here takes for a library.
-STUBS = str(Path(__file__).resolve().parent / "model_host_stubs")
+STUBS = str(engine_package.STUBS)
 
 DATA = """contract = 1
 version = "1"
@@ -585,6 +586,17 @@ def test_an_engine_beside_wfpy_is_said_from_there(tmp_path: Path) -> None:
     assert _engines.fake().host_said("")["folder"] == os.path.join("wfpy", "engines", "fake")
 
 
+def test_an_engine_on_another_drive_than_wfpys_is_said_whole(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """On Windows no path leads from one drive to another, and Python raises."""
+    folder, site = r"D:\engines\tones", r"C:\env\Lib\site-packages"
+    with pytest.raises(ValueError, match="on mount"):
+        ntpath.relpath(folder, site)
+    monkeypatch.setattr(os.path, "relpath", lambda path, start: ntpath.relpath(path, site))
+    assert _engines._beside_wfpy(folder) == folder
+
+
 def test_an_engine_nobody_has_refuses_the_model_and_not_the_file(tmp_path: Path) -> None:
     """The other models of the file are read, and the one that names it says
     where to put the folder."""
@@ -729,8 +741,10 @@ def test_what_a_project_has_beside_its_workflow_is_no_installed_package(
     if ours != "installed":
         assert ours or found == {}
         says = "is not installed|has no engine" if not ours else "and has no folder for it"
-        with pytest.raises(_engines.EngineRefused, match=says):
+        with pytest.raises(_engines.EngineRefused, match=says) as refused:
             _engines.Finder(tmp_path).find(name)
+        if ours:  # wfpy's own package has nobody else to tell
+            assert ("tell its author" in str(refused.value)) is (name == "tones")
         return
     assert [one.folder for one in found[name]] == [str(site / module / "engine_files")]
     table = _model(tmp_path, f'[models.m]\nmodel = "a/b"\nengine = "{name}"\n')

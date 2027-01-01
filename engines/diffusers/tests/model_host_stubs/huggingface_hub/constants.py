@@ -18,7 +18,7 @@ HF_HUB_CACHE = os.environ.get("HF_HUB_CACHE") or os.path.join(HF_HOME, "hub")
 if _theirs and os.path.realpath(HF_HUB_CACHE).startswith(os.path.realpath(_theirs) + os.sep):
     raise RuntimeError(
         f"a test would have the stand-in hub use the cache of whoever runs it, {HF_HUB_CACHE}: "
-        "its process has none of the variables that tests/conftest.py sets"
+        "its process has none of the variables that conftest.py sets"
     )
 # Read at import, as the hub reads it: a download over plain HTTP, never Xet.
 HF_HUB_DISABLE_XET = os.environ.get("HF_HUB_DISABLE_XET", "").upper() in {"1", "ON", "YES", "TRUE"}
