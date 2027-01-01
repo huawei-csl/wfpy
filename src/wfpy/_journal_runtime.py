@@ -31,7 +31,7 @@ import re
 import threading
 from collections.abc import Iterator
 from pathlib import Path
-from typing import IO, Any
+from typing import IO, TYPE_CHECKING, Any
 
 from wfpy._checkpoint_runtime import (
     NotResumable,
@@ -41,6 +41,9 @@ from wfpy._checkpoint_runtime import (
     restore_actor_state,
 )
 from wfpy._connection_rules import RESULT_OF
+
+if TYPE_CHECKING:
+    from wfpy._run_artifacts import QueueTraceStep
 
 JOURNAL = "run.wf-journal.jsonl"
 VERSION = 1
@@ -552,11 +555,21 @@ def _light(steps: list[Any]) -> list[dict[str, Any]]:
     ]
 
 
-def note_trace(path: Path, placed: Any, steps: list[Any]) -> None:
+def note_trace(path: Path, placed: Any, steps: list[QueueTraceStep]) -> None:
     """Keep what a resume reads of the trace's *steps* just placed at *path*
-    (*placed*: its `os.stat_result`)."""
+    (*placed*: its `os.stat_result`), as `_light` gives it of the file."""
     key = (placed.st_ino, placed.st_size, placed.st_mtime_ns)
-    _TRACES[str(path)] = (key, _light(steps))
+    _TRACES[str(path)] = (
+        key,
+        [
+            {
+                "actorInstanceName": step.actor_instance_name,
+                "actorKind": step.actor_kind,
+                "journalSeq": step.journal_seq,
+            }
+            for step in steps
+        ],
+    )
 
 
 def _trace_steps(path: Path) -> list[dict[str, Any]]:

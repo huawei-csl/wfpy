@@ -1553,6 +1553,58 @@ def test_a_stop_at_once_with_large_tokens_keeps_its_bound_and_its_line(
 
 _MAIN = "from wfpy.cli import main; main()"
 
+#: The live file's write (``run.wf-viewer.live.json``, the thread
+#: ``wfpy-live``) held by the disk, from the firing that never ends on.
+_LIVE_WRITE_HELD = """
+import os, pathlib, threading, time
+
+_write_text = pathlib.Path.write_text
+
+
+def _held(self, text, *args, **kwargs):
+    marks = pathlib.Path(os.environ["MARKS"])
+    if threading.current_thread().name == "wfpy-live" and (marks / "holding").exists():
+        (marks / "live-held").touch()
+        time.sleep(60)
+    return _write_text(self, text, *args, **kwargs)
+
+
+pathlib.Path.write_text = _held
+"""
+
+
+@pytestmark_posix
+def test_a_stop_at_once_waits_for_no_write_of_the_live_file(tmp_path: Path) -> None:
+    """The live file's last state is asked for and not waited for: a disk
+    that holds its write costs the stop neither its record nor its bound,
+    and no live file is left."""
+    flow = tmp_path / "flow.py"
+    flow.write_text(_BIG_FLOW)
+    out = tmp_path / "out"
+    (tmp_path / "marks").mkdir()
+    proc = _Child(
+        tmp_path,
+        [sys.executable, "-c", _BOOT + _LIVE_WRITE_HELD + _MAIN,
+         "wfpy", "run", str(flow), "--workflow", "flow", "--out-dir", str(out), "--run-id", "r"],
+        {**_env(tmp_path), "BIG": "1000"},
+    )  # fmt: skip
+    _wait_for(tmp_path / "marks" / "live-held", proc)
+    _interrupt(proc, "pid")
+    _until(lambda: "Ctrl-C again" in proc.stderr(), proc, "the line of the first stop", 30)
+    second = time.monotonic()
+    _interrupt(proc, "pid")
+    code, _, stderr, _ = _ended(proc, 30)
+    took = time.monotonic() - second
+    assert code == -signal.SIGINT and "Traceback" not in stderr, stderr
+    assert took < stop_runtime.STOP_WAITS_S + stop_runtime.END_S + 1.0, took
+    error = _record(out / "r")["error"]
+    assert [f["instance"] for f in error["firingsLeftRunning"]] == ["h"], error
+    assert "recordWritten" not in _ledger_line(out, "r")
+    assert "were not written within" not in stderr, stderr
+    assert json.loads((out / "r" / "run.wf-queues.json").read_text())["stepCount"] == 2
+    assert not list(out.rglob("*.live.json*")) and not list(out.rglob("*.tmp"))
+
+
 #: The stop's writer's record (``run.wf-run.json``) written half, then held
 #: until the stop at once, past its deadline, gives up on the writes into
 #: the run's folder; then written whole, which the cut refuses: the writer
@@ -2684,17 +2736,29 @@ def test_a_tool_the_stop_at_once_cut_says_its_call_stopped(tmp_path: Path) -> No
 
 
 #: A disk that does not keep up with the end of a run: the trace's and the
-#: record's files are written half, then the rest after SLOW_WRITE_S.
+#: record's files are written half, then the rest after SLOW_WRITE_S. The
+#: trace is written in parts (`_run_artifacts._write_parts`).
 _SLOW_DISK = """
 import os, pathlib, time
+import wfpy._run_artifacts as _slow_art
 _write_text = pathlib.Path.write_text
 def _slow(self, text, *args, **kwargs):
-    if self.name in ("run.wf-queues.json.tmp", "run.wf-run.json.tmp"):
+    if self.name == "run.wf-run.json.tmp":
         _write_text(self, text[: len(text) // 2], *args, **kwargs)
         pathlib.Path(os.environ["MARKS"], "writing-" + self.name).touch()
         time.sleep(float(os.environ["SLOW_WRITE_S"]))
     return _write_text(self, text, *args, **kwargs)
 pathlib.Path.write_text = _slow
+_write_parts = _slow_art._write_parts
+def _slow_parts(tmp, parts, given_up):
+    def half_then_the_rest(parts=list(parts)):
+        yield from parts[: len(parts) // 2]
+        if tmp.name == "run.wf-queues.json.tmp":
+            pathlib.Path(os.environ["MARKS"], "writing-" + tmp.name).touch()
+            time.sleep(float(os.environ["SLOW_WRITE_S"]))
+        yield from parts[len(parts) // 2 :]
+    return _write_parts(tmp, half_then_the_rest(), given_up)
+_slow_art._write_parts = _slow_parts
 """
 
 
@@ -2945,21 +3009,38 @@ _MARKS = pathlib.Path(os.environ["MARKS"])
 _HELD = os.environ["HELD"] + ".tmp"
 _HOLD = os.environ["HOLD"]
 _write_text = pathlib.Path.write_text
+_write_parts = _art._write_parts
+
+
+def _half_written(tmp):
+    (_MARKS / "runs-write-held").touch()
+    deadline = time.monotonic() + 60
+    while str(tmp.parent) not in _art._CUT and time.monotonic() < deadline:
+        time.sleep(0.005)
+    if _HOLD == "held":
+        time.sleep(60)
 
 
 def _held(self, text, *args, **kwargs):
     if self.name == _HELD and threading.current_thread().name == "wfpy-run":
         _write_text(self, text[: len(text) // 2], *args, **kwargs)
-        (_MARKS / "runs-write-held").touch()
-        deadline = time.monotonic() + 60
-        while str(self.parent) not in _art._CUT and time.monotonic() < deadline:
-            time.sleep(0.005)
-        if _HOLD == "held":
-            time.sleep(60)
+        _half_written(self)
     return _write_text(self, text, *args, **kwargs)
 
 
+# The trace is written in parts.
+def _held_parts(tmp, parts, given_up):
+    def half_then_the_rest(parts=list(parts)):
+        yield from parts[: len(parts) // 2]
+        if tmp.name == _HELD and threading.current_thread().name == "wfpy-run":
+            _half_written(tmp)
+        yield from parts[len(parts) // 2 :]
+
+    return _write_parts(tmp, half_then_the_rest(), given_up)
+
+
 pathlib.Path.write_text = _held
+_art._write_parts = _held_parts
 """
 
 
