@@ -44,6 +44,8 @@ way. wfpy then says which libraries the model lacks.
 For local development, clone and install editable: `pip install -e ".[dev]"`.
 The engine of the diffusers models is a package of its own in there; with it:
 `pip install -e ".[dev,local]" -e engines/diffusers`.
+`python -m pytest -m "not slow"` runs the quick tests, which a pull request runs
+too. `python -m pytest` runs them all, which takes an hour or more.
 
 ```bash
 wfpy run my_workflow.py          # run a workflow
