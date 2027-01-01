@@ -1,8 +1,10 @@
-"""A node, an `if_` and a `loop` are named by one rule, in a run and in every
-reading of the graph: the name the statement that makes the node binds it to;
-where that name no longer holds it when the body returns, or the statement
-binds no single name, the first-bound of the names that still hold it; with
-none, the name it was made with, numbered on where a name of the body took it.
+"""A node is named by one rule, in a run and in every reading of the graph:
+the name the statement that makes the node binds it to; where that name no
+longer holds it when the body returns, or the statement binds no single name,
+the first-bound of the names that still hold it; with none, the name it was
+made with, numbered on where a name of the body took it. The nodes that a
+statement in a loop makes, one each time it runs, have the name it binds,
+numbered in the order they are made (`LOOPS`).
 
 Before, the run took the order of the builder's locals (a name a closure
 captures came last, a name written earlier for something else counted), the
@@ -242,6 +244,266 @@ def a_loop_over_two() -> None:
     connect(h.Out, "r2")
 """
 
+# Bodies with a loop, which is Python's own. `Up` makes names `up`, `up_1`.
+LOOPS = """\
+from names_flow import Up
+from wfpy import connect, workflow
+
+
+def making():
+    return Up()
+
+
+def two_made(previous):
+    one, two = Up(), Up()
+    connect(previous, one.In)
+    connect(one.Out, two.In)
+    return two
+
+
+def put_on(previous, node):
+    connect(previous, node.In)
+    return node.Out
+
+
+@workflow(inputs={"data": str}, outputs={"res": str})
+def inner(k: int = 0) -> None:
+    step = Up()
+    connect("data", step.In)
+    connect(step.Out, "res")
+
+
+@workflow(inputs={"data": str}, outputs={"res": str})
+def a_chain(n: int = 3) -> None:
+    previous = "data"
+    for _ in range(n):
+        stage = Up()
+        connect(previous, stage.In)
+        previous = stage.Out
+    connect(previous, "res")
+
+
+@workflow(inputs={"data": str}, outputs={"res": str})
+def of_one_item() -> None:
+    previous = "data"
+    for _ in range(1):
+        stage = Up()
+        connect(previous, stage.In)
+        previous = stage.Out
+    connect(previous, "res")
+
+
+@workflow(inputs={"data": str}, outputs={"res": str})
+def a_number_is_taken() -> None:
+    stage_1 = Up()
+    connect("data", stage_1.In)
+    previous = stage_1.Out
+    for _ in range(3):
+        stage = Up()
+        connect(previous, stage.In)
+        previous = stage.Out
+    connect(previous, "res")
+
+
+@workflow(inputs={"data": str}, outputs={"res": str})
+def the_name_makes_another_after() -> None:
+    previous = "data"
+    for _ in range(2):
+        x = Up()
+        connect(previous, x.In)
+        previous = x.Out
+    x = Up()
+    connect(previous, x.In)
+    connect(x.Out, "res")
+
+
+@workflow(inputs={"data": str}, outputs={"res": str})
+def the_name_made_another_before() -> None:
+    x = Up()
+    connect("data", x.In)
+    previous = x.Out
+    for _ in range(2):
+        x = Up()
+        connect(previous, x.In)
+        previous = x.Out
+    connect(previous, "res")
+
+
+@workflow(inputs={"data": str}, outputs={"res": str})
+def two_loops_of_one_name() -> None:
+    previous = "data"
+    for _ in range(2):
+        x = Up()
+        connect(previous, x.In)
+        previous = x.Out
+    for _ in range(2):
+        x = Up()
+        connect(previous, x.In)
+        previous = x.Out
+    connect(previous, "res")
+
+
+@workflow(inputs={"data": str}, outputs={"res": str})
+def one_name_twice_in_a_loop() -> None:
+    previous = "data"
+    for _ in range(2):
+        x = Up()
+        connect(previous, x.In)
+        previous = x.Out
+        x = Up()
+        connect(previous, x.In)
+        previous = x.Out
+    connect(previous, "res")
+
+
+@workflow(inputs={"data": str}, outputs={"res": str})
+def a_loop_in_a_loop() -> None:
+    previous = "data"
+    for _ in range(2):
+        row = Up()
+        connect(previous, row.In)
+        previous = row.Out
+        for _ in range(2):
+            cell = Up()
+            connect(previous, cell.In)
+            previous = cell.Out
+    connect(previous, "res")
+
+
+@workflow(inputs={"data": str}, outputs={"res": str})
+def a_nested_workflow() -> None:
+    previous = "data"
+    for i in range(3):
+        child = inner(k=i)
+        connect(previous, child.data)
+        previous = child.res
+    connect(previous, "res")
+
+
+@workflow(inputs={"data": str}, outputs={"res": str})
+def a_helper_makes_it() -> None:
+    previous = "data"
+    for _ in range(3):
+        stage = making()
+        connect(previous, stage.In)
+        previous = stage.Out
+    connect(previous, "res")
+
+
+@workflow(inputs={"data": str}, outputs={"res": str})
+def a_helper_makes_two_and_returns_one() -> None:
+    previous = "data"
+    for _ in range(2):
+        stage = two_made(previous)
+        previous = stage.Out
+    connect(previous, "res")
+
+
+@workflow(inputs={"data": str}, outputs={"res": str})
+def on_one_line() -> None:
+    previous = "data"
+    for _ in range(3): s = Up(); connect(previous, s.In); previous = s.Out
+    connect(previous, "res")
+
+
+@workflow(inputs={"data": str}, outputs={"res": str})
+def a_while_and_a_walrus() -> None:
+    previous, k = "data", 0
+    while k < 3:
+        previous = put_on(previous, (stage := Up()))
+        k += 1
+    connect(previous, "res")
+
+
+@workflow(inputs={"data": str}, outputs={"res": str})
+def the_name_is_a_ports_after() -> None:
+    previous = "data"
+    for _ in range(3):
+        out = Up()
+        connect(previous, out.In)
+        previous = out.Out
+    out = previous
+    connect(out, "res")
+
+
+@workflow(inputs={"data": str}, outputs={"res": str})
+def second_names() -> None:
+    last = None
+    for _ in range(3):
+        stage = Up()
+        if last is None:
+            first = stage
+        else:
+            connect(last.Out, stage.In)
+        last = stage
+    connect("data", first.In)
+    connect(last.Out, "res")
+
+
+@workflow(inputs={"data": str}, outputs={"res": str})
+def the_name_is_never_a_nodes() -> None:
+    previous = "data"
+    for _ in range(3):
+        previous = put_on(previous, Up())
+    connect(previous, "res")
+
+
+@workflow(inputs={"data": str}, outputs={"res": str})
+def put_in_a_list() -> None:
+    stages = []
+    previous = "data"
+    for _ in range(3):
+        stages.append(Up())
+        connect(previous, stages[-1].In)
+        previous = stages[-1].Out
+    connect(previous, "res")
+
+
+@workflow(inputs={"data": str}, outputs={"res": str})
+def a_comprehension() -> None:
+    stages = [Up() for _ in range(3)]
+    connect("data", stages[0].In)
+    connect(stages[0].Out, stages[1].In)
+    connect(stages[1].Out, stages[2].In)
+    connect(stages[2].Out, "res")
+
+
+@workflow(inputs={"data": str}, outputs={"res": str})
+def a_loop_over_its_own_locals() -> None:
+    a = Up()
+    b = Up()
+    for name, node in locals().items():
+        connect("data", node.In)
+    connect(a.Out, "res")
+"""
+
+# The names of the nodes of each of `LOOPS`, in the order the body makes them.
+IN_A_LOOP = {
+    "a_chain": ["stage", "stage_1", "stage_2"],
+    "of_one_item": ["stage"],
+    # A name another node has is passed over, whichever of the two is first.
+    "a_number_is_taken": ["stage_1", "stage", "stage_2", "stage_3"],
+    "the_name_makes_another_after": ["x_1", "x_2", "x"],
+    "the_name_made_another_before": ["up", "x", "x_1"],
+    "two_loops_of_one_name": ["x", "x_1", "x_2", "x_3"],
+    "one_name_twice_in_a_loop": ["x", "x_1", "x_2", "x_3"],
+    "a_loop_in_a_loop": ["row", "cell", "cell_1", "row_1", "cell_2", "cell_3"],
+    "a_nested_workflow": ["child", "child_1", "child_2"],
+    "a_helper_makes_it": ["stage", "stage_1", "stage_2"],
+    "a_helper_makes_two_and_returns_one": ["up", "stage", "up_2", "stage_1"],
+    "on_one_line": ["s", "s_1", "s_2"],
+    "a_while_and_a_walrus": ["stage", "stage_1", "stage_2"],
+    "the_name_is_a_ports_after": ["out", "out_1", "out_2"],
+    "second_names": ["stage", "stage_1", "stage_2"],
+    # A statement that gives its name to no node: the names they were made
+    # with, as before.
+    "the_name_is_never_a_nodes": ["up", "up_1", "up_2"],
+    "put_in_a_list": ["up", "up_1", "up_2"],
+    "a_comprehension": ["up", "up_1", "up_2"],
+    # Before Python 3.13 a look at the body's names would end this loop.
+    "a_loop_over_its_own_locals": ["a", "b"],
+}
+
 # The names each reading gives, in the order the body makes the nodes.
 NAMES = {
     "earlier_placeholder": ["p"],
@@ -422,3 +684,35 @@ def test_no_reading_gives_two_nodes_one_name(flow: tuple[Path, dict[str, Any]], 
         _best_effort(flow, name),
     ):
         assert len(names) == len(set(names))
+
+
+@pytest.fixture(scope="module")
+def loops(flow: tuple[Path, dict[str, Any]]) -> tuple[Path, dict[str, Any]]:
+    path = flow[0].with_name("names_loops.py")
+    path.write_text(LOOPS, encoding="utf-8")
+    return path, _find_workflows(_load_module(str(path)))
+
+
+@pytest.mark.parametrize("name", list(IN_A_LOOP))
+def test_the_nodes_a_loop_makes_are_numbered_as_they_are_made(
+    loops: tuple[Path, dict[str, Any]], name: str, tmp_path: Path
+) -> None:
+    """In the run, in its record (the plan's order) and in the drawing of a
+    workflow whose build raised. The first is on the workflow's input, and
+    each is on the one made before it."""
+    expected = IN_A_LOOP[name]
+    names, edges = _runtime(loops, name)
+    assert names == _best_effort(loops, name) == _ran(loops, name, tmp_path) == expected
+    if name != "a_loop_over_its_own_locals":
+        ends = [edge.split(">") for edge in edges]
+        chain = {source.split(".")[0]: target.split(".")[0] for source, target in ends}
+        assert chain == dict(zip(["data", *expected], [*expected, "res"]))
+
+
+def test_the_path_of_a_nested_workflow_made_in_a_loop_has_its_number(
+    loops: tuple[Path, dict[str, Any]], tmp_path: Path
+) -> None:
+    run(loops[1]["a_nested_workflow"], {"data": "hi"}, out_dir=str(tmp_path), run_id="r")
+    lines = (tmp_path / "r" / "run.wf-journal.jsonl").read_text(encoding="utf-8").splitlines()
+    fired = [json.loads(line).get("actor") for line in lines]
+    assert [one for one in fired if one] == ["child/step", "child_1/step", "child_2/step"]

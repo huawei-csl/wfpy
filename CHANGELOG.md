@@ -1202,6 +1202,17 @@ and Claude Code a turn as well.
     its limits.
 
 ### Changed
+- **The nodes that a loop makes are numbered in the order they are made.** A
+  statement in a `for` or a `while` of a workflow's body makes a node each time it
+  runs, and these nodes have the name it binds: `stage = Stage()`, run three times,
+  makes `stage`, `stage_1` and `stage_2`. Before, the last one was `stage`, and the
+  others had the name of their class with a number. A name that another node of the
+  workflow has is passed over. A statement that makes one node names it as before,
+  and so does one that binds no single name (`stages.append(Stage())`). A nested
+  workflow made in a loop has these names too, and they are in the paths of its
+  nodes (`child_1/step`). A stopped or failed run of such a workflow that an earlier
+  wfpy made is not resumed: the resume says that another wfpy made it, and to run
+  the workflow again from its start.
 - **A run's trace and its live file cost less.** Both were made anew from the
   whole graph at every firing. For a chain of 100 nodes and 100 values, a run took
   65 s and 890 MB of memory, and takes 30 s and 62 MB.

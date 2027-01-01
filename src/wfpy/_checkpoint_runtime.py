@@ -548,9 +548,12 @@ def wfpy_version() -> str:
 #: header), so that a run of a build of the same version that read it
 #: otherwise is told so. 2: a nested workflow's output port has no queue of
 #: its own (`runner._Outlet`). 3: what differs from 2 is in a graph with an
-#: `if_()` or a `loop()` alone, which wfpy no longer has. A run that records
-#: none was made before both.
-GRAPH_SCHEME = 3
+#: `if_()` or a `loop()` alone, which wfpy no longer has. 4: the nodes that a
+#: statement in a Python loop makes have the name it binds, numbered in the
+#: order they were made (`_node_names.number_copies`); before, the last had the
+#: name and the others their class's. A run that records none was made before
+#: all three.
+GRAPH_SCHEME = 4
 
 def graph_changed(where: Path, recorded: Any, scheme: Any = None) -> str:
     """Why a run cannot be resumed when its graph is not the one the plan
@@ -582,7 +585,8 @@ def graph_changed(where: Path, recorded: Any, scheme: Any = None) -> str:
         "same source can differ: wfpy 1.5.0 names a node made without a name (in a "
         "comprehension, in a connect()) from its definition, and any other "
         "by the name the statement that makes it binds it to, which a later second name does "
-        "not change, gives a nested workflow's output port no queue of its own, and has no "
+        "not change, numbers the nodes that a loop makes in the order they are made, "
+        "gives a nested workflow's output port no queue of its own, and has no "
         "if_() and no loop(). If the source "
         "did not change, run the workflow again from its start: a resume, at a step too, "
         "takes the graph the run had. If it did, an "
