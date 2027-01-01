@@ -256,11 +256,9 @@ def flow() -> None:
     assert _loose_ends(graph) == []
 
 
-def test_a_nested_workflow_and_a_control_construct_have_their_own_ports(
-    tmp_path: Path,
-) -> None:
+def test_a_nested_workflow_has_its_own_ports(tmp_path: Path) -> None:
     source = '''
-from wfpy import Port, connect, loop, task, workflow
+from wfpy import Port, connect, task, workflow
 
 
 @task
@@ -285,14 +283,12 @@ def make(scale: int = 2):
     return built
 
 
-@workflow(outputs={"Out": int})
+@workflow(inputs={"Given": int}, outputs={"Out": int})
 def outer() -> None:
-    stream = loop([1, 2, 3])
     child = inner()
     made = make(scale=3)()
     not_made = make(scale=3)
-    with stream:
-        connect(stream.item, child.X)
+    connect("Given", child.X)
     connect(child.Y, "Out")
 '''
     graph = _engine(tmp_path, source).export_workflow_graph(workflow="outer")
@@ -302,15 +298,6 @@ def outer() -> None:
     # helper of the file, read through, and no node.
     assert _ports(_node(graph, "made")) == [("In", "in", "int"), ("Out", "out", "list[int]")]
     assert "not_made" not in [node["id"] for node in graph["nodes"]]
-    stream = _node(graph, "stream")
-    assert _ports(stream) == [
-        ("iter", "in", "iterable"),
-        ("item", "out", "any"),
-    ]
-    assert {port["role"] for port in stream["ports"]} == {"control"}
-    # It is shown by the name the runtime gives it, the one the body binds
-    # it to (`WorkflowGraph.rename_control_node`); an op still goes by `id`.
-    assert stream["label"] == "stream"
     assert "label" not in _node(graph, "child")
     assert _loose_ends(graph) == []
     # The child's own graph is one a reader can draw too.

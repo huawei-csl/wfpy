@@ -422,38 +422,7 @@ def demo():
 '''.lstrip()
 
 
-def test_sidecar_check_connection_rejects_cross_scope(tmp_path: Path) -> None:
-    src = tmp_path / "wf.py"
-    src.write_text(_WF_SCOPED, encoding="utf-8")
-
-    def check(s: str, t: str):
-        return _handle_request(
-            {"file": str(src), "op": "wfpy.checkConnection",
-             "args": {"workflow": "demo", "sourceId": s, "targetId": t}}
-        )
-
-    # `then` vs `else` branch → cross-scope, rejected.
-    bad = check("n:a:p:Out", "n:b:p:In")
-    assert bad.status == "error"
-    assert (bad.diagnostic or {}).get("code") == "cross_scope_disallowed"
-
-    # root → nested (ancestor relationship) is allowed.
-    assert check("n:top:p:Out", "n:a:p:In").status == "ok"
-    # same scope is allowed.
-    assert check("n:a:p:Out", "n:a:p:In").status == "ok"
-
-
-def test_sidecar_graph_emits_control_flow_scopes(tmp_path: Path) -> None:
-    src = tmp_path / "wf.py"
-    src.write_text(_WF_SCOPED, encoding="utf-8")
-    graph = (_handle_request({"file": str(src), "op": "wfpy.exportGraph", "args": {}}).diagnostic or {})["graph"]
-    by_id = {n["id"]: n.get("scope") for n in graph["nodes"]}
-    assert by_id["a"] == "scope:ctrl:then"
-    assert by_id["b"] == "scope:ctrl:else"
-    assert by_id["top"] == "scope:root"
-
-
-#: The ops that wrote an `if_()` or a `loop()`, and a move into a block of one
+#: The ops that wrote an `if_()` or a `loop()`, and the edits in a block of one
 #: that an old file has.
 _CONSTRUCT_OPS = {
     "createIf": {"name": "c", "condition_expr": "flag"},
@@ -462,6 +431,9 @@ _CONSTRUCT_OPS = {
     "wrapInLoop": {"node_names": ["top"], "iterable_expr": "[1]"},
     "unwrapControl": {"name": "ctrl"},
     "moveNode": {"name": "top", "target_control": "ctrl", "target_scope": "then"},
+    "createNode": {"type": "P", "name": "c", "scope_control": "ctrl", "scope_branch": "then"},
+    "connect": {"source": "a.Out", "target": "top.In", "scope_control": "ctrl"},
+    "checkConnection": {"source": "a.Out", "target": "top.In", "scope_control": "ctrl"},
 }
 
 
@@ -600,21 +572,6 @@ def test_sidecar_export_graph_syntax_error_is_partial_not_catastrophic(tmp_path:
 def test_sidecar_export_graph_reports_partial_graph_feature() -> None:
     diag = _handle_request({"op": "wfpy.getCapabilities"}).diagnostic or {}
     assert diag["features"]["partialGraph"] is True
-
-
-def test_sidecar_connect_enforces_preflight(tmp_path: Path) -> None:
-    src = tmp_path / "wf.py"
-    src.write_text(_WF_SCOPED, encoding="utf-8")
-
-    # The actual connect mutation (not just checkConnection) rejects a cross-scope edge
-    # and writes nothing.
-    resp = _handle_request(
-        {"file": str(src), "op": "wfpy.connect",
-         "args": {"workflow": "demo", "sourceId": "n:a:p:Out", "targetId": "n:b:p:In"}}
-    )
-    assert resp.status == "error"
-    assert (resp.diagnostic or {}).get("code") == "cross_scope_disallowed"
-    assert "connect(" not in src.read_text(encoding="utf-8")
 
 
 # wfpy plan --best-effort uses build_partial_graph, which (on a failed connect to
@@ -795,7 +752,7 @@ def demo():
 
 
 _WF_JOINED = """
-from wfpy import Port, action, connect, if_, task, workflow
+from wfpy import Port, action, connect, task, workflow
 
 
 @task
@@ -815,12 +772,10 @@ def demo() -> None:
     b = P()
     connect("X", a.In)
     connect(a.Out, b.In)
-    ctrl = if_(True)
-    with ctrl.then:
+    if a is not None:
         z = P()
         connect(b.Out, z.In)
-    with ctrl.else_:
-        z = P()
+    z = P()
     connect(b.Out, "Y")
 """.lstrip()
 
@@ -832,7 +787,7 @@ def demo() -> None:
         ("n:a:p:Out", "n:b:p:In", 20),
         ("a.Out", "b.In", 20),
         ("wf:X", "n:a:p:In", 19),
-        ("n:b:p:Out", "wf:Y", 27),
+        ("n:b:p:Out", "wf:Y", 25),
     ],
 )
 def test_a_connection_the_workflow_already_has_is_refused(
@@ -860,12 +815,12 @@ def test_a_connection_the_workflow_already_has_is_refused(
 def test_a_name_bound_twice_is_refused_only_where_the_connection_is_written(
     tmp_path: Path,
 ) -> None:
-    """`z` of the `then` branch and `z` of the `else` branch are two nodes:
-    `b.Out` into the `else` branch's `z` is a new connection."""
+    """`z` of the `if` and the `z` below it are two nodes: `b.Out` into the
+    last is a new connection, and the same again is written."""
     src = tmp_path / "wf.py"
     src.write_text(_WF_JOINED, encoding="utf-8")
 
-    def connect(branch: str) -> Any:
+    def connect() -> Any:
         return _handle_request(
             {
                 "file": str(src),
@@ -874,24 +829,22 @@ def test_a_name_bound_twice_is_refused_only_where_the_connection_is_written(
                     "workflow": "demo",
                     "from_expr": "b.Out",
                     "to_expr": "z.In",
-                    "scope_control": "ctrl",
-                    "scope_branch": branch,
                 },
             }
         )
 
-    refused = connect("then")
-    assert refused.status == "error"
-    assert (refused.diagnostic or {})["code"] == "duplicate_connection"
-    written = connect("else")
+    written = connect()
     assert written.status == "ok", written.message
     assert src.read_text(encoding="utf-8").count("connect(b.Out, z.In)") == 2
+    refused = connect()
+    assert refused.status == "error"
+    assert (refused.diagnostic or {})["code"] == "duplicate_connection"
 
 
 _DOES_NOT_PARSE = "from wfpy import workflow\n\n\n@workflow\ndef flow():\n    a = A(\n"
 
 
-@pytest.mark.parametrize("op", sorted(_MUTATION_OPS))
+@pytest.mark.parametrize("op", sorted({*_MUTATION_OPS, *_CONSTRUCT_OPS}))
 def test_an_op_that_edits_a_file_that_does_not_parse_is_refused_in_words(
     tmp_path: Path, op: str
 ) -> None:

@@ -44,23 +44,10 @@ from wfpy._drawable_source import (
 )
 from wfpy._source_bytes import SourceError, SourceFile, lenient_text, read_source
 from wfpy._source_repair import SourceFault
-from wfpy.graph import (
-    SECOND_PRODUCER,
-    in_two_branches,
-    no_branch_notice,
-    no_source_notice,
-    second_producer_refusal,
-    two_sources_message,
-    value_beside_message,
-)
+from wfpy.graph import SECOND_PRODUCER, second_producer_refusal
 from wfpy._action_keys import port_of_key, rows_declared
 from wfpy._connection_rules import (
-    BRANCHES,
-    CONTROL_PORTS,
-    CROSS_SCOPE,
     DUPLICATE,
-    RESULT,
-    RESULT_OF,
     THE_WORKFLOW,
     TYPE_MISMATCH,
     WRONG_SOURCE,
@@ -68,13 +55,11 @@ from wfpy._connection_rules import (
     End,
     PortOf,
     duplicate_refusal,
-    end_of_control,
     end_of_node,
     end_of_workflow,
     refusal,
     type_written,
 )
-from wfpy._constructs import WAITS_FOR_ITSELF, waiting_for_itself, waits_for_itself_notice
 from wfpy._node_rules import static_faults, static_warnings
 from wfpy._port_types import Form, feeds, said_apart
 from wfpy._source_text import python_literal, writable_between
@@ -1306,8 +1291,8 @@ def _block_statements(body: Sequence[cst.BaseStatement]) -> Iterable[cst.BaseSta
 
 def _top_level_origins(module: cst.Module) -> dict[str, set[str | None]]:
     """Each name the top level of `module` binds as it runs, with where each
-    binding takes it from: `wfpy.if_` for `from wfpy import if_ as branch`,
-    `wfpy` for `import wfpy as w`, None for what is no import."""
+    binding takes it from: `wfpy.connect` for `from wfpy import connect as
+    link`, `wfpy` for `import wfpy as w`, None for what is no import."""
     found: dict[str, set[str | None]] = {}
     for stmt in _block_statements(module.body):
         if isinstance(stmt, (cst.FunctionDef, cst.ClassDef)):
@@ -2317,8 +2302,6 @@ class _Flow:
         self.connects: dict[str, _Callee] = {}
         # The text of what a call gives each parameter (`_resolve_expr_code`).
         self.bindings: dict[str, str] = {}
-        # The names that hold a node's port (`o = p.Out`).
-        self.ports: set[str] = set()
         # Where the workflow's body was when a helper's node was made: the
         # helper's call (the run reads the body's frame, `_node_names`), and
         # what it calls.
@@ -2384,7 +2367,6 @@ class _Flow:
         self.parts.pop(name, None)
         self.maybe.pop(name, None)
         self.lost.discard(name)
-        self.ports.discard(name)
         self.uncall(name)
 
     def uncall(self, name: str) -> None:
@@ -2458,13 +2440,6 @@ class _Flow:
             flow = flow.parent
         self.shared.difference_update(shared)
 
-    def holds_a_port(self, name: str) -> bool:
-        """Whether `name` holds a node's port: one of this body, or what a
-        helper's call gives it (`wire(p.Out)`)."""
-        if name in self.ports or isinstance(self.ends.get(name), tuple):
-            return True
-        return self.parent is not None and name in self.shared and self.parent.holds_a_port(name)
-
     def rebinds(self, simple: cst.CSTNode) -> None:
         """A statement's names bound again: to the node another name holds
         (`q = p`, `a, b = p, q`, `q: Up = p`), or to none known here. Asked
@@ -2473,7 +2448,6 @@ class _Flow:
         it is read."""
         held: list[tuple[str, int, str]] = []
         ends: dict[str, _StaticEnd] = {}
-        ports: set[str] = set()
         if isinstance(simple, cst.Global):
             names = {item.name.value for item in simple.names}
             if self.parent is None:
@@ -2490,11 +2464,6 @@ class _Flow:
                     held.append((target.value, key, self.said.get(value.value, "")))
                 elif value.value in self.ends:
                     ends[target.value] = self.ends[value.value]
-                elif self.holds_a_port(value.value):
-                    ports.add(target.value)
-            elif isinstance(target, cst.Name) and (end := _port_of(value)) is not None:
-                if isinstance(end[0], cst.Name) and self.lookup(end[0].value) is not None:
-                    ports.add(target.value)
             elif isinstance(target, (cst.Tuple, cst.List)) and isinstance(
                 value, (cst.Tuple, cst.List)
             ):
@@ -2517,7 +2486,6 @@ class _Flow:
             if self.parent is not None:
                 self.said[name] = said
         self.ends.update(ends)
-        self.ports |= ports
 
 
 class _CallNotRead:
@@ -2557,13 +2525,11 @@ class _Body:
         positions: Mapping[cst.CSTNode, Any],
         fn: cst.FunctionDef | None,
         file: str,
-        scope: str = "scope:root",
     ) -> None:
         self.nodes: list[dict[str, Any]] = []
         self.edges: list[dict[str, Any]] = []
         self.types: dict[str, str] = {}
         self.flow = flow
-        self.scope = scope
         # The file of the workflow, whatever file the body is of.
         self.file = file
         # The helpers whose bodies are being read, the outermost first.
@@ -2573,8 +2539,6 @@ class _Body:
         # its own; and the calls of the statement that are read.
         self.at: cst.CSTNode | None = None
         self.read: set[int] = set()
-        # The blocks a node made here is in (`RewriteEngine._blocks_inside`).
-        self.blocks: tuple[str, ...] | None = ()
         # What a helper returns, and whether its caller keeps it by a name.
         self.returned = _Held()
         self.kept = False
@@ -2640,12 +2604,6 @@ class _Body:
             else:
                 self._names = engine._names_the_workflow_binds(self.fn)
         return self._names
-
-
-def _names_a_port(given: cst.BaseExpression | None) -> bool:
-    """Whether `given` is written as a node's port is (`p.Out`), which node
-    and which attribute not asked."""
-    return given is not None and _port_of(given) is not None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -2817,33 +2775,6 @@ def _names_a_block_binds(stmt: cst.CSTNode) -> set[str]:
     return names
 
 
-def _given_to_control(call: cst.Call) -> cst.BaseExpression | None:
-    """What a call of `if_` or `loop` is given: `p.Out` of `if_(p.Out)`."""
-    for arg in call.args:
-        if arg.star:
-            return None
-        if arg.keyword is None or arg.keyword.value in ("condition", "iterable"):
-            return arg.value
-    return None
-
-
-def _giving_nothing(
-    small: cst.BaseSmallStatement, call: cst.Call, given: cst.BaseExpression
-) -> cst.BaseSmallStatement:
-    """`c = if_(p.Out)` without its connection: `c = if_()`."""
-    at = next(i for i, arg in enumerate(call.args) if arg.value is given)
-    without = call.with_changes(
-        args=_with_removed(list(call.args), at), whitespace_before_args=cst.SimpleWhitespace("")
-    )
-    return cast(cst.BaseSmallStatement, small.deep_replace(call, without))
-
-
-def _with_small(
-    line: cst.SimpleStatementLine, place: int, small: cst.BaseSmallStatement
-) -> cst.SimpleStatementLine:
-    return line.with_changes(body=[*line.body[:place], small, *line.body[place + 1 :]])
-
-
 def _assigned_calls(
     simple: cst.BaseSmallStatement,
 ) -> Iterator[tuple[cst.BaseExpression | None, cst.Call, cst.CSTNode]]:
@@ -2884,31 +2815,6 @@ def _graph_port_id(endpoint: dict[str, Any]) -> str:
     if endpoint.get("kind") == "node":
         return f"n:{endpoint.get('nodeId', '')}:p:{endpoint.get('port', '')}"
     return f"wf:{endpoint.get('port', '')}"
-
-
-def _with_scope_id(stmt: cst.With, parent: str, flow: _Flow) -> str:
-    """Scope id for a wfpy control `with` block, nested under `parent`:
-    `with ctrl.then:` → `<parent>/ctrl:then` (`else_` → `:else`); `with loop:` →
-    `<parent>/loop:body`. Returns `parent` if the item shape isn't recognized.
-    In a helper a construct goes by its key, until the nodes are named
-    (`RewriteEngine._name_nodes`): its name there is not the workflow's."""
-
-    def name(written: str) -> str:
-        key = flow.lookup(written) if flow.parent is not None else None
-        return written if key is None else f"\0{key}\0"
-
-    for item in stmt.items:
-        target = item.item
-        if isinstance(target, cst.Attribute) and isinstance(target.value, cst.Name):
-            attr = target.attr.value
-            branch = "then" if attr == "then" else ("else" if attr == "else_" else "body")
-            seg = f"{name(target.value.value)}:{branch}"
-        elif isinstance(target, cst.Name):
-            seg = f"{name(target.value)}:body"
-        else:
-            continue
-        return f"scope:{seg}" if parent == "scope:root" else f"{parent}/{seg}"
-    return parent
 
 
 def _augment_graph_ids(nodes: list[dict[str, Any]], edges: list[dict[str, Any]]) -> None:
@@ -3175,37 +3081,10 @@ def _written_end(end: dict[str, Any]) -> str:
     return f"{end.get('nodeId', '')}.{end.get('port', '')}"
 
 
-#: The parameter of `if_` and of `loop`, by the kind of the construct.
-_GIVEN_AS = {"if": "condition", "loop": "iterable"}
-
-#: The expressions whose value is never `None`.
-_NEVER_NONE = (
-    ast.Compare,
-    ast.List,
-    ast.Tuple,
-    ast.Dict,
-    ast.Set,
-    ast.ListComp,
-    ast.SetComp,
-    ast.DictComp,
-    ast.GeneratorExp,
-    ast.JoinedStr,
-    ast.Lambda,
-)
-
-
-#: The scope of each `with` of a construct (`c.then`, `c.else_`, `l`), as
-#: `graph.in_two_branches` reads it.
-_BLOCKS = {"then": "if-then", "else_": "if-else", "": "loop-body"}
-
-
-def _is_port_of(end: dict[str, Any], node: dict[str, Any]) -> str:
+def _is_port_of(end: dict[str, Any]) -> str:
     """What the port an edge goes into is of (`graph.second_producer_refusal`):
-    the workflow, a control construct, or a node."""
-    if end.get("kind") == "workflow":
-        return "output"
-    ports = node.get("ports") or [{}]
-    return "control" if all(port.get("role") == "control" for port in ports) else "node"
+    the workflow, or a node."""
+    return "output" if end.get("kind") == "workflow" else "node"
 
 
 def _known_edges(
@@ -3264,46 +3143,23 @@ def _written_line(edge: dict[str, Any]) -> int | None:
     return line if isinstance(line, int) else None
 
 
-def _reads_to_fire(agent: ast.AST | None) -> bool:
-    """Whether no decorator of the class `agent` may let it fire without input."""
-    return isinstance(agent, ast.ClassDef) and not any(
-        word.arg in (None, "fireable_without_input", "fireableWithoutInput")
-        for decorator in agent.decorator_list
-        if isinstance(decorator, ast.Call)
-        for word in decorator.keywords
-    )
-
-
-class _Broken(NamedTuple):
-    """A connection of a static graph under which the workflow does not run: its
-    edge, the code and the words, and the `if_` they are about."""
-
-    edge: dict[str, Any]
-    code: str
-    message: str
-    about: str = ""
-
-
 def _refused_edges(
     nodes: list[dict[str, Any]],
     edges: list[dict[str, Any]],
     comes_to: Callable[[int], bool],
     end_of: Callable[[dict[str, Any], bool], End],
     said_line: Callable[[dict[str, Any]], int | None] = _written_line,
-    block_of: Callable[[str], str] = str,
 ) -> list[_RefusedEdge]:
     """The edges of a static graph that a run refuses
     (`graph.refused_connections`), each at its `connect()`, in the run's words,
     with the lines ``said_line`` gives. ``end_of`` describes an end as the
-    source declares its port, a source where it is asked with True, and
-    ``block_of`` names the `if_` a scope is a branch of.
+    source declares its port, a source where it is asked with True.
 
     Only what the source shows is said: nothing at a line a run may not come to
     (``comes_to``), of a helper it calls too, and nothing of two connections that
     meet at a port of a name this reading does not know the node of
     (`_known_edges`)."""
     certain = {id(edge) for edge in _known_edges(nodes, edges, comes_to)}
-    drawn = {str(node.get("id", "")): node for node in nodes}
     first: dict[str, dict[str, Any]] = {}
     joined: dict[tuple[str, str], dict[str, Any]] = {}
     found: list[_RefusedEdge] = []
@@ -3324,18 +3180,17 @@ def _refused_edges(
                 found.append(_RefusedEdge(edge, DUPLICATE, message, twin))
                 continue
             before = first.setdefault(port, edge)
-        giver = end_of(source, True)
-        said = refusal(giver, end_of(target, False), line=said_line(edge), file=file)
+        said = refusal(
+            end_of(source, True), end_of(target, False), line=said_line(edge), file=file
+        )
         if said is not None:
             found.append(_RefusedEdge(edge, *said))
         elif before is not None and before is not edge:
-            apart = in_two_branches(end_of(before["from"], True).scopes, giver.scopes)
             message = second_producer_refusal(
                 port,
                 _written_end(before["from"]),
                 producer,
-                _is_port_of(target, drawn.get(str(target.get("nodeId")), {})),
-                branches=(block_of(apart[0]), apart[1]) if apart is not None else None,
+                _is_port_of(target),
                 lines=(said_line(before), said_line(edge)),
                 file=file,
             )
@@ -4033,9 +3888,6 @@ class RewriteEngine:
         # Whether both ports of the connection this engine wrote last are read
         # from the source: its sides and its types were compared.
         self.ends_known = False
-        # The blocks each node of a reading is in (`_blocks_inside`), by the
-        # node's `id()`, beside the node: None where they are not known.
-        self._blocks_of: dict[int, tuple[dict[str, Any], tuple[str, ...] | None]] = {}
         # The nodes of a reading that a run may not make, by their `id()`
         # (`_surely_makes`): a rule their class breaks is a warning there.
         self._doubted: dict[int, dict[str, Any]] = {}
@@ -4722,13 +4574,13 @@ class RewriteEngine:
         )
 
     def _below_their_nodes(
-        self, workflow: str | None, moved: set[str], refused: str, did: str, *, strict: bool = False
+        self, workflow: str | None, moved: set[str], refused: str, did: str
     ) -> None:
         """Put each `connect()` of the workflow that stands above a node of
         `moved`, which this op put further down, below it, where a new one
         goes (`_place`). Another line that reads such a node above it is not
         moved, since what it does is not known: the edit is refused where that
-        line always runs (or `strict`), for the file would fail, and says so
+        line always runs, for the file would fail, and says so
         (`warnings`) where it may not. So is a connection that would come below
         a line that uses the name of its other node again."""
         fn, body = self._get_workflow_body(workflow)
@@ -4764,17 +4616,8 @@ class RewriteEngine:
             fn, body = without, kept.with_changes(body=lines)
             fn = fn.with_changes(body=body)
             written.append((stmt, ends))
-        if strict and passed:
-            line = self._line_of(passed[0][0])
-            raise RewriteError(
-                message=(
-                    f"{refused}: {f'line {line}' if line is not None else 'a line'} uses "
-                    f"'{passed[0][1]}' again. Give each its own name in the file, then try again."
-                ),
-                diagnostic={"code": "node_not_sure", "name": passed[0][1]},
-            )
         for found, sure in left:
-            if not sure and not strict:
+            if not sure:
                 continue
             text = self.module.code_for_node(found.stmt.with_changes(leading_lines=[])).strip()
             text = text.splitlines()[0]
@@ -5111,6 +4954,31 @@ class RewriteEngine:
         if writes:
             self._say_not_read(kind, place[0], writes, stmt, flow)
 
+    def _note_gone_calls(self, line: int | None, flow: _Flow) -> None:
+        """Say each call of `if_()` and `loop()` of the function whose `def`
+        is at `line`, a workflow's or a helper's, in the words a run refuses
+        it with: an error where every run comes to it, a warning where one may
+        not. Nothing is drawn for it, nor for what it gives."""
+        from wfpy._unread_blocks import CONSTRUCT_GONE
+        from wfpy.graph import if_gone_message, loop_gone_message
+
+        said = flow.root.unread
+        for at, word, sure in self._unread_reader().gone_calls(line):
+            place = {"file": self.file_path, "line": at}
+            entry = {
+                "severity": "error" if sure and flow.sure else "warning",
+                "code": CONSTRUCT_GONE,
+                "message": (if_gone_message if word == "if_" else loop_gone_message)(place),
+                "location": place,
+            }
+            # A helper's is one, however often the body calls it.
+            before = next((e for e in said if e.get("location") == place
+                           and e.get("code") == CONSTRUCT_GONE), None)  # fmt: skip
+            if before is None:
+                said.append(entry)
+            elif entry["severity"] == "error":
+                before.update(entry)
+
     def _say_not_read(
         self, kind: str, line: int, writes: list[str], part: cst.CSTNode, flow: _Flow
     ) -> None:
@@ -5297,15 +5165,15 @@ class RewriteEngine:
         ends: list[str | tuple[int, str, str] | _OwnPort],
         flow: _Flow,
         line: int | None,
-        called: tuple[cst.Call, _Callee] | None = None,
+        called: tuple[cst.Call, _Callee],
     ) -> None:
         """Say a connection that is not drawn because only a run can say one
         of its ends: on the graph, at its line, and on each node it is known
         to be a connection of. No port is drawn for the text of such an end.
         One that a run refuses whatever it holds then, a node given for one of
         its ports, is an error in the run's words. `called` is the `connect()`
-        and its name; None for a port given to an `if_` or a `loop`."""
-        if line is not None and called is not None and self._note_refused_end(unread, flow, *called):
+        and its name."""
+        if line is not None and self._note_refused_end(unread, flow, *called):
             return
         keys = [end[0] for end in ends if isinstance(end, tuple)]
         for end, _text in unread:
@@ -5457,352 +5325,14 @@ class RewriteEngine:
         made, why = self._unread_reader().makes_node(expr)
         return made, why
 
-    def _control_kind(self, callee: str) -> str | None:
-        """`if` or `loop` for a call of wfpy's `if_` or `loop`, by whatever
-        name the file has it (`branch` of `import if_ as branch`). A `loop`
-        of the project's own, or of another package, is none, nor is a
-        method of that name (`kit.loop(...)`). A name nothing at the top of
-        the file binds is read as wfpy's (`from wfpy import *`, an import in
-        the workflow's body)."""
-        # Asked of every call of a body, at each drawing: read once a name.
-        cached = self.__dict__.get("_control_kinds")
-        if cached is None or cached[0] is not self.module:
-            cached = self.__dict__["_control_kinds"] = (self.module, {})
-        kinds: dict[str, str | None] = cached[1]
-        if callee not in kinds:
-            kinds[callee] = self._read_control_kind(callee)
-        return kinds[callee]
-
-    def _read_control_kind(self, callee: str) -> str | None:
-        from wfpy._project_index import control_kind
-
-        index = self._unread_reader().index
-        kind = control_kind(index, self.file_path, callee)
-        head, dot, last = callee.rpartition(".")
-        if kind is not None or (dot and head != "wfpy"):
-            return kind
-        if index.binding(Path(self.file_path), head or last) is not None:
-            return None
-        return {"if_": "if", "loop": "loop"}.get(last)
-
-    def _given_ends(
-        self, small: cst.BaseSmallStatement
-    ) -> list[tuple[cst.Call, cst.BaseExpression, list[str]]]:
-        """The connections a statement writes by what it gives a construct:
-        `c = if_(p.Out)` is `connect(p.Out, c.cond)`. Of each, the call, the
-        source as written and the texts of the target (`c.cond`), one for
-        each name the statement binds the construct to."""
-        ends = []
-        for target, call, _at in _assigned_calls(small):
-            kind = self._control_kind(_expr_to_code(call.func))
-            given = _given_to_control(call) if kind is not None else None
-            if given is None or _port_of(given) is None:
-                continue
-            whole = isinstance(small, cst.Assign) and small.value is call
-            to = [t.target for t in small.targets] if whole else [target]  # type: ignore[attr-defined]
-            port = "cond" if kind == "if" else "iter"
-            ends.append((call, given, [f"{t.value}.{port}" for t in to if isinstance(t, cst.Name)]))
-        return ends
-
-    def _port_of_type(self, ref: str, attr: str) -> bool | None:
-        """Whether `attr` of a node of `ref` is a port, no parameter or other
-        attribute of its class; None where its ports are not all read."""
-        from wfpy._project_index import declared_as, declared_ports, reads_every_port
-
-        index = self._unread_reader().index
-        declared = declared_ports(index, self.file_path, ref)
-        if declared is None:
-            return None
-        for port in declared:
-            if attr == port["attr"] or attr in cast(list[str], port.get("aliases") or []):
-                return True
-            if port.get("control") and not attr.startswith("_"):
-                return True  # none it has: what names it is refused as a connection
-        found = declared_as(index, self.file_path, ref)
-        if found is None or found[0] == "workflow" or reads_every_port(index, self.file_path, ref):
-            return False
-        return None
-
-    def _may_be_a_port(self, given: cst.BaseExpression, flow: _Flow) -> bool:
-        """Whether what an `if_` or a `loop` is given is a port that only a
-        run can say: a name that holds one (`o = p.Out`), or an expression
-        with one in it that may give it (`p.Out if FAST else q.Out`), never
-        one that uses a port as a value (`p.Out == 3`, `p.Out and q.Out`),
-        which a run refuses."""
-        if isinstance(given, cst.Name):
-            return flow.holds_a_port(given.value)
-        if not isinstance(given, (cst.IfExp, cst.BooleanOperation, cst.Subscript, cst.Call)):
-            return False
-        from wfpy._port_value import asked
-
-        engine, found = self, False
-
-        def port(name: str, attr: str) -> bool:
-            key = flow.lookup(name)
-            ref = str(flow.made[key].get("ref", "")) if key is not None else ""
-            return key is not None and engine._port_of_type(ref, attr) is True
-
-        class _Ports(cst.CSTVisitor):
-            def visit_Attribute(self, node: cst.Attribute) -> None:
-                nonlocal found
-                if isinstance(node.value, cst.Name):
-                    found = found or port(node.value.value, node.attr.value)
-
-            def visit_Name(self, node: cst.Name) -> None:
-                # `x if FAST else y` of a helper that is given two ports.
-                nonlocal found
-                end = flow.ends.get(node.value)
-                if isinstance(end, tuple):
-                    ref = str(flow.made[end[0]].get("ref", ""))
-                    found = found or engine._port_of_type(ref, end[1]) is True
-
-        given.visit(_Ports())
-        if not found:
-            return False
-        return not any(
-            isinstance(part, ast.Attribute)
-            and isinstance(part.value, ast.Name)
-            and port(part.value.id, part.attr)
-            for part, *_how in asked(_ast_parse(_expr_to_code(given).strip(), "eval").body)
-        )
-
-    def _note_written_value(
-        self, node: dict[str, Any], given: cst.BaseExpression, bindings: dict[str, str]
-    ) -> None:
-        """Keep, of the `if_` or the `loop` drawn as `node`, the value its
-        call writes, which is no port nor what may be one: its text, and
-        whether it can be `None`, which is nothing written."""
-        kept = self.__dict__.setdefault("_written_values", {})
-        text = _expr_to_code(given).strip()
-        text = bindings.get(text, text).strip()
-        if text == "None":
-            return
-        try:
-            value = ast.parse(text, mode="eval").body
-        except (SyntaxError, ValueError):
-            return
-        sure = isinstance(value, (*_NEVER_NONE, ast.Constant)) or (
-            isinstance(value, ast.UnaryOp) and isinstance(value.op, ast.Not)
-        )
-        kept[id(node)] = (node, text, not sure)
-
-    def _written_value(self, node: dict[str, Any]) -> tuple[str, bool] | None:
-        """The value written in the call of the `if_` or the `loop` drawn as
-        `node` (`_note_written_value`), and whether it can be `None`."""
-        kept = self.__dict__.get("_written_values", {}).get(id(node))
-        return (kept[1], kept[2]) if kept is not None and kept[0] is node else None
-
-    def _two_sources_notice(
-        self,
-        fn: cst.FunctionDef,
-        node: dict[str, Any],
-        kind: str,
-        edges: list[dict[str, Any]],
-    ) -> dict[str, Any] | None:
-        """What a run refuses of the `if_` or the `loop` (`kind`) drawn as
-        `node`: a value written in its call, and a connection beside it
-        (`graph.two_sources`). An error where every run comes to both lines; a
-        warning where the value may be `None`, which only a run can say."""
-        from wfpy._unread_blocks import TWO_SOURCES
-
-        written = self._written_value(node)
-        if written is None:
-            return None
-        name, port = str(node.get("id", "")), "cond" if kind == "if" else "iter"
-        beside = next(
-            (
-                edge
-                for edge in edges
-                if (edge.get("to") or {}).get("nodeId") == name
-                and (edge.get("to") or {}).get("port") == port
-            ),
-            None,
-        )
-        made_at, at = (
-            dict(part.get("location") or {}) for part in (node, beside or {})
-        )
-        lines = [place.get("line") for place in (made_at, at)]
-        if beside is None or not self._unread_reader().every_run_comes_to(self._line_of(fn), lines):
-            return None
-        producer = _written_end(beside.get("from") or {})
-        message = two_sources_message(kind, name, producer, made_at, at)
-        text, may_be_none = written
-        if may_be_none:
-            message += f" Only where {text} is None is nothing written."
-        return {
-            "severity": "warning" if may_be_none else "error",
-            "code": TWO_SOURCES,
-            "message": message,
-            "location": at,
-        }
-
-    def _no_source_notice(
-        self,
-        fn: cst.FunctionDef,
-        node: dict[str, Any],
-        kind: str,
-        edges: list[dict[str, Any]],
-    ) -> dict[str, Any] | None:
-        """What a run warns of the `if_()` or the `loop()` (`kind`) drawn as
-        `node` that nothing feeds (`graph.no_source_notice`). Said where the
-        source shows it (`_only_wired`)."""
-        call = self._call_of(node)
-        name = str(node.get("id", ""))
-        if call is None or call[0].args:
-            return None
-        if self._control_kind(_expr_to_code(call[0].func)) is None:
-            return None  # a decorated helper's call: what it makes may be given a value
-        port = "cond" if kind == "if" else "iter"
-        ends = [edge.get("to") or {} for edge in edges]
-        if any((to.get("nodeId"), to.get("port")) == (name, port) for to in ends):
-            return None
-        others = {word for word, _side, _type in CONTROL_PORTS[kind] if word != port}
-        if not self._only_wired(fn, name, {"then", "else_", "out", *others}):
-            return None
-        notice: dict[str, Any] = {
-            "severity": "warning",
-            "code": "no_source",
-            "message": no_source_notice(kind, name),
-        }
-        if isinstance(node.get("location"), dict):
-            notice["location"] = dict(node["location"])
-        return notice
-
-    def _only_wired(self, fn: cst.FunctionDef, name: str, attributes: set[str]) -> bool:
-        """Whether the body does no more with the construct `name`, in any block
-        of it, than enter its blocks and name one of `attributes` of it."""
-        try:
-            body = _ast_parse(cst.Module([fn]).code)
-        except (SyntaxError, ValueError):
-            return False
-        plain = {
-            id(part.value)
-            for part in ast.walk(body)
-            if isinstance(part, ast.Attribute) and part.attr in attributes
-        }
-        for part in ast.walk(body):
-            if isinstance(part, ast.With):
-                plain |= {id(item.context_expr) for item in part.items}
-        return not any(
-            isinstance(part, ast.Name)
-            and part.id == name
-            and isinstance(part.ctx, ast.Load)
-            and id(part) not in plain
-            for part in ast.walk(body)
-        )
-
-    def _no_branch_notice(
-        self, fn: cst.FunctionDef, node: dict[str, Any], kind: str, edges: list[dict[str, Any]]
-    ) -> dict[str, Any] | None:
-        """The warning a run gives of the `result` of the `if_` `node` that is
-        connected, and that neither branch gives anything to
-        (`graph.no_branch_notice`). Said where the source shows it, as
-        `_no_source_notice` is."""
-        name = str(node.get("id", ""))
-        if kind != "if":
-            return None
-        sides = set(RESULT_OF.values())
-        for edge in edges:
-            to = edge.get("to") or {}
-            if to.get("nodeId") == name and to.get("port") in sides:
-                return None
-        reads = next(
-            (
-                edge
-                for edge in edges
-                if (edge.get("from") or {}).get("nodeId") == name
-                and (edge.get("from") or {}).get("port") == RESULT
-            ),
-            None,
-        )
-        # A name of a side written anywhere may be a connection that is not read.
-        if reads is None or not self._only_wired(fn, name, {"then", "else_", "cond", RESULT}):
-            return None
-        return {
-            "severity": "warning",
-            "code": "no_branch",
-            "message": no_branch_notice(name),
-            "location": _written_at(reads),
-        }
-
-    def _refuse_a_second_source(
-        self, from_expr: str, to_expr: str, workflow: str | None
-    ) -> None:
-        """Refuse a connection into an `if_` or a `loop` whose call has a value
-        written in it, in the run's words (`graph.two_sources`): the run would
-        refuse the file."""
-        from wfpy._unread_blocks import TWO_SOURCES
-
-        owner, word = _node_and_port(plain_end_text(to_expr))
-        if word not in ("cond", "iter"):
-            return
-        try:
-            drawn = self._drawn_nodes(workflow)
-        except RewriteError:
-            return  # a workflow the drawing does not find: nothing is known
-        node = next((n for n in drawn if n.get("id") == owner), None)
-        written = self._written_value(node) if node is not None else None
-        if node is None or written is None:
-            return
-        made_at = node.get("location")
-        raise RewriteError(
-            message=two_sources_message(
-                "if" if word == "cond" else "loop", owner, plain_end_text(from_expr), made_at
-            ),
-            diagnostic={
-                "code": TWO_SOURCES,
-                "details": {
-                    "source": from_expr,
-                    "target": to_expr,
-                    "written": written[0],
-                    "line": (made_at or {}).get("line"),
-                },
-            },
-        )
-
-    def _refuse_a_value_beside(
-        self, kind: str, name: str, value: cst.BaseExpression, workflow: str | None
-    ) -> None:
-        """Refuse a value written in the call of the `if_` or the `loop`
-        (`kind`) that has a `connect()` into it: the file has no value yet, so
-        what is said is what the construct reads."""
-        from wfpy._unread_blocks import TWO_SOURCES
-
-        if _expr_to_code(value).strip() == "None":
-            return
-        try:
-            graph = self.export_workflow_graph(workflow=workflow, include_nested=False)
-        except RewriteError:
-            return
-        node: dict[str, Any] = next((n for n in graph["nodes"] if n.get("id") == name), {})
-        port = "cond" if kind == "if" else "iter"
-        for edge in graph["edges"]:
-            to, at = edge.get("to") or {}, edge.get("location")
-            # A port it is given (`if_(p.Out)`) is joined at its own line, and
-            # the value takes its place.
-            if (to.get("nodeId"), to.get("port")) != (name, port) or at == node.get("location"):
-                continue
-            producer = _written_end(edge.get("from") or {})
-            raise RewriteError(
-                message=value_beside_message(name, producer, at),
-                diagnostic={
-                    "code": TWO_SOURCES,
-                    "details": {
-                        "source": producer,
-                        "target": f"{name}.{port}",
-                        "line": (at or {}).get("line"),
-                    },
-                },
-            )
-
     def _port_of_node(self, nodes: list[dict[str, Any]], function: ast.AST) -> Any:
         """Which port `x.P` is, of a node `x` drawn among `nodes` in the body
         `function`: the node's name, the port's attribute and its side, where
         the source tells that; None where it is no port, or not known to be
         one (`_port_value.port_read`)."""
         from wfpy._action_keys import _static_actions
-        from wfpy._port_value import control_side, side_told
-        from wfpy._project_index import _control_ports, declared_as, declared_ports, ports_told
+        from wfpy._port_value import side_told
+        from wfpy._project_index import declared_as, declared_ports, ports_told
         from wfpy._connect_calls import times_bound
 
         reader = self._unread_reader()
@@ -5815,12 +5345,6 @@ class RewriteEngine:
                 return None
             if _may_write_attribute(index.tree(reader.file), attr):
                 return None  # `x.P = 5`, of this node or of another
-            kind = self._control_kind(ref)
-            if kind is not None:
-                ports = _control_ports("if_" if kind == "if" else kind) or []
-                if attr == "out" or any(attr == port["attr"] for port in ports):
-                    return name, attr, control_side(attr, kind)
-                return None
             found = declared_as(index, self.file_path, ref)
             if found is not None and found[0] != "workflow":
                 read = _static_actions(index, found[1])
@@ -5843,8 +5367,7 @@ class RewriteEngine:
     ) -> list[tuple[dict[str, Any], dict[str, Any]]]:
         """Each port the body `fn` uses as a value, which a run refuses there
         (`_port_value`), and each it asks `is True`, which is a warning, since
-        it runs: what is said, and the node it is shown on, the `if_` or the
-        `loop` the statement makes, else the port's."""
+        it runs: what is said, and the port's node, which it is shown on."""
         from wfpy._port_value import CODE, SAME_CODE, never_the_same, refused_values
         from wfpy._unread_blocks import _function_at
 
@@ -5864,23 +5387,17 @@ class RewriteEngine:
             self._bool_of_its_own(function),
         )
         found = []
-        for code, (message, at, owner, statement) in (
+        for code, (message, at, owner, _statement) in (
             *((CODE, one) for one in refused),
             *((SAME_CODE, one) for one in never_the_same(function, self.file_path, port_of)),
         ):
-            shown = drawn[owner]
-            for target in getattr(statement, "targets", None) or [getattr(statement, "target", 0)]:
-                node = drawn.get(target.id) if isinstance(target, ast.Name) else None
-                if node is not None and self._control_kind(str(node.get("ref", ""))) is not None:
-                    shown = node
-                    break
             entry = {
                 "severity": "error" if code == CODE else "warning",
                 "code": code,
                 "message": message,
                 "location": {"file": self.file_path, "line": at},
             }
-            found.append((entry, shown))
+            found.append((entry, drawn[owner]))
         return found
 
     def _bool_of_its_own(self, function: ast.AST) -> bool:
@@ -5918,46 +5435,6 @@ class RewriteEngine:
         said = refused_value(value, function, port_of, self._bool_of_its_own(function))
         if said is not None:
             raise RewriteError(message=said, diagnostic={"code": CODE})
-
-    def _note_refused_given(
-        self,
-        control: str,
-        given: cst.BaseExpression,
-        flow: _Flow,
-        at: cst.CSTNode,
-        made: int,
-    ) -> None:
-        """Say what a run refuses an `if_` or a `loop` for, where the source
-        shows that every run does: a node given for one of its ports, and for
-        a `loop` a value written out that is no list. An error of the graph
-        at that line, in the run's words, and on the construct."""
-        from wfpy._unread_blocks import refused_entry
-
-        positions = self._source_positions()
-        place = positions.get(at) if positions else None
-        if place is None or (flow.parent and flow.parent.parent):
-            return
-        line = place.start.line
-        lines = flow.lines_to(line)
-        key = flow.lookup(given.value) if isinstance(given, cst.Name) else None
-        written = _expr_to_code(given)
-        held_by, current, ref = set[str](), set[str](), None
-        if key is not None:
-            ref = str(flow.made[key].get("ref", ""))
-            held_by = flow.ever.get(key, set()) | (
-                flow.parent.ever.get(key, set()) if flow.parent is not None else set()
-            )
-            current = {name for name, node in flow.env.items() if node == key}
-        refused = self._unread_reader().refused_given(
-            control, flow.bindings.get(written, written), ref, held_by, current, lines
-        )
-        if refused is None:
-            return
-        code, message = refused
-        entry = refused_entry(self.file_path, code, message, line)
-        if entry not in flow.unread:
-            flow.unread.append(entry)
-        _say_refusal(flow.made[made], code, message)
 
     @staticmethod
     def _say_type_not_read(node: dict[str, Any], why: str | None) -> None:
@@ -6024,15 +5501,6 @@ class RewriteEngine:
                 holders.setdefault(held_key, []).append(bound)
         unfollowed: set[str] = facts.unfollowed(flow.followed_loops) if facts is not None else set()
         deleted_in_flow: set[str] = set(facts.flow_deletes) if facts is not None else set()
-        # An `if_` or a `loop` is made with its kind's name (`if`, `if_1`).
-        control_counts: dict[str, int] = {}
-        for node in nodes:
-            kind = self._control_kind(str(node.get("ref", "")))
-            if kind is not None:
-                seen = control_counts.get(kind, 0)
-                control_counts[kind] = seen + 1
-                node["_made"] = f"{kind}_{seen}" if seen else kind
-                node["_type"] = kind
         # A name that holds what only a run says may be the name of a node.
         maybe: dict[int, list[str]] = {}
         for bound, (keys, _by) in flow.maybe.items():
@@ -6072,7 +5540,6 @@ class RewriteEngine:
                         )
         taken = set(chosen.values())
         counters = dict(self.__dict__.get("_made_counts") or {})
-        counters.update(control_counts)
         final: dict[int, str] = {}
         for node in nodes:
             key = node.get("_key")
@@ -6101,11 +5568,6 @@ class RewriteEngine:
                 )
             for private in ("_key", "_made", "_type", "_at"):
                 node.pop(private, None)
-        for item in (*nodes, *edges):
-            if "\0" in str(item.get("scope", "")):
-                parts = str(item["scope"]).split("\0")
-                parts[1::2] = [final.get(int(key), "") for key in parts[1::2]]
-                item["scope"] = "".join(parts)
         for edge in edges:
             for side in ("from", "to"):
                 end = edge.get(side)
@@ -6118,25 +5580,6 @@ class RewriteEngine:
                         continue
                     end["nodeId"] = final.get(key, "")
                     end["ref"] = instance_to_type.get(end["nodeId"], "")
-
-    def _blocks_inside(self, stmt: cst.With, flow: _Flow) -> tuple[str, ...] | None:
-        """The blocks a node made inside the `with` of a construct is in, the
-        outermost first, as a run has them: those the construct was made in,
-        wherever its `with` is written, then its own. None where the construct
-        is not known (`with loop([1]):`)."""
-        if len(stmt.items) != 1:
-            return None
-        head, _dot, branch = _expr_to_code(stmt.items[0].item).partition(".")
-        key = flow.lookup(head)
-        made = flow.made.get(key) if key is not None else None
-        outside = self._blocks_of.get(id(made), (None, None))[1]
-        if outside is None or branch not in _BLOCKS:
-            return None
-        return (*outside, f"{id(made)}:{_BLOCKS[branch]}")
-
-    def _construct_named(self, made: str) -> str:
-        """The name of the construct a scope of `_blocks_inside` says."""
-        return str(self._blocks_of[int(made)][0].get("id", ""))
 
     def _collect_static_graph_items(
         self,
@@ -6163,6 +5606,7 @@ class RewriteEngine:
         into = _Body(flow, positions or {}, workflow_fn, self.file_path)
         if workflow_fn is not None:
             flow.reach = self._unread_reader().connects(self._line_of(workflow_fn))
+            self._note_gone_calls(self._line_of(workflow_fn), flow)
         try:
             self._read_body(body, into)
             self._name_nodes(into.nodes, into.edges, into.types, flow, workflow_fn)
@@ -6178,8 +5622,8 @@ class RewriteEngine:
             if into.may_have_ended:
                 self._read_past_a_return(stmt, into)
                 continue
-            # Recurse into wfpy control-flow scopes (`with ctrl.then:` / `.else_:` /
-            # `with loop:`), tagging the nodes/edges inside with the nested scope id.
+            # The block of a `with` is read as lines of the body itself: a
+            # run makes what it writes as it makes that of the line above.
             uncertain = (
                 isinstance(stmt, cst.With) and flow.parent is not None and _takes_errors(stmt)
             )
@@ -6197,12 +5641,7 @@ class RewriteEngine:
                             targets=[cst.AssignTarget(item.asname.name)], value=cst.Name("_")
                         )):
                             flow.unbind(name)
-                outside = into.scope, into.blocks
-                into.scope = _with_scope_id(stmt, into.scope, flow)
-                into.blocks = self._blocks_inside(stmt, flow)
-                ended = self._read_body(stmt.body, into)
-                into.scope, into.blocks = outside
-                if ended:
+                if self._read_body(stmt.body, into):
                     return True
                 continue
             if isinstance(stmt, cst.For):
@@ -6471,6 +5910,16 @@ class RewriteEngine:
             return given._replace(line=line)
         return _Callee(text, line, line) if self._unread_reader().is_connect(text, line) else None
 
+    def _of_a_gone_call(self, value: cst.BaseExpression | None, into: _Body) -> str:
+        """The call of wfpy's `if_` or `loop` that gave what `value` is or
+        reads a part of (`c.then` of `c = if_(p.Out)`: `if_`), which a run
+        never comes to; no text for any other."""
+        while isinstance(value, (cst.Attribute, cst.Subscript)):
+            value = value.value
+        called = into.flow.no_node.get(value.value, "") if isinstance(value, cst.Name) else ""
+        line = (into.place(into.at) or (0,))[0] if into.at is not None else 0
+        return called if called and self._unread_reader().is_gone(called, line) else ""
+
     def _read_calls_of(self, simple: cst.BaseSmallStatement, into: _Body) -> None:
         flow = into.flow
         function = (
@@ -6495,10 +5944,13 @@ class RewriteEngine:
             for target, call, written_at in _assigned_calls(simple)
             if isinstance(target, cst.Name) or self._helper_called(call, into) is not None
         ]
+        gone = self._of_a_gone_call(simple.value, into) if isinstance(simple, cst.Assign) else ""
         # A name bound again stands for what it is bound to now: a
         # node another name holds (`q = p`, `a, b = p, q`), or none.
         flow.rebinds(simple)
         for assigned in simple.targets if isinstance(simple, cst.Assign) else ():
+            if isinstance(assigned.target, cst.Name) and gone:
+                flow.no_node[assigned.target.value] = gone  # `out = c.result`
             if isinstance(assigned.target, cst.Name) and function is not None:
                 flow.functions[assigned.target.value] = function
             if isinstance(assigned.target, cst.Name) and owner is not None:
@@ -6568,12 +6020,11 @@ class RewriteEngine:
         ends: Sequence[tuple[cst.BaseExpression, _StaticEnd | _NotRead]],
         simple: cst.CSTNode,
         into: _Body,
-        called: tuple[cst.Call, _Callee] | None = None,
+        called: tuple[cst.Call, _Callee],
     ) -> None:
         """The edge between two ends, each with what it is written as, at the
         place of `simple`; or what is said for one that only a run can say.
-        `called` is the `connect()` and its name; None for a port given to an
-        `if_` or a `loop`."""
+        `called` is the `connect()` and its name."""
         flow = into.flow
         written_ends: list[_StaticEnd] = []
         # The ends that only a run can say, with their text.
@@ -6636,7 +6087,7 @@ class RewriteEngine:
             "id": f"e{len(into.edges) + 1}",
             "from": parse_endpoint(left),
             "to": parse_endpoint(right),
-            "scope": into.scope,
+            "scope": "scope:root",
             **({"location": edge_loc} if edge_loc else {}),
             **({"_called": made_at} if made_at else {}),
         })
@@ -6646,6 +6097,8 @@ class RewriteEngine:
         in the drawing, or that only a run can say, with its text: none for
         an end on a name of a helper that holds what is not known here."""
         flow = into.flow
+        if self._of_a_gone_call(written, into):
+            return ""  # its call is what is said
         end = _port_by_its_text(written, flow.bindings)
         if (own := _string_constant(end)) is not None:
             return _OwnPort(own)
@@ -6810,9 +6263,8 @@ class RewriteEngine:
             held = self._read_helper(helper, call, into, kept)
             if held is not None and held != _Held():
                 return held
-            makes_one = {"nodes", "if_ or loop constructs"}
-            if held is not None and makes_one & set(
-                self._unread_reader().called(_expr_to_code(call.func))
+            if held is not None and "nodes" in self._unread_reader().called(
+                _expr_to_code(call.func)
             ):
                 return held
             if held is None and not kept:
@@ -6826,14 +6278,11 @@ class RewriteEngine:
         left_out: Collection[str] = ()
         # Whether the call names the node's class, no function that makes one.
         direct = helper is None
-        given = _given_to_control(call)
         if makes and helper is None and (factory := self._factory_named(callee)) is not None:
             # A decorated one: its node is drawn, its connections are said.
-            left_out, given, direct = self._unread_reader().called(callee), None, False
+            left_out, direct = self._unread_reader().called(callee), False
             if (made := self._made_by_a_factory(factory)) is not None:
                 callee = _expr_to_code(made.func)
-                if self._control_kind(callee) is not None and _names_a_port(_given_to_control(made)):
-                    left_out = {*left_out, "connections"}  # `return if_(p.Out)`
         if makes is False:
             # A builtin, the standard library, a value's method, a class or
             # function of the project that is no node's type: no node, as in
@@ -6849,9 +6298,6 @@ class RewriteEngine:
             return _Held(no_node=callee)
         if makes is None and not kept:
             return _Held()
-        # What a construct is given is made before it.
-        given = given if self._control_kind(callee) is not None else None
-        end = self._given_end(given, into) if given is not None else None
         name = self._made_name(callee)
         loc = into.loc(written_at or call, self.file_path)
         node: dict[str, Any] = {
@@ -6868,7 +6314,7 @@ class RewriteEngine:
                 for arg in call.args
                 if arg.keyword is not None
             },
-            "scope": into.scope,
+            "scope": "scope:root",
             **({"unnamed": True} if unnamed else {}),
             **({"location": loc} if loc else {}),
         }
@@ -6879,7 +6325,6 @@ class RewriteEngine:
         node["_type"] = callee.rsplit(".", 1)[-1].split("(")[0].strip()
         node["_at"] = flow.call_site or into.place(call)
         flow.made[key] = node
-        self._blocks_of[id(node)] = (node, into.blocks)
         if not (direct and self._surely_makes(call, into)):
             self._doubted[id(node)] = node
         self._say_type_not_read(node, why)
@@ -6887,8 +6332,6 @@ class RewriteEngine:
         # workflow: its text is the helper's (the runtime's says none either).
         self._made_by(node, call, read=own)
         into.nodes.append(node)
-        if given is not None:
-            self._join_given(key, given, end, written_at or call, into)
         if "connections" in left_out:
             self._say_call_not_read(call, into, left_out, gives=key)
         return _Held(key=key)
@@ -6912,50 +6355,6 @@ class RewriteEngine:
             self._read_helper(helper, call, into, kept=False)
         else:
             self._say_call_not_read(call, into)
-
-    def _given_end(self, given: cst.BaseExpression, into: _Body) -> _StaticEnd | _NotRead | None:
-        """The port an `if_` or a `loop` is given, the source of a connection
-        into it (`graph.if_`), with a node made there put in the drawing;
-        `_NotRead` for one that only a run can say, None for a value. A string
-        is a value there, never a port's name."""
-        flow = into.flow
-        given = _port_by_its_text(given, flow.bindings)
-        end: _StaticEnd | _NotRead | None = None
-        if isinstance(given, cst.Name):
-            end = flow.ends.get(given.value)  # a helper's, of `wire(p.Out)`
-        elif _port_of(given) is not None:
-            end = self._read_end(given, into)
-        if isinstance(end, tuple):
-            ref = str(flow.made[end[0]].get("ref", ""))
-            return end if self._port_of_type(ref, end[1]) is not False else None
-        if self._may_be_a_port(given, flow):
-            return _NotRead(_expr_to_code(given) if flow.parent is None else "")
-        return None
-
-    def _join_given(
-        self,
-        made: int,
-        given: cst.BaseExpression,
-        end: _StaticEnd | _NotRead | None,
-        at: cst.CSTNode,
-        into: _Body,
-    ) -> None:
-        """The connection into the `if_` or the `loop` of key `made` that its
-        call writes, where it is given a port; else its value kept, and what a
-        run refuses of it said."""
-        flow = into.flow
-        node = flow.made[made]
-        control = cast(str, self._control_kind(str(node["ref"])))
-        if into.may_have_ended:
-            if end is not None or _names_a_port(given):
-                # Which `return` of the helper a run comes to is not known.
-                into.missed.append((at, ["connections"]))
-        elif end is not None:
-            port = (made, "cond" if control == "if" else "iter", "")
-            self._join([(given, end), (given, port)], at, into)
-        else:
-            self._note_written_value(node, given, flow.bindings)
-            self._note_refused_given(control, given, flow, at, made)
 
     def _callee_of(self, call: cst.Call, into: _Body) -> tuple[str, bool]:
         """What a call of a body calls, by the module's names, and whether
@@ -7048,6 +6447,7 @@ class RewriteEngine:
         line = (into.place(call) or (0,))[0]
         inner.sure = flow.sure and (flow.parent is None or line in flow.reach)
         inner.reach = engine._unread_reader().connects(helper.line)
+        engine._note_gone_calls(helper.line, inner)
         for name, number in arguments.values.items():
             inner.give(name, _of_a_helper(held[number], here=here))
             function_name = self._function_name(arguments.every[number], into)
@@ -7066,10 +6466,6 @@ class RewriteEngine:
                 inner.connects[name] = joins  # `by=connect`, of its file's top level
             if (own := _string_constant(default)) is not None:
                 inner.ends[name] = _OwnPort(own)
-        for name, number in arguments.values.items():
-            passed = arguments.every[number]
-            if isinstance(passed, cst.Name) and flow.holds_a_port(passed.value):
-                inner.ports.add(name)
         if helper.on_first:
             self._give_its_object(function, call, into, inner, here=here)
         said, inner.unread = inner.unread, inner.unread if here else []
@@ -7080,9 +6476,8 @@ class RewriteEngine:
             # `def wire(a, b): connect(a.Out, b.In)`
             body = cst.IndentedBlock(body=[cst.SimpleStatementLine(body=body.body)])
         assert isinstance(body, cst.IndentedBlock)
-        reading = _Body(inner, engine._source_positions() or {}, function, into.file, into.scope)
+        reading = _Body(inner, engine._source_positions() or {}, function, into.file)
         reading.helpers, reading.kept = into.helpers | {helper}, kept
-        reading.blocks = into.blocks
         engine._read_body(body, reading)
         if reading.may_have_ended and here:
             self._given_after_all(function, call, reading, into)
@@ -7120,21 +6515,6 @@ class RewriteEngine:
         of_class = any(_expr_to_code(d.decorator) == "classmethod" for d in function.decorators)
         inner.owners[name] = (made_by or callee.rpartition(".")[0], of_class)
 
-    def _matches_scope_with(self, stmt: cst.With, scope_control: str, scope_branch: str | None) -> bool:
-        for item in stmt.items:
-            target = item.item
-            if isinstance(target, cst.Attribute) and isinstance(target.value, cst.Name):
-                if target.value.value != scope_control:
-                    continue
-                if scope_branch == "then" and target.attr.value == "then":
-                    return True
-                if scope_branch == "else" and target.attr.value == "else_":
-                    return True
-            if isinstance(target, cst.Name):
-                if target.value == scope_control and scope_branch in (None, "body"):
-                    return True
-        return False
-
     def _child_blocks(self, stmt: cst.BaseStatement) -> Iterable[cst.IndentedBlock]:
         if isinstance(stmt, cst.With):
             if isinstance(stmt.body, cst.IndentedBlock):
@@ -7155,99 +6535,6 @@ class RewriteEngine:
                         yield handler.body
                 if isinstance(stmt.orelse, cst.Else) and isinstance(stmt.orelse.body, cst.IndentedBlock):
                     yield stmt.orelse.body
-
-    def _find_scope_block(
-        self,
-        body: cst.IndentedBlock,
-        scope_control: str | None,
-        scope_branch: str | None,
-    ) -> cst.IndentedBlock:
-        if not scope_control:
-            return body
-        for stmt in body.body:
-            if isinstance(stmt, cst.With) and self._matches_scope_with(stmt, scope_control, scope_branch):
-                if isinstance(stmt.body, cst.IndentedBlock):
-                    return stmt.body
-            for child in self._child_blocks(stmt):
-                try:
-                    return self._find_scope_block(child, scope_control, scope_branch)
-                except RewriteError:
-                    continue
-        raise RewriteError(
-            message="Scope not found",
-            diagnostic={"file": self.file_path, "scope": scope_control},
-        )
-
-    def _matches_control_with_any(self, stmt: cst.With, name: str) -> bool:
-        for item in stmt.items:
-            target = item.item
-            if isinstance(target, cst.Attribute) and isinstance(target.value, cst.Name):
-                if target.value.value == name:
-                    return True
-            if isinstance(target, cst.Name) and target.value == name:
-                return True
-        return False
-
-    def _update_scope_body(
-        self,
-        fn: cst.FunctionDef,
-        scope_control: str | None,
-        scope_branch: str | None,
-        new_block: cst.IndentedBlock,
-    ) -> None:
-        if not scope_control:
-            self._update_function_body(fn, new_block)
-            return
-
-        class _ScopeRewriter(_WorkflowBodyTransformer):
-            def __init__(self, matcher: RewriteEngine, control: str, branch: str | None, body: cst.IndentedBlock) -> None:
-                super().__init__(fn)
-                self._matcher = matcher
-                self._control = control
-                self._branch = branch
-                self._body = body
-                self.updated = False
-
-            def leave_With(self, original_node: cst.With, updated_node: cst.With) -> cst.With:
-                if self.updated:
-                    return updated_node
-                if self._matcher._matches_scope_with(original_node, self._control, self._branch):
-                    self.updated = True
-                    return updated_node.with_changes(body=self._body)
-                return updated_node
-
-        rewriter = _ScopeRewriter(self, scope_control, scope_branch, new_block)
-        updated = fn.visit(rewriter)
-        if not rewriter.updated or not isinstance(updated, cst.FunctionDef):
-            raise RewriteError(
-                message="Scope not found",
-                diagnostic={"file": self.file_path, "scope": scope_control},
-            )
-        self._replace_node(fn, updated)
-
-    def _collect_assigned_names(self, fn: cst.FunctionDef) -> set[str]:
-        names: set[str] = set()
-
-        class _Visitor(cst.CSTVisitor):
-            def visit_Assign(self, node: cst.Assign) -> None:
-                for target in node.targets:
-                    if isinstance(target.target, cst.Name):
-                        names.add(target.target.value)
-
-            def visit_AnnAssign(self, node: cst.AnnAssign) -> None:
-                if isinstance(node.target, cst.Name):
-                    names.add(node.target.value)
-
-        fn.visit(_Visitor())
-        return names
-
-    def _unique_name(self, base: str, taken: set[str]) -> str:
-        if base not in taken:
-            return base
-        idx = 2
-        while f"{base}_{idx}" in taken:
-            idx += 1
-        return f"{base}_{idx}"
 
     def _update_function_body(self, fn: cst.FunctionDef, new_body: cst.IndentedBlock) -> None:
         """Give workflow def `fn` (that node, not every def of its name: a
@@ -7270,12 +6557,6 @@ class RewriteEngine:
                 if not actor or not port:
                     raise RewriteError(message="actor port requires actor and port")
                 return f"{actor}.{port}"
-            if kind == "control":
-                control = str(spec.get("control", ""))
-                port = str(spec.get("port", ""))
-                if not control or not port:
-                    raise RewriteError(message="control port requires control and port")
-                return f"{control}.{port}"
         raise RewriteError(message="Invalid port spec")
 
     def end_given(self, given: str, side: str) -> tuple[str, bool]:
@@ -7618,12 +6899,9 @@ class RewriteEngine:
                 diagnostic={"code": "invalid_expression", "node": node, "port": given},
             )
 
-        if workflow or (ports and "control" in ports[0]):
-            # A construct's port, or a workflow's, is written by its name. One
-            # that a construct does not have is one still to an edit: a
-            # connection of it is deleted, and a new one refused as what it is
-            # (`NO_OUT`, `NO_PORT`).
-            if not workflow or any(p["name"] == given for p in ports):
+        if workflow:
+            # A workflow's port is written by its name.
+            if any(p["name"] == given for p in ports):
                 return by_its_name()
             if ports_told(index, self.file_path, ref) is not None:
                 raise RewriteError(
@@ -7711,8 +6989,6 @@ class RewriteEngine:
         name: str,
         params: dict[str, Any] | None = None,
         expressions: dict[str, Any] | None = None,
-        scope_control: str | None = None,
-        scope_branch: str | None = None,
         importFrom: str | None = None,
         definedIn: str | None = None,
     ) -> None:
@@ -7729,8 +7005,7 @@ class RewriteEngine:
         fn, body = self._get_workflow_body(workflow)
         self._refuse_taken(fn, name)
         self._refuse_shadowing(fn, name, type_name)
-        target_block = self._find_scope_block(body, scope_control, scope_branch)
-        target_body = list(target_block.body)
+        target_body = list(body.body)
         # The line the node lands on: an expression reads the workflow's
         # names bound above it, not one a later statement binds.
         at = self._find_insert_index(target_body, "node")
@@ -7759,9 +7034,9 @@ class RewriteEngine:
             reads.append(value)
             args.append(_keyword_arg(str(key), value))
             written.add(str(key))
-        place = self._place(fn, [target_block], "node", reads)
+        place = self._place(fn, [body], "node", reads)
         if place is None:
-            self._refuse_no_place(fn, target_block, reads, f"'{name}' was not added")
+            self._refuse_no_place(fn, body, reads, f"'{name}' was not added")
         # Where the type comes from is settled before anything is written.
         # A task or workflow of the project wins over a builtin of the name
         # (`@workflow def filter`) unless this file binds the name itself.
@@ -7788,8 +7063,7 @@ class RewriteEngine:
         stmt = cst.SimpleStatementLine([assign])
         at = place[1]
         new_stmt_body = self._strip_placeholder_pass([*target_body[:at], stmt, *target_body[at:]])
-        new_block = target_block.with_changes(body=new_stmt_body)
-        self._update_scope_body(fn, scope_control, scope_branch, new_block)
+        self._update_function_body(fn, body.with_changes(body=new_stmt_body))
         # A type defined in another module, the way a workflow instance's is,
         # needs its import; one this file already binds does not.
         if import_from and not bound:
@@ -8957,12 +8231,7 @@ class RewriteEngine:
         _say_sides(nodes, edges)
         ends = self._static_ends(fn, nodes)
         elsewhere.extend(
-            _say_refused_edges(
-                nodes,
-                _refused_edges(
-                    nodes, edges, self._comes_to(fn), ends, block_of=self._construct_named
-                ),
-            )
+            _say_refused_edges(nodes, _refused_edges(nodes, edges, self._comes_to(fn), ends))
         )
         # A pair of ports connected twice is one edge, as at run time
         # (`graph.WorkflowGraph.add_connection`): no two edges of one
@@ -8970,17 +8239,6 @@ class RewriteEngine:
         kept: list[dict[str, Any]] = []
         pairs: set[str] = set()
         unknown = _bound_more_than_once(nodes) | _named_unknown(nodes)
-        # Said where all is read: what is not may feed a node that else waits.
-        for one in self._waits_for_itself(nodes, edges) if not (unread or elsewhere) else ():
-            for node in nodes:
-                if node.get("id") == one.about and one.about not in unknown:
-                    noted = node.setdefault("metadata", {}).setdefault("diagnostics", [])
-                    noted.append({
-                        "severity": "warning",
-                        "code": one.code,
-                        "message": one.message,
-                        "location": _written_at(one.edge),
-                    })
         for edge in edges:
             if "edgeId" in edge and not _touches(edge, unknown):
                 if edge["edgeId"] in pairs:
@@ -8988,7 +8246,7 @@ class RewriteEngine:
                 pairs.add(edge["edgeId"])
             kept.append(edge)
         edges[:] = kept
-        # Each scope's edges are numbered from `e1`: one of a graph is its own.
+        # Each helper's edges are numbered from `e1`: one of a graph is its own.
         for number, edge in enumerate(edges, start=1):
             edge["id"] = f"e{number}"
             if not _with_calls:
@@ -9191,8 +8449,8 @@ class RewriteEngine:
         """Give the exported graph its ports, in place, from the source alone.
 
         Each node gets `ports`: those its class declares in `class Ports:` (a
-        nested workflow's `inputs` and `outputs`, a control construct's own),
-        read through the project so a class imported from another file is
+        nested workflow's `inputs` and `outputs`), read through the project so
+        a class imported from another file is
         followed, then any port a connection names that the declaration does
         not have. The id of a port is the `portId` the edges already end on.
 
@@ -9202,11 +8460,6 @@ class RewriteEngine:
         declared one, connected or not, and any a connection only names.
         Without them an edge of the file has no element to end on, and a
         reader of this graph can draw its nodes and nothing else.
-
-        A control construct gets the `label` the runtime names it by (`loop`,
-        `loop_1`, `if`), which is not the name the source binds it to. A
-        reader that keys a drawing on labels then lays this graph out as it
-        does the runtime's, a node of a shared label resolved the same way.
 
         A class of another file that does not parse is read from the repaired
         text of that file, so a port declared on a faulty line is not among
@@ -9249,7 +8502,6 @@ class RewriteEngine:
         declared_by_ref: dict[str, list[dict[str, object]]] = {}
         said_by_ref: dict[str, Any] = {}
         by_name: dict[str, dict[str, Any]] = {}
-        controls: dict[str, int] = {}
         defined: dict[str, Any] = {}
         refusals: dict[str, dict[str, Any]] = {}
         # The tree of the text the engine holds, which the index was given
@@ -9259,7 +8511,6 @@ class RewriteEngine:
         held_tree = index.tree(Path(self.file_path).resolve())
         the_workflows = self._names_the_workflow_binds(fn, held_tree)
         unknown = _bound_more_than_once(nodes) | _named_unknown(nodes)
-        last_of = {str(node.get("id", "")): node for node in nodes}
         values: dict[int, list[dict[str, Any]]] = {}
         for entry_of_value, shown_on in self._ports_used_as_values(fn, nodes):
             values.setdefault(id(shown_on), []).append(entry_of_value)
@@ -9357,31 +8608,6 @@ class RewriteEngine:
                     if doubt.at is not None:
                         notice["location"] = _place_in(self.file_path, here, doubt.at)
                     notices.append(notice)
-            if any(entry.get("control") for entry in declared_by_ref[ref]) and name not in unknown:
-                control_kind = str(declared_by_ref[ref][0]["control"])
-                alone = self._no_source_notice(fn, node, control_kind, edges)
-                if alone is not None:
-                    notices.append(alone)
-                ungiven = self._no_branch_notice(fn, node, control_kind, edges)
-                if ungiven is not None:
-                    notices.append(ungiven)
-                # What it does not have, the `out` of before 1.5.0 or a branch:
-                # its connection is refused (`_connection_rules`), and drawn.
-                its_own = {word for word, _side, _type in CONTROL_PORTS[control_kind]}
-                for end, direction in (
-                    pair for edge in edges for pair in ((edge["from"], "out"), (edge["to"], "in"))
-                ):
-                    word = str(end.get("port", ""))
-                    if end.get("nodeId") == name and word and word not in its_own:
-                        its_own.add(word)
-                        direction = "out" if word == "out" else direction
-                        gone = port(f"n:{name}:p:{word}", word, direction, "any", "control")
-                        ports.append({**gone, "isErrored": True})
-                twice = self._two_sources_notice(fn, node, control_kind, edges)
-                if twice is not None:
-                    notices.append(twice)
-                    if twice["severity"] == "error":
-                        refusals.setdefault(twice["message"], copy.deepcopy(twice))
             notices.extend(values.get(id(node), []))
             node["ports"] = ports
             if notices:
@@ -9444,18 +8670,6 @@ class RewriteEngine:
                         annotation["arguments"] = arguments
                     noted["definitionAnnotations"] = [annotation]
             by_name.setdefault(name, node)
-            known = declared_by_ref[ref]
-            control = str(known[0].get("control", "")) if known else ""
-            if control:
-                # `graph.WorkflowGraph.register_control_node`: the first of a
-                # kind is the kind, the next ones are numbered from 1; then
-                # named as the body binds it (`rename_control_node`), the last
-                # one bound to its name.
-                seen = controls.get(control, 0)
-                controls[control] = seen + 1
-                node["label"] = f"{control}_{seen}" if seen else control
-                if name.isidentifier() and last_of.get(name) is node and not node.get("unnamed"):
-                    node["label"] = name
 
         # A class wfpy refuses is an error of the graph too, once a class.
         elsewhere: list[dict[str, Any]] = list(refusals.values())
@@ -10103,11 +9317,8 @@ class RewriteEngine:
         to_expr: str | None = None,
         from_port: Any | None = None,
         to_port: Any | None = None,
-        scope_control: str | None = None,
-        scope_branch: str | None = None,
     ) -> None:
         fn, body = self._get_workflow_body(workflow)
-        target_block = self._find_scope_block(body, scope_control, scope_branch)
         # A port of a spec is named as a diagram shows it, one of an expression
         # as Python does: either is written by its attribute. From here on both
         # ends are expressions, whichever form the caller gave: the sidecar's
@@ -10126,8 +9337,7 @@ class RewriteEngine:
             *self._port_not_read(workflow, source, "out", from_expr, from_by_port, "Connected"),
             *self._port_not_read(workflow, target, "in", to_expr, to_by_port, "Connected"),
         ]
-        self._refuse_a_second_source(from_expr, to_expr, workflow)
-        joined_at = self.connection_written(fn, target_block, from_expr, to_expr)
+        joined_at = self.connection_written(fn, body, from_expr, to_expr)
         if joined_at is None:
             sources = self._texts_of_end(fn, plain_end_text(from_expr), "out")
             targets = self._texts_of_end(fn, plain_end_text(to_expr), "in")
@@ -10146,28 +9356,21 @@ class RewriteEngine:
             _parse_user_expression(from_expr, "the connection's source"),
             _parse_user_expression(to_expr, "the connection's target"),
         ]
-        # The scope asked for, or the workflow's own body where the scope has
-        # no place below both nodes: a connection runs the same in both.
-        blocks = [target_block] if target_block is body else [target_block, body]
         named = self._connect_named(fn)
         call = cst.Call(func=named, args=[cst.Arg(value=end) for end in ends])
-        place = self._place(fn, blocks, "connect", [call])
+        place = self._place(fn, [body], "connect", [call])
         if place is None:
             self._refuse_no_place(fn, body, ends)
-        block, at = place
-        if block is not target_block:
-            scope_control = scope_branch = None
+        at = place[1]
         before = self.module, self._drawn_graph(workflow)
         stmt = cst.SimpleStatementLine([cst.Expr(call)])
-        new_stmt_body = self._strip_placeholder_pass([*block.body[:at], stmt, *block.body[at:]])
-        new_block = block.with_changes(body=new_stmt_body)
-        self._update_scope_body(fn, scope_control, scope_branch, new_block)
+        new_stmt_body = self._strip_placeholder_pass([*body.body[:at], stmt, *body.body[at:]])
+        self._update_function_body(fn, body.with_changes(body=new_stmt_body))
         if not isinstance(named, cst.Name) or not self._binds(named.value, fn):
             # A file that says `wfpy.connect`, or connects nothing yet.
-            self._import_control(named)
+            self._import_connect(named)
         self._refuse_connection(workflow, stmt, from_expr, to_expr, *before)
         self._warn_in_doubt(workflow, stmt, ends, "Connected")
-        self._warn_of_broken_joins(workflow, before[0], "Connected")
         self._warn_not_read(not_read)
 
     def _refuse_connection(
@@ -10184,9 +9387,7 @@ class RewriteEngine:
         (`graph.refused_connections`). Read from the graph the edit leaves, so
         that whatever name an end is written by it is the port of the node it
         names there; `drawn` is the graph before it, which has the line of
-        another `connect()` as the file has it. `stmt` may be what makes an
-        `if_` or a `loop` given a port (`_refuse_given`), whose own port is
-        `to_expr`."""
+        another `connect()` as the file has it."""
         fn, _body = self._get_workflow_body(workflow)
         left = self._drawn_graph(workflow)
         nodes, edges = left["nodes"], left["edges"]
@@ -10209,7 +9410,6 @@ class RewriteEngine:
                     lambda line: line == at or comes_to(line),
                     ends,
                     lambda edge: None if edge is written else lines.get(edge.get("edgeId")),
-                    self._construct_named,
                 )
                 if one.edge is written
             ),
@@ -10223,10 +9423,6 @@ class RewriteEngine:
             details["line"] = lines.get(refused.other.get("edgeId"))
         elif refused.code in (WRONG_SOURCE, WRONG_TARGET):
             details["endpoint"] = from_expr if refused.code == WRONG_SOURCE else to_expr
-        elif refused.code == CROSS_SCOPE:
-            scope_of = {str(node.get("id")): node.get("scope") for node in nodes}
-            details["sourceScope"] = scope_of[written["from"]["nodeId"]]
-            details["targetScope"] = scope_of[written["to"]["nodeId"]]
         elif refused.code == TYPE_MISMATCH:
             gives, takes = source.type, target.type
             of_one = feeds(gives, takes)  # refused for their extensions
@@ -10238,155 +9434,6 @@ class RewriteEngine:
         raise RewriteError(
             message=refused.message, diagnostic={"code": refused.code, "details": details}
         )
-
-    def _broken_joins(self, workflow: str | None) -> dict[tuple[str, str], _Broken] | None:
-        """The connections of the workflow as the engine holds it, by their ends,
-        that a run refuses, and those of an `if_` that waits for itself; None of
-        a workflow that the drawing does not find."""
-        try:
-            drawn = self._drawn_graph(workflow)
-        except RewriteError:
-            return None
-        fn, _body = self._get_workflow_body(workflow)
-        nodes, edges = drawn["nodes"], drawn["edges"]
-        refused = _refused_edges(
-            nodes,
-            edges,
-            self._comes_to(fn),
-            self._static_ends(fn, nodes),
-            block_of=self._construct_named,
-        )
-        broken = [_Broken(one.edge, one.code, one.message) for one in refused]
-        found: dict[tuple[str, str], _Broken] = {}
-        for one in (*broken, *self._waits_for_itself(nodes, edges)):
-            found.setdefault((_written_end(one.edge["from"]), _written_end(one.edge["to"])), one)
-        return found
-
-    def _warn_of_broken_joins(self, workflow: str | None, before: cst.Module, did: str) -> None:
-        """Say of each connection that was sound in the file ``before`` this op,
-        and that the op did not write, that it is so no more. The edit is made,
-        since a group of nodes is moved one at a time."""
-        broken = self._broken_joins(workflow)
-        if not broken:
-            return
-        # Drawn a second time only where there is something to say.
-        edited = self.module
-        try:
-            self._set_module(before)
-            already = self._broken_joins(workflow)
-        finally:
-            self._set_module(edited)
-        said = self._said(did)
-        when = "now" if said == did else "then"  # asked, and not made
-        for ends, one in broken.items():
-            was = None if already is None else already.get(ends)
-            if already is not None and (was is None or was.code != one.code):
-                self.warnings.append({
-                    "code": one.code,
-                    "message": f"{said}, but {when} {one.message}",
-                    "line": _written_line(one.edge),
-                })
-
-    def _waits_for_itself(
-        self, nodes: list[dict[str, Any]], edges: list[dict[str, Any]]
-    ) -> Iterator[_Broken]:
-        """Each connection under which an `if_` waits for itself, in the words of
-        the runtime's drawing (`_constructs.waiting_for_itself`)."""
-        refs = {str(node.get("id", "")): str(node.get("ref", "")) for node in nodes}
-        made = {
-            f"{id(node)}:if-{branch}": str(node.get("id", ""))
-            for node in nodes
-            for branch in RESULT_OF
-        }
-        joins = []
-        for edge in edges:
-            taker = str(edge["to"].get("nodeId") or "")
-            giver, port = str(edge["from"].get("nodeId") or ""), str(edge["to"].get("port", ""))
-            joins.append((giver, taker if taker in refs else "", port))
-        # A value written in its call is a choice that waits for nothing.
-        inside: dict[str, set[str]] = {
-            taker: set()
-            for _giver, taker, port in joins
-            if taker and port == "cond" and self._control_kind(refs[taker]) == "if"
-        }
-        if not inside:
-            return
-        for node in nodes:
-            for block in self._blocks_of.get(id(node), (None, None))[1] or ():
-                if (around := made.get(block, "")) in inside:
-                    inside[around].add(str(node.get("id", "")))
-        reads: dict[str, bool] = {}
-
-        def only_reads(name: str) -> bool:
-            if refs[name] not in reads:
-                reads[refs[name]] = self._only_reads(refs[name])
-            return reads[refs[name]]
-
-        for number, name, into_cond in waiting_for_itself(joins, inside, only_reads):
-            edge = edges[number]
-            gives, takes = _written_end(edge["from"]), _written_end(edge["to"])
-            said = waits_for_itself_notice(name, gives, takes, into_cond, _written_at(edge))
-            yield _Broken(edge, WAITS_FOR_ITSELF, said, name)
-
-    def _only_reads(self, ref: str) -> bool:
-        """Whether a node of `ref` is known to give nothing before it is given
-        something: a class of the project, each action of which reads a port, or
-        an agent that is not let fire without input. An action that does not say
-        what it reads reads every input (`core.action`)."""
-        from wfpy._action_keys import _static_actions
-        from wfpy._node_rules import _inferred_of
-        from wfpy._project_index import declared_as, declared_ports
-
-        if self._control_kind(ref) is not None:
-            return True
-        index = self._drawn_index()
-        found = declared_as(index, self.file_path, ref)
-        if found is None or found[0] == "workflow":
-            return False
-        kind, definition = found
-        if kind == "agent":
-            return _reads_to_fire(index.definition_node(definition))
-        ports = declared_ports(index, self.file_path, ref)
-        if ports and _inferred_of(index, definition, kind, ports) is not None:
-            return True
-        read = _static_actions(index, definition)
-        if read is None or not read.actions or read.unsure:
-            return False
-        return all(
-            (reads := action.keywords.get("consumes")) is None
-            or isinstance(reads, ast.Dict) and bool(reads.keys)
-            for action in read.actions.values()
-        )
-
-    def _before(self, workflow: str | None) -> tuple[cst.Module, dict[str, Any]] | None:
-        """The file and its graph before an edit, for `_refuse_given`; None of
-        a workflow that the drawing does not find (`@w.workflow`)."""
-        try:
-            return self.module, self._drawn_graph(workflow)
-        except RewriteError:
-            return None
-
-    def _refuse_given(
-        self,
-        workflow: str | None,
-        kind: str,
-        name: str,
-        made: cst.CSTNode,
-        given: str,
-        before: tuple[cst.Module, dict[str, Any]] | None,
-    ) -> None:
-        """Refuse the port `given` to the `if_` or the `loop` (`kind`) called
-        `name`, which this op wrote at `made`, where `connect` would refuse
-        it: it is the same connection."""
-        if before is None or not _node_and_port(plain_end_text(given))[1].isidentifier():
-            return
-        into = f"{name}.{'cond' if kind == 'if' else 'iter'}"
-        line, left = self._line_of(made), self._drawn_graph(workflow)
-        if any(
-            _written_line(edge) == line and _written_end(edge["to"]) == into
-            for edge in left["edges"]
-        ):
-            self._refuse_connection(workflow, made, given, into, *before)
 
     def _drawn_index(self) -> Any:
         """The project's files as a drawing reads them, this one as the engine
@@ -10403,31 +9450,6 @@ class RewriteEngine:
             index.use_text(self.file_path, self.module.code)
             cached = self._ports_index_cache = (self.module, index)
         return cached[1]
-
-    def _may_be_given(self, name: str, of: str) -> bool:
-        """Whether a line of this file may give an object an attribute `name`, or
-        code that is not in it may give `of` one: what `of` is handed to."""
-        tree = self._drawn_index().tree(Path(self.file_path).resolve())
-        if tree is None:
-            return True
-        here = {part.name for part in tree.body if isinstance(part, ast.FunctionDef)}
-        return any(
-            isinstance(part, ast.Name) and part.id in ("setattr", "vars")
-            or isinstance(part, ast.Attribute)
-            and (
-                part.attr in ("__dict__", "__setattr__")
-                or part.attr == name and isinstance(part.ctx, ast.Store)
-            )
-            or isinstance(part, ast.Call)
-            and not (isinstance(part.func, ast.Name) and part.func.id in {"connect", *here})
-            and any(
-                isinstance(given, ast.Name) and given.id == of
-                for arg in (*part.args, *(keyword.value for keyword in part.keywords))
-                for given in ast.walk(arg)
-                if not isinstance(arg, ast.Attribute)  # `c.cond`: a port of it
-            )
-            for part in ast.walk(tree)
-        )
 
     def _static_ends(
         self, fn: cst.FunctionDef, nodes: list[dict[str, Any]]
@@ -10466,21 +9488,9 @@ class RewriteEngine:
             found = ports_of(of_class.pop()) if len(of_class) == 1 else None
             if of in withheld:
                 return End(f"{of}.{port}", of)
-            scopes: tuple[str, ...] = ()
-            branches: dict[str, str] | None = None
-            if len(held) == 1:
-                branches = {name: f"{id(held[0])}:if-{name}" for name in RESULT_OF}
-                _node, blocks = self._blocks_of.get(id(held[0]), (None, None))
-                scopes = ("scope:root", *blocks) if blocks is not None else ()
             if found is None:
-                return End(f"{of}.{port}", of, scopes=scopes)
-            kind, ports = found
-            if kind in ("if", "loop"):
-                control = end_of_control(f"{of}.{port}", of, port, kind, scopes, branches)
-                if control.no_port and port not in BRANCHES and self._may_be_given(port, of):
-                    return End(f"{of}.{port}", of, scopes=scopes)
-                return control
-            return end_of_node(of, port, giving, ports, scopes)
+                return End(f"{of}.{port}", of)
+            return end_of_node(of, port, giving, found[1])
 
         return end
 
@@ -10596,15 +9606,8 @@ class RewriteEngine:
                         and any(_same_endpoint(ends[1].value, text) for text in targets)
                     ):
                         found.append(called.written)
-                for small in node.body:
-                    for call, given, to in engine._given_ends(small):
-                        if any(_same_endpoint(given, text) for text in sources) and any(
-                            text in targets for text in to
-                        ):
-                            found.append(call)
                 return False
 
-        engine = self
         if everywhere:
             fn.body.visit(_Connects())
         else:
@@ -10688,7 +9691,6 @@ class RewriteEngine:
     def delete_node(self, *, workflow: str | None = None, name: str) -> None:
         fn, _ = self._get_workflow_body(workflow)
         self._refuse_no_node(fn, name, workflow)
-        engine = self
 
         def is_of_the_node(expr: cst.BaseExpression) -> bool:
             if isinstance(expr, cst.Call) and _expr_to_code(expr.func) == "getattr":
@@ -10705,19 +9707,6 @@ class RewriteEngine:
                 self._node_name = node_name
                 self._in_target_fn = True
                 self.removed = False
-
-            def _without_its_ports(
-                self, line: cst.SimpleStatementLine | cst.RemovalSentinel
-            ) -> cst.SimpleStatementLine | cst.RemovalSentinel:
-                # `c = if_(p.Out)` of the node `p`: `c` stays, given nothing.
-                if not isinstance(line, cst.SimpleStatementLine):
-                    return line
-                for place, small in enumerate(line.body):
-                    for call, given, _to in engine._given_ends(small):
-                        if is_of_the_node(given):
-                            line = _with_small(line, place, _giving_nothing(small, call, given))
-                            return self._without_its_ports(line)
-                return line
 
             def leave_SimpleStatementLine(
                 self,
@@ -10740,8 +9729,8 @@ class RewriteEngine:
                     line = _line_without(original_node, gone)
                     if not isinstance(line, cst.SimpleStatementLine):
                         return line
-                    return self._without_its_ports(without(line, line))
-                return self._without_its_ports(without(original_node, updated_node))
+                    return without(line, line)
+                return without(original_node, updated_node)
 
         transformer = _RemoveNode(fn, name)
         updated = fn.visit(transformer)
@@ -10806,7 +9795,6 @@ class RewriteEngine:
         connects = self._connects(fn)
         last = fn.body.body[-1] if fn.body.body else None
         unread = self._unread_names(fn)
-        engine = self
 
         class _RemoveEdge(_WorkflowBodyTransformer):
             def __init__(
@@ -10824,17 +9812,6 @@ class RewriteEngine:
             ) -> cst.SimpleStatementLine | cst.RemovalSentinel:
                 if not self._in_target_fn or self.removed:
                     return updated_node
-                for place, small in enumerate(original_node.body):
-                    for call, given, targets in engine._given_ends(small):
-                        # `c = if_(p.Out)`: the construct stays, given nothing.
-                        if any(_same_endpoint(given, text) for text in self._sources) and any(
-                            text in self._targets for text in targets
-                        ):
-                            self.removed = True
-                            found[id(call)] = call
-                            return _with_small(
-                                original_node, place, _giving_nothing(small, call, given)
-                            )
                 calls = list(calls_in(original_node))
                 for called in calls:
                     ends = _connect_ends(called.call) if connects(called.written) else None
@@ -10988,14 +9965,6 @@ class RewriteEngine:
         fn, body = self._get_workflow_body(workflow)
         self._refuse_no_node(fn, entity, workflow)
         made = self._instance_assign(fn, entity)
-        kind = None
-        not_read: list[_PortNotRead] = []
-        if made is not None and isinstance(made.value, cst.Call):
-            kind = self._control_kind(_expr_to_code(made.value.func))
-        if kind is not None and parameterName == _GIVEN_AS[kind]:
-            # What a new `if_` or `loop` is refused for.
-            newValue, not_read = self._given_as_written(kind, newValue, workflow, "Changed")
-            value = _parse_user_expression(newValue, f"the value of {entity}.{parameterName}")
         if made is not None:
             value = _rebased(value, self._indent_of(made))
         self._refuse_unbound(
@@ -11008,13 +9977,6 @@ class RewriteEngine:
             if isinstance(maker.func, cst.Name):
                 self._refuse_variadic(maker.func.value, str(parameterName), entity)
         positional = self._refuse_unwritable_argument(made, entity, parameterName)
-        given_to, before = None, None
-        if made is not None and isinstance(made.value, cst.Call):
-            if kind is not None and parameterName == _GIVEN_AS[kind]:
-                self._refuse_a_value_beside(kind, entity, value, workflow)
-                given_to, before = kind, self._before(workflow)
-                if made.value.args and made.value.args[0].keyword is None:
-                    positional = 0  # `if_(flag)`: its one argument
 
         class _UpdateParam(_WorkflowBodyTransformer):
             def __init__(self) -> None:
@@ -11072,16 +10034,7 @@ class RewriteEngine:
                 ),
                 diagnostic={"code": "node_not_found", "name": entity},
             )
-        # That statement alone: the lines `_warn_not_read` says are of the
-        # nodes read before the edit, as the edit leaves them.
         self._replace_node(*transformer.updated)
-        if given_to is not None:
-            made = self._instance_assign(self._get_workflow_body(workflow)[0], entity)
-            if made is not None:
-                self._refuse_given(
-                    workflow, given_to, entity, made, _expr_to_code(value), before
-                )
-        self._warn_not_read(not_read)
 
     @_checks_agent_arguments
     def update_definition_annotation(
@@ -12714,19 +11667,6 @@ class RewriteEngine:
                         )
                         if end is not None and at != end:
                             self._other_end.add(id(arg.value))
-                elif self._given(node):
-                    # `if_(x.Port)`: the source of a connection.
-                    self._connects += 1
-                    if end == 1:
-                        self._other_end.add(id(_given_to_control(node)))
-
-            def _given(self, call: cst.Call) -> bool:
-                given = _given_to_control(call)
-                return (
-                    given is not None
-                    and _port_of(given) is not None
-                    and engine._control_kind(_expr_to_code(call.func)) is not None
-                )
 
             def _unfollowed(self, node: cst.CSTNode) -> None:
                 if self._rename or unfollowed is None or id(node) in read:
@@ -12735,7 +11675,7 @@ class RewriteEngine:
                 unfollowed.append((text if len(text) <= 60 else text[:57] + "...", engine._line_of(node)))
 
             def leave_Call(self, original_node: cst.Call, updated_node: cst.Call) -> cst.Call:
-                if self._is_connect(original_node) or self._given(original_node):
+                if self._is_connect(original_node):
                     self._connects -= 1
                 args = original_node.args
                 if (
@@ -14768,180 +13708,11 @@ class RewriteEngine:
         if "Any" in value:
             self._set_module(self._ensure_any_import(self.module))
 
-    def _given_as_written(
-        self, kind: str, given: str, workflow: str | None, did: str
-    ) -> tuple[str, list[_PortNotRead]]:
-        """What a new `if_` or `loop` (``kind``: `if`, `loop`) is given, as
-        the source writes it (`port_as_written`), and what to warn of where
-        that is not read (`_port_not_read`: an editor gives it as an
-        expression alone, a port by the word a diagram shows). A port is the
-        source of a connection, which `_refuse_given` holds to the rules once
-        it is written. A node given for its port, and for a `loop` a value written out that
-        it cannot go through, are refused in the words of the run, which
-        would refuse the line."""
-        from wfpy._project_index import declared_ports
-        from wfpy._unread_blocks import NODE_NOT_PORT, NOT_ITERABLE
-        from wfpy.graph import given_node_message, not_a_list_message
-
-        call = "if_()" if kind == "if" else "loop()"
-        expr = self.port_as_written(given, "out", workflow)
-        plain = plain_end_text(expr.strip())
-        try:
-            drawn = self._drawn_nodes(workflow)
-        except RewriteError:
-            # A workflow the drawing does not find (`@w.workflow`): nothing
-            # is known of its nodes, so nothing is refused for them.
-            drawn = []
-        node = next((n for n in drawn if n["id"] == plain), None)
-        if node is not None and plain.isidentifier():
-            index, ref = self._project(), str(node.get("ref", ""))
-            ports = [
-                str(port["attr"])
-                for port in declared_ports(index, self.file_path, ref) or []
-                if port["direction"] == "out"
-            ]
-            raise RewriteError(
-                message=given_node_message(call, plain, ports),
-                diagnostic={"code": NODE_NOT_PORT, "name": plain},
-            )
-        if kind == "loop":
-            try:
-                value = ast.literal_eval(plain)
-            except (ValueError, TypeError, SyntaxError, MemoryError, RecursionError):
-                value = None  # an expression: what it gives is the run's to say
-            if value is not None and not hasattr(type(value), "__iter__"):
-                raise RewriteError(
-                    message=not_a_list_message(value),
-                    diagnostic={"code": NOT_ITERABLE},
-                )
-        return expr, self._port_not_read(workflow, given, "out", expr, True, did)
-
-    def create_if(
-        self,
-        *,
-        workflow: str | None = None,
-        name: str,
-        condition_expr: str,
-        scope_control: str | None = None,
-        scope_branch: str | None = None,
-    ) -> None:
-        self._ensure_identifier(name)
-        condition_expr, not_read = self._given_as_written("if", condition_expr, workflow, "Added")
-        fn, body = self._get_workflow_body(workflow)
-        target_block = self._find_scope_block(body, scope_control, scope_branch)
-        target_body = list(target_block.body)
-        condition = _parse_user_expression(condition_expr, "the condition")
-        self._refuse_unbound(condition, fn, "the condition")
-        place = self._place(fn, [target_block], "node", [condition])
-        if place is None:
-            self._refuse_no_place(fn, target_block, [condition], f"'{name}' was not added")
-        at, before = place[1], self._before(workflow)
-        control = self._control_named("if_", fn, name)
-        assign = cst.Assign(
-            targets=[cst.AssignTarget(target=cst.Name(name))],
-            value=cst.Call(func=control, args=[cst.Arg(value=condition)]),
-        )
-        then_block = cst.With(
-            items=[cst.WithItem(item=cst.Attribute(value=cst.Name(name), attr=cst.Name("then")))],
-            body=cst.IndentedBlock(body=[cst.SimpleStatementLine([cst.Pass()])]),
-        )
-        else_block = cst.With(
-            items=[cst.WithItem(item=cst.Attribute(value=cst.Name(name), attr=cst.Name("else_")))],
-            body=cst.IndentedBlock(body=[cst.SimpleStatementLine([cst.Pass()])]),
-        )
-        stmt = cst.SimpleStatementLine([assign])
-        new_stmt_body = self._strip_placeholder_pass(
-            [
-                *target_body[:at],
-                stmt,
-                else_block,
-                then_block,
-                *target_body[at:],
-            ]
-        )
-        new_block = target_block.with_changes(body=new_stmt_body)
-        self._update_scope_body(fn, scope_control, scope_branch, new_block)
-        self._import_control(control)
-        self._refuse_given(workflow, "if", name, stmt, condition_expr, before)
-        self._warn_not_read(not_read)
-        self._warn_in_doubt(workflow, stmt, [condition], "Added")
-
-    def create_loop(
-        self,
-        *,
-        workflow: str | None = None,
-        name: str,
-        iterable_expr: str,
-        scope_control: str | None = None,
-        scope_branch: str | None = None,
-    ) -> None:
-        self._ensure_identifier(name)
-        iterable_expr, not_read = self._given_as_written("loop", iterable_expr, workflow, "Added")
-        fn, body = self._get_workflow_body(workflow)
-        target_block = self._find_scope_block(body, scope_control, scope_branch)
-        target_body = list(target_block.body)
-        iterable = _parse_user_expression(iterable_expr, "what the loop iterates over")
-        self._refuse_unbound(iterable, fn, "what the loop iterates over")
-        place = self._place(fn, [target_block], "node", [iterable])
-        if place is None:
-            self._refuse_no_place(fn, target_block, [iterable], f"'{name}' was not added")
-        at, before = place[1], self._before(workflow)
-        control = self._control_named("loop", fn, name)
-        assign = cst.Assign(
-            targets=[cst.AssignTarget(target=cst.Name(name))],
-            value=cst.Call(func=control, args=[cst.Arg(value=iterable)]),
-        )
-        loop_block = cst.With(
-            items=[cst.WithItem(item=cst.Name(name))],
-            body=cst.IndentedBlock(body=[cst.SimpleStatementLine([cst.Pass()])]),
-        )
-        stmt = cst.SimpleStatementLine([assign])
-        new_stmt_body = self._strip_placeholder_pass(
-            [*target_body[:at], stmt, loop_block, *target_body[at:]]
-        )
-        new_block = target_block.with_changes(body=new_stmt_body)
-        self._update_scope_body(fn, scope_control, scope_branch, new_block)
-        self._import_control(control)
-        self._refuse_given(workflow, "loop", name, stmt, iterable_expr, before)
-        self._warn_not_read(not_read)
-        self._warn_in_doubt(workflow, stmt, [iterable], "Added")
-
-    def wrap_in_if(self, *, workflow: str | None = None, node_names: list[str], condition_expr: str) -> None:
-        self._wrap_in_control("if", workflow, node_names, condition_expr)
-
-    def wrap_in_loop(self, *, workflow: str | None = None, node_names: list[str], iterable_expr: str) -> None:
-        self._wrap_in_control("loop", workflow, node_names, iterable_expr)
-
-    def unwrap_control(self, *, workflow: str | None = None, name: str) -> None:
-        fn, _ = self._get_workflow_body(workflow)
-
-        class _Unwrap(_WorkflowBodyTransformer):
-            def __init__(self, matcher: RewriteEngine) -> None:
-                super().__init__(fn)
-                self._matcher = matcher
-                self.unwrapped = False
-
-            def leave_With(
-                self,
-                original_node: cst.With,
-                updated_node: cst.With,
-            ) -> cst.BaseStatement | cst.FlattenSentinel[cst.BaseStatement]:
-                if self._matcher._matches_control_with_any(original_node, name):
-                    self.unwrapped = True
-                    statements = [s for s in updated_node.body.body if isinstance(s, cst.BaseStatement)]
-                    return cst.FlattenSentinel(statements)
-                return updated_node
-
-        transformer = _Unwrap(self)
-        updated = fn.visit(transformer)
-        if not transformer.unwrapped or not isinstance(updated, cst.FunctionDef):
-            raise RewriteError(message=f"Control scope not found for {name}")
-        self._replace_node(fn, updated)
-
-    def move_node(self, *, workflow: str | None = None, name: str, target_control: str, target_scope: str) -> None:
+    def move_node(self, *, workflow: str | None = None, name: str) -> None:
+        """Move the line that makes node `name` to where a new node goes in the
+        body of the workflow, out of whatever block it is in."""
         source_fn, _ = self._get_workflow_body(workflow)
         self._refuse_no_node(source_fn, name, workflow)
-        file = self.module
 
         class _ExtractAssign(_WorkflowBodyTransformer):
             def __init__(self) -> None:
@@ -14970,129 +13741,25 @@ class RewriteEngine:
         self._replace_node(source_fn, updated)
 
         fn, body = self._get_workflow_body(workflow)
-        target_block = self._find_scope_block(body, target_control, target_scope)
-        target_body = list(target_block.body)
         moved = extractor.extracted
         values = [s.value for s in moved.body if isinstance(s, cst.Assign)]
-        place = self._place(fn, [target_block], "node", values)
+        place = self._place(fn, [body], "node", values)
         if place is None:
-            self._refuse_no_place(fn, target_block, values, "Not moved")
+            self._refuse_no_place(fn, body, values, "Not moved")
         at = place[1]
-        new_stmt_body = self._strip_placeholder_pass([*target_body[:at], moved, *target_body[at:]])
-        new_block = target_block.with_changes(body=new_stmt_body)
-        self._update_scope_body(fn, target_control, target_scope, new_block)
+        new_stmt_body = self._strip_placeholder_pass([*body.body[:at], moved, *body.body[at:]])
+        self._update_function_body(fn, body.with_changes(body=new_stmt_body))
         # The connections of the node may stand above where it is now.
         self._below_their_nodes(workflow, bound_in(moved), "Not moved", "Moved")
         self._warn_in_doubt(workflow, moved, values, "Moved")
-        self._warn_of_broken_joins(workflow, file, "Moved")
 
-    def _wrap_in_control(self, kind: str, workflow: str | None, node_names: list[str], expr: str) -> None:
-        if not node_names:
-            raise RewriteError(message="node_names is required")
-        expr, not_read = self._given_as_written(kind, expr, workflow, "Wrapped")
-        fn, body = self._get_workflow_body(workflow)
-        for name in node_names:
-            self._refuse_no_node(fn, str(name), workflow)
-        extracted: list[cst.BaseStatement] = []
-        new_body: list[cst.BaseStatement] = []
-        for stmt in body.body:
-            if isinstance(stmt, cst.SimpleStatementLine) and any(
-                m.matches(s, m.Assign(targets=[m.AssignTarget(target=m.Name(n))]))
-                for n in node_names
-                for s in stmt.body
-            ):
-                extracted.append(stmt)
-                continue
-            new_body.append(stmt)
-
-        if not extracted:
-            raise RewriteError(message="No matching nodes found")
-
-        ctrl_name = self._unique_name(f"{kind}_1", self._collect_assigned_names(fn))
-        what = "the condition" if kind == "if" else "what the loop iterates over"
-        value = _parse_user_expression(expr, what)
-        self._refuse_unbound(value, fn, what)
-        control = cst.Name(ctrl_name)
-        callee = self._control_named("if_" if kind == "if" else "loop", fn, ctrl_name)
-        assign = cst.SimpleStatementLine([
-            cst.Assign(
-                targets=[cst.AssignTarget(target=control)],
-                value=cst.Call(func=callee, args=[cst.Arg(value=value)]),
-            )
-        ])
-        scope = cst.Attribute(value=control, attr=cst.Name("then")) if kind == "if" else control
-        with_block = cst.With(
-            items=[cst.WithItem(item=scope)], body=cst.IndentedBlock(body=extracted)
-        )
-        # At the end of what runs: nothing below a `return` does.
-        at = next(
-            (
-                index
-                for index, stmt in enumerate(new_body)
-                if isinstance(stmt, cst.SimpleStatementLine)
-                and any(isinstance(small, cst.Return) for small in stmt.body)
-            ),
-            len(new_body),
-        )
-        moved: set[str] = set().union(*(bound_in(stmt) for stmt in extracted))
-        # With the wrapped nodes out of the body, as they are when the
-        # condition is read.
-        reads = self._local_reads(fn, [value])
-        inside = next((name for name in reads if name in moved), None)
-        if inside is not None:
-            read = "the condition" if kind == "if" else "what it loops over"
-            raise RewriteError(
-                message=(
-                    f"Not wrapped: {read} uses '{inside}', which would be inside. "
-                    "Write it without that name, then try again."
-                ),
-                diagnostic={"code": "node_not_sure", "name": inside},
-            )
-        # Where a line that is not lifted uses a wrapped node above that place,
-        # the block goes where the last of the nodes stood, if none does there.
-        last = next(i for i, stmt in enumerate(body.body) if stmt is extracted[-1])
-        stood = last - (len(extracted) - 1)
-        module, before = self.module, self._before(workflow)
-        refused: RewriteError | None = None
-        for index, strict in ((at, True), (stood, True), (at, False), (stood, False)):
-            block = body.with_changes(
-                body=[*new_body[:index], assign, with_block, *new_body[index:]]
-            )
-            edited = fn.with_changes(body=block)
-            try:
-                reading = self._reading(edited, reads)
-                if reads and not reading.possible(reading.at(block, index)):
-                    kept = body.with_changes(body=new_body)
-                    self._refuse_no_place(
-                        fn.with_changes(body=kept), kept, [value], "Not wrapped"
-                    )
-                self._replace_node(fn, edited)
-                # The connections of the wrapped nodes stand above the block.
-                self._below_their_nodes(
-                    workflow, moved, "Not wrapped", "Wrapped", strict=strict
-                )
-            except RewriteError as error:
-                refused = refused or error
-                self._set_module(module)
-                continue
-            self._import_control(callee)
-            self._refuse_given(workflow, kind, ctrl_name, assign, expr, before)
-            self._warn_not_read(not_read)
-            self._warn_in_doubt(workflow, assign, [value], "Wrapped")
-            self._warn_of_broken_joins(workflow, module, "Wrapped")
-            return
-        assert refused is not None
-        raise refused
-
-    def _control_named(
-        self, called: str, fn: cst.FunctionDef, new: str
-    ) -> cst.Name | cst.Attribute:
-        """wfpy's `called` (`if_`, `loop`) as a line of workflow `fn` that
-        binds `new` can say it: by the name the file imports it by, else
-        through the module, by the name the file imports wfpy by, else by a
-        name the file binds nowhere, which `_import_control` imports. Refused
-        where the file has another use for every such name."""
-        hidden = {new} | locals_of(fn) | self._scope_bindings(fn) | self._deleted_names()
+    def _other_name_of_connect(self, fn: cst.FunctionDef) -> cst.Name | cst.Attribute:
+        """wfpy's `connect` as a line of workflow `fn` can say it where the
+        file has another use for that name: by the name the file imports it
+        by, else through the module, by the name the file imports wfpy by,
+        else by `wfpy`, which `_import_connect` imports. Refused where the
+        file has another use for every such name."""
+        hidden = {"connect"} | locals_of(fn) | self._scope_bindings(fn) | self._deleted_names()
         origins = _top_level_origins(self.module)
         stars = [
             star
@@ -15111,33 +13778,22 @@ class RewriteEngine:
                 and not any(self._star_binds(star, name) for star in stars)
             ]
 
-        imported = names(lambda origin: origin[:5] == "wfpy." and origin.endswith(f".{called}"))
+        imported = names(lambda origin: origin[:5] == "wfpy." and origin.endswith(".connect"))
         if imported:
-            return cst.Name(called if called in imported else imported[0])
-        if (
-            len(stars) < len(self._star_imports())  # `from wfpy import *`
-            and called not in origins
-            and called not in hidden
-            and not any(self._star_binds(star, called) for star in stars)
-        ):
-            return cst.Name(called)
+            return cst.Name(imported[0])
         modules = names(lambda origin: origin == "wfpy")
+        if not modules and "wfpy" not in hidden and not self._binds("wfpy", builtins=False):
+            modules = ["wfpy"]
         if modules:
             module = "wfpy" if "wfpy" in modules else modules[0]
-            return cst.Attribute(value=cst.Name(module), attr=cst.Name(called))
-        for name, callee in (
-            (called, cst.Name(called)),
-            ("wfpy", cst.Attribute(value=cst.Name("wfpy"), attr=cst.Name(called))),
-        ):
-            if name not in hidden and not self._binds(name, builtins=False):
-                return callee
+            return cst.Attribute(value=cst.Name(module), attr=cst.Name("connect"))
         raise RewriteError(
             message=(
-                f"This file uses the names '{called}' and 'wfpy' for its own. "
-                f"Import wfpy's under another name, for example "
-                f"'from wfpy import {called} as wfpy_{called.rstrip('_')}', then try again."
+                "This file uses the names 'connect' and 'wfpy' for its own. "
+                "Import wfpy's under another name, for example "
+                "'from wfpy import connect as wfpy_connect', then try again."
             ),
-            diagnostic={"code": "name_exists", "name": called},
+            diagnostic={"code": "name_exists", "name": "connect"},
         )
 
     def _deleted_names(self, *, surely: bool = False) -> set[str]:
@@ -15154,12 +13810,12 @@ class RewriteEngine:
     def _connect_named(self, fn: cst.FunctionDef) -> cst.Name | cst.Attribute:
         """wfpy's `connect` as a new line of workflow `fn` says it: by that
         name, which the edit imports where nothing binds it, and by another
-        where the file has another use for it (`_control_named`)."""
+        where the file has another use for it (`_other_name_of_connect`)."""
         self._refuse_hidden_connect(fn)
         name = cst.Name("connect")
         if not self._binds("connect", fn) or self._connects(fn)(cst.Call(name)):
             return name
-        return self._control_named("connect", fn, "connect")
+        return self._other_name_of_connect(fn)
 
     def _refuse_hidden_connect(self, fn: cst.FunctionDef) -> None:
         """Refuse to write a connection into workflow `fn` where `connect` is
@@ -15177,8 +13833,8 @@ class RewriteEngine:
             diagnostic={"code": "name_exists", "name": "connect"},
         )
 
-    def _import_control(self, callee: cst.Name | cst.Attribute) -> None:
-        """Import what `_control_named` gave where the file does not bind it."""
+    def _import_connect(self, callee: cst.Name | cst.Attribute) -> None:
+        """Import what `_connect_named` gave where the file does not bind it."""
         name = callee.value if isinstance(callee, cst.Name) else _dotted_name(callee.value)
         if self._binds(name, builtins=False):
             return

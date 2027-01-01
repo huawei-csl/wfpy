@@ -49,7 +49,8 @@ from wfpy._project_index import (
 from wfpy._source_bytes import SourceError
 from wfpy._source_bytes import source_text as read_source_text
 from wfpy._source_repair import SourceFault
-from wfpy.graph import ActorRecord, Connection, ControlPortInstance, WorkflowGraph
+from wfpy._unread_blocks import CONSTRUCT_GONE
+from wfpy.graph import ActorRecord, Connection, WorkflowGraph
 
 __all__ = ["may_hold_workflow", "static_graph_document"]
 
@@ -64,7 +65,6 @@ _RUNTIME_KIND = {
 }
 # What the runtime says of a node of that kind beside the kind.
 _KIND_FLAGS = {"viewer": "viewer", "source": "external", "streamblocks": "external"}
-_SCOPE_KINDS = {"then": "if-then", "else": "if-else", "body": "loop-body"}
 # The codes of a node's diagnostics the static reading gives, copied into its meta.
 _NODE_CODES = (
     "name_withheld",
@@ -77,11 +77,6 @@ _NODE_CODES = (
     "port_name_shared",
     "action_key",
     "node_rule",
-    "not_iterable",
-    "two_sources",
-    "no_source",
-    "no_branch",
-    "waits_for_itself",
     *CONNECTION_CODES,
     "port_not_a_value",
     "port_never_the_same",
@@ -96,8 +91,7 @@ _REFUSALS = frozenset(
         "node_not_port",
         "not_a_port",
         "wrong_arguments",
-        "not_iterable",
-        "two_sources",
+        CONSTRUCT_GONE,
         *CONNECTION_CODES,
         "port_not_a_value",
     }
@@ -630,15 +624,13 @@ def _document(
     """`payload` as `export_graph_json` writes a graph, and the id in it of
     each node of the payload, in the payload's order."""
     graph = WorkflowGraph(name=str(payload.get("workflow") or "workflow"))
-    scopes = {"scope:root": "scope:root"}
     payload_nodes = list(payload.get("nodes", []))
     doc_ids: list[str | None] = [None] * len(payload_nodes)
-    controls: dict[str, Any] = {}
     # The instances a name is bound to, in the order of the source.
     bound: dict[str, list[_Bound]] = {}
     actors: list[tuple[int, _Bound, ActorRecord]] = []
     declared: dict[int, tuple[str, dict[str, Any] | None, dict[str, str]]] = {}
-    # Where each node and control construct is made in the body.
+    # Where each node is made in the body.
     made_at: dict[tuple[str, str], int] = {}
 
     for position, node in enumerate(payload_nodes):
@@ -657,36 +649,6 @@ def _document(
             if place:
                 graph.port_sources.setdefault((side, label), place)
             doc_ids[position] = name
-            continue
-        written_in = str(node.get("scope", "scope:root"))
-        scope = scopes.get(written_in, "scope:root")
-        control = _control_kind(ports)
-        if control:
-            graph.push_scope(scope)
-            try:
-                given = _value_written(node)
-                record = graph.register_control_node(
-                    control,
-                    condition=given if control == "if" else None,
-                    iterable=given if control == "loop" else None,
-                )
-            finally:
-                graph.pop_scope()
-            for branch in ("then", "else") if control == "if" else ("body",):
-                record.scopes[branch] = graph.register_scope(
-                    _SCOPE_KINDS[branch],
-                    parent_id=record.parent_scope_id,
-                    control_node_id=record.node_id,
-                )
-                # The static export's name for the scope, as `_with_scope_id` writes it.
-                inside = f"{name}:{branch}"
-                if written_in == "scope:root":
-                    scopes[f"scope:{inside}"] = record.scopes[branch]
-                else:
-                    scopes[f"{written_in}/{inside}"] = record.scopes[branch]
-            controls[name] = record
-            doc_ids[position] = record.node_id
-            made_at[("control", record.node_id)] = position
             continue
         ref = str(node.get("ref", ""))
         found = declared_as(index, file_path, ref)
@@ -716,7 +678,6 @@ def _document(
             instance_name=key,
             instance=instance,
             meta=_Meta(runtime_kind, names_on_both_sides(ports)),
-            scope_id=scope,
         )
         # `graph.actors` in the runtime's order: the order the body makes
         # the nodes, whatever they are named (`rename_actor_instance` keeps
@@ -728,7 +689,7 @@ def _document(
             if entry.get("declared")
         }
         declared[position] = (runtime_kind, defined_at, declared_directions)
-        doc_ids[position] = f"node:{scope}:{key}"
+        doc_ids[position] = f"node:scope:root:{key}"
 
     taken: set[str] = set()
     for position, binding, actor in actors:
@@ -738,19 +699,13 @@ def _document(
         if key != actor.instance_name:
             binding.instance._wfpy_instance_name = key
             actor.instance_name = key
-            doc_ids[position] = f"node:{actor.scope_id}:{key}"
+            doc_ids[position] = f"node:scope:root:{key}"
         taken.add(key)
         graph.actors[key] = actor
         made_at[("actor", key)] = position
-    # Nodes and control constructs in the body's order, as the runtime's
-    # `_creation_order` has them (the export lists them so).
+    # Nodes in the body's order, as the runtime's `_creation_order` has them
+    # (the export lists them so).
     graph._creation_order = sorted(made_at, key=lambda entry: made_at[entry])
-    # A control construct is named as the body binds it, as the runtime
-    # names it once the body has returned (`WorkflowGraph.rename_control_node`):
-    # the last one bound to a name.
-    for name, record in controls.items():
-        if name.isidentifier():
-            graph.rename_control_node(record.node_id, name)
 
     refused_edges: dict[int, str] = {}
     for edge in payload.get("edges", []):
@@ -762,9 +717,6 @@ def _document(
             owner = str(end.get("nodeId", ""))
             if end.get("kind") != "node":
                 ends.append(port)
-            elif owner in controls:
-                control_node = controls[owner]
-                ends.append(ControlPortInstance(control_node.node_id, control_node.name, port))
             elif owner in bound:
                 binding = _bound_at(bound[owner], written_at)
                 ends.append(_Port(binding.instance, binding.port_names.get(port, port)))
@@ -774,7 +726,6 @@ def _document(
         connection = Connection(
             from_port=cast(Any, ends[0]),
             to_port=cast(Any, ends[1]),
-            scope_id=scopes.get(str(edge.get("scope", "scope:root")), "scope:root"),
             source=_place(edge.get("location"), file_path),
         )
         graph.add_connection(connection)
@@ -793,7 +744,7 @@ def _document(
         drawn = written.get(str(doc_ids[position]))
         if drawn is None:
             continue
-        if position not in declared:  # an `if_` or a `loop`
+        if position not in declared:  # a port of the workflow itself
             _add_said(drawn.setdefault("meta", {}), node)
             continue
         runtime_kind, defined_at, directions = declared[position]
@@ -911,7 +862,9 @@ def _add_errors_elsewhere(errors: list[dict[str, Any]], payload: dict[str, Any])
         location = error.get("location") if isinstance(error, dict) else None
         if not isinstance(location, dict):
             continue
-        if error.get("code") in ("block_not_read", "end_not_read"):
+        if error.get("code") in ("block_not_read", "end_not_read") or (
+            error.get("code") == CONSTRUCT_GONE and error.get("severity") == "warning"
+        ):
             # A warning of the reading, not a fault: said as the sidecar says it.
             errors.append(
                 {
@@ -947,25 +900,6 @@ def _resolved(file: str) -> str:
         return str(Path(file).resolve())
     except OSError:
         return file
-
-
-def _control_kind(ports: list[dict[str, Any]]) -> str:
-    """`if` or `loop` for the ports of a control construct, else nothing."""
-    if not ports or any(port.get("role") != "control" for port in ports):
-        return ""
-    names = {port.get("name") for port in ports}
-    return "loop" if "iter" in names else "if" if "cond" in names else ""
-
-
-def _value_written(node: dict[str, Any]) -> Any:
-    """The value the call of the `if_` or the `loop` ``node`` writes out
-    (`if_(True)`, `loop([1, 2])`); None for a name or a port, which only a run
-    can say."""
-    given = [*(node.get("args") or []), *(node.get("kwargs") or {}).values()]
-    try:
-        return ast.literal_eval(str(given[0])) if len(given) == 1 else None
-    except (ValueError, TypeError, SyntaxError, MemoryError, RecursionError):
-        return None
 
 
 def _port(
