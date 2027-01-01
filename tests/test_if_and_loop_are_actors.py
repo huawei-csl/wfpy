@@ -9,15 +9,17 @@ nothing waits for a body to end, and what a run has left to do is on its queues.
 from __future__ import annotations
 
 import json
+import re
+import textwrap
 import warnings
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from wfpy import run
-from wfpy.cli import _find_workflows, _load_module
+from wfpy import _constructs, run
 from wfpy._graph_export import export_graph_json
+from wfpy.cli import _find_workflows, _load_module
 from wfpy.graph import ConnectionRefused
 from wfpy.partial import build_partial_graph
 from wfpy.runner import _build_workflow_graph
@@ -597,15 +599,14 @@ def test_a_result_that_no_branch_gives_to_is_said(tmp_path: Path) -> None:
 # ── The items of a loop ──────────────────────────────────────────────────
 
 
-@pytest.mark.parametrize("given", ["range(200_000)", "list(range(200_000))"])
-def test_a_list_is_taken_whole_whatever_its_length(tmp_path: Path, given: str) -> None:
+@pytest.mark.parametrize("given", ["range(51)", "list(range(51))", "iter(range(50))"])
+def test_a_list_is_taken_whole_whatever_its_length(
+    tmp_path: Path, given: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The bound is for what does not say its length."""
+    monkeypatch.setattr(_constructs, "MOST_OF_AN_ITERATOR", 50)
     file = _file(tmp_path, f'l = loop({given})\nconnect(l.item, "Result")')
-    assert len(_ran(file, tmp_path, queue_trace=False)["Result"]) == 200_000
-
-
-def test_an_iterator_of_as_many_as_a_loop_takes_is_taken(tmp_path: Path) -> None:
-    file = _file(tmp_path, 'l = loop(iter(range(100_000)))\nconnect(l.item, "Result")')
-    assert len(_ran(file, tmp_path, queue_trace=False)["Result"]) == 100_000
+    assert _ran(file, tmp_path)["Result"] == list(range(51 if "iter" not in given else 50))
 
 
 def test_an_iterator_with_no_end_is_refused(tmp_path: Path) -> None:
@@ -620,3 +621,60 @@ def test_an_iterator_with_no_end_is_refused(tmp_path: Path) -> None:
         "wf.py. A loop takes its items at once, so wfpy cannot tell whether an iterator ends. "
         "Give it a list."
     )
+
+
+# ── What the documents show ──────────────────────────────────────────────
+
+NUMBERS = "\n\n".join(
+    f"""
+@task
+class {name}:
+    class Ports:
+        In = Port[int](direction="in")
+        Out = Port[{gives}](direction="out")
+
+    def action(self, number: int) -> {gives}:
+        return {does}
+"""
+    for name, gives, does in (
+        ("Big", "bool", "number > 10"),
+        ("Halve", "int", "number // 2"),
+        ("Double", "int", "number * 2"),
+    )
+)
+
+
+def _block(document: str, holding: str) -> str:
+    """The Python of *document* that holds *holding*, at the left margin."""
+    text = (Path(__file__).resolve().parent.parent / document).read_text(encoding="utf-8")
+    blocks = re.findall(r"^( *)```python\n(.*?)^\1```", text, re.S | re.M)
+    [found] = [textwrap.dedent(block) for _margin, block in blocks if holding in block]
+    return found
+
+
+def test_the_readme_s_example_gives_what_it_says(tmp_path: Path) -> None:
+    example = _block("README.md", "halve.Out, c.from_then")
+    assert "# 30, 4 gives 15, 8" in example
+    file = tmp_path / "wf.py"
+    file.write_text(
+        f"from wfpy import Port, connect, if_, loop, task, workflow\n\n{NUMBERS}\n\n{example}"
+    )
+    flow = _load_module(str(file)).fit
+    for workers in (1, 4):
+        given = run(flow, {"Numbers": [30, 4]}, out_dir=tmp_path / "out", max_workers=workers)
+        assert given == {"Result": [15, 8]}
+
+
+@pytest.mark.parametrize(("number", "gives"), [(30, 15), (4, 8)])
+def test_the_concept_page_s_example_gives_what_it_says(
+    tmp_path: Path, number: int, gives: int
+) -> None:
+    body = _block("docs/dataflow-concepts.md", "halve.Out, c.from_then")
+    file = tmp_path / "wf.py"
+    file.write_text(
+        f"from wfpy import Port, connect, if_, task, workflow\n\n{NUMBERS}\n\n"
+        '@workflow(inputs={"Number": int}, outputs={"Result": int})\ndef fit():\n'
+        + textwrap.indent('big = Big()\nconnect("Number", big.In)\n' + body, "    ")
+    )
+    flow = _load_module(str(file)).fit
+    assert run(flow, {"Number": number}, out_dir=tmp_path / "out") == {"Result": [gives]}

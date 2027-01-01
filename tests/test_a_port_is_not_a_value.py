@@ -171,7 +171,7 @@ REFUSED: dict[str, tuple[str, str, str, int, str]] = {
     "another-attribute": ("c = if_(p.Same == 3)", "p.Out", "compared", 1, "c"),
     "a-nested-workflow-s": ("k = child()\nc = if_(k.Res == 3)", "k.Res", "compared", 2, "c"),
     "an-item": ("l = loop([1])\nc = if_(l.item == 3)", "l.item", "compared", 2, "c"),
-    "an-if-s-out": ("i = if_(True)\nl = loop([i.out == 3])", "i.out", "compared", 2, "l"),
+    "an-if-s-result": ("i = if_(True)\nl = loop([i.result == 3])", "i.result", "compared", 2, "l"),
     "many-lines": ("c = if_(\n    p.Out\n    == 3\n)", "p.Out", "compared", 2, "c"),
     "an-if-statement": ("if p.Out:\n    pass", "p.Out", "tested", 1, "p"),
     "a-while": ("while p.Out:\n    pass", "p.Out", "tested", 1, "p"),
@@ -356,8 +356,8 @@ def test_the_texts_of_ports_tell_them_apart(tmp_path: Path) -> None:
         tmp_path,
         "k, j, i, l, m = child(), child(), if_(True), loop([1]), loop([1])\n"
         "t, u = Two(), Two()\n"
-        "ports = [p.Out, q.Out, k.Res, j.Res, i.out, i.cond, l.item, l.out, m.item]\n"
-        "ports += [t.In, t.Out, u.In, u.Out]\n"
+        "ports = [p.Out, q.Out, k.Res, j.Res, i.result, i.cond, i.from_then, i.from_else]\n"
+        "ports += [l.item, l.iter, m.item, t.In, t.Out, u.In, u.Out]\n"
         "assert len({str(port) for port in ports}) == len(ports)\n"
         "assert str(p.Out) == str(p.Out) and str(l.item) == str(l.item)\n"
         "seen = []\n"
@@ -667,7 +667,7 @@ def test_a_port_is_what_it_was_outside_a_body() -> None:
         i, j = if_(1), loop([1])
     assert graph.values_asked is None
     assert n.Out == n.Out and n.Out != m.Out and n.Out != n.In and n.Out != "Out"
-    assert i.out == i.out and i.out != i.cond and i.out != j.out and i.out != n.Out
+    assert i.result == i.result and i.result != i.cond and i.result != j.item != n.Out
     assert n.Out in [m.Out, n.Out] and bool(n.Out) and bool(j.item)
     for port in (n.Out, j.item):
         with pytest.raises(TypeError, match="unhashable"):

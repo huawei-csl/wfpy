@@ -243,7 +243,10 @@ REFUSED = {
         "each.iter cannot give a value: it is an input of each.SEE Use each.item.",
     ),
     "a cond as a source": Row(
-        "i.cond", "a.In", SOURCE, "i.cond cannot give a value: it is an input of i.SEE Use i.result."
+        "i.cond",
+        "a.In",
+        SOURCE,
+        "i.cond cannot give a value: it is an input of i.SEE Use i.result.",
     ),
     "a loop's item as a target": Row(
         "a.Out",

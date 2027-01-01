@@ -280,9 +280,14 @@ def _run_folder(tmp_path: Path, name: str = "wf") -> Path:
 
 
 def _waiting(folder: Path) -> dict[str, int]:
-    """The queues with tokens on them in a failed run's checkpoint."""
+    """The queues with tokens on them in a failed run's checkpoint, but those on
+    which a construct keeps what it has taken (``s-->``)."""
     held = json.loads((folder / "run.wf-checkpoint.json").read_text())["plan"]["queues"]
-    return {queue["id"]: len(queue["tokens"]) for queue in held if queue["tokens"]}
+    return {
+        queue["id"]: len(queue["tokens"])
+        for queue in held
+        if queue["tokens"] and not queue["id"].endswith("-->")
+    }
 
 
 def _ran(path: Path, tmp_path: Path, **more: Any) -> dict[str, Any]:
@@ -934,7 +939,7 @@ def test_a_value_written_and_a_producer_connected_are_refused(tmp_path: Path, ro
 def test_an_edit_gives_no_construct_a_second_source(tmp_path: Path, op: str, row: str) -> None:
     file, said = _two(tmp_path, row, connected=False)
     if row == "in-a-branch":
-        file.write_text(file.read_text() + "        connect(c.out, 'Seen')\n")
+        file.write_text(file.read_text() + "        connect(c.result, 'Seen')\n")
     producer, into = TWO[row][1].strip()[len("connect(") : -1].split(", ")
     before = file.read_bytes()
     reply = _edit(file, op, workflow="flow", from_expr=producer, to_expr=into)

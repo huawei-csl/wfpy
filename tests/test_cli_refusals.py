@@ -594,7 +594,8 @@ def flow():
 def test_what_a_construct_cannot_use_is_one_line_with_the_file_s_line(
     tmp_path: Path, body: list[str], said: str
 ) -> None:
-    text = _CONSTRUCTS + "".join(f"    {line}\n" for line in [*body, 'connect(x.out, "Seen")'])
+    gives = "item" if "loop(" in body[0] else "result"
+    text = _CONSTRUCTS + "".join(f"    {line}\n" for line in [*body, f'connect(x.{gives}, "Seen")'])
     (tmp_path / "flow.py").write_text(text)
     done = _wfpy(tmp_path, "run", "flow.py", "--out-dir", "out", "--run-id", "r")
     assert done.returncode == 1, done.stderr

@@ -1564,9 +1564,9 @@ except KeyboardInterrupt:
 def test_ctrl_c_during_a_request_ends_the_run_promptly(
     tmp_path: Path, stand_ins: Callable[..., StandIn], body: str
 ) -> None:
-    """A Ctrl-C while the server makes the image, on a worker thread and on
-    the scheduler's thread (a ``loop()`` body): the run ends within 3 s, the
-    connection is closed, and one request was sent."""
+    """A Ctrl-C while the server makes the image, for an agent of the workflow
+    and one in a ``loop()`` body: the run ends within 3 s, the connection is
+    closed, and one request was sent."""
     stand_in = stand_ins("openai")
     stand_in.slow_s = 60.0
     source = _project(tmp_path, stand_in)

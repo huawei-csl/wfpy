@@ -206,16 +206,27 @@ def loop_of_a_token() -> None:
 
 
 @workflow(outputs=BOTH)
-def ifs_condition() -> None:
-    condition = if_([1])
-    _both(condition.out)
+def ifs_result() -> None:
+    source, condition = Source(value=[1]), if_(True)
+    connect(source.Out, condition.from_then)
+    _both(condition.result)
+
+
+@workflow(inputs={"In": object}, outputs=BOTH)
+def ifs_branch() -> None:
+    """Into a branch that a condition chooses, which is the token itself."""
+    condition = if_()
+    connect("In", condition.cond)
+    with condition.then:
+        _both("In")
 
 
 @workflow(inputs={"In": object}, outputs=BOTH)
 def ifs_token() -> None:
-    condition = if_(None)
+    condition = if_()
     connect("In", condition.cond)
-    _both(condition.out)
+    connect("In", condition.from_then)
+    _both(condition.result)
 
 
 @pytest.mark.parametrize(
@@ -228,7 +239,8 @@ def ifs_token() -> None:
         (childs_childs_output, None),
         (loop_item, None),
         (loop_of_a_token, {"In": [[1]]}),
-        (ifs_condition, None),
+        (ifs_result, None),
+        (ifs_branch, {"In": [1]}),
         (ifs_token, {"In": [1]}),
     ],
     ids=lambda given: getattr(given, "__name__", ""),
@@ -388,36 +400,6 @@ def test_a_loop_sends_each_item_as_it_was_given(tmp_path: Path) -> None:
         connect(items.item, "Out")
 
     assert _run(flow, tmp_path) == {"Out": [[0], [0, 1], [0, 1, 2]]}
-
-
-def test_an_if_hands_on_the_condition_it_read(tmp_path: Path) -> None:
-    """Its branch runs before the condition is handed on, and may change what
-    the workflow's file wrote as the condition."""
-    written = [1]
-
-    @task
-    class Appends:
-        class Ports:
-            Out = Port[int](direction="out")
-
-        class Schedule:
-            initial = "first"
-            transitions = [("first", "go", "done")]
-
-        @action(consumes={}, produces={"Out": 1})
-        def go(self) -> int:
-            written.append(2)
-            return len(written)
-
-    @workflow(outputs={"Out": list, "Length": int})
-    def flow() -> None:
-        condition = if_(written)
-        with condition.then:
-            appends = Appends()
-            connect(appends.Out, "Length")
-        connect(condition.out, "Out")
-
-    assert _run(flow, tmp_path) == {"Out": [[1]], "Length": [2]}
 
 
 def test_two_values_of_one_firing_are_two(tmp_path: Path) -> None:
@@ -2228,13 +2210,18 @@ def test_every_use_of_a_queue_is_one_that_keeps_a_token_whole() -> None:
         "_tokens.hand_on",  # the token itself, from `send` or wfpy's own hand-over
         "runner.enqueue",  # `_Outlet`: a nested workflow's output, on its parent's queues
         "runner._feed_sub_plan",
-        "runner._step_control_if",
+        "_constructs._choose",  # into the branch that is chosen; the other's is dropped
+        "_constructs._give_a_result",
+        "_constructs._take",  # a word of wfpy's own, the branch's name or True
+        "_constructs.fire",  # the same, taken
         "runner._step_workflow_instance",  # read from the record, its own already
         "_journal_runtime.replay_firing",  # read from the journal, its own already
     }
     reads = {
         "_action_runtime._try_fire_action",  # sealed again for the guard, and for the action
-        "runner._step_control_loop",  # sealed again: going through it may change it
+        "_constructs._items",  # sealed again: going through it may change it
+        "_constructs.held",  # the names of the branches that were taken
+        "_constructs._result_due",  # the same
         "runner.execute_plan",  # the outputs, sealed again for the caller
         "runner._given_outputs",  # to the run's record, as JSON
         "runner._step_viewer",  # shown

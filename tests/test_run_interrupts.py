@@ -12,8 +12,8 @@ no lock of the plan or of the process is left held, and the next ``run()``
 works. The storm sends real SIGINTs from another process
 (``tests/manual/storm_run_interrupts.py``, a short form here). The rest are
 the rows of the design, each in a child process sent a real SIGINT, by its
-pid or to its process group: an action on a worker, a firing in a loop
-body, the second Ctrl-C, ``run()`` as a library, the import, a ``local``
+pid or to its process group: an action of a node, one in a loop's body,
+the second Ctrl-C, ``run()`` as a library, the import, a ``local``
 generation on the fake engine, an ``http-media`` request at a stand-in;
 the files each leaves, and a resume that gives an uninterrupted run's
 outputs.
@@ -317,7 +317,7 @@ def _left_behind(plans: list[Any]) -> list[str]:
         wrong.append(f"threads left: {alive}")
     for plan in plans:
         locks = [plan._scheduler_condition, plan._parallel_lock, plan._context_lock]
-        locks += [q._lock for q in plan.all_queues]
+        locks += [q._lock for q in (*plan.all_queues, *plan.inner_queues)]
         if not all(_free(lock) for lock in locks):
             wrong.append("a lock of the plan held")
     for module, name in (
@@ -607,13 +607,13 @@ def test_a_run_off_the_main_thread_runs_on_its_callers_thread(tmp_path: Path) ->
 _VAR: contextvars.ContextVar[str] = contextvars.ContextVar("wfpy_test_var", default="unset")
 
 
-def test_a_failure_reaches_the_caller_as_the_same_object_with_the_callers_context(
+def test_a_failure_reaches_the_caller_as_the_same_object_and_leaves_their_context(
     tmp_path: Path,
 ) -> None:
     """On the main thread: an exception of the run is the very object the
-    action raised, its traceback through the action. A firing on the
-    scheduler's thread (a loop body's) sees the caller's context variables,
-    and what it sets there stays the run's."""
+    action raised, its traceback through the action. Every firing is on a
+    worker's thread, one in a loop's body too: it sees none of the caller's
+    context variables, and what it sets there is no one else's."""
     raised: list[BaseException] = []
     seen: list[str] = []
 
@@ -626,7 +626,7 @@ def test_a_failure_reaches_the_caller_as_the_same_object_with_the_callers_contex
         @action(consumes={"In": 1}, produces={"Out": 1})
         def go(self, In: int) -> int:
             seen.append(_VAR.get())
-            _VAR.set("the run's")
+            _VAR.set("a worker's")
             return In
 
     @task
@@ -659,7 +659,7 @@ def test_a_failure_reaches_the_caller_as_the_same_object_with_the_callers_contex
     token = _VAR.set("the caller's")
     try:
         assert runner.run(looks, out_dir=tmp_path) == {"Out": [1]}
-        assert seen == ["the caller's"] and _VAR.get() == "the caller's"
+        assert seen == ["unset"] and _VAR.get() == "the caller's"
     finally:
         _VAR.reset(token)
     with pytest.raises(ValueError) as caught:
@@ -1196,8 +1196,8 @@ def test_one_ctrl_c_waits_for_the_firing_on_a_worker_and_resumes(tmp_path: Path,
 
 @pytestmark_posix
 def test_one_ctrl_c_in_a_loop_body_stops_between_two_of_its_firings(tmp_path: Path) -> None:
-    """The body's firing runs on the scheduler's thread, and is not
-    interrupted: the run stops after it, before the next item."""
+    """The body's firing is not interrupted, and the run stops after it,
+    before the same node takes its next item."""
     source = _project(tmp_path)
     out = tmp_path / "out"
     proc = _wfpy(
@@ -2088,27 +2088,20 @@ def _step(actor: str, seq: int, kind: str = "internal") -> dict[str, Any]:
         ),
         pytest.param(
             [_step("x", 1), _step("lp", 3, "control-loop"), _step("x", 4)],
-            ["x", "body", "body", "x"],
-            {1: ["x"], 2: ["x", "body", "body"], 3: ["x", "body", "body", "x"]},
-            id="inside-a-loop",
-        ),
-        pytest.param(
-            [_step("x", 1), _step("x", 3), _step("lp", 4, "control-loop")],
-            ["x", "u", "x", "body"],
-            {1: ["x"], 2: ["x", "x"], 3: ["x", "x", "body"]},
-            id="top-level-before-a-loop-step",
+            ["x", "body", "lp", "x"],
+            {1: ["x"], 2: ["x", "lp"], 3: ["x", "lp", "x"]},
+            id="before-a-loop-s-step",
         ),
     ],
 )
 def test_a_firing_no_step_holds_is_past_every_step(
     tmp_path: Path, steps: list[dict[str, Any]], entries: list[str], held: dict[int, list[str]]
 ) -> None:
-    """An actor the trace never shows is held by the step of the control
-    node it fired inside, the first step taken after its line, and by no
-    step otherwise: a top-level firing whose step a stop at once kept out of
-    the trace, or a firing inside a nested workflow that has no step, came
-    before a later step's line and was replayed at that step, though no step
-    holds it (and the record did not list it past the step)."""
+    """An actor the trace never shows is held by no step, a loop's neither: a
+    top-level firing whose step a stop at once kept out of the trace, or a
+    firing inside a nested workflow that has no step, came before a later
+    step's line and was replayed at that step, though no step holds it (and
+    the record did not list it past the step)."""
     (tmp_path / "run.wf-queues.json").write_text(json.dumps({"steps": steps}))
     lines = [{"actor": actor, "seq": seq} for seq, actor in enumerate(entries, start=1)]
     for step, actors in held.items():
