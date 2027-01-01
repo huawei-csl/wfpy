@@ -5718,17 +5718,19 @@ class RewriteEngine:
 
     def _port_of_node(self, nodes: list[dict[str, Any]], function: ast.AST) -> Any:
         """Which port `x.P` is, of a node `x` drawn among `nodes` in the body
-        `function`: the node's name and the port's attribute; None where it
-        is no port, or not known to be one (`_port_value.port_read`)."""
+        `function`: the node's name, the port's attribute and its side, where
+        the source tells that; None where it is no port, or not known to be
+        one (`_port_value.port_read`)."""
         from wfpy._action_keys import _static_actions
-        from wfpy._project_index import _control_ports, declared_as, declared_ports
+        from wfpy._port_value import control_side, side_told
+        from wfpy._project_index import _control_ports, declared_as, declared_ports, ports_told
         from wfpy._connect_calls import times_bound
 
         reader = self._unread_reader()
         index = reader.index
         made = {str(node.get("id", "")): str(node.get("ref", "")) for node in nodes}
 
-        def port_of(name: str, attr: str) -> tuple[str, str] | None:
+        def port_of(name: str, attr: str) -> tuple[str, str, str | None] | None:
             ref = made.get(name)
             if not ref or times_bound(function, ref.split("(")[0].split(".")[0].strip()):
                 return None
@@ -5737,7 +5739,9 @@ class RewriteEngine:
             kind = self._control_kind(ref)
             if kind is not None:
                 ports = _control_ports("if_" if kind == "if" else kind) or []
-                return (name, attr) if any(attr == port["attr"] for port in ports) else None
+                if any(attr == port["attr"] for port in ports):
+                    return name, attr, control_side(attr)
+                return None
             found = declared_as(index, self.file_path, ref)
             if found is not None and found[0] != "workflow":
                 read = _static_actions(index, found[1])
@@ -5749,7 +5753,8 @@ class RewriteEngine:
                     return None
             for port in declared_ports(index, self.file_path, ref) or []:
                 if attr == port["attr"] or attr in cast(list[str], port.get("aliases") or []):
-                    return name, str(port["attr"])
+                    own, told = str(port["attr"]), ports_told(index, self.file_path, ref)
+                    return name, own, side_told(told[1] if told is not None else (), own)
             return None
 
         return port_of

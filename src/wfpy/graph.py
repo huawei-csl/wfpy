@@ -893,7 +893,7 @@ class WorkflowGraph:
         frame = None
         try:
             frame = inspect.currentframe()
-            # The public connect() (and `>>`) hand in their caller's frame:
+            # The public connect() hands in its caller's frame:
             # the workflow line that wired this edge. The frame above this
             # method is wfpy's own connect().
             where = caller_frame if caller_frame is not None else (
