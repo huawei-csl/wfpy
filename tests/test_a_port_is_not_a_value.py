@@ -418,6 +418,7 @@ def test_ports_joined_by_an_operator_have_no_edge_in_a_drawing(tmp_path: Path) -
         "[a.Out == 3 for a in (p,)]",
         "c = q\nc = loop(p.Out == 3)\nconnect(q.Out, c.iter)",
         "[a.Out >> t.In for a in (p,)]",
+        'd = {}\nd["a"] = p.Out >> t.In\nconnect(d["a"], "Seen")',
     ],
 )  # fmt: skip
 def test_a_drawing_says_no_error_of_the_answer_it_gave_for_a_run(tmp_path: Path, body: str) -> None:
@@ -433,7 +434,11 @@ def test_a_drawing_says_no_error_of_the_answer_it_gave_for_a_run(tmp_path: Path,
 @pytest.mark.parametrize(
     "body, on",
     [("x = p.Out == 3\nc = if_(x)\nx = q\nconnect(x, t.In)", "t"),
-     ("c = if_(p.Out == 3)\nconnect(q, c.cond)", "q")],
+     ("c = if_(p.Out == 3)\nconnect(q, c.cond)", "q"),
+     ("x = p.Out == 3\nconnect(q, t.In)", "t"),
+     ("i = if_(True)\nwith i.then:\n    k = Send(given=1)\n    wired(p.Out >> t.In)\n"
+      "connect(k, t.In)", "t"),
+     ("print([(p.Out >> t.In).name for q in (p, q)])\nconnect(q, t.In)", "t")],
 )  # fmt: skip
 def test_a_drawing_still_says_another_error_of_the_file(tmp_path: Path, body: str, on: str) -> None:
     """One that has nothing to do with the port, on its node: the next run's."""
@@ -447,6 +452,16 @@ def test_a_drawing_still_says_another_error_of_the_file(tmp_path: Path, body: st
         if node["meta"].get("errorMessage") not in (None, str(refused))
     ]
     assert label == on and "not one of its ports" in said
+
+
+def test_a_drawing_gives_a_parameter_its_default(tmp_path: Path) -> None:
+    """As a run does, so that the name is no error of the drawing's."""
+    head = HEAD.replace("def flow() -> None:", 'def flow(dest: str = "Seen") -> None:')
+    path = _file(tmp_path, "p.Out >> dest", head)
+    refused = _refused(path)
+    drawn = build_partial_graph(str(path), "flow", refused)
+    assert [e["message"] for e in drawn["errors"]] == [str(refused)]
+    assert str(refused) == _said("p.Out", (">>", "connect(p.Out, dest)"), 1)
 
 
 #: What says nothing of the port's value, or only some runs come to.
@@ -572,9 +587,17 @@ UNREAD = {
     "a-shift-in-a-block": (
         "for x in [q]:\n    p.Out >> x.Out", "p.Out", (">>", "connect(p.Out, q.Out)"), 2,
     ),
-    "a-parameter-s-name": (
+    "a-name-of-a-helper": (
         "def wire(port, dest='Seen'):\n    port >> dest\nwire(p.Out)",
-        "port", (">>", "connect(p.Out, dest)"), 2,
+        "p.Out", (">>", 'connect(p.Out, "Seen")'), 2,
+    ),
+    "beside-another-of-its-line": (
+        "[operator.rshift(p.Out, 'Seen'), lambda: q.Out >> 'No']",
+        "p.Out", (">>", 'connect(p.Out, "Seen")'), 1,
+    ),
+    "in-place-beside-another": (
+        "for d in ['Seen']:\n    o = p.Out; o >>= d; q.Out >> 'No'",
+        "p.Out", (">>", "connect(p.Out, d)"), 2,
     ),
     "a-name-of-a-loop": (
         "for dest in ['Seen']:\n    p.Out >> dest", "p.Out", (">>", "connect(p.Out, dest)"), 2,
