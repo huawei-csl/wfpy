@@ -18,8 +18,8 @@ from wfpy._node_rules import NodeRuleBroken
 from wfpy._port_value import CODE as PORT_NOT_A_VALUE
 from wfpy._port_value import PortIsNoValue
 from wfpy.graph import (
-    ConnectionRefused, ControlRefused, TwoSources, WorkflowGraph, connect, refused_connections,
-    two_sources
+    ConnectionRefused, ControlRefused, TwoSources, WorkflowGraph, _IfContext, _LoopContext,
+    connect, node_definition, refused_connections, two_sources
 )
 
 
@@ -175,6 +175,7 @@ def _build_from_real_module(
     graph.refused = []
     graph.values_asked = []
     failed_connects: list[dict[str, Any]] = []
+    unsound: set[str] = set()
 
     # Shared namespace seeded from the module globals, used as both globals and
     # locals so statements can reference names bound by earlier statements.
@@ -204,7 +205,10 @@ def _build_from_real_module(
                     stmt = ast.copy_location(ast.Expr(value=stmt.value), stmt)
                 endpoints = _connect_endpoints(stmt, ns)
                 before = len(errors)
+                asked = len(graph.values_asked)
                 _exec_stmt(stmt, ns, file_path, errors, graph)
+                stopped = len(graph.values_asked) > asked
+                _drop_what_follows(stmt, ns, errors, before, unsound, stopped)
                 if endpoints is not None and len(errors) > before:
                     failed_connects.append({
                         "from": endpoints[0],
@@ -319,6 +323,37 @@ def _exec_stmt(
         errors.append(PartialError(
             message=_format_exc(ex), file=file_path, line=getattr(stmt, "lineno", None)
         ))
+
+
+def _drop_what_follows(
+    stmt: ast.stmt,
+    ns: dict[str, Any],
+    errors: list[PartialError],
+    before: int,
+    unsound: set[str],
+    stopped: bool,
+) -> None:
+    """Leave out of ``errors`` (``before`` the statement ``stmt``) what it
+    failed on for the answer that the drawing gave in the place of a run, which
+    stops at a port used as a value: in ``stmt`` itself (``stopped``), or by a
+    name of ``unsound``, which holds such an answer or was not bound for one."""
+    names = [node for node in ast.walk(stmt) if isinstance(node, ast.Name)]
+    reads = {name.id for name in names if isinstance(name.ctx, ast.Load)}
+    if isinstance(stmt, ast.AugAssign) and isinstance(stmt.target, ast.Name):
+        reads.add(stmt.target.id)
+    follows = stopped or not reads.isdisjoint(unsound)
+    failed = len(errors) > before
+    if follows:
+        del errors[before:]
+    for name in names:
+        if isinstance(name.ctx, ast.Store):
+            # A node, or a construct, is one whatever its condition is.
+            held = ns.get(name.id)
+            made = node_definition(held) or isinstance(held, (_IfContext, _LoopContext))
+            if follows and (failed or not made):
+                unsound.add(name.id)
+            else:
+                unsound.discard(name.id)
 
 
 def _is_docstring(stmt: ast.stmt) -> bool:

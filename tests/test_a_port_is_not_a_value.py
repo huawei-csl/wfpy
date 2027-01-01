@@ -105,6 +105,11 @@ def child(k: object = 0) -> None:
     connect(s.Out, "Res")
 
 
+@workflow(inputs={"X": object}, outputs={"X": object})
+def both() -> None:
+    connect("X", "X")
+
+
 def wired(port=None):
     if port:
         connect(port, "Seen")
@@ -191,9 +196,20 @@ REFUSED: dict[str, tuple[str, str, Any, int, str]] = {
     ),
 }  # fmt: skip
 
+
+def _into(port: str) -> str:
+    """What is said of ``port`` beside what is no port."""
+    return f"To connect {port}, write connect({port}, b.In), where b.In is the port it goes into"
+
+
+def _from(port: str) -> str:
+    return f"To connect {port}, write connect(a.Out, {port}), where a.Out is the port it comes from"
+
+
+#: How this Python writes an f-string.
+ONE = ast.unparse(ast.parse('f"{1}"'))
+
 #: `>>` and `<<`: the sign and what the refusal says to write, as `use`.
-INTO = ", where b.In is the port it goes into"
-FROM = ", where a.Out is the port it comes from"
 SHIFTS = {
     "a-shift": ("p.Out >> t.In", "p.Out", (">>", "connect(p.Out, t.In)"), 1, "p"),
     "a-shift-to-the-left": ("t.In << p.Out", "t.In", ("<<", "connect(p.Out, t.In)"), 1, "t"),
@@ -211,7 +227,32 @@ SHIFTS = {
         '"Seen" << p.Out', "p.Out", ("<<", 'connect(p.Out, "Seen")'), 1, "p",
     ),
     "a-name-of-the-workflow-s-own": (
-        'o = "Seen"\np.Out >> o', "p.Out", (">>", 'connect(p.Out, "Seen")'), 2, "p",
+        'o = "Seen"\np.Out >> o', "p.Out", (">>", "connect(p.Out, o)"), 2, "p",
+    ),
+    "the-wrong-way-round": ("t.In >> p.Out", "t.In", (">>", "connect(p.Out, t.In)"), 1, "t"),
+    "the-wrong-way-to-the-left": (
+        "p.Out << t.In", "p.Out", ("<<", "connect(p.Out, t.In)"), 1, "p",
+    ),
+    "a-construct-the-wrong-way": (
+        "i = if_(True)\ni.cond >> p.Out", "i.cond", (">>", "connect(p.Out, i.cond)"), 2, "i",
+    ),
+    "a-construct-by-a-port-of-either-name": (
+        "i = if_(True)\nw = both()\ni.cond >> w.X",
+        "i.cond", (">>", "connect(w.X, i.cond)"), 3, "i",
+    ),
+    "the-workflow-s-own-the-wrong-way": (
+        '"Seen" >> p.Out', "p.Out", (">>", 'connect(p.Out, "Seen")'), 1, "p",
+    ),
+    "two-of-one-side": ("p.Out >> q.Out", "p.Out", (">>", "connect(p.Out, q.Out)"), 1, "p"),
+    "an-input-beside-a-node": ("t.In >> p", "t.In", (">>", _from("t.In")), 1, "t"),
+    "a-port-of-either-name": (
+        "w = both()\nw.X >> p.Out", "w.X", (">>", "connect(p.Out, w.X)"), 2, "w",
+    ),
+    "two-of-no-known-side": (
+        "w = both()\nv = both()\nw.X >> v.X", "w.X", (">>", "connect(w.X, v.X)"), 3, "w",
+    ),
+    "a-made-up-text-to-the-left": (
+        'f"{1}" >> t.In', "t.In", (">>", f"connect({ONE}, t.In)"), 1, "t",
     ),
     "into-an-if": (
         "i = if_(True)\np.Out >> i.cond", "p.Out", (">>", "connect(p.Out, i.cond)"), 2, "p",
@@ -222,15 +263,17 @@ SHIFTS = {
     "a-shift-by-names": (
         "o = p.Out\nn = t.In\no >> n", "p.Out", (">>", "connect(p.Out, t.In)"), 3, "p",
     ),
-    "a-node-for-its-port": ("p.Out >> t", "p.Out", (">>", f"connect(p.Out, b.In){INTO}"), 1, "p"),
-    "many-ports": ("p.Out >> [t.In]", "p.Out", (">>", f"connect(p.Out, b.In){INTO}"), 1, "p"),
-    "nothing-to-the-right": ("None >> t.In", "t.In", (">>", f"connect(a.Out, t.In){FROM}"), 1, "t"),
+    "a-node-for-its-port": ("p.Out >> t", "p.Out", (">>", _into("p.Out")), 1, "p"),
+    "many-ports": ("p.Out >> [t.In]", "p.Out", (">>", _into("p.Out")), 1, "p"),
+    "nothing-to-the-right": ("None >> t.In", "t.In", (">>", _from("t.In")), 1, "t"),
     "given-to-an-if": ("c = if_(p.Out >> t.In)", "p.Out", (">>", "connect(p.Out, t.In)"), 1, "c"),
     "a-shift-in-a-branch": (
         "i = if_(True)\nwith i.then:\n    p.Out >> t.In\n    k = Send(given=1)",
         "p.Out", (">>", "connect(p.Out, t.In)"), 3, "p",
     ),
     "by-a-number": ("c = if_(p.Out >> 2)", "p.Out", "computed with", 1, "c"),
+    "by-a-negative-number": ("c = if_(p.Out >> -1)", "p.Out", "computed with", 1, "c"),
+    "by-a-number-of-a-name": ("n = -1\nc = if_(p.Out << n)", "p.Out", "computed with", 2, "c"),
     "a-number-by-it": ("c = if_(2 << p.Out)", "p.Out", "computed with", 1, "c"),
 }  # fmt: skip
 REFUSED |= {
@@ -243,7 +286,8 @@ def _said(port: str, use: str | tuple[str, str], line: int, file: str = "flow.py
     if isinstance(use, tuple):
         sign, write = use
         see = f"See line {FIRST + line - 1} of {file}."
-        return f'"{sign}" connects no ports. {see} Write {write}.'
+        write = write if write.startswith("To ") else f"Write {write}"
+        return f'"{sign}" connects no ports. {see} {write}.'
     return (
         f"{port} is a port, not the value it sends. See line {FIRST + line - 1} of {file}. "
         f"{HOW[use]}"
@@ -329,12 +373,16 @@ def test_ports_joined_by_an_operator_have_no_edge_in_a_drawing(tmp_path: Path) -
     """And what follows in the block is drawn, by the replay too."""
     body = (
         "t = Two()\ni = if_(True)\nwith i.then:\n    p.Out >> t.In >> t.Out\n"
-        "    t.In << q.Out\n    k = Send(given=1)"
+        "    t.In << q.Out\n    p.Out >> t.In << 'Go'\n    'Go' >> (q.Out >> t.In)\n"
+        "    'Go' << (q.Out >> t.In)\n    k = Send(given=1)"
     )
     path = _file(tmp_path, body)
     said = [
         _said("p.Out", (">>", "connect(p.Out, t.In)"), 4),
         _said("t.In", ("<<", "connect(q.Out, t.In)"), 5),
+        _said("p.Out", (">>", "connect(p.Out, t.In)"), 6),
+        _said("q.Out", (">>", "connect(q.Out, t.In)"), 7),
+        _said("q.Out", (">>", "connect(q.Out, t.In)"), 8),
     ]
     replayed = build_partial_graph(str(path), "flow", _refused(path))
     assert [e["message"] for e in replayed["errors"]] == said
@@ -343,6 +391,54 @@ def test_ports_joined_by_an_operator_have_no_edge_in_a_drawing(tmp_path: Path) -
     graph = _sidecar(path)
     assert [message for message, _line in _errors(graph)] == said
     assert graph["edges"] == []
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "wired(p.Out >> t.In)",
+        "c = loop(p.Out >> t.In)",
+        "k = Send(given=p.Out >> t.In)",
+        "print((p.Out >> t.In).name)",
+        "for x in p.Out >> t.In:\n    pass",
+        'i = if_(True)\nwith i.then:\n    x = p.Out >> t.In\n    connect(x, "Seen")',
+        'x = p.Out >> t.In\ny = [x][0]\nconnect(y, "Seen")',
+        "c = loop(p.Out == 3)\nconnect(q.Out, c.iter)",
+        "c = if_(p.Out + 1)\nconnect(q.Out, c.cond)",
+        "x = p.Out == 3\nc = loop(x)",
+        "x = p.Out >> t.In\nx += 1",
+        "[a.Out == 3 for a in (p,)]",
+        "c = q\nc = loop(p.Out == 3)\nconnect(q.Out, c.iter)",
+        "[a.Out >> t.In for a in (p,)]",
+    ],
+)  # fmt: skip
+def test_a_drawing_says_no_error_of_the_answer_it_gave_for_a_run(tmp_path: Path, body: str) -> None:
+    """A run stops at the operator, so what follows of it is no run's error."""
+    path = _file(tmp_path, f"t = Two()\n{body}")
+    refused = _refused(path)
+    drawn = build_partial_graph(str(path), "flow", refused)
+    assert [e["message"] for e in drawn["errors"]] == [str(refused)]
+    said = {node["meta"].get("errorMessage") for node in drawn["graph"]["nodes"]}
+    assert said == {None, str(refused)} and "_Nothing" not in str(drawn)
+
+
+@pytest.mark.parametrize(
+    "body, on",
+    [("x = p.Out == 3\nc = if_(x)\nx = q\nconnect(x, t.In)", "t"),
+     ("c = if_(p.Out == 3)\nconnect(q, c.cond)", "q")],
+)  # fmt: skip
+def test_a_drawing_still_says_another_error_of_the_file(tmp_path: Path, body: str, on: str) -> None:
+    """One that has nothing to do with the port, on its node: the next run's."""
+    path = _file(tmp_path, f"t = Two()\n{body}")
+    refused = _refused(path)
+    drawn = build_partial_graph(str(path), "flow", refused)
+    assert [e["message"] for e in drawn["errors"]] == [str(refused)]
+    [(label, said)] = [
+        (node["label"], node["meta"]["errorMessage"])
+        for node in drawn["graph"]["nodes"]
+        if node["meta"].get("errorMessage") not in (None, str(refused))
+    ]
+    assert label == on and "not one of its ports" in said
 
 
 #: What says nothing of the port's value, or only some runs come to.
@@ -468,8 +564,23 @@ UNREAD = {
     "a-shift-in-a-block": (
         "for x in [q]:\n    p.Out >> x.Out", "p.Out", (">>", "connect(p.Out, q.Out)"), 2,
     ),
+    "a-parameter-s-name": (
+        "def wire(port, dest='Seen'):\n    port >> dest\nwire(p.Out)",
+        "port", (">>", "connect(p.Out, dest)"), 2,
+    ),
+    "a-name-of-a-loop": (
+        "for dest in ['Seen']:\n    p.Out >> dest", "p.Out", (">>", "connect(p.Out, dest)"), 2,
+    ),
+    "two-on-one-line": (
+        "for d, e in [('Seen', 'No')]:\n    x = [p.Out >> d, q.Out >> e]",
+        "p.Out", (">>", "connect(p.Out, d)"), 2,
+    ),
+    "a-text-by-a-function": (
+        "def other():\n    q.Out >> 'No'\noperator.rshift(p.Out, 'Seen')",
+        "p.Out", (">>", 'connect(p.Out, "Seen")'), 3,
+    ),
     "a-shift-in-place": ("o = p.Out\no >>= q.Out", "p.Out", (">>", "connect(p.Out, q.Out)"), 2),
-    "a-node-shifted": ("p >> q.Out", "q.Out", (">>", f"connect(a.Out, q.Out){FROM}"), 1),
+    "a-node-shifted": ("p >> q.Out", "q.Out", (">>", _into("q.Out")), 1),
     "a-node-of-two-names": ("_n = Send(given=1)\nn = _n\nn.Out == 3", "n.Out", "compared", 3),
 }  # fmt: skip
 

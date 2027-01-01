@@ -1839,11 +1839,11 @@ and Claude Code a turn as well.
   `connect(a.Out, b.In)` for `a.Out >> b.In`, and one `connect()` for each
   arrow of a chain. A workflow that still has one is refused before the run, at
   its line: `">>" connects no ports. See line 12 of flow.py. Write
-  connect(a.Out, b.In).` No drawing ever showed such a connection, and no edit
-  could take it out. `b.In << a.Out`, which never connected, says the same. The
-  drawings show the error (code `port_not_a_value`), and no edit of the sidecar
-  writes such an expression. Outside a workflow's body it is Python's own
-  `TypeError`.
+  connect(a.Out, b.In).` The sidecar's drawing never showed such a connection,
+  and no edit could take it out. `b.In << a.Out`, which never connected, says the
+  same. The drawings show the error (code `port_not_a_value`), and an edit of the
+  sidecar refuses such an expression, where the source shows the port. Outside a
+  workflow's body it is Python's own `TypeError`.
 
 ### Fixed
 - **The sidecar draws the connections a helper function writes.** For
