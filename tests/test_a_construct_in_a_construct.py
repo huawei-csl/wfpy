@@ -87,6 +87,26 @@ class Sort:
         return False, value
 
 
+@task
+class Back:
+    """A new value, or one more than a value that comes back."""
+
+    class Ports:
+        New = Port[int](direction="in")
+        Again = Port[int](direction="in")
+        Out = Port[int](direction="out")
+
+    @action(consumes={"New": 1}, produces={"Out": 1})
+    def new(self, value: int) -> int:
+        _fire(f"new:{value}")
+        return value
+
+    @action(consumes={"Again": 1}, produces={"Out": 1})
+    def again(self, value: int) -> int:
+        _fire(f"again:{value}")
+        return value + 1
+
+
 def _branches(c: Any, then: Any, else_: Any) -> None:
     with c.then:
         t = Say(name="then")
@@ -259,6 +279,19 @@ def rejoined_in_a_loop() -> None:
     connect(last.Out, "Else")
 
 
+def back_until_over() -> None:
+    """A branch whose result goes back to the node before the `if_`, until the
+    other is chosen."""
+    items, b = loop([1]), Back()
+    connect(items.item, b.New)
+    c = _over(3, b.Out)
+    _branches(c, b.Out, b.Out)
+    with c.else_:
+        k = Say(name="k")
+        connect(b.Out, k.In)
+    connect(k.Out, b.Again)
+
+
 #: Each shape, and what its two outputs give.
 SHAPES: dict[str, tuple[Callable[[], None], list[Any], list[Any]]] = {
     "if-in-a-loop": (if_in_a_loop, [1, 2, 3], []),
@@ -274,6 +307,7 @@ SHAPES: dict[str, tuple[Callable[[], None], list[Any], list[Any]]] = {
     "rejoined": (rejoined, [3, 4], [1, 2, 3, 4]),
     "rejoined-in-a-loop": (rejoined_in_a_loop, ["x", "x"], ["x", 1, "x"]),
     "loop-loop-if-given-ports": (loop_loop_if_given_ports, [1, 3], [2]),
+    "back-until-over": (back_until_over, [4], [1, 2, 3]),
 }
 
 
@@ -406,9 +440,7 @@ def _made_by_another_wfpy(folder: Path, scheme: int | None, **changed: Any) -> N
     journal.write_text("\n".join([json.dumps(first), *lines]) + "\n")
 
 
-@pytest.mark.parametrize(
-    "scheme, when", [(None, "an earlier"), (2, "an earlier"), (99, "a later")]
-)
+@pytest.mark.parametrize("scheme, when", [(None, "an earlier"), (2, "an earlier"), (99, "a later")])
 @pytest.mark.parametrize("how", ["checkpoint", "journal", "at-a-step"])
 @pytest.mark.parametrize("body", [one_if, one_loop, in_a_child])
 def test_a_run_of_another_wfpy_with_a_construct_is_refused(

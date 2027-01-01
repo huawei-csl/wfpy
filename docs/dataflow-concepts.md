@@ -415,7 +415,8 @@ sinks as actors inside.
 - **Feedback.** An edge from a later actor back to an earlier one, seeded by a
   delay ("initial token") actor — this is how a running-sum ring, or an agent
   generate→check→revise loop, is built. See
-  [`08_networks.py`](../examples/08_networks.py).
+  [`08_networks.py`](../examples/08_networks.py). An `if_()` can say when it
+  ends: one branch gives the result, and the other sends its value back.
 - **A choice in a loop.** An `if_()` or a `loop()` in a loop's body or in a branch is
   one node of it. A value written in it (`if_(FAST)`, `loop([1, 2])`) is read for each
   item of the loop around it, or each time its branch is chosen. Write a list there,

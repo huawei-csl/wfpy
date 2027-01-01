@@ -98,6 +98,35 @@ class Count:
         self.seen += 1
 
 
+@task
+class Back:
+    """A new number, or twice one that comes back."""
+
+    class Ports:
+        New = Port[int](direction="in")
+        Again = Port[int](direction="in")
+        Out = Port[int](direction="out")
+
+    @action(consumes={"New": 1}, produces={"Out": 1})
+    def new(self, number: int) -> int:
+        return number
+
+    @action(consumes={"Again": 1}, produces={"Out": 1})
+    def again(self, number: int) -> int:
+        return number * 2
+
+
+@task
+class Keep:
+    class Ports:
+        In = Port[int](direction="in")
+        Out = Port[int](direction="out")
+
+    @action(consumes={"In": 1}, produces={"Out": 1})
+    def keep(self, number: int) -> int:
+        return number
+
+
 '''
 DEF = (
     '@workflow(inputs={"Number": int}, outputs={"Result": object, "Other": object})\n'
@@ -235,6 +264,23 @@ with c.else_:
 connect(c.result, "Result")
 """,
         {"Result": [30, "both4", 50, "both6"]},
+    ),
+    "a-branch-goes-back-until-it-is-over": (
+        """
+n = loop([2])
+b = Back()
+connect(n.item, b.New)
+o = Over()
+connect(b.Out, o.In)
+c = if_(o.Out)
+with c.else_:
+    k = Keep()
+    connect(b.Out, k.In)
+    connect(k.Out, b.Again)
+connect(b.Out, c.from_then)
+connect(c.result, "Result")
+""",
+        {"Result": [16]},
     ),
     "a-loop-in-a-branch-gives-one-for-each": (
         NUMBERS
@@ -467,6 +513,13 @@ REFUSED: dict[str, tuple[str, str, str]] = {
         "cross_scope_disallowed",
         "t.Out cannot go into c.from_else: t is in the then branch of c. See line {0} of wf.py. "
         "Connect it to c.from_then.",
+    ),
+    "a-branch-into-the-port-of-another-if": (
+        TWO + "d = if_(True)\nconnect(t.Out, d.from_then)",
+        "cross_scope_disallowed",
+        "t.Out cannot go into d.from_then: t is in another if_ branch or loop. See line {0} of "
+        "wf.py. It may not run each time d chooses. Connect it to a node outside that one, and the "
+        "node to d.from_then.",
     ),
     "the-result-into-itself": (
         TWO + "connect(t.Out, c.result)",

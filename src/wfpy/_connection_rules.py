@@ -189,6 +189,12 @@ def refusal(
         )
     shared = min(len(source.scopes), len(target.scopes))
     if source.scopes[:shared] != target.scopes[:shared]:
+        if target.other is not None:
+            return CROSS_SCOPE, (
+                f"{source.text} cannot go into {target.text}: {source.of} is in another if_ "
+                f"branch or loop.{at} It may not run each time {target.of} chooses. Connect it "
+                f"to a node outside that one, and the node to {target.text}."
+            )
         return CROSS_SCOPE, (
             f"{source.text} cannot go into {target.text}: {source.of} and {target.of} are in "
             f"different if_ branches or loops.{at} One may run without the other. "
