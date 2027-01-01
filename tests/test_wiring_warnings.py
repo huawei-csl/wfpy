@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from wfpy import Port, action, connect, run, task, workflow
+from wfpy import Port, action, connect, task, workflow
 from wfpy.cli import _load_module
 from wfpy.sidecar import _handle_request
 
@@ -41,7 +41,7 @@ def test_two_pairs_that_would_share_a_queue_id_are_refused() -> None:
 
 
 MORE = """\
-from wfpy import Port, action, connect, guard, if_, loop, task, workflow
+from wfpy import Port, action, connect, guard, task, workflow
 
 
 @task
@@ -81,20 +81,6 @@ class Reads:
 
 
 @workflow(outputs={"Output": int, "Other": int})
-def samename():
-    a = Src(value=1); b = Src(value=2)
-    cond = if_(True)
-    with cond.then:
-        p = Pass()
-        connect(a.Out, p.In)
-        connect(p.Out, "Output")
-    with cond.else_:
-        p = Pass()
-        connect(b.Out, p.In)
-        connect(p.Out, "Other")
-
-
-@workflow(outputs={"Output": int, "Other": int})
 def rebound():
     a = Src(value=1); b = Src(value=2)
     p = Pass()
@@ -103,18 +89,6 @@ def rebound():
     p = Pass()
     connect(b.Out, p.In)
     connect(p.Out, "Other")
-
-
-@workflow(outputs={"Output": int})
-def twoloops():
-    p = Reads()
-    l1 = loop([1, 2])
-    with l1:
-        connect(l1.item, p.In)
-    l2 = loop([10, 20])
-    with l2:
-        connect(l2.item, p.Also)
-    connect(p.Out, "Output")
 
 
 @workflow(outputs={"Output": int})
@@ -134,16 +108,15 @@ def more(tmp_path: Path) -> Path:
     return path
 
 
-@pytest.mark.parametrize("name", ["samename", "rebound"])
-def test_one_name_bound_to_two_nodes_is_two_nodes(more: Path, name: str) -> None:
+def test_one_name_bound_to_two_nodes_is_two_nodes(more: Path) -> None:
     """Each `p` has one producer: a run builds it, and the sidecar's graph
     says no error on either."""
     from wfpy.runner import _build_workflow_graph
 
-    built = _build_workflow_graph(getattr(_load_module(str(more)), name)._wfpy_workflow)
+    built = _build_workflow_graph(_load_module(str(more)).rebound._wfpy_workflow)
     assert len(built.connections) == 4
     answer = _handle_request(
-        {"file": str(more), "op": "wfpy.exportWorkflowGraph", "args": {"workflow": name}}
+        {"file": str(more), "op": "wfpy.exportWorkflowGraph", "args": {"workflow": "rebound"}}
     )
     graph = (answer.diagnostic or {})["graph"]
     assert len(graph["edges"]) == 4
@@ -171,29 +144,3 @@ def test_a_node_made_in_a_connect_has_the_runtime_s_name_in_both(more: Path) -> 
         "e:n:src_1:p:Out->n:p:p:Also",
         "e:n:p:p:Out->wf:Output",
     ]
-
-
-def test_a_control_construct_has_its_body_s_name_in_every_text(more: Path, tmp_path: Path) -> None:
-    """Before, the leftovers, the queue ids and the run's records said
-    `loop_1.item-->p.In` of the loop the body names `l2`."""
-    import json
-
-    from wfpy.runner import _build_workflow_graph, build_plan
-
-    module = _load_module(str(more))
-    wf_def = module.twoloops._wfpy_workflow
-    plan = build_plan(_build_workflow_graph(wf_def), wf_def)
-    assert sorted(q.id for q in plan.all_queues) == [
-        "l1.item-->p.In",
-        "l2.item-->p.Also",
-        "p.Out-->WF.Output",
-    ]
-    assert sorted(a.name for a in plan.actors) == ["l1", "l2", "p"]
-    out = tmp_path / "out"
-    run(module.twoloops, out_dir=out, run_id="r")
-    trace = json.loads((out / "r" / "run.wf-queues.json").read_text(encoding="utf-8"))
-    assert [left["queueId"] for left in trace["leftovers"]] == ["l2.item-->p.Also"]
-    from wfpy.graph import export_graph_json
-
-    graph = export_graph_json(_build_workflow_graph(wf_def))["graph"]
-    assert sorted(n["label"] for n in graph["nodes"] if n["kind"] == "loop") == ["l1", "l2"]

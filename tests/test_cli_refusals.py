@@ -297,8 +297,9 @@ def _told() -> dict[str, tuple[BaseException, bool]]:
         SECOND_PRODUCER,
         Connection,
         ConnectionRefused,
-        NoSuchPort,
+        ControlRefused,
         WorkflowGraph,
+        if_gone_message,
     )
 
     rows: dict[str, tuple[BaseException, bool]] = {
@@ -337,7 +338,7 @@ def _told() -> dict[str, tuple[BaseException, bool]]:
             ),
             True,
         ),
-        "a name an if_ does not have": (NoSuchPort("c.from_the does not exist."), True),
+        "a construct that is gone": (ControlRefused(if_gone_message()), True),
         "a value that cannot be copied, on a port": (TokenNotCopied("A lock cannot go on"), True),
         "wfpy's own request to its host": (client.ModelHostError("bad-request", "?"), False),
         "a ValueError of a task": (ValueError("a task's own"), False),
@@ -366,7 +367,7 @@ _TOLD_ROWS = [
     "a file a token names, gone",
     "a node that breaks a rule",
     "a connection a rule forbids",
-    "a name an if_ does not have",
+    "a construct that is gone",
     "a value that cannot be copied, on a port",
     "wfpy's own request to its host",
     "a ValueError of a task",
@@ -537,8 +538,8 @@ def flow():
 _NO_WFPY = "0.0.0+not.this.wfpy"
 
 
-_CONSTRUCTS = """
-from wfpy import Port, action, connect, guard, if_, loop, task, workflow
+_COMPARES = """
+from wfpy import Port, action, connect, guard, task, workflow
 
 
 @task
@@ -559,68 +560,23 @@ class Send:
 @workflow(outputs={"Seen": object})
 def flow():
     p = Send(value=5)
+    connect(p.Out, "Seen")
+    if p.Out == 5:
+        pass
 """
 
 
-@pytest.mark.parametrize(
-    ("body", "said"),
-    [
-        (["x = loop(5)"], "loop() needs a list, and it was given 5. See line 23 of flow.py."),
-        (
-            ["x = loop(p.Out)"],
-            "p.Out sent 5 to the loop x, which needs a list. See line 23 of flow.py.",
-        ),
-        (
-            ["x = loop()", "connect(p.Out, x.iter)"],
-            "p.Out sent 5 to the loop x, which needs a list. See line 24 of flow.py.",
-        ),
-        (
-            ["x = if_(p)"],
-            "if_() is given the node 'p', not one of its ports: give an output port (p.Out). "
-            "See line 23 of flow.py.",
-        ),
-        (
-            ["x = if_(True)", "connect(p.Out, x.cond)"],
-            "p.Out cannot go into x.cond: x already has the condition written in if_(...). "
-            "See lines 23 and 24 of flow.py. It can have one or the other. Write if_() to use "
-            "what p.Out sends, or take the connection out.",
-        ),
-        (
-            ["x = if_(p.Out == 5)"],
-            "p.Out is a port, not the value it sends. See line 23 of flow.py. It cannot be "
-            "compared here. Let a node compare the value and send the result, and give if_() "
-            "that node's port.",
-        ),
-    ],
-    ids=[
-        "a number written",
-        "a number given",
-        "a number connected",
-        "a node",
-        "two sources",
-        "a port compared",
-    ],
-)
-def test_what_a_construct_cannot_use_is_one_line_with_the_file_s_line(
-    tmp_path: Path, body: list[str], said: str
-) -> None:
-    gives = "item" if "loop(" in body[0] else "result"
-    text = _CONSTRUCTS + "".join(f"    {line}\n" for line in [*body, f'connect(x.{gives}, "Seen")'])
-    (tmp_path / "flow.py").write_text(text)
+def test_a_port_compared_is_one_line_with_the_file_s_line(tmp_path: Path) -> None:
+    (tmp_path / "flow.py").write_text(_COMPARES)
+    line = _COMPARES.splitlines().index("    if p.Out == 5:") + 1
     done = _wfpy(tmp_path, "run", "flow.py", "--out-dir", "out", "--run-id", "r")
     assert done.returncode == 1, done.stderr
     assert "Traceback" not in done.stderr, done.stderr
-    assert done.stderr.splitlines()[-1] == f"Error: {said}"
-    if "sent 5" not in said:
-        assert _folders(tmp_path / "out") == []
-        return
-    # Going on from its checkpoint would stop there again, and says so.
-    again = _wfpy(tmp_path, "run", "flow.py", "--out-dir", "out", "--resume-from", "out/r")
-    assert again.returncode == 1 and "Traceback" not in again.stderr, again.stderr
-    assert (
-        "cannot be resumed: what p.Out sent to the loop x is no list, and it is still on the "
-        "loop's queue, so the run would stop there again. Change what sends it"
-    ) in again.stderr.splitlines()[-1]
+    assert done.stderr.splitlines()[-1].startswith(
+        f"Error: p.Out is a port, not the value it sends. See line {line} of flow.py. "
+        "It cannot be compared here. Let a node compare the value and send the result"
+    )
+    assert _folders(tmp_path / "out") == []
 
 
 @pytest.mark.parametrize("by", ["another wfpy", "this wfpy"])
