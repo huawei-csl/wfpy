@@ -11,7 +11,7 @@ import sys
 import threading
 import time
 from pathlib import Path
-from typing import Any, Callable, Iterator
+from typing import Any, Callable, Iterable, Iterator, NamedTuple
 
 from wfpy._agent_io_runtime import reply_ends_record
 from wfpy._file_names import name_part
@@ -166,17 +166,20 @@ def _runtime_json_dumps_line(value: Any) -> str:
 
 def _write_text_atomic(
     path: Path,
-    text: str,
+    text: str | Iterable[str],
     on_replaced: Callable[[os.stat_result], None] | None = None,
     abandoned: Callable[[], bool] | None = None,
 ) -> bool:
     """Write ``text`` to ``path`` so that a reader sees the old file or the new one, never half.
 
-    The IDE polls the live overlay every 400ms while a run writes it at every
-    firing; ``Path.write_text`` truncates the file first, so a read in between
+    The IDE polls the live overlay every 400ms while a run writes it;
+    ``Path.write_text`` truncates the file first, so a read in between
     found it empty or cut short and the run's state blinked off the diagram.
     The text goes to a sibling file, renamed over ``path``, which is atomic on
     every platform the run supports.
+
+    *text* may be given in parts, made as they are written (`_write_parts`):
+    a file larger than anyone wants in memory.
 
     Whether *path* was replaced: not when a stop at once gave up on the
     writes into its folder (`cut_writes`). The stop's own writes into a
@@ -205,7 +208,10 @@ def _write_text_atomic(
     try:
         if given_up():
             return False
-        tmp.write_text(text)
+        if isinstance(text, str):
+            tmp.write_text(text)
+        else:
+            _write_parts(tmp, text, given_up)
         if given_up():
             # A stop at once gave up on this write: nothing half written left.
             tmp.unlink(missing_ok=True)
@@ -225,6 +231,22 @@ def _write_text_atomic(
         return True
     finally:
         _WRITING.pop(id(token), None)
+
+
+def _write_parts(tmp: Path, parts: Iterable[str], given_up: Callable[[], bool]) -> None:
+    """Write *parts* to *tmp*, one after the other, and no further once
+    *given_up* says so (the caller asks it again, and removes the file). A
+    part that cannot be made, or written, leaves no file."""
+    try:
+        with open(tmp, "w", encoding="utf-8") as out:
+            for part in parts:
+                if given_up():
+                    return
+                out.write(part)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            tmp.unlink(missing_ok=True)
+        raise
 
 
 #: The folders whose writes a stop at once gave up on (`cut_writes`), the
@@ -459,8 +481,46 @@ def _build_viewer_overlay_v1(
     return overlay
 
 
+#: How long the live overlay stands at least before it is written again: a
+#: few times a second, for a reader that looks every 400 to 500 ms.
+LIVE_EVERY_S = 0.25
+#: And how many times as long as its last write took: a file of large tokens,
+#: or on a slow disk, takes a fifth of its thread's time at most.
+_LIVE_REST = 4
+
+
+def _running_now(plan: Any) -> list[_ViewerOverlayActive]:
+    """The firings of *plan* that run now, each nested workflow's followed by
+    those inside it, read from what each plan's scheduler keeps for itself
+    (`FifoPlan.in_flight`): a firing that ended, by raising too, runs no more."""
+    found: list[_ViewerOverlayActive] = []
+    for future, (actor, fire) in plan.in_flight.copy().items():
+        if not future.running():
+            continue
+        path = [*plan.overlay_path_prefix, actor.name]
+        found.append(
+            _ViewerOverlayActive(
+                entity_instance_name=actor.name,
+                entity_instance_path=[p for p in path if isinstance(p, str) and p.strip()],
+                entity_kind=actor.kind,
+                fire_count=fire,
+            )
+        )
+        if actor.kind == "workflow" and actor.sub_plan:
+            found.extend(_running_now(actor.sub_plan))
+    return found
+
+
 class _ViewerOverlayWriter:
-    """Manages the live overlay file during execution."""
+    """Writes the live overlay while the run goes.
+
+    No firing writes it, and none waits for it: a thread of its own (`start`)
+    looks at what the run keeps (`_running_now`, the last token of each edge)
+    every `LIVE_EVERY_S`, and writes the file where that says something else
+    than the file does. So it costs a few writes a second, however many
+    firings there are, and a firing that began and ended between two looks
+    is in no write's ``active``; its tokens are on the edges of the next.
+    The last write is the run's state as it ended (`finish`)."""
 
     def __init__(
         self,
@@ -471,99 +531,95 @@ class _ViewerOverlayWriter:
         self._plan = plan
         self._base = base
         self._live_path = live_path
-        self._lock = threading.Lock()
-        self._active_map: dict[str, _ViewerOverlayActive] = {}
-        self._last_active_key: str | None = None
-        self._running = True
-        #: Set by cleanup(): a firing still running after a stop at once
-        #: writes the live file no more.
+        #: What the file says, as `_write` compares it: the thread's own once
+        #: it runs.
+        self._said: tuple[bool, Any, list[Any]] | None = None
+        self._thread: threading.Thread | None = None
+        #: The ``running`` of the last write, once the run has ended.
+        self._last: bool | None = None
+        #: Set by cleanup(): the live file is written no more.
         self._ended = False
+        #: A waker of the thread's alone: it acquires it to sleep, and a
+        #: release, one call into C that never waits, wakes it.
+        self._waker = threading.Lock()
+        self._waker.acquire()
 
     @property
     def active_entries(self) -> list[_ViewerOverlayActive]:
-        """All currently-active entities (may be multiple in parallel)."""
-        return list(self._active_map.values())
+        """The firings running now (may be several in parallel)."""
+        return _running_now(self._plan)
 
     def mark_running(self) -> None:
-        """Write initial overlay with ``running=True``."""
+        """Write the file as the run begins, before any firing."""
+        self._write(running=True)
 
-        with self._lock:
-            self._write(active=None, running=True)
+    def start(self) -> None:
+        """Write the file from now on, on a thread of its own. Where none
+        can be started the run goes on, and its end alone is written."""
+        self._thread = threading.Thread(target=self._keep, name="wfpy-live", daemon=True)
+        try:
+            self._thread.start()
+        except RuntimeError:  # "can't start new thread"
+            self._thread = None
 
-    def set_active(self, actor: Any | None) -> None:
-        """Update the active entity (``None`` = idle between firings)."""
-
-        self.set_active_with_prefix(actor, [])
-
-    def set_active_with_prefix(self, actor: Any | None, path_prefix: list[str]) -> None:
-        """Add *actor* to the active set (or clear all if ``None``)."""
-
-        with self._lock:
-            if actor is None:
-                self._active_map.clear()
-                self._write(active=None, running=True)
-                return
-
-            instance_path = [part for part in [*path_prefix, actor.name] if isinstance(part, str) and part.strip()]
-            key = ".".join(instance_path) if instance_path else actor.name
-            self._active_map[key] = _ViewerOverlayActive(
-                entity_instance_name=actor.name,
-                entity_instance_path=instance_path,
-                entity_kind=actor.kind,
-                fire_count=actor.fire_count,
-            )
-            self._write(active=list(self._active_map.values()), running=True)
-
-    def remove_active_with_prefix(self, actor: Any | None, path_prefix: list[str]) -> None:
-        """Remove *actor* from the active set (or clear all if ``None``)."""
-
-        with self._lock:
-            if actor is None:
-                self._active_map.clear()
-                self._write(active=None, running=True)
-                return
-
-            instance_path = [part for part in [*path_prefix, actor.name] if isinstance(part, str) and part.strip()]
-            key = ".".join(instance_path) if instance_path else actor.name
-            self._active_map.pop(key, None)
-            self._write(active=list(self._active_map.values()) if self._active_map else None, running=True)
-
-    def mark_stopped(self) -> None:
-        """Write a final stopped live overlay with no active nodes."""
-
-        with self._lock:
-            self._active_map.clear()
-            self._write(active=None, running=False)
+    def finish(self, *, running: bool, wait: bool = True) -> None:
+        """The last write, of the run's state as it has ended: *running* is
+        False for a run that failed or was stopped, and nothing runs then.
+        *wait*: return once it is written. Not at a stop at once, whose
+        waits have one deadline: `cleanup` gives the write up."""
+        self._last = running
+        self._wake()
+        if self._thread is None or not self._thread.is_alive():
+            self._write(running)
+        elif wait:
+            self._thread.join()
 
     def cleanup(self) -> None:
-        """Delete the live overlay file, and write it no more."""
+        """Delete the live overlay file, and write it no more. Waits for
+        nothing, and takes no lock."""
 
         self._ended = True
+        self._wake()
         _drop_live(self._live_path)
 
-    def _write(
-        self,
-        active: list[_ViewerOverlayActive] | None,
-        running: bool,
-    ) -> None:
-        if active:
-            key = ",".join(
-                f"{a.entity_instance_name}:{a.entity_kind}:{a.fire_count}"
-                for a in active
-            )
-        else:
-            key = "none"
-        if self._ended or (key == self._last_active_key and running == self._running):
-            return
+    def _wake(self) -> None:
+        with contextlib.suppress(RuntimeError):  # awake already
+            self._waker.release()
 
-        self._last_active_key = key
-        self._running = running
+    def _keep(self) -> None:
+        """The thread's work, until the last write or the file's end."""
+        rest = LIVE_EVERY_S
+        while True:
+            self._waker.acquire(timeout=rest)
+            last = self._last  # before the look: what it sees is the end then
+            began = time.monotonic()
+            self._write(running=last is not False)
+            if last is not None or self._ended:
+                return
+            rest = max(LIVE_EVERY_S, _LIVE_REST * (time.monotonic() - began))
+
+    def _write(self, running: bool) -> None:
+        """Write the run's state now, unless the file says it already."""
+        if self._ended:
+            return
+        active = self.active_entries if running else []
         overlay = _build_viewer_overlay_v1(self._plan, self._base, active, running)
+        tokens = [edge.get("lastToken", _NO_TOKEN) for edge in overlay["edges"].values()]
+        said = self._said
+        if (
+            said is not None
+            and said[:2] == (running, overlay.get("active"))
+            and all(now is before for now, before in zip(tokens, said[2]))
+        ):
+            return
         try:
             with given_up_when(lambda: self._ended):
                 text = _runtime_json_dumps(overlay)
-            _write_text_atomic(self._live_path, text, abandoned=lambda: self._ended)
-        except OSError:
+            if _write_text_atomic(self._live_path, text, abandoned=lambda: self._ended):
+                self._said = (running, overlay.get("active"), tokens)
+        except Exception:
+            # The disk, or a token whose own code fails as it is written:
+            # that ends neither the run nor the writes that follow.
             pass
 
 
@@ -802,6 +858,10 @@ def _rewrite_tokens_recursive(
             _rewrite_tokens_recursive(actor.sub_plan, prefix, replacement)
 
 
+#: In the place of an edge's last token, where no token has passed it yet.
+_NO_TOKEN: Any = object()
+
+
 @dataclasses.dataclass
 class QueueTraceStep:
     """One firing step in the queue trace."""
@@ -811,27 +871,97 @@ class QueueTraceStep:
     actor_instance_name: str
     actor_kind: str
     actor_fire_count: int
-    queue_sizes: list[dict[str, Any]]
+    #: The queues whose size or last token is not what the step before says,
+    #: ``(which of the trace's queues, size, last token)``; at the first step
+    #: every one. The file says every queue at every step
+    #: (`QueueTraceCollector.text`).
+    changed: list[tuple[int, int, Any]]
     # How many firings the journal held when this step was recorded: the
     # firings a resume at this step replays. None without a journal.
     journal_seq: int | None = None
     replayed: bool = False
 
 
+class _TracedQueue(NamedTuple):
+    """A queue the trace has in each step, and what its entry says there
+    before and after its size: the same at every step."""
+
+    queue: Any
+    #: The last tokens of its plan's edges, by the queue's id.
+    last_tokens: dict[str, Any]
+    before: dict[str, Any]
+    after: dict[str, Any]
+
+
+def _traced_queues(plan: Any, instance_path: list[str] | None = None) -> list[_TracedQueue]:
+    """Every queue of a plan (including nested sub-plans), which a run never
+    changes, in the order a step lists them.
+
+    ``scope`` names the workflow a queue is in, and a nested queue's
+    ``instancePath`` says which instance of it, as the run overlay's edges do:
+    two instances of one workflow have queues of the same name and scope.
+    """
+
+    path = instance_path or []
+    found: list[_TracedQueue] = []
+    for q in plan.all_queues:
+        after: dict[str, Any] = {}
+        if path:
+            after["instancePath"] = list(path)
+        # Which edge the queue is, said as the overlay says it -- its source
+        # path, or its endpoints. Without it the IDE's stepper has a size and a
+        # token for every queue and no edge to draw them on.
+        if q.overlay_ast_path:
+            after["overlayAstPath"] = q.overlay_ast_path
+        edge = plan.edge_info_by_queue_id.get(q.id) or {}
+        for key in ("fromEntity", "outPort", "toEntity", "inPort"):
+            if edge.get(key):
+                after[key] = edge[key]
+        before = {"scope": plan.name, "queueId": q.id}
+        found.append(_TracedQueue(q, plan.edge_last_token_by_queue_id, before, after))
+    for actor in plan.actors:
+        if actor.kind == "workflow" and actor.sub_plan:
+            found.extend(_traced_queues(actor.sub_plan, [*path, actor.name]))
+    return found
+
+
 @dataclasses.dataclass
 class QueueTraceCollector:
-    """Accumulates queue snapshots during execution for post-run analysis."""
+    """What each step of a run did to its queues, and the file that says it
+    (``run.wf-queues.json``).
+
+    The file has every queue's size and last token at every step, which a
+    reader takes from one step alone. The run keeps of a step only what
+    changed (`QueueTraceStep.changed`), and the file is made from that as it
+    is written (`text`), so that neither the run's memory nor the work of
+    encoding grows with the number of queues at each step: the file's size
+    does."""
 
     enabled: bool
     workflow_name: str
     steps: list[QueueTraceStep] = dataclasses.field(default_factory=list)
+    _queues: list[_TracedQueue] | None = None
+    #: The size and the last token of each queue as the last step has them.
+    _seen: list[tuple[int, Any]] = dataclasses.field(default_factory=list)
 
     def record_fire(self, plan: Any, actor: Any) -> None:
-        """Record a queue snapshot after an actor fires."""
+        """Record what the queues hold after an actor fires."""
 
         if not self.enabled:
             return
-        sizes = _collect_queue_snapshot(plan)
+        if self._queues is None:
+            self._queues = _traced_queues(plan)
+            self._seen = [(-1, _NO_TOKEN)] * len(self._queues)
+        seen = self._seen
+        changed: list[tuple[int, int, Any]] = []
+        for at, traced in enumerate(self._queues):
+            queue = traced.queue
+            size = queue.waiting()
+            token = traced.last_tokens.get(queue.id, _NO_TOKEN)
+            was = seen[at]
+            if size != was[0] or token is not was[1]:
+                seen[at] = (size, token)
+                changed.append((at, size, token))
         self.steps.append(
             QueueTraceStep(
                 step=len(self.steps) + 1,
@@ -839,37 +969,65 @@ class QueueTraceCollector:
                 actor_instance_name=actor.name,
                 actor_kind=actor.kind,
                 actor_fire_count=actor.fire_count,
-                queue_sizes=sizes,
+                changed=changed,
                 journal_seq=plan.journal.seq if plan.journal is not None else None,
                 replayed=bool(getattr(actor, "replayed", False)),
             )
         )
 
-    def build(self, finished_at: str, plan: Any) -> dict[str, Any]:
-        """Build the final queue trace JSON."""
+    def text(
+        self, steps: list[QueueTraceStep], finished_at: str, leftovers: list[dict[str, Any]]
+    ) -> Iterator[str]:
+        """The file's JSON, in parts, a step a line: of *steps*, the first
+        of the run's (a firing may end, and add one, as they are written).
 
-        leftovers = leftover_queues(plan)
+        Each queue's entry is encoded where a step changes it, and a step is
+        the entries as they stand, joined."""
 
-        return {
-            "version": 1,
-            "workflowName": self.workflow_name,
-            "finishedAt": finished_at,
-            "stepCount": len(self.steps),
-            "steps": [
-                {
-                    "step": step.step,
-                    "workflowName": step.workflow_name,
-                    "actorInstanceName": step.actor_instance_name,
-                    "actorKind": step.actor_kind,
-                    "actorFireCount": step.actor_fire_count,
-                    "queueSizes": step.queue_sizes,
-                    **({"journalSeq": step.journal_seq} if step.journal_seq is not None else {}),
-                    **({"replayed": True} if step.replayed else {}),
-                }
-                for step in self.steps
-            ],
-            "leftovers": leftovers,
-        }
+        name, at_end = (_runtime_json_dumps_line(x) for x in (self.workflow_name, finished_at))
+        yield (
+            f'{{\n  "version": 1,\n  "workflowName": {name},\n  "finishedAt": {at_end},'
+            f'\n  "stepCount": {len(steps)},\n  "steps": ['
+        )
+        sides: list[tuple[str, str]] = []
+        for traced in self._queues or ():
+            after = f", {_fields(traced.after)}" if traced.after else ""
+            sides.append((f'{{{_fields(traced.before)}, "size": ', after))
+        entries = [""] * len(sides)
+        for step in steps:
+            for at, size, token in step.changed:
+                before, after = sides[at]
+                last = "" if token is _NO_TOKEN else f", {_fields({'lastToken': token})}"
+                entries[at] = f"{before}{size}{after}{last}}}"
+            head = {
+                "step": step.step,
+                "workflowName": step.workflow_name,
+                "actorInstanceName": step.actor_instance_name,
+                "actorKind": step.actor_kind,
+                "actorFireCount": step.actor_fire_count,
+            }
+            tail: dict[str, Any] = {}
+            if step.journal_seq is not None:
+                tail["journalSeq"] = step.journal_seq
+            if step.replayed:
+                tail["replayed"] = True
+            yield f'{"" if step is steps[0] else ","}\n    {{{_fields(head)}, "queueSizes": ['
+            if sum(map(len, entries)) <= _TEXT_PART:
+                yield ", ".join(entries)
+            else:  # long tokens: no second copy of them all
+                for at, entry in enumerate(entries):
+                    yield ", " if at else ""
+                    yield entry
+            yield f"], {_fields(tail)}}}" if tail else "]}"
+        said = _runtime_json_dumps(leftovers).replace("\n", "\n  ")
+        yield ("\n  ]" if steps else "]") + f',\n  "leftovers": {said}\n}}'
+
+
+def _fields(values: dict[str, Any]) -> str:
+    """The fields of *values* as JSON, without the braces around them: of an
+    object, never of a text alone, which the standard library encodes in one
+    call whatever its length (`PartedJsonEncoder`)."""
+    return _runtime_json_dumps_line(values)[1:-1]
 
 
 def leftover_queues(plan: Any, instance_path: list[str] | None = None) -> list[dict[str, Any]]:
@@ -921,44 +1079,6 @@ def leftover_queues(plan: Any, instance_path: list[str] | None = None) -> list[d
         if actor.kind == "workflow" and actor.sub_plan:
             found.extend(leftover_queues(actor.sub_plan, [*path, actor.name]))
     return found
-
-
-def _collect_queue_snapshot(
-    plan: Any, instance_path: list[str] | None = None
-) -> list[dict[str, Any]]:
-    """Snapshot all queue sizes in a plan (including nested sub-plans).
-
-    ``scope`` names the workflow a queue is in, and a nested queue's
-    ``instancePath`` says which instance of it, as the run overlay's edges do:
-    two instances of one workflow have queues of the same name and scope.
-    """
-
-    path = instance_path or []
-    sizes: list[dict[str, Any]] = []
-    for q in plan.all_queues:
-        entry: dict[str, Any] = {
-            "scope": plan.name,
-            "queueId": q.id,
-            "size": q.waiting(),
-        }
-        if path:
-            entry["instancePath"] = list(path)
-        # Which edge the queue is, said as the overlay says it -- its source
-        # path, or its endpoints. Without it the IDE's stepper has a size and a
-        # token for every queue and no edge to draw them on.
-        if q.overlay_ast_path:
-            entry["overlayAstPath"] = q.overlay_ast_path
-        edge = plan.edge_info_by_queue_id.get(q.id) or {}
-        for key in ("fromEntity", "outPort", "toEntity", "inPort"):
-            if edge.get(key):
-                entry[key] = edge[key]
-        if q.id in plan.edge_last_token_by_queue_id:
-            entry["lastToken"] = plan.edge_last_token_by_queue_id[q.id]
-        sizes.append(entry)
-    for actor in plan.actors:
-        if actor.kind == "workflow" and actor.sub_plan:
-            sizes.extend(_collect_queue_snapshot(actor.sub_plan, [*path, actor.name]))
-    return sizes
 
 
 def _agent_debug_enabled(options: dict[str, Any]) -> bool:

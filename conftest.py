@@ -9,6 +9,7 @@ from __future__ import annotations
 import os
 import shutil
 import tempfile
+from concurrent.futures import Future
 from pathlib import Path
 from typing import Any, Iterator
 
@@ -161,6 +162,25 @@ def make_actor(make_task_meta: Any) -> ...:
         return RuntimeActor(name=name, kind=kind, instance=instance, meta=meta)
 
     return _factory
+
+
+@pytest.fixture
+def running_firing() -> ...:
+    """A firing of an actor put in flight in a plan, as its scheduler does.
+
+    Usage::
+
+        firing = running_firing(plan, make_actor("a"))
+        firing.set_result(True)  # it ended
+    """
+
+    def _start(plan: Any, actor: RuntimeActor) -> Future[Any]:
+        firing: Future[Any] = Future()
+        plan.in_flight[firing] = (actor, actor.fire_count)
+        assert firing.set_running_or_notify_cancel()
+        return firing
+
+    return _start
 
 
 # ── Agent actor factory (convenience) ──────────────────────────────────

@@ -237,18 +237,17 @@ def test_a_stop_with_no_cause_names_no_node_but_the_firings_in_flight(tmp_path: 
 
 
 def _left_active_at_the_end(monkeypatch: pytest.MonkeyPatch) -> list[list[str]]:
-    """What the live file listed as running when each run ended (the
-    writer's last state before its stopped one)."""
+    """What the live file's writer finds running when each run ended."""
     from wfpy import _run_artifacts
 
     seen: list[list[str]] = []
-    mark_stopped = _run_artifacts._ViewerOverlayWriter.mark_stopped
+    finish = _run_artifacts._ViewerOverlayWriter.finish
 
-    def recorded(self: Any) -> None:
-        seen.append(sorted(self._active_map))
-        mark_stopped(self)
+    def recorded(self: Any, **how: bool) -> None:
+        seen.append([".".join(entry.entity_instance_path) for entry in self.active_entries])
+        finish(self, **how)
 
-    monkeypatch.setattr(_run_artifacts._ViewerOverlayWriter, "mark_stopped", recorded)
+    monkeypatch.setattr(_run_artifacts._ViewerOverlayWriter, "finish", recorded)
     return seen
 
 
