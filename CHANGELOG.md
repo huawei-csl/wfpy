@@ -2612,6 +2612,14 @@ and Claude Code a turn as well.
   consumer's firing and the journal its entry without its producer's. The
   run is now failing from the moment the write fails, and no firing
   starts after it.
+- **A nested workflow's work is no longer lost when the disk is full.** Where
+  the journal entry of one node could not be written while a nested workflow
+  beside it was at work, the nested workflow stopped with what waited in it, as
+  it must, and was taken for one that had ended. A resume from the checkpoint
+  then said nothing and gave nothing for it (`None` on its output). The
+  checkpoint now says that it has not ended, and the resume does the rest of
+  its work, once. So it is of a nested workflow in another, in a branch or in a
+  loop's body. A resume from the journal was right before.
 - A nested workflow's output was moved to its parent's queue by the
   scheduler, after the firing that made it, so a stop at once could find it
   on either queue or on none. A nested workflow's output port now has no

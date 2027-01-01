@@ -3569,6 +3569,15 @@ def _run_sub_plan(
         report_leftovers=False,
     )
 
+    if parent_plan.options.get("_wf_failing"):
+        # The child's scheduler ends at two facts: nothing in it can fire, or
+        # nothing of the run may start, since an entry of another firing could
+        # not be written (`_submit_ready_actors`). Only the first ends this
+        # firing. Read here, after the child's look: an error once in the list
+        # stays, so a list that is empty now was empty then. With one in it
+        # `pending` stays, and the resume goes on with what waits in the child,
+        # or ends the firing where nothing did.
+        return False
     actor.pending = None
     actor.fire_count += 1
     return True
