@@ -2223,6 +2223,7 @@ def test_every_use_of_a_queue_is_one_that_keeps_a_token_whole() -> None:
         "_constructs._items",  # sealed again: going through it may change it
         "_constructs.held",  # the names of the branches that were taken
         "_constructs._result_due",  # the same
+        "_constructs.still_waiting",  # the same, for the line at the run's end
         "runner.execute_plan",  # the outputs, sealed again for the caller
         "runner._given_outputs",  # to the run's record, as JSON
         "runner._step_viewer",  # shown
