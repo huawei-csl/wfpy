@@ -1669,6 +1669,24 @@ def test_a_loop_that_can_go_on_is_told_from_one_that_ended(
     assert not any(frame.f_locals for frame in found)
 
 
+@pytest.mark.skipif(sys.version_info >= (3, 13), reason="a frame says itself that it can go on")
+@pytest.mark.parametrize("more", [0, 1], ids=["as-python-started", "frozen-since"])
+def test_what_python_froze_at_its_start_is_no_freeze_of_an_engine(
+    monkeypatch: pytest.MonkeyPatch, more: int
+) -> None:
+    """Python 3.12 starts with some hundreds of objects frozen, and no other
+    does: a loop that ended is emptied there as on any Python, and one is
+    left only where more is frozen than as the host file was loaded."""
+    monkeypatch.setattr(host_program, "_FROZEN_AT_START", 375)
+    monkeypatch.setattr(gc, "get_freeze_count", lambda: 375 + more)
+    loop = _ends()
+    error = _error_of(loop)
+    found = [frame for frame, _ in traceback.walk_tb(error.__traceback__)][-1]
+    assert found.f_code is _ends.__code__ and "failed" in found.f_locals
+    host_program._empty_its_frames(error)
+    assert bool(found.f_locals) is bool(more)
+
+
 def test_the_loops_of_an_error_are_looked_for_once(monkeypatch: pytest.MonkeyPatch) -> None:
     """Such a look reads every object of the process, millions of them beside
     a model: one for an error, however many loops it came through, and none

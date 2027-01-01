@@ -5480,6 +5480,10 @@ _LOOPS = {
 
 #: ``BaseExceptionGroup``, of Python 3.11 on.
 _A_GROUP: Any = getattr(builtins, "BaseExceptionGroup", ())
+#: What Python had put out of its collector's sight as this file was loaded,
+#: before any engine's code: Python 3.12 starts with some hundreds of objects
+#: of its own there, and no other does.
+_FROZEN_AT_START = gc.get_freeze_count()
 
 
 def _empty_its_frames(exc: BaseException) -> None:
@@ -5494,7 +5498,9 @@ def _empty_its_frames(exc: BaseException) -> None:
     for the whole error, and one that is still kept when the other frames are
     empty is left. One that ``gc.freeze`` has put out of Python's own sight is
     not found, and is left too: a loop ended by mistake fails its engine's next
-    call. Called once the error is said: its place is read from these."""
+    call. That is asked of the count since this file was loaded
+    (`_FROZEN_AT_START`), since Python 3.12 has frozen objects of its own from
+    its start. Called once the error is said: its place is read from these."""
     seen: set[int] = set()
     left: list[BaseException | None] = [exc]
     loops: list[Any] = []
@@ -5512,7 +5518,7 @@ def _empty_its_frames(exc: BaseException) -> None:
                 else:
                     _empty(frame)
     kept = _loops_by_frame() if loops else {}
-    frozen = bool(loops) and gc.get_freeze_count() > 0
+    frozen = bool(loops) and gc.get_freeze_count() > _FROZEN_AT_START
     for frame in loops:
         loop = kept.get(id(frame))
         if loop() is None if loop is not None else not frozen:
