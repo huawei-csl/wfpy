@@ -10,10 +10,15 @@ guard is false the token stays on the queue for another action to take.
 It answers ``True`` or ``False`` and changes nothing: a guard that answers
 anything else, raises, or writes a field of its node stops the run.
 
-``Split`` routes each token to a different output port by sign — the dataflow
-equivalent of an ``if``. Note that the two guards are *exhaustive* (every value
-satisfies one) and *disjoint* (never both), so ``Split`` is deterministic even
-though it has two actions.
+``Split`` routes each token to a different output port by sign. This is how a
+workflow chooses by the value of a token: the choice is a node's own, made at
+each firing. An ``if`` in the workflow's body cannot make it, because the body
+runs once, when the network is built, before there is any token. Note that the
+two guards are *exhaustive* (every value satisfies one) and *disjoint* (never
+both), so ``Split`` is deterministic even though it has two actions.
+
+``Numbers``, the source from 03, has a guard on its state: it fires as long as
+it has a number left to send.
 
 Decorator order: ``@action`` on the outside, ``@guard`` directly above the
 method.
@@ -30,7 +35,25 @@ Expected output — non-negatives to P, negatives to N::
 Next: 05_state.py — remembering across firings.
 """
 
-from wfpy import Port, action, connect, guard, loop, run, task, workflow
+from wfpy import Port, action, connect, guard, run, task, workflow
+
+
+@task
+class Numbers:
+    """A source: send the numbers it is given, one at each firing."""
+
+    values: list[int]  # parameter
+    _sent: int = 0  # state: how many it has sent
+
+    class Ports:
+        Out = Port[int](direction="out")
+
+    @action(consumes={}, produces={"Out": 1})  # consumes={}: fires without input
+    @guard(lambda self: self._sent < len(self.values))
+    def send(self) -> int:
+        value = self.values[self._sent]
+        self._sent = self._sent + 1
+        return value
 
 
 @task
@@ -55,10 +78,9 @@ class Split:
 
 @workflow(inputs={}, outputs={"P": int, "N": int})
 def splitting() -> None:
+    stream = Numbers(values=[1, -2, 0, 4])
     split = Split()
-    stream = loop([1, -2, 0, 4])
-    with stream:
-        connect(stream.item, split.In)
+    connect(stream.Out, split.In)
     connect(split.P, "P")
     connect(split.N, "N")
 

@@ -1,8 +1,9 @@
 """08 — Building networks: sources, sinks, fan-out, and feedback.
 
-The earlier examples fed tasks from ``loop()`` and read results from workflow
-boundary ports. A network can also be **closed** — its sources and sinks are
-tasks *inside* it. This chapter shows the pieces that make that work.
+The first examples fed their tasks from the workflow's input ports, and 03 to 07
+from ``Numbers``, a task that sends tokens of its own. A network can be fully
+**closed** in this way — its sources and sinks are tasks *inside* it. This
+chapter shows the pieces that make that work.
 
 **Source** — a task with no input ports whose action fires on its own, gated by
 a state guard so it eventually stops. A zero-input action must declare
@@ -21,6 +22,11 @@ loop-back) and the workflow output.
 **Feedback** — an edge from a later task back to an earlier one. The running-sum
 ring below feeds each sum back through ``Delay`` into ``Add.B``, so every output
 is the sum of the ``Ones`` stream so far.
+
+**Python's own ``for`` and ``if``** — a workflow's body is plain Python. It runs
+once, when the network is built, so a ``for`` there makes several nodes or
+connections, and an ``if`` chooses which ones are made. Neither of them sees a
+token: to choose by the value of a token, give a node a guard (04).
 
 Two limitations worth knowing (both by design):
 

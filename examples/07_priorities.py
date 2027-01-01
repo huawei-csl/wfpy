@@ -14,7 +14,7 @@ priority this task would be nondeterministic on such inputs.
 ``toZ`` has no guard — it is the fallback, and being last in the priority order
 it only fires when the others cannot.
 
-The workflow feeds the stream 4, 9, 5, 6.
+``Numbers``, the source from 03, sends the stream 4, 9, 5, 6.
 
 Run it::
 
@@ -28,7 +28,25 @@ Expected output — 4 and 6 to X, 9 to Y, 5 to Z::
 Next: 08_networks.py — sources, sinks, fan-out, and feedback loops.
 """
 
-from wfpy import Port, action, connect, guard, loop, run, task, workflow
+from wfpy import Port, action, connect, guard, run, task, workflow
+
+
+@task
+class Numbers:
+    """A source: send the numbers it is given, one at each firing."""
+
+    values: list[int]  # parameter
+    _sent: int = 0  # state: how many it has sent
+
+    class Ports:
+        Out = Port[int](direction="out")
+
+    @action(consumes={}, produces={"Out": 1})  # consumes={}: fires without input
+    @guard(lambda self: self._sent < len(self.values))
+    def send(self) -> int:
+        value = self.values[self._sent]
+        self._sent = self._sent + 1
+        return value
 
 
 @task
@@ -61,10 +79,9 @@ class Route:
 
 @workflow(inputs={}, outputs={"X": int, "Y": int, "Z": int})
 def routing() -> None:
+    stream = Numbers(values=[4, 9, 5, 6])
     route = Route()
-    stream = loop([4, 9, 5, 6])
-    with stream:
-        connect(stream.item, route.In)
+    connect(stream.Out, route.In)
     connect(route.X, "X")
     connect(route.Y, "Y")
     connect(route.Z, "Z")

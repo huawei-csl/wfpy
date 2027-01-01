@@ -15,8 +15,9 @@ Python, *where* you read the field decides which value you get: reading
 ``self.total`` after the update emits the running sum including the current
 token; reading it before would emit the sum of everything prior.
 
-``loop`` feeds one token per item, so ``Sum`` fires four times, carrying
-``total`` across firings.
+``Numbers``, the source from 03, sends four tokens, so ``Sum`` fires four times,
+carrying ``total`` across firings. ``Numbers`` has state too: ``_sent`` is how it
+knows which number comes next.
 
 Run it::
 
@@ -30,7 +31,25 @@ Expected output — the running total after each token::
 Next: 06_schedules.py — sequencing a task's actions with a state machine.
 """
 
-from wfpy import Port, action, connect, loop, run, task, workflow
+from wfpy import Port, action, connect, guard, run, task, workflow
+
+
+@task
+class Numbers:
+    """A source: send the numbers it is given, one at each firing."""
+
+    values: list[int]  # parameter
+    _sent: int = 0  # state: how many it has sent
+
+    class Ports:
+        Out = Port[int](direction="out")
+
+    @action(consumes={}, produces={"Out": 1})  # consumes={}: fires without input
+    @guard(lambda self: self._sent < len(self.values))
+    def send(self) -> int:
+        value = self.values[self._sent]
+        self._sent = self._sent + 1
+        return value
 
 
 @task
@@ -51,10 +70,9 @@ class Sum:
 
 @workflow(inputs={}, outputs={"Out": int})
 def running_total() -> None:
+    stream = Numbers(values=[1, 2, 3, 4])
     accumulator = Sum()
-    stream = loop([1, 2, 3, 4])
-    with stream:
-        connect(stream.item, accumulator.In)
+    connect(stream.Out, accumulator.In)
     connect(accumulator.Out, "Out")
 
 
