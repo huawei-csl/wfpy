@@ -66,11 +66,18 @@ from wfpy._elicitation_runtime import ElicitationCancelled
 from wfpy._failure_fields import fields_of
 from wfpy import _agent_firing_events
 from wfpy._action_keys import listed, name_in, quoted
-from wfpy._agent_io_runtime import ReplyLacksPorts, ReplyNotOfPort
+from wfpy._agent_io_runtime import ReplyLacksPorts, ReplyNamesOther, ReplyNotOfPort
 from wfpy._agent_text import AgentText, secret_values
 from wfpy._mock_agent_runtime import MOCK_TRANSPORT, MOCK_VALUES
 from wfpy._node_names import function_of
-from wfpy._node_rules import NodeRuleBroken, mock_refused, node_name, reply_lacks, reply_refused
+from wfpy._node_rules import (
+    NodeRuleBroken,
+    mock_refused,
+    node_name,
+    reply_lacks,
+    reply_names_other,
+    reply_refused,
+)
 import wfpy._step_external_runtime as _ext_runtime
 from wfpy._step_streamblocks_runtime import _step_streamblocks_instance
 from wfpy._workflow_instance import UnresolvedWorkflowInstance
@@ -2907,8 +2914,11 @@ def _step_agent(
             # parse is its fault, and the fallback would write it into a .png.
             if is_generation:
                 break
-            # A mock says the same again: a value of another type fails at once.
-            if transport_mode == MOCK_TRANSPORT and isinstance(exc, ReplyNotOfPort):
+            # A mock says the same again: a value of another type, or for a
+            # port it has not, fails at once.
+            if transport_mode == MOCK_TRANSPORT and isinstance(
+                exc, (ReplyNotOfPort, ReplyNamesOther)
+            ):
                 break
             # Fallback: only plain-text single-file outputs bypass parse repair.
             if _single_output_plain_text_fallback_allowed(meta.output_ports, exc):
@@ -3012,6 +3022,15 @@ def _step_agent(
             AGENT_MAX_OUTPUT_REPAIR_ATTEMPTS,
             meta.cls,
         ) from None
+    if isinstance(parse_error, ReplyNamesOther):
+        raise reply_names_other(
+            node_name(actor, plan),
+            parse_error.key,
+            list(meta.output_ports),
+            _reply_end_note(),
+            0 if transport_mode == MOCK_TRANSPORT else AGENT_MAX_OUTPUT_REPAIR_ATTEMPTS,
+            meta.cls,
+        ) from None
     if parse_error is not None:
         if last_reply_end is not None and parse_error.args and isinstance(parse_error.args[0], str):
             # The same error, of the same type, saying that the reply was
@@ -3048,7 +3067,14 @@ def _step_agent(
     # ── Empty output detection & reprompting (ACP mode only) ──────────────
     if is_opencode_cli and opencode_session_id:
         for _empty_attempt in range(MAX_EMPTY_OUTPUT_REPROMPTS):
-            if not _has_empty_file_outputs(materialized, meta.output_ports):
+            # A port the reply gave an empty text is the empty file it meant:
+            # only a file that came out short is asked for again.
+            written = {
+                port: path
+                for port, path in materialized.items()
+                if not (_multi_output_agent and parsed_outputs.get(port) == "")
+            }
+            if not _has_empty_file_outputs(written, meta.output_ports):
                 break
             
             logger.warning(

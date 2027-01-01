@@ -785,11 +785,21 @@ class ReplyLacksPorts(ValueError):
     agent: a firing fills each one. The message is for the model, which is
     asked again with it; the person reads `_node_rules.reply_lacks`."""
 
-    def __init__(self, ports: list[str]) -> None:
+    def __init__(self, ports: list[str], said: str | None = None) -> None:
         self.ports = ports
         super().__init__(
-            "Agent response is missing declared output(s): " + ", ".join(ports) + "."
+            said or "Agent response is missing declared output(s): " + ", ".join(ports) + "."
         )
+
+
+class ReplyNamesOther(ValueError):
+    """An agent's reply gives a value for ``key``, which is none of its output
+    ports. The message is for the model, which is asked again with it; the
+    person reads `_node_rules.reply_names_other`."""
+
+    def __init__(self, key: str) -> None:
+        self.key = key
+        super().__init__(f"Agent returned undeclared output '{key}'.")
 
 
 def takes_null(desc: Any) -> bool:
@@ -933,10 +943,11 @@ def _single_output_plain_text_fallback_allowed(
     ``.json`` file outputs do not, because falling back to raw text bypasses
     parse-repair and writes malformed JSON directly to disk; nor does a port
     of a type that takes no text, nor a reply that gave the port a value of
-    another type (``exc``).
+    another type or left the port out (``exc``): the wrapper's own text is
+    no value of the port.
     """
 
-    if len(output_ports) != 1 or isinstance(exc, ReplyNotOfPort):
+    if len(output_ports) != 1 or isinstance(exc, (ReplyNotOfPort, ReplyLacksPorts)):
         return False
     port_name, desc = next(iter(output_ports.items()))
     del port_name
@@ -1016,7 +1027,7 @@ def _validate_agent_output_keys(
         if key not in declared_set:
             if single and len(outputs) == 1:
                 return {single: outputs[key]}
-            raise ValueError(f"Agent returned undeclared output '{key}'.")
+            raise ReplyNamesOther(key)
 
     # Every port: a firing of an agent fills each one.
     if required_ports is None:
@@ -1056,13 +1067,18 @@ def _parse_agent_outputs(
     normalized = _normalize_agent_response_text(content, output_ports)
     content_text = "" if normalized is None else str(normalized)
 
+    if single and _unfenced(content_text).strip() == "null":
+        # A null is None, a token where the port takes it, never a text.
+        if not _port_types.takes(form_of(output_ports[single]), None):
+            raise ReplyNotOfPort(single, output_ports[single], None)
+        return {single: None}
     if single and not content_text.lstrip().startswith("{"):
         value = _read_plain_text(_unfenced(content_text), single, output_ports[single])
         if value is not _NOT_READ:
             return {single: value}
     try:
         parsed = _parse_json_from_text(content_text, "agent response")
-    except ValueError:
+    except ValueError as exc:
         if single and _single_output_plain_text_fallback_allowed(output_ports):
             extracted = _extract_wrapped_single_output_text(content_text, single)
             if extracted is not None:
@@ -1070,9 +1086,18 @@ def _parse_agent_outputs(
             return {single: content_text}
         if single and content_text.strip() and _type_to_say(output_ports[single]):
             raise ReplyNotOfPort(single, output_ports[single], content_text.strip()) from None
-        raise
+        # A reply that is no JSON object gives no port a value.
+        raise ReplyLacksPorts(declared, said=str(exc)) from None
 
     outputs_val = parsed.get("outputs")
+    if (
+        single
+        and outputs_val is None
+        and single not in parsed
+        and ("outputs" in parsed or "contextPatch" in parsed)
+    ):
+        # The wrapper with no outputs leaves the port out, whatever its type.
+        raise ReplyLacksPorts([single])
     if isinstance(outputs_val, dict):
         named = any(name_in(key, output_ports) in declared_set for key in outputs_val)
         if single and len(outputs_val) == 1 and not named:
@@ -1091,9 +1116,10 @@ def _parse_agent_outputs(
         if any(key in declared_set for key in parsed):
             out = _validate_agent_output_keys(parsed, output_ports, required_ports=required_ports)
         else:
-            raise ValueError(
-                "Agent response must contain top-level 'outputs' or "
-                f"keys matching declared ports ({', '.join(declared)})."
+            raise ReplyLacksPorts(
+                declared,
+                said="Agent response must contain top-level 'outputs' or "
+                f"keys matching declared ports ({', '.join(declared)}).",
             )
     return _held_to_types(out, output_ports)
 
@@ -1459,7 +1485,14 @@ def _materialize_agent_file_outputs(
         elif is_file and isinstance(value, str) and not os.path.isfile(value):
             # Check if response text looks like valid code
             actual_content = value
-            if ext in [".cpp", ".c", ".h", ".hpp"] and not _looks_like_code(value, ext):
+            # An empty text of an agent of several ports is the empty file it
+            # gave, never a summary: no other source of the run is its value.
+            left_empty = is_multi_output and value == ""
+            if (
+                ext in [".cpp", ".c", ".h", ".hpp"]
+                and not left_empty
+                and not _looks_like_code(value, ext)
+            ):
                 # Response is a summary, search for actual kernel file in work directory
                 kernel_file = _find_kernel_in_work_dir(
                     out_dir, ext, first=f"{name_part(port_name)}{ext}"

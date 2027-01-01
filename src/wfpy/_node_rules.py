@@ -596,12 +596,24 @@ def _sends_on_any_output(adef: Any, actions: list[Any]) -> bool:
 _ORDERS = ("Schedule", "Priority")
 
 
-def _agent_runs_no(owner: str, member: str, what: str) -> Words:
+def _agent_runs_no(owner: str, member: str, what: str, base: str = "") -> Words:
     """The words of what an ``@agent`` class ``owner`` writes that a firing
     of an agent never runs: an ``@action``, a method named ``action`` (an
     action by its name), a ``@guard``, a ``Schedule`` or a ``Priority``,
-    ``member`` the name it has."""
+    ``member`` the name it has; ``base`` the class it is of, where that is
+    not ``owner``, whose own nodes may need it."""
     reply = "An agent's firing is its model's reply, which fills every output port."
+    if base:
+        of = f"{owner}.{member}"
+        wrong = {
+            "action": f"{of} is an @action of its base {base}, and an agent runs no action",
+            "named": f"{of} of its base {base} is an action by its name, and an agent runs none",
+            "guard": f"{of} has a @guard of its base {base}, and an agent asks no guard",
+        }.get(what, f"{of} of its base {base} orders actions, and an agent has none")
+        return (
+            wrong,
+            f"{reply} Make {owner} from a class that holds only the Ports, not from {base}.",
+        )
     if what == "action":
         return (
             f"{owner}.{member} is an @action, and an agent runs no action",
@@ -617,6 +629,12 @@ def _agent_runs_no(owner: str, member: str, what: str) -> Words:
             f"{owner}.{member} has a @guard, and an agent asks no guard",
             "An agent fires on every token it is sent. Take out the @guard, or put it on a "
             "@task before the agent.",
+        )
+    if member == "Priority":
+        return (
+            f"{owner}.Priority orders actions, and an agent has none",
+            f"{reply} Take out the Priority, and put the actions it orders in a @task before "
+            "or after the agent.",
         )
     return (
         f"{owner}.{member} orders actions, and an agent has none",
@@ -635,29 +653,42 @@ def refuse_agent_members(cls: type) -> None:
     names = dict.fromkeys(
         name for klass in reversed(cls.__mro__) if klass is not object for name in vars(klass)
     )
+
+    def base_of(name: str) -> str:
+        """The class the member of that name is written in, where that is not
+        the agent's own."""
+        held = next((klass for klass in cls.__mro__ if name in vars(klass)), cls)
+        return "" if held is cls else held.__name__
+
     for name in names:
         if name in _ORDERS:
             continue
         member = inspect.getattr_static(cls, name, None)
+        # What the decorators wrote on the function, or on the staticmethod
+        # or classmethod an `@action` was put over, never an answer of an
+        # object that answers every name.
+        holders = [member]
         if isinstance(member, (staticmethod, classmethod)):
             member = member.__func__
-        # What the decorators wrote on the function, never an answer of an
-        # object that answers every name.
-        marks = getattr(member, "__dict__", None) if callable(member) else None
-        if not isinstance(marks, dict):
+            holders.append(member)
+        if not callable(member):
+            continue
+        kept = [getattr(holder, "__dict__", None) for holder in holders]
+        marks = {key for held in kept if isinstance(held, dict) for key in held}
+        if not any(isinstance(held, dict) for held in kept):
             continue
         at = _place_of(member) or _place_of_class(cls)
         if "_wfpy_action" in marks:
-            faults.append(_fault(_agent_runs_no(owner, name, "action"), at))
+            faults.append(_fault(_agent_runs_no(owner, name, "action", base_of(name)), at))
         elif "_wfpy_guard" in marks:
-            faults.append(_fault(_agent_runs_no(owner, name, "guard"), at))
+            faults.append(_fault(_agent_runs_no(owner, name, "guard", base_of(name)), at))
         elif name == "action":
-            faults.append(_fault(_agent_runs_no(owner, name, "named"), at))
+            faults.append(_fault(_agent_runs_no(owner, name, "named", base_of(name)), at))
     for name in _ORDERS:
         given = inspect.getattr_static(cls, name, None)
         if given is not None:
             at = _place_of_class(given) if isinstance(given, type) else _place_of_class(cls)
-            faults.append(_fault(_agent_runs_no(owner, name, "order"), at))
+            faults.append(_fault(_agent_runs_no(owner, name, "order", base_of(name)), at))
     _refuse(faults)
 
 
@@ -812,6 +843,8 @@ def check_node(meta: Any) -> None:
     if "_wfpy_held" in meta.__dict__:
         return  # another node of this class was
     if meta.kind == "agent":
+        # Asked again here: an action may be put on the class after it is made.
+        refuse_agent_members(meta.cls)
         _refuse(_ports_no_reply_fills(meta))
         return
     facade = (meta.annotations.get("streamblocks") or {}).get("facade")
@@ -1202,6 +1235,22 @@ def reply_lacks(node: str, ports: list[str], note: str, asked: int, agent: type)
     return _broken(words, _place_of_class(agent))
 
 
+def reply_names_other(
+    node: str, key: str, ports: list[str], note: str, asked: int, agent: type
+) -> NodeRuleBroken:
+    """The error of a firing of ``agent``, its class, the node ``node``, whose
+    reply gave a value for ``key``, none of its output ports ``ports``, after
+    the model was asked ``asked`` more times."""
+    words = (
+        f"{node}'s reply gives {quoted(shortened(key))}, which is not one of its output ports"
+        f"{note}",
+        (f"wfpy asked the model {_again(asked)}. " if asked else "")
+        + f"Its output ports are {listed([quoted(port) for port in ports])}: "
+        + "name them in the prompt.",
+    )
+    return _broken(words, _place_of_class(agent))
+
+
 def mock_refused(
     where: str, port: str, form: _port_types.Form, value: Any, given: bool, agent: type
 ) -> NodeRuleBroken:
@@ -1307,7 +1356,8 @@ def static_agent_members(
     from wfpy._action_keys import _is_a_builtin_kind, _may_be_an_action
     from wfpy._agent_source import wfpy_name
 
-    in_force: dict[str, tuple[Any, ast.stmt]] = {}
+    in_force: dict[str, tuple[Any, ast.stmt, str]] = {}
+    owner = chain[0][1].name
     for file, klass in reversed(chain):
         for stmt in klass.body:
             names = (
@@ -1316,11 +1366,11 @@ def static_agent_members(
                 else _names_bound(stmt)
             )
             for name in names:
-                in_force[name] = (file, stmt)  # a name keeps its first place
+                # A name keeps its first place, and the class a run finds it in.
+                in_force[name] = (file, stmt, "" if klass is chain[0][1] else klass.name)
     faults: list[Fault] = []
     sure = True
-    owner = chain[0][1].name
-    for name, (file, stmt) in in_force.items():
+    for name, (file, stmt, base) in in_force.items():
         if name in _ORDERS:
             continue
         if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -1328,11 +1378,11 @@ def static_agent_members(
             at = (str(file), (stmt.decorator_list[0] if stmt.decorator_list else stmt).lineno)
             if words and words <= {"action", "guard"}:
                 what = "action" if "action" in words else "guard"
-                faults.append(_fault(_agent_runs_no(owner, name, what), at))
+                faults.append(_fault(_agent_runs_no(owner, name, what, base), at))
             elif not all(_is_a_builtin_kind(d) for d in stmt.decorator_list):
                 sure = False  # what the decorator makes of it is not known
-            elif name == "action":
-                faults.append(_fault(_agent_runs_no(owner, name, "named"), at))
+            elif name == "action" and not _a_property(stmt):
+                faults.append(_fault(_agent_runs_no(owner, name, "named", base), at))
         elif isinstance(stmt, ast.ClassDef):
             continue
         else:
@@ -1342,12 +1392,19 @@ def static_agent_members(
     for name in _ORDERS:
         if name not in in_force:
             continue
-        file, stmt = in_force[name]
+        file, stmt, base = in_force[name]
         if isinstance(stmt, ast.ClassDef) and not stmt.decorator_list:
-            faults.append(_fault(_agent_runs_no(owner, name, "order"), (str(file), stmt.lineno)))
+            said = _agent_runs_no(owner, name, "order", base)
+            faults.append(_fault(said, (str(file), stmt.lineno)))
         else:
             sure = False
     return faults, sure
+
+
+def _a_property(stmt: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
+    """Whether a method is made a ``property``, which no task runs as its
+    action: it is no function of the class."""
+    return any(isinstance(d, ast.Name) and d.id == "property" for d in stmt.decorator_list)
 
 
 def _static_ports_no_reply_fills(

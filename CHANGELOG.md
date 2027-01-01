@@ -1282,11 +1282,17 @@ and Claude Code a turn as well.
     file. The prompt says to give every port a value. A `None` in
     `mock_outputs` is sent where the port takes it and fails the firing where
     it does not. A generation agent (`local`, `http-media`) gave a file for
-    every port already, and still does.
+    every port already, and still does. A reply that names no port, or names
+    one the agent has not, fails the same way. An agent of one port that takes
+    a text still takes a plain reply whole, but never the wrapper
+    `{"outputs": {}}` as its text, and a bare `null` is `None` there. An empty
+    text is never replaced by another file of the run's folder, and the
+    `opencode-cli` transport does not ask again for a file a reply left empty.
   - An `@agent` class with an `@action`, a `@guard`, a method named `action`, a
     `Schedule` or a `Priority`, its own or a base's, is refused where the class
-    is made, since an agent's firing is its model's reply and runs none of them.
-    Put that work in a `@task` before or after the agent. The sidecar's graph
+    is made, since an agent's firing is its model's reply and runs none of them;
+    an action put on the class after it is made is refused as its node joins a
+    workflow. Put that work in a `@task` before or after the agent. The sidecar's graph
     and `wfpy plan --best-effort` say the same words on the node, and an edit
     of such a class says them as the check of its decorator (`agent_refused`,
     exception `NodeRuleBroken`).

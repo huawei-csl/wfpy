@@ -2106,6 +2106,162 @@ def test_an_empty_text_for_a_file_port_is_an_empty_file(tmp_path: Path, replies:
     assert len(replies.asked) == 1
 
 
+#: The types of one port whose reply, when it does not parse, is taken whole.
+TAKES_TEXT = {
+    "str": str,
+    "str | None": typing.Optional[str],
+    "Any": typing.Any,
+    "File": wfpy.File,
+}
+
+
+@pytest.mark.parametrize("port_type", TAKES_TEXT.values(), ids=list(TAKES_TEXT))
+@pytest.mark.parametrize("text", ['{"outputs": {}}', '{"contextPatch": {"seen": 1}}'])
+def test_a_reply_that_leaves_the_one_port_out_is_not_its_value(
+    tmp_path: Path, replies: Any, port_type: Any, text: str
+) -> None:
+    """An agent of one port that takes a text is held to it too: the wrapper
+    with the port left out is asked again, never sent as its own text."""
+    replies.texts = [text]
+    with pytest.raises(NodeRuleBroken) as caught:
+        run(_of_an_agent("http", port_type), {"In": "x"}, out_dir=tmp_path)
+    assert str(caught.value).startswith(
+        f"r.Out has no value in the agent's reply. See line {RATER} of test_node_rules.py. "
+    )
+    assert len(replies.asked) == 3
+    replies.asked.clear()
+    replies.texts = ["plain words"]
+    (given,) = run(_of_an_agent("http", port_type), {"In": "x"}, out_dir=tmp_path / "plain")["Out"]
+    assert (Path(str(given)).read_text() if port_type is wfpy.File else given) == "plain words"
+
+
+@pytest.mark.parametrize(
+    ("port_type", "gives"),
+    [(typing.Optional[str], None), (typing.Any, None), (typing.Optional[wfpy.File], None)],
+    ids=["str | None", "Any", "File | None"],
+)
+def test_a_bare_null_is_none_on_the_one_port(
+    tmp_path: Path, replies: Any, port_type: Any, gives: Any
+) -> None:
+    """A null is None, a token where the port takes it: never the text "null"."""
+    replies.texts = ["null"]
+    assert run(_of_an_agent("http", port_type), {"In": "x"}, out_dir=tmp_path) == {"Out": [gives]}
+    assert len(replies.asked) == 1
+
+
+def test_a_bare_null_on_a_port_of_texts_is_asked_again_and_fails(
+    tmp_path: Path, replies: Any
+) -> None:
+    replies.texts = ["null"]
+    with pytest.raises(NodeRuleBroken) as caught:
+        run(_of_an_agent("http", str), {"In": "x"}, out_dir=tmp_path)
+    assert str(caught.value).startswith(
+        f"r.Out takes str, and the agent gave it null. See line {RATER} of test_node_rules.py. "
+    )
+    assert len(replies.asked) == 3
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["{}", '{"outputs": null}', "plain words", "", '{"contextPatch": {"seen": 1}}'],
+    ids=["an empty object", "no outputs", "plain words", "nothing", "a context patch"],
+)
+def test_a_reply_that_names_no_port_is_asked_again_and_fails(
+    tmp_path: Path, replies: Any, text: str
+) -> None:
+    """A reply that names no port leaves every port out: the firing fails,
+    naming the agent and its ports."""
+    replies.texts = [text]
+    with pytest.raises(NodeRuleBroken) as caught:
+        run(_of_an_agent("http", int, Note=int), {"In": "x"}, out_dir=tmp_path)
+    assert caught.value.at == (__file__, RATER)
+    assert str(caught.value) == (
+        f"r.Out and r.Note have no value in the agent's reply. See line {RATER} of "
+        "test_node_rules.py. wfpy asked the model again twice. An agent fills every output "
+        "port at each firing: say in the prompt what each port gets."
+    )
+    assert len(replies.asked) == 3
+
+
+def test_a_reply_that_names_a_port_the_agent_has_not_is_asked_again_and_fails(
+    tmp_path: Path, replies: Any
+) -> None:
+    replies.texts = ['{"outputs": {"Out": 1, "Note": 2, "Other": 3}}']
+    with pytest.raises(NodeRuleBroken) as caught:
+        run(_of_an_agent("http", int, Note=int), {"In": "x"}, out_dir=tmp_path)
+    assert caught.value.at == (__file__, RATER)
+    assert str(caught.value) == (
+        f'r\'s reply gives "Other", which is not one of its output ports. See line {RATER} of '
+        'test_node_rules.py. wfpy asked the model again twice. Its output ports are "Out" and '
+        '"Note": name them in the prompt.'
+    )
+    assert len(replies.asked) == 3
+    assert "Agent returned undeclared output 'Other'." in replies.asked[1]
+
+
+@pytest.mark.parametrize("name", ["kernel.cpp", "Optimized.cpp"])
+def test_an_empty_text_for_a_source_port_is_no_other_file_of_the_run(
+    tmp_path: Path, replies: Any, name: str
+) -> None:
+    """An empty text is an empty file where the run's folder holds a source
+    of the port's kind too: a kernel of an earlier firing is not the value."""
+
+    @task
+    class Earlier:
+        class Ports:
+            In = Port[str](direction="in")
+            Out = Port[str](direction="out")
+
+        @action(consumes={"In": 1}, produces={"Out": 1})
+        def go(self, x: str) -> str:
+            work = Path(wfpy.run_out_dir()) / "work"
+            work.mkdir(exist_ok=True)
+            (work / name).write_text("int main() { return 0; }\n" + "// " + "x" * 100 + "\n")
+            return x
+
+    @agent(prompt="Optimize it.", transport="http")
+    class Optimizer:
+        class Ports:
+            In = Port[str](direction="in")
+            Proposal = Port[str](direction="out")
+            Optimized = Port[wfpy.File](direction="out", ext=".cpp")
+
+    @workflow(inputs={"In": str}, outputs={"Optimized": wfpy.File})
+    def flow() -> None:
+        e = Earlier()
+        o = Optimizer()
+        connect("In", e.In)
+        connect(e.Out, o.In)
+        connect(o.Optimized, "Optimized")
+
+    replies.texts = ['{"outputs": {"Proposal": "no safe candidate", "Optimized": ""}}']
+    (made,) = run(flow, {"In": "x"}, out_dir=tmp_path)["Optimized"]
+    assert Path(str(made)).read_bytes() == b""
+
+
+@pytest.mark.parametrize(
+    ("report", "asks"),
+    [("", 1), ("x" * 120, 1), ("ok", 1 + 6)],
+    ids=["empty", "long", "short"],
+)
+def test_the_opencode_loop_asks_for_no_file_the_reply_left_empty(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, report: str, asks: int
+) -> None:
+    """An empty text is an empty file the model meant: the loop of
+    `opencode-cli` asks again, in its session, for a short file alone."""
+    asked: list[str] = []
+
+    def model(_spec: Any, payload: str, _verbose: bool, **_options: Any) -> Any:
+        asked.append(payload)
+        text = json.dumps({"outputs": {"Out": "a", "Report": report}})
+        return text, [{"role": "user", "content": payload}], None, {"opencodeSessionID": "s1"}
+
+    monkeypatch.setattr("wfpy.runner._invoke_agent", model)
+    flow = _of_an_agent("opencode-cli", str, Report=wfpy.File)
+    assert run(flow, {"In": "x"}, out_dir=tmp_path) == {"Out": ["a"]}
+    assert len(asked) == asks
+
+
 def test_a_firing_that_fills_a_port_with_nothing_fails_after_the_reply(
     tmp_path: Path, replies: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -2257,13 +2413,20 @@ AN_AGENT_RUNS_NO: dict[str, tuple[str, str, str]] = {
         _task("    class Priority:\n        order = []\n", decorator=AGENT),
         "class Priority:",
         f"N.Priority orders actions, and an agent has none.{{see}} {REPLY} Take out the "
-        "Priority; a @task beside the agent can hold states.",
+        "Priority, and put the actions it orders in a @task before or after the agent.",
     ),
     "a base's action": (
         f"class Base:\n{ONE_ACTION}\n\n{AGENT}\nclass N(Base):\n{IN_OUT}",
         '@action(consumes={"In": 1}',
-        f"N.go is an @action, and an agent runs no action.{{see}} {REPLY} Take out @action, "
-        f"and {TO_A_TASK}",
+        f"N.go is an @action of its base Base, and an agent runs no action.{{see}} {REPLY} "
+        "Make N from a class that holds only the Ports, not from Base.",
+    ),
+    "a base's schedule": (
+        'class Base:\n    class Schedule:\n        initial = "a"\n        transitions = []\n\n\n'
+        f"{AGENT}\nclass N(Base):\n{IN_OUT}",
+        "class Schedule:",
+        f"N.Schedule of its base Base orders actions, and an agent has none.{{see}} "
+        f"{REPLY} Make N from a class that holds only the Ports, not from Base.",
     ),
 }
 
@@ -2287,8 +2450,8 @@ def test_what_an_agent_never_runs_is_refused_drawn_and_checked(tmp_path: Path, r
     (node,) = [n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "N"]
     verdict = checked_as_edited(text, tree, node, str(path))
     assert verdict is not None
-    if row == "a base's action":
-        # A base with a method is not made by the check: no claim.
+    if row.startswith("a base's"):
+        # A base with a method or a class is not made by the check: no claim.
         assert verdict.refusal is None and verdict.unchecked
     else:
         assert (verdict.refusal, verdict.exception) == (refusal.said, "NodeRuleBroken")
@@ -2306,6 +2469,44 @@ def test_an_agent_may_have_methods_that_are_no_action(tmp_path: Path) -> None:
     assert _ran(path)["Out"] == ["mock:Out"]
     for graph, notes in _drawings(path):
         assert _said(graph, notes) == []
+
+
+def test_a_property_named_action_is_no_action(tmp_path: Path) -> None:
+    """A task runs no property as its action: a run takes the class, and a
+    drawing says nothing a run does not say."""
+    body = _task("    @property\n    def action(self):\n        return 1\n", decorator=AGENT)
+    path = _file(tmp_path, body)
+    assert _ran(path)["Out"] == ["mock:Out"]
+    for graph, notes in _drawings(path):
+        assert _said(graph, notes) == []
+
+
+def test_an_action_over_a_static_method_is_refused_where_the_class_is_made(
+    tmp_path: Path,
+) -> None:
+    """A task takes it as an action, so an agent is refused for it. The
+    drawings, which do not read what two decorators make, say nothing."""
+    member = ONE_ACTION.replace("    def go(self, x):", "    @staticmethod\n    def go(x):")
+    path = _file(tmp_path, _task(member, decorator=AGENT))
+    refusal = _refused(path)
+    words = f"N.go is an @action, and an agent runs no action.{{see}} {REPLY} Take out @action, "
+    at = _line_of(path, '@action(consumes={"In": 1}')
+    assert refusal.said == _words(words + f"and {TO_A_TASK}", at)
+    for graph, notes in _drawings(path):
+        assert _said(graph, notes) == []
+
+
+def test_an_action_put_on_the_class_after_it_is_made_is_refused_as_it_joins_a_graph(
+    tmp_path: Path,
+) -> None:
+    after = (
+        "\n\ndef go(self, x):\n    return x\n\n\n"
+        'N.go = action(consumes={"In": 1}, produces={"Out": 1})(go)\n'
+    )
+    path = _file(tmp_path, _task("", decorator=AGENT) + after)
+    refusal = _refused(path)
+    words = f"N.go is an @action, and an agent runs no action.{{see}} {REPLY} Take out @action, "
+    assert refusal.said == _words(words + f"and {TO_A_TASK}", _line_of(path, "def go(self, x):"))
 
 
 def test_what_an_agent_never_runs_is_said_whole(tmp_path: Path) -> None:
