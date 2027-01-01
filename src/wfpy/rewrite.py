@@ -5641,6 +5641,8 @@ class RewriteEngine:
                             targets=[cst.AssignTarget(item.asname.name)], value=cst.Name("_")
                         )):
                             flow.unbind(name)
+                            if (gone := self._of_a_gone_call(item.item, into)):
+                                flow.no_node[name] = gone  # `with loop(s.Out) as each:`
                 if self._read_body(stmt.body, into):
                     return True
                 continue
@@ -5911,13 +5913,15 @@ class RewriteEngine:
         return _Callee(text, line, line) if self._unread_reader().is_connect(text, line) else None
 
     def _of_a_gone_call(self, value: cst.BaseExpression | None, into: _Body) -> str:
-        """The call of wfpy's `if_` or `loop` that gave what `value` is or
-        reads a part of (`c.then` of `c = if_(p.Out)`: `if_`), which a run
-        never comes to; no text for any other."""
+        """The call of wfpy's `if_` or `loop` that `value` is, or that gave
+        what it reads a part of (`c.then` of `c = if_(p.Out)`: `if_`), which a
+        run never comes to; no text for any other."""
         while isinstance(value, (cst.Attribute, cst.Subscript)):
             value = value.value
         called = into.flow.no_node.get(value.value, "") if isinstance(value, cst.Name) else ""
-        line = (into.place(into.at) or (0,))[0] if into.at is not None else 0
+        if isinstance(value, cst.Call):
+            called = _expr_to_code(value.func)
+        line = (into.place(value) or (0,))[0] if value is not None else 0
         return called if called and self._unread_reader().is_gone(called, line) else ""
 
     def _read_calls_of(self, simple: cst.BaseSmallStatement, into: _Body) -> None:

@@ -120,6 +120,15 @@ def a_loop():
     connect(last.Out, "Result")
 
 
+@workflow(inputs={"Text": str}, outputs={"Result": str})
+def a_loop_named_by_its_with():
+    step, last = Praise(), Praise()
+    connect("Text", step.In)
+    with loop([1, 2, 3]) as each:
+        connect(each.item, last.In)
+    connect(last.Out, "Result")
+
+
 def choose(step):
     return if_(step.Out)
 
@@ -159,6 +168,11 @@ def _kinds(graph: Any) -> list[str]:
 GONE = {
     "if_": ("an_if_", "c = if_(step.Out)", if_gone_message),
     "loop": ("a_loop", "each = loop([1, 2, 3])", loop_gone_message),
+    "loop in a with": (
+        "a_loop_named_by_its_with",
+        "with loop([1, 2, 3]) as each:",
+        loop_gone_message,
+    ),
     "if_ in a helper": ("by_a_helper", "return if_(step.Out)", if_gone_message),
 }
 
