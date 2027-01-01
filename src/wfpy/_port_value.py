@@ -103,14 +103,6 @@ def side_told(ports: Iterable[_connection_rules.PortOf], attr: str) -> str | Non
     return None if gives == takes else "out" if gives else "in"
 
 
-def control_side(attr: str, kind: str) -> str | None:
-    """`side_told` of a port of an `if_` or a `loop`, for `rewrite.py` alone
-    until it asks for it no more (`_constructs`)."""
-    from wfpy._constructs import CONTROL_PORTS
-
-    return next((side for name, side, _type in CONTROL_PORTS[kind] if name == attr), None)
-
-
 def _side(port: object) -> str | None:
     """The side of ``port`` in the workflow's body that is running."""
     from wfpy.graph import _ports_of, node_definition
