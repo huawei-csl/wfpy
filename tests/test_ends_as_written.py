@@ -1346,14 +1346,22 @@ def test_a_drawing_says_nothing_of_keys_it_cannot_read(tmp_path: Path) -> None:
         assert "action_key" not in str(_sidecar(path)), new
 
 
-def test_a_node_that_runs_no_action_is_not_held_to_its_keys(tmp_path: Path) -> None:
-    """An agent fires by its transport, so an action of its class with such
-    a key takes nothing from it."""
-    text = _keys(consumes='{"Nope": 1}').replace("@task", '@agent(transport="mock")')
-    path = _file(tmp_path, "from wfpy import agent\n" + text)
-    assert [n["label"] for n in _runtime(path)["nodes"] if n["label"] == "n"]
+@pytest.mark.parametrize("kind", ["tool", "agent"])
+def test_a_node_that_runs_no_action_is_not_held_to_its_keys(tmp_path: Path, kind: str) -> None:
+    """A tool fires by its command, so an action of its class with such a
+    key takes nothing from it. An agent may have no action at all: its class
+    is refused for the action, and its keys are not said besides."""
+    made = {"tool": '@tool(cmd="echo", args=["{in.X}"])', "agent": '@agent(transport="mock")'}
+    text = _keys(consumes='{"Nope": 1}').replace("@task", made[kind])
+    path = _file(tmp_path, f"from wfpy import {kind}\n" + text)
+    if kind == "tool":
+        assert [n["label"] for n in _runtime(path)["nodes"] if n["label"] == "n"]
+    else:
+        with pytest.raises(NodeRuleBroken, match="an agent runs no action"):
+            _runtime(path)
     for graph in (_static(path), _sidecar(path)):
         assert "action_key" not in str(graph)
+        assert ("node_rule" in str(graph)) == (kind == "agent")
 
 
 @pytest.mark.parametrize(

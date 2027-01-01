@@ -42,8 +42,8 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
-TESTS = Path(__file__).resolve().parents[1]
-sys.path[:0] = [str(TESTS.parent / "src"), str(TESTS)]
+ROOT = Path(__file__).resolve().parents[2]
+sys.path[:0] = [str(ROOT / folder) for folder in ("src", "tests", "engines/diffusers/tests")]
 import test_generation_diffusers as rows  # noqa: E402
 from wfpy import _model_host as host  # noqa: E402
 from wfpy import _model_host_client as client  # noqa: E402

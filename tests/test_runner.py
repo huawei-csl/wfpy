@@ -1243,7 +1243,7 @@ class TestAgentConstants:
         assert "outputs" in instr
         assert "wfpy @agent task" in instr
 
-    def test_runtime_instruction_mentions_empty_string_for_absent_multi_output_files(self):
+    def test_runtime_instruction_asks_for_every_port_of_a_multi_output_agent(self):
         ports = {
             "Proposal": PortDescriptor(
                 name="Proposal", port_type=File, direction="out", ext=".json", validate=[]
@@ -1255,8 +1255,10 @@ class TestAgentConstants:
 
         instr = _build_agent_runtime_instruction(ports)
 
-        assert "set its value to an empty string" in instr
-        assert "intentionally does not emit a File/Resource artifact" in instr
+        # Every port is given in every reply: an empty text is an empty file.
+        assert "Give every declared output port a value in every reply" in instr
+        assert "set its value to an empty string" not in instr
+        assert "intentionally does not emit a File/Resource artifact" not in instr
 
     def test_max_tool_rounds(self):
         assert AGENT_MAX_TOOL_ROUNDS == 6
@@ -2458,8 +2460,10 @@ class TestAgentTransport:
         assert "Conversation history:" not in effective_prompt
         assert captured["kwargs"].get("session_id") == "sess-existing"
 
-    def test_multi_output_agent_can_omit_optional_file_port(self, monkeypatch):
+    def test_multi_output_agent_fills_the_file_port_nothing_reads(self, monkeypatch, tmp_path):
+        """A reply that leaves a port out is no firing, whatever reads the port."""
         from wfpy import File, agent, workflow, connect, run
+        from wfpy._node_rules import NodeRuleBroken
 
         def _fake_agent(*_args, **_kwargs):
             return (
@@ -2494,11 +2498,11 @@ class TestAgentTransport:
             connect("In", a.In)
             connect(a.Proposal, "Proposal")
 
-        out = run(wf, inputs={"In": "go"})
+        with pytest.raises(NodeRuleBroken, match=r"^a\.Optimized has no value in the agent's"):
+            run(wf, inputs={"In": "go"}, out_dir=str(tmp_path))
 
-        assert "Proposal" in out
-
-    def test_multi_output_agent_treats_empty_string_file_output_as_omitted(self, monkeypatch):
+    def test_multi_output_agent_writes_an_empty_text_as_an_empty_file(self, monkeypatch, tmp_path):
+        """An empty text is a file with nothing in it, sent as any other."""
         from wfpy import File, agent, workflow, connect, run
 
         def _fake_agent(*_args, **_kwargs):
@@ -2531,15 +2535,18 @@ class TestAgentTransport:
                 Proposal = Port[File](direction="out", ext=".json")
                 Optimized = Port[File](direction="out", ext=".cpp")
 
-        @workflow(inputs={"In": str}, outputs={"Proposal": File})
+        @workflow(inputs={"In": str}, outputs={"Proposal": File, "Optimized": File})
         def wf():
             a = MultiOutputAgent()
             connect("In", a.In)
             connect(a.Proposal, "Proposal")
+            connect(a.Optimized, "Optimized")
 
-        out = run(wf, inputs={"In": "go"})
+        out = run(wf, inputs={"In": "go"}, out_dir=str(tmp_path))
 
         assert "Proposal" in out
+        (optimized,) = out["Optimized"]
+        assert Path(str(optimized)).read_bytes() == b""
 
     def test_invoke_agent_claude_cli(self, monkeypatch):
         from wfpy.core import AgentSpec

@@ -15,7 +15,13 @@ from pathlib import Path as _Path
 from typing import Any, Callable
 
 from wfpy._action_keys import keys_by_name, name_in, rows_of
-from wfpy._node_rules import NodeRuleBroken, check_class, is_inferred, says_nothing
+from wfpy._node_rules import (
+    NodeRuleBroken,
+    check_class,
+    is_inferred,
+    refuse_agent_members,
+    says_nothing,
+)
 from wfpy.types import (
     PortDescriptor,
     PortInstance,
@@ -1211,6 +1217,10 @@ def agent(
         # frame that runs the statement. `inspect` finds the first class of
         # a name in a file before Python 3.13, not the one in force.
         caller = _sys._getframe(1)
+        # An action, a guard or a schedule is never run by an agent's firing:
+        # refused first, in words of its own, before the task's reading of a
+        # schedule refuses it in other words.
+        refuse_agent_members(klass)
         klass = _task(klass)
         meta: TaskMeta = klass._wfpy_meta  # type: ignore[attr-defined]
         meta.kind = "agent"

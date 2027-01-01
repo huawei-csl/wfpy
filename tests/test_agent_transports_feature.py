@@ -10,7 +10,7 @@ range, and one the transport does not list is refused. What a run does with
 what the feature says (a field used, ignored or forced, an option at a
 bound, a kind available or not built) is held by runs, in
 `tests/test_generation_agents.py` (the fake engine) and
-`tests/test_generation_diffusers.py` (the diffusers engine on its
+`engines/diffusers/tests/test_generation_diffusers.py` (the diffusers engine on its
 stand-ins).
 """
 
@@ -238,7 +238,7 @@ def test_each_kind_has_its_extensions_and_its_limit(kind: str) -> None:
         made = _class(ext=ext)
         assert made._wfpy_meta.agent_spec.timeout_ms == said["timeoutMs"]
     # Whether an engine of this version makes it: the runs that hold the
-    # status are in tests/test_generation_diffusers.py.
+    # status are in engines/diffusers/tests/test_generation_diffusers.py.
     assert said["status"] in ("available", "notBuilt")
     assert ("note" in said) is (said["status"] == "notBuilt")
 

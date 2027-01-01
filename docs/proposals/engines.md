@@ -1822,7 +1822,7 @@ What each is held by:
   bytes and redirects; the cancel, and the kill of wfpy, with no partial file
   left open.
 - **5 to 7.** The driver's tests of today, with their paths changed and nothing
-  else, and `tests/test_driver_loads.py`: which processes load the driver, and
+  else, and `engines/diffusers/tests/test_driver_loads.py`: which processes load the driver, and
   that a model of another engine loads it in none. After 7, the
   real model on GPU 0 and the drift check, which CI does not
   run and which must follow the moved tables.

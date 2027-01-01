@@ -165,7 +165,7 @@ def _lora_name(lora: dict[str, Any]) -> str:
 #
 # wfpy reads a little of it too, with no engine: whether it has anything of a
 # model whose token wfpy holds back (`_model_host.never_fetched`). One test
-# holds the two to one answer (`tests/test_the_hubs_cache_twice.py`).
+# holds the two to one answer (`engines/diffusers/tests/test_the_hubs_cache_twice.py`).
 
 #: What a cache says of a model it has not, where there is no more to say.
 NOT_IN_CACHE = "not in the cache"
@@ -1355,7 +1355,7 @@ _GIVEN_ARGUMENTS = ("prompt", "image", "mask_image")
 #: entry), so that it would fail after every weight is read. All else is read
 #: from the library itself (`_check_class`). The drift check holds the table
 #: to the source of each class's call and its ``check_inputs``
-#: (`tests/manual/check_real_model.py`, `_never_given_hold`).
+#: (`engines/diffusers/tests/manual/check_real_model.py`, `_never_given_hold`).
 NEVER_GIVEN: dict[str, tuple[str, ...]] = {
     # `if latents is None or keyframes_latents is None or keyframe_positions
     # is None or audio_latents is None: raise ValueError`
@@ -1998,7 +1998,7 @@ VIDEO_IMAGE_FORMS = {"WanPipeline": "WanImageToVideoPipeline"}
 #: ``WanImageToVideoPipeline``, where ``WanPipeline`` guards the same call).
 #: The drift check holds each entry to the library's unguarded use and
 #: every such class of the library to an entry
-#: (``tests/manual/check_real_model.py``, ``_unguarded_packages``).
+#: (``engines/diffusers/tests/manual/check_real_model.py``, ``_unguarded_packages``).
 #: The packages of `CLASS_PACKAGES` a pipeline makes an object of when it is
 #: made, not at a prompt: Cosmos's ``CosmosSafetyChecker``, which a pipeline's
 #: ``__init__`` builds when it is given none, and which diffusers replaces,

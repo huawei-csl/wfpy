@@ -3042,6 +3042,85 @@ class TestAReplyIsOfTheTypesOfThePorts:
             self.through(int, tmp_path, transport="mock", mock_outputs={"Out": "many"})
 
 
+class TestEveryOutputPortIsFilledAtEachFiring:
+    """The paragraphs of the same words of wfpy-agent-nodes."""
+
+    @staticmethod
+    def through(out_dir: Path, **ports: Any) -> Any:
+        @agent(prompt="Count.", use_skill=False, transport="http", model="m")
+        class Count:
+            Ports = type(
+                "Ports",
+                (),
+                {
+                    "In": Port[str](direction="in"),
+                    **{name: Port[of](direction="out") for name, of in ports.items()},
+                },
+            )
+
+        return items_through(Count, out_dir, ["question"])["Out"]
+
+    answers = staticmethod(TestAReplyIsOfTheTypesOfThePorts.answers)
+
+    def test_a_reply_that_leaves_out_a_port_nothing_reads_is_sent_back_then_fails(
+        self, tmp_path, monkeypatch
+    ):
+        asked = self.answers(
+            monkeypatch, '{"outputs": {"Out": 1}}', '{"outputs": {"Out": 1, "Why": "x"}}'
+        )
+        assert self.through(tmp_path / "mended", Out=int, Why=str) == [1]
+        assert len(asked) == 2
+        asked = self.answers(monkeypatch, '{"outputs": {"Out": 1}}')
+        with pytest.raises(NodeRuleBroken, match="^node.Why has no value in the agent's reply"):
+            self.through(tmp_path / "never", Out=int, Why=str)
+        assert len(asked) == 3
+
+    def test_a_null_is_sent_back_unless_the_port_takes_none(self, tmp_path, monkeypatch):
+        asked = self.answers(monkeypatch, '{"outputs": {"Out": null}}')
+        with pytest.raises(NodeRuleBroken, match="^node.Out takes int, and the agent gave it null"):
+            self.through(tmp_path / "int", Out=int)
+        assert len(asked) == 3
+        for of in (int | None, Any, object):
+            asked = self.answers(monkeypatch, '{"outputs": {"Out": null}}')
+            assert self.through(tmp_path / str(len(asked)) / repr(of), Out=of) == [None]
+
+    def test_an_empty_text_on_a_file_port_is_an_empty_file(self, tmp_path, monkeypatch):
+        self.answers(monkeypatch, '{"outputs": {"Out": "", "Why": "x"}}')
+        (made,) = self.through(tmp_path, Out=File, Why=str)
+        assert Path(str(made)).read_bytes() == b""
+
+    @pytest.mark.parametrize(
+        ("member", "said"),
+        [
+            ('    @action(consumes={"In": 1}, produces={"Out": 1})\n    def go(self, x):\n'
+             "        return x\n", "Count.go is an @action, and an agent runs no action"),
+            ("    @guard(lambda self: True)\n    def ready(self):\n        pass\n",
+             "Count.ready has a @guard, and an agent asks no guard"),
+            ("    def action(self, x):\n        return x\n",
+             "Count.action is an action by its name, and an agent runs no action"),
+            ('    class Schedule:\n        initial = "go"\n        transitions = []\n',
+             "Count.Schedule orders actions, and an agent has none"),
+            ("    class Priority:\n        order = []\n",
+             "Count.Priority orders actions, and an agent has none"),
+        ],
+    )  # fmt: skip
+    def test_an_agent_runs_no_action(self, tmp_path, member, said):
+        path = tmp_path / "count.py"
+        path.write_text(
+            "from wfpy import Port, action, agent, guard\n\n\n"
+            '@agent(prompt="Count.", transport="mock")\n'
+            "class Count:\n"
+            "    class Ports:\n"
+            '        In = Port[str](direction="in")\n'
+            '        Out = Port[str](direction="out")\n\n' + member,
+            encoding="utf-8",
+        )
+        with pytest.raises(NodeRuleBroken) as refused:
+            _load_module(str(path))
+        assert str(refused.value).startswith(f"{said}. See line ")
+        assert "a @task" in str(refused.value), "the work goes in a task"
+
+
 # ── wfpy-workflow-builder ──────────────────────────────────────────────────
 
 
@@ -3117,7 +3196,8 @@ def stub_python(tmp_path_factory):
 class TestGenerationModels:
     """Each sentence of `wfpy-generation-models` that says what wfpy does,
     on the stand-in hub and the stand-in libraries' host
-    (`tests/model_host_stubs`), as `tests/test_hub_models.py` runs them."""
+    (`engines/diffusers/tests/model_host_stubs`), as `test_hub_models.py` beside
+    them runs them."""
 
     @pytest.fixture(autouse=True)
     def _a_machine_of_its_own(self, tmp_path, monkeypatch):
@@ -3137,6 +3217,28 @@ class TestGenerationModels:
         for host in left:
             host.kill()
         assert not left, "a model host outlived its test"
+
+    def test_search_and_inspect_say_what_to_install_where_the_engine_is_not(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        """They end with `Error: the engine 'diffusers' is not installed.`, and
+        the lines after it say what to install, in order."""
+        from test_hub_models import _hub
+        from wfpy import _engines
+
+        monkeypatch.setattr(_engines, "installed_paths", lambda: [])
+        monkeypatch.setattr(_engines, "_has_pytorch", lambda: False)
+        monkeypatch.setattr(_engines, "LIBRARIES_FROM", (3, 10))
+        _engines.driver.cache_clear()
+        for asked in (["search", "vega"], ["inspect", "org/vega"]):
+            status, out, err = _hub(
+                monkeypatch, capsys, *asked, "--workspace", str(tmp_path), "--json"
+            )
+            assert (status, out) == (1, "")
+            error, first, then, command = err.splitlines()
+            assert error == "Error: the engine 'diffusers' is not installed."
+            assert "First, PyTorch" in first and "Then, to install the engine:" in then
+            assert command.strip().startswith(sys.executable) and "-m pip install" in command
 
     def test_search_drops_code_of_its_own_and_lists_text_to_image_models_for_a_form(
         self, tmp_path, stub_python, monkeypatch, capsys

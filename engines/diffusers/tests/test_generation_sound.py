@@ -1,6 +1,6 @@
 """A sound from a prompt on the diffusers engine, against the stand-ins:
 Stable Audio Open's pipeline (``StableAudioPipeline``), as diffusers 0.43
-runs it (`tests/manual/check_real_model.py --drift` holds the stand-in to
+runs it (`engines/diffusers/tests/manual/check_real_model.py --drift` holds the stand-in to
 it). One call for each output port, each with its own seed; the sound's
 length from ``options["seconds"]``; a .wav written by the standard library,
 a .flac, .mp3 or .ogg by the host's ffmpeg (imageio-ffmpeg's); a sound of

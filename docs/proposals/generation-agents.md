@@ -136,7 +136,7 @@ one reply. The step is `runner._step_agent`:
 7. It puts one token on each output port.
 
 `_invoke_agent` returns `(response_text, firing_messages, error, debug_meta)`.
-`tests/conftest.py` and the runner tests depend on that shape.
+`conftest.py` and the runner tests depend on that shape.
 
 | transport | reached through | kept across firings | sends | reads back |
 | --- | --- | --- | --- | --- |
@@ -650,7 +650,7 @@ drivers. What wfpy holds to is the seed and the request; a card whose memory
 loses bits (ECC off, or a fault ECC cannot correct) loses the same bytes, and
 the journal's file is the one copy of a firing's output that wfpy keeps (see
 The journal, the checkpoint and replay).
-`python tests/manual/check_real_model.py ... --only seed` makes one seed three
+`python engines/diffusers/tests/manual/check_real_model.py ... --only seed` makes one seed three
 times in three hosts and three times in one, and compares the files: it
 shows the symptom of such a card.
 
@@ -2068,7 +2068,7 @@ On the CPU nothing is measured: PyTorch gives no figure of its own there,
 and the host counts the weights against `memory_mb` only.
 
 What the Mac has to confirm, since no Mac runs here (the stand-ins of
-`tests/model_host_stubs` hold the rest), each with the case of the Mac's
+`engines/diffusers/tests/model_host_stubs` hold the rest), each with the case of the Mac's
 round 7 (`mac-kit/PROMPT-7-MODEL-HOST-FAULTS.md`) that measures it:
 
 - (a) that `driver_allocated_memory` and `current_allocated_memory` are in
@@ -3424,7 +3424,7 @@ line that installs it.
   as is a download that diffusers refuses for code of the model's own.
   diffusers' two refusals are recognised by their own words ("Could not find
   the necessary `safetensors` weights", "Pass `trust_remote_code=True`"),
-  which `tests/manual/check_real_model.py` holds to diffusers' source.
+  which `engines/diffusers/tests/manual/check_real_model.py` holds to diffusers' source.
 - **No token unless configured.** The host sets
   `HF_HUB_DISABLE_IMPLICIT_TOKEN=1` and `HF_HUB_DISABLE_TELEMETRY=1` in its own
   environment when it starts, over what its table's `env` says, so the
@@ -4171,7 +4171,7 @@ float16, diffusers 0.43.0, PyTorch 2.14.1 with CUDA 12.6, measured on
 | defaults, VAE tiled, `offload = "model"` | 50 | 49 | 7.8 s | 18.3 s | 423 s | 11,054 MiB | 11,068 MiB |
 
 The rows above are diffusers called directly. Through wfpy's engine (part V of
-`tests/manual/check_real_model.py`, a `wfpy run` for each case, on 2026-12-23),
+`engines/diffusers/tests/manual/check_real_model.py`, a `wfpy run` for each case, on 2026-12-23),
 with the GPU's memory as nvidia-smi gives it, sampled every 0.5 s (the CUDA
 context and PyTorch's cache included):
 
@@ -4922,7 +4922,7 @@ CI unless the row says otherwise.
 | # | contents | offline tests | leaves for the next |
 | --- | --- | --- | --- |
 | 1 | The common surface and the local transport on the fake engine: `core.agent`'s checks, `options`, and the default of `timeout_ms`; `_generation_runtime.py` (the template, the seeds, the option schema, dispatch); `_model_host.py` (the protocol, the pool, the fake engine and its PNG and GIF); `_model_host_client.py` (start, requests, cancel, interrupt, host death, run counting, the bounds on every wait); reading `[hosts.*]` and `[models.*]`; the branches in `_step_agent`; the start line | refusals; template rules; seeds by instance path, fire count, attempt and port; two agents and one load; a cancel within one fake step; a killed host gives the firing's tokens back and the next run starts it again; validator retries with a new seed; journal replay starts no host; the last run's end ends the host; an interrupt cancels the run's generations and no other run's, in a control body too; a host being closed is not handed out; a PNG, JPEG and WebP through the staging reach the host by their own paths; a host whose wfpy is killed while a fork holds its stdin ends, also before it read its parent; every wait bounded; many runs leave no descriptor or thread | the diffusers engine |
-| 2 | The diffusers image engine (text to image, image to image, inpainting), with its dtype, offloads, VAE tiling, threads and memory budget; the download rule, a download in a process of the host's and its bound; `wfpy models list|pull`; `--allow-model-download`; the `local` extra and its README rows; the safety checks; `tests/manual/check_real_model.py` | every error message, through the fake engine's `fail` key; `engine-missing` from a host on an interpreter without diffusers; the download permission passed through each of its three routes; the engine's own logic against stub pipelines (`tests/model_host_stubs`: a small `diffusers`, `torch` and hub on the host's path, which the script's `--drift` holds to the real libraries); a Ctrl-C, a limit, a killed host and a killed wfpy during a download, and a plain run's Ctrl-C, whose host ends the download before it exits; a pipeline that raised released, and the memory given back; a refusal before the first step that keeps the model, and a generation whose model another's error released, loaded again; each model's memory figures; a reference's orientation, depth and the modes refused; a size that is not a multiple of the pipeline's factor, and a strength that leaves no step; a download its host stopped when the host died; which file may allow a download; what `list --check` says and its status; `test_dependency_docs.py` | the export |
+| 2 | The diffusers image engine (text to image, image to image, inpainting), with its dtype, offloads, VAE tiling, threads and memory budget; the download rule, a download in a process of the host's and its bound; `wfpy models list|pull`; `--allow-model-download`; the `local` extra and its README rows; the safety checks; `engines/diffusers/tests/manual/check_real_model.py` | every error message, through the fake engine's `fail` key; `engine-missing` from a host on an interpreter without diffusers; the download permission passed through each of its three routes; the engine's own logic against stub pipelines (`engines/diffusers/tests/model_host_stubs`: a small `diffusers`, `torch` and hub on the host's path, which the script's `--drift` holds to the real libraries); a Ctrl-C, a limit, a killed host and a killed wfpy during a download, and a plain run's Ctrl-C, whose host ends the download before it exits; a pipeline that raised released, and the memory given back; a refusal before the first step that keeps the model, and a generation whose model another's error released, loaded again; each model's memory figures; a reference's orientation, depth and the modes refused; a size that is not a multiple of the pipeline's factor, and a strength that leaves no step; a download its host stopped when the host died; which file may allow a download; what `list --check` says and its status; `test_dependency_docs.py` | the export |
 | 3 | The export and rewrite of `options`, rewrite's normalization at any depth, the check of every edit of an `@agent` class, the `agent` annotation of the static documents, and the sidecar's `agentTransports` | the round trip with nested booleans and `null`; the three documents on the forms the examples never use, and the classes they say `unread`; each edit of a table of class forms against a real import of the edited file; the sidecar feature's content, each field and bound held by a run on the fake engine; `test_static_plan.py` | the `agentTransports` entry of `http-media`, and video's `status` |
 | 3b | LoRA adapters on a generation agent (see LoRAs): `options["loras"]`, the `[loras.*]` tables, the engine's load, set and turn-off, `lora-mismatch`, a LoRA's download and `wfpy models pull --lora`, `lcm` on a discrete scheduler, `peft` in the `local` extra | the stand-ins' LoRA loader (`diffusers.loaders`, held by the drift check), with a UNet that `from_pipe` shares: one load for two agents and for two forms; the adapters of each call; a cancel and a refusal leaving the next call without them; a LoRA of other sides (with the sizes), one of no key, one of no layer of the model, and one the model takes in part (refused with the counts, the adapter deleted, the next call plain); one file under two names refused, and shared by two agents; a first LoRA loaded and a second refused; the load's own time and the order of the lines; the adapter in the model's weights; a release forgetting the adapters; a host without `peft`; the budget; a folder of several files; the download refused and allowed, ended by a cancel, a killed host, a stopped host and a close, `pull` and `list --check`; the table's keys and the download rule; the option's schema and the decorator's refusals; an edit with a bad `loras`; `lcm` refused on a scheduler that lists no Euler | nothing |
 | 4 | `http-media` for images: the five dialects, generations and edits, the `[models.*]` tables of `engine = "http"` and the provider's default, the key, `b64_json` and `url` replies with the format check, retries and the codes not retried, a cancel that closes the connection, the usage; its `agentTransports` entry and the merge's refusals; `wfpy models list --check` and `pull` of a server's table | `tests/test_http_media.py`: a loopback `http.server` stand-in per dialect, read as its server's documentation and source were, and every failure path counted by the requests the stand-in received (each code tried again and each not, a read timeout, a connect error, `Retry-After`, a wrong format, a URL on the same and on another origin, a redirect, a reply too large); the key in no file of a run and no line; a Ctrl-C on a worker and in a `loop()`; a resume and a replay that ask for no journalled picture. Needs `httpx`: skipped without it, runs in CI's `test-agent` job (3.10) | video |
@@ -4941,8 +4941,8 @@ shown, a strength refused, a Ctrl-C, a cancel and a generation after it on
 the same loaded model, a host killed in the middle of a step, two agents
 sharing one load, a run's download stopped by a Ctrl-C, `wfpy models list
 --check` and `pull`, and, behind an option, an out-of-memory error and the
-memory budget; the script is `tests/manual/check_real_model.py`, which also
-compares the stand-ins of the offline tests (`tests/model_host_stubs`) with
+memory budget; the script is `engines/diffusers/tests/manual/check_real_model.py`, which also
+compares the stand-ins of the offline tests (`engines/diffusers/tests/model_host_stubs`) with
 the real libraries, and the library text they copy. For 5, that is
 CogVideoX-2b: text to video at a few frames and at its defaults, tiled and
 untiled, with `offload = "model"`, a frame count it changes, a cancel, and

@@ -54,7 +54,7 @@ _no_host_interpreter_from_the_tester = diffusers_tests._no_host_interpreter_from
 
 #: The check with the real libraries, which is run by hand, on a card.
 MANUAL = Path(__file__).parent / "manual" / "check_real_model.py"
-REPO = Path(__file__).resolve().parent.parent
+REPO = Path(__file__).resolve().parents[3]
 ENGINE = engine_package.FOLDER / "engine.py"
 
 #: A workflow of one agent, which makes a file of ``EXT`` with ``MODEL``.
@@ -588,7 +588,7 @@ def test_the_code_that_runs_is_the_files(tmp_path: Path, file: str, loads: str) 
 
 
 def test_the_check_with_the_real_libraries_asks_for_names_the_driver_has() -> None:
-    """`tests/manual/check_real_model.py` is run by hand, so nothing else says
+    """`engines/diffusers/tests/manual/check_real_model.py` is run by hand, so nothing else says
     that a change of the driver took a name away from it."""
     asked = {
         node.attr

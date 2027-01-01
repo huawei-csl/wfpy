@@ -4,12 +4,12 @@ generation-agents.md: Engines, Downloads, Safety, Configuration).
 CI has no diffusers, no PyTorch, no GPU and no network. The engine's own
 code (the package ``wfpy-diffusers``) runs here in a real host process, on
 an interpreter whose site-packages hold stand-ins of torch, diffusers,
-Pillow and the Hugging Face hub (``tests/model_host_stubs``): a virtual
+Pillow and the Hugging Face hub (``engines/diffusers/tests/model_host_stubs``): a virtual
 environment made once for the module, with no package installed, whose
 ``.pth`` file names the stand-ins. They record what the engine asks of them
 (``WFPY_STUB_LOG``), and a host's table sets how they behave. Their
 signatures are those of diffusers 0.43 and torch 2.14;
-``tests/manual/check_real_model.py`` compares them with the real libraries'
+``engines/diffusers/tests/manual/check_real_model.py`` compares them with the real libraries'
 and runs the real engine on a real model.
 
 A hub model here is a folder of files (``WFPY_STUB_REMOTE``) that the
@@ -82,9 +82,10 @@ from wfpy.connectors import SettingRefused
 
 driver = diffusers_engine.code
 
+ROOT = Path(__file__).resolve().parents[3]
 STUBS = Path(__file__).resolve().parent / "model_host_stubs"
 #: macOS's libproc and waitid, answered on Linux (``macos_fakes``).
-MACOS_FAKES = Path(__file__).resolve().parent / "macos_fakes"
+MACOS_FAKES = ROOT / "tests" / "macos_fakes"
 MIB = 1024 * 1024
 _POSIX = os.name == "posix"
 _LINUX_PROC = Path("/proc/self/fd").is_dir()
@@ -2784,7 +2785,7 @@ def _end_fields_documented() -> dict[str, set[str]]:
     """Each ``end`` outcome of ``--json-lines`` and the fields
     docs/model-downloads.md names for it (its backquoted names, a value's
     words in parentheses left out)."""
-    text = (Path(__file__).resolve().parent.parent / "docs" / "model-downloads.md").read_text()
+    text = (ROOT / "docs" / "model-downloads.md").read_text()
     part = text[text.index('- `{"event": "end", "outcome": ...}`') :]
     part = part[: part.index("\n\nA process that ends")]
     said: dict[str, set[str]] = {}
@@ -3192,7 +3193,7 @@ def test_a_host_named_for_a_model_is_refused_as_the_contract_says(
     assert _cli(monkeypatch, "models", "pull", "vega", "--host", "default", "--json-lines") == 2
     (end,) = _json_lines(capsys.readouterr().out)
     assert (end["event"], end["outcome"], end["code"]) == ("end", "failed", "refused")
-    contract = (Path(__file__).resolve().parent.parent / "docs" / "model-downloads.md").read_text()
+    contract = (ROOT / "docs" / "model-downloads.md").read_text()
     assert "exit status 2 for a command line it refuses" in " ".join(contract.split())
 
 
@@ -3821,7 +3822,7 @@ def test_a_note_lists_only_wfpys_own_partial_files(tmp_path: Path) -> None:
 def test_the_fields_of_a_download_are_in_its_contract() -> None:
     """Every field a ``downloading`` event says of how far it is is in the
     table of docs/model-downloads.md, which an IDE reads."""
-    contract = (Path(__file__).resolve().parent.parent / "docs" / "model-downloads.md").read_text()
+    contract = (ROOT / "docs" / "model-downloads.md").read_text()
     state = {"filesTotal": 1, "bytesTotal": 1, "written": 0}
     for field in host_program._progress_fields(state, None):
         assert f"| `{field}` |" in contract, field
@@ -5045,7 +5046,7 @@ def _on_a_disk(tmp_path: Path) -> Iterator[Path]:
     if _file_system(tmp_path) not in ("tmpfs", "ramfs"):
         yield tmp_path
         return
-    scratch = Path(__file__).resolve().parents[1] / ".tmp"
+    scratch = ROOT / ".tmp"
     scratch.mkdir(exist_ok=True)
     if _file_system(scratch) in ("tmpfs", "ramfs"):
         pytest.skip("no folder on a disk: an open() in memory is too quick to race")
@@ -6440,7 +6441,7 @@ _HEADS = {
     ".mp4": b"\x00\x00\x00\x18ftypisom",
     ".gif": b"GIF89a",
     ".wav": b"RIFF",
-    # The stand-in ffmpeg's heads (tests/model_host_stubs/bin/ffmpeg).
+    # The stand-in ffmpeg's heads (engines/diffusers/tests/model_host_stubs/bin/ffmpeg).
     ".flac": b"fLaC",
     ".mp3": b"ID3",
     ".ogg": b"OggS",

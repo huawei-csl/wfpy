@@ -515,7 +515,17 @@ a `Port[int]` is told so and asked again, twice at most, and then the firing
 fails; a value of `mock_outputs` of the wrong type fails it at once. A port of a
 class of your own (`Port[Article]`) is refused on an agent as its node joins the
 workflow, since a reply is text or JSON: declare `dict`, and build the `Article`
-in a task. An agent may leave an output port without a value, by a `null` for it.
+in a task.
+
+An agent fills every output port at each firing, whatever reads the port. A
+reply that leaves a port out, or gives `null` to a port whose type does not take
+None, is sent back to the model, twice at most, and then the firing fails,
+naming the agent and the port. A `null` is a token of a port that takes None
+(`X | None`, `Any`, `object`, a port of no type), sent like any value, and an
+empty text for a `File` port is an empty file. An `@agent` class with an
+`@action`, a `@guard`, a method named `action`, a `Schedule` or a `Priority`
+is refused where the class is made: an agent's firing is its model's reply,
+and work before or after it goes in a `@task`.
 
 An agent with no input port has nothing to wait for. It fires once in a run, and
 `@agent(fireable_without_input=N)` makes that N times. N is 1 or more: 0 is

@@ -89,7 +89,7 @@ and Claude Code a turn as well.
   and in `wfpy models needed --sizes`, its look may ask its own hub, so what the
   model cannot do is said before the download. `job.scratch()` gives any
   function a folder to work in that is gone afterwards.
-- **wfpy's own diffusers engine is asked as every other engine is.** Its look,
+- **The diffusers engine is asked as every other engine is.** Its look,
   its download, its load, `wfpy models search` and `inspect` go through the same
   functions as another engine's (`look`, `fetch`, `discard`, `start`,
   `weights_mb`, `load`, `generate`, `release`, `search`, `inspect`), in the
@@ -124,8 +124,8 @@ and Claude Code a turn as well.
   from the last download. `start` is called before the model is looked for, so that a
   library that does not import is said before a download. A library or a Python that a
   host lacks is one sentence for every engine, with the command that installs
-  it and what only some models need (`for` in a `[[packages]]` block). And wfpy's
-  own diffusers engine is now a folder like any other: `engine.toml` and
+  it and what only some models need (`for` in a `[[packages]]` block). And the
+  diffusers engine is now a folder like any other: `engine.toml` and
   `engine.py`, which asks nothing of wfpy that the guide does not name.
 - **`wfpy models search` and `inspect` say the models of any engine**, with
   `--engine NAME`. For an engine that lists its models' files they answer from its
@@ -1176,8 +1176,9 @@ and Claude Code a turn as well.
     clean, with nothing held back, one file of six, the same. That is one
     machine and stack (GV100, CUDA 12.6, PyTorch 2.14.1, diffusers 0.43);
     `mps`, the CPU, other pipelines, offload, video and other drivers were
-    not measured. `tests/manual/check_real_model.py --only seed` makes one
-    seed three times in three hosts and three times in one host, and
+    not measured. `engines/diffusers/tests/manual/check_real_model.py
+    --only seed` makes one seed three times in three hosts and three times in
+    one host, and
     compares the files. Nothing in wfpy changes for it; the setting asked
     for (PyTorch's deterministic algorithms) did not make the files equal
     on that card.
@@ -1321,10 +1322,40 @@ and Claude Code a turn as well.
   - A `@viewer` has no output port.
   - A `@task` with ports has an action. The sidecar's `createTaskType` writes one
     that hands on what it is given.
-  - Three things are as they were: a `@tool`'s output port is given the path of
-    the file the command wrote, whatever its type says (`Port[int]`); a key of
+  - Two things are as they were: a `@tool`'s output port is given the path of
+    the file the command wrote, whatever its type says (`Port[int]`); and a key of
     `mock_outputs` that names no port is not refused on an agent with one output
-    port; and an agent leaves an output port without a value by a `null` for it.
+    port.
+  - An agent fills every output port at each firing, one that nothing reads
+    too. A reply that leaves a port out, or gives `null` to a port whose type
+    takes no `None`, is sent back to the model, twice at most, and then the
+    firing fails, naming the agent and the port: `Error: r.Note has no value in
+    the agent's reply.` An agent left a port without a value by a `null`, and a
+    `File` port by an empty text, which the prompt told the model to send. Now a
+    `null` is a token, sent like any value, on a port that takes `None`
+    (`Port[int | None]`, `Port[Any]`, `Port[object]`, a port of no type), the
+    prompt says `null allowed` beside such a port, and an empty text is an empty
+    file. The prompt says to give every port a value. A `None` in
+    `mock_outputs` is sent where the port takes it and fails the firing where
+    it does not. A generation agent (`local`, `http-media`) gave a file for
+    every port already, and still does. A reply that names no port, or names
+    one the agent has not, fails the same way. An agent of one port that takes
+    a text still takes a plain reply whole, but never the wrapper
+    `{"outputs": {}}` as its text, nor one that names its port beside one it has
+    not, and a bare `null` is `None` there. An empty text of an agent of
+    several ports is never replaced by another file of the run's folder, and
+    for such an agent the `opencode-cli` transport does not ask again for a
+    file a reply left empty. An agent of one port is as it was in both: a
+    source file of the run's folder may stand for a reply that is no code, and
+    `opencode-cli` asks again for an empty file.
+  - An `@agent` class with an `@action`, a `@guard`, a method named `action`, a
+    `Schedule` or a `Priority`, its own or a base's, is refused where the class
+    is made, since an agent's firing is its model's reply and runs none of them;
+    an action put on the class after it is made is refused as its node joins a
+    workflow. Put that work in a `@task` before or after the agent. The sidecar's graph
+    and `wfpy plan --best-effort` say the same words on the node, and an edit
+    of such a class says them as the check of its decorator (`agent_refused`,
+    exception `NodeRuleBroken`).
 - **A value that cannot be copied stops the run where it is sent on a port**: a
   generator, an open file, a lock, a socket, a database connection, or an
   object that holds one. Each node has its own copy of a token now (see Fixed),

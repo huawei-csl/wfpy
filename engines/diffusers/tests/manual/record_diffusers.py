@@ -1,14 +1,14 @@
 """What wfpy and its diffusers engine do on the stand-ins, written down, so
 that a change of the engine that should change nothing can be held to it.
 
-    python tests/manual/record_diffusers.py record BEFORE
+    python engines/diffusers/tests/manual/record_diffusers.py record BEFORE
     (the change)
-    python tests/manual/record_diffusers.py record AFTER
-    python tests/manual/record_diffusers.py compare BEFORE AFTER
+    python engines/diffusers/tests/manual/record_diffusers.py record AFTER
+    python engines/diffusers/tests/manual/record_diffusers.py compare BEFORE AFTER
 
 It needs wfpy's development install and nothing else: no diffusers, no
 PyTorch, no GPU, no network, no model. The libraries are the stand-ins of
-``tests/model_host_stubs``, which write down each call the engine makes. Each
+``engines/diffusers/tests/model_host_stubs``, which write down each call the engine makes. Each
 recording works in a temporary folder of its own, with a home of its own, and
 reads nothing of the person's.
 
@@ -39,7 +39,7 @@ with 1 where one does. ``--without asked`` leaves a part out: the shape of
 wfpy's requests to its host is wfpy's own, and a change of it is no change of
 what comes back. ``list`` names the requests.
 
-pytest does not collect it; ``tests/test_record_diffusers.py`` runs a few of
+pytest does not collect it; ``engines/diffusers/tests/test_record_diffusers.py`` runs a few of
 its requests twice."""
 
 from __future__ import annotations
@@ -64,7 +64,7 @@ from pathlib import Path
 from typing import Any
 
 TESTS = Path(__file__).resolve().parent.parent
-REPOSITORY = TESTS.parent
+REPOSITORY = TESTS.parents[2]
 PARTS = ("asked", "hosts", "library", "events", "lines", "ended", "records", "files")
 #: The interpreters a request can ask for, each with the stand-ins it lacks
 #: (the arguments of ``test_generation_diffusers._venv``).
@@ -1095,7 +1095,7 @@ def _here(name: str, work: Path, pythons: dict[str, str]) -> None:
     # A recorder that a script puts in the background ignores SIGINT, and so
     # would this process, which one request sends a Ctrl-C.
     signal.signal(signal.SIGINT, signal.default_int_handler)
-    sys.path.insert(0, str(TESTS))
+    sys.path[:0] = [str(TESTS), str(REPOSITORY / "tests")]
     place = Place(work, pythons)
     TAP.fit()
     os.chdir(work / "at")
@@ -1151,7 +1151,7 @@ def _root(kept: Path | None) -> Iterator[Path]:
 
 def record(folder: Path, words: list[str], jobs: int, kept: Path | None) -> int:
     folder.mkdir()
-    sys.path.insert(0, str(TESTS))
+    sys.path[:0] = [str(TESTS), str(REPOSITORY / "tests")]
     import engine_package
     from test_generation_diffusers import _venv
 

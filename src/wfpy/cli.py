@@ -3093,8 +3093,8 @@ def main() -> None:
     )
     models_search.add_argument("words", nargs="*", help="Words the model's name holds")
     engine_help = (
-        "The engine whose models these are (default: diffusers, wfpy's own, whose models are "
-        "on the hub); 'wfpy engines list' lists those of this project"
+        "The engine whose models these are (default: diffusers, whose models are on the hub); "
+        "'wfpy engines list' lists those of this project"
     )
     models_search.add_argument("--engine", default=None, help=engine_help)
     models_search.add_argument(

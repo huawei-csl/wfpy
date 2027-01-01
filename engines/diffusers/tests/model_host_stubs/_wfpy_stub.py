@@ -2,12 +2,12 @@
 
 wfpy's tests run the diffusers engine of the model host (``_model_host.py``)
 in a real host process, on an interpreter whose site-packages hold these
-stand-ins instead of the libraries (``tests/test_generation_diffusers.py``
+stand-ins instead of the libraries (``engines/diffusers/tests/test_generation_diffusers.py``
 makes that environment). They have the names, signatures and behaviour the
 engine relies on, and record what the engine asked of them: each call is a
 JSON line appended to the file that ``WFPY_STUB_LOG`` names. How they behave
 is read from ``WFPY_STUB_*`` variables, which a test sets in the host's
-``[hosts.*] env``. ``tests/manual/check_real_model.py`` compares their
+``[hosts.*] env``. ``engines/diffusers/tests/manual/check_real_model.py`` compares their
 signatures with those of the real libraries.
 """
 
