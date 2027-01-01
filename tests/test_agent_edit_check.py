@@ -894,7 +894,13 @@ def test_the_check_says_what_an_import_of_the_edit_says(
         assert said["message"].endswith("the decorator checks the class when the file is imported")
         return
     assert raised is not None
-    assert said["message"].endswith(f": {type(raised).__name__}: {raised}")
+    # The message has no Python class's name: the warning's `exception` has
+    # it. A rule of a node is said in its sentence alone.
+    assert said["exception"] == type(raised).__name__
+    if said["exception"] == "NodeRuleBroken":
+        assert said["message"] == str(raised)
+    else:
+        assert said["message"].endswith(f": {raised}")
     if said["code"] == "agent_broken_by_edit":
         # Written: an op that does not write the arguments is never refused.
         assert op not in ARGUMENT_OPS
@@ -1132,7 +1138,7 @@ RULE: dict[str, tuple[str, tuple[str, dict[str, Any]], tuple[str, str]]] = {
     "arguments/refused-refused": (
         _REFUSED,
         _merge_args(prompt='"{in.Subject}, oil"'),
-        ("agent_refused", "the decorator refuses Gen as it was and as it is: TypeError: "),
+        ("agent_refused", "the decorator refuses Gen as it was and as it is: "),
     ),
     "arguments/refused-unchecked": (
         _REFUSED,
@@ -1161,7 +1167,7 @@ RULE: dict[str, tuple[str, tuple[str, dict[str, Any]], tuple[str, str]]] = {
         (
             "agent_refused",
             "the decorator refuses Gen as the edit leaves it; as it was, it had no @agent of "
-            "wfpy's: TypeError: ",
+            "wfpy's: ",
         ),
     ),
     "arguments/no-agent-unchecked": (
@@ -1179,8 +1185,7 @@ RULE: dict[str, tuple[str, tuple[str, dict[str, Any]], tuple[str, str]]] = {
         _EXTRA_PORT,
         (
             "agent_broken_by_edit",
-            "the decorator took Gen before this edit and refuses it as the edit leaves it: "
-            "TypeError: ",
+            "the decorator took Gen before this edit and refuses it as the edit leaves it: ",
         ),
     ),
     "class/taken-unchecked": (
@@ -1196,7 +1201,7 @@ RULE: dict[str, tuple[str, tuple[str, dict[str, Any]], tuple[str, str]]] = {
     "class/refused-refused": (
         _REFUSED,
         _EXTRA_PORT,
-        ("agent_refused", "the decorator refuses Gen as it was and as it is: TypeError: "),
+        ("agent_refused", "the decorator refuses Gen as it was and as it is: "),
     ),
     "class/refused-unchecked": (
         _REFUSED,
@@ -1214,7 +1219,7 @@ RULE: dict[str, tuple[str, tuple[str, dict[str, Any]], tuple[str, str]]] = {
         (
             "agent_refused",
             "the decorator refuses Gen as the edit leaves it; as it was, the check did not read "
-            "it (@agent on Gen: @keep is applied to Gen before @agent): TypeError: ",
+            "it (@agent on Gen: @keep is applied to Gen before @agent): ",
         ),
     ),
     "class/unchecked-unchecked": (
@@ -1253,7 +1258,8 @@ def test_the_rule_of_the_check(tmp_path: Path, cell: str) -> None:
     assert warnings[0]["message"].startswith(words), warnings[0]["message"]
     if code != "unchecked_agent":
         assert raised is not None
-        assert warnings[0]["message"].endswith(f": {type(raised).__name__}: {raised}")
+        assert warnings[0]["exception"] == type(raised).__name__
+        assert warnings[0]["message"].endswith(f": {raised}")
 
 
 _LATER_SYNTAX = _PLAIN.replace('options={"steps": 2}', 'options={"negative_prompt": f"{"a"}"}')
@@ -1278,9 +1284,8 @@ def test_a_file_this_python_did_not_read_is_said_so(tmp_path: Path) -> None:
         "the file ("
     ), warning["message"]
     raised = _import(path)
-    assert raised is not None and warning["message"].endswith(
-        f": {type(raised).__name__}: {raised}"
-    )
+    assert raised is not None and warning["message"].endswith(f": {raised}")
+    assert warning["exception"] == type(raised).__name__
     path.write_text(_LATER_SYNTAX, encoding="utf-8")
     op, args = _merge_args(options='{"steps": 3}')
     answer = _handle_request({"file": str(path), "op": f"wfpy.{op}", "args": args})
@@ -1324,7 +1329,7 @@ def test_a_class_a_template_writes_is_said_refused_as_new(
     warnings = answer.diagnostic["warnings"]
     assert [w["code"] for w in warnings] == ["agent_refused"]
     assert warnings[0]["message"].startswith(
-        "the decorator refuses Fresh, a class the edit writes: TypeError: "
+        "the decorator refuses Fresh, a class the edit writes: "
         "Fresh: transport='local': option 'steps' must be at least 1, not 0"
     )
     raised = _import(flow)
@@ -1348,7 +1353,7 @@ def test_a_parameter_the_template_names_renamed_is_written_and_said(tmp_path: Pa
     [warning] = answer.diagnostic["warnings"]
     assert warning["code"] == "agent_broken_by_edit"
     raised = _import(path)
-    assert raised is not None and warning["message"].endswith(f": TypeError: {raised}")
+    assert raised is not None and warning["message"].endswith(f": {raised}")
     assert "{param.style}" in str(raised)
 
 
@@ -1369,7 +1374,7 @@ def test_a_port_renamed_that_a_name_the_rename_does_not_follow_names(tmp_path: P
     assert warning["code"] == "agent_broken_by_edit"
     assert 'PROMPT = "{in.Subject}"' in path.read_text(encoding="utf-8")
     raised = _import(path)
-    assert raised is not None and warning["message"].endswith(f": TypeError: {raised}")
+    assert raised is not None and warning["message"].endswith(f": {raised}")
 
 
 def test_a_port_whose_new_type_the_template_cannot_take_is_written_and_said(tmp_path: Path) -> None:
@@ -1381,7 +1386,7 @@ def test_a_port_whose_new_type_the_template_cannot_take_is_written_and_said(tmp_
     [warning] = answer.diagnostic["warnings"]
     assert warning["code"] == "agent_broken_by_edit"
     raised = _import(path)
-    assert raised is not None and warning["message"].endswith(f": TypeError: {raised}")
+    assert raised is not None and warning["message"].endswith(f": {raised}")
 
 
 def test_a_reorder_of_a_refused_class_says_it_is_refused(tmp_path: Path) -> None:
@@ -2037,7 +2042,8 @@ def test_a_subclass_an_edit_breaks_is_checked_with_its_bases(
     (warning,) = warnings
     assert warning["code"] == "agent_broken_by_edit"
     assert warning["entity"] == ("Gen3" if case == "heir-of-a-plain-subclass" else "Gen2")
-    assert warning["message"].endswith(f": {type(raised).__name__}: {raised}")
+    assert warning["message"].endswith(f": {raised}")
+    assert warning["exception"] == type(raised).__name__
 
 
 #: Spellings of the templates the rename follows or leaves, as the tests of
@@ -2122,7 +2128,8 @@ def test_a_subclass_of_a_class_the_edit_breaks_is_not_said(tmp_path: Path) -> No
     assert raised is not None and str(raised).startswith("Gen:")
     (warning,) = answer.diagnostic["warnings"]
     assert warning["code"] == "agent_broken_by_edit" and warning["entity"] == "Gen"
-    assert warning["message"].endswith(f": {type(raised).__name__}: {raised}")
+    assert warning["message"].endswith(f": {raised}")
+    assert warning["exception"] == type(raised).__name__
 
 
 def test_a_port_a_subclass_s_action_reads_is_not_deleted(tmp_path: Path) -> None:
