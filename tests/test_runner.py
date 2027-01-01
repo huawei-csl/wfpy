@@ -10,7 +10,7 @@ from typing import Any
 
 import pytest
 
-from wfpy import agent, task, action, guard, workflow, connect, if_, loop, run, Port
+from wfpy import agent, task, action, guard, workflow, connect, run, Port
 from wfpy.runner import build_plan, execute_plan, _build_workflow_graph, FifoPlan
 from wfpy.runner import (
     _parse_agent_outputs,
@@ -759,92 +759,6 @@ class TestQuiescence:
         # Don't provide any inputs
         outputs = run(empty_wf)
         assert outputs["Output"] is None
-
-
-class TestControlNodes:
-    @pytest.mark.parametrize("taken", [True, False])
-    def test_if_control(self, taken):
-        """if_ should execute only the selected branch. The branches give one
-        output through a node with a port for each: a port has one producer."""
-
-        @task
-        class Source:
-            value: int
-
-            class Ports:
-                Out = Port[int]()
-
-            _done: bool = False
-
-            @guard(lambda self: not self._done)
-            def action(self) -> int:
-                self._done = True
-                return self.value
-
-        @task
-        class Pass:
-            class Ports:
-                In = Port[int]()
-                Out = Port[int]()
-
-            def action(self, x: int) -> int:
-                return x
-
-        @task
-        class Merge:
-            class Ports:
-                Then = Port[int](direction="in")
-                Else = Port[int](direction="in")
-                Out = Port[int](direction="out")
-
-            @action(consumes={"Then": 1}, produces={"Out": 1})
-            def from_then(self, x: int) -> int:
-                return x
-
-            @action(consumes={"Else": 1}, produces={"Out": 1})
-            def from_else(self, x: int) -> int:
-                return -x
-
-        @workflow(inputs={}, outputs={"Output": int})
-        def wf():
-            src = Source(value=7)
-            merge = Merge()
-            cond = if_(taken)
-            with cond.then:
-                t = Pass()
-                connect(src.Out, t.In)
-                connect(t.Out, merge.Then)
-            with cond.else_:
-                f = Pass()
-                connect(src.Out, f.In)
-                connect(f.Out, merge.Else)
-            connect(merge.Out, "Output")
-
-        outputs = run(wf)
-        assert outputs["Output"] == [7 if taken else -7]
-
-    def test_loop_control(self):
-        """loop should execute body once per item."""
-
-        @task
-        class Pass:
-            class Ports:
-                In = Port[int]()
-                Out = Port[int]()
-
-            def action(self, x: int) -> int:
-                return x
-
-        @workflow(inputs={}, outputs={"Output": int})
-        def wf():
-            lp = loop([1, 2, 3])
-            with lp:
-                p = Pass()
-                connect(lp.item, p.In)
-                connect(p.Out, "Output")
-
-        outputs = run(wf)
-        assert outputs["Output"] == [1, 2, 3]
 
 
 class TestPlanExport:
@@ -3956,9 +3870,8 @@ class TestStepAgentBehavior:
         ("given", "outputs"),
         [({}, ["1:tick"]), ({"fireable_without_input": 3}, ["1:tick", "2:tick", "3:tick"])],
     )
-    @pytest.mark.parametrize("around", ["child workflow", "loop body"])
     def test_the_count_is_for_the_run_not_for_each_token_around_the_agent(
-        self, around, given, outputs, tmp_path, monkeypatch
+        self, given, outputs, tmp_path, monkeypatch
     ):
         """Three tokens pass by an agent that reads none of them. It fires as
         often as its count says, once when it has none, and not once a token."""
@@ -4013,18 +3926,7 @@ class TestStepAgentBehavior:
             connect(three.Out, child.Number)
             connect(child.Out, "Out")
 
-        @workflow(inputs={}, outputs={"Out": str})
-        def with_loop():
-            items = loop([1, 2, 3])
-            with items:
-                ticker, join = Ticker(), Join()
-                connect(items.item, join.Number)
-                connect(ticker.Out, join.Word)
-                connect(join.Out, "Out")
-
-        wf = with_child if around == "child workflow" else with_loop
-
-        assert run(wf, {}, out_dir=tmp_path, max_workers=1)["Out"] == outputs
+        assert run(with_child, {}, out_dir=tmp_path, max_workers=1)["Out"] == outputs
         assert len(calls) == len(outputs)
 
     def test_an_agent_with_an_input_port_does_not_get_the_one_firing(

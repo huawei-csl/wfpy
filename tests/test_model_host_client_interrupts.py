@@ -3,15 +3,14 @@
 The main thread waits on a model host: ``wfpy models pull`` and ``wfpy
 models list --check`` run there, the closing of the hosts at the process's
 exit, and a firing of ``execute_plan`` called on the main thread without
-``run()`` (``run()`` itself runs the plan on a thread of its own, and a
-firing of a ``loop()`` or ``if_()`` body with it). A ``KeyboardInterrupt`` is raised
-between any two instructions of that thread. Raised inside
-``threading.Condition.wait`` after it has given its lock up, it made the
-``with`` around the wait release a lock it did not hold: ``RuntimeError:
-cannot release un-acquired lock`` replaced the interrupt, which wfpy then
-took for an ordinary error and cancelled nothing. Raised just after a lock
-was taken, it left the lock held, and the host's reader blocked for ever at
-its next mark.
+``run()`` (``run()`` itself runs the plan on a thread of its own). A
+``KeyboardInterrupt`` is raised between any two instructions of that thread.
+Raised inside ``threading.Condition.wait`` after it has given its lock up,
+it made the ``with`` around the wait release a lock it did not hold:
+``RuntimeError: cannot release un-acquired lock`` replaced the interrupt,
+which wfpy then took for an ordinary error and cancelled nothing. Raised
+just after a lock was taken, it left the lock held, and the host's reader
+blocked for ever at its next mark.
 
 The first test raises the interrupt at each point of each wait in turn where
 CPython handles a signal (``sys.settrace`` with opcode events, and

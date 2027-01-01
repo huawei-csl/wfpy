@@ -13,7 +13,7 @@ from typing import Any
 
 import pytest
 
-from wfpy import File, Port, action, agent, connect, guard, loop, run, task, tool, workflow
+from wfpy import File, Port, action, agent, connect, guard, run, task, tool, workflow
 from wfpy.runner import (
     Queue,
     _atomic_firing,
@@ -305,10 +305,9 @@ def test_a_firing_that_fails_gives_back_across_queues() -> None:
     assert list(b.items) == ["x"]
 
 
-def test_inside_a_loop_only_the_failed_firing_gives_back(tmp_path: Path) -> None:
-    # The nodes of a body are ordinary nodes: `a` succeeds on item 2, then `b`
-    # fails on it. Only `b`'s token goes back, before the third item, which may
-    # have got as far as `b` by then; the loop keeps nothing of its list.
+def test_only_the_failed_firing_of_two_in_a_row_gives_back(tmp_path: Path) -> None:
+    # `a` succeeds on item 2, then `b` fails on it. Only `b`'s token goes back,
+    # before the third item, which may have got as far as `b` by then.
     @task
     class Pass:
         class Ports:
@@ -331,17 +330,17 @@ def test_inside_a_loop_only_the_failed_firing_gives_back(tmp_path: Path) -> None
                 raise ValueError("two")
             return x
 
-    @workflow(outputs={"Out": int})
+    @workflow(inputs={"In": int}, outputs={"Out": int})
     def wf():
-        lp = loop([1, 2, 3])
-        with lp:
-            a = Pass()
-            b = FailsOnTwo()
-            connect(lp.item, a.In)
-            connect(a.Out, b.In)
-            connect(b.Out, "Out")
+        a = Pass()
+        b = FailsOnTwo()
+        connect("In", a.In)
+        connect(a.Out, b.In)
+        connect(b.Out, "Out")
 
     plan = _plan(wf)
+    for item in (1, 2, 3):
+        plan.wf_input_queues["In"][0].enqueue(item)
     _fail(plan, tmp_path)
 
     assert _queued(plan, "b", "In") + _queued(plan, "a", "In") == [2, 3]

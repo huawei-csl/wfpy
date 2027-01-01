@@ -8,11 +8,10 @@
    left running, for whoever closes the loop to cancel, and the agent was
    not told: its turn went on with nobody waiting for it.
 
-A wfpy run reaches the second when it is interrupted (SIGINT) during the
-turn of an agent in a `loop()` body or an `if_()` branch: those fire on the
-scheduler's own thread, the main one, where `asyncio.run` turns the
-interrupt into a cancellation from Python 3.11 on. A top-level agent fires
-on a worker thread, with a loop that nothing cancels.
+A program reaches the second when it fires an agent on its own main thread
+and is interrupted (SIGINT) during the turn: `asyncio.run` there turns the
+interrupt into a cancellation from Python 3.11 on. An agent of a wfpy run
+fires on a worker thread, with an event loop that nothing cancels.
 
 Telling the agent must not hold the cancellation up. When the whole loop is
 cancelled (Python 3.10's `asyncio.run` on its way out, or any loop that is

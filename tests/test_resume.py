@@ -29,8 +29,6 @@ from wfpy import (
     agent,
     connect,
     guard,
-    if_,
-    loop,
     run,
     task,
     workflow,
@@ -309,60 +307,6 @@ def test_an_agent_with_no_input_port_does_not_fire_again_on_resume(
 
     assert outputs["Out"] == ["TICK"]
     assert broken.calls == {"tick": 1}
-
-
-def test_a_failure_in_a_loop_body_resumes_in_the_body(tmp_path: Path) -> None:
-    broken = Broken()
-    _Count, Pass, Double = _make_actors(broken)
-
-    @workflow(outputs={"Out": int})
-    def wf():
-        lp = loop([1, 2, 3])
-        with lp:
-            p = Pass()
-            d = Double()
-            connect(lp.item, p.In)
-            connect(p.Out, d.In)
-            connect(d.Out, "Out")
-
-    outputs, _ = _fail_then_resume(wf, tmp_path, broken)
-
-    assert outputs["Out"] == [2, 4, 6]
-    assert broken.calls == {"pass": 3, "double": 3}
-
-
-def test_a_failure_in_an_if_branch_resumes_in_the_branch(tmp_path: Path) -> None:
-    broken = Broken()
-    _Count, Pass, Double = _make_actors(broken)
-
-    @task
-    class Two:
-        _done: bool = False
-
-        class Ports:
-            Out = Port[int](direction="out")
-
-        @action(consumes={}, produces={"Out": 1})
-        @guard(lambda self: not self._done)
-        def emit(self) -> int:
-            self._done = True
-            return 2
-
-    @workflow(outputs={"Out": int})
-    def wf():
-        src = Two()
-        cond = if_(True)
-        with cond.then:
-            p = Pass()
-            d = Double()
-            connect(src.Out, p.In)
-            connect(p.Out, d.In)
-            connect(d.Out, "Out")
-
-    outputs, _ = _fail_then_resume(wf, tmp_path, broken)
-
-    assert outputs["Out"] == [4]
-    assert broken.calls == {"pass": 1, "double": 1}
 
 
 def test_a_failure_inside_a_child_workflow_resumes_inside_it(tmp_path: Path) -> None:

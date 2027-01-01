@@ -252,11 +252,11 @@ def _left_active_at_the_end(monkeypatch: pytest.MonkeyPatch) -> list[list[str]]:
     return seen
 
 
-@pytest.mark.parametrize("where", ["a node", "a nested workflow's node", "a loop's body"])
+@pytest.mark.parametrize("where", ["a node", "a nested workflow's node"])
 def test_no_firing_that_raised_is_left_active(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, where: str
 ) -> None:
-    from wfpy import Port, action, connect, loop, run, task, workflow
+    from wfpy import Port, action, connect, run, task, workflow
 
     seen = _left_active_at_the_end(monkeypatch)
 
@@ -278,14 +278,7 @@ def test_no_firing_that_raised_is_left_active(
 
     @workflow(inputs={"In": int}, outputs={"Out": int})
     def outer() -> None:
-        if where == "a node":
-            b = Boom()
-        elif where == "a nested workflow's node":
-            b = inner()
-        else:
-            each = loop([1])
-            with each:
-                b = Boom()
+        b = Boom() if where == "a node" else inner()
         connect("In", b.In)
         connect(b.Out, "Out")
 

@@ -35,7 +35,7 @@ import pytest
 import diffusers_engine
 import fake_engine
 import wfpy
-from wfpy import File, Port, action, agent, connect, guard, if_, loop, run, task, workflow
+from wfpy import File, Port, action, agent, connect, guard, run, task, workflow
 from wfpy import _generation_runtime as gen
 from wfpy import _model_host as host_program
 from wfpy import _model_host_client as client
@@ -1752,11 +1752,10 @@ def _untemplated(**fields: Any) -> Any:
     return Untemplated
 
 
-def _untemplated_flow(untemplated: Any, body: str = "", breaker: Any = None) -> Any:
-    """Counts 1, 2 (1 alone into an ``if_()`` body; 1, 2, 3 with a breaker)
-    made into a subject and a place for ``untemplated``, in the workflow's
-    own scope or in the body of a ``loop()`` or an ``if_()``."""
-    last = 1 if body == "if" else 3 if breaker is not None else 2
+def _untemplated_flow(untemplated: Any, breaker: Any = None) -> Any:
+    """Counts 1, 2 (1, 2, 3 with a breaker) made into a subject and a place
+    for ``untemplated``."""
+    last = 3 if breaker is not None else 2
 
     @task
     class Count:
@@ -1797,28 +1796,14 @@ def _untemplated_flow(untemplated: Any, body: str = "", breaker: Any = None) -> 
                 raise RuntimeError("broken on the second image")
             return image
 
-    def wire(start: Any) -> None:
-        w, g, k = Words(), untemplated(), Keep()
-        connect(start, w.In)
+    @workflow(outputs={"Image": File})
+    def flow() -> None:
+        c, w, g, k = Count(), Words(), untemplated(), Keep()
+        connect(c.Out, w.In)
         connect(w.Subject, g.Subject)
         connect(w.Place, g.Place)
         connect(g.Image, k.In)
         connect(k.Out, "Image")
-
-    @workflow(outputs={"Image": File})
-    def flow() -> None:
-        if body == "loop":
-            lp = loop([1, 2])
-            with lp:
-                wire(lp.item)
-        elif body == "if":
-            c = Count()
-            cond = if_(True)
-            with cond.then:
-                wire(c.Out)
-        else:
-            c = Count()
-            wire(c.Out)
 
     return flow
 
@@ -1827,15 +1812,13 @@ def _prompts(out: Any) -> list[str]:
     return [_png_facts(path)["prompt"] for path in out["Image"]]
 
 
-@pytest.mark.parametrize("body", ["", "loop", "if"], ids=["workflow", "loop", "if"])
 @pytest.mark.parametrize("form", list(_NO_TEMPLATE))
 def test_with_no_template_the_prompt_is_the_text_inputs_in_port_order(
-    tmp_path: Path, form: str, body: str
+    tmp_path: Path, form: str
 ) -> None:
-    flow = _untemplated_flow(_untemplated(**_NO_TEMPLATE[form]), body)
+    flow = _untemplated_flow(_untemplated(**_NO_TEMPLATE[form]))
     out = _run(flow, tmp_path, _project(tmp_path))
-    expected = ["a hill 1, a fox 1"] if body == "if" else ["a hill 1, a fox 1", "a hill 2, a fox 2"]
-    assert _prompts(out) == expected
+    assert _prompts(out) == ["a hill 1, a fox 1", "a hill 2, a fox 2"]
 
 
 def test_a_resume_and_a_replay_of_an_agent_with_no_template_give_the_same_prompts(
@@ -3768,15 +3751,15 @@ print(json.dumps(result))
     assert result["other"] == {"files": 1} and result["hosts"] == 1, result
 
 
-_IN_A_BODY = """
+_INTERRUPTED = """
 import json, os, signal, subprocess, sys, threading, time
 from pathlib import Path
-from wfpy import action, guard, if_, loop, run, task
+from wfpy import action, guard, run, task
 from wfpy._model_host_client import REGISTRY, ModelHost
 
 signal.signal(signal.SIGINT, signal.default_int_handler)
-out_dir, source, body = sys.argv[1], sys.argv[2], sys.argv[3]
-times, steps, with_other = int(sys.argv[4]), int(sys.argv[5]), sys.argv[6] == "other"
+out_dir, source = sys.argv[1], sys.argv[2]
+times, steps, with_other = int(sys.argv[3]), int(sys.argv[4]), sys.argv[5] == "other"
 hosts = []
 REGISTRY.on_start.append(hosts.append)
 # A run in progress the whole time: the host ends only if it is killed.
@@ -3815,24 +3798,12 @@ class One:
         self._sent = True
         return 1
 
-# A generation in a loop's body or in a branch.
 @workflow(outputs={"Image": File})
 def slow():
-    if body == "loop":
-        lp = loop([1])
-        with lp:
-            t, s = Text(), Slow()
-            connect(lp.item, t.In)
-            connect(t.Out, s.Subject)
-            connect(s.Image, "Image")
-    else:
-        one = One()
-        cond = if_(True)
-        with cond.then:
-            t, s = Text(), Slow()
-            connect(one.Out, t.In)
-            connect(t.Out, s.Subject)
-            connect(s.Image, "Image")
+    one, t, s = One(), Text(), Slow()
+    connect(one.Out, t.In)
+    connect(t.Out, s.Subject)
+    connect(s.Image, "Image")
 
 quick, again = flow_of("quick", 10), flow_of("slow", 2)
 cancelled = threading.Event()
@@ -3930,12 +3901,9 @@ _SLOW_MODEL = {
 
 
 @pytest.mark.skipif(os.name != "posix", reason="SIGINT to itself")
-@pytest.mark.parametrize(
-    ("body", "times", "model"),
-    [("loop", 1, "steps"), ("if", 1, "steps"), ("loop", 2, "stubborn"), ("loop", 1, "decode")],
-)
-def test_an_interrupt_in_a_generation_of_a_body_or_a_branch_cancels_it(
-    tmp_path: Path, body: str, times: int, model: str
+@pytest.mark.parametrize(("times", "model"), [(1, "steps"), (2, "stubborn"), (1, "decode")])
+def test_an_interrupt_in_a_generation_cancels_it_and_lets_its_model_go(
+    tmp_path: Path, times: int, model: str
 ) -> None:
     """Once: the generation is cancelled, its model let go, and another run
     keeps its host and its generation; one that ends anyway, in a decode a
@@ -3943,7 +3911,7 @@ def test_an_interrupt_in_a_generation_of_a_body_or_a_branch_cancels_it(
     cancel's grace, ends the run at once; the host, which a program's run
     signals no process of, kills the model's process, which ignores the
     cancel, at half the grace (3 s here), and lives on."""
-    script = _script(tmp_path, _IN_A_BODY)
+    script = _script(tmp_path, _INTERRUPTED)
     slow, steps = _SLOW_MODEL[model]
     with_other = times == 1 and model == "steps"
     grace = 3 if times == 2 else 30
@@ -3960,7 +3928,6 @@ def test_an_interrupt_in_a_generation_of_a_body_or_a_branch_cancels_it(
             str(script),
             str(tmp_path / "out"),
             source,
-            body,
             str(times),
             str(steps),
             "other" if with_other else "alone",

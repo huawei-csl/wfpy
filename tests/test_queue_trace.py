@@ -27,8 +27,6 @@ from wfpy import (
     action,
     connect,
     guard,
-    if_,
-    loop,
     run,
     task,
     workflow,
@@ -164,7 +162,7 @@ def _every_queue(plan: Any, path: tuple[str, ...] = ()) -> Iterator[dict[str, An
         entry: dict[str, Any] = {
             "scope": plan.name,
             "queueId": queue.id,
-            "size": queue.waiting(),
+            "size": len(queue.items),
         }
         if path:
             entry["instancePath"] = list(path)
@@ -256,20 +254,6 @@ def nested():
     connect(again.Out, "Out")
 
 
-@workflow()
-def constructs():
-    each = loop([1, 2, 3])
-    with each:
-        p = Pass()
-        connect(each.item, p.In)
-        choice = if_(p.Out)
-        with choice.then:
-            inner = loop(["a", "b"])
-            with inner:
-                q = Pass()
-                connect(inner.item, q.In)
-
-
 @workflow(outputs={"Out": object})
 def broken():
     s = Say()
@@ -289,7 +273,7 @@ def nothing_fires():
 
 @pytest.mark.parametrize("part", [None, 16], ids=["a-step-at-once", "a-step-queue-by-queue"])
 @pytest.mark.parametrize(
-    "flow_of", [plain, nested, constructs, broken, nothing_fires], ids=lambda wf: wf.__name__
+    "flow_of", [plain, nested, broken, nothing_fires], ids=lambda wf: wf.__name__
 )
 def test_a_step_says_every_queue_as_a_look_at_them_all_then(
     flow_of: Any, part: int | None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
