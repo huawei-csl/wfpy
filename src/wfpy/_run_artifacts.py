@@ -487,6 +487,10 @@ LIVE_EVERY_S = 0.25
 #: And how many times as long as its last write took: a file of large tokens,
 #: or on a slow disk, takes a fifth of its thread's time at most.
 _LIVE_REST = 4
+#: But for the time a write waited for the disk, which keeps no other thread
+#: from running, no more than this: a write of a second is not followed by
+#: four in which the file names firings that have ended.
+_LIVE_DISK_REST_S = 1.0
 
 
 def _running_now(plan: Any) -> list[_ViewerOverlayActive]:
@@ -566,13 +570,15 @@ class _ViewerOverlayWriter:
         """The last write, of the run's state as it has ended: *running* is
         False for a run that failed or was stopped, and nothing runs then.
         *wait*: return once it is written. Not at a stop at once, whose
-        waits have one deadline: `cleanup` gives the write up."""
+        waits have one deadline: `cleanup` gives the write up, and where the
+        thread has ended none is made, which would hold the stop's record."""
         self._last = running
         self._wake()
-        if self._thread is None or not self._thread.is_alive():
-            self._write(running)
+        if self._thread is not None and self._thread.is_alive():
+            if wait:
+                self._thread.join()
         elif wait:
-            self._thread.join()
+            self._write(running)
 
     def cleanup(self) -> None:
         """Delete the live overlay file, and write it no more. Waits for
@@ -592,11 +598,15 @@ class _ViewerOverlayWriter:
         while True:
             self._waker.acquire(timeout=rest)
             last = self._last  # before the look: what it sees is the end then
-            began = time.monotonic()
+            began, worked = time.monotonic(), time.thread_time()
             self._write(running=last is not False)
             if last is not None or self._ended:
                 return
-            rest = max(LIVE_EVERY_S, _LIVE_REST * (time.monotonic() - began))
+            rest = max(
+                LIVE_EVERY_S,
+                _LIVE_REST * (time.thread_time() - worked),
+                min(_LIVE_REST * (time.monotonic() - began), _LIVE_DISK_REST_S),
+            )
 
     def _write(self, running: bool) -> None:
         """Write the run's state now, unless the file says it already."""

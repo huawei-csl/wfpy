@@ -347,6 +347,29 @@ def test_a_slow_disk_is_written_to_a_fifth_of_the_time(
     assert min(b - a for a, b in zip(times, times[1:])) >= 5 * took
 
 
+def test_a_write_the_disk_holds_is_followed_by_a_second_at_most(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    writes: list[tuple[float, str, dict[str, Any]]],
+) -> None:
+    """What waits for the disk keeps no other thread from running: the next
+    write says what runs now soon after it, not four times as long later."""
+    write, took = Path.write_text, 1.0
+
+    def slow(self: Path, *args: Any, **kwargs: Any) -> int:
+        time.sleep(took)
+        return write(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "write_text", slow)
+    plan, writer = _writer(tmp_path)
+    writer.start()
+    _until(lambda: writes, "a write")
+    plan.edge_last_token_by_queue_id["q"] = 1
+    _until(lambda: len(writes) == 2, "the next write")
+    writer.cleanup()
+    assert writes[1][0] - writes[0][0] < 4 * took
+
+
 def test_a_token_that_cannot_be_said_ends_no_run_and_no_later_write(tmp_path: Path) -> None:
     class Unsaid:
         def __repr__(self) -> str:
@@ -386,6 +409,8 @@ def test_a_run_that_fails_after_its_last_firing_says_so(tmp_path: Path) -> None:
     _, writer = _writer(tmp_path)
     writer.start()
     writer.finish(running=True)
+    assert json.loads((tmp_path / LIVE).read_text())["running"] is True
+    writer.finish(running=False, wait=False)  # a stop at once writes its record first
     assert json.loads((tmp_path / LIVE).read_text())["running"] is True
     writer.finish(running=False)
     assert json.loads((tmp_path / LIVE).read_text())["running"] is False
