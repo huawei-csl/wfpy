@@ -9,6 +9,9 @@ that a connection is drawn, held to the rules of a run and edited the same
 under each. Where the file does not show it, it is no `connect()` of theirs:
 nothing is drawn for the call, and the graph says so (`_unread_blocks`).
 
+It says the same of `if_` and `loop` (`gone`), which wfpy has no more: a run
+refuses a call of either, and a drawing says so at its line.
+
 `calls_in` gives the calls of one statement in the order a run makes them, so
 that a `connect()` is read wherever a line has it (`c = connect(...)`, `return
 connect(...)`, two in a tuple). A comprehension over items the text shows
@@ -34,6 +37,8 @@ from wfpy._project_index import ProjectIndex
 #: Its name, and where wfpy keeps it.
 _CONNECT = "wfpy.connect"
 _KEPT_AT = frozenset({_CONNECT, "wfpy.graph.connect"})
+#: What wfpy has no more, by each place a file may have it from: its word.
+_GONE = {f"{kept}.{name}": name for kept in ("wfpy", "wfpy.graph") for name in ("if_", "loop")}
 #: The most items of a comprehension read one by one.
 _MOST_ITEMS = 100
 _FUNCTIONS = (ast.FunctionDef, ast.AsyncFunctionDef)
@@ -50,14 +55,15 @@ _SCOPES = (
 
 
 class ConnectNames:
-    """Which names of one file are wfpy's `connect`, in the text its index has
-    of it now: a reader of another text makes another (`Reader`)."""
+    """Which names of one file are wfpy's `connect`, and which its `if_` and
+    its `loop`, in the text its index has of it now: a reader of another text
+    makes another (`Reader`)."""
 
     def __init__(self, file: Path, index: ProjectIndex) -> None:
         self.file = file
         self.index = index
         self._functions: list[ast.FunctionDef | ast.AsyncFunctionDef] | None = None
-        self._said: dict[tuple[str, int], bool] = {}
+        self._said: dict[tuple[str, int], str | None] = {}
         self._top: dict[tuple[str, int, int | None], str | None] = {}
 
     def is_connect(self, callee: str, line: int) -> bool:
@@ -66,12 +72,19 @@ class ConnectNames:
         it, in the function at that line or else at the file's top level, is
         wfpy's. A name nothing binds is taken for wfpy's, if it is `connect`:
         a file being written lacks its import."""
+        return self._stands_for(callee, line) == _CONNECT
+
+    def gone(self, callee: str, line: int) -> str | None:
+        """`if_` or `loop` where `callee`, called at `line`, is wfpy's of that
+        word, as `is_connect` says it of `connect`; None for any other."""
+        return _GONE.get(self._stands_for(callee, line) or "")
+
+    def _stands_for(self, callee: str, line: int) -> str | None:
         scopes = self._scopes(line)
         key = (callee, id(scopes[0]) if scopes else 0)
         if key not in self._said:
             called = _expression(callee)
-            origin = self._origin(called, scopes, None, 0) if called is not None else None
-            self._said[key] = origin == _CONNECT
+            self._said[key] = self._origin(called, scopes, None, 0) if called is not None else None
         return self._said[key]
 
     def is_surely_connect(self, callee: str, line: int) -> bool:
@@ -79,8 +92,25 @@ class ConnectNames:
         is said to be a run's refusal: nothing puts another in the place of
         wfpy's, no star import may bind the name, and one that the function
         binds is bound above the line."""
+        return self.is_connect(callee, line) and self._surely(callee, line, "connect")
+
+    def is_surely_gone(self, callee: str, line: int) -> bool:
+        """The same of wfpy's `if_` and `loop`, where the file binds the name:
+        a run that finds none has another word for it."""
+        word, tree = self.gone(callee, line), self.index.tree(self.file)
+        if word is None or tree is None:
+            return False
+        head = callee.partition(".")[0]
+        bound = (
+            any(_facts_of(function).own[head] for function in self._scopes(line))
+            or module_bindings(tree, head)
+            or any(star.module == "wfpy" for star in _star_imports(tree))
+        )
+        return bool(bound) and self._surely(callee, line, word)
+
+    def _surely(self, callee: str, line: int, word: str) -> bool:
         tree = self.index.tree(self.file)
-        if tree is None or not self.is_connect(callee, line) or self.may_be_another(tree):
+        if tree is None or self.may_be_another(tree, word):
             return False
         head = callee.partition(".")[0]
         for function in self._scopes(line):
@@ -126,7 +156,9 @@ class ConnectNames:
     def _attribute(self, of: str, name: str, at: int | None, depth: int) -> str | None:
         whole = f"{of}.{name}"
         if whole in _KEPT_AT:
-            return None if self._replaced_above(at) else _CONNECT
+            return None if self._replaced_above(at, "connect") else _CONNECT
+        if whole in _GONE and self._replaced_above(at, _GONE[whole]):
+            return None
         if of.partition(".")[0] == "wfpy":
             return whole
         source = self.index.module_file(of, near=self.file)
@@ -244,27 +276,27 @@ class ConnectNames:
 
     # ── Another in the place of wfpy's ────────────────────────────────
 
-    def _replaced_above(self, at: int | None) -> bool:
-        """Whether the file's top level puts another `connect` in the place
-        of wfpy's above line `at` of it."""
+    def _replaced_above(self, at: int | None, word: str) -> bool:
+        """Whether the file's top level puts another `word` in the place of
+        wfpy's above line `at` of it."""
         tree = self.index.tree(self.file)
         if tree is None:
             return False
         modules = _names_of_wfpy(tree)
         return any(
-            _replaces(part, modules)
+            _replaces(part, modules, word)
             for part in own_parts(tree)
             if at is None or getattr(part, "lineno", at) < at
         )
 
     @staticmethod
-    def may_be_another(tree: ast.Module) -> bool:
+    def may_be_another(tree: ast.Module, word: str = "connect") -> bool:
         """Whether any part of the file does, a function that may never be
         called too, or a star import may give its names others."""
         if any(star.module != "wfpy" or star.level for star in _star_imports(tree)):
             return True
         modules = _names_of_wfpy(tree)
-        return any(_replaces(part, modules) for part in ast.walk(tree))
+        return any(_replaces(part, modules, word) for part in ast.walk(tree))
 
 
 def _expression(text: str) -> ast.expr | None:
@@ -323,21 +355,21 @@ def _names_of_wfpy(tree: ast.Module) -> set[str]:
     }
 
 
-def _replaces(part: ast.AST, modules: set[str]) -> bool:
-    """Whether `part` puts another `connect` in the place of wfpy's:
-    `wfpy.connect = ...`, `setattr(wfpy, "connect", ...)`,
-    `patch("wfpy.connect")`."""
+def _replaces(part: ast.AST, modules: set[str], word: str) -> bool:
+    """Whether `part` puts another `word` in the place of wfpy's, as
+    `wfpy.connect = ...`, `setattr(wfpy, "connect", ...)` and
+    `patch("wfpy.connect")` do with `connect`."""
 
     def is_wfpy(value: ast.AST) -> bool:
         return isinstance(value, ast.Name) and value.id in modules
 
     if isinstance(part, ast.Attribute):
         written = not isinstance(part.ctx, ast.Load)
-        return written and part.attr == "connect" and is_wfpy(part.value)
+        return written and part.attr == word and is_wfpy(part.value)
     if not isinstance(part, ast.Call):
         return False
     texts = {given.value for given in part.args if isinstance(given, ast.Constant)}
-    return "wfpy.connect" in texts or ("connect" in texts and any(map(is_wfpy, part.args)))
+    return f"wfpy.{word}" in texts or (word in texts and any(map(is_wfpy, part.args)))
 
 
 class _Bound:
@@ -419,6 +451,43 @@ def own_parts(function: ast.AST) -> Iterator[ast.AST]:
         yield part
         if not isinstance(part, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
             todo.extend(ast.iter_child_nodes(part))
+
+
+def calls_made(function: ast.AST) -> Iterator[ast.Call]:
+    """The calls that every run of ``function`` makes which comes to their
+    lines: not one in a block, which may not run, or after an `and`, in a
+    comprehension, in a function in it, nor one in a `with` or a `try`, which
+    may take its error."""
+    todo = [stmt for stmt in getattr(function, "body", []) if isinstance(stmt, ast.stmt)][::-1]
+    parts: list[ast.AST] = [*todo]
+    while parts:
+        part = parts.pop()
+        if isinstance(part, ast.Call):
+            yield part
+        parts.extend(_always_run(part)[::-1])
+
+
+def _always_run(part: ast.AST) -> list[ast.AST]:
+    """The parts of `part` that every run of it runs."""
+    if isinstance(part, (ast.If, ast.While, ast.IfExp, ast.Assert)):
+        return [part.test]
+    if isinstance(part, (ast.For, ast.AsyncFor, ast.comprehension)):
+        return [part.iter]
+    if isinstance(part, (ast.With, ast.AsyncWith)):
+        return [part.items[0].context_expr]
+    if isinstance(part, ast.Match):
+        return [part.subject]
+    if isinstance(part, ast.BoolOp):
+        return [part.values[0]]
+    if isinstance(part, ast.Compare):
+        return [part.left, part.comparators[0]]
+    if isinstance(part, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+        return [part.generators[0]]
+    if isinstance(part, (*_FUNCTIONS, ast.ClassDef)):
+        return [*part.decorator_list]
+    if isinstance(part, (ast.Lambda, ast.Try)) or type(part).__name__ == "TryStar":
+        return []
+    return list(ast.iter_child_nodes(part))
 
 
 # ── The calls of one statement ────────────────────────────────────────

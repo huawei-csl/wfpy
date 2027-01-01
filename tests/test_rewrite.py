@@ -209,31 +209,6 @@ inner_workflow = make_workflow()
         load_module(str(workflow_file))
 
 
-def test_create_node_in_nested_if_scope(tmp_path: Path) -> None:
-    source = """
-from wfpy import workflow, connect
-
-
-class B:
-    pass
-
-
-@workflow
-def demo():
-    if flag:
-        ctrl = wfpy.if_(flag)
-        with ctrl.then:
-            a = A()
-            connect(a.out, b.inp)
-"""
-    engine = _engine_from_source(tmp_path, source)
-    engine.create_node(workflow="demo", type="B", name="b", scope_control="ctrl", scope_branch="then")
-    engine.save()
-    updated = Path(engine.file_path).read_text(encoding="utf-8")
-    assert "b = B()" in updated
-    assert updated.index("a = A()") < updated.index("b = B()")
-
-
 def test_connect_inserts_after_assigns(tmp_path: Path) -> None:
     source = """
 from wfpy import workflow, connect
@@ -252,7 +227,7 @@ def demo():
     assert updated.index("b = B()") < updated.index("connect(a.out, b.inp)")
 
 
-def test_create_loop_removes_placeholder_pass(tmp_path: Path) -> None:
+def test_create_node_removes_placeholder_pass(tmp_path: Path) -> None:
     source = """
 from wfpy import workflow
 
@@ -262,12 +237,10 @@ A = object
 
 @workflow
 def demo():
-    ctrl = wfpy.loop(items)
-    with ctrl:
-        pass
+    pass
 """
     engine = _engine_from_source(tmp_path, source)
-    engine.create_node(workflow="demo", type="A", name="a", scope_control="ctrl", scope_branch="body")
+    engine.create_node(workflow="demo", type="A", name="a")
     engine.save()
     updated = Path(engine.file_path).read_text(encoding="utf-8")
     assert "pass" not in updated

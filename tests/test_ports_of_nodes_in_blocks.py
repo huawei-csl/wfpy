@@ -382,23 +382,6 @@ def test_an_input_of_a_node_made_in_a_block_is_written_by_its_attribute(
     assert _edges(file) == 1
 
 
-@pytest.mark.parametrize("made", ["if", "not-read"])
-def test_a_construct_with_a_value_takes_no_port_of_such_a_node(file: Path, made: str) -> None:
-    """The port is written by its attribute, or warned of, and the construct
-    reads one source: what is refused is the pair the line would say."""
-    text = HEAD.replace("import copy\n", "import copy\n\nimport wfpy\n")
-    text += (
-        READ["if"] if made == "if" else NOT_READ["helper-of-two"][0]
-    ) + "    c = wfpy.if_(True)\n"
-    file.write_text(text, encoding="utf-8")
-    for op in ("checkConnection", "connect"):
-        reply = _ask(file, op, from_expr="x.X", to_expr="c.cond")
-        assert (reply.status, (reply.diagnostic or {}).get("code")) == ("error", "two_sources")
-        assert ("x.A" if made == "if" else "x.X") in reply.message
-        assert "warnings" not in (reply.diagnostic or {})
-    assert file.read_text(encoding="utf-8") == text
-
-
 def test_a_word_that_is_no_port_of_the_class_is_refused_as_for_any_node(file: Path) -> None:
     file.write_text(HEAD + READ["if"], encoding="utf-8")
     ends = {**PORTS["port"], "from_port": {"type": "actor", "actor": "x", "port": "Nope"}}
@@ -704,18 +687,6 @@ def test_a_word_one_class_lacks_and_another_may_have_is_not_refused(
     assert reply.status == "ok", reply.message
     (said,) = _said(reply)
     assert said.startswith("Connected, but wfpy cannot read ") and "says 'x.More'" in said
-
-
-def test_a_condition_changed_to_a_port_is_written_as_a_new_one(file: Path) -> None:
-    text = HEAD.replace("import copy\n", "import copy\n\nimport wfpy\n")
-    for made, port, said in ((READ["if"], "x.A", 0), (NOT_READ["helper-of-two"][0], "x.X", 1)):
-        file.write_text(text + made + "    c = wfpy.if_(True)\n", encoding="utf-8")
-        args = {"entity": "c", "parameterName": "condition", "newValue": "x.X"}
-        reply = _ask(file, "updateNodeParameter", **args)
-        assert reply.status == "ok", reply.message
-        assert file.read_text(encoding="utf-8").endswith(f"    c = wfpy.if_({port})\n")
-        assert len(_said(reply)) == said
-        assert all(text.startswith("Changed, but wfpy cannot read ") for text in _said(reply))
 
 
 #: The head of a file that imports none of the names an edit adds, and the

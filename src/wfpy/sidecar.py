@@ -24,6 +24,7 @@ from wfpy._python_environment import python_environment
 from wfpy._source_bytes import SourceError, lenient_text, non_utf8_writes
 from wfpy._source_bytes import source_text as read_source_text
 from wfpy._source_repair import SourceFault
+from wfpy._unread_blocks import CONSTRUCT_GONE
 from wfpy._workflow_instance import discover_workflow_instances
 from wfpy.package_exports import apply_package_export, find_package_export
 from wfpy._connection_rules import side_refusal
@@ -153,28 +154,32 @@ _MUTATION_OPS = {
     "renameNode": "rename_node",
     "renamePort": "rename_port",
     "updatePortType": "update_port_type",
-    "createIf": "create_if",
-    "createLoop": "create_loop",
-    "wrapInIf": "wrap_in_if",
-    "wrapInLoop": "wrap_in_loop",
-    "unwrapControl": "unwrap_control",
     "moveNode": "move_node",
 }
 
-#: The ops that would write an `if_()` or a `loop()`, or take one away. They
-#: stay in `_MUTATION_OPS`, so that an editor that still sends one is told
-#: what to write, and not that its op is unknown.
+#: The ops that wrote an `if_()` or a `loop()`, or took one away. They stay in
+#: `SUPPORTED_OPS`, so that an editor that still sends one is told what to
+#: write, and not that its op is unknown.
 _CONSTRUCT_OPS = frozenset({"createIf", "createLoop", "wrapInIf", "wrapInLoop", "unwrapControl"})
 
-CONSTRUCT_GONE = "construct_gone"
+#: The arguments that named a block of an `if_` or a `loop`, the construct
+#: first: an editor may still send them empty, for the workflow's own body.
+_BLOCK_ARGS = {
+    "createNode": ("scope_control", "scope_branch"),
+    "connect": ("scope_control", "scope_branch"),
+    "checkConnection": ("scope_control", "scope_branch"),
+    "moveNode": ("target_control", "target_scope"),
+}
 
 
 def _refuse_construct(op: str, args: dict[str, Any]) -> None:
     """A branch of a workflow is Python's own `if` and a loop its own `for`,
-    which a person writes: refused are the ops of `_CONSTRUCT_OPS`, and a
-    `moveNode` into a block of an `if_` or a `loop` that an old file has. One
-    to the workflow's own body, with no control named, is a move as any."""
-    if op in _CONSTRUCT_OPS or (op == "moveNode" and args.get("target_control")):
+    which a person writes: refused are the ops of `_CONSTRUCT_OPS`, and an
+    edit in a block of an `if_` or a `loop` that an old file has. One in the
+    workflow's own body, with no construct named, is an edit as any, and its
+    `_BLOCK_ARGS` are taken out of ``args``."""
+    named = [args.pop(key, None) for key in _BLOCK_ARGS.get(op, ())]
+    if op in _CONSTRUCT_OPS or any(named[:1]):
         raise RewriteError(
             message=(
                 "wfpy has no if_() or loop() any more. Write Python's own "
@@ -193,17 +198,19 @@ SUPPORTED_OPS = sorted(
     {"getCapabilities", "checkConnection"}
     | {_BARE_TO_CANONICAL.get(name, name) for name in _QUERY_OPS}
     | {_BARE_TO_CANONICAL.get(name, name) for name in _MUTATION_OPS}
+    | _CONSTRUCT_OPS
 )
 
-# Declared feature flags (see contract v2). wfpy is the source-truth reference for edits and
-# owns control-flow ops. Stable graph ids + a checkConnection preflight are available; per
-# element source locations remain a follow-up.
+# Declared feature flags (see contract v2). wfpy is the source-truth reference for edits. It
+# has no control-flow ops: a branch is Python's own `if`, a loop its own `for`. Stable graph
+# ids + a checkConnection preflight are available; per element source locations remain a
+# follow-up.
 FEATURES: dict[str, Any] = {
     "sourceTruthEdits": True,
     "stableIds": True,
     "sourceLocations": True,
     "checkConnection": True,
-    "controlFlow": True,
+    "controlFlow": False,
     "layout": False,
     "expectedRevision": True,
     # A write that leaves bytes that are not UTF-8 in a file (a latin-1
@@ -327,8 +334,6 @@ _CONNECT_ARGS = (
     "to_expr",
     "from_port",
     "to_port",
-    "scope_control",
-    "scope_branch",
 )
 
 
@@ -671,7 +676,7 @@ def _handle_request(payload: dict[str, Any]) -> SidecarResponse:
         # connection answers what the connection would.
         expected = (
             args.pop("expectedRevision", None)
-            if op in _MUTATION_OPS or op == "checkConnection"
+            if op in _MUTATION_OPS or op in _CONSTRUCT_OPS or op == "checkConnection"
             else None
         )
         if expected is not None and _normalize_revision(revision) != _normalize_revision(str(expected)):
@@ -687,6 +692,7 @@ def _handle_request(payload: dict[str, Any]) -> SidecarResponse:
                 },
             )
 
+        _refuse_construct(op, args)
         if op == "checkConnection":
             with non_utf8_writes(non_utf8):
                 return _check_connection(engine, args)
@@ -710,7 +716,6 @@ def _handle_request(payload: dict[str, Any]) -> SidecarResponse:
                 message=f"Unknown op: {op}",
                 diagnostic={"code": "unknown_operation"},
             )
-        _refuse_construct(op, args)
 
         # Accept canonical / shorthand connection args (sourceId/targetId/source/target).
         if op == "deleteEdge":

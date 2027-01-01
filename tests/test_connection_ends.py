@@ -20,7 +20,7 @@ from wfpy.graph import export_graph_json
 from wfpy.runner import _build_workflow_graph
 from wfpy.sidecar import _handle_request
 
-HEAD = """from wfpy import Port, connect, if_, loop, task, workflow
+HEAD = """from wfpy import Port, connect, task, workflow
 
 
 @task
@@ -45,13 +45,11 @@ def pair():
     return Make(), Make()
 
 
-@workflow(inputs={"Items": list, "Go": bool}, outputs={"Text": str})
+@workflow(inputs={"Given": str}, outputs={"Text": str})
 def flow() -> None:
     a = Make()
     b = Take()
     size = len("abc")
-    each = loop()
-    cond = if_()
 """
 
 
@@ -59,15 +57,10 @@ def _actor(name: str, port: str) -> dict[str, str]:
     return {"type": "actor", "actor": name, "port": port}
 
 
-def _control(name: str, port: str) -> dict[str, str]:
-    return {"type": "control", "control": name, "port": port}
-
-
 #: Each form of an end, as the arguments of a request, for `from` and `to`.
 FORMS: dict[str, Any] = {
     "expression": lambda side, name, port: {f"{side}_expr": f"{name}.{port}"},
     "actor": lambda side, name, port: {f"{side}_port": _actor(name, port)},
-    "control": lambda side, name, port: {f"{side}_port": _control(name, port)},
     "text-port": lambda side, name, port: {f"{side}_port": f"{name}.{port}"},
     "id": lambda side, name, port: {
         {"from": "sourceId", "to": "targetId"}[side]: f"n:{name}:p:{port}"
@@ -126,19 +119,13 @@ def test_a_connection_of_two_nodes_is_written_in_every_form(file: Path, form: st
     assert file.read_text(encoding="utf-8") == HEAD + "    connect(a.Out, b.In)\n"
 
 
-def test_a_workflow_s_own_port_and_a_control_are_ends_too(file: Path) -> None:
-    items = {"type": "workflow", "name": "Items"}
-    assert _ask(file, "connect", from_port=items, to_port=_control("each", "iter")).status == "ok"
-    reply = _ask(
-        file, "connect", from_port=_control("each", "item"), to_port=_control("cond", "cond")
-    )
-    assert reply.status == "ok"
+def test_a_workflow_s_own_port_is_an_end_too(file: Path) -> None:
+    given = {"type": "workflow", "name": "Given"}
+    assert _ask(file, "connect", from_port=given, to_port=_actor("b", "In")).status == "ok"
     text = {"type": "workflow", "name": "Text"}
     assert _ask(file, "connect", from_port=_actor("a", "Out"), to_port=text).status == "ok"
     assert file.read_text(encoding="utf-8") == HEAD + (
-        '    connect("Items", each.iter)\n'
-        "    connect(each.item, cond.cond)\n"
-        '    connect(a.Out, "Text")\n'
+        '    connect("Given", b.In)\n    connect(a.Out, "Text")\n'
     )
 
 
@@ -150,8 +137,7 @@ def test_a_workflow_s_own_port_and_a_control_are_ends_too(file: Path) -> None:
 def test_a_node_only_the_runtime_sees_is_connected_as_before(file: Path, body: str) -> None:
     """The IDE draws the runtime's graph, which has nodes the static reading
     does not: an edge drawn from one is right, and is not refused."""
-    head = HEAD.partition("    each = loop()\n")[0]  # a run has no `loop`, nor `if_`
-    file.write_text(head + body, encoding="utf-8")
+    file.write_text(HEAD + body, encoding="utf-8")
     ends = {"from_port": _actor("x", "Out"), "to_port": _actor("b", "In")}
     assert _ask(file, "connect", **ends).status == "ok"
     assert file.read_text(encoding="utf-8").endswith(body + "    connect(x.Out, b.In)\n")
@@ -180,10 +166,6 @@ def test_a_check_with_an_end_left_out_is_no_connection_that_is_fine(
         ("renameNode", {"old": "nobody", "new": "c"}),
         ("updateNodeParameter", {"entity": "nobody", "parameterName": "k", "newValue": "1"}),
         ("moveNode", {"name": "nobody", "target_control": "", "target_scope": "root"}),
-        (
-            "createNode",
-            {"type": "Make", "name": "c", "scope_control": "nobody", "scope_branch": "then"},
-        ),
     ],
 )
 def test_no_other_op_writes_for_a_node_that_is_not_there(

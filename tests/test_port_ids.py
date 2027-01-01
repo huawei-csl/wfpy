@@ -742,7 +742,6 @@ FREE = PAIR.replace("    connect(a.Said, b.Hint)\n", "")
         {"from_port": OUT, "to_port": TEXT},
         {"from_port": TEXT, "to_port": {"type": "actor", "actor": "b", "port": "Hint"}},
         {"from_port": OUT, "to_port": {"type": "elsewhere"}},
-        {"from_port": TEXT, "to_expr": "b.Hint", "scope_control": "nothing"},
     ],
 )
 def test_a_connection_is_checked_as_it_is_written(tmp_path: Path, ends: dict[str, Any]) -> None:

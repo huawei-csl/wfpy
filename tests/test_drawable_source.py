@@ -31,8 +31,8 @@ EXAMPLE_FILES = sorted(EXAMPLES_DIR.glob("[0-9][0-9]_*.py")) + sorted(
     (EXAMPLES_DIR / "advanced").glob("*.py")
 )
 
-PIPELINE = '''from wfpy import Port, action, connect, loop, task, workflow
-
+PIPELINE = '''from wfpy import Port, action, connect, task, workflow
+from contextlib import nullcontext
 
 @task
 class Scale:
@@ -64,9 +64,9 @@ class Add:
 def scaled_sum():
     scale_a = Scale(scale=2)
     scale_b, add = Scale(scale=3), Add()
-    stream = loop([1, 2, 3])
+    stream = nullcontext()
     with stream:
-        connect(stream.item, scale_b.In)
+        connect("A", scale_b.In)
     connect("A", scale_a.In)
     connect(scale_a.Out, add.A)
     connect(scale_b.Out, add.B)
@@ -200,15 +200,14 @@ def test_a_connection_whose_end_cannot_be_read_is_left_out(tmp_path: Path) -> No
     assert [error["location"]["line"] for error in graph["errors"]] == [38]
 
 
-def test_the_scope_of_a_with_header_that_lost_its_colon_is_kept(tmp_path: Path) -> None:
+def test_the_block_of_a_with_header_that_lost_its_colon_is_kept(tmp_path: Path) -> None:
     path = _broken(tmp_path, "    with stream:\n", "    with stream\n")
 
     graph = _export(path)
 
-    # The connection under it is still drawn inside the loop.
+    # The connection under it is still drawn.
     assert _shape(graph) == _shape(_good(tmp_path))
-    inside = next(e for e in graph["edges"] if e["to"]["portId"] == "n:scale_b:p:In")
-    assert inside["scope"] != "scope:root"
+    assert "n:scale_b:p:In" in [edge["to"]["portId"] for edge in graph["edges"]]
 
 
 def test_a_node_whose_line_is_indented_wrong_is_drawn_whole_and_flagged(tmp_path: Path) -> None:
@@ -510,7 +509,7 @@ def test_mark_faults_leaves_the_graph_of_another_file_alone(tmp_path: Path) -> N
     ("statement", "kept"),
     [
         ("scale_a = Scale(scale=2", "scale_a = Scale()"),
-        ("stream = wfpy.loop([1, 2", "stream = wfpy.loop()"),
+        ("stream = parts.Stream([1, 2", "stream = parts.Stream()"),
         ("a, b = A(), B(", "a, b = A(), B()"),
         ("a b = A(), B()", "a, b = A(), B()"),
         ("a, b = A() B()", "a, b = A(), B()"),
@@ -545,7 +544,7 @@ def test_what_is_kept_of_a_replaced_statement(statement: str, kept: str | None) 
     ("header", "kept"),
     [
         ("with stream", "with stream:"),
-        ("with branch.then  # the taken side", "with branch.then:"),
+        ("with wiring.lock  # the shared one", "with wiring.lock:"),
         ("with open(x) as f", None),
         ("with stream as s", None),
         ("with a, b", None),

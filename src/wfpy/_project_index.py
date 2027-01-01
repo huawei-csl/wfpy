@@ -29,7 +29,6 @@ import warnings
 from pathlib import Path
 from typing import TYPE_CHECKING, Iterable, Iterator, Mapping, Sequence, cast
 
-from wfpy._connection_rules import CONTROL_PORTS
 from wfpy._source_bytes import SourceError
 from wfpy._source_bytes import source_text as read_source_text
 from wfpy._source_repair import SourceFault, repair_source
@@ -1183,10 +1182,6 @@ def type_parameters(file_path: str, type_name: str) -> dict[str, object]:
 
 # ── Ports, as the source declares them ─────────────────────────────────
 
-#: wfpy's control constructs, by the name a file calls: the kind the runtime
-#: graph names one by. Their ports are `_connection_rules.CONTROL_PORTS`.
-_CONTROL_KINDS = {"if_": "if", "loop": "loop"}
-
 
 def declared_ports(
     index: ProjectIndex, file: str | Path, ref: str
@@ -1195,28 +1190,23 @@ def declared_ports(
     source and in the order written: a task class's ``class Ports:`` (a
     base's when it has none of its own), the ``inputs`` and ``outputs`` of a
     workflow, or of the workflow a factory builds when ``ref`` is the call of
-    one (``make(3)`` of ``flow = make(3)()``), a control construct's own.
+    one (``make(3)`` of ``flow = make(3)()``).
 
     Each port is its attribute (``attr``, what ``connect(node.<attr>, ...)``
     writes), its ``name``, a ``direction`` of ``in`` or ``out`` (one the
     source leaves open is settled by name, as the runtime settles it), its
     ``type`` as written, a ``role``, the ``file`` and ``line`` it is
     declared at, and the ``ext`` it writes (``extText`` when written by a
-    name). A control construct's say which one it is (``control``:
-    ``if`` or ``loop``) and no place: wfpy declares them. A class's say the
-    other attributes that hold the port (``aliases``: ``Input = In``),
-    whether its ``name=`` is written in a way this does not follow
-    (``nameUnread``), and, on the later of two ports of one side and one
-    name, what the runtime refuses the class with (``sharesName``).
+    name). A class's say the other attributes that hold the port
+    (``aliases``: ``Input = In``), whether its ``name=`` is written in a way
+    this does not follow (``nameUnread``), and, on the later of two ports of
+    one side and one name, what the runtime refuses the class with
+    (``sharesName``).
 
     ``None`` when ``ref`` is not followed to a definition the project holds:
     a class of an installed package, a call that builds no node. That is not
     "no ports": the caller knows only what the connections name."""
     bound, called = _ref_binding(index, file, ref)
-    if isinstance(bound, External):
-        if called or bound.module.split(".")[0] != "wfpy":
-            return None
-        return _control_ports(bound.name)
     if not isinstance(bound, Definition):
         return None
     node = index.definition_node(bound)
@@ -1274,9 +1264,9 @@ def ports_told(
     index: ProjectIndex, file: str | Path, ref: str
 ) -> tuple[str, list[PortOf]] | None:
     """Every port of what ``ref`` names in module ``file``, as a rule of a
-    connection asks of them (`_connection_rules`), and what it is: ``if`` or
-    ``loop``, ``workflow``, or the decorator of a class. None where the source
-    does not tell them all: what is not of the project, a class that is not
+    connection asks of them (`_connection_rules`), and what it is:
+    ``workflow``, or the decorator of a class. None where the source does not
+    tell them all: what is not of the project, a class that is not
     certain (`_action_keys.class_told`), a workflow whose ``inputs=`` or
     ``outputs=`` is no dict of names written out, one written as a class."""
     from wfpy._action_keys import class_told
@@ -1285,8 +1275,6 @@ def ports_told(
     ports = declared_ports(index, file, ref)
     if ports is None:
         return None
-    if ports and "control" in ports[0]:
-        return str(ports[0]["control"]), []
     of = declared_as(index, file, ref)
     if of is None:
         return None
@@ -1435,33 +1423,6 @@ def workflow_ports(text: str, file: Path, fn: ast.FunctionDef) -> list[dict[str,
                             entry["ext"] = ext
                         ports.append(entry)
     return ports
-
-
-def _control_ports(name: str) -> list[dict[str, object]] | None:
-    if name not in _CONTROL_KINDS:
-        return None
-    control = _CONTROL_KINDS[name]
-    ports = CONTROL_PORTS[control]
-    return [
-        {
-            "attr": port,
-            "name": port,
-            "direction": direction,
-            "type": kind,
-            "role": "control",
-            "control": control,
-        }
-        for port, direction, kind in ports
-    ]
-
-
-def control_kind(index: ProjectIndex, file: str | Path, ref: str) -> str | None:
-    """`if` or `loop` where ``ref`` names wfpy's `if_` or `loop` in ``file``,
-    by whatever name it is imported (``from wfpy import if_ as branch``)."""
-    bound, called = _ref_binding(index, file, ref)
-    if called or not isinstance(bound, External) or bound.module.split(".")[0] != "wfpy":
-        return None
-    return _CONTROL_KINDS.get(bound.name)
 
 
 def _dotted_module(index: ProjectIndex, file: Path, dotted: str) -> Path | None:
