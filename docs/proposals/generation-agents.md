@@ -1285,7 +1285,10 @@ A load says where it is, beside `loading`, `waiting` and a download's events:
 of a folder has a `start` to run in it (the worker); and `building`, when the
 engine begins the load itself in that process. The first `loading` is the
 host's answer to the request. One that joins another request's load of the same
-model carries `joined`, true, and has no `building`.
+model carries `joined`, true, and has no `building`. While that load downloads, it
+is sent the events of that download too, each with `joined`: its `load_timeout_s`
+does not count the time, as it does not count that of a download of its own. wfpy
+says nothing of them, since the other agent's lines do.
 
 A `pull` that asks an engine's own look sends the files it named in `looked`
 events before its reply, each with a part of them, `restsOn`: names of 5,000 files
@@ -2589,7 +2592,7 @@ start (`END_DOWNLOAD_ENV`: where its libraries are, and the locale): the rest
 holds the person's secrets, the token of the download's server among them, and
 it asks no server.
 Where no process can be started, or that one has not ended the download within
-10 s (`END_FROM_OUTSIDE_S`), the download ends its programs and that process,
+30 s (`END_FROM_OUTSIDE_S`), the download ends its programs and that process,
 removes the same files itself and ends, and a file that another of its threads
 opens in between stays.
 Until it is ended, the lines it writes for its host have no reader, which its
@@ -2737,12 +2740,12 @@ a download reports counts a file that the hub has moved to its shared store
 
 **Three things allow a download:**
 
-- **The command `wfpy models pull <name or id> [--revision R]`.** It starts the
-  model's host, downloads the model, prints the files and their total size,
-  and exits; a model in the cache already is not downloaded again. This is how
-  a machine is prepared, and it is the first line of the message. The name is
-  resolved as an agent's `model=` is, from the workspace of the folder it runs
-  in (`--workspace` names another). A folder is not pulled: a run loads it
+- **The command `wfpy models pull <name or id> [--revision R] [--variant V]`.**
+  It starts the model's host, downloads the model, prints the files and their
+  total size, and exits; a model in the cache already is not downloaded again.
+  This is how a machine is prepared, and it is the first line of the message.
+  The name is resolved as an agent's `model=` is, from the workspace of the
+  folder it runs in (`--workspace` names another). A folder is not pulled: a run loads it
   where it is, and a copy into the cache would need a commit id that no hub
   gave it. A Ctrl-C stops the download and exits with status 130.
 - **The run option `allow_model_download=True`** (`wfpy run
@@ -3167,7 +3170,8 @@ class Sketch: ...
   `wfpy models pull` pulls a LoRA by its `[loras.*]` name (with no
   `[models.*]` table of that name) or with `--lora`, into the cache of the
   host `--host` names, or else of the one host the `[models.*]` tables run
-  on; `wfpy models list` shows the tables, and with `--check` whether each
+  on, and as the engine of its model does where that is not the hub's
+  (docs/model-downloads.md); `wfpy models list` shows the tables, and with `--check` whether each
   file is there: `in the cache` or `not in the cache` for a hub id (with
   the revisions the cache holds when it holds another), and `found` or
   `not found` for a folder or file read where it is, whose file is chosen
@@ -3297,8 +3301,8 @@ released with wfpy (docs/proposals/engines.md):
 
 | Install | Package | Version | Used for |
 | --- | --- | --- | --- |
-| `wfpy[diffusers]` | `wfpy-diffusers` | `>=1.4.1,<2` | the engine alone, for a host on another interpreter |
-| `wfpy[local]` | `wfpy-diffusers` | `>=1.4.1,<2` | the engine, for a host on wfpy's own interpreter |
+| `wfpy[diffusers]` | `wfpy-diffusers` | wfpy's own version, `==` | the engine alone, for a host on another interpreter |
+| `wfpy[local]` | `wfpy-diffusers` | wfpy's own version, `==` | the engine, for a host on wfpy's own interpreter |
 | `wfpy[local]` | `diffusers` | `>=0.43`, on Python 3.11 and newer | the models' pipelines |
 | `wfpy[local]` | `transformers` | `>=5.27`, on Python 3.11 and newer | the models' text encoders |
 | `wfpy[local]` | `accelerate` | `>=1.16`, on Python 3.11 and newer | loading the weights |
@@ -3310,7 +3314,8 @@ released with wfpy (docs/proposals/engines.md):
 | `wfpy[video]` | `imageio-ffmpeg` | `>=0.8.2`, on Python 3.11 and newer | the ffmpeg that `imageio` runs |
 
 - **The bounds are the versions the build is tested with.** A lower bound is
-  lowered only after a test run at that version.
+  lowered only after a test run at that version. The engine's is wfpy's own
+  version and no other, so `pip install -U "wfpy[local]"` upgrades both.
 - **Each library carries the marker `python_version >= '3.11'`.** This
   means `pip install "wfpy[local]"` succeeds on Python 3.10 and installs
   the engine alone; the host then says what is missing (above).

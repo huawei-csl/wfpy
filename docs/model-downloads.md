@@ -245,10 +245,19 @@ are what the engine says:
   download left an unfinished file that wfpy did not remove: <path>`.
 
 A LoRA of such an engine is pulled with the model it is for: `wfpy models pull
---lora ink --model oil`, the `pull` that `models needed` gives. Without `--model`
-it is the hub's. For a model of the hub's, `--model` says whose host's cache the
-LoRA goes in, in place of `--host`. `--discard` has the engine remove what
-stopped downloads left, and says so where it cannot.
+--lora ink --model oil`, the `pull` that `models needed` gives. A LoRA's table
+does not say which model it is for. Without `--model` it is the hub's where every
+model of the project that can take a LoRA is the hub's, and the LoRA of the one
+model that can take it where there is one. Of several, the command asks for
+`--model`, with their names. For a model of the hub's, `--model` says whose host's
+cache the LoRA goes in, in place of `--host`. `--discard` has the engine remove
+what stopped downloads left, and says so where it cannot.
+
+`wfpy models list --json` goes by the same rule. A LoRA's row has `engine`, the
+name of the engine that finds it, null where the models that can take it have
+several, and `forModel`, the model it is for, null for the hub's and where it may
+be for several. With `--check`, that engine says whether the LoRA is here. Where
+it may be for several, `state` is `unchecked`, and `reason` has their names.
 
 ## Where a token goes
 
@@ -306,7 +315,10 @@ Each has `"v": 1`, `"event"`, `"name"` (the name pulled) and `"kind"`
 
 - `{"event": "start", "host": ..., "cache": ..., "model": <hub id>, "revision": ...}`
   when a download begins. A model already whole in the cache has no `start`:
-  its first line is its `end`.
+  its first line is its `end`. Where files placed by hand are to be checked
+  first, it has `checkOnly`, true, and `bytesToCheck`: nothing is downloaded yet,
+  so the first words are "checking", not "downloading". The `progress` lines of
+  that check have `checkOnly` too, and those of a download after it do not.
 - `{"event": "progress", ...}` once a second, with the fields of the table
   above, and `seconds`. One more comes at its end where the figures changed
   since, so that the last one has the whole.
@@ -575,12 +587,12 @@ at 0 and at 1 alike. A Ctrl-C ends the command as it ends `list --check`.
     run's own check only), or `null`. A folder or a file read where it is is
     never downloaded;
   - `pull`: the command that fetches it, as argv, run as it is: `wfpy
-    models pull NAME`, then `--revision R` where the agents ask a revision
-    their table does not, then `--workspace DIR`; for a LoRA `wfpy models
-    pull --lora NAME`, then `--host H` for a host other than `default`, and
-    where the project's models run on more than one, or `--model M` where the
-    engine of the model `M` downloads its LoRAs itself, then
-    `--workspace DIR` (null for a folder or a file read where it is). `DIR`
+    models pull NAME`, then `--revision R` and `--variant V` where the agents
+    ask a revision or a variant their table does not, then `--workspace DIR`;
+    for a LoRA `wfpy models pull --lora NAME`, then `--host H` for a host other
+    than `default`, and where the project's models run on more than one, or
+    `--model M` where the engine of the model `M` downloads its LoRAs itself,
+    then `--workspace DIR` (null for a folder or a file read where it is). `DIR`
     is the project's root as wfpy finds it from the workflow's file (the
     folder that holds `.wfpy`, a `pyproject.toml` or a `.git`), where the
     project's `connectors.toml` is, not the workflow's own folder, and the
@@ -1227,11 +1239,13 @@ whole, escaped by JSON.
   (lower case, numbered where the workspace has a table of that name),
   `model`, `revision` pinned to the commit, `variant` (`--variant`, else
   `fp16` where the repository has it), `offload = "model"` where the
-  memory verdict says so, and `token_env` for a gated model inspected with
+  memory verdict says so, `host` where `--host` asked for one that is not
+  `default`, and `token_env` for a gated model inspected with
   `--token-env HF_TOKEN`; `pull` is the command that fetches it once
   written. Nothing is written by the command.
 - `tokenTable`: for a gated model inspected with `--token-env` and a variable
-  that is not the hub's own, which no project's file may name: the `lines`
+  that is not the hub's own, which no project's file may name, or with any
+  variable and a `--host` that is not `default`: the `lines`
   (`token_env`, and the `host` of `--host`, in a table of the same `name`) to
   append to the person's own connectors file, `file`, as they are, beside
   `table` in the workspace's.

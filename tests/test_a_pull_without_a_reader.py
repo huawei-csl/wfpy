@@ -34,6 +34,7 @@ import pytest
 
 import test_generation_diffusers as diffusers_tests
 from test_generation_diffusers import (
+    _HOST_GONE_S,
     _child_env,
     _children_within,
     _gone_within,
@@ -44,7 +45,6 @@ from test_generation_diffusers import (
     _publish,
     _wfpy_partials,
 )
-from wfpy import _model_host as host_program
 from wfpy import _model_host_client, _stdio_runtime, cli
 
 pytestmark = pytest.mark.skipif(os.name != "posix", reason="pipes, terminals and SIGINT")
@@ -354,7 +354,7 @@ class _Command:
         assert code == -signal.SIGINT, (code, self.err.text()[-3000:])
         handled = self.marks / "ctrl-c"
         assert not handled.exists() or "python" not in handled.read_text()
-        assert _gone_within(self.pids, host_program.PARENT_POLL_S + 10), self.pids
+        assert _gone_within(self.pids, _HOST_GONE_S), self.pids
 
     def end(self) -> None:
         for pid in (self.proc.pid, *self.pids[:1]):

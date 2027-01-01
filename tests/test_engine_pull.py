@@ -962,7 +962,9 @@ def test_a_pull_says_a_wrong_file_before_it_fetches_the_right_one(
     text = _wfpy(capsys, "models", "pull", "hum", "--json-lines")[1]
     lines = [json.loads(line) for line in text.splitlines()]
     assert [line["event"] for line in lines].count("start") == 1
-    checks = [line for line in lines if line.get("checkOnly")]
+    first, *checks = [line for line in lines if line.get("checkOnly")]
+    # An editor's own first words: it is no download yet.
+    assert (first["event"], first["bytesToCheck"]) == ("start", TOTAL)
     assert {line["bytesToCheck"] for line in checks} == {TOTAL}
     # What an editor's bar is drawn from: it grows by what was read and right.
     # The host looks at its own times, so the last line may be from before the

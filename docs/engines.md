@@ -286,7 +286,7 @@ other file: one that you write beside them stays in the person's folder.
 | `job.record(**facts)` | facts for the run's record, as `dtype`, or the `steps` of one output. In `load`, `weightsMb` says what a model that you keep off the card takes of the computer's memory |
 | `job.torch_device(torch)` | the device to use, and from then on wfpy measures PyTorch's memory |
 | `job.holds(weights_mb=, call_mb=)` | what the model takes, for an engine without PyTorch |
-| `job.room(mb, what, advice="")` | asks for room in the middle of a generation |
+| `job.room(mb, what, advice="")` | asks for room in the middle of a generation. A `fetch` has no device to ask for it on |
 | `job.scratch()` | a folder to work in, the same one at each ask of a call. wfpy removes it when the function has returned, or its process has ended |
 | `job.partials(folder, remove=, keep=)` | in `fetch` only: where its unfinished files are, where your `look` could not say it |
 | `job.progress(files=, files_done=, files_here=, bytes_total=, bytes_done=, bytes_here=)` | in `fetch` only: how far the download is. For a download that goes on from what it kept, see An engine that downloads its files |
@@ -348,8 +348,9 @@ function it leaves, `fetch` too.
 Where it did not come from your model, as when you write a file, catch it and
 raise `job.error("out-of-memory", "generating with", cause=error)`: the person
 reads the same, and the model stays. With a `cause`, your message is only what
-was being done, and wfpy makes the sentence, also for an error that is not
-PyTorch's, as Python's own `MemoryError`. `job.write_sound` does that by itself.
+was being done, and wfpy makes the sentence, also for Python's own
+`MemoryError`, which it says as the computer's memory and not as the card's.
+`job.write_sound` does that by itself.
 `sys.exit` in a library is a fault too.
 
 ## A stop

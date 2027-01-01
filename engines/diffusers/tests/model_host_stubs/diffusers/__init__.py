@@ -1752,6 +1752,8 @@ class LTX2Pipeline(LTXPipeline):
     LTX video whose output carries the sound it made with the frames
     (``audio``, which the engine does not keep)."""
 
+    _made = 0
+
     def __call__(  # type: ignore[override]
         self,
         prompt: Any = None,
@@ -1774,7 +1776,10 @@ class LTX2Pipeline(LTXPipeline):
         call = dict(locals())
         call.update(num_inference_steps=num_inference_steps, guidance_scale=guidance_scale)
         made = self._video(call, self._frames_made(num_frames or 121), width, height)
-        return _SoundingVideoOutput(made.frames, [[[0.0, 0.1]]])
+        # ``WFPY_STUB_SILENT``: the calls of this process that give no sound.
+        LTX2Pipeline._made += 1
+        silent = str(LTX2Pipeline._made) in stub.setting("SILENT").split(",")
+        return _SoundingVideoOutput(made.frames, None if silent else [[[0.0, 0.1]]])
 
 
 class LTX2DFRTemporalRefinePipeline(LTXPipeline):

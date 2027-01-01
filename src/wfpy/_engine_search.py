@@ -295,7 +295,9 @@ def _lines(
     paired = token_env in connectors.HUB_TOKENS and engine.data["token_origin"] == connectors.HUB
     paired = paired and users.hub(host) == connectors.HUB
     taken = set(connectors.load_models(workspace))
-    if token_env and not paired:
+    # Not one of wfpy's own pairs, or one sent by a host that is not the default.
+    theirs = bool(token_env) and (not paired or host != "default")
+    if theirs:
         taken |= {grant.name for grant in connectors.model_grants(workspace)}
     name = hub.table_name(model, taken)
     which = [f"model = {hub._toml(model)}", f"engine = {hub._toml(engine.name)}"]
@@ -303,6 +305,7 @@ def _lines(
     # An engine may take one of these as an agent's option alone.
     its = {key: value for key, value in table.items() if key not in engine.data["table"]}
     lines += [f"{key} = {hub._toml(value)}" for key, value in table.items() if key not in its]
+    lines += hub._on_host(host)
     if token_env and paired:
         lines.append(f"token_env = {hub._toml(token_env)}")
     said: dict[str, Any] = {
@@ -314,14 +317,14 @@ def _lines(
             **({"options": its} if its else {}),
         }
     }
-    if token_env and not paired:
+    if token_env and theirs:
         # What the engine reads of the project's table, or its next pull would
         # hold the token back.
         read = _secret_pairs.texts_read(engine, table).items()
         which += [f"{key} = {hub._toml(value)}" for key, value in read]
         said["tokenTable"] = own = hub._token_table(name, token_env, host, which)
         # Whose code the engine is, where the project holds it.
-        for turn in _secret_pairs._holder_turns(users, engine):
+        for turn in [] if paired else _secret_pairs._holder_turns(users, engine):
             for kind, its_name, line in turn.lines:
                 table_line = _secret_pairs.head(kind, its_name)
                 if its_name in connectors._read_kind(users.path, kind):

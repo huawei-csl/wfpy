@@ -148,6 +148,7 @@ def _table(
     token_env: str | None = None,
     dtype: str | None = None,
     parts: dict[str, str] | None = None,
+    host: str = "default",
 ) -> str:
     lines = [f"[models.{name}]", f'model = "{model}"']
     if revision:
@@ -163,22 +164,30 @@ def _table(
         lines.append(f'dtype = "{dtype}"')
     if offload:
         lines.append('offload = "model"')
+    lines += _on_host(host)
     if token_env:
         lines.append(f'token_env = "{token_env}"')
     return "\n".join(lines) + "\n"
+
+
+def _on_host(host: str) -> list[str]:
+    """The line of a model's table that says the host asked here (``--host``):
+    without it a run takes the default one."""
+    return [f"host = {json.dumps(host)}"] if host != "default" else []
 
 
 def _token_table(
     name: str, token_env: str, host: str, which: Sequence[str] = ()
 ) -> dict[str, Any]:
     """The lines for the person's own file that let wfpy send the hub the
-    token in ``token_env``, a variable that no project's file may name, and
-    the ``host`` asked here where it is not the default: another one may have
-    another address of the hub. ``which``: the lines that say the model and its
-    engine, which another engine's need (`_secret_pairs`)."""
+    token in ``token_env``, a variable that no project's file may name or one
+    for a ``host`` that is not the default: another one may have another
+    address of the hub, so the person's own file says it too. ``which``: the
+    lines that say the model and its engine, which another engine's need
+    (`_secret_pairs`)."""
     from wfpy import connectors
 
-    on = f"host = {json.dumps(host)}\n" if host != "default" else ""
+    on = "".join(f"{line}\n" for line in _on_host(host))
     its = "".join(f"{line}\n" for line in which)
     return {
         "name": name,
@@ -644,7 +653,9 @@ def inspect(
     # A variable that is not the hub's own: the person's own file names it, in
     # a table of the same name, which must not be there yet.
     own = token_env if token_env not in (None, *connectors.HUB_TOKENS) else None
-    if own:
+    # The same for one sent by a host that is not the default.
+    theirs = own or (token_env if host not in (None, "default") else None)
+    if theirs:
         taken_names |= {grant.name for grant in connectors.model_grants(workspace)}
     if not connectors.HUB_ID.fullmatch(model):
         raise HubQuestionRefused(f"{model!r} is not a hub repository (org/name)")
@@ -773,11 +784,12 @@ def inspect(
                 token_env if reply.get("gated") and not own else None,
                 default,
                 parts,
+                spec.name,
             ),
             "pull": ["wfpy", "models", "pull", name],
         }
-        if reply.get("gated") and own:
-            result["tokenTable"] = _token_table(name, own, spec.name)
+        if reply.get("gated") and theirs:
+            result["tokenTable"] = _token_table(name, theirs, spec.name)
     said: dict[str, Any] = _said_sizes(result)
     return said
 

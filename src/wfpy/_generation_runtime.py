@@ -1491,20 +1491,20 @@ def _lora_id(table: LoraTable) -> str:
     return table.model or table.name
 
 
-def describe_lora(table: LoraTable) -> str:
-    lora_id = _lora_id(table)
-    revision = f"@{table.revision[:7]}" if table.revision else ""
-    if lora_id == table.name and not revision:
-        return table.name
-    return f"{table.name} ({lora_id}{revision})"
+def describe_lora(table: LoraTable, asked: str | None = None) -> str:
+    """As `describe_model` a model."""
+    return _described(table.name, _lora_id(table), asked or table.revision)
 
 
-def describe_model(table: ModelTable) -> str:
-    model_id = _model_id(table)
-    revision = f"@{table.revision[:7]}" if table.revision else ""
-    if model_id == table.name and not revision:
-        return table.name
-    return f"{table.name} ({model_id}{revision})"
+def describe_model(table: ModelTable, asked: str | None = None) -> str:
+    """A model as a line names it, at the revision ``asked`` of it, the
+    command line's or an agent's own, or at its table's."""
+    return _described(table.name, _model_id(table), asked or table.revision)
+
+
+def _described(name: str, its_id: str, revision: str | None) -> str:
+    at = f"@{revision[:7]}" if revision else ""
+    return name if its_id == name and not at else f"{name} ({its_id}{at})"
 
 
 def start_summary(spec: Any, options: dict[str, Any]) -> str:
@@ -2115,6 +2115,7 @@ def invoke_generation(
     outputs: list[dict[str, Any]] = []
     table: ModelTable | None = None
     revision: Any = None
+    variant: Any = None
     progress: Progress | None = None
     loras: list[tuple[LoraTable, float]] = []
     to_get_it: list[str] = []
@@ -2273,6 +2274,8 @@ def invoke_generation(
         )
 
         def on_load_event(event: dict[str, Any]) -> None:
+            if event.get("joined") and event.get("event") != "loading":
+                return  # the download of another agent's load, which says it
             said.event(event)
             if event.get("event") == "waiting" and event.get("for") == "room":
                 say(f"[wfpy][agent] {instance} {_room_line(event, host.spec.name)}")
@@ -2430,8 +2433,9 @@ def invoke_generation(
         source = plan_options.get("source_path")
         fetch_to = resolved.host if ours else None
         error = _with_context(
-            exc, instance, table, revision, loras, host_name, source, fetch_to, name, to_get_it
-        )
+            exc, instance, table, revision, loras, host_name, source, fetch_to, name, to_get_it,
+            variant,
+        )  # fmt: skip
         return "", [], error, debug_meta
     except BaseException:
         # An interrupt raised in this thread (a program that fires an agent on
@@ -2666,6 +2670,7 @@ def _with_context(
     fetch_to: Any = None,
     name: str = "",
     to_get_it: list[str] | None = None,
+    variant: Any = None,
 ) -> Exception:
     """The same error, in the words a person reads and in the fields an
     editor reads: both of one `FailedGeneration`, which the error keeps as
@@ -2693,6 +2698,14 @@ def _with_context(
         failure = dataclasses.replace(
             failure, code=exc.code, engine_code=exc.engine_code, parts=exc.parts
         )
+        fields = failure.fields()
+        python = fields.get("python") or {}
+        of_a_file = fields.get("case") in ("engine-code", "wfpy-file")
+        its_own = python.get("path") and not of_a_file
+        if its_own and python["path"] not in f"{failure.said}{failure.interpreter}":
+            # What is missing is that Python's, and no command names it.
+            its = f" ({python['path']}, Python {python.get('version')})"
+            failure = dataclasses.replace(failure, interpreter=its)
         if exc.lora:
             ids = {lora.name: _lora_id(lora) for lora, _ in loras}
             lora = {"name": exc.lora, "id": ids.get(exc.lora, exc.lora)}
@@ -2704,7 +2717,7 @@ def _with_context(
             said, more = (
                 _lora_not_cached(exc, exc.lora, fetch_to, source, table)
                 if exc.lora
-                else _not_cached(exc, table, revision, fetch_to, source)
+                else _not_cached(exc, table, revision, variant, fetch_to, source)
             )
             failure = dataclasses.replace(failure, said=said, parts=more, says_which=False)
         error = ModelHostError(
@@ -2951,12 +2964,13 @@ class _DownloadLines:
             self.planned = None
             self.noted = False
             self.last = time.monotonic()
+            at = event.get("revision")
             if of_a_lora:
-                what = f"LoRA {describe_lora(lora or self.table)}"  # type: ignore[arg-type]
+                what = f"LoRA {describe_lora(lora or self.table, at)}"  # type: ignore[arg-type]
             elif self.prefix:
-                what = f"model {describe_model(self.table)}"  # type: ignore[arg-type]
+                what = f"model {describe_model(self.table, at)}"  # type: ignore[arg-type]
             else:
-                what = describe_model(self.table)  # type: ignore[arg-type]
+                what = describe_model(self.table, at)  # type: ignore[arg-type]
             lead = f"{self.prefix}: " if self.prefix else ""
             into = f"the Hugging Face cache of host '{self.host}' ({event.get('cache')})"
             if listed or its_own:
@@ -3265,7 +3279,7 @@ def _ways(pull: str, source: Any, allow: str) -> list[tuple[str, str]]:
 
 
 def _not_cached(
-    exc: Exception, table: ModelTable, revision: Any, host: Any, source: Any
+    exc: Exception, table: ModelTable, revision: Any, variant: Any, host: Any, source: Any
 ) -> tuple[InParts, dict[str, Any]]:
     """A model this run may not download, with the three ways to allow it,
     and beside them ``pull``, the first as ``models needed --json`` gives it,
@@ -3286,7 +3300,8 @@ def _not_cached(
         return _not_fetched(exc, f"model '{table.name}'", shut), store
     at = f" at {str(revision)[:7]}" if revision else ""
     # The name resolves as the agent's model= does: the table, or the hub id.
-    command = shlex.join(pull_argv("", model=table, revision=revision))
+    its = {"model": table, "revision": revision, "variant": variant}
+    command = shlex.join(pull_argv("", **its))
     table_name = table.name if _BARE_KEY.fullmatch(table.name) else json.dumps(table.name)
     where = "on this machine" if listed else f"in the Hugging Face cache of host '{host.name}'"
     allow = f"download = true in [models.{table_name}] of {_home_path(connectors.user_file())}"
@@ -3299,9 +3314,7 @@ def _not_cached(
         ("", "." if listed else ""),
         command=command,
     )  # fmt: skip
-    return said, {
-        **store, "pull": pull_argv(str(source or ""), model=table, revision=revision)
-    }  # fmt: skip
+    return said, {**store, "pull": pull_argv(str(source or ""), **its)}
 
 
 def _lora_not_cached(
@@ -3316,7 +3329,6 @@ def _lora_not_cached(
 
     of_the_hub = within.of_the_hub or within.engine == "fake"
     store = {"store": "hub" if of_the_hub else "engine"}
-    whose = {"host": host.name} if of_the_hub else {"model": within}
     table = connectors.load_loras(source).get(name)
     held = token_held_back(table, host, within=within) if table is not None else None
     if table is not None and held:
@@ -3328,7 +3340,8 @@ def _lora_not_cached(
         if table is not None
         else f"a [loras.{key}] table with download = true in {file}"
     )
-    pull = pull_argv(str(source or ""), lora=name, **whose)
+    its = None if within.engine == "fake" else within
+    pull = pull_argv(str(source or ""), lora=name, model=its, host=host.name)
     short = pull[: pull.index("--workspace")] if "--workspace" in pull else pull
     command = shlex.join(short)
     said = InParts(("reason", str(exc)), *_ways(command, source, allow), command=command)
@@ -3544,6 +3557,7 @@ def pull_model(
     *,
     workspace: str,
     revision: str | None = None,
+    variant: str | None = None,
     download: bool = True,
     say: Any = print,
     progress: Any = None,
@@ -3553,15 +3567,16 @@ def pull_model(
 ) -> dict[str, Any]:
     """``wfpy models pull``: the model an agent's ``model=name`` would load,
     put in its host's cache (or, with ``download`` false, whether it is
-    there). The host is started and ended here. A folder is not pulled: it
-    is loaded where it is. ``progress``, where given, gets each event of the
+    there), at the ``revision`` and of the ``variant`` asked, or its table's.
+    The host is started and ended here. A folder is not pulled: it is loaded
+    where it is. ``progress``, where given, gets each event of the
     download (``downloading``, ``downloaded``) in place of the lines;
     ``writer``, where given, writes them (`_pull_events`)."""
     import types
 
     from wfpy import _listed_files, connectors
     from wfpy._engine_look import DISCARD_S, looks, of_table
-    from wfpy._model_host_client import REGISTRY, Generations, pull
+    from wfpy._model_host_client import REGISTRY, Generations, ModelHostError, pull
 
     served = connectors.load_models(workspace).get(name)
     if served is not None and served.engine == "http":
@@ -3583,21 +3598,24 @@ def pull_model(
     look: Look | None = None
     listed, late = False, None
     if looks(table):
-        look = of_table(name, workspace, revision)
+        look = of_table(name, workspace, revision, variant)
         takes = {**look.engine.data["options"], **look.engine.data["table"]}
-        if revision and "revision" not in takes:
-            raise ValueError(
-                f"the engine '{table.engine}' takes no revision: run the command without --revision"
-            )
+        for key, asked_for in (("revision", revision), ("variant", variant)):
+            if asked_for and key not in takes:
+                raise ValueError(
+                    f"the engine '{table.engine}' takes no {key}: run the command without --{key}"
+                )
         late = (DISCARD_S, _can_discard(look.engine)) if discard else look.late()
         request = look.pull(download, discard)
     else:
         listed = True
-        if revision:
-            raise ValueError(
-                f"--revision is for a model of the Hugging Face hub, and the engine "
-                f"'{table.engine}' lists the files of '{name}' itself: run the command without it"
-            )
+        for key, asked_for in (("revision", revision), ("variant", variant)):
+            if asked_for:
+                raise ValueError(
+                    f"--{key} is for a model of the Hugging Face hub, and the engine "
+                    f"'{table.engine}' lists the files of '{name}' itself: run the command "
+                    "without it"
+                )
         if discard:
             return {**_discard_listed(table, resolved.host.env), "engine": table.engine}
         found = on_disk(table, resolved.host)
@@ -3636,6 +3654,10 @@ def pull_model(
         host, _ = REGISTRY.host_for(resolved.host, generations)
         reply = pull(host, request, on_event=on_event, generations=generations, late=late)
         REGISTRY.unwritten.update(reply.pop("unwritten", {}))
+    except ModelHostError as exc:
+        if look is not None:
+            look.say_whose(exc)
+        raise
     finally:
         _pull_lines_end(lines, writer)
         REGISTRY.run_finished()
@@ -3706,6 +3728,72 @@ def _pulled(
     raise ValueError("\n  ".join([why, *fix]))
 
 
+def _may_take_a_lora(workspace: str, host: str | None = None) -> list[ModelTable]:
+    """The models of the project whose engine takes LoRAs and looks for them,
+    on ``host`` where one is named, and the hub's where their engine is not
+    installed. Where there is none, those whose engine has a mistake: what is
+    wrong is said then, and the hub is not asked."""
+    from wfpy import connectors
+    from wfpy._engine_look import looks
+
+    models = [table for _, table in sorted(connectors.load_models(workspace).items())
+              if host in (None, table.host)]  # fmt: skip
+    may = [
+        table
+        for table in models
+        if _of_the_hub(table)
+        or (looks(table) and table.runs_on and "loras" in table.runs_on.data["options"])
+    ]
+    return may or [table for table in models if table.engine_fault is not None]
+
+
+def _of_the_hub(table: ModelTable) -> bool:
+    """Whether a model and its LoRAs are the hub's, its engine installed or not."""
+    from wfpy._engines import NotInstalled
+
+    return table.of_the_hub or isinstance(table.engine_fault, NotInstalled)
+
+
+def loras_are_the_hubs(workspace: str, host: str | None = None) -> bool:
+    """Whether a LoRA that the command names with no model is the hub's: every
+    model that can take one is, or there is none."""
+    return all(_of_the_hub(table) for table in _may_take_a_lora(workspace, host))
+
+
+def model_of_a_lora(lora: str, workspace: str, host: str | None = None) -> str | None:
+    """The model that ``lora`` is for, where the command names none
+    (``--model``): a LoRA's table does not say it, and its engine is that of
+    its model, as in a run. None where it is the hub's, as in a project whose
+    models are all the hub's; the one model here where there is one. Of
+    several, whose engines look in different places, the person has to say."""
+    if loras_are_the_hubs(workspace, host):
+        return None
+    its = _may_take_a_lora(workspace, host)
+    if len(its) == 1:
+        return its[0].name
+    named = " or ".join(f"--model {shlex.quote(table.name)}" for table in its)
+    raise ValueError(
+        f"name the model that the LoRA '{lora}' is for, with {named}: the engine of a model is "
+        "what finds its LoRAs"
+    )
+
+
+def _engine_of_a_lora(workspace: str) -> dict[str, Any]:
+    """Of a LoRA's row in ``wfpy models list``: the engine that finds it, None
+    where the models here have several, and the model it is for, None where it
+    is the hub's or may be for several (`model_of_a_lora`)."""
+    from wfpy import _engines
+
+    its = _may_take_a_lora(workspace)
+    if loras_are_the_hubs(workspace):
+        return {"engine": _engines.DEFAULT, "forModel": None}
+    engines = {table.engine for table in its}
+    return {
+        "engine": engines.pop() if len(engines) == 1 else None,
+        "forModel": its[0].name if len(its) == 1 else None,
+    }
+
+
 def lora_host(
     workspace: str, host: str | None = None, model: str | None = None
 ) -> connectors.HostTable:
@@ -3759,10 +3847,11 @@ def pull_lora(
     """``wfpy models pull --lora``: the LoRA ``options["loras"]`` would name
     by ``name``, put in the cache of its host (``lora_host``), or with
     ``download`` false whether it is there. A folder or a file is not
-    pulled: it is loaded where it is. ``model`` is the one it is for: its
-    host's cache, and its engine where that finds its LoRAs itself."""
+    pulled: it is loaded where it is. ``model`` is the one it is for
+    (``model_of_a_lora`` where none is given): its host's cache, and its
+    engine where that finds its LoRAs itself."""
     from wfpy._engine_look import DISCARD_S, of_a_hub_lora
-    from wfpy._model_host_client import REGISTRY, Generations, pull
+    from wfpy._model_host_client import REGISTRY, Generations, ModelHostError, pull
 
     ((table, _),) = resolve_loras(
         {"loras": {name: 1.0}}, workspace, "wfpy models pull --lora names"
@@ -3774,9 +3863,13 @@ def pull_lora(
             "not pulled"
         )
     look, of = None, dict[str, Any](chosen=host is not None)
+    if model is None:
+        model = model_of_a_lora(table.name, workspace, host)
     spec = _host_spec(lora_host(workspace, host, model))
     if model is not None:
-        its, look = _look_for_a_lora(model, table, workspace, revision)
+        its, look = look_for_a_lora(model, table, workspace, revision)
+        if look is not None and not look.fetches:
+            raise ValueError(_downloads_no_lora(its))
         of["within"] = its
     if look is None:
         its_table = dataclasses.replace(table, revision=revision or table.revision)
@@ -3794,6 +3887,9 @@ def pull_lora(
         started, _ = REGISTRY.host_for(look.host, generations)
         reply = pull(started, look.pull(download, discard), on_event=on_event,
                      generations=generations, late=late)  # fmt: skip
+    except ModelHostError as exc:
+        look.say_whose(exc)
+        raise
     finally:
         _pull_lines_end(lines, writer)
         REGISTRY.run_finished()
@@ -3809,11 +3905,11 @@ def pull_lora(
     return {**reply, **no, **said}
 
 
-def _look_for_a_lora(
-    model: str, lora: LoraTable, workspace: str, revision: str | None
+def look_for_a_lora(
+    model: str, lora: LoraTable, workspace: str, revision: str | None = None
 ) -> tuple[ModelTable, Look | None]:
-    """The table of ``model``, and the look of its engine for a LoRA, which may
-    fetch it; None for a model whose LoRAs are the hub's."""
+    """The table of ``model``, and the look of its engine for a LoRA; None for a
+    model whose LoRAs are the hub's."""
     import types
 
     from wfpy._engine_look import looks, of_lora
@@ -3825,14 +3921,19 @@ def _look_for_a_lora(
         )
     if resolved.model.of_the_hub:
         return resolved.model, None
+    if not looks(resolved.model):
+        raise ValueError(_downloads_no_lora(resolved.model))
     load = load_request(resolved, "", None, None, False)
-    look = None
-    if looks(resolved.model):
-        table = dataclasses.replace(lora, revision=revision or lora.revision)
-        look = of_lora(resolved, load, table)
-    if look is None or not look.fetches:
-        raise ValueError(f"the engine '{resolved.model.engine}' of '{model}' downloads no LoRA")
+    look = of_lora(resolved, load, lora)
+    if revision:
+        # The command line's, in the request alone: what the files say is what
+        # the token's rule reads (`_secret_pairs`), as it is for a model.
+        look.request["revision"] = revision
     return resolved.model, look
+
+
+def _downloads_no_lora(table: ModelTable) -> str:
+    return f"the engine '{table.engine}' of '{table.name}' downloads no LoRA"
 
 
 def model_tables(workspace: str) -> dict[str, Any]:
@@ -3856,6 +3957,7 @@ def model_tables(workspace: str) -> dict[str, Any]:
         if name not in unused
     }
     loras = connectors.load_loras(workspace)
+    of_loras = _engine_of_a_lora(workspace) if loras else {}
     return {
         "models": [
             {
@@ -3907,6 +4009,7 @@ def model_tables(workspace: str) -> dict[str, Any]:
                 "weightName": t.weight_name,
                 "download": t.download,
                 "file": t.origin,
+                **of_loras,
             }
             for t in sorted(loras.values(), key=lambda t: t.name)
         ],

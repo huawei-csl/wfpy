@@ -57,10 +57,11 @@ ENTRY_POINTS = "wfpy.engines"
 _PYTHONS_FINDERS = (BuiltinImporter, FrozenImporter, PathFinder, _GivenByPath)
 #: The engine of a table that names none.
 DEFAULT = "diffusers"
-#: What installs it: its package, and the extra of wfpy that brings its
-#: libraries too. The name of the package is written here alone.
+#: Its package, whose name is written here alone, and the two extras of wfpy
+#: that bring it, at wfpy's own version: with its libraries, and alone.
 DEFAULT_PACKAGE = "wfpy-diffusers"
 DEFAULT_EXTRA = "wfpy[local]"
+ALONE_EXTRA = "wfpy[diffusers]"
 #: The oldest Python its libraries run on: on an older one the extra brings the
 #: engine alone.
 LIBRARIES_FROM = (3, 11)
@@ -157,7 +158,7 @@ class NotInstalled(EngineRefused):
             if len(said) > 1:
                 who = f"The models {_listed(said)} need"
             need = f"{who} the engine '{DEFAULT}', which is not installed."
-        first, package = "", DEFAULT_PACKAGE
+        first, package = "", ALONE_EXTRA
         if hosts and sys.version_info[:2] < LIBRARIES_FROM:
             own, oldest = (".".join(map(str, v)) for v in (sys.version_info[:2], LIBRARIES_FROM))
             tables = _listed([f"[hosts.{printed(host)}]" for host in hosts])
@@ -202,10 +203,22 @@ def _pip(*asked: str) -> str:
     return _model_host._pip(list(asked))
 
 
-def _install_again() -> str:
+def _install_again(shipped: list[_Shipped]) -> str:
     """The line for a `DEFAULT_PACKAGE` that lost files: pip leaves alone a
-    package that is installed, as its metadata say."""
-    return _pip("--force-reinstall", "--no-deps", DEFAULT_PACKAGE)
+    package that is installed, as its metadata say. It is the same version
+    again, since ``--no-deps`` asks nothing of which wfpy a newer one needs."""
+    version = shipped[0].version
+    same = f"{DEFAULT_PACKAGE}=={version}" if version else DEFAULT_PACKAGE
+    return _pip("--force-reinstall", "--no-deps", same)
+
+
+def lost_by_its_package(name: str) -> str:
+    """What to do where the installed package of the engine ``name`` lacks one
+    of its files."""
+    shipped = _shipped().get(name) or []
+    if shipped and _same_package(shipped[0].named, DEFAULT_PACKAGE):
+        return f"To install {DEFAULT_PACKAGE} again:\n  {_install_again(shipped)}"
+    return "Install its package again, or tell its author."
 
 
 def _has_pytorch() -> bool:
@@ -1254,7 +1267,7 @@ def _its_package(name: str, shipped: list[_Shipped]) -> tuple[_Shipped, str]:
             "for it."
         )
         if _same_package(package.named, DEFAULT_PACKAGE):
-            raise EngineRefused(reason, "To install it again:", command=_install_again())
+            raise EngineRefused(reason, "To install it again:", command=_install_again(shipped))
         raise EngineRefused(reason, "Install the package again, or tell its author.")
     return package, package.folder
 
@@ -1407,7 +1420,7 @@ def driver() -> Engine:
             raise
         # What is wrong is in a file of the package.
         fix = f"{exc.fix}\nTo install {DEFAULT_PACKAGE} again:".lstrip()
-        again = _install_again()
+        again = _install_again(package)
         raise EngineRefused(exc.reason, fix, command=again, detail=exc.detail) from None
 
 

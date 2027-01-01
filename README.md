@@ -159,8 +159,8 @@ extra:
 | `wfpy[agent]` | `httpx` | `>=0.27,<1` | the HTTP API transport of an `@agent`, and the `http-media` transport of a generation agent (an image server or a hosted image API) |
 | `wfpy[agent]` | `mcp` | `>=1.9` | MCP tools for an agent |
 | `wfpy[agent]` | `agent-client-protocol` | `>=1.0,<2` | the ACP transport (the package is imported as `acp`) |
-| `wfpy[diffusers]` | `wfpy-diffusers` | `>=1.4.1,<2` | the engine of the diffusers models, for a model host on another Python, which has the libraries |
-| `wfpy[local]` | `wfpy-diffusers` | `>=1.4.1,<2` | the same engine, for a model host on wfpy's own Python |
+| `wfpy[diffusers]` | `wfpy-diffusers` | `==1.4.1` | the engine of the diffusers models, for a model host on another Python, which has the libraries |
+| `wfpy[local]` | `wfpy-diffusers` | `==1.4.1` | the same engine, for a model host on wfpy's own Python |
 | `wfpy[local]` | `diffusers` | `>=0.43`, on Python 3.11 and newer | the models' pipelines |
 | `wfpy[local]` | `transformers` | `>=5.27`, on Python 3.11 and newer | the models' text encoders |
 | `wfpy[local]` | `accelerate` | `>=1.16`, on Python 3.11 and newer | loading the weights |
@@ -183,10 +183,13 @@ wfpy itself runs no model of pictures, video or sound: an engine does, which is
 a package of its own. The one of the diffusers models is `wfpy-diffusers`, a
 part of this repository (`engines/diffusers`) that is released with wfpy. The
 `local` extra adds it with its libraries, to run the models on wfpy's own
-Python; the `diffusers` extra adds it alone, for models on another Python. A
-workflow that needs it where it is not installed says how to install it. The
-`video` extra adds what that engine needs to write a video agent's `.mp4`
-files; a `.gif` needs the `local` extra alone. Install both for video:
+Python; the `diffusers` extra adds it alone, for models on another Python. Each
+brings the engine of wfpy's own version, so upgrade with the extra you installed:
+`pip install -U "wfpy[local]"` upgrades both, and `pip install -U wfpy` leaves the
+engine as it was. A workflow that needs the engine where it is not installed says
+how to install it. The `video` extra adds what that engine needs to write a
+video agent's `.mp4` files; a `.gif` needs the `local` extra alone. Install both
+for video:
 `pip install "wfpy[local,video]"`.
 
 A model a `local` generation agent names is a dependency of the workflow, as

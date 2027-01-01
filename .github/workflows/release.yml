@@ -2,8 +2,9 @@ name: Release
 
 # Cutting a release (maintainers):
 #   1. Bump `version` in pyproject.toml and in engines/diffusers/pyproject.toml,
-#      and the engine's bound in the extras (PEP 440, e.g. 1.1.0b1 or 1.1.0).
-#      tests/test_version.py holds them to one.
+#      and the engine's version in the two extras that ask for it
+#      (`diffusers` and `local`; PEP 440, e.g. 1.1.0b1 or 1.1.0).
+#      tests/test_version.py holds the four to one.
 #   2. Merge that to main.
 #   3. Tag it and push:  git tag v1.1.0 && git push origin v1.1.0
 # Pushing the `v<version>` tag runs this workflow: it builds the sdist +

@@ -1374,9 +1374,10 @@ def _models_list(args: argparse.Namespace) -> None:
     for row in tables["loras"]:
         revision = f" at {str(row['revision'])[:7]}" if row["revision"] else ""
         weight = f", {row['weightName']}" if row["weightName"] else ""
+        its = f", for the model {row['forModel']}" if row["forModel"] else ""
         print(
             f"{row['name']:<16} {'yes' if row['download'] else 'no':<9} "
-            f"{row['model']}{revision}{weight}"
+            f"{row['model']}{revision}{weight}{its}"
         )
         if "state" in row:
             # A LoRA read where it is is in no cache: it is found or not.
@@ -1626,14 +1627,17 @@ class _PullJson:
         if kind == "downloading" and "cache" in event:
             if self.checked is not None:
                 return  # begun by its check
+            check: dict[str, Any] = {}
             if event.get("checkOnly"):
                 self.checked = []
+                check = {"checkOnly": True, "bytesToCheck": event.get("bytesToCheck")}
             self.line(
                 "start",
                 host=self.host,
                 cache=event.get("cache"),
                 model=event.get("model"),
                 revision=event.get("revision"),
+                **check,
             )
         elif kind == "downloading":
             self.line("progress", **fields)
@@ -1815,6 +1819,8 @@ class _Pull:
                 self.failure, status = _HOST_WITH_A_MODEL, 2
             elif args.model and not lora:
                 self.failure, status = _MODEL_WITH_A_MODEL, 2
+            elif args.variant and lora:
+                self.failure, status = _VARIANT_WITH_A_LORA, 2
             else:
                 self.reply = _pulled(args, lora, lines, self.out, self._watch)
         except _PULL_FAILS as exc:
@@ -2046,6 +2052,12 @@ _MODEL_WITH_A_MODEL: _Failure = (
     "--model goes with a LoRA: it names the model the LoRA is for",
     {},
 )
+#: ``wfpy models pull NAME --variant V`` of a LoRA.
+_VARIANT_WITH_A_LORA: _Failure = (
+    "refused",
+    "--variant goes with a model: a LoRA has no variant",
+    {},
+)
 
 
 def _pulled(
@@ -2057,14 +2069,14 @@ def _pulled(
 ) -> dict[str, Any]:
     """The pull itself, of a LoRA or a model, or with ``--discard`` the
     removal of what one that did not finish had kept: the host's reply."""
-    from wfpy._generation_runtime import lora_host, pull_lora, pull_model
+    from wfpy._generation_runtime import lora_host, model_of_a_lora, pull_lora, pull_model
 
     how: dict[str, Any] = {"workspace": args.workspace, "revision": args.revision}
-    if lora:
-        how.update(host=args.host, model=args.model)
+    how.update({"host": args.host, "model": args.model} if lora else {"variant": args.variant})
     if lines is not None:
+        of = args.model or (model_of_a_lora(args.name, args.workspace, args.host) if lora else None)
         lines.host = (
-            lora_host(args.workspace, args.host, args.model).name
+            lora_host(args.workspace, args.host, of).name
             if lora
             else _model_host_name(args.name, args.workspace)
         )
@@ -2250,16 +2262,23 @@ def _placed_checked(table: Any, workspace: str) -> dict[str, Any]:
             REGISTRY.run_finished()
 
 
-def _looked_for(name: str, workspace: str) -> dict[str, Any]:
-    """The state of a model that its engine finds itself: by wfpy's note, else
-    by the engine's own look, asked of its host (`_engine_look`)."""
+def _looked_for(name: str, workspace: str, lora: Any = None) -> dict[str, Any]:
+    """The state of a model that its engine finds itself, or of a LoRA for it:
+    by wfpy's note, else by the engine's own look, asked of its host
+    (`_engine_look`)."""
     from wfpy._engine_look import of_table
+    from wfpy._engines import EngineRefused
+    from wfpy._generation_runtime import look_for_a_lora
     from wfpy._model_host_client import REGISTRY, Generations
 
     try:
-        look = of_table(name, workspace)
+        if lora is None:
+            look = of_table(name, workspace)
+        else:
+            look = look_for_a_lora(name, lora, workspace)[1] or of_table(name, workspace)
     except ValueError as exc:
-        return {"state": "unchecked", "ready": False, "cached": None, "reason": str(exc)}
+        state = "no-engine" if isinstance(exc, EngineRefused) else "unchecked"
+        return {"state": state, "ready": False, "cached": None, "reason": str(exc)}
     found = look.without_a_host()
     if found is not None:
         return found
@@ -2344,15 +2363,20 @@ def _unfinished_said(row: dict[str, Any]) -> str:
 
 
 def _lora_check(row: dict[str, Any], workspace: str) -> dict[str, Any]:
-    """Whether a LoRA of `wfpy models list --check` is in the cache of the
-    host `wfpy models pull --lora` fills (``_generation_runtime.lora_host``):
-    the states of ``_model_check``."""
+    """Whether a LoRA of `wfpy models list --check` is where `wfpy models pull
+    --lora` puts it, as the engine of its model says
+    (``_generation_runtime.model_of_a_lora``): the states of
+    ``_model_check``."""
+    from wfpy import connectors
     from wfpy._generation_runtime import pull_lora
     from wfpy._models_needed import asked, lora_said
 
     path = Path(str(row["model"]))
     if path.is_absolute():
         return lora_said(path, row.get("weightName"))
+    if row["forModel"]:
+        lora = connectors.load_loras(workspace)[row["name"]]
+        return _looked_for(row["forModel"], workspace, lora)
     return asked(lambda: pull_lora(row["name"], workspace=workspace, download=False))
 
 
@@ -3044,7 +3068,8 @@ def main() -> None:
         "token_env. A folder is not pulled: a run loads it where it is. A [loras.*] "
         "table's name (with no [models.*] table of that name), or any name with --lora, "
         "pulls a LoRA as options['loras'] names it: its safetensors file, into the cache of "
-        "the host --host names, or else of the one host the [models.*] tables run on.",
+        "the host --host names, or else of the one host the [models.*] tables run on, or as the "
+        "engine of its model does: the one --model names, or the one model that can take it.",
     )
     models_pull.add_argument(
         "name", help="A [models.*] or [loras.*] table's name, or a hub id"
@@ -3062,6 +3087,11 @@ def main() -> None:
         "and is downloaded by that model's engine where it downloads its LoRAs itself",
     )
     models_pull.add_argument("--revision", default=None, help="The revision (default: the table's)")
+    models_pull.add_argument(
+        "--variant",
+        default=None,
+        help="The variant of the weights, such as fp16 (a model only; default: the table's)",
+    )
     models_pull.add_argument(
         "--workspace", default=".", help="A path inside the workspace (default: .)"
     )

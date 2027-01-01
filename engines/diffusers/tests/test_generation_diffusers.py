@@ -1847,7 +1847,8 @@ def test_out_of_memory_names_no_way_the_model_has_already(
     tmp_path: Path, stub_python: str, at: str, table: dict[str, Any], ways: list[str]
 ) -> None:
     """A smaller dtype only where the model runs in a larger one than another
-    of its engine's, and an offload only where the table has none."""
+    of its engine's, and an offload only where the table has none. What the
+    agent asks for takes no memory of a load."""
     folder = _video_pipeline(tmp_path / "models" / "wan", cls="WanPipeline", **WAN_T2V)
     request = _video_generate(tmp_path, folder, {"steps": 1, "size": "64x48", "frames": 5})
     with (
@@ -1857,9 +1858,10 @@ def test_out_of_memory_names_no_way_the_model_has_already(
         host.request(_video_load(folder, **table), timeout=60)
         host.request(request, timeout=60)
     assert err.value.code == "out-of-memory"
-    said = str(err.value).partition("Give the host more memory, ")[2].partition(". ")[0]
-    told = said.rstrip(".").replace(", or ", ", ").split(", ")
-    assert told == ["ask for fewer frames", "ask for a smaller size", *ways], str(err.value)
+    said = str(err.value).partition("Give the host more memory")[2].partition(". ")[0]
+    told = said.rstrip(".").replace(", or ", ", ").split(", ")[1:]
+    asks = ["ask for fewer frames", "ask for a smaller size"] if at == "generate" else []
+    assert told == [*asks, *ways], str(err.value)
 
 
 @pytest.mark.parametrize("at", ["load", "generate"])
@@ -1877,7 +1879,8 @@ def test_out_of_memory_is_said_with_what_is_loaded(
     message = str(err.value)
     doing = "loading 'm'" if at == "load" else "generating with 'm'"
     assert f"host 'default' (cuda:0) ran out of memory {doing}: CUDA out of memory" in message
-    assert "ask for a smaller size, or set an offload in [models.m]." in message
+    assert ("ask for a smaller size" in message) == (at == "generate")
+    assert "or set an offload in [models.m]." in message
     if at == "generate":
         assert message.endswith(". The model was unloaded, and loads again at its next use.")
         # The 900 MB of weights went back with the model's process.
@@ -2862,8 +2865,9 @@ def test_each_end_of_a_json_lines_pull_writes_the_fields_the_document_names(
 
 
 def test_a_pull_of_another_revision_than_the_tables_asks_for_that_one(
-    tmp_path: Path, stub_python: str, monkeypatch: pytest.MonkeyPatch
-) -> None:
+    tmp_path: Path, stub_python: str, monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:  # fmt: skip
     _publish(tmp_path, "org/vega")
     table = '[models.vega]\nmodel = "org/vega"\nrevision = "main"\n'
     source = _project(tmp_path, stub_python, table, download=True)
@@ -2871,6 +2875,25 @@ def test_a_pull_of_another_revision_than_the_tables_asks_for_that_one(
     assert _cli(monkeypatch, "models", "pull", "vega", "--revision", COMMIT) == 0
     asked = [x["revision"] for x in _log(tmp_path) if "revision" in x]
     assert asked and set(asked) == {COMMIT}
+    assert f"downloading vega (org/vega@{COMMIT[:7]})" in capsys.readouterr().out
+
+
+def test_the_pull_of_a_refused_run_brings_the_variant_of_its_agent(
+    tmp_path: Path, stub_python: str, capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:  # fmt: skip
+    """The run said `wfpy models pull m`, which fetched the model without the
+    variant, and was refused again with the same line."""
+    _publish(tmp_path, "org/open")
+    source = _project(tmp_path, stub_python, '[models.m]\nmodel = "org/open"\n')
+    monkeypatch.chdir(Path(source).parent)
+    flow = _flow(_illustrator("m", options={"variant": "fp16"}))
+    with pytest.raises(ModelHostError) as err:
+        _run(flow, tmp_path, source, allow_missing_models=True)
+    pull = fields_of(err.value)["pull"]
+    assert pull[3:6] == ["m", "--variant", "fp16"]
+    assert _cli(monkeypatch, *pull[1:]) == 0, capsys.readouterr()
+    _run(flow, tmp_path, source)
 
 
 def test_a_projects_empty_variant_leaves_the_agent_its_own(
@@ -3632,7 +3655,8 @@ def test_a_long_hash_check_of_a_continued_file_is_progress_whatever_the_hub(
 ) -> None:
     """A large file continued from a part kept is read whole for its hash
     before it becomes a blob, and nothing arrives meanwhile: on a slow disk
-    (``WFPY_HASH_BYTES_PER_S``) the check takes twice ``download_stall_s``,
+    (``WFPY_HASH_BYTES_PER_S``) the check takes more than
+    ``download_stall_s``,
     and the pull ends whole, with a hub that gives a plan and with one from
     before ``dry_run`` and ``tqdm_class`` (``without-bars``), whose events
     have no plan's fields and say the check all the same."""
@@ -3640,7 +3664,7 @@ def test_a_long_hash_check_of_a_continued_file_is_progress_whatever_the_hub(
     unet = tmp_path / "hub" / "org--vega" / "files" / "unet"
     weights = unet / "diffusion_pytorch_model.fp16.safetensors"
     with weights.open("ab") as fp:
-        fp.write(os.urandom(4 * MIB))
+        fp.write(os.urandom(6 * MIB))
     tables = '[models.vega]\nmodel = "org/vega"\nvariant = "fp16"\n'
     _project(tmp_path, stub_python, tables)
     monkeypatch.chdir(tmp_path / "project")
@@ -3659,7 +3683,7 @@ def test_a_long_hash_check_of_a_continued_file_is_progress_whatever_the_hub(
         tmp_path,
         stub_python,
         tables,
-        host="download_stall_s = 2",
+        host="download_stall_s = 4",
         WFPY_HASH_BYTES_PER_S=MIB,
         **({"WFPY_STUB_HUB_WITHOUT_BARS": "1"} if hub == "without-bars" else {}),
     )
@@ -3669,7 +3693,7 @@ def test_a_long_hash_check_of_a_continued_file_is_progress_whatever_the_hub(
     took = time.monotonic() - started
     lines = _json_lines(capsys.readouterr().out)
     assert status == 0 and lines[-1]["outcome"] == "done", lines[-3:]
-    assert took > 2 * 2, took
+    assert took > 4, took
     assert blob.read_bytes() == data
     checked = [line for line in lines if line["event"] == "progress" and line.get("checking")]
     assert checked, lines
@@ -3893,6 +3917,11 @@ def _alive(pid: int) -> bool:
     return state != "Z"
 
 
+#: The longest a process of a host that was killed lives on: a download is
+#: ended from outside.
+_HOST_GONE_S = host_program.PARENT_POLL_S + host_program.END_FROM_OUTSIDE_S
+
+
 def _gone_within(pids: list[int], seconds: float) -> bool:
     deadline = time.monotonic() + seconds
     while time.monotonic() < deadline:
@@ -4034,8 +4063,8 @@ def test_a_download_longer_than_load_timeout_s_that_keeps_receiving_ends_whole(
     capsys: pytest.CaptureFixture[str],
     by: str,
 ) -> None:
-    """``load_timeout_s`` counts a load alone: a download that takes several
-    times as long and keeps receiving ends whole (the 33 GB model stopped
+    """``load_timeout_s`` counts a load alone: a download that takes
+    longer and keeps receiving ends whole (the 33 GB model stopped
     at 900 s, its continuation the only way through)."""
     _publish(tmp_path, "org/vega")
     tables = '[models.vega]\nmodel = "org/vega"\nvariant = "fp16"\n'
@@ -4044,14 +4073,14 @@ def test_a_download_longer_than_load_timeout_s_that_keeps_receiving_ends_whole(
         tmp_path,
         stub_python,
         tables,
-        host="load_timeout_s = 1.5",
+        host="load_timeout_s = 4",
         download=True,
         WFPY_STUB_DOWNLOAD_S=1.2,
     )
     started = time.monotonic()
     with _within(60, "a download that receives ends whole, its load after it"):
         gave, message = _download_by(by, tmp_path, source, monkeypatch, capsys)
-    assert time.monotonic() - started > 3 * 1.5
+    assert time.monotonic() - started > 4
     assert not message, message
     assert not _no_whole_weights(tmp_path, "org/vega")
     if by == "run":
@@ -4070,19 +4099,20 @@ def test_a_download_longer_than_download_stall_s_that_keeps_receiving_ends_whole
     by: str,
     hub: str,
 ) -> None:
-    """Progress pushes the stall bound back: a download three times as long
-    as ``download_stall_s`` that keeps receiving ends whole. A hub that says
+    """Progress pushes the stall bound back: a download longer than
+    ``download_stall_s`` that keeps receiving ends whole. A hub that says
     what it received (``bars``), and one from before ``tqdm_class`` that says
     nothing, whose download moves only by the bytes the host finds on disk
     (``without-bars``)."""
     _publish(tmp_path, "org/vega")
     tables = '[models.vega]\nmodel = "org/vega"\nvariant = "fp16"\n'
-    # 1.2 s for each file fetched: the download takes 6 s at least.
+    # 1.2 s for each file fetched: the download takes 6 s at least, and a
+    # machine at work on others has 2.8 s to spare at each.
     source = _project(
         tmp_path,
         stub_python,
         tables,
-        host="download_stall_s = 2",
+        host="download_stall_s = 4",
         download=True,
         WFPY_STUB_DOWNLOAD_S=1.2,
         **({"WFPY_STUB_HUB_WITHOUT_BARS": "1"} if hub == "without-bars" else {}),
@@ -4090,7 +4120,7 @@ def test_a_download_longer_than_download_stall_s_that_keeps_receiving_ends_whole
     started = time.monotonic()
     with _within(60, "a download that receives is never stopped for its length"):
         gave, message = _download_by(by, tmp_path, source, monkeypatch, capsys)
-    assert time.monotonic() - started > 2 * 2
+    assert time.monotonic() - started > 4
     assert not message, message
     assert not _no_whole_weights(tmp_path, "org/vega")
     if by == "run":
@@ -4107,14 +4137,14 @@ def test_a_download_longer_than_download_stall_s_that_keeps_receiving_ends_whole
 def test_a_single_file_longer_than_download_stall_s_ends_whole(
     tmp_path: Path, stub_python: str
 ) -> None:
-    """A file that takes three times ``download_stall_s`` (a LoRA's one
+    """A file that takes longer than ``download_stall_s`` (a LoRA's one
     file, its files done 0 until its end) moves by its bytes: it ends whole."""
     _publish_lora(tmp_path, "org/style")
     source = _project(
         tmp_path,
         stub_python,
         _folder_model(tmp_path) + '[loras.style]\nmodel = "org/style"\n',
-        host="download_stall_s = 2",
+        host="download_stall_s = 4",
         WFPY_STUB_DOWNLOAD_S=6,
     )
     user = tmp_path / "config" / "wfpy" / "connectors.toml"
@@ -4249,7 +4279,7 @@ def test_wfpy_run_allowed_to_download_is_bounded_by_the_downloads_progress(
     gate.mkdir()
     if how == "receives":
         source = _project(
-            tmp_path, stub_python, tables, host="load_timeout_s = 1.5", WFPY_STUB_DOWNLOAD_S=1.2
+            tmp_path, stub_python, tables, host="load_timeout_s = 4", WFPY_STUB_DOWNLOAD_S=1.2
         )
     else:
         source = _project(
@@ -4266,7 +4296,7 @@ def test_wfpy_run_allowed_to_download_is_bounded_by_the_downloads_progress(
     assert "Traceback" not in done.stderr, done.stderr[-3000:]
     if how == "receives":
         assert done.returncode == 0, done.stderr[-3000:]
-        assert took > 3 * 1.5
+        assert took > 4
         assert list((tmp_path / "out" / "first").rglob("*.png"))
         assert not _no_whole_weights(tmp_path, "org/vega")
         return
@@ -4815,7 +4845,7 @@ def test_ctrl_c_during_models_pull_stops_the_download(
     # raises nothing there, and kills the host.
     assert took < 5
     assert _gone_within([host_pid], 10)
-    assert _gone_within(download, host_program.PARENT_POLL_S + 10)
+    assert _gone_within(download, _HOST_GONE_S)
     assert _no_whole_weights(tmp_path, "org/vega")
     # Removed by the host, which ended its download; or by wfpy, which
     # stopped the host's group and read the download's open files before
@@ -4857,7 +4887,7 @@ def test_a_download_ends_with_its_host(tmp_path: Path, host_python: str, on_syst
     finally:
         REGISTRY.on_start.remove(kill_in_the_download)
     assert seen.get("children"), seen
-    assert _gone_within(seen["children"], host_program.PARENT_POLL_S + 10)
+    assert _gone_within(seen["children"], _HOST_GONE_S)
     assert _no_whole_weights(tmp_path, "org/vega")
 
 
@@ -5854,7 +5884,7 @@ def test_a_download_ends_with_a_wfpy_killed_outright(
         if killed != "wfpy":
             os.kill(pids["host"], signal.SIGKILL)
         # The download alone would take about 45 s more.
-        assert _gone_within([pids["host"], *pids["children"]], host_program.PARENT_POLL_S + 10)
+        assert _gone_within([pids["host"], *pids["children"]], _HOST_GONE_S)
     finally:
         if proc.poll() is None:
             proc.kill()
@@ -5957,7 +5987,7 @@ def _end_a_download_by_its_hosts_death(
         download = json.loads(_line(host.stdout, "{", 120))["progress"]["download"]
         host.kill()
         host.communicate(timeout=60)
-        assert _gone_within([download], 10)
+        assert _gone_within([download], host_program.END_FROM_OUTSIDE_S + 10)
         assert _until_none_in_the_group_of(host.pid) == {}
     finally:
         with contextlib.suppress(ProcessLookupError):
@@ -5985,6 +6015,14 @@ def test_a_download_whose_host_is_gone_is_ended_whole(tmp_path: Path, host_pytho
             folder.mkdir()
             left += _end_a_download_by_its_hosts_death(host_python, folder, 8)[1]
     assert left == []
+
+
+def test_a_download_waits_for_the_process_that_ends_it_to_start() -> None:
+    """Where ten downloads of eight threads shared one processor, that process
+    took more than 10 s to start: 75 of 79 downloads that waited 10 s ended by
+    themselves, and 19 left a file. Of 50 that waited 30 s, none."""
+    runs = host_program.DOWNLOAD_END_S + host_program.END_LATE_S
+    assert host_program.END_FROM_OUTSIDE_S >= runs + 20
 
 
 @contextlib.contextmanager
@@ -9464,11 +9502,15 @@ def test_a_sentencepiece_tokenizer_without_its_packages_is_engine_missing(
     spiece = _video_pipeline(tmp_path / "models" / "v")
     fast = _video_pipeline(tmp_path / "models" / "fast", tokenizer="json")
     with _stub_host(tmp_path, no_sentencepiece_python) as host:
+        # A run's estimate has no figure for a model that its load refuses.
+        asked = {"op": "estimate", "models": [_video_load(spiece), _video_load(fast)]}
+        (no, yes) = host.request(asked, timeout=60)["models"]
         with pytest.raises(ModelHostError) as err:
             host.request(_video_load(spiece), timeout=60)
         host.request(_video_load(fast), timeout=60)
     assert err.value.code == "engine-missing"
     said = str(err.value)
+    assert (no["weightsMb"], no["why"]) == (None, said) and yes["weightsMb"] > 0
     assert "its tokenizer is a SentencePiece file (tokenizer/spiece.model) with no" in said
     assert "tokenizer.json, which transformers reads only through sentencepiece and" in said
     assert "protobuf; they are not installed for the interpreter of host" in said
@@ -9691,8 +9733,22 @@ def test_an_error_as_a_video_is_written_keeps_the_model(
         assert "ran out of memory generating with" in str(err.value)
     else:
         assert err.value.code == "failed"
-        assert str(err.value).startswith("RuntimeError: the stand-in's encoder failed")
+        said = "the file of 'V0' was not written: RuntimeError: the stand-in's encoder failed"
+        assert str(err.value).startswith(said)
     assert len(_events(tmp_path, "from_pretrained")) == 1
+
+
+def test_a_picture_that_cannot_be_written_is_said_by_its_output(
+    tmp_path: Path, stub_python: str
+) -> None:
+    """The system's error names no file, and an agent may have several."""
+    folder = _pipeline(tmp_path / "models" / "m")
+    with _stub_host(tmp_path, stub_python, WFPY_STUB_WRITE_FAILS="disk") as host:
+        host.request(_load(folder), timeout=60)
+        with pytest.raises(ModelHostError) as err:
+            host.request(_generate(tmp_path, folder, 1), timeout=60)
+    said = "the file of 'Image' was not written: OSError: [Errno 27] File too large"
+    assert (str(err.value), err.value.released) == (said, False)
 
 
 def test_a_video_pipeline_s_refusal_before_a_step_keeps_the_model(
@@ -11416,7 +11472,7 @@ def test_a_stopped_pull_keeps_wfpys_partial_and_the_next_goes_on_from_it(
             proc.wait(timeout=30)
         if host_pid is not None and _alive(host_pid):
             os.kill(host_pid, signal.SIGKILL)
-    assert _gone_within([host_pid, *download], host_program.PARENT_POLL_S + 10)
+    assert _gone_within([host_pid, *download], _HOST_GONE_S)
     if stop == "ctrl-c":
         end = json.loads(out.splitlines()[-1])
         assert (end["event"], end["outcome"]) == ("end", "stopped"), err[-3000:]
@@ -12053,6 +12109,20 @@ def test_a_video_model_that_makes_sound_says_its_mp4_is_silent(
     monkeypatch.setattr(host_program, "FolderEngine", None)
     assert len(_run(film, tmp_path, source)["Video"]) == 2
     assert capsys.readouterr().out.count(line) == 1
+
+
+@pytest.mark.parametrize(("silent", "dropped"), [("2", True), ("1", True), ("1,2", False)])
+def test_the_sound_of_any_video_of_a_firing_is_said_to_be_dropped(
+    tmp_path: Path, stub_python: str, silent: str, dropped: bool
+) -> None:
+    folder = _video_pipeline(tmp_path / "models" / "v", cls="LTX2Pipeline")
+    options = {"steps": 1, "frames": 9, "size": "64x64"}
+    request = _video_generate(tmp_path, folder, options, (".mp4", ".mp4"))
+    with _stub_host(tmp_path, stub_python, WFPY_STUB_SILENT=silent) as host:
+        host.request(_video_load(folder), timeout=60)
+        reply = host.request(request, timeout=60)
+    said = {"pipeline": "LTX2Pipeline"} if dropped else None
+    assert reply["record"].get("soundDropped") == said
 
 
 def test_wan_2_2_ti2v_takes_sides_of_32_and_says_so(tmp_path: Path, stub_python: str) -> None:

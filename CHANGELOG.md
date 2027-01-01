@@ -43,7 +43,9 @@ and Claude Code a turn as well.
   diffusers models is a package of its own, `wfpy-diffusers`, released with wfpy
   (`engines/diffusers`). `pip install "wfpy[local]"` brings it with its libraries,
   to run the models on wfpy's own Python; `pip install "wfpy[diffusers]"` brings it
-  alone, for models that run on another. Where it is not installed, a model that
+  alone, for models that run on another. Each brings the engine of wfpy's own
+  version and no other: `pip install -U "wfpy[local]"` upgrades both, and `pip
+  install -U wfpy` leaves the engine as it was. Where it is not installed, a model that
   needs it says so with the command that installs it, as you can run it, before a
   run starts, and in `wfpy models needed`, `list`, `pull`, `search` and `inspect`.
   What has to come first is said first: PyTorch, or a Python of 3.11 or newer
@@ -2294,6 +2296,41 @@ and Claude Code a turn as well.
     take (anything but `*.` and an ending, or the ending of a model's own
     files, as `*.safetensors`) is told so once in the host's log: a stopped
     download then leaves its unfinished files. No engine of wfpy's does.
+- A model's download, its load, and what is said of them:
+  - `wfpy models pull NAME --variant V` is new. A run whose agent asks a
+    variant that its table does not was refused with a command that fetched
+    another one, and was then refused again. The command has it now.
+  - `wfpy models pull NAME --revision R` names the revision it fetches. It
+    named the table's.
+  - `wfpy models pull --lora NAME` and `wfpy models list --check` go by the
+    engine of the one model that can take the LoRA, and ask for `--model` where
+    several can. They took every LoRA for the hub's. A LoRA's row in the list
+    has two new fields, `engine` and `forModel`.
+  - `wfpy models inspect --host X` says `host = "X"` in the lines it gives for
+    the project's file. Without it a run took the host `default`. With a token
+    it gives the lines for your own file too, whatever the variable, since no
+    token goes by another host than the one your own file says.
+  - The `start` line of `wfpy models pull --json-lines` says with `checkOnly`
+    that files placed by hand are checked, and nothing is downloaded yet.
+  - A load that waits for another agent's download of the same model waits as
+    long as that download moves. It was ended at `load_timeout_s`.
+  - A download whose wfpy and host were killed could leave a file it had not
+    finished, on a computer with far too much to do. It now waits up to 30 s,
+    not 10, for the process that ends it.
+  - Out of memory says which memory: the computer's own, with "close other
+    programs on it", or the card's. A model that does not fit as it is loaded
+    is no longer told to ask for a smaller size.
+  - A picture, a video or a sound that could not be written is said with the
+    output it is of: `the file of 'Out' was not written: ...`.
+  - A library that a model's host lacks is said with the Python that lacks it,
+    also where no command can name it.
+  - A pull that fails says which engine's words it gives. A command of more
+    than 2,500 characters is not printed cut, a line for a shell (`curl ... |
+    sh`) that an engine gives as a package is refused as one, and no engine can
+    have its own text offered as wfpy's command.
+  - `wfpy engines check diffusers`, where a file of that package was lost, says
+    to install the package again, at the version it is of. It said to write the
+    file.
 - Wan 2.2 TI2V-5B's sides are multiples of 32, not 16: its VAE's
   `scale_factor_spatial` is 16, and the pipeline would make 1280x704 of
   1280x720 with a warning only. The engine refused it already; `inspect`
