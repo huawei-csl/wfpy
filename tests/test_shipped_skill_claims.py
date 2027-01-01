@@ -1597,9 +1597,15 @@ class TestWiring:
                 Good = Port[int](direction="out")
                 Bad = Port[int](direction="out")
 
-            @action(consumes={"In": 1})
-            def sort(self, x: int) -> dict[str, object]:
-                return {"IsGood": x > 10, "Good" if x > 10 else "Bad": x}
+            @action(consumes={"In": 1}, produces={"IsGood": 1, "Good": 1})
+            @guard(lambda self, x: x > 10)
+            def good(self, x: int) -> tuple[bool, int]:
+                return True, x
+
+            @action(consumes={"In": 1}, produces={"IsGood": 1, "Bad": 1})
+            @guard(lambda self, x: x <= 10)
+            def bad(self, x: int) -> tuple[bool, int]:
+                return False, x
 
         def into(if_too: bool) -> Any:
             @workflow(outputs={"Yes": int, "No": int})
@@ -1670,10 +1676,15 @@ class TestWiring:
                 In = Port[int](direction="in")
                 Out = Port[str](direction="out")
 
-            @action(consumes={"In": 1}, produces={"Out": 1})
-            def count(self, x: int) -> str | None:
+            @action(consumes={"In": 1})
+            @guard(lambda self, x: self.seen + 1 < self.of)
+            def count(self, x: int) -> None:
                 self.seen += 1
-                return {"Out": "done"} if self.seen == self.of else {}
+
+            @action(consumes={"In": 1}, produces={"Out": 1})
+            @guard(lambda self, x: self.seen + 1 == self.of)
+            def last(self, x: int) -> str:
+                return "done"
 
         @workflow(outputs={"Out": str})
         def wf() -> None:
@@ -1687,8 +1698,8 @@ class TestWiring:
             connect(count.Out, "Out")
 
         assert run(wf, out_dir=tmp_path, max_workers=1) == {"Out": ["done"]}
-        # The first of the two has its second item before the last has all.
-        assert fired.index("a2") < fired.index("b3") and fired.index("b1") < fired.index("a3")
+        # The first of the two has its third item before the last has one.
+        assert fired == ["a1", "a2", "a3", "b1", "b2", "b3"]
 
     def test_a_value_from_outside_a_loop_is_used_once(self, tmp_path):
         @task

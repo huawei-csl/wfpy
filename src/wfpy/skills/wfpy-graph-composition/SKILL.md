@@ -194,7 +194,8 @@ when the work in it has ended.
   waits for the branch while the `if_` waits for it, and neither fires.
 - **A loop gives every item at once.** The nodes in its body work side by side, and one may
   have its third item while another has its first. To wait for the work, count: connect what the
-  body gives to a node that knows how many values it waits for.
+  body gives to a node that knows how many values it waits for, with two guarded actions: one
+  counts and sends nothing, the other sends at the last value.
 - **A value from outside a loop is used once**, not for each item. Keep it in the state of a
   node, or send it with the items.
 - **There is no `out`.** `c.out` and `l.out` are refused, with what to write.

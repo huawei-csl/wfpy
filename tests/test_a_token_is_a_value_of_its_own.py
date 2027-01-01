@@ -603,7 +603,8 @@ def _noted(ask: Callable[..., Any]) -> Callable[..., Any]:
 
 
 def _waits_beside(ask: Callable[..., Any], steps: int, noted: bool = True) -> Any:
-    """A value that waits on a guard while another node fires *steps* times.
+    """A value that waits on a guard while another node fires *steps* times,
+    made before it, so that one worker asks the guard between two of those.
     The guard is *ask* itself where it is not *noted*."""
 
     @task
@@ -621,7 +622,7 @@ def _waits_beside(ask: Callable[..., Any], steps: int, noted: bool = True) -> An
 
     @workflow(inputs={"In": object}, outputs={"Out": object, "Ticks": int})
     def flow() -> None:
-        items, ticks, waits = loop(list(range(steps))), Ticks(), Waits()
+        items, waits, ticks = loop(list(range(steps))), Waits(), Ticks()
         connect(items.item, ticks.In)
         connect("In", waits.In)
         connect(ticks.Out, "Ticks")
@@ -688,8 +689,8 @@ def _several() -> Any:
 
     @workflow(inputs={"In": object}, outputs={"Out": object, "Ticks": int})
     def flow() -> None:
-        ticks, several, again = loop(list(range(12))), Several(), Ticks()
-        values = loop([STATE_VALUE[0]] * 3)
+        ticks, values = loop(list(range(12))), loop([STATE_VALUE[0]] * 3)
+        several, again = Several(), Ticks()
         connect(ticks.item, several.Tick)
         connect(ticks.item, again.In)
         connect(values.item, several.In)
@@ -885,7 +886,7 @@ def test_a_guards_change_is_seen_whatever_it_changed(
             change(value)
         return False
 
-    _run(_waits_beside(ask, 4), tmp_path, inputs={"In": make()}, queue_trace=False)
+    _run(_waits_beside(ask, 6), tmp_path, inputs={"In": make()}, queue_trace=False)
     assert len(seen) > 5 and set(seen) == {str(look(make()))}
 
 
@@ -1162,7 +1163,7 @@ def test_a_guard_that_reads_one_token_has_a_copy_of_that_one(
 
     @workflow(inputs={"A": object, "B": object}, outputs={"Out": object, "Ticks": int})
     def flow() -> None:
-        items, ticks, waits = loop(list(range(10))), Ticks(), Waits()
+        items, waits, ticks = loop(list(range(10))), Waits(), Ticks()
         connect(items.item, ticks.In)
         connect("A", waits.A)
         connect("B", waits.B)

@@ -38,7 +38,6 @@ each connection:
 
 from __future__ import annotations
 
-import itertools
 from collections.abc import Iterator, Sized
 from typing import TYPE_CHECKING, Any
 
@@ -343,16 +342,19 @@ def _take(construct: RuntimeActor, branch: str, times: int = 1) -> None:
 
 
 def _give_the_items(construct: RuntimeActor, plan: FifoPlan) -> None:
-    items = _items(construct, plan)
-    for item in items:
+    given = 0
+    for item in _items(construct, plan):
+        # Sent, and so copied, as it is given: a generator may change it for the
+        # next one. A firing that is refused at a later one sends none.
         _tokens.send(plan, construct, "item", item)
-    if items:
-        _take(construct, "body", len(items))
+        given += 1
+    if given:
+        _take(construct, "body", given)
 
 
-def _items(construct: RuntimeActor, plan: FifoPlan) -> list[Any]:
-    """The items of the next list of a loop, whole: of the value written in its
-    call, whose turn it is, or of the one it is sent."""
+def _items(construct: RuntimeActor, plan: FifoPlan) -> Iterator[Any]:
+    """The items of the next list of a loop: of the value written in its call,
+    whose turn it is, or of the one it is sent."""
     record, turns = _record(construct), _wiring(construct).turns
     if turns is not None:
         turns.dequeue()
@@ -361,10 +363,9 @@ def _items(construct: RuntimeActor, plan: FifoPlan) -> list[Any]:
             iterator = iter(value)
         except TypeError as exc:
             raise ControlRefused(not_a_list_message(value, at)) from exc
-        items = _every_item(value, iterator)
-        if items is None:
-            raise ControlRefused(endless_list_message(construct.name, MOST_OF_AN_ITERATOR, at))
-        return items
+        said = endless_list_message(construct.name, MOST_OF_AN_ITERATOR, at)
+        yield from _every_item(value, iterator, ControlRefused(said))
+        return
 
     queue, at = construct.in_queues["iter"][0], record.fed_at
     waits = (tuple(plan.overlay_path_prefix), queue.id, queue.size())
@@ -388,17 +389,16 @@ def _items(construct: RuntimeActor, plan: FifoPlan) -> list[Any]:
     except TypeError as exc:
         said = sent_no_list_message(value, record.fed_by, construct.name, at)
         raise refused(said, "is no list") from exc
-    items = _every_item(value, iterator)
-    if items is None:
-        said = endless_list_message(construct.name, MOST_OF_AN_ITERATOR, at)
-        raise refused(said, f"is an iterator of more than {MOST_OF_AN_ITERATOR} items")
-    return items
+    said = endless_list_message(construct.name, MOST_OF_AN_ITERATOR, at)
+    why = f"is an iterator of more than {MOST_OF_AN_ITERATOR} items"
+    yield from _every_item(value, iterator, refused(said, why))
 
 
-def _every_item(value: Any, iterator: Iterator[Any]) -> list[Any] | None:
-    """Every item of *value*, whatever its length, where it says one; None where
-    it says none and gives more than `MOST_OF_AN_ITERATOR`."""
-    if isinstance(value, Sized):
-        return list(iterator)
-    items = list(itertools.islice(iterator, MOST_OF_AN_ITERATOR + 1))
-    return items if len(items) <= MOST_OF_AN_ITERATOR else None
+def _every_item(value: Any, iterator: Iterator[Any], endless: ControlRefused) -> Iterator[Any]:
+    """Every item of *value*, whatever its length, where it says one; *endless*
+    where it says none and gives more than `MOST_OF_AN_ITERATOR`."""
+    says_its_length = isinstance(value, Sized)
+    for number, item in enumerate(iterator, 1):
+        if number > MOST_OF_AN_ITERATOR and not says_its_length:
+            raise endless
+        yield item

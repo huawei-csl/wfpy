@@ -387,11 +387,37 @@ sinks as actors inside.
   `l.item`. It gives them all at once, as a source does, and the nodes made under
   `with l:` are ordinary nodes: the first may have its third item while the last has
   its first. To wait for the work, connect what the body gives to a node that counts
-  it, as a node that waits for any other number of values does. A value from outside
-  the loop is one value, and is used once: to have it with each item, keep it in the
-  state of a node, or send it with the items. A value sent to a `loop` that is no list
-  or other iterable stops the run with an error, and so does an iterator of more than
-  100,000 items, since wfpy cannot tell whether it ends. A list may have any length.
+  it, as a node that waits for any other number of values does:
+
+  ```python
+  @task
+  class AllDone:
+      """One value, once `of` values have come."""
+
+      of: int
+      seen: int = 0
+
+      class Ports:
+          In = Port[int](direction="in")
+          Out = Port[int](direction="out")
+
+      @action(consumes={"In": 1})
+      @guard(lambda self, value: self.seen + 1 < self.of)
+      def count(self, value: int) -> None:
+          self.seen += 1
+
+      @action(consumes={"In": 1}, produces={"Out": 1})
+      @guard(lambda self, value: self.seen + 1 == self.of)
+      def last(self, value: int) -> int:
+          self.seen = 0
+          return self.of
+  ```
+
+  A value from outside the loop is one value, and is used once: to have it with each
+  item, keep it in the state of a node, or send it with the items. A value sent to a
+  `loop` that is no list or other iterable stops the run with an error, and so does an
+  iterator of more than 100,000 items, since wfpy cannot tell whether it ends. A list
+  may have any length.
 - **What both have in common.** A port given to `if_()` or `loop()` is a connection:
   `c = if_(p.Out)` is `c = if_()` with `connect(p.Out, c.cond)`, and `l = loop(s.Out)`
   is `l = loop()` with `connect(s.Out, l.iter)`. A workflow's own input is connected by

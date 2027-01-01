@@ -718,6 +718,30 @@ def test_the_readme_s_example_gives_what_it_says(tmp_path: Path) -> None:
         assert given == {"Result": [15, 8]}
 
 
+def test_the_concept_page_s_counting_node_waits_for_the_work(tmp_path: Path) -> None:
+    file = tmp_path / "wf.py"
+    file.write_text(
+        "from wfpy import Port, action, connect, guard, loop, task, workflow\n\n"
+        + NUMBER_TASKS
+        + _block("docs/dataflow-concepts.md", "class AllDone")
+        + """
+
+@workflow(outputs={"Twice": int, "Done": int})
+def both():
+    l = loop([1, 2, 3, 4, 5, 6])
+    with l:
+        d = Double()
+        connect(l.item, d.In)
+    a = AllDone(of=3)
+    connect(d.Out, a.In)
+    connect(d.Out, "Twice")
+    connect(a.Out, "Done")
+"""
+    )
+    given = run(_load_module(str(file)).both, out_dir=tmp_path / "out")
+    assert given == {"Twice": [2, 4, 6, 8, 10, 12], "Done": [3, 3]}
+
+
 @pytest.mark.parametrize(("number", "gives"), [(30, 15), (4, 8)])
 def test_the_concept_page_s_example_gives_what_it_says(
     tmp_path: Path, number: int, gives: int
