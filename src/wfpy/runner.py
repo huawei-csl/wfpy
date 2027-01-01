@@ -56,7 +56,6 @@ import wfpy._run_folder as _run_folder
 import wfpy._stop_runtime as _stop_runtime
 import wfpy._tokens as _tokens
 import wfpy._viewer_files as _viewer_files
-from wfpy._file_names import output_file
 from wfpy._stdio_runtime import say
 from wfpy._generation_runtime import GENERATION_TRANSPORTS, LocalModels
 from wfpy._generation_runtime import failed_firing as failed_generation
@@ -67,7 +66,12 @@ from wfpy._elicitation_runtime import ElicitationCancelled
 from wfpy._failure_fields import fields_of
 from wfpy import _agent_firing_events
 from wfpy._action_keys import listed, name_in, quoted
-from wfpy._agent_io_runtime import ReplyLacksPorts, ReplyNamesOther, ReplyNotOfPort
+from wfpy._agent_io_runtime import (
+    ReplyEchoesExample,
+    ReplyLacksPorts,
+    ReplyNamesOther,
+    ReplyNotOfPort,
+)
 from wfpy._agent_text import AgentText, secret_values
 from wfpy._mock_agent_runtime import MOCK_TRANSPORT, MOCK_VALUES
 from wfpy._node_names import function_of
@@ -75,6 +79,7 @@ from wfpy._node_rules import (
     NodeRuleBroken,
     mock_refused,
     node_name,
+    reply_echoes,
     reply_lacks,
     reply_names_other,
     reply_refused,
@@ -353,6 +358,25 @@ def _final_queues(queue: "Queue") -> Iterator["Queue"]:
         yield queue
 
 
+def _turns_of(actor: "RuntimeActor") -> tuple[Any, ...]:
+    """An agent's turns as a firing begins: its conversation, the ends of its
+    replies beside it, and its CLI sessions. Copies of the lists, since a
+    firing adds to them in place; the messages are not changed after they
+    are added, so they are not copied."""
+    return (
+        list(actor.chat_history),
+        list(actor.reply_ends),
+        dict(actor.agent_cli_session_ids),
+    )
+
+
+def _put_back_turns(actor: "RuntimeActor", turns: tuple[Any, ...]) -> None:
+    """Put back what `_turns_of` kept, for a firing that did not happen: the
+    checkpoint, the run's record and a resume have the history it had
+    before."""
+    actor.chat_history, actor.reply_ends, actor.agent_cli_session_ids = turns
+
+
 class _atomic_firing:
     """A firing happens whole or not at all.
 
@@ -377,9 +401,13 @@ class _atomic_firing:
     the end) leaves no output where a worker downstream could have taken
     it, and none in a checkpoint beside the inputs given back. The counters
     the firing spent (its fire count, an agent's firings without input) are
-    put back with its inputs. What the action did beyond its tokens and
-    counters (its task's fields, a conversation, the shared context, files)
-    is not undone, as when an action raises.
+    put back with its inputs, and so are an agent's turns: its conversation
+    and its reply ends as they were, and its CLI sessions (one the firing
+    opened goes). A resume then fires it again with the history it had
+    before, and the agent no longer reads its own attempt. What the action
+    did beyond its tokens, counters and turns (its task's fields, the
+    shared context, files, the turns an OpenCode session it had before
+    keeps on its server) is not undone, as when an action raises.
 
     Its journal entry is written by `journal`, after the body and before the
     outputs are queued, so that an entry of a consumer always follows its
@@ -481,6 +509,8 @@ class _atomic_firing:
                 for q in _final_queues(queue)
             )  # fmt: skip
         if actor is not None:
+            # What a firing that does not happen did not say (`_turns_of`).
+            self._turns = _turns_of(actor)
             self._counters = (actor.fire_count, actor.agent_fire_budget)
         _firing_log.taken = self.taken
         _firing_log.put = self.put
@@ -531,6 +561,7 @@ class _atomic_firing:
         for queue, value in reversed(self.taken):
             queue.give_back(value)
         if self._actor is not None:
+            _put_back_turns(self._actor, self._turns)
             self._actor.fire_count, self._actor.agent_fire_budget = self._counters
 
     def _remove_copies(self) -> None:
@@ -2662,7 +2693,7 @@ def _step_agent(
             # A mock says the same again: a value of another type, or for a
             # port it has not, fails at once.
             if transport_mode == MOCK_TRANSPORT and isinstance(
-                exc, (ReplyNotOfPort, ReplyNamesOther)
+                exc, (ReplyNotOfPort, ReplyNamesOther, ReplyEchoesExample)
             ):
                 break
             # Fallback: only plain-text single-file outputs bypass parse repair.
@@ -2772,6 +2803,13 @@ def _step_agent(
             node_name(actor, plan),
             parse_error.key,
             list(meta.output_ports),
+            _reply_end_note(),
+            0 if transport_mode == MOCK_TRANSPORT else AGENT_MAX_OUTPUT_REPAIR_ATTEMPTS,
+            meta.cls,
+        ) from None
+    if isinstance(parse_error, ReplyEchoesExample):
+        raise reply_echoes(
+            node_name(actor, plan),
             _reply_end_note(),
             0 if transport_mode == MOCK_TRANSPORT else AGENT_MAX_OUTPUT_REPAIR_ATTEMPTS,
             meta.cls,
@@ -3212,11 +3250,15 @@ def _step_agent(
     if plan.validator_registry:
         for port_name, pd in meta.output_ports.items():
             if _is_resource_type(pd.port_type):
-                # All File outputs are now materialized into _agent_out_dir
-                out_file = output_file(
-                    _agent_out_dir, actor.name, port_name, actor.fire_count, pd.ext or ".txt"
-                )
-                file_path = str(out_file)
+                # The file the firing sends, as the last reply gave it: a
+                # value that is no file's path (a null the port takes, which
+                # is a token) has nothing here to validate, and a file an
+                # earlier reply of the firing wrote is not what is sent.
+                sent = materialized.get(port_name)
+                if not isinstance(sent, str):
+                    continue
+                out_file = Path(sent)
+                file_path = sent
                 if not out_file.exists():
                     continue
                 run_port_validators(

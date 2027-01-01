@@ -1251,6 +1251,18 @@ def reply_names_other(
     return _broken(words, _place_of_class(agent))
 
 
+def reply_echoes(node: str, note: str, asked: int, agent: type) -> NodeRuleBroken:
+    """The error of a firing of ``agent``, its class, the node ``node``, whose
+    reply gave back the example of wfpy's request after the model was asked
+    ``asked`` more times (`_agent_io_runtime.ReplyEchoesExample`)."""
+    words = (
+        f"{node}'s reply gives back the example wfpy showed, not values of its own{note}",
+        (f"wfpy asked the model {_again(asked)}. " if asked else "")
+        + "Say in the prompt what each output port gets.",
+    )
+    return _broken(words, _place_of_class(agent))
+
+
 def mock_refused(
     where: str, port: str, form: _port_types.Form, value: Any, given: bool, agent: type
 ) -> NodeRuleBroken:

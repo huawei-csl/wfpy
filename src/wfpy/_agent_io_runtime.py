@@ -805,6 +805,19 @@ class ReplyNamesOther(ValueError):
         super().__init__(f"Agent returned undeclared output '{key}'.")
 
 
+class ReplyEchoesExample(ValueError):
+    """An agent's reply gives back the example of wfpy's repair prompt, its
+    placeholders in place of values (`_matches_repair_example_outputs`). The
+    message is for the model, which is asked again with it; the person reads
+    `_node_rules.reply_echoes`."""
+
+    def __init__(self) -> None:
+        super().__init__(
+            "Your reply gave back the example of the request, not values of your own: "
+            "replace each placeholder with the port's real value."
+        )
+
+
 def takes_null(desc: Any) -> bool:
     """Whether a port's type says that ``None`` is one of its values (``str |
     None``): a null a reply gives it is a token. A port of no type, or of
@@ -1000,16 +1013,26 @@ def _matches_repair_example_outputs(
     outputs: dict[str, Any],
     output_ports: dict[str, Any],
 ) -> bool:
-    """Detect exact echoing of the repair template example for multi-output agents."""
+    """Whether a reply of an agent of several ports gives back the example of
+    the repair prompt: each port whose example is a placeholder holds it, and
+    one port at least has one. A number or a truth value of the example
+    (``0``, ``0.0``, ``True``) is a value a right reply gives of its own, a
+    mock's ``0`` and a model's zeros among them, so it is not compared: a
+    reply of such ports alone is never the example."""
 
     if len(output_ports) < 2:
         return False
+    compared = 0
     for port_name, desc in output_ports.items():
         if port_name not in outputs:
             return False
-        if outputs[port_name] != _sample_agent_output_value(desc):
+        example = _sample_agent_output_value(desc)
+        if isinstance(example, (bool, int, float)):
+            continue
+        if outputs[port_name] != example:
             return False
-    return True
+        compared += 1
+    return compared > 0
 
 
 def _validate_agent_output_keys(
@@ -1043,7 +1066,7 @@ def _validate_agent_output_keys(
         raise ReplyLacksPorts(missing)
 
     if _matches_repair_example_outputs(outputs, output_ports):
-        raise ValueError("Agent response echoed repair example outputs instead of real content.")
+        raise ReplyEchoesExample()
     return outputs
 
 

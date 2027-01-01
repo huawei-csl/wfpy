@@ -2106,6 +2106,90 @@ def test_an_empty_text_for_a_file_port_is_an_empty_file(tmp_path: Path, replies:
     assert len(replies.asked) == 1
 
 
+#: A check that refuses a file with "bad" in it.
+BAD_IN_FILE = "import sys; sys.exit('bad' in open(sys.argv[1]).read())"
+
+
+def test_the_validator_of_a_file_port_reads_the_null_the_repair_gave(
+    tmp_path: Path, replies: Any
+) -> None:
+    """A check sends the first reply's file back, and the repair answers null
+    for the "File | None" port: the null is sent as a token, and the port's
+    own validator reads what is sent, never the file of the first reply."""
+    check = {"cmd": sys.executable, "args": ["-c", BAD_IN_FILE, "{file}"]}
+
+    @agent(prompt="Write it.", transport="http", output_validators=[check])
+    class Writer:
+        class Ports:
+            In = Port[str](direction="in")
+            Out = Port[int](direction="out")
+            Doc = Port[typing.Optional[wfpy.File]](
+                direction="out", ext=".json", validate=["json.parse"]
+            )
+
+    @workflow(inputs={"In": str}, outputs={"Out": object, "Doc": object})
+    def flow() -> None:
+        w = Writer()
+        connect("In", w.In)
+        connect(w.Out, "Out")
+        connect(w.Doc, "Doc")
+
+    replies.texts = [
+        '{"outputs": {"Out": 1, "Doc": "{bad"}}',
+        '{"outputs": {"Out": 2, "Doc": null}}',
+    ]
+    assert run(flow, {"In": "x"}, out_dir=tmp_path) == {"Out": [2], "Doc": [None]}
+    assert len(replies.asked) == 2
+
+
+#: Replies whose ports' examples are numbers or truth values: no placeholder,
+#: so each is a reply of its own, a model's zeros too.
+NO_PLACEHOLDER = {
+    "two int ports, zeros": (int, int, '{"outputs": {"Out": 0, "Note": 0}}', 0),
+    "a float and an int": (float, int, '{"outputs": {"Out": 0.0, "Note": 0}}', 0.0),
+    "two truths": (bool, bool, '{"outputs": {"Out": true, "Note": true}}', True),
+}
+
+
+@pytest.mark.parametrize("row", NO_PLACEHOLDER.values(), ids=list(NO_PLACEHOLDER))
+def test_a_reply_of_numbers_is_never_the_example(
+    tmp_path: Path, replies: Any, row: tuple[Any, Any, str, Any]
+) -> None:
+    out, note, text, gives = row
+    replies.texts = [text]
+    result = run(_of_an_agent("http", out, Note=note), {"In": "x"}, out_dir=tmp_path)
+    assert result == {"Out": [gives]}
+    assert len(replies.asked) == 1
+
+
+@pytest.mark.parametrize(("out", "gives"), [(int, 0), (float, 0.0)], ids=["int", "float"])
+def test_a_mock_of_number_ports_is_never_the_example(tmp_path: Path, out: Any, gives: Any) -> None:
+    """A mock gives 0 to a port of numbers, as the example does."""
+    result = run(_of_an_agent("mock", out, Note=int), {"In": "x"}, out_dir=tmp_path)
+    assert result == {"Out": [gives]}
+
+
+def test_a_reply_that_gives_back_the_example_is_asked_again_and_fails(
+    tmp_path: Path, replies: Any
+) -> None:
+    echo = '{"outputs": {"Out": "<replace with real value>", "Note": 0}}'
+    replies.texts = [echo]
+    with pytest.raises(NodeRuleBroken) as caught:
+        run(_of_an_agent("http", str, Note=int), {"In": "x"}, out_dir=tmp_path)
+    assert caught.value.at == (__file__, RATER)
+    assert str(caught.value) == (
+        "r's reply gives back the example wfpy showed, not values of its own. "
+        f"See line {RATER} of test_node_rules.py. wfpy asked the model again twice. "
+        "Say in the prompt what each output port gets."
+    )
+    assert len(replies.asked) == 3
+    assert "Your reply gave back the example of the request" in replies.asked[1]
+    replies.asked.clear()
+    replies.texts = [echo, '{"outputs": {"Out": "done", "Note": 0}}']
+    result = run(_of_an_agent("http", str, Note=int), {"In": "x"}, out_dir=tmp_path / "again")
+    assert result == {"Out": ["done"]} and len(replies.asked) == 2
+
+
 #: The types of one port whose reply, when it does not parse, is taken whole.
 TAKES_TEXT = {
     "str": str,

@@ -1171,7 +1171,7 @@ class TestAgentOutputParsing:
 
         import pytest
 
-        with pytest.raises(ValueError, match="echoed repair example"):
+        with pytest.raises(ValueError, match="gave back the example of the request"):
             _parse_agent_outputs(
                 '{"outputs":{"Proposal":{"replace_with_real_output":true},"Optimized":"// Replace with real content\\n"}}',
                 ports,
