@@ -25,7 +25,7 @@ import wfpy._journal_runtime as journal_runtime
 import wfpy._step_external_runtime as external_runtime
 import wfpy._tokens as tokens
 import wfpy.runner as runner
-from wfpy import File, Port, action, agent, connect, guard, if_, loop, run, task, tool, workflow
+from wfpy import File, Port, action, agent, connect, guard, run, task, tool, workflow
 from wfpy._checkpoint_runtime import decode
 from wfpy._node_rules import NodeRuleBroken
 
@@ -503,23 +503,9 @@ def a_child_with_no_input() -> None:
 
 
 @workflow(inputs={"Text": str}, outputs={"Nested": str, "Beside": str})
-def a_child_in_a_branch() -> None:
-    beside, chosen = Bang(), if_(True)
-    with chosen.then:
-        c = child()
-        connect("Text", c.Text)
-        connect(c.Out, chosen.from_then)
-    connect(chosen.result, "Nested")
-    connect("Text", beside.In)
-    connect(beside.Out, "Beside")
-
-
-@workflow(inputs={"Text": str}, outputs={"Nested": str, "Beside": str})
-def a_child_in_a_body() -> None:
-    beside, each = Bang(), loop(["p", "q"])
-    with each:
-        c = child()
-        connect(each.item, c.Text)
+def a_child_given_two() -> None:
+    o, c, beside = Twice(), child(), Bang()
+    connect(o.Out, c.Text)
     connect(c.Out, "Nested")
     connect("Text", beside.In)
     connect(beside.Out, "Beside")
@@ -541,7 +527,7 @@ def _steps(run_dir: Path) -> list[tuple[str, int]]:
 
 @pytest.mark.parametrize(
     "flow",
-    [one_child, a_child_in_a_child, a_child_with_no_input, a_child_in_a_branch, a_child_in_a_body],
+    [one_child, a_child_in_a_child, a_child_with_no_input, a_child_given_two],
     ids=lambda flow: flow.__name__,
 )
 def test_a_nested_workflow_at_work_as_the_run_fails_goes_on_in_the_resume(

@@ -1529,7 +1529,7 @@ def test_an_interrupt_of_the_run_ends_a_request_in_flight_from_another_thread(
 
 _INTERRUPTED = """
 import json, os, signal, sys, threading, time
-from wfpy import File, Port, agent, connect, loop, run, workflow
+from wfpy import File, Port, agent, connect, run, workflow
 
 # A process started in the background inherits SIGINT ignored.
 signal.signal(signal.SIGINT, signal.default_int_handler)
@@ -1540,25 +1540,14 @@ class Draw:
         Subject = Port[str](direction="in")
         A = Port[File](direction="out", ext=".png")
 
-if sys.argv[3] == "loop":
-    @workflow(outputs={"A": File})
-    def flow():
-        lp = loop(["a fox"])
-        with lp:
-            d = Draw()
-            connect(lp.item, d.Subject)
-            connect(d.A, "A")
-    inputs = {}
-else:
-    @workflow(inputs={"Subject": str}, outputs={"A": File})
-    def flow():
-        d = Draw()
-        connect("Subject", d.Subject)
-        connect(d.A, "A")
-    inputs = {"Subject": "a fox"}
+@workflow(inputs={"Subject": str}, outputs={"A": File})
+def flow():
+    d = Draw()
+    connect("Subject", d.Subject)
+    connect(d.A, "A")
 
 def interrupt():
-    while not os.path.exists(sys.argv[4]):
+    while not os.path.exists(sys.argv[3]):
         time.sleep(0.02)
     sent["at"] = time.monotonic()
     os.kill(os.getpid(), signal.SIGINT)
@@ -1566,7 +1555,7 @@ def interrupt():
 sent = {}
 threading.Thread(target=interrupt, daemon=True).start()
 try:
-    run(flow, inputs, out_dir=sys.argv[1], run_id="r", source_path=sys.argv[2])
+    run(flow, {"Subject": "a fox"}, out_dir=sys.argv[1], run_id="r", source_path=sys.argv[2])
     print(json.dumps({"interrupted": False}))
 except KeyboardInterrupt:
     print(json.dumps({"interrupted": True, "after_s": time.monotonic() - sent["at"],
@@ -1575,13 +1564,11 @@ except KeyboardInterrupt:
 
 
 @pytest.mark.skipif(os.name != "posix", reason="SIGINT to itself")
-@pytest.mark.parametrize("body", ["worker", "loop"])
 def test_ctrl_c_during_a_request_ends_the_run_promptly(
-    tmp_path: Path, stand_ins: Callable[..., StandIn], body: str
+    tmp_path: Path, stand_ins: Callable[..., StandIn]
 ) -> None:
-    """A Ctrl-C while the server makes the image, for an agent of the workflow
-    and one in a ``loop()`` body: the run ends within 3 s, the connection is
-    closed, and one request was sent."""
+    """A Ctrl-C while the server makes the image: the run ends within 3 s, the
+    connection is closed, and one request was sent."""
     stand_in = stand_ins("openai")
     stand_in.slow_s = 60.0
     source = _project(tmp_path, stand_in)
@@ -1606,7 +1593,7 @@ def test_ctrl_c_during_a_request_ends_the_run_promptly(
     }
     started = time.monotonic()
     done = subprocess.run(
-        [sys.executable, str(script), str(tmp_path / "out"), source, body, str(flag)],
+        [sys.executable, str(script), str(tmp_path / "out"), source, str(flag)],
         capture_output=True,
         text=True,
         env=env,

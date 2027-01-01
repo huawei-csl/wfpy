@@ -12,11 +12,10 @@ no lock of the plan or of the process is left held, and the next ``run()``
 works. The storm sends real SIGINTs from another process
 (``tests/manual/storm_run_interrupts.py``, a short form here). The rest are
 the rows of the design, each in a child process sent a real SIGINT, by its
-pid or to its process group: an action of a node, one in a loop's body,
-the second Ctrl-C, ``run()`` as a library, the import, a ``local``
-generation on the fake engine, an ``http-media`` request at a stand-in;
-the files each leaves, and a resume that gives an uninterrupted run's
-outputs.
+pid or to its process group: an action of a node, the second Ctrl-C,
+``run()`` as a library, the import, a ``local`` generation on the fake
+engine, an ``http-media`` request at a stand-in; the files each leaves, and
+a resume that gives an uninterrupted run's outputs.
 """
 
 from __future__ import annotations
@@ -46,7 +45,7 @@ from typing import Any, Callable
 import pytest
 
 import wfpy
-from wfpy import Port, action, connect, guard, loop, runner, task, workflow
+from wfpy import Port, action, connect, guard, runner, task, workflow
 from wfpy import _journal_runtime as journal_runtime
 from wfpy import _stop_runtime as stop_runtime
 
@@ -317,7 +316,7 @@ def _left_behind(plans: list[Any]) -> list[str]:
         wrong.append(f"threads left: {alive}")
     for plan in plans:
         locks = [plan._scheduler_condition, plan._parallel_lock, plan._context_lock]
-        locks += [q._lock for q in (*plan.all_queues, *plan.inner_queues)]
+        locks += [q._lock for q in plan.all_queues]
         if not all(_free(lock) for lock in locks):
             wrong.append("a lock of the plan held")
     for module, name in (
@@ -612,8 +611,8 @@ def test_a_failure_reaches_the_caller_as_the_same_object_and_leaves_their_contex
 ) -> None:
     """On the main thread: an exception of the run is the very object the
     action raised, its traceback through the action. Every firing is on a
-    worker's thread, one in a loop's body too: it sees none of the caller's
-    context variables, and what it sets there is no one else's."""
+    worker's thread: it sees none of the caller's context variables, and
+    what it sets there is no one else's."""
     raised: list[BaseException] = []
     seen: list[str] = []
 
@@ -643,11 +642,9 @@ def test_a_failure_reaches_the_caller_as_the_same_object_and_leaves_their_contex
 
     @workflow(outputs={"Out": int})
     def looks() -> None:
-        lp = loop([1])
-        with lp:
-            look = Looks()
-            connect(lp.item, look.In)
-            connect(look.Out, "Out")
+        one, look = _One(), Looks()
+        connect(one.Out, look.In)
+        connect(look.Out, "Out")
 
     @workflow(outputs={"Out": str})
     def fails() -> None:
@@ -860,7 +857,7 @@ def _alive(pid: int) -> bool:
 _FLOW = '''
 import os, subprocess, sys, time
 from pathlib import Path
-from wfpy import File, Port, action, agent, connect, guard, loop, task, workflow
+from wfpy import File, Port, action, agent, connect, guard, task, workflow
 
 MARKS = Path(os.environ["MARKS"])
 MARKS.mkdir(parents=True, exist_ok=True)
@@ -958,15 +955,6 @@ def worker():
     s, w = Src(), Slow()
     connect(s.Out, w.In)
     connect(w.Out, "Out")
-
-
-@workflow(outputs={"Out": str})
-def body():
-    lp = loop([1, 2, 3])
-    with lp:
-        w = Slow()
-        connect(lp.item, w.In)
-        connect(w.Out, "Out")
 
 
 @workflow(outputs={"Out": str})
@@ -1191,44 +1179,6 @@ def test_one_ctrl_c_waits_for_the_firing_on_a_worker_and_resumes(tmp_path: Path,
     )
     whole_code, whole_out, whole_err, _ = _ended(whole, 60)
     assert whole_code == 0, whole_err
-    assert _outputs(stdout) == _outputs(whole_out) != ""
-
-
-@pytestmark_posix
-def test_one_ctrl_c_in_a_loop_body_stops_between_two_of_its_firings(tmp_path: Path) -> None:
-    """The body's firing is not interrupted, and the run stops after it,
-    before the same node takes its next item."""
-    source = _project(tmp_path)
-    out = tmp_path / "out"
-    proc = _wfpy(
-        tmp_path, "run", str(source), "--workflow", "body", "--out-dir", str(out), "--run-id", "r"
-    )
-    _wait_for(tmp_path / "marks" / "slow-1", proc)
-    _interrupt(proc, "pid")
-    code, stdout, stderr, _ = _ended(proc, 30)
-    assert code == -signal.SIGINT and "Traceback" not in stderr, stderr
-    said = _lines(stderr)
-    assert len(said) == 2 and "waiting for w (an action)" in said[0], said
-    assert "w finished" in stdout and not (tmp_path / "marks" / "slow-2").exists()
-    run_dir = out / "r"
-    assert (run_dir / "run.wf-checkpoint.json").is_file()
-    quick = {**_env(tmp_path), "SLOW_S": "0.05"}
-    resumed = _as_printed(tmp_path, said[1], env=quick)
-    code, stdout, stderr, _ = _ended(resumed, 60)
-    assert code == 0, stderr
-    whole = _wfpy(
-        tmp_path,
-        "run",
-        str(source),
-        "--workflow",
-        "body",
-        "--out-dir",
-        str(out),
-        "--run-id",
-        "whole",
-        env=quick,
-    )
-    _, whole_out, _, _ = _ended(whole, 60)
     assert _outputs(stdout) == _outputs(whole_out) != ""
 
 
@@ -2113,8 +2063,8 @@ def test_a_stop_at_once_names_a_step_its_files_hold(tmp_path: Path, order: str) 
     assert _outputs(stdout) == _outputs(whole_out) != ""
 
 
-def _step(actor: str, seq: int, kind: str = "internal") -> dict[str, Any]:
-    return {"actorInstanceName": actor, "actorKind": kind, "journalSeq": seq}
+def _step(actor: str, seq: int) -> dict[str, Any]:
+    return {"actorInstanceName": actor, "actorKind": "internal", "journalSeq": seq}
 
 
 @pytest.mark.parametrize(
@@ -2138,18 +2088,12 @@ def _step(actor: str, seq: int, kind: str = "internal") -> dict[str, Any]:
             {1: ["x"], 2: ["x", "x"]},
             id="after-the-last-step",
         ),
-        pytest.param(
-            [_step("x", 1), _step("lp", 3, "control-loop"), _step("x", 4)],
-            ["x", "body", "lp", "x"],
-            {1: ["x"], 2: ["x", "lp"], 3: ["x", "lp", "x"]},
-            id="before-a-loop-s-step",
-        ),
     ],
 )
 def test_a_firing_no_step_holds_is_past_every_step(
     tmp_path: Path, steps: list[dict[str, Any]], entries: list[str], held: dict[int, list[str]]
 ) -> None:
-    """An actor the trace never shows is held by no step, a loop's neither: a
+    """An actor the trace never shows is held by no step: a
     top-level firing whose step a stop at once kept out of the trace, or a
     firing inside a nested workflow that has no step, came before a later
     step's line and was replayed at that step, though no step holds it (and
@@ -4458,8 +4402,7 @@ def test_a_stop_at_once_waits_for_the_record_beside_the_processes_end_and_for_a_
 
 
 @pytestmark_posix
-@pytest.mark.parametrize("shape", ["worker", "loop"])
-def test_a_storm_of_sigints_leaves_nothing_held(tmp_path: Path, shape: str) -> None:
+def test_a_storm_of_sigints_leaves_nothing_held(tmp_path: Path) -> None:
     """``tests/manual/storm_run_interrupts.py``, short: a SIGINT at a random
     moment of each of sixty runs, a fifth of them two."""
     script = Path(__file__).resolve().parent / "manual" / "storm_run_interrupts.py"
@@ -4467,8 +4410,6 @@ def test_a_storm_of_sigints_leaves_nothing_held(tmp_path: Path, shape: str) -> N
         tmp_path,
         script,
         str(tmp_path / "out"),
-        "--shape",
-        shape,
         "--passes",
         "60",
         "--twice",

@@ -1,16 +1,15 @@
 """A stop at once inside a composite firing, and its resume.
 
-A nested workflow is a composite: the trace has one step for its firing, at
-its end, and none for the firings inside it. An `if_` and a `loop` are none:
-the nodes of a branch and of a body have their own steps, so nothing that
-ended there is past the last step. A stop at once that cuts a firing inside a
-nested workflow leaves that one's firing without a step, and the firings that
-ended inside it whole in the journal. They have happened: the record names each
-(``firingsEndedPastTheStep``), and the run is continued from its journal
-(``resumeBy`` ``journal``, ``--resume-from`` with no ``--at-step``), which
-takes every firing that ended as done, so that only the firing the stop cut
-runs again. Run again at a step (``--at-step``), it replays what the trace's
-steps up to it hold, and runs the rest, an edited node included.
+A nested workflow is a composite: the trace has one step for its firing, at its
+end, and none for the firings inside it. A stop at once that cuts a firing
+inside a nested workflow leaves that one's firing without a step, and the
+firings that ended inside it whole in the journal. They have happened: the
+record names each (``firingsEndedPastTheStep``), and the run is continued from
+its journal (``resumeBy`` ``journal``, ``--resume-from`` with no
+``--at-step``), which takes every firing that ended as done, so that only the
+firing the stop cut runs again. Run again at a step (``--at-step``), it replays
+what the trace's steps up to it hold, and runs the rest, an edited node
+included.
 
 Each shape is `wfpy run` in a process of its own, stopped by two SIGINTs
 once its holding task has started (`H`, `D2`, after the firings before it
@@ -33,7 +32,7 @@ from typing import Any
 import pytest
 
 import wfpy
-from wfpy import Port, action, agent, connect, context, guard, if_, loop, run, task, workflow
+from wfpy import Port, action, agent, connect, context, guard, run, task, workflow
 
 
 def _count(name: str) -> None:
@@ -286,38 +285,6 @@ def two_levels() -> None:
     connect(i.Note, "Note")
 
 
-@workflow(inputs={"In": str}, outputs={"Out": str})
-def in_a_branch() -> None:
-    a = A()
-    connect("In", a.In)
-    cond = if_(True)
-    with cond.then:
-        b = B()
-        m = M()
-        e = E()
-        h = H()
-        connect(a.Out, b.In)
-        connect(b.Out, m.In)
-        connect(m.Out, e.In)
-        connect(e.Out, h.In)
-        connect(h.Out, "Out")
-
-
-@workflow(outputs={"Out": str})
-def in_a_body() -> None:
-    items = loop(["x"])
-    with items:
-        b = B()
-        m = M()
-        e = E()
-        h = H()
-        connect(items.item, b.In)
-        connect(b.Out, m.In)
-        connect(m.Out, e.In)
-        connect(e.Out, h.In)
-        connect(h.Out, "Out")
-
-
 @workflow(outputs={"Out": str})
 def recorded() -> None:
     p = P()
@@ -463,20 +430,6 @@ def _fired(instances: list[str]) -> Counter[str]:
             {"A": 1, "B": 1, "M": 1, "E": 1, "D1": 1, "M2": 1, "D2": 2, "C": 1},
             {"Note": ["m e"]}, {"Out": ["m2 d2 c"], "Note": ["m e"]},
             id="a-workflow-in-a-nested-one",
-        ),
-        pytest.param(
-            "in_a_branch", ["-i", "In=hi"], "h",
-            [],
-            {"A": 1, "B": 1, "M": 1, "E": 1, "H": 2},
-            {}, {"Out": ["m e h"]},
-            id="an-if-branch",
-        ),
-        pytest.param(
-            "in_a_body", [], "h",
-            [],
-            {"B": 1, "M": 1, "E": 1, "H": 2},
-            {}, {"Out": ["m e h"]},
-            id="a-loop-body",
         ),
     ],
 )  # fmt: skip
@@ -716,7 +669,6 @@ def test_a_finished_runs_steps_hold_every_firing(tmp_path: Path) -> None:
     try:
         for name, flow, inputs in (
             ("one", one_level, {"In": "hi"}), ("two", two_levels, {"In": "hi"}),
-            ("branch", in_a_branch, {"In": "hi"}), ("body", in_a_body, None),
         ):  # fmt: skip
             folder = tmp_path / name
             run(flow, inputs=inputs, out_dir=str(tmp_path), run_id=name)
