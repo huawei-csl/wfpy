@@ -1323,6 +1323,53 @@ def test_a_run_stopped_by_no_list_says_how_it_is_run_again(tmp_path: Path, worke
             run(_wf(file), out_dir=str(tmp_path / "on"), resume_from=str(folder), at_step=later)
 
 
+#: The ways from `s`, which sends a list and then a 5, to the loop `l`.
+TWICE = "s = Send(values=[[1], 5])\np = Send(values=[True, True])\nc = if_(p.Out)\n"
+SIDE = "connect(s.Out, c.from_then)\n"
+HANDED_ON = {
+    "into-a-branch": TWICE
+    + """with c.then:
+    l = loop(s.Out)
+    with l:
+        k = Tag(tag="k")
+        connect(l.item, k.In)
+        connect(k.Out, "Item")""",
+    "through-the-result": TWICE + SIDE + "l = loop(c.result)" + BODY,
+    "through-two-results": TWICE
+    + SIDE
+    + "d = if_(c.result)\nconnect(c.result, d.from_then)\nl = loop(d.result)"
+    + BODY,
+    "out-of-a-nested-workflow": 'q = Send(values=[1])\nconnect(q.Out, "Seen")\n'
+    "h = inside()\nl = loop(h.Res)" + BODY,
+}
+INSIDE = (
+    '@workflow(outputs={"Res": object})\ndef inside() -> None:\n'
+    + "".join(f"    {line}\n" for line in (TWICE + SIDE).splitlines())
+    + '    connect(c.result, "Res")\n\n\n'
+)
+
+
+@pytest.mark.parametrize("row", HANDED_ON)
+def test_the_step_named_is_before_the_node_that_made_the_value(tmp_path: Path, row: str) -> None:
+    """An `if_` between the two makes nothing: a run again at a step that holds
+    the firing of `s` is given the 5 again, whoever handed it on since."""
+    file = tmp_path / "wf.py"
+    file.write_text(written(HANDED_ON[row], HEAD + INSIDE), encoding="utf-8")
+    with pytest.raises(TypeError, match="sent 5 to the loop l"):
+        run(_wf(file), out_dir=str(tmp_path / "out-wf"), max_workers=1)
+    folder = _run_folder(tmp_path)
+    at = json.loads((folder / "run.wf-run.json").read_text())["error"]["resumableAtStep"]
+    steps = json.loads((folder / "run.wf-queues.json").read_text())["steps"]
+    sends = [n for n, step in enumerate(steps) if step["actorInstanceName"] in ("s", "h")]
+    assert at == sends[-1]
+    file.write_text(file.read_text().replace("[[1], 5]", "[[1], [2]]"))
+    again = run(_wf(file), out_dir=str(tmp_path / "at"), resume_from=str(folder), at_step=at)
+    assert again["Item"] == ["k1", "k2"]
+    for later in range(at + 1, len(steps) + 1):
+        with pytest.raises(TypeError, match="sent 5 to the loop l"):
+            run(_wf(file), out_dir=str(tmp_path / "on"), resume_from=str(folder), at_step=later)
+
+
 # ── A run of the earlier reading ─────────────────────────────────────
 
 

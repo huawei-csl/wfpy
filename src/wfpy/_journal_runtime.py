@@ -166,6 +166,9 @@ class Journal:
         """Append one completed firing; returns its sequence number."""
         path = actor_path(plan, actor)
         entry: dict[str, Any] = {"actor": path, "fireCount": actor.fire_count}
+        if actor.control is not None:
+            # Its tokens are another node's, handed on (`step_before_sent`).
+            entry["control"] = actor.control.kind
         if replayed:
             entry["replayed"] = True
         try:
@@ -640,37 +643,47 @@ def step_before_sent(
         entries, steps = load_journal(run_dir)[1], _steps_of(run_dir)
     except (OSError, ValueError):
         return 0
-    here = "/".join(plan_path)
-
-    def beside(entry: dict[str, Any]) -> bool:
-        return str(entry["actor"]).rpartition("/")[0] == here
-
-    sent: dict[str, list[dict[str, Any]]] = {}
-    for entry in entries:
-        for name, values in entry.get("produced") or []:
-            if beside(entry) or str(name).startswith(f"{here}:"):
-                queue = str(name).removeprefix(f"{here}:")
-                sent.setdefault(queue, []).extend([entry] * len(values))
-    if len(sent.get(queue_id, [])) < waiting:
+    sent = _sent_on(entries, "/".join(plan_path), queue_id)
+    if len(sent) < waiting:
         return 0
-    sender = sent[queue_id][-waiting]
+    sender = sent[-waiting]
     while "control" in sender:
         taken = _handed_on(sender, queue_id)
         if taken is None:
             return 0
-        queue_id, place = taken, 0
+        # Of the plan the construct is in, which may be a nested workflow's.
+        here, queue_id, place = _plan_of(sender), taken, 0
         for entry in entries:
             if int(entry["seq"]) >= int(sender["seq"]):
                 break
-            if beside(entry):
+            if _plan_of(entry) == here:
                 place += sum(n for name, n, _ in entry.get("consumed") or [] if name == queue_id)
-        if len(sent.get(queue_id, [])) <= place:
+        sent = _sent_on(entries, here, queue_id)
+        if len(sent) <= place:
             return 0
-        sender = sent[queue_id][place]
+        sender = sent[place]
     seq = int(sender["seq"])
     at = [entry for entry in entries if int(entry["seq"]) == seq]
     # What a step holds, the next ones hold too.
     return bisect.bisect_left(range(1, upto + 1), 1, key=lambda n: len(_held_at(steps, n, at)))
+
+
+def _plan_of(entry: dict[str, Any]) -> str:
+    """The instance path of the plan the actor of a firing is in."""
+    return str(entry["actor"]).rpartition("/")[0]
+
+
+def _sent_on(entries: list[dict[str, Any]], here: str, queue_id: str) -> list[dict[str, Any]]:
+    """The firing that sent each token of the queue *queue_id* of the plan at
+    *here*, in their order: one of that plan, or one of a nested workflow,
+    which names the queue with its plan (`_output_names`)."""
+    return [
+        entry
+        for entry in entries
+        for name, values in entry.get("produced") or []
+        if name == f"{here}:{queue_id}" or (name == queue_id and _plan_of(entry) == here)
+        for _value in values
+    ]
 
 
 def _handed_on(entry: dict[str, Any], queue_id: str) -> str | None:
