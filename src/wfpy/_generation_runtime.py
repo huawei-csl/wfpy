@@ -41,7 +41,7 @@ from wfpy.connectors import HUB_ID, SettingRefused, Told
 if TYPE_CHECKING:
     from wfpy import connectors
     from wfpy._engine_look import Look
-    from wfpy._engines import Ask, Engine
+    from wfpy._engines import Ask, Engine, NotInstalled
     from wfpy._model_host import InParts
     from wfpy._model_host_client import HostSpec
     from wfpy._secret_pairs import HeldBack
@@ -292,7 +292,11 @@ def _option_schema(transport: str) -> dict[str, dict[str, Any]]:
     from wfpy import _engines
 
     kinds = _TRANSPORT_KINDS[transport]
-    engine = _engines.driver() if transport == LOCAL_TRANSPORT else None
+    engine = None
+    if transport == LOCAL_TRANSPORT:
+        # Not installed, or its data file not right: the closed list alone.
+        with contextlib.suppress(_engines.EngineRefused):
+            engine = _engines.driver()
     engines_own = engine.data["options"] if engine is not None else {}
     schema: dict[str, dict[str, Any]] = {}
     for key, rule in OPTIONS.items():
@@ -1752,6 +1756,8 @@ class LocalModels:
         #: has a mistake, or it was written for a newer wfpy
         #: (``_engines.EngineRefused``). Each refuses the run too.
         self.no_engine: list[str] = []
+        #: Of an engine that is not installed, one for every model.
+        self.not_installed: NotInstalled | None = None
         #: What an agent asks that its engine does not do (`_engines.misfits`).
         self.unfit: list[dict[str, Any]] = []
         #: An engine that runs in the place of another of its name
@@ -1781,7 +1787,7 @@ class LocalModels:
     ) -> None:
         """Each local agent of *plan* and of its nested plans, said by its
         instance path (``nested/paint``, as a stop's line says a firing)."""
-        from wfpy._engines import EngineRefused, engine_of, misfits_of
+        from wfpy._engines import EngineRefused, NotInstalled, engine_of, misfits_of
 
         if id(plan) in seen:
             return
@@ -1813,6 +1819,9 @@ class LocalModels:
                 _, agents = self.unknown.setdefault(exc.reason, (exc, []))
                 agents.append(f"'{within}{actor.name}'")
                 continue
+            except NotInstalled as exc:
+                self.not_installed = exc.also(self.not_installed)
+                continue
             except EngineRefused as exc:
                 if str(exc) not in self.no_engine:
                     self.no_engine.append(str(exc))
@@ -1836,13 +1845,14 @@ class LocalModels:
         from wfpy import _engines, connectors
 
         texts: list[str] = []
-        if self.unknown or self.no_engine:
+        no_engine = [*self.no_engine, *([str(self.not_installed)] if self.not_installed else [])]
+        if self.unknown or no_engine:
             unknown = [
                 exc.said(f"Agent {who[0]} uses it." if len(who) == 1 else
                          f"Agents {_engines._listed(who)} use it.")
                 for exc, who in self.unknown.values()
             ]  # fmt: skip
-            texts = [*unknown, *self.no_engine]
+            texts = [*unknown, *no_engine]
         if self.unfit:
             whole = [line for text in texts for line in (text[0].upper() + text[1:]).splitlines()]
             head = "this run cannot start. Nothing was downloaded or loaded."
@@ -3869,7 +3879,11 @@ def model_tables(workspace: str) -> dict[str, Any]:
                 ),
                 # Its engine cannot be used, and why.
                 **(
-                    {"engineMissing": True, "reason": str(t.engine_fault)}
+                    {
+                        "engineMissing": True,
+                        "reason": str(t.engine_fault),
+                        "install": getattr(t.engine_fault, "command", None),
+                    }
                     if t.engine_fault is not None
                     else {}
                 ),

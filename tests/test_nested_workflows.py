@@ -751,10 +751,10 @@ def test_a_node_given_to_connect_whole_names_its_ports() -> None:
         connect(first.Out, second)
 
     @workflow
-    def node_as_target_by_operator():
+    def node_as_target_by_keyword():
         first = Leaf()
         second = Leaf()
-        first.Out >> second
+        connect(first.Out, target=second)
 
     @workflow
     def workflow_as_source():
@@ -771,7 +771,7 @@ def test_a_node_given_to_connect_whole_names_its_ports() -> None:
     with pytest.raises(TypeError, match=r"target is the node 'second'.*\(second\.In\)"):
         _build_workflow_graph(node_as_target._wfpy_workflow)
     with pytest.raises(TypeError, match=r"target is the node 'second'.*\(second\.In\)"):
-        _build_workflow_graph(node_as_target_by_operator._wfpy_workflow)
+        _build_workflow_graph(node_as_target_by_keyword._wfpy_workflow)
     with pytest.raises(TypeError, match=r"source is the node 'sub'.*\(sub\.Out\)"):
         _build_workflow_graph(workflow_as_source._wfpy_workflow)
     with pytest.raises(TypeError, match=r"source is the node 'sink', which has no output port"):

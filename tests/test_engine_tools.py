@@ -45,6 +45,14 @@ GUIDE = ROOT / "docs" / "engines.md"
 KINDS = ("image", "video", "audio")
 
 
+def _with_packages(
+    monkeypatch: pytest.MonkeyPatch, more: dict[str, list[_engines._Shipped]]
+) -> None:
+    """Installed packages with the engines ``more``, beside those there are."""
+    whole = {**_engines._shipped(), **more}
+    monkeypatch.setattr(_engines, "_shipped", lambda: whole)
+
+
 @pytest.fixture(autouse=True)
 def project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
     """An empty project to work in, none of this machine's settings, and no
@@ -140,8 +148,8 @@ def test_a_new_engine_works_by_what_the_command_prints(
     ("name", "says"),
     [
         ("engines/x", "An engine's name is letters, digits, _ and -, and 'engines/x' is not."),
-        ("fake", "'fake' is the name of an engine wfpy has."),
-        ("diffusers", "'diffusers' is the name of an engine wfpy has."),
+        ("fake", "'fake' is the name of an engine of wfpy."),
+        ("diffusers", "'diffusers' is the name of an engine of wfpy."),
         ("there", "There is already a folder engines/there. Give another name."),
         ("file", "There is already a file engines/file. Give another name."),
         ("link", "There is already a link engines/link. Give another name."),
@@ -209,7 +217,7 @@ def test_the_engines_a_project_can_use(
         name: [_engines._Shipped(f"wfpy-{name}", "2.0", str(project / "engines" / "mine"))]
         for name in ("mine", "other")
     }
-    monkeypatch.setattr(_engines, "_shipped", lambda: packages)
+    _with_packages(monkeypatch, packages)
     _tables(
         project,
         '[engines.mine]\npath = "engines/mine"\n[engines.horn]\npath = "engines/horn"\n'
@@ -221,7 +229,7 @@ def test_the_engines_a_project_can_use(
         "mine 1  (this project: engines/mine)",
         "  Makes sound (.wav) from text.",
         "  It is used in place of the installed wfpy-mine 2.0.",
-        "  It is used in place of wfpy's own.",
+        f"  It is used in place of the installed {_engines.driver().where}.",
         "other 1  (installed: wfpy-other 2.0)",
         "fake 1  (wfpy's own)",
         "horn  (this project: engines/horn)",
@@ -251,7 +259,7 @@ def test_an_engine_is_told_as_the_feature_tells_it(
     ``agentTransports`` gives wfpy's own and the installed ones, one that
     cannot be used among them, so that an editor reads one form."""
     broken = _engines._Shipped("wfpy-broken", "1.0", str(project))
-    monkeypatch.setattr(_engines, "_shipped", lambda: {"broken": [broken]})
+    _with_packages(monkeypatch, {"broken": [broken]})
     listed = json.loads(_wfpy(capsys, "engines", "list", "--json")[1])["engines"]
     feature = agent_transports()["engines"]
     assert set(feature) == {"broken", "diffusers", "fake"} and feature["broken"]["fault"]
@@ -283,7 +291,7 @@ def test_the_lists_json_is_what_the_guide_says(
     horn = json.loads(_wfpy(capsys, *argv, str(project))[1])["engines"]["horn"]
     assert f"there is no folder {project}/engines/horn." in horn["fault"]
     installed = _engines._Shipped("wfpy-tones", "2.0", str(tones))
-    monkeypatch.setattr(_engines, "_shipped", lambda: {"tones": [installed]})
+    _with_packages(monkeypatch, {"tones": [installed]})
     entries = json.loads(_wfpy(capsys, *argv, str(project))[1])["engines"].values()
     assert _table("## The list, for an editor") == {key for entry in entries for key in entry}
     # No JSON for a file that cannot be read.
@@ -406,7 +414,7 @@ def test_an_installed_engine_with_no_table_is_checked_by_its_name(
     """Its model too: an engine that lists no model has one, of its name."""
     _engine(project)
     shipped = _engines._Shipped("wfpy-far", "2.0", str(project / "engines" / "mine"))
-    monkeypatch.setattr(_engines, "_shipped", lambda: {"far": [shipped]})
+    _with_packages(monkeypatch, {"far": [shipped]})
     _tables(project, "")
     status, said = _wfpy(capsys, "engines", "check", "far", "--real")
     assert status == 0 and "The model 'far' loads in" in said, said
@@ -581,7 +589,7 @@ def test_a_check_that_cannot_begin(
     _engine(project, tables=tables)
     # An installed engine of the same name is the same name.
     shipped = _engines._Shipped("wfpy-mine", "2.0", str(project / "engines" / "mine"))
-    monkeypatch.setattr(_engines, "_shipped", lambda: {"mine": [shipped]})
+    _with_packages(monkeypatch, {"mine": [shipped]})
     status, said = _wfpy(capsys, "engines", "check", *argv)
     assert status == 1 and f"Error: {says}" in said, said
 

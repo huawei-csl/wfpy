@@ -149,12 +149,10 @@ class TestMap:
         assert m.data == {}
 
 
-class TestPipelineOperator:
-    """`>>` wires ports inside a @workflow body (regression: it used to raise
-    ImportError because it imported `_current_graph` from the wrong module)."""
-
-    def test_rshift_connects_ports(self):
+class TestConnect:
+    def test_connect_names_the_ports_of_two_nodes(self):
         from wfpy.core import task, workflow
+        from wfpy.graph import connect
         from wfpy.runner import _build_workflow_graph
 
         @task
@@ -170,7 +168,7 @@ class TestPipelineOperator:
         def pipe():
             a = Doubler()
             b = Doubler()
-            a.Out >> b.In
+            connect(a.Out, b.In)
 
         graph = _build_workflow_graph(pipe._wfpy_workflow)
 
@@ -180,10 +178,11 @@ class TestPipelineOperator:
         assert str(conn.from_port) == "PortInstance(a.Out)"
         assert str(conn.to_port) == "PortInstance(b.In)"
 
-    def test_rshift_outside_workflow_raises_runtime_error(self):
+    def test_connect_outside_workflow_raises_runtime_error(self):
         import pytest
 
         from wfpy.core import task
+        from wfpy.graph import connect
 
         @task
         class Solo:
@@ -191,5 +190,5 @@ class TestPipelineOperator:
                 In = Port[int](direction="in")
                 Out = Port[int](direction="out")
 
-        with pytest.raises(RuntimeError, match="only be used inside a @workflow"):
-            Solo().Out >> Solo().In
+        with pytest.raises(RuntimeError, match="only be called inside a @workflow"):
+            connect(Solo().Out, Solo().In)

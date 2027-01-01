@@ -6,9 +6,11 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import Any
 
+import engine_package
 from wfpy import _model_host as host_program
 
-_ENGINE = host_program.FolderEngine(host_program.DRIVER_FOLDER)
+FOLDER = str(engine_package.FOLDER)
+_ENGINE = host_program.FolderEngine(FOLDER)
 code: Any = _ENGINE._load_code()
 
 

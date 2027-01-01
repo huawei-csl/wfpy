@@ -84,11 +84,11 @@ def _ask(
 ) -> tuple[dict[str, Any], Any]:
     """The driver's answer to ``request``, or that of ``engine``, and its
     host's spec. The host is started here and ends with the answer."""
-    from wfpy._engines import driver
+    from wfpy._engines import default_engine
     from wfpy._model_host_client import REGISTRY, Generations, ask_hub
 
     spec = _host(workspace, host)
-    asked = engine or driver()
+    asked = engine or default_engine(spec)
     request = {**request, "engine": asked.host_said(str(request.get("model") or ""))}
     generations = Generations()
     REGISTRY.run_started()

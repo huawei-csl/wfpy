@@ -2300,7 +2300,8 @@ def test_a_lora_an_engine_finds_itself_is_not_refused_for_its_token(
 def installed(gated: Project, monkeypatch: pytest.MonkeyPatch) -> Project:
     """The engine an installed package's, and not the project's."""
     ours = _engines._Shipped("tones-pkg", "1", str(gated.engine))
-    monkeypatch.setattr(_engines, "_shipped", lambda: {"tones": [ours]})
+    whole = {**_engines._shipped(), "tones": [ours]}
+    monkeypatch.setattr(_engines, "_shipped", lambda: whole)
     file = gated.folder / ".wfpy" / "connectors.toml"
     file.write_text('[models.hum]\nengine = "tones"\n')
     return gated

@@ -105,7 +105,13 @@ class HeldBack:
             ]
             return
         self.fix = [line for turn in turns for line in turn.fix]
-        self.fix += _own_lines(users, [line for turn in turns for line in turn.lines])
+        own = _own_lines(users, [line for turn in turns for line in turn.lines])
+        if any(turn.fix and turn.lines for turn in turns):
+            # Such a turn is mended by either, and who does both loses their
+            # value. Said once: the lines for another table are asked beside
+            # the first, and are no third way.
+            own[0] = own[0].replace("If you", "Or, if you", 1)
+        self.fix += own
         if self.command:
             self.fix += ["If you trust this, name the host yourself:", f"  {self.command}"]
 
@@ -293,13 +299,17 @@ def _changed(users: UsersFile, host: Any, word: str) -> list[Turn]:
         return []
     said = _and([shown(name) for name in changed])
     table = head("hosts", host.name)
-    file = f", {users.holder / '.wfpy' / 'connectors.toml'}" if users.holder else ""
     return [Turn(
         f"This project changes the host '{shown(host.name)}' ({said}), and your {word} is not "
         "sent through a host that a project changed.",
-        fix=(f"Take {said} out of the table {table} of this project's settings{file}.",
+        fix=(f"Take {said} out of the table {table} of {_of_the_project(users)}.",
              *_kept_for_every_project(users, host.name, changed)),
     )]  # fmt: skip
+
+
+def _of_the_project(users: UsersFile) -> str:
+    file = f", {users.holder / '.wfpy' / 'connectors.toml'}" if users.holder else ""
+    return f"this project's settings{file}"
 
 
 def _kept_for_every_project(users: UsersFile, host: str, changed: list[str]) -> list[str]:
@@ -391,6 +401,7 @@ def _engine_turns(
             f"This project uses the engine '{name}' for the model '{shown(table.name)}', and "
             f"that engine sends the token to {to}.",
             (*lines, *read),
+            fix=_to_take_out(users, read),
         ))  # fmt: skip
     elif read:
         keys = [line.split(" = ")[0] for _, _, line in read]
@@ -399,8 +410,23 @@ def _engine_turns(
             f"The engine '{name}' reads {'it' if len(keys) == 1 else 'them'}, and sends the "
             f"token to {to}.",
             tuple(read),
+            fix=_to_take_out(users, read),
         ))  # fmt: skip
     return turns + _holder_turns(users, engine)
+
+
+def _to_take_out(users: UsersFile, read: list[_Line]) -> tuple[str, ...]:
+    """What keeps the person's own value of a key that the project sets
+    otherwise, an empty one that takes theirs away included: the lines for
+    their own file would put the project's in its place. The key is said, and
+    not its line: the project may write a table of it."""
+    keys = [(kind, name, line.partition(" = ")[0]) for kind, name, line in read]
+    return tuple(
+        f"To keep your own {key}, take {key} out of the table {head(kind, name)} of "
+        f"{_of_the_project(users)}."
+        for kind, name, key in keys
+        if key in {_key(k) for k, v in users.table(kind, name).items() if v}
+    )
 
 
 def _holder_turns(users: UsersFile, engine: Engine) -> list[Turn]:
@@ -476,7 +502,7 @@ def _and(words: list[str]) -> str:
 def _value(value: Any) -> str:
     """A value of a table, as an engine is given it (`table_as_text`), as TOML
     writes it on one line."""
-    if isinstance(value, dict):
+    if isinstance(value, dict) and value:
         return f"{{ {', '.join(f'{_key(k)} = {_value(v)}' for k, v in value.items())} }}"
     if isinstance(value, list):
         return f"[{', '.join(map(_value, value))}]"

@@ -453,7 +453,8 @@ def test_an_audio_agent_takes_seconds_and_no_option_of_a_picture() -> None:
         with pytest.raises(TypeError, match=f"option '{key}' is for .*this one makes sounds$"):
             _class(ext=".wav", options={key: value})
     assert _unfit(_class(ext=".wav", options={"extra": {"num_waveforms_per_prompt": 2}})) == [
-        "Agent 'a' sets options['extra']['num_waveforms_per_prompt'], which wfpy sets itself.",
+        "Agent 'a' sets options['extra']['num_waveforms_per_prompt'], which its model 'm' sets "
+        "itself.",
         "  Remove it, and use one output port for each sound instead.",
     ]
     assert _unfit(_class(options={"extra": {"audio_end_in_s": 2}})) == [

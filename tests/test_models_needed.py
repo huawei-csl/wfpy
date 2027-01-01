@@ -991,7 +991,8 @@ def test_wfpy_run_says_the_refusal_as_an_error_and_exit_1(
         ),
         (
             '{"extra": {"num_inference_steps": 4}}',
-            "Agent 'p' sets options['extra']['num_inference_steps'], which wfpy sets itself.",
+            "Agent 'p' sets options['extra']['num_inference_steps'], which its model 'vega' "
+            "sets itself.",
             "Remove it, and use options['steps'] instead.",
         ),
     ],

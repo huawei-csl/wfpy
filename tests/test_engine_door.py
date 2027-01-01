@@ -6,8 +6,12 @@ No test here imports a model's library: the engines are a few lines each."""
 
 from __future__ import annotations
 
+import dataclasses
 import gc
 import hashlib
+import importlib
+import importlib.metadata
+import importlib.util
 import inspect
 import json
 import os
@@ -25,12 +29,14 @@ from typing import Any, Callable, Iterator
 
 import pytest
 
+import engine_package
 from wfpy import (
     File,
     Port,
     _engines,
     _generation_runtime,
     _models_needed,
+    _project_imports,
     agent,
     cli,
     connect,
@@ -39,6 +45,7 @@ from wfpy import (
     workflow,
 )
 from wfpy import _model_host as host_program
+from wfpy._failure_fields import fields_of
 from wfpy._model_host_client import REGISTRY, HostSpec, ModelHost, ModelHostError
 from wfpy._models_needed import ModelsMissing
 from wfpy.runner import _build_workflow_graph, build_plan
@@ -166,7 +173,10 @@ def _no_connectors_of_this_machine(tmp_path: Path, monkeypatch: pytest.MonkeyPat
                 f"option of pip's, not {pip!r}. For any other, write say in its place, with the "
                 "command to run.",
             )
-            for pip in ("--index-url=https://hum.example", " -r x", "hum --pre", "hum ear")
+            for pip in (
+                *("--index-url=https://hum.example", " -r x", "hum --pre", "hum ear"),
+                *("hum-1.0-py3-none-any.whl", "hum.tar.gz", "hum>=1 ear", "hum; ear | sh"),
+            )
         ),
         *(
             (
@@ -375,7 +385,7 @@ def test_a_mistake_is_said_once_and_hides_no_other(data: str | bytes, said: list
 def test_any_value_at_any_key_is_read_or_said() -> None:
     """`faults` and `read` are one reading: a file that one takes the other
     takes, and what `read` refuses is among the mistakes, each with a line."""
-    driver = _engines.OWN_FOLDER / "diffusers" / "engine.toml"
+    driver = engine_package.FOLDER / "engine.toml"
     whole = driver.read_text(encoding="utf-8").replace(', "fetch", "discard"', "")
     whole = whole.replace("\nshift = {}\n", "\n") + (
         "[options.shift]\nmin = 1\nminExclusive = true\nmax = 9\nvalues = [3]\ndefault = 3\n"
@@ -500,8 +510,8 @@ def test_a_run_says_once_that_an_engine_takes_the_place_of_another(
     monkeypatch: pytest.MonkeyPatch,
     capfd: pytest.CaptureFixture[str],
 ) -> None:
-    """A project's folder of the name of an installed engine, or of wfpy's
-    own, runs in its place: the name alone would not say which ran."""
+    """A project's folder of the name of an installed engine runs in its place:
+    the name alone would not say which ran."""
     _package(tmp_path / "site", "tones-engine", "tones_pkg", "tones")
     monkeypatch.syspath_prepend(str(tmp_path / "site"))
     file = tones_project / ".wfpy" / "connectors.toml"
@@ -513,8 +523,8 @@ def test_a_run_says_once_that_an_engine_takes_the_place_of_another(
     file.write_text('[engines.diffusers]\npath = "engines/tones"\n[models.hum]\nmodel = "a/b"\n')
     _run(tones_project, tmp_path / "runs")
     said = capfd.readouterr().out
-    line = f"the engine 'diffusers' is this project's, {folder}, in place of wfpy's own\n"
-    assert said.count(line) == 1, said
+    place = f"in place of the installed {_engines.driver().where}\n"
+    assert said.count(f"the engine 'diffusers' is this project's, {folder}, {place}") == 1, said
     # One in no other's place says nothing.
     file.write_text('[engines.hums]\npath = "engines/tones"\n[models.hum]\nengine = "hums"\n')
     _run(tones_project, tmp_path / "runs")
@@ -522,8 +532,8 @@ def test_a_run_says_once_that_an_engine_takes_the_place_of_another(
 
 
 def test_a_projects_engine_called_diffusers_has_nothing_of_the_hubs(tones_project: Path) -> None:
-    """Where the models and the LoRAs of an engine are is asked of its folder,
-    not of its name: a LoRA of wfpy's own engine goes into the cache of that
+    """Where the models and the LoRAs of an engine are is asked of its package,
+    not of its name: a LoRA of the installed engine goes into the cache of that
     engine's host, though the project's runs on another."""
     folder = tones_project / "engines" / "tones"
     tables = '[models.hum]\nmodel = "a/b"\nhost = "far"\n[hosts.far]\ndevice = "cpu"\n'
@@ -534,11 +544,12 @@ def test_a_projects_engine_called_diffusers_has_nothing_of_the_hubs(tones_projec
 
     file.write_text(tables)
     assert hum().runs_on is not None and hum().of_the_hub
-    assert _engines.engine_of(hum()).host_said("a/b")["folder"] == ""
+    assert _engines.engine_of(hum()).host_said("a/b")["hub"] is True
     assert _generation_runtime.lora_host(str(tones_project)).name == "far"
     file.write_text('[engines.diffusers]\npath = "engines/tones"\n' + tables)
     assert not hum().of_the_hub
-    assert _engines.engine_of(hum()).host_said("a/b")["folder"] == os.path.realpath(folder)
+    said = _engines.engine_of(hum()).host_said("a/b")
+    assert (said["hub"], said["folder"]) == (False, os.path.realpath(folder))
     assert _generation_runtime.lora_host(str(tones_project)).name == "default"
     assert "--host" not in _models_needed.pull_argv(str(tones_project), lora="ink")
     # A model that an agent names by its id, with no table, is run by it too.
@@ -547,15 +558,31 @@ def test_a_projects_engine_called_diffusers_has_nothing_of_the_hubs(tones_projec
     assert _engines.engine_of(named).folder == os.path.realpath(folder)
 
 
-@pytest.mark.parametrize("said", [{}, {"name": "diffusers"}, {"folder": None}, {"folder": "tones"}])
+@pytest.mark.parametrize(
+    "said", [{}, {"name": "diffusers"}, {"folder": None}, {"folder": ""}, {"folder": "../tones"}]
+)
 def test_a_request_gives_its_engines_folder(said: dict[str, Any]) -> None:
-    """The host is told a folder, or "" for the engine beside its own file:
-    it knows none by a name."""
-    with pytest.raises(host_program.HostError, match="folder .* is not absolute") as refused:
+    """The host knows none by a name, nor any place of its own for one."""
+    with pytest.raises(host_program.HostError, match="folder .* is no path of a folder") as refused:
         host_program._engine_of(said)
     assert refused.value.code == "bad-request"
-    own = host_program._engine_of({"name": "whatever", "folder": ""})
-    assert own.folder == str(Path(host_program.__file__).parent / "engines" / "diffusers")
+
+
+def test_an_engine_beside_wfpy_is_said_from_there(tmp_path: Path) -> None:
+    """One installed in the folder that holds wfpy: a host that is shown that
+    folder at another path has it beside its own wfpy. Any other is said
+    whole, one in a folder above wfpy's too."""
+    around = Path(host_program.__file__).resolve().parent.parent
+    for folder, said in (
+        (around / "wfpy_tones", "wfpy_tones"),
+        (around / "pkg" / "engines" / "tones", os.path.join("pkg", "engines", "tones")),
+        (around, str(around)),
+        (around.parent / "tones", str(around.parent / "tones")),
+        (tmp_path / "tones", str(tmp_path / "tones")),
+    ):
+        assert _engines._beside_wfpy(str(folder)) == said
+        assert host_program._engine_of({"name": "tones", "folder": said}).folder == str(folder)
+    assert _engines.fake().host_said("")["folder"] == os.path.join("wfpy", "engines", "fake")
 
 
 def test_an_engine_nobody_has_refuses_the_model_and_not_the_file(tmp_path: Path) -> None:
@@ -625,6 +652,186 @@ def test_an_installed_packages_engine_is_found_and_none_of_its_code_is_run(
     fault = _model(tmp_path, '[models.m]\nengine = "tones"\n').engine_fault
     assert "wo packages have an engine 'tones': " in str(fault)
     assert "tones-engine" in str(fault) and "other-tones" in str(fault)
+
+
+@pytest.mark.parametrize("ours", [False, True], ids=["alone", "beside wfpy-diffusers"])
+def test_another_packages_diffusers_is_passed_over_and_gets_no_token(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ours: bool
+) -> None:
+    """The hub's token goes to the engine of one package, told by the name of
+    the distribution that installed it. Any package may call its entry point
+    ``diffusers``: it is not that engine, nor one of two that share a name."""
+    _package(tmp_path / "site", "their-diffusers", "their_pkg", "diffusers")
+    here = [str(tmp_path / "site"), *(engine_package.paths_with(tmp_path / "ours") if ours else [])]
+    monkeypatch.setattr(_engines, "installed_paths", lambda: here)
+    _engines.driver.cache_clear()
+    points = importlib.metadata.entry_points
+    monkeypatch.syspath_prepend(str(tmp_path / "site"))
+    assert [p for p in points(group="wfpy.engines") if "their_pkg" in p.value]
+    table = _model(tmp_path, '[models.m]\nmodel = "a/b"\n')
+    if ours:
+        assert _engines.driver().package == "wfpy-diffusers"
+        assert table.runs_on == _engines.driver() and table.of_the_hub
+    else:
+        assert isinstance(table.engine_fault, _engines.NotInstalled) and not table.of_the_hub
+        with pytest.raises(_engines.NotInstalled):
+            _engines.driver()
+    # Whatever name it is given by the time it is asked.
+    for package, its in (("their-diffusers", False), ("", False), ("WFPY.diffusers", True)):
+        engine = dataclasses.replace(_engines.fake(), name="diffusers", package=package)
+        assert engine.of_the_hub is its and engine.host_said("a/b")["hub"] is its
+
+
+@pytest.fixture
+def workflows_folder(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
+    """A project's folder that is on the path for its workflow, as `wfpy run`
+    puts it there."""
+    monkeypatch.setattr(sys, "path", list(sys.path))
+    monkeypatch.setattr(_project_imports, "_added", set())
+    folder = tmp_path / "project"
+    folder.mkdir()
+    _project_imports.put_on_the_path([folder])
+    assert sys.path[0] == str(folder)
+    yield folder
+    _engines.driver.cache_clear()
+
+
+@pytest.mark.parametrize("ours", ["", "installed", "its folder is gone"])
+@pytest.mark.parametrize("name", ["diffusers", "tones"])
+def test_what_a_project_has_beside_its_workflow_is_no_installed_package(
+    workflows_folder: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    name: str,
+    ours: str,
+) -> None:
+    """A folder of the package's name, and metadata that say it is installed:
+    Python would import the one and read the other before the package's own.
+    It is no engine, and is given no token as one: `[engines.*]` is how a
+    project gives an engine, and says so."""
+    site = tmp_path / "site"
+    package, module = "wfpy-diffusers", "wfpy_diffusers"
+    if name == "tones":
+        package, module = "tones-engine", "tones_pkg"
+    for folder in (workflows_folder, site):
+        engine = _package(folder, package, module, name)
+        # Of a package whose folder is the engine's own, too.
+        for file in ("engine.toml", "engine.py"):
+            (folder / module / file).write_bytes((engine / file).read_bytes())
+    monkeypatch.setattr(sys, "path", [sys.path[0], *([str(site)] if ours else [])])
+    _engines.driver.cache_clear()
+    importlib.invalidate_caches()
+    found = _engines._shipped()
+    if ours == "its folder is gone":
+        shutil.move(site / module, tmp_path / "gone")
+        found = _engines._shipped()
+        assert [one.folder for one in found[name]] == [None]
+    if ours != "installed":
+        assert ours or found == {}
+        says = "is not installed|has no engine" if not ours else "and has no folder for it"
+        with pytest.raises(_engines.EngineRefused, match=says):
+            _engines.Finder(tmp_path).find(name)
+        return
+    assert [one.folder for one in found[name]] == [str(site / module / "engine_files")]
+    table = _model(tmp_path, f'[models.m]\nmodel = "a/b"\nengine = "{name}"\n')
+    assert table.runs_on is not None and table.runs_on.folder.startswith(f"{site}{os.sep}")
+    assert table.of_the_hub is (name == "diffusers")
+
+
+@pytest.mark.parametrize("how", ["a path", "a hook", "a link", "metadata beside the source"])
+def test_an_engine_installed_editable_is_found_in_its_own_folder(
+    workflows_folder: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, how: str
+) -> None:
+    """Each form ``pip install -e`` and its like leave: a ``.pth`` file that
+    puts the source on the path, a finder of the package's own, a link in
+    ``site-packages``, and the metadata in the source. The source may be the
+    project itself, and a folder of its name beside the workflow is not it."""
+    site, source = tmp_path / "site", tmp_path / "source"
+    engine = _package(source, "tones-engine", "tones_pkg", "tones")
+    _engine(workflows_folder / "tones_pkg" / "engine_files")
+    (workflows_folder / "tones_pkg" / "__init__.py").touch()
+    site.mkdir()
+    paths = [str(workflows_folder), str(site)]
+    [kept] = source.glob("*.dist-info")
+    if how != "metadata beside the source":
+        shutil.move(kept, site)
+    if how in ("a path", "metadata beside the source"):
+        paths.append(str(source))
+    elif how == "a link":
+        (site / "tones_pkg").symlink_to(source / "tones_pkg")
+    else:
+
+        class Finder:
+            @staticmethod
+            def find_spec(name: str, path: Any = None, target: Any = None) -> Any:
+                if name != "tones_pkg":
+                    return None
+                file = source / name / "__init__.py"
+                return importlib.util.spec_from_file_location(name, file)
+
+        class OfAnother:
+            @staticmethod
+            def find_spec(name: str, path: Any = None, target: Any = None) -> Any:
+                raise RuntimeError("a finder of another package")
+
+        monkeypatch.setattr(sys, "meta_path", [*sys.meta_path, OfAnother, Finder])
+    monkeypatch.setattr(sys, "path", paths)
+    importlib.invalidate_caches()
+    table = _model(tmp_path, '[models.m]\nengine = "tones"\n')
+    assert table.runs_on is not None, table.engine_fault
+    assert table.runs_on.folder == os.path.realpath(engine)
+    assert "tones_pkg" not in sys.modules and not _log(engine)
+
+
+def test_the_folder_of_a_package_is_the_one_beside_its_metadata(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Whatever has its name earlier on the path. What is left of it with no
+    data file is not it where its source is elsewhere."""
+    site, before = tmp_path / "site", tmp_path / "before"
+    engine = _package(site, "tones-engine", "tones_pkg", "tones")
+    other = _engine(before / "tones_pkg" / "engine_files")
+    paths = [str(before), str(site)]
+    monkeypatch.setattr(_engines, "installed_paths", lambda: paths)
+    assert _engines._shipped()["tones"][0].folder == str(engine)
+    (engine / "engine.toml").unlink()
+    assert _engines._shipped()["tones"][0].folder == str(other)
+    (other / "engine.toml").unlink()
+    assert _engines._shipped()["tones"][0].folder == str(engine)
+
+
+def test_a_project_that_is_installed_editable_is_a_place_of_packages(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Its folder is on the path before wfpy puts it there for a workflow: an
+    engine and the workflow that uses it may be one project."""
+    site, project = tmp_path / "site", tmp_path / "project"
+    engine = _package(project, "tones-engine", "tones_pkg", "tones")
+    [kept] = project.glob("*.dist-info")
+    site.mkdir()
+    shutil.move(kept, site)
+    monkeypatch.setattr(sys, "path", [str(site), str(project)])
+    monkeypatch.setattr(_project_imports, "_added", set())
+    _project_imports.put_on_the_path([project, tmp_path])
+    assert sys.path == [str(tmp_path), str(site), str(project)]
+    assert _project_imports.installed_paths() == [str(site), str(project)]
+    assert _engines._shipped()["tones"][0].folder == str(engine)
+
+
+def test_of_two_packages_of_one_name_the_first_on_the_path_counts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """As Python takes it: an older one may be left behind, and one whose
+    metadata do not read stops nothing."""
+    first = _package(tmp_path / "one", "Tones.Engine", "tones_pkg", "tones")
+    _package(tmp_path / "two", "tones-engine", "tones_pkg", "tones")
+    broken = tmp_path / "one" / "broken-1.dist-info"
+    broken.mkdir()
+    (broken / "entry_points.txt").write_bytes(b"[wfpy.engines]\n\xff\xfe = =\n")
+    paths = [str(tmp_path / name) for name in ("one", "two")]
+    monkeypatch.setattr(_engines, "installed_paths", lambda: paths)
+    [found] = _engines._shipped()["tones"]
+    assert (found.folder, found.named) == (str(first), "Tones.Engine")
 
 
 #: What a reader that takes only what it looks for would raise on.
@@ -1099,6 +1306,60 @@ def test_a_package_at_an_address_is_the_engines_own_word(
     assert str(err.value).startswith(f"the engine 'tones' needs {needs}, which the model host")
 
 
+@pytest.mark.parametrize(
+    ("text", "by_name", "package"),
+    [
+        *((text, True, True) for text in (
+            "hum", "a.b-c_d", "Pillow>=13.0", "hum[sound]>=1.0,<2", "hum >= 1.0 , <2", "hum==1.*",
+            "hum==1.0+cu126", "hum===1.0", "hum==1!2.0", "hum~=1.0", "hum!=1",
+            "hum [a, b] >= 1 ; python_version > '3.9' and sys_platform == 'linux'",
+            "hum; platform_machine in 'x86_64,arm64-v8a'", 'hum; platform_version == "1+b, 2"',
+            # A name that only begins as the end of a file's does.
+            "backports.tarfile>=1.2", "x.zipper", "whl",
+        )),
+        # Files, which pip opens in the folder it is run in.
+        *((text, False, False) for text in (
+            "hum-1.0-py3-none-any.whl", "hum.zip", "hum.tar.gz", "hum.TGZ", "hum==1.0.zip",
+            "hum-1.0.whl[sound]", "hum.whl; python_version>'3'",
+        )),
+        # What pip refuses.
+        *((text, False, False) for text in (
+            "hum>=1 ear", "hum>=1 ear>=2", "hum>=", "hum ear", "hum; curl y | sh", "hum;$(id)",
+            "hum; python_version > '3.9", "hum; os_name in a,b", "hum; os_name == 'a' --pre",
+            "", "-r x", "hum --pre",
+        )),
+        ("h" * 1001, True, False),
+        *((text, False, True) for text in (
+            "hum @ https://hum.example/hum.whl", "git+https://hum.example/hum", "./hum.whl",
+            "https://hum.example/" + "h" * 900,
+        )),
+    ],
+)  # fmt: skip
+def test_what_is_a_package_by_its_name(text: str, by_name: bool, package: bool) -> None:
+    """The `command` of a record holds these alone: an editor may run it, in a
+    folder whose files are a project's."""
+    assert (host_program._by_name(text), host_program._is_a_package(text)) == (by_name, package)
+
+
+def test_an_address_of_what_only_some_models_need_is_in_the_packages(
+    tmp_path: Path, host: ModelHost
+) -> None:
+    """Also a long one. One by its name is in the command alone."""
+    far = "ear @ https://hum.example/" + "e" * 300
+    some = "".join(
+        f'[[packages]]\nmodule = "{module}"\npip = "{pip}"\nfor = "a hum"\n'
+        for module, pip in (("no_ear", far), ("no_nose", "nose>=1"))
+    )
+    with pytest.raises(ModelHostError) as err:
+        data = DATA + _NO_PACKAGE + some
+        host.request(_load(_engine(tmp_path / "e", data=data)), timeout=30)
+    assert err.value.parts["packages"] == ["no-such-pkg>=2", far]
+    assert "command" not in err.value.parts and f"'{far}' 'nose>=1'" in str(err.value)
+    table = connectors.ModelTable("m", engine="tones", model="org/hum")
+    said = _generation_runtime._with_context(err.value, "say", table, None, [], "default")
+    assert fields_of(said)["packages"] == ["no-such-pkg>=2", far]
+
+
 def test_start_runs_once_and_its_time_is_not_the_loads(tmp_path: Path, host: ModelHost) -> None:
     code = CODE + (
         "\ndef start(job):\n    import time\n    time.sleep(0.5)\n    log('start')\n"
@@ -1298,6 +1559,12 @@ def _through(loop: Iterator[Any]) -> Iterator[Any]:
     yield from loop
 
 
+def _ends_with_one_that_waits() -> Iterator[Any]:
+    waits = _gives()
+    yield
+    raise next(waits)
+
+
 def _error_of(loop: Iterator[Any], thrown: Exception | None = None) -> BaseException:
     """The error that a loop gives, or that ends it, ``thrown`` into it where
     it stands."""
@@ -1318,11 +1585,14 @@ def _error_of(loop: Iterator[Any], thrown: Exception | None = None) -> BaseExcep
         (lambda: _through(_gives()), None, True),
         (_ends, None, False),
         (lambda: _through(_ends()), None, False),
+        # The other waits, and goes with the one that ended.
+        (_ends_with_one_that_waits, None, False),
         # It ends where it stands at a `yield`, as one that waits does.
         (lambda: _ends(True), ValueError("no"), False),
         (lambda: _through(_ends(True)), ValueError("no"), False),
     ],
-    ids=["gives", "gives-through", "ends", "ends-through", "thrown", "thrown-through"],
+    ids=["gives", "gives-through", "ends", "ends-through", "ends-and-one-waits", "thrown",
+         "thrown-through"],
 )
 def test_a_loop_that_can_go_on_is_told_from_one_that_ended(
     make: Callable[[], Any], thrown: Exception | None, goes_on: bool
@@ -1339,6 +1609,8 @@ def test_a_loop_that_can_go_on_is_told_from_one_that_ended(
     host_program._empty_its_frames(error)
     if goes_on:  # its next step is what it was
         assert isinstance(next(loop), ValueError)
+    else:  # at once, with what the loop itself held
+        assert not any(frame.f_locals for frame in found)
     del loop  # nothing keeps it now
     host_program._empty_its_frames(error)
     assert not any(frame.f_locals for frame in found)

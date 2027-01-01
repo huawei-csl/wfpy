@@ -48,8 +48,10 @@ def engines(workspace: str) -> list[Found]:
     then the installed packages', then wfpy's own; none of their code is
     run. One that cannot be used is among them, with why."""
     finder = _engines.Finder(workspace)
-    wfpys = [name for name in (_engines.DEFAULT, "fake") if name not in finder.tables]
-    installed = sorted(set(finder.shipped) - {*finder.tables, *_engines.RESERVED, *wfpys})
+    wfpys = [name for name in ("fake",) if name not in finder.tables]
+    # The default engine is among them, installed or not.
+    names = {_engines.DEFAULT, *finder.shipped}
+    installed = sorted(names - {*finder.tables, *_engines.RESERVED})
     found: list[Found] = []
     for name in [*sorted(finder.tables), *installed, *wfpys]:
         if name in finder.tables:
@@ -59,9 +61,9 @@ def engines(workspace: str) -> list[Found]:
         elif name in wfpys:
             one = Found(name, "", "wfpy", "wfpy's own")
         else:
-            shipped = finder.shipped[name]
+            shipped = finder.shipped.get(name) or []
             where = _engines._packages_said(shipped)
-            one = Found(name, shipped[0].folder or "", "installed", where)
+            one = Found(name, (shipped[0].folder if shipped else "") or "", "installed", where)
         try:
             read = finder.find(name)
         except EngineRefused as exc:
@@ -90,7 +92,7 @@ def as_json(found: list[Found]) -> dict[str, Any]:
 
 def _place(one: Found, workspace: str) -> str:
     if one.source == "installed":
-        return f"installed: {one.where}"
+        return f"installed: {one.where}" if one.where else "not installed"
     if one.source == "wfpy":
         return "wfpy's own"
     root = connectors.workspace_root(workspace)
@@ -182,7 +184,7 @@ def new(name: str, kind: str = "audio", parent: str = "engines") -> list[str]:
             f"folder than engines, add --dir FOLDER."
         )
     if name in (*_engines.RESERVED, _engines.DEFAULT):
-        raise NotMade(f"'{name}' is the name of an engine wfpy has. Give yours another name.")
+        raise NotMade(f"'{name}' is the name of an engine of wfpy. Give yours another name.")
     here = Path.cwd()
     root = connectors.workspace_root(here)
     if root is None and connectors._the_users_own(here):

@@ -354,7 +354,7 @@ def test_extra_arguments_are_json_and_not_the_transports_own() -> None:
     for key, use in refused.items():
         # The engine's to say, before the run.
         assert _unfit(_illustrator(options={"extra": {key: 1}})) == [
-            f"Agent 'i' sets options['extra'][{key!r}], which wfpy sets itself.",
+            f"Agent 'i' sets options['extra'][{key!r}], which its model 'm' sets itself.",
             f"  {use}",
         ]
     for value, bad in [(float("nan"), "nan"), ({1, 2}, "a set"), ((1, 2), "a tuple")]:

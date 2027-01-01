@@ -326,7 +326,7 @@ def _tokenizer(folder: Path) -> Any:
 
 def _missing(*python: int) -> Callable[[Path], Any]:
     def ask(folder: Path) -> Any:
-        engine = host_program.FolderEngine(host_program.DRIVER_FOLDER)
+        engine = host_program.FolderEngine(diffusers_engine.FOLDER)
         engine.about = _engines.driver().host_said("")
         lacks = ("torch", "diffusers")
         with (

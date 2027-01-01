@@ -357,7 +357,8 @@ line in another file names the file ("at line 7 of kit.py").
 
 Three forms are left out with no warning, since the file's text shows no call
 of a function that connects: a property that connects (`kit.wired`), an
-operator (`a >> b`, by a class's `__rshift__`), and a name that `exec` makes.
+operator of a class of yours (`kit >> b`, by its `__rshift__`), and a name that
+`exec` makes.
 
 An end on what an object holds (`n.first.In`, `nodes[0].In`) is read only for
 such a `SimpleNamespace`, `dict(...)` or `locals()` that nothing changes.
@@ -442,8 +443,9 @@ whatever is sent; on the construct the statement makes, else on the port's node)
 The codes of its errors: `syntax_error`, `port_name_shared`, `node_not_port`,
 `not_a_port`, `wrong_arguments`, `action_key`, `node_rule`, `not_iterable`,
 `two_sources` (a warning where the value written may be `None`), `port_not_a_value`
-(a port compared, tested or computed with in a workflow's body; on the construct the
-statement makes, else on the port's node), and those of a refused connection above.
+(a port compared, tested or computed with in a workflow's body, or joined to another by
+`>>` or `<<`, which connects nothing; on the construct the statement makes, else on the
+port's node), and those of a refused connection above.
 
 A nested workflow's node says the `*args` and `**kwargs` its body ran with in
 `meta.variadicParameters` (`name`, `variadic`: `positional` or `keyword`,
@@ -890,8 +892,9 @@ refused for what a new one is. One that nothing feeds has a warning
 (`no_source`). An expression that uses a port as a value (`p.Out == "PASS"`,
 `not p.Out`) is refused with the code `port_not_a_value`, by every edit that
 writes an expression in a workflow's body: a condition on a token's value is a
-node's work. A port held by another name (`o = p.Out`, then `if_(o)`) runs, but
-is not drawn: the graph has a warning of code `end_not_read`.
+node's work. So is `p.Out >> q.In`, which connects nothing: the `connect` op
+writes a connection. A port held by another name (`o = p.Out`, then `if_(o)`)
+runs, but is not drawn: the graph has a warning of code `end_not_read`.
 
 The condition and the list follow the rule of a connection: written where what
 they name is made, with the warning `node_not_sure` where a block may not make

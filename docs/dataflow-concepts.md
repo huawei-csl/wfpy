@@ -539,7 +539,8 @@ Behaviours that are easy to trip over, all verified against the current version.
 - **A port is no value.** In a workflow's body these are an error before the
   run: a port in `==`, `!=`, `<`, `<=`, `>`, `>=` or `in`, a port tested as true
   or false (`not p.Out`, `p.Out and q.Out`, `if p.Out:`), and a port computed
-  with (`p.Out + 1`). See *What both have in common* above.
+  with (`p.Out + 1`). See *What both have in common* above. `p.Out >> q.In`
+  connects nothing and is an error too: write `connect(p.Out, q.In)`.
 
   `is` cannot be an error, since Python asks the port nothing. Only `is None`
   and `is not None` mean anything, for a helper that may be given no port.

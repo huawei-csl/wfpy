@@ -32,7 +32,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterator, NoReturn, TypeAlias
 
 from wfpy._agent_text import in_one_line
-from wfpy._project_imports import from_source, import_from_source
+from wfpy._project_imports import from_source, import_from_source, put_on_the_path
 from wfpy._source_bytes import lenient_text
 from wfpy._stdio_runtime import (
     _POLL_S,
@@ -249,10 +249,7 @@ def _load_module(filepath: str) -> Any:
     import_from_source(search_paths)
     importlib.invalidate_caches()
 
-    for search_path in reversed(search_paths):
-        search_path_str = str(search_path)
-        if search_path_str and search_path_str not in sys.path:
-            sys.path.insert(0, search_path_str)
+    put_on_the_path(search_paths)
 
     module_name, package_name = _resolve_module_name_and_package(path)
     spec = from_source(importlib.util.spec_from_file_location(module_name, str(path)))
@@ -1365,7 +1362,8 @@ def _models_list(args: argparse.Namespace) -> None:
             # A LoRA read where it is is in no cache: it is found or not.
             local = Path(str(row["model"])).is_absolute()
             said = (_FOUND_SAID if local else _CHECK_SAID)[row["state"]]
-            print(f"{'':<26} {said}" + (f": {row['reason']}" if row["reason"] else ""))
+            reason = str(row["reason"] or "").replace("\n", "\n" + " " * 27)
+            print(f"{'':<26} {said}" + (f": {reason}" if reason else ""))
         if isinstance(row.get("unfinished"), dict):
             print(f"{'':<26} {_unfinished_said(row)}")
         for line in row.get("fix") or []:
@@ -1528,7 +1526,13 @@ def _needed_said(needed: Any) -> None:
                 print(f"    fetch it: {shlex.join(row['pull'])}")
             for line in row.get("fix") or []:
                 print(f"    {line}")
+    if needed.not_installed is not None:
+        # Said once, as a run says it, whatever number of agents need it.
+        print(needed.not_installed)
     for unread in needed.unread:
+        if needed.not_installed is not None and unread["model"] in needed.not_installed.models:
+            print(f"agent {unread['agent']}: model {unread['model']} not read (a run is refused)")
+            continue
         refuses = " (a run is refused)" if unread.get("refusesRun") else ""
         print(f"agent {unread['agent']}: model {unread['model']} not read{refuses}: "
               f"{unread['reason']}")  # fmt: skip
@@ -1666,7 +1670,8 @@ def _models_hub(args: argparse.Namespace) -> None:
 
     try:
         # A project may have an engine of its own in the place of wfpy's.
-        its = _engine_search.named(args.engine or connectors.DEFAULT_ENGINE, args.workspace)
+        engine = args.engine or connectors.DEFAULT_ENGINE
+        its = _engine_search.named(engine, args.workspace, args.host)
         if args.models_command == "search" and its is not None:
             found = _engine_search.search(
                 its,
