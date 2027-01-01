@@ -12,6 +12,11 @@ name: Release
 # whose `wfpy[local]` asks for an engine that is not.
 # The tag must match the version of both, or the run fails.
 #
+# If an upload fails: open the run and choose "Re-run failed jobs". It uploads
+# the files this run built and checked, and wfpy after its engine. Not "Re-run
+# all jobs": that builds other files, and PyPI refuses them under the names it
+# has, so it would stop at the engine and never come to wfpy.
+#
 # PyPI is published to with Trusted Publishing (OpenID Connect): no token is
 # stored. PyPI trusts this repository's `release.yml` in the `pypi`
 # environment, for each of the two projects (`wfpy`, `wfpy-diffusers`); the

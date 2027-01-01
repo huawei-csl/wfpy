@@ -37,6 +37,10 @@ pip install "wfpy @ https://github.com/huawei-csl/wfpy/releases/download/v1.4.1/
 pip install "git+https://github.com/huawei-csl/wfpy@v1.4.1"
 ```
 
+These bring wfpy alone. A diffusers model needs its engine too, whose wheel is in
+the same release: `wfpy_diffusers-<version>-py3-none-any.whl`. Install it in the same
+way. wfpy then says which libraries the model lacks.
+
 For local development, clone and install editable: `pip install -e ".[dev]"`.
 The engine of the diffusers models is a package of its own in there; with it:
 `pip install -e ".[dev,local]" -e engines/diffusers`.

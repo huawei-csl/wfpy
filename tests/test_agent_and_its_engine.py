@@ -625,8 +625,8 @@ def test_a_broken_default_engine_refuses_its_own_models_alone(
         # What to do is one command, right after the words that name it.
         assert fault.fix == "Update wfpy:" and fault.command.endswith("pip install -U wfpy")
     else:
-        assert fault.fix.endswith("The file is a part of wfpy-diffusers: install it again.")
-        assert not fault.command
+        assert fault.fix.endswith("\nTo install wfpy-diffusers again:")
+        assert fault.command.endswith("pip install --force-reinstall --no-deps wfpy-diffusers")
     assert (tables["paint"].dtype, tables["paint"].offload) == ("float16", "model")
     assert Path(made("plain")["Out"][0]).is_file()
     before = list((tmp_path / "runs").iterdir())

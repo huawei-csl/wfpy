@@ -41,6 +41,8 @@ INSTALL = shlex.join([sys.executable, "-m", "pip", "install"])
 #: The line for a model on wfpy's own Python, and for one on another.
 LOCAL = f"{INSTALL} 'wfpy[local]'"
 ALONE = f"{INSTALL} wfpy-diffusers"
+#: pip does nothing for a package that is installed, as its metadata say.
+AGAIN = f"{INSTALL} --force-reinstall --no-deps wfpy-diffusers"
 
 FLOW = """
 from wfpy import File, Port, agent, connect, workflow
@@ -382,7 +384,8 @@ def test_a_package_that_lost_its_files_is_to_be_installed_again(
     left: str,
 ) -> None:
     """It is installed, as its metadata say, and cannot be used: each place
-    says so, and none that it is not installed."""
+    says so, with the command that puts the files back, and none that it is
+    not installed or that its author has something to mend."""
     folder = _install(tmp_path)
     if left == "nothing":
         folder.rmdir()
@@ -393,6 +396,10 @@ def test_a_package_that_lost_its_files_is_to_be_installed_again(
     feature = sidecar.features()["agentTransports"]["engines"]["diffusers"]
     for said in (err, fault, feature["fault"]):
         assert "not installed" not in said and said.lower().count("again") == 1, said
+        assert f" again:\n  {AGAIN}" in said and "author" not in said, said
+    if left == "nothing":
+        status, _, err = _wfpy(monkeypatch, capsys, "engines", "check", "diffusers")
+        assert status == 1 and f" again:\n  {AGAIN}" in err, err
     version = engine_package.VERSION
     _, out, _ = _wfpy(monkeypatch, capsys, "engines", "list")
     assert f"installed: wfpy-diffusers {version}" in out
@@ -531,3 +538,17 @@ def test_the_name_of_the_package_is_written_once_in_wfpys_code() -> None:
         if re.search(r"wfpy[-_]diffusers", line)
     ]
     assert len(written) == 1 and written[0].startswith("_engines.py:"), written
+
+
+def test_nothing_calls_the_engine_wfpys_own() -> None:
+    """It is a package of its own. `fake` is the engine that wfpy has."""
+    root = SRC.parent.parent
+    texts = [*SRC.rglob("*.py"), *SRC.rglob("*.md"), *(root / "docs").rglob("*.md")]
+    texts += [root / "README.md", root / "CHANGELOG.md"]
+    own = re.compile(r"wfpy's own (engine )?`*diffusers|diffusers`*, wfpy's own")
+    said = {
+        str(file.relative_to(root)): found[0]
+        for file in texts
+        if (found := own.search(" ".join(file.read_text(encoding="utf-8").split())))
+    }
+    assert not said

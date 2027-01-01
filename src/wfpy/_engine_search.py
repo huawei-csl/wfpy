@@ -1,5 +1,5 @@
 """``wfpy models search`` and ``inspect`` with ``--engine NAME``: the models
-of an engine that is not wfpy's own ``diffusers``, whose answers are
+of an engine that is not the hub's (``diffusers``), whose answers are
 `_hub_models`'.
 
 An engine that has the function (``answers`` of its data file) is asked by a
@@ -22,7 +22,7 @@ from wfpy._hub_models import HubQuestionRefused
 
 def named(name: str, workspace: str, host: str | None = None) -> Engine | None:
     """The engine ``--engine`` names, as a model's table in ``workspace``
-    would have it, asked on ``host``; None for wfpy's own ``diffusers``.
+    would have it, asked on ``host``; None for the hub's (``of_the_hub``).
     Refused with the engines there are."""
     found = _engines.Finder(workspace).find(name, host=host)
     return None if found.of_the_hub else found
