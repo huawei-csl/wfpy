@@ -678,7 +678,7 @@ def test_an_iterator_with_no_end_is_refused(tmp_path: Path) -> None:
 
 # ── What the documents show ──────────────────────────────────────────────
 
-NUMBERS = "\n\n".join(
+NUMBER_TASKS = "\n\n".join(
     f"""
 @task
 class {name}:
@@ -710,7 +710,7 @@ def test_the_readme_s_example_gives_what_it_says(tmp_path: Path) -> None:
     assert "# 30, 4 gives 15, 8" in example
     file = tmp_path / "wf.py"
     file.write_text(
-        f"from wfpy import Port, connect, if_, loop, task, workflow\n\n{NUMBERS}\n\n{example}"
+        f"from wfpy import Port, connect, if_, loop, task, workflow\n\n{NUMBER_TASKS}\n\n{example}"
     )
     flow = _load_module(str(file)).fit
     for workers in (1, 4):
@@ -725,7 +725,7 @@ def test_the_concept_page_s_example_gives_what_it_says(
     body = _block("docs/dataflow-concepts.md", "halve.Out, c.from_then")
     file = tmp_path / "wf.py"
     file.write_text(
-        f"from wfpy import Port, connect, if_, task, workflow\n\n{NUMBERS}\n\n"
+        f"from wfpy import Port, connect, if_, task, workflow\n\n{NUMBER_TASKS}\n\n"
         '@workflow(inputs={"Number": int}, outputs={"Result": int})\ndef fit():\n'
         + textwrap.indent('big = Big()\nconnect("Number", big.In)\n' + body, "    ")
     )
