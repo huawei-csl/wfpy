@@ -19,6 +19,7 @@ import pytest
 import wfpy
 from wfpy import Port, action, connect, guard, run, task, workflow
 from wfpy._checkpoint_runtime import GRAPH_SCHEME, graph_fingerprint
+from wfpy._validation_runtime import told_to_the_person
 from wfpy.runner import _build_workflow_graph, build_plan
 
 
@@ -127,14 +128,95 @@ def test_a_run_of_another_wfpy_is_told_so(
         f"connections). The run was made by {made_by}, and this is wfpy {wfpy.__version__}, "
         "whose graph of the same source can differ: wfpy 1.5.0 names a node made "
         "without a name (in a comprehension, in a "
-        "connect()) from its definition, and a node, an if_ or a loop by the name the "
-        "statement that makes it binds it to, which a later second name does not change, "
-        "and gives a nested workflow's output port no queue of its own, and connects a "
-        "port given to if_() or loop(). "
+        "connect()) from its definition, and any other by the name the statement that "
+        "makes it binds it to, which a later second name does not change, gives a nested "
+        "workflow's output port no queue of its own, and has no if_() and no loop(). "
         "If the source did not change, run the workflow "
         "again from its start: a resume, at a step too, takes the graph the run had. If it "
         "did, an action's code can change before a resume; its wiring cannot."
     )
+
+
+@pytest.mark.parametrize("scheme", [None, 3], ids=["earlier", "a-build-of-1.5.0"])
+@pytest.mark.parametrize("how", ["checkpoint", "journal", "at step 1"])
+def test_a_run_of_another_wfpy_with_no_construct_goes_on(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, how: str, scheme: int | None
+) -> None:
+    """A wfpy that had `if_()` and `loop()` made it, of a workflow with neither:
+    its files say so in no way but the number a build of 1.5.0 wrote beside
+    them (`controlScheme`), which nothing reads."""
+    run_dir = _failed_run(tmp_path)
+    checkpoint, journal = run_dir / "run.wf-checkpoint.json", run_dir / "run.wf-journal.jsonl"
+    state = json.loads(checkpoint.read_text())
+    header, *entries = [json.loads(line) for line in journal.read_text().splitlines()]
+    for said in (state, header["header"]):
+        assert "controlScheme" not in said
+        said["wfpyVersion"] = "0.0.0+not.this.wfpy"
+        if scheme is not None:
+            said["controlScheme"] = scheme
+    checkpoint.write_text(json.dumps(state))
+    journal.write_text("".join(json.dumps(line) + "\n" for line in [header, *entries]))
+    if how == "journal":
+        checkpoint.unlink()
+    monkeypatch.setattr(_Broken, "on", False)
+    at_step = 1 if how == "at step 1" else None
+    out = tmp_path / "new"
+    assert run(flow, out_dir=out, run_id="again", resume_from=run_dir, at_step=at_step) == {
+        "Out": [2]
+    }
+    lines = (out / "again" / "run.wf-journal.jsonl").read_text().splitlines()[1:]
+    fired = [(json.loads(line)["actor"], "replayed" in json.loads(line)) for line in lines]
+    assert fired == ([("g", False)] if how == "checkpoint" else [("c", True), ("g", False)])
+
+
+#: Each place that says it, at the top and in a nested workflow, whose nodes the
+#: record does not name.
+_SAYS_A_CONSTRUCT = [
+    (depth, how)
+    for depth in ("top", "child")
+    for how in ("checkpoint", "journal", "record", "at step 0", "at step 1")
+    if (depth, how) != ("child", "record")
+]
+
+
+@pytest.mark.parametrize(("depth", "how"), _SAYS_A_CONSTRUCT)
+def test_a_run_made_with_if_or_loop_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, depth: str, how: str
+) -> None:
+    """A run of a wfpy that had them: of the two no state was saved, each firing
+    of one said ``control``, and the record said the kind of each at the top.
+    Nothing is made for the run that is refused."""
+    monkeypatch.setattr(_Broken, "on", True)
+    body = flow if depth == "top" else nested
+    with pytest.raises(ValueError, match="gate is broken"):
+        run(body, out_dir=tmp_path, run_id="old", max_workers=1)
+    old = tmp_path / "old"
+    checkpoint, journal = old / "run.wf-checkpoint.json", old / "run.wf-journal.jsonl"
+    if how == "checkpoint":
+        state = json.loads(checkpoint.read_text())
+        plan = state["plan"] if depth == "top" else state["plan"]["actors"]["ch"]["subPlan"]
+        plan["actors"]["i"] = {"fireCount": 1}
+        checkpoint.write_text(json.dumps(state))
+    elif how == "record":
+        checkpoint.unlink()
+        record = json.loads((old / "run.wf-run.json").read_text())
+        record["actors"][0]["entityKind"] = "control-if"
+        (old / "run.wf-run.json").write_text(json.dumps(record))
+    else:
+        checkpoint.unlink()
+        fired = {"seq": 2, "actor": "i" if depth == "top" else "ch/i", "fireCount": 1}
+        with journal.open("a") as lines:
+            lines.write(json.dumps({**fired, "control": "if", "consumed": [], "produced": []}))
+            lines.write("\n")
+    monkeypatch.setattr(_Broken, "on", False)
+    at_step = int(how[-1]) if how.startswith("at step") else None
+    with pytest.raises(ValueError) as refused:
+        run(body, out_dir=tmp_path, run_id="new", resume_from=old, at_step=at_step)
+    assert str(refused.value) == (
+        "This run was made with if_() or loop(), which wfpy no longer has. Start the "
+        "workflow again."
+    )
+    assert told_to_the_person(refused.value) and not (tmp_path / "new").exists()
 
 
 def test_a_run_of_this_wfpy_whose_wiring_changed_is_told_so(tmp_path: Path) -> None:

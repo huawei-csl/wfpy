@@ -501,15 +501,13 @@ def told_to_the_person(exc: BaseException) -> str | None:
     - a file a token names, gone when wfpy copies it (`FileGone`);
     - a value sent on a port that cannot be copied (`_tokens.TokenNotCopied`):
       the task that made it has returned, and the traceback shows only wfpy.
-    - what an ``if_`` or a ``loop`` is given, or a ``loop`` is sent, that it
-      cannot use (``graph.ControlRefused``), and one with a value and a
-      connection (``graph.TwoSources``);
+    - a call of ``if_()`` or of ``loop()``, which wfpy no longer has
+      (``graph.ControlRefused``);
     - a node, or its class, that does what the model forbids
       (``_node_rules.NodeRuleBroken``), which says its place in the source;
     - a port a workflow's body used as a value (``_port_value.PortIsNoValue``);
     - a connection that a rule of the model forbids, refused as the workflow
-      is built, before anything is made (``graph.ConnectionRefused``), and a
-      name that an ``if_`` or a ``loop`` does not have (``graph.NoSuchPort``).
+      is built, before anything is made (``graph.ConnectionRefused``).
     """
     from wfpy._generation_runtime import InputRefused
     from wfpy._http_media_runtime import Failure
@@ -524,7 +522,7 @@ def told_to_the_person(exc: BaseException) -> str | None:
     from wfpy._port_value import PortIsNoValue
     from wfpy._tokens import TokenNotCopied
     from wfpy.connectors import SettingRefused
-    from wfpy.graph import ConnectionRefused, ControlRefused, NoSuchPort, TwoSources
+    from wfpy.graph import ConnectionRefused, ControlRefused
 
     said = refusal(exc)
     if said is not None:
@@ -543,10 +541,8 @@ def told_to_the_person(exc: BaseException) -> str | None:
         NodeRuleBroken,
         TokenNotCopied,
         ControlRefused,
-        TwoSources,
         PortIsNoValue,
         ConnectionRefused,
-        NoSuchPort,
     )
     return str(exc) if isinstance(exc, told) else None
 

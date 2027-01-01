@@ -33,7 +33,7 @@ def _definition_file(wf_def: WorkflowDef) -> str | None:
 
 
 def _count_nodes(exported: dict[str, Any]) -> int:
-    """The workflow's own nodes -- its actors and control nodes, not its ports."""
+    """The workflow's own nodes, not its ports."""
     nodes = (exported.get("graph") or {}).get("nodes") or []
     return sum(1 for node in nodes if node.get("kind") not in ("wf-input", "wf-output"))
 
@@ -62,7 +62,8 @@ def _export_instance(
     lineage: tuple[str, ...],
     instance: Any = None,
 ) -> dict[str, Any]:
-    from wfpy.graph import ConnectionRefused, TwoSources, export_graph_json
+    from wfpy._graph_export import ROOT_SCOPE
+    from wfpy.graph import ConnectionRefused, export_graph_json
     from wfpy.runner import _build_workflow_graph, nested_workflow_arguments
 
     entry: dict[str, Any] = {
@@ -77,7 +78,7 @@ def _export_instance(
         args, kwargs = nested_workflow_arguments(instance)
         graph = _build_workflow_graph(wf_def, args, kwargs)
         exported = export_graph_json(graph)
-    except (ConnectionRefused, TwoSources) as exc:
+    except ConnectionRefused as exc:
         if not path:
             raise  # the root's own: `wfpy plan` says it, or draws it (`partial`)
         entry["error"] = str(exc)
@@ -93,7 +94,7 @@ def _export_instance(
         child_path = [*path, name]
         definition = getattr(rec.instance, "_wfpy_definition", None) or {}
         child_source = definition.get("file") or _definition_file(child_def)
-        child_node_id = f"node:{rec.scope_id}:{name}"
+        child_node_id = f"node:{ROOT_SCOPE}:{name}"
         if len(child_path) > MAX_DEPTH or child_def.name in lineage:
             entry["children"].append(
                 {

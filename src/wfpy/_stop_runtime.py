@@ -121,13 +121,10 @@ class the_process_is_the_run:  # noqa: N801 - a context manager, read as a phras
     processes the process started; without it, none. What it gives holds
     what ``wfpy run`` says at the end of a finished run beside its outputs:
     ``viewer_files``, the files its viewers were given, which ``run()`` puts
-    there before the first firing (`_viewer_files.ViewerFiles`), and
-    ``still_waiting``, a line for each ``if_`` that waits for what did not come
-    (`_constructs.still_waiting`)."""
+    there before the first firing (`_viewer_files.ViewerFiles`)."""
 
     def __init__(self) -> None:
         self.viewer_files: ViewerFiles | None = None
-        self.still_waiting: list[str] = []
         self._claimed = False
 
     def claim(self) -> bool:
@@ -370,12 +367,7 @@ class Firing:
         counted: dict[str, dict[str, Any]] = {}
         nested = list(self.path[:-1])
         for queue, _value in list(self.tokens or ()):
-            # A connection into a branch is one, whatever part of it the token
-            # was on; the turns of a construct are no connection (`_constructs`).
-            edge = getattr(queue, "edge_id", "")
-            if edge is None and not queue.waits_at:
-                continue
-            qid = str(edge or getattr(queue, "id", queue))
+            qid = str(getattr(queue, "id", queue))
             key = f"{'/'.join(nested)}:{qid}" if nested else qid
             entry = counted.setdefault(
                 key,
@@ -1029,8 +1021,6 @@ def describe(actor: Any) -> str:
         return "a streamblocks run"
     if kind == "viewer":
         return "a viewer"
-    if kind in ("control-if", "control-loop"):
-        return "an if_" if kind == "control-if" else "a loop"
     return "an action"
 
 
