@@ -421,8 +421,9 @@ same words as a warning, and the graph has no error for it. Two codes:
   port, a task with ports and no action, a port of an agent that takes a class of
   the project's own, which no reply can be, and an `@action`, a `@guard`, a method
   named `action`, a `Schedule` or a `Priority` of an `@agent` class, which no
-  firing of an agent runs (the same words where the check of an edit reads the
-  class: `agent_refused` or `agent_broken_by_edit`, exception `NodeRuleBroken`).
+  firing of an agent runs (the same words, alone, where the check of an edit reads
+  the class: `agent_refused` or `agent_broken_by_edit`, whose `exception` is
+  `NodeRuleBroken`).
 
 Only a node is held to a rule its subclasses may meet: a class with `@task` may
 name ports that its subclasses declare, or leave its action to them. The graph says

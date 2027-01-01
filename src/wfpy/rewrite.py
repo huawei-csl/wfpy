@@ -11562,7 +11562,12 @@ class RewriteEngine:
                 continue
             if verdict.refusal is None:
                 continue
-            said = f"{verdict.exception}: {verdict.refusal}"
+            # What a person reads is the decorator's words, never the name of
+            # a Python class, which is the warning's `exception`. A rule of a
+            # node names its class and its line itself: its sentence is the
+            # whole message.
+            said = verdict.refusal
+            whole = verdict.exception == "NodeRuleBroken"
             was = (
                 check_agent_class(before_text, before_tree, previous, self.file_path)
                 if previous is not None and before_tree is not None
@@ -11584,7 +11589,10 @@ class RewriteEngine:
                     {
                         "code": "agent_broken_by_edit",
                         "entity": name,
-                        "message": (
+                        "exception": verdict.exception,
+                        "message": said
+                        if whole
+                        else (
                             f"the decorator took {name} before this edit and refuses it as "
                             f"the edit leaves it: {said}"
                         ),
@@ -11611,7 +11619,12 @@ class RewriteEngine:
                     "no @agent of wfpy's"
                 )
             self.warnings.append(
-                {"code": "agent_refused", "entity": name, "message": f"{words}: {said}"}
+                {
+                    "code": "agent_refused",
+                    "entity": name,
+                    "exception": verdict.exception,
+                    "message": said if whole else f"{words}: {said}",
+                }
             )
 
     def _ensure_wfpy_decorator_import(self, decorator: cst.BaseExpression) -> None:
