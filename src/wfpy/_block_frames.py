@@ -113,9 +113,12 @@ def frames_of(
         if block.kind == "for":
             # Its nodes are in the frame itself, which the part of its body is.
             said["accepts"] = True
+            said["titleKeywords"] = ["in"]
             note = _values_said(block, body, values or {})
             if note:
                 said["note"] = note
+        else:
+            said["column"] = True  # its parts one under another, in their order
         frames.append(_frame(block, block.parent or ROOT_SCOPE, block.header, body.file, said))
         unbuilt = _unbuilt(block, lines) if ran and block.kind == "if" else {}
         for part in block.parts:
@@ -141,6 +144,7 @@ def _frame(
         "parent": parent,
         "label": label,
         "titled": True,  # drawn as written: an editor gives other titles capitals
+        "edgesThrough": True,  # a connection crosses its border unmarked: it has no port
         "source": {"file": file, "line": of.line, "endLine": of.end_line},
         **said,
     }

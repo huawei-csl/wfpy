@@ -631,17 +631,17 @@ def flow(limit: int = 5, fast: bool = True):
    "children": ["block:1"], "nodes": ["wf:input:Text", "wf:output:Result"],
    "edges": ["..."]},
   {"id": "block:1", "kind": "group", "parent": "scope:root",
-   "label": "if fast and limit > 3", "titled": true,
+   "label": "if fast and limit > 3", "titled": true, "edgesThrough": true,
    "source": {"file": "/abs/path/to/flow.py", "line": 26, "endLine": 33},
    "titleStyle": "code", "titleLead": "if",
-   "editTitle": "fast and limit > 3",
+   "editTitle": "fast and limit > 3", "column": true,
    "children": ["block:1.then", "block:1.else"], "nodes": []},
   {"id": "block:1.then", "kind": "group", "parent": "block:1", "label": "then",
-   "titled": true,
+   "titled": true, "edgesThrough": true,
    "source": {"file": "/abs/path/to/flow.py", "line": 27, "endLine": 29},
    "accepts": true, "children": [], "nodes": ["node:scope:root:shorten"]},
   {"id": "block:1.else", "kind": "group", "parent": "block:1", "label": "else",
-   "titled": true,
+   "titled": true, "edgesThrough": true,
    "source": {"file": "/abs/path/to/flow.py", "line": 31, "endLine": 33},
    "inactive": true, "note": "not built: the condition is true",
    "accepts": true, "children": [], "nodes": []}
@@ -655,6 +655,9 @@ def flow(limit: int = 5, fast: bool = True):
 | `label` | the title: the header as the file writes it, or `then` and `else` |
 | `titled` | on every frame: draw the title as written, not in capitals |
 | `titleStyle`, `titleLead`, `editTitle` | on a title that is Python: draw it as code; the word it begins with; the rest, which a person may change |
+| `titleKeywords` | on a `for`: the other words of the title that are Python's own, `["in"]`, drawn as the first one is |
+| `edgesThrough` | on every frame: a connection crosses its border with no mark, since a frame has no port |
+| `column` | on an `if`: its arms are drawn one under another, in the order the file has them |
 | `source` | the file, the first line and the last one. Those of an arm are the lines in it, without its `else:` |
 | `accepts` | a node can be put in it. An `if` has none, since its arms hold the nodes |
 | `inactive`, `note` | on an arm that was not built, and why |
