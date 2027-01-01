@@ -140,6 +140,7 @@ def _frame(
         "kind": "group",
         "parent": parent,
         "label": label,
+        "titled": True,  # drawn as written: an editor gives other titles capitals
         "source": {"file": file, "line": of.line, "endLine": of.end_line},
         **said,
     }
@@ -148,7 +149,7 @@ def _frame(
 def _title(keyword: str, text: str) -> dict[str, Any]:
     """What a title that is Python says more: the word it begins with, and the
     rest, which an editor lets a person change."""
-    return {"titled": True, "titleStyle": "code", "titleLead": keyword, "editTitle": text}
+    return {"titleStyle": "code", "titleLead": keyword, "editTitle": text}
 
 
 def _unbuilt(block: Block, lines: Collection[int]) -> dict[str, str]:

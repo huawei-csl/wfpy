@@ -108,6 +108,8 @@ def _frames(graph: dict[str, Any]) -> list[str]:
     for frame in frames:
         kinds = [node["type"] for node in graph["nodes"] if node["id"] in frame["nodes"]]
         line = f"{frame['id']} {frame['label']}{': ' if kinds else ''}{' '.join(kinds)}"
+        assert frame["titled"] is True  # else drawn in capitals
+        assert frame["label"].startswith(frame.get("titleLead", ""))
         note, inactive = frame.get("note"), frame.get("inactive", False)
         assert inactive == str(note).startswith("not built")
         lines.append(f"{line} - {note}" if note else line)
@@ -149,6 +151,7 @@ def test_an_if_is_a_frame_with_one_for_each_arm(tmp_path: Path) -> None:
             "kind": "group",
             "parent": "block:1",
             "label": "then",
+            "titled": True,
             "source": {"file": file, "line": LINE + 1, "endLine": LINE + 3},
             "accepts": True,
             "children": [],
@@ -159,6 +162,7 @@ def test_an_if_is_a_frame_with_one_for_each_arm(tmp_path: Path) -> None:
             "kind": "group",
             "parent": "block:1",
             "label": "else",
+            "titled": True,
             "source": {"file": file, "line": LINE + 5, "endLine": LINE + 7},
             "accepts": True,
             "inactive": True,
