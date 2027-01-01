@@ -1209,8 +1209,9 @@ and Claude Code a turn as well.
     counts the results.
   - A loop gives all its items at once, and the nodes of its body work side by side
     when the run has several workers. It waited until the body was quiet before the
-    next item. An iterator of more than 100,000 items, such as one with no end,
-    stops the run, since a loop takes its items at once; a list may have any length.
+    next item. It reads an iterator to its end before it sends the first item, and
+    one of more than 100,000 items, such as one with no end, stops the run; a list
+    may have any length.
   - Each has its line in the journal and its step in `run.wf-queues.json`, and so
     have the nodes in a branch or a body, which had none. In `leftovers`, a value that
     waits for the choice of an `if_` says which (`waitsAt`), and

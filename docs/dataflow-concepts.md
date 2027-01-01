@@ -417,7 +417,8 @@ sinks as actors inside.
   item, keep it in the state of a node, or send it with the items. A value sent to a
   `loop` that is no list or other iterable stops the run with an error, and so does an
   iterator of more than 100,000 items, since wfpy cannot tell whether it ends. A list
-  may have any length.
+  may have any length. An iterator is read to its end before its first item is sent:
+  for items that come over time, write a source.
 - **What both have in common.** A port given to `if_()` or `loop()` is a connection:
   `c = if_(p.Out)` is `c = if_()` with `connect(p.Out, c.cond)`, and `l = loop(s.Out)`
   is `l = loop()` with `connect(s.Out, l.iter)`. A workflow's own input is connected by
