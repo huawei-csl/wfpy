@@ -148,8 +148,6 @@ def _wire_connection(plan: FifoPlan, queue: Queue, actors: dict[str, RuntimeActo
     if reader is None:
         return  # an output of the workflow, which is in no branch
     came_from, goes_into = _blocks_around(sender), _blocks_around(reader)
-    if sender is not None and sender.kind == "control-loop" and queue.from_port == "item":
-        came_from.append((sender, "body"))
     if reader.kind == "control-if":
         # What a branch gives is in the branch, wherever it was made.
         goes_into += [(reader, branch) for branch, p in RESULT_OF.items() if p == queue.to_port]

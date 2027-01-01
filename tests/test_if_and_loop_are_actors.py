@@ -483,6 +483,43 @@ connect(c.result, "Result")
     ]
 
 
+def test_a_written_choice_keeps_nothing_of_what_goes_into_the_other(tmp_path: Path) -> None:
+    """Nothing waits for a branch that no condition can choose."""
+    body = """
+n = loop([1, 2, 3])
+c = if_(False)
+with c.then:
+    t = Keep()
+    connect(n.item, t.In)
+    connect(t.Out, c.from_then)
+with c.else_:
+    e = Keep()
+    connect(n.item, e.In)
+    connect(e.Out, c.from_else)
+connect(c.result, "Result")
+"""
+    assert _ran(_file(tmp_path, body), tmp_path) == {"Result": [1, 2, 3]}
+    trace = _trace(tmp_path)
+    assert trace["leftovers"] == []
+    assert all(q["size"] == 0 for q in trace["steps"][0]["queueSizes"] if "-->t.In" in q["queueId"])
+
+
+def test_the_nodes_of_a_body_are_no_endless_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The bound on the steps of a run is for a graph that goes round for ever:
+    a loop over a long list fires its body as often as the list is long."""
+    monkeypatch.setattr("wfpy.runner.MAX_STEPS", 20)
+    body = """
+l = loop(list(range(30)))
+with l:
+    k = Keep()
+    connect(l.item, k.In)
+connect(k.Out, "Result")
+"""
+    assert _ran(_file(tmp_path, body), tmp_path) == {"Result": list(range(30))}
+
+
 def test_each_firing_is_a_step_of_its_own(tmp_path: Path) -> None:
     body = GIVES["the-two-branches-rejoin"][0]
     _ran(_file(tmp_path, body), tmp_path)
