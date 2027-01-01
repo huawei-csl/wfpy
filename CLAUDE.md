@@ -24,7 +24,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 .venv/bin/python -m mypy src/wfpy engines/diffusers/src/wfpy_diffusers
 
 # Lint / format (configured in pyproject.toml, no CI/pre-commit enforcing it)
-.venv/bin/python -m ruff check src engines tests
+.venv/bin/python -m ruff check src engines tests conftest.py
 .venv/bin/python -m ruff format src tests
 
 # Run a workflow

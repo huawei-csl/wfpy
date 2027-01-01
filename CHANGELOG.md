@@ -1176,8 +1176,9 @@ and Claude Code a turn as well.
     clean, with nothing held back, one file of six, the same. That is one
     machine and stack (GV100, CUDA 12.6, PyTorch 2.14.1, diffusers 0.43);
     `mps`, the CPU, other pipelines, offload, video and other drivers were
-    not measured. `tests/manual/check_real_model.py --only seed` makes one
-    seed three times in three hosts and three times in one host, and
+    not measured. `engines/diffusers/tests/manual/check_real_model.py
+    --only seed` makes one seed three times in three hosts and three times in
+    one host, and
     compares the files. Nothing in wfpy changes for it; the setting asked
     for (PyTorch's deterministic algorithms) did not make the files equal
     on that card.

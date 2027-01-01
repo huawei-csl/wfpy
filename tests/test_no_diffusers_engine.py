@@ -544,11 +544,13 @@ def test_nothing_calls_the_engine_wfpys_own() -> None:
     """It is a package of its own. `fake` is the engine that wfpy has."""
     root = SRC.parent.parent
     texts = [*SRC.rglob("*.py"), *SRC.rglob("*.md"), *(root / "docs").rglob("*.md")]
-    texts += [root / "README.md", root / "CHANGELOG.md"]
+    texts += [root / "README.md", root / "CHANGELOG.md", *engine_package.FOLDER.glob("*.*")]
+    # Where a comment goes on in the next line, and a text in the next literal.
+    goes_on = re.compile(r'^\s*#:? |"\s*\n\s*f?"', re.M)
     own = re.compile(r"wfpy's own (engine )?`*diffusers|diffusers`*, wfpy's own")
     said = {
         str(file.relative_to(root)): found[0]
         for file in texts
-        if (found := own.search(" ".join(file.read_text(encoding="utf-8").split())))
+        if (found := own.search(" ".join(goes_on.sub(" ", file.read_text("utf-8")).split())))
     }
     assert not said
