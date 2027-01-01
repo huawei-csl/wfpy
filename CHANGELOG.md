@@ -1200,6 +1200,15 @@ and Claude Code a turn as well.
     for a connector no file declares, no longer fails every ACP run: it is
     said by `wfpy connectors`, and a later file's table of that name takes
     its limits.
+- **The drawing shows the `if` and the `for` of a workflow's body as frames.**
+  `wfpy plan --format graph` gives each block as an entry of `subgraphs`, whose
+  title is the line as the file writes it (`if fast and limit > 3`). An `if` has
+  one frame in it for each arm, and a `for` holds the nodes of all its turns,
+  with what it was given beside the title (`n = 3`). An arm that was not built
+  says so, and why where wfpy knows it: `not built: the condition is true`. The
+  names and the ids of the nodes do not change, and a run that stopped is
+  resumed as before. The fields are in docs/sidecar.md. A file that does not
+  import has no frames yet.
 
 ### Changed
 - **A run's trace and its live file cost less.** Both were made anew from the

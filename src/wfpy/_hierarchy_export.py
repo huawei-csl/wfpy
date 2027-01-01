@@ -16,9 +16,12 @@ builds its outline from the same tree.
 from __future__ import annotations
 
 import inspect
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from wfpy.core import WorkflowDef
+
+if TYPE_CHECKING:
+    from wfpy._block_frames import Sources
 
 # Deeper than any real hierarchy; a guard against a workflow that nests itself.
 MAX_DEPTH = 32
@@ -60,6 +63,7 @@ def _export_instance(
     node_id: str | None,
     source_path: str | None,
     lineage: tuple[str, ...],
+    sources: Sources,
     instance: Any = None,
 ) -> dict[str, Any]:
     from wfpy._graph_export import ROOT_SCOPE
@@ -77,7 +81,7 @@ def _export_instance(
         # A nested instance with the arguments its parent's call gave it.
         args, kwargs = nested_workflow_arguments(instance)
         graph = _build_workflow_graph(wf_def, args, kwargs)
-        exported = export_graph_json(graph)
+        exported = export_graph_json(graph, (args, kwargs), sources)
     except ConnectionRefused as exc:
         if not path:
             raise  # the root's own: `wfpy plan` says it, or draws it (`partial`)
@@ -114,6 +118,7 @@ def _export_instance(
                 child_node_id,
                 child_source,
                 (*lineage, child_def.name),
+                sources,
                 rec.instance,
             )
         )
@@ -131,8 +136,10 @@ def export_hierarchy(wf_def: WorkflowDef, source_path: str | None = None) -> dic
     elaborate has ``error`` instead of a graph; one past the depth guard, or a
     workflow nesting itself, has ``truncated``.
     """
+    from wfpy._block_frames import Sources
+
     root = _export_instance(
-        wf_def, [], None, source_path or _definition_file(wf_def), (wf_def.name,)
+        wf_def, [], None, source_path or _definition_file(wf_def), (wf_def.name,), Sources()
     )
     exported = root.pop("graph", None)
     if exported is None:

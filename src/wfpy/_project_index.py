@@ -194,12 +194,15 @@ class ProjectIndex:
                 self.errors[path] = str(exc)
         return self._texts[path]
 
-    def use_text(self, path: str | Path, text: str) -> None:
+    def use_text(self, path: str | Path, text: str, tree: ast.Module | None = None) -> None:
         """Read ``path`` as ``text`` and not from disk: what the caller holds
-        of the file, which may not be what is saved."""
+        of the file, which may not be what is saved. ``tree`` is the caller's
+        parse of it, where it has one."""
         path = Path(path).resolve()
         self._texts[path] = text
         self._trees.pop(path, None)
+        if tree is not None:
+            self._trees[path] = tree
         for read in (self._bound, self._imports, self._two, self._modules):
             read.clear()
         self.errors.pop(path, None)

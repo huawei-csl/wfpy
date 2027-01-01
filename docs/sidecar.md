@@ -110,6 +110,9 @@ file that does not import. It is one a reader can draw:
   made of the ids of its ends. The queues of a run, its trace, its checkpoint
   and its journal are named `a.Image-->b.Image` as before: the arrow says the
   side.
+- `wfpy plan --format graph` says each `if` and each `for` of the body as a
+  frame, in `subgraphs` ("The frames of an `if` and a `for`" below). The
+  `scope` of a node is the frame it is in, and its `id` does not change.
 - An end written as a string is a port of the workflow, whatever the string
   holds, as in a run: `connect("a.b", up.In)` starts at the port `a.b`, not at
   a port `b` of a node `a`. An edit is read the same way: `"a.b"` in quotes,
@@ -606,6 +609,81 @@ tell of refuses nothing, and neither does a direction written by a name.
 
 `checkConnection` answers the same (see "Connect ports" below). Its
 `sourceExpr` and `targetExpr` are the two ends as `connect` would write them.
+
+#### The frames of an `if` and a `for`
+
+A workflow's branch is Python's own `if` and its loop is Python's own `for`. The
+body runs once, when the network is built, and `wfpy plan --format graph` gives
+the network that was built. It says each of these blocks too, as entries of
+`subgraphs` with `kind` `group`, which an editor draws as frames. A frame has no
+port: nothing is connected to it.
+
+```python
+@workflow(inputs={"Text": str}, outputs={"Result": str})
+def flow(limit: int = 5, fast: bool = True):
+    if fast and limit > 3:
+        shorten = Shorten()
+        connect("Text", shorten.In)
+        connect(shorten.Out, "Result")
+    else:
+        praise = Praise()
+        connect("Text", praise.In)
+        connect(praise.Out, "Result")
+```
+
+```json
+"subgraphs": [
+  {"id": "scope:root", "kind": "root", "parent": null, "controlNodeId": null,
+   "children": ["block:1"], "nodes": ["wf:input:Text", "wf:output:Result"],
+   "edges": ["..."]},
+  {"id": "block:1", "kind": "group", "parent": "scope:root",
+   "label": "if fast and limit > 3",
+   "source": {"file": "/abs/path/to/flow.py", "line": 26, "endLine": 33},
+   "titled": true, "titleStyle": "code", "titleLead": "if",
+   "editTitle": "fast and limit > 3",
+   "children": ["block:1.then", "block:1.else"], "nodes": []},
+  {"id": "block:1.then", "kind": "group", "parent": "block:1", "label": "then",
+   "source": {"file": "/abs/path/to/flow.py", "line": 27, "endLine": 29},
+   "accepts": true, "children": [], "nodes": ["node:scope:root:shorten"]},
+  {"id": "block:1.else", "kind": "group", "parent": "block:1", "label": "else",
+   "source": {"file": "/abs/path/to/flow.py", "line": 31, "endLine": 33},
+   "inactive": true, "note": "not built: the condition is true",
+   "accepts": true, "children": [], "nodes": []}
+]
+```
+
+| Field | What it says |
+| --- | --- |
+| `id` | `block:<n>`, the place of the block among the `if`s and `for`s of the body, and for an arm `.then`, `.elif1`, `.elif2` or `.else` behind it. It holds no line, since a line moves with each edit |
+| `parent` | the frame it is in, or `scope:root` for the body itself |
+| `label` | the title: the header as the file writes it, or `then` and `else` |
+| `titled`, `titleStyle`, `titleLead`, `editTitle` | on a title that is Python: draw it as written, as code; the word it begins with; the rest, which a person may change |
+| `source` | the file, the first line and the last one. Those of an arm are the lines in it, without its `else:` |
+| `accepts` | a node can be put in it. An `if` has none, since its arms hold the nodes |
+| `inactive`, `note` | on an arm that was not built, and why |
+| `note` on a `for` | the workflow's own parameters that the header names, and what they were given: `n = 3` |
+| `children`, `nodes` | the frames and the nodes that are in it, and in no frame inside it |
+
+- There is one frame for each block of the file. A `for` is one frame, which
+  holds the nodes of all its turns, and an `elif` is one more arm of its `if`.
+- A node is in the frame that holds the line of the body where it was made. For
+  a node that a helper makes, this is the line of the call. Every connection is
+  in `scope:root`.
+- A block that only connects is a frame, and so is one that is only `pass`. A
+  block that writes nothing of the graph (`if verbose: print(...)`) is not said,
+  but it is counted in the numbers of the others.
+- An arm was built where a node or a connection was made at a line of it. It was
+  not built where it is sure to make something and nothing was made there. For
+  any other arm wfpy does not know, and says nothing. An `if` in a `for` may have
+  both arms built, by different turns.
+- The reason is said for an `if` and its `else` where one of the two was built.
+  Otherwise `note` is `not built`, e.g. for an `elif`, or below a `return`.
+- The value of a parameter is said where it is short and plain (a number, a
+  text, a list of them) and the body gives the name no other value.
+- With `--hierarchy`, each workflow has the frames of its own body, with the
+  arguments that its parent's call gave.
+- The nodes of an arm that was not built are not in the graph. A file that does
+  not import, and a body that stopped at an error, have no frames yet.
 
 #### A file that does not parse
 

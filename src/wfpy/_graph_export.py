@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import inspect
 from collections.abc import Collection, Iterable, Mapping
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from wfpy import _source_text
 from wfpy._workflow_instance import UnresolvedWorkflowInstance
 from wfpy.core import TaskMeta, WorkflowDef, declared_port_exts
 from wfpy.types import Resource, infer_resource_kind, port_side
+
+if TYPE_CHECKING:
+    from wfpy._block_frames import Sources
 
 
 def _instance_type_name(instance: Any) -> str:
@@ -224,6 +227,19 @@ def _factory_parameter_entries(
     return parameters, definition_params
 
 
+def _values_given(
+    signature: inspect.Signature, args: tuple[Any, ...], kwargs: dict[str, Any]
+) -> dict[str, Any]:
+    """What each parameter of a workflow's ``def`` is in a body called with
+    ``args`` and ``kwargs``."""
+    try:
+        bound = signature.bind(*args, **kwargs)
+    except TypeError:
+        return {}
+    bound.apply_defaults()
+    return dict(bound.arguments)
+
+
 def _workflow_parameter_entries(
     rec: Any,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]] | None:
@@ -247,13 +263,7 @@ def _workflow_parameter_entries(
         return None
     from wfpy.runner import nested_workflow_arguments
 
-    args, kwargs = nested_workflow_arguments(rec.instance)
-    try:
-        bound = signature.bind(*args, **kwargs)
-        bound.apply_defaults()
-        values: dict[str, Any] = dict(bound.arguments)
-    except TypeError:
-        values = {}
+    values = _values_given(signature, *nested_workflow_arguments(rec.instance))
     definition = getattr(rec.instance, "_wfpy_definition", None)
     written: dict[str, dict[str, str]] = {}
     found = _source_text.function_at(definition)
@@ -954,12 +964,54 @@ def name_ports(node_id: str, ports: list[dict[str, Any]]) -> frozenset[str]:
     return both
 
 
-#: The block that every node and every connection is in: a network has one.
+#: The scope of a workflow's body itself: every connection is in it, and every
+#: node that no `if` and no `for` of the body holds (`_block_frames`).
 ROOT_SCOPE = "scope:root"
 
 
-def export_graph_json(graph: Any) -> dict[str, Any]:
-    """Export a WorkflowGraph as a JSON-serializable dict (diagram IR)."""
+def _add_blocks(
+    drawn: dict[str, Any],
+    graph: Any,
+    arguments: tuple[tuple[Any, ...], dict[str, Any]],
+    sources: Sources | None,
+) -> None:
+    """Put the `if` and `for` blocks of the workflow's body in ``drawn`` as
+    frames (`_block_frames`). Only of a graph that a run's builder made: the one
+    a drawing makes of the source names no workflow (``definition``), and a
+    workflow written as a class has no body."""
+    code = graph.builder_code
+    if graph.definition is None or code is None:
+        return
+    from wfpy._block_frames import Sources, add_frames
+
+    file = code.co_filename
+    body = (sources or Sources()).body(file, code.co_firstlineno)
+    if body is None:
+        return
+    made_at = {
+        f"node:{ROOT_SCOPE}:{name}": rec.made_at[0]
+        for name, rec in graph.actors.items()
+        if rec.made_at is not None
+    }
+    # A `connect()` of two ports joined already, which refuses the workflow, was
+    # made all the same.
+    made = [*graph.connections, *(again for _first, again in graph.duplicate_connections)]
+    written = [conn.called_at or conn.source or {} for conn in made]
+    values = _values_given(inspect.signature(graph.definition.builder_fn), *arguments)
+    add_frames(
+        drawn, body, made_at, {at["line"] for at in written if at.get("file") == file}, values
+    )
+
+
+def export_graph_json(
+    graph: Any,
+    arguments: tuple[tuple[Any, ...], dict[str, Any]] = ((), {}),
+    sources: Sources | None = None,
+) -> dict[str, Any]:
+    """Export a WorkflowGraph as a JSON-serializable dict (diagram IR).
+
+    ``arguments`` is what its builder was called with, and ``sources`` the files
+    that an export of several graphs has read."""
     nodes: list[dict[str, Any]] = []
     edges: list[dict[str, Any]] = []
 
@@ -1191,6 +1243,7 @@ def export_graph_json(graph: Any) -> dict[str, Any]:
                 else {}
             ),
         }
+    _add_blocks(graph_payload, graph, arguments, sources)
 
     return {
         "version": "1.1",
