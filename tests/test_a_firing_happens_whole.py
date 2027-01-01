@@ -25,7 +25,7 @@ import wfpy._journal_runtime as journal_runtime
 import wfpy._step_external_runtime as external_runtime
 import wfpy._tokens as tokens
 import wfpy.runner as runner
-from wfpy import File, Port, action, agent, connect, guard, run, task, tool, workflow
+from wfpy import File, Port, action, agent, connect, guard, if_, loop, run, task, tool, workflow
 from wfpy._checkpoint_runtime import decode
 from wfpy._node_rules import NodeRuleBroken
 
@@ -434,6 +434,169 @@ def test_no_firing_starts_on_the_output_of_a_firing_whose_entry_failed(
     test_an_agents_turn_whose_entry_fails_is_not_asked_again(tmp_path, monkeypatch)
     lines = (tmp_path / "wf-out" / "first" / "run.wf-journal.jsonl").read_text().splitlines()
     assert [json.loads(line).get("actor") for line in lines[1:]] == []
+
+
+@task
+class Twice:
+    """A source of two values."""
+
+    sent: int = 0
+
+    class Ports:
+        Out = Port[str](direction="out")
+
+    @action(consumes={}, produces={"Out": 1})
+    @guard(lambda self: self.sent < 2)
+    def go(self) -> str:
+        self.sent += 1
+        return f"v{self.sent}"
+
+
+@workflow(inputs={"Text": str}, outputs={"Out": str})
+def child() -> None:
+    a, b = Bang(), Ask()
+    connect("Text", a.In)
+    connect(a.Out, b.In)
+    connect(b.Out, "Out")
+
+
+@workflow(inputs={"Text": str}, outputs={"Out": str})
+def middle() -> None:
+    c, z = child(), Bang()
+    connect("Text", c.Text)
+    connect(c.Out, z.In)
+    connect(z.Out, "Out")
+
+
+@workflow(outputs={"Out": str})
+def closed() -> None:
+    """No input: its one firing is all it does."""
+    o, a = Twice(), Bang()
+    connect(o.Out, a.In)
+    connect(a.Out, "Out")
+
+
+@workflow(inputs={"Text": str}, outputs={"Nested": str, "Beside": str})
+def one_child() -> None:
+    c, beside = child(), Bang()
+    connect("Text", c.Text)
+    connect(c.Out, "Nested")
+    connect("Text", beside.In)
+    connect(beside.Out, "Beside")
+
+
+@workflow(inputs={"Text": str}, outputs={"Nested": str, "Beside": str})
+def a_child_in_a_child() -> None:
+    m, beside = middle(), Bang()
+    connect("Text", m.Text)
+    connect(m.Out, "Nested")
+    connect("Text", beside.In)
+    connect(beside.Out, "Beside")
+
+
+@workflow(inputs={"Text": str}, outputs={"Nested": str, "Beside": str})
+def a_child_with_no_input() -> None:
+    c, beside = closed(), Bang()
+    connect(c.Out, "Nested")
+    connect("Text", beside.In)
+    connect(beside.Out, "Beside")
+
+
+@workflow(inputs={"Text": str}, outputs={"Nested": str, "Beside": str})
+def a_child_in_a_branch() -> None:
+    beside, chosen = Bang(), if_(True)
+    with chosen.then:
+        c = child()
+        connect("Text", c.Text)
+        connect(c.Out, chosen.from_then)
+    connect(chosen.result, "Nested")
+    connect("Text", beside.In)
+    connect(beside.Out, "Beside")
+
+
+@workflow(inputs={"Text": str}, outputs={"Nested": str, "Beside": str})
+def a_child_in_a_body() -> None:
+    beside, each = Bang(), loop(["p", "q"])
+    with each:
+        c = child()
+        connect(each.item, c.Text)
+    connect(c.Out, "Nested")
+    connect("Text", beside.In)
+    connect(beside.Out, "Beside")
+
+
+def _fired(run_dir: Path) -> list[tuple[str, int]]:
+    """Each firing of the run's journal but `beside`'s, by its node and count."""
+    lines = (run_dir / "run.wf-journal.jsonl").read_text().splitlines()
+    entries = [entry for line in lines if "actor" in (entry := json.loads(line))]
+    return [(e["actor"], e["fireCount"]) for e in entries if e["actor"] != "beside"]
+
+
+def _steps(run_dir: Path) -> list[tuple[str, int]]:
+    """Each step of the run's trace but `beside`'s, by its node and count."""
+    steps = json.loads((run_dir / "run.wf-queues.json").read_text())["steps"]
+    named = [(s["actorInstanceName"], s["actorFireCount"]) for s in steps]
+    return [step for step in named if step[0] != "beside"]
+
+
+@pytest.mark.parametrize(
+    "flow",
+    [one_child, a_child_in_a_child, a_child_with_no_input, a_child_in_a_branch, a_child_in_a_body],
+    ids=lambda flow: flow.__name__,
+)
+def test_a_nested_workflow_at_work_as_the_run_fails_goes_on_in_the_resume(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, flow: Any
+) -> None:
+    """The entry of a node beside cannot be written while a nested workflow is
+    at one of its firings, each in turn. No firing of the run starts any more,
+    the nested workflow's neither: what waits in it is not done, and its own
+    firing has not ended. The checkpoint says so, and the resume does the rest
+    once: the outputs, the firings and the steps of a run that did not fail.
+    With the last firing nothing is left to do, and the resume ends it."""
+    real = journal_runtime.Journal.record
+    out = tmp_path / "wf-out"
+    want = run(flow, {"Text": "x"}, out_dir=str(out), run_id="whole")
+    assert want["Nested"] and want["Beside"] == ["x!"]
+    fired, steps = sorted(_fired(out / "whole")), sorted(_steps(out / "whole"))
+
+    for number, at in enumerate(fired):
+        begun, said = threading.Event(), threading.Event()
+        failing: list[list[BaseException]] = []
+
+        def record(
+            self: Any,
+            plan: Any,
+            actor: Any,
+            *args: Any,
+            at: Any = at,
+            begun: Any = begun,
+            said: Any = said,
+            failing: Any = failing,
+            **kwargs: Any,
+        ) -> int:
+            if actor.name == "beside":
+                failing.append(plan.options["_wf_failing"])
+                said.set()
+                assert begun.wait(10)
+                raise Broken("the entry")
+            if (journal_runtime.actor_path(plan, actor), actor.fire_count) == at:
+                begun.set()
+                assert said.wait(10)
+                by = time.monotonic() + 10
+                while not failing[0]:  # until the run is failing
+                    assert time.monotonic() < by
+                    time.sleep(0.001)
+            return real(self, plan, actor, *args, **kwargs)
+
+        monkeypatch.setattr(journal_runtime.Journal, "record", record)
+        first, second = f"first{number}", f"second{number}"
+        with pytest.raises(Broken):
+            run(flow, {"Text": "x"}, out_dir=str(out), run_id=first, max_workers=4)
+        monkeypatch.setattr(journal_runtime.Journal, "record", real)
+        outputs = run(flow, out_dir=str(out), run_id=second, resume_from=str(out / first))
+        assert outputs == want, at
+        assert sorted(_fired(out / first) + _fired(out / second)) == fired, at
+        assert sorted(_steps(out / first) + _steps(out / second)) == steps, at
 
 
 def test_a_firings_entry_comes_before_its_outputs_are_queued(
