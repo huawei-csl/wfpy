@@ -88,8 +88,6 @@ class End:
     ext: str = ""
     #: Whether the port is read: its sides and its type are its declaration's.
     known: bool = False
-    #: `rewrite.py`'s, and read by no rule (`_constructs`).
-    scopes: tuple[str, ...] = ()
 
 
 def see(lines: Iterable[int | None], file: str | None) -> str:
@@ -295,9 +293,7 @@ class PortOf:
         return side == "out", side == "in", True
 
 
-def end_of_node(
-    of: str, attr: str, giving: bool, ports: Iterable[PortOf], scopes: tuple[str, ...] = ()
-) -> End:
+def end_of_node(of: str, attr: str, giving: bool, ports: Iterable[PortOf]) -> End:
     """The end ``connect(of.attr, ...)`` writes, of a node that has ``ports``.
     A port that is not one of them is not known, and may be either side's. Of
     an input and an output of one name, the one on the asked side is meant."""
@@ -308,7 +304,7 @@ def end_of_node(
     meant = [entry for entry in every if entry[0].attr == attr]
     text = f"{of}.{attr}"
     if not meant:
-        return End(text, of, givers=givers, takers=takers, scopes=scopes)
+        return End(text, of, givers=givers, takers=takers)
     port, gives, takes, by_its_name = next(
         (entry for entry in meant if entry[1 if giving else 2]), meant[0]
     )
@@ -323,7 +319,6 @@ def end_of_node(
         type=port.type,
         ext=port.ext,
         known=True,
-        scopes=scopes,
     )
 
 
@@ -356,14 +351,3 @@ def end_of_workflow(
         ext=ext,
         known=True,
     )
-
-
-# For the editor's files alone, until they ask for them no more (`_constructs`).
-from wfpy._constructs import (  # noqa: E402, I001
-    BRANCHES as BRANCHES,
-    CONTROL_PORTS as CONTROL_PORTS,
-    CROSS_SCOPE as CROSS_SCOPE,
-    RESULT as RESULT,
-    RESULT_OF as RESULT_OF,
-    end_of_control as end_of_control,
-)

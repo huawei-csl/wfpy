@@ -19,24 +19,6 @@ from wfpy._port_value import PortIsNoValue, persons_frame
 from wfpy.core import TaskMeta, WorkflowDef, declared_port_exts
 from wfpy.types import PortInstance
 
-# For the editor's files alone, until they ask for them no more (`_constructs`).
-from wfpy._constructs import (
-    ControlPortInstance as ControlPortInstance,
-    DrawnConstructs,
-    NoSuchPort as NoSuchPort,
-    TwoSources as TwoSources,
-    _IfContext as _IfContext,
-    _LoopContext as _LoopContext,
-    given_node_message as given_node_message,
-    in_two_branches as in_two_branches,
-    no_branch_notice as no_branch_notice,
-    no_source_notice as no_source_notice,
-    not_a_list_message as not_a_list_message,
-    two_sources as two_sources,
-    two_sources_message as two_sources_message,
-    value_beside_message as value_beside_message,
-)
-
 __all__ = [
     "connect",
     "if_",
@@ -110,7 +92,6 @@ def second_producer_refusal(
     second: str,
     into: str,
     *,
-    branches: object = None,  # `rewrite.py`'s, and read by nothing (`_constructs`)
     lines: Iterable[int | None] = (),
     file: str | None = None,
 ) -> str:
@@ -346,7 +327,6 @@ class Connection:
 
     from_port: PortInstance | str  # str = workflow-level input port name
     to_port: PortInstance | str  # str = workflow-level output port name
-    scope_id: str = "scope:root"  # the editor's files' alone (`_constructs`)
     source: dict[str, Any] | None = None
     # For a `connect()` written in a helper the workflow's body calls, the
     # line of that call in the body, which a refusal names
@@ -361,7 +341,6 @@ class ActorRecord:
     instance_name: str
     instance: Any  # the @task/@tool/@agent decorated object
     meta: Any  # TaskMeta from the instance
-    scope_id: str = "scope:root"  # the editor's files' alone (`_constructs`)
     # Where the workflow's body was when the node was made: the line, and
     # from 3.11 the column (`_node_names.frame_position`); the rule of its
     # name reads the statement there (`WorkflowGraph.name_from_the_body`).
@@ -377,7 +356,7 @@ class ActorRecord:
 _ASKS_FOR_LOCALS = frozenset({"locals", "vars", "f_locals"})
 
 
-class WorkflowGraph(DrawnConstructs):
+class WorkflowGraph:
     """Collects actor instances and connections during workflow construction.
 
     The graph is populated by ``connect()`` calls (and actor instantiation)
