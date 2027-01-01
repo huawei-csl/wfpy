@@ -404,10 +404,10 @@ class _atomic_firing:
     put back with its inputs, and so are an agent's turns: its conversation
     and its reply ends as they were, and its CLI sessions (one the firing
     opened goes). A resume then fires it again with the history it had
-    before, and the agent no longer reads its own attempt. What the action
-    did beyond its tokens, counters and turns (its task's fields, the
-    shared context, files, the turns an OpenCode session it had before
-    keeps on its server) is not undone, as when an action raises.
+    before, and the agent no longer reads its own attempt, unless a session
+    it had before (``opencode-cli``, ``acp``) keeps it on its own side. What
+    the action did beyond its tokens, counters and turns (its task's fields,
+    the shared context, files) is not undone, as when an action raises.
 
     Its journal entry is written by `journal`, after the body and before the
     outputs are queued, so that an entry of a consumer always follows its

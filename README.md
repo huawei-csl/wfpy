@@ -491,7 +491,8 @@ Codex takes the id as an argument of its `resume` subcommand, not as an option.
 Each firing records the session it used, as `{"id", "connector", "cwd"}`:
 
 - in the `session` field of its `agent.message.end` run event;
-- as `agentSession` on the agent's reply in its chat history.
+- as `agentSession` on the agent's reply in its chat history, where the firing
+  ended: the turns of one that failed or was stopped are not in that history.
 
 The session's directory is where `wfpy` ran. In the wfpy IDE, the chat header
 and each finished turn of a run's agent have a button that opens the session in

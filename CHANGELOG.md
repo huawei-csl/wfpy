@@ -1903,6 +1903,22 @@ and Claude Code a turn as well.
   workflow's body it is Python's own `TypeError`.
 
 ### Fixed
+- **A stateful agent no longer reads its own failed attempt after a resume.**
+  A firing that failed, or that the first Ctrl-C stopped, gives its turns
+  back with its token, so the checkpoint, the run's record and
+  `--resume-chat-from` have the history before it. An agent whose session was
+  open before that firing (`opencode-cli`, and `acp` with a connector that can
+  load a session) keeps the turns on the session's own side, and still reads
+  them. What the model said in the failed firing is in the `--agent-debug`
+  files alone; the error quotes its start.
+- A `null` that the repair of an agent's reply gives a `File | None` port is
+  sent, where the port's validators failed the firing for the file of the
+  reply before it.
+- An agent of several ports of numbers or truth values whose reply was `0`,
+  `0.0` or `true` for each was refused as a copy of wfpy's example, and a mock
+  of two number ports at every firing. A reply is the example only where a
+  port holds one of its placeholders, and the error says so, at the agent's
+  class.
 - **The sidecar draws the connections a helper function writes.** For
   `def wire(x, y): connect(x.Out, y.In)`, called `wire(a, b)` and
   `wire(c, d)`, the graph had one edge between `x` and `y`, on no node. A

@@ -2190,6 +2190,17 @@ def test_a_reply_that_gives_back_the_example_is_asked_again_and_fails(
     assert result == {"Out": ["done"]} and len(replies.asked) == 2
 
 
+def test_the_example_of_a_tuple_port_is_known_in_json_s_words(tmp_path: Path, replies: Any) -> None:
+    """The prompt shows a tuple port's example as a JSON list, as a reply
+    gives it back."""
+    replies.texts = [
+        '{"outputs": {"Out": ["replace_with_real_output"], "Note": 0}}',
+        '{"outputs": {"Out": ["done"], "Note": 0}}',
+    ]
+    result = run(_of_an_agent("http", tuple, Note=int), {"In": "x"}, out_dir=tmp_path)
+    assert result == {"Out": [("done",)]} and len(replies.asked) == 2
+
+
 #: The types of one port whose reply, when it does not parse, is taken whole.
 TAKES_TEXT = {
     "str": str,

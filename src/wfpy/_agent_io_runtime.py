@@ -1029,6 +1029,9 @@ def _matches_repair_example_outputs(
         example = _sample_agent_output_value(desc)
         if isinstance(example, (bool, int, float)):
             continue
+        if isinstance(example, tuple):
+            # As the prompt shows it, and a reply gives it: a JSON list.
+            example = list(example)
         if outputs[port_name] != example:
             return False
         compared += 1
