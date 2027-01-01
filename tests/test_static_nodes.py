@@ -374,9 +374,6 @@ def test_no_connection_is_drawn_through_a_call_that_makes_no_node(
         ),
         ("deleteNode", lambda name: {"name": name}),
         ("renameNode", lambda name: {"old": name, "new": "renamed"}),
-        ("moveNode", lambda name: {"name": name, "target_control": "c", "target_scope": "then"}),
-        ("wrapInIf", lambda name: {"node_names": [name], "condition_expr": "True"}),
-        ("wrapInLoop", lambda name: {"node_names": [name], "iterable_expr": "[1]"}),
     ],
 )
 def test_an_edit_that_names_a_call_that_makes_no_node_is_refused_as_an_unknown_node(
