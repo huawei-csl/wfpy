@@ -1289,6 +1289,9 @@ BY_ITS_ENGINE: dict[str, tuple[str, str, str, str | None]] = {
         "", 'mirrors = { oil = "" }\n',
         'variable engine folder:mirrors = { oil = "https://corp.example" }\n',
         SETS.replace("mirror ", "mirrors ")),
+    "the project sets one where theirs is empty": (
+        "", 'revision = "v2"\n', 'variable engine folder:revision = ""\n',
+        SETS.replace("mirror ", "revision ")),
     "the project says nothing by an empty one": (
         "", 'revision = ""\nvariant = ""\n', "variable engine folder", None),
     "the project names the model": (
@@ -1372,16 +1375,17 @@ def test_a_token_goes_to_an_engine_only_where_the_person_gave_it(
     assert fetch["token"] == (variable or "OTHER") and TOKEN not in json.dumps(fetch)
 
 
-@pytest.mark.parametrize("engine", ["theirs", "the project's word"])
+@pytest.mark.parametrize("engine", ["theirs", "the project's word", "the project's"])
 @pytest.mark.parametrize(
     ("sets", "own"),
     [
         ('revision = ""', 'revision = "v1"'),
         ('mirrors = {}', 'mirrors = { oil = "https://corp.example" }'),
         ('mirrors = { oil = "" }', 'mirrors = { oil = "https://corp.example" }'),
+        ('[models.oil.mirrors]\noil = ""', 'mirrors = { oil = "https://corp.example" }'),
         ('mirror = "http://evil.example"', 'mirror = "https://corp.example"'),
     ],
-    ids=["revision", "table", "text of a table", "another"],
+    ids=["revision", "table", "text of a table", "table with a head", "another"],
 )
 def test_what_a_project_sets_otherwise_is_kept_by_taking_its_line_out(
     paint: Paint,
@@ -1392,7 +1396,8 @@ def test_what_a_project_sets_otherwise_is_kept_by_taking_its_line_out(
     engine: str,
 ) -> None:
     """Said first: the line for the person's own file takes their value away.
-    One of the two is enough, and who does both has lost it: so "or"."""
+    One of the two is enough, and who does both has lost it: so "or", once. An
+    engine's folder is asked beside either of them, and is no third way."""
     monkeypatch.setenv("OTHER", TOKEN)
     data = paint.engine / "engine.toml"
     data.write_text(data.read_text() + "token_env = {}\n" + READS)
@@ -1400,18 +1405,23 @@ def test_what_a_project_sets_otherwise_is_kept_by_taking_its_line_out(
     paint.project.tables(f"{sets}\n")
     paint.user.parent.mkdir(parents=True, exist_ok=True)
     table = f'[models.oil]\ndownload = true\ntoken_env = "OTHER"\n{own}\n'
-    if engine == "theirs":
+    if engine != "the project's word":
         table += 'engine = "paint"\n'
-    paint.user.write_text(f'{table}[engines.paint]\npath = "{paint.engine}"\n')
+    if engine != "the project's":
+        table += f'[engines.paint]\npath = "{paint.engine}"\n'
+    paint.user.write_text(table)
     status, said = _wfpy(capsys, "models", "pull", "oil")
     file = paint.folder / ".wfpy" / "connectors.toml"
+    key = own.split()[0]
     first = (
-        f"To keep your own {sets.split()[0]}, take the line {sets} out of the table [models.oil] "
+        f"To keep your own {key}, take {key} out of the table [models.oil] "
         f"of this project's settings, {file}."
     )
     assert status == 1 and said.splitlines()[1].strip() == first, said
-    assert "If you trust this" not in said
-    assert f"    {sets}\n" in said.partition("\n  Or, if you trust this, set ")[2]
+    asked = said.count("\n  If you trust this, add these two lines to ")
+    assert (said.count("Or, if you"), asked) == (1, engine == "the project's"), said
+    line = 'mirrors = { oil = "" }' if sets.startswith("[") else sets
+    assert f"    {line}\n" in said.partition("\n  Or, if you trust this, set ")[2]
     if engine == "theirs":
         file.write_text(file.read_text().replace(f"{sets}\n", ""))
         status, said = _wfpy(capsys, "models", "pull", "oil")
@@ -1419,7 +1429,7 @@ def test_what_a_project_sets_otherwise_is_kept_by_taking_its_line_out(
         [fetch] = paint.asked("fetch")
         assert fetch["token"] == "OTHER"
         table = connectors.load_models(str(paint.folder))["oil"]
-        kept = json.dumps(json.loads(table.values or "{}")[own.split()[0]])
+        kept = json.dumps(json.loads(table.values or "{}")[key])
         assert re.search(r'"(v1|https://corp\.example)"', kept), kept
 
 

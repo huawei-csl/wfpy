@@ -105,10 +105,13 @@ class HeldBack:
             ]
             return
         self.fix = [line for turn in turns for line in turn.fix]
-        # A turn with both is mended by either, and who does both loses their value.
-        either = any(turn.fix and turn.lines for turn in turns)
-        lead = "Or, if you trust this" if either else "If you trust this"
-        self.fix += _own_lines(users, [line for turn in turns for line in turn.lines], lead)
+        own = _own_lines(users, [line for turn in turns for line in turn.lines])
+        if any(turn.fix and turn.lines for turn in turns):
+            # Such a turn is mended by either, and who does both loses their
+            # value. Said once: the lines for another table are asked beside
+            # the first, and are no third way.
+            own[0] = own[0].replace("If you", "Or, if you", 1)
+        self.fix += own
         if self.command:
             self.fix += ["If you trust this, name the host yourself:", f"  {self.command}"]
 
@@ -415,12 +418,14 @@ def _engine_turns(
 def _to_take_out(users: UsersFile, read: list[_Line]) -> tuple[str, ...]:
     """What keeps the person's own value of a key that the project sets
     otherwise, an empty one that takes theirs away included: the lines for
-    their own file would put the project's in its place."""
+    their own file would put the project's in its place. The key is said, and
+    not its line: the project may write a table of it."""
+    keys = [(kind, name, line.partition(" = ")[0]) for kind, name, line in read]
     return tuple(
-        f"To keep your own {line.partition(' = ')[0]}, take the line {line} out of the table "
-        f"{head(kind, name)} of {_of_the_project(users)}."
-        for kind, name, line in read
-        if line.partition(" = ")[0] in {_key(k) for k, v in users.table(kind, name).items() if v}
+        f"To keep your own {key}, take {key} out of the table {head(kind, name)} of "
+        f"{_of_the_project(users)}."
+        for kind, name, key in keys
+        if key in {_key(k) for k, v in users.table(kind, name).items() if v}
     )
 
 
