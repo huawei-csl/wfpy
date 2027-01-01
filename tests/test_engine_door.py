@@ -53,7 +53,7 @@ from wfpy.runner import _build_workflow_graph, build_plan
 DOCUMENT = Path(__file__).resolve().parents[1] / "docs" / "proposals" / "engines.md"
 
 #: The tests' stand-in of PyTorch, which no test here takes for a library.
-STUBS = str(Path(__file__).resolve().parent / "model_host_stubs")
+STUBS = str(engine_package.STUBS)
 
 DATA = """contract = 1
 version = "1"

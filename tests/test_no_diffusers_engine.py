@@ -277,7 +277,7 @@ def test_pytorch_is_looked_for_and_not_imported(monkeypatch: pytest.MonkeyPatch)
     with monkeypatch.context() as patched:
         patched.setattr(sys, "path", [])
         assert not _engines._has_pytorch()
-    monkeypatch.syspath_prepend(str(Path(__file__).parent / "model_host_stubs"))
+    monkeypatch.syspath_prepend(str(engine_package.STUBS))
     assert _engines._has_pytorch() and "torch" not in sys.modules
 
 

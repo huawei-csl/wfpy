@@ -1,4 +1,4 @@
-"""``tests/manual/record_diffusers.py`` writes down what the diffusers engine
+"""``engines/diffusers/tests/manual/record_diffusers.py`` writes down what the diffusers engine
 does on the stand-ins, to hold a change of it that should change nothing to
 what it did. A few of its requests, so that it still runs: two recordings of
 one checkout are equal, and a difference is said."""

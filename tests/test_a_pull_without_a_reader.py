@@ -11,7 +11,7 @@ thread of their own now (`_stdio_runtime.LineWriter`), and the last writes
 of a stop are each given up within a bound (`cli._models_interrupted`).
 
 Each row is the command in a child process of its own session, its host and
-the download the stand-ins' (``tests/model_host_stubs``), its streams pipes
+the download the stand-ins' (``engines/diffusers/tests/model_host_stubs``), its streams pipes
 filled to their last byte before it starts, or a pseudo-terminal.
 """
 

@@ -33,6 +33,12 @@ project has another engine that makes what they want. If so, `wfpy models search
 NAME` lists its models, and `wfpy models inspect MODEL --engine NAME` gives a model's
 options and its table.
 
+The hub's models need the engine `diffusers`, a package beside wfpy. Where it is not
+installed, `search` and `inspect` end with `Error: the engine 'diffusers' is not
+installed.`, and the lines after it say what to install, in order. Give the person those
+lines as they are printed, and stop there: what goes into their Python, and which build
+of PyTorch, is theirs to choose.
+
 Know these before searching, and ask only for what the person has not said:
 
 | They want | `--task` |
@@ -57,7 +63,7 @@ wfpy models search [WORDS ...] --task <task> --limit 10 --json
 
 Run it in the project folder. Each row has a `verdict`:
 
-- `candidate`: the class the hub's listing names is one wfpy's engine runs for the
+- `candidate`: the class the hub's listing names is one the engine runs for the
   task. The listing is the publisher's word, not a check of the files: inspect it
   before you propose it.
 - `refused`: wfpy will not load it (`code`, `reason`), a repository with no

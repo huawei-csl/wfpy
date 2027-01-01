@@ -31,7 +31,7 @@ jobs:
       # transports (httpx, mcp, acp) skip here and run in `test-agent`.
       - run: python -m pip install --upgrade pip
       - run: python -m pip install -e ".[dev]"
-      - run: python -m pytest tests/ -q
+      - run: python -m pytest -q
 
   test-agent:
     name: test (agent extra)
@@ -50,7 +50,7 @@ jobs:
       # `test_acp_simple.py` is left out: it drives a real OpenCode agent.
       - run: python -m pip install --upgrade pip
       - run: python -m pip install -e ".[dev,agent]"
-      - run: python -m pytest tests/ -q --ignore tests/test_acp_simple.py
+      - run: python -m pytest -q --ignore tests/test_acp_simple.py
 
   test-agent-newer:
     name: test (agent extra, py${{ matrix.python-version }})
