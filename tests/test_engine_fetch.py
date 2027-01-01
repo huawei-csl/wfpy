@@ -1769,6 +1769,34 @@ def test_a_load_does_not_count_the_download_of_another_agents(
     assert said.count(": downloading ") == said.count("oil: downloading ") > 0
 
 
+def test_a_wait_for_room_after_another_agents_download_is_no_load(
+    paint: Paint, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The first agent's load waits for room as soon as its download has ended.
+    The second, which waits for that load, was told of the room and then of the
+    end of the download: its wait counted as its load, and it failed."""
+    room = "load_timeout_s = 3\nmemory_mb = 100\n"
+    tar = '[models.tar]\nengine = "fake"\nhost = "easel"\nweights_mb = 80\nstep_ms = 400\n'
+    paint.project.tables(f'host = "easel"\nweights_mb = 80\n{tar}[hosts.easel]\n{room}')
+    paint.project.agents(tar={"steps": 20}, oil=[{}, {}])
+    paint.does(
+        fetch="""open(HOME + "/holding", "w").close()
+    for done in range(1, 11):
+        job.progress(bytes_total=10, bytes_done=done)
+        time.sleep(0.15)"""
+    )
+    real = client.generate
+
+    def second(host: Any, load: Any, request: dict[str, Any], **more: Any) -> Any:
+        if request["label"] == "oil2":
+            until((paint.home / "holding").exists)
+        return real(host, load, request, **more)
+
+    monkeypatch.setattr(client, "generate", second)
+    made = paint.project.run("tar", "oil", "oil2", allow_model_download=True)
+    assert made["Outoil"] and made["Outoil2"]
+
+
 def test_a_run_that_may_not_download_says_the_command(
     paint: Paint, capsys: pytest.CaptureFixture[str]
 ) -> None:

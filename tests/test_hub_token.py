@@ -1571,7 +1571,10 @@ def test_what_a_project_says_of_a_lora_keeps_the_token_of_an_engine_here(
     assert status == 1 and f"This project sets {key} in [loras.ink]. The engine" in refused
     assert f'  {key} = "{said[key]}"\n' in refused and not paint.asked("fetch")
     paint.user.write_text(_pasted(paint.user.read_text(), refused))
-    assert _wfpy(capsys, *pull)[0] == 0 and paint.asked("fetch")[0]["token"] == "OTHER"
+    # A revision that the person types is theirs: the project set none of it.
+    assert _wfpy(capsys, *pull, "--revision", "v9")[0] == 0
+    (asked,) = paint.asked("fetch")
+    assert (asked["token"], asked["revision"]) == ("OTHER", "v9")
 
 
 def test_a_reply_has_its_paths_and_names_whole_and_no_secret_in_its_texts() -> None:

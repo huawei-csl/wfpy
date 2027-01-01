@@ -3924,8 +3924,12 @@ def look_for_a_lora(
     if not looks(resolved.model):
         raise ValueError(_downloads_no_lora(resolved.model))
     load = load_request(resolved, "", None, None, False)
-    table = dataclasses.replace(lora, revision=revision or lora.revision)
-    return resolved.model, of_lora(resolved, load, table)
+    look = of_lora(resolved, load, lora)
+    if revision:
+        # The command line's, in the request alone: what the files say is what
+        # the token's rule reads (`_secret_pairs`), as it is for a model.
+        look.request["revision"] = revision
+    return resolved.model, look
 
 
 def _downloads_no_lora(table: ModelTable) -> str:

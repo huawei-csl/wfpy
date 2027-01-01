@@ -7712,6 +7712,11 @@ class Host:
         while not lock.acquire(timeout=0 if not said else _POLL_S):
             with self._guard:
                 ahead = next((w for w in self._queue if w.key == key), None)
+            its = self._downloads.get(key)
+            if download is not None and its is None:
+                # First: what it waits for now is the last event wfpy has.
+                job.send("downloaded", joined=True)
+                download = None
             now = "waiting" if ahead is not None else "loading"
             if now != said:
                 if now == "waiting":
@@ -7725,12 +7730,8 @@ class Host:
                     # one's process says no ``building``.
                     job.send("loading", joined=True)
                 said = now
-            its = self._downloads.get(key)
-            if its is not download:
-                if its is not None:
-                    job.send("downloading", **its, joined=True)
-                else:
-                    job.send("downloaded", joined=True)
+            if its is not None and its is not download:
+                job.send("downloading", **its, joined=True)
                 download = its
             if job.cancel.cancelled.is_set():
                 raise Cancelled()
