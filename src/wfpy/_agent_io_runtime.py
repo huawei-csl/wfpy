@@ -403,12 +403,15 @@ def _build_agent_runtime_instruction(
         for port_name, desc in output_ports.items():
             ext = desc.ext if desc and desc.ext else ""
             type_text = _type_to_say(desc)
+            said: list[str] = []
             if ext:
-                port_descs.append(f"{port_name} (format: {ext.lstrip('.')})")
+                said.append(f"format: {ext.lstrip('.')}")
             elif type_text:
-                port_descs.append(f"{port_name} (type: {type_text})")
-            else:
-                port_descs.append(port_name)
+                said.append(f"type: {type_text}")
+            # A null is a value of such a port's, and is sent on it.
+            if desc is not None and takes_null(desc):
+                said.append("null allowed")
+            port_descs.append(f"{port_name} ({'; '.join(said)})" if said else port_name)
         names = ", ".join(port_descs)
         schema_hint = (
             f" Declared output ports are: {names}. "
@@ -436,7 +439,8 @@ def _build_agent_runtime_instruction(
         f"{schema_hint}"
         "For File/Resource output ports produce the actual text content inline as the value - "
         "do NOT return file paths pointing to pre-existing files in the input directory. "
-        "If a multi-output task intentionally does not emit a File/Resource artifact for one port on this turn, still include that port and set its value to an empty string. "
+        "Give every declared output port a value in every reply: a reply that leaves a port out, "
+        "or gives null to a port that does not say null allowed, is sent back to be fixed. "
         "Run extraction scripts or tools when needed and include the resulting content directly in your JSON output. "
         "If the task has exactly one File output, plain text is accepted as a fallback output value."
         f"{extra}"
@@ -763,27 +767,52 @@ def _find_first_cpp_code_line_start(text: str) -> int | None:
 
 class ReplyNotOfPort(ValueError):
     """An agent's reply gives a port a value of another type than the port
-    takes. The message is for the model, which is asked again with it; the
-    person reads `_node_rules.reply_refused`."""
+    takes, a null included. The message is for the model, which is asked
+    again with it; the person reads `_node_rules.reply_refused`."""
 
     def __init__(self, port: str, desc: Any, value: Any) -> None:
         self.port = port
         self.form = form_of(desc)
         self.value = value
+        given = "null" if value is None else shown(value)
         super().__init__(
-            f"Output port {quoted(port)} takes {self.form.text}, "
-            f"and your reply gave it {shown(value)}."
+            f"Output port {quoted(port)} takes {self.form.text}, and your reply gave it {given}."
         )
+
+
+class ReplyLacksPorts(ValueError):
+    """An agent's reply gives no value for ``ports``, output ports of the
+    agent: a firing fills each one. The message is for the model, which is
+    asked again with it; the person reads `_node_rules.reply_lacks`."""
+
+    def __init__(self, ports: list[str]) -> None:
+        self.ports = ports
+        super().__init__(
+            "Agent response is missing declared output(s): " + ", ".join(ports) + "."
+        )
+
+
+def takes_null(desc: Any) -> bool:
+    """Whether a port's type says that ``None`` is one of its values (``str |
+    None``): a null a reply gives it is a token. A port of no type, or of
+    ``Any``, takes it too, and says nothing of it."""
+    form = form_of(desc)
+    return not form.is_open and _port_types.takes(form, None)
 
 
 def _held_to_types(outputs: dict[str, Any], output_ports: dict[str, Any]) -> dict[str, Any]:
     """``outputs``, the values of a reply by port, each as its port takes it
-    (`_as_taken`); one that it takes in no way is `ReplyNotOfPort`. A null
-    sends nothing on its port."""
+    (`_as_taken`); one that it takes in no way is `ReplyNotOfPort`. A null is
+    ``None``, a token on a port whose type takes it (``str | None``, ``Any``,
+    no type), and of another type than any other port takes."""
     held = dict(outputs)
     for name, value in outputs.items():
         desc = output_ports.get(name)
-        if desc is None or value is None:
+        if desc is None:
+            continue
+        if value is None:
+            if not _port_types.takes(form_of(desc), None):
+                raise ReplyNotOfPort(name, desc, value)
             continue
         held[name] = _as_taken(value, name, desc)
         if held[name] is _NOT_READ:
@@ -989,11 +1018,12 @@ def _validate_agent_output_keys(
                 return {single: outputs[key]}
             raise ValueError(f"Agent returned undeclared output '{key}'.")
 
+    # Every port: a firing of an agent fills each one.
     if required_ports is None:
         required_ports = declared_set
     missing = [key for key in declared if key in required_ports and key not in outputs]
     if missing:
-        raise ValueError("Agent response is missing declared output(s): " + ", ".join(missing) + ".")
+        raise ReplyLacksPorts(missing)
 
     if _matches_repair_example_outputs(outputs, output_ports):
         raise ValueError("Agent response echoed repair example outputs instead of real content.")
@@ -1387,8 +1417,9 @@ def _materialize_agent_file_outputs(
         response_debug_meta: Debug metadata for provenance stamping.
         agent_spec: Agent specification for provenance stamping.
         is_multi_output: True when the agent has more than one output port.
-        preserve_existing: When True (validation repair), skip empty-string
-            outputs for multi-output agents to preserve last materialized file.
+        preserve_existing: When True (validation repair), an empty-string
+            output of a multi-output agent keeps the port's last
+            materialized file; otherwise it is an empty file.
         existing_materialized: Prior materialized dict to merge with when
             preserve_existing is True. Ports not re-materialized keep their
             prior value.
@@ -1404,12 +1435,18 @@ def _materialize_agent_file_outputs(
         ext = pd.ext or ".txt"
         is_file = _is_resource_type(pd.port_type)
 
-        # Multi-output agents use empty-string file outputs to mean
-        # "port intentionally omitted". When preserve_existing is set
-        # (validation repair), skip these to keep the last materialized file.
-        if is_multi_output and is_file and isinstance(value, str) and value == "":
-            if preserve_existing and existing_materialized and port_name in existing_materialized:
-                materialized[port_name] = existing_materialized[port_name]
+        # An empty text is an empty file, sent as any other. Only in a
+        # validation repair (preserve_existing) does it keep the port's last
+        # materialized file, which the repair was told not to blank.
+        if (
+            is_multi_output
+            and is_file
+            and value == ""
+            and preserve_existing
+            and existing_materialized
+            and port_name in existing_materialized
+        ):
+            materialized[port_name] = existing_materialized[port_name]
             continue
 
         if is_file and isinstance(value, (dict, list)):

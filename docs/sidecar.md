@@ -413,7 +413,10 @@ same words as a warning, and the graph has no error for it. Two codes:
   could stop, a count of `consumes` below 1 or of `produces` that is not 1, a
   schedule whose `initial` no transition starts from, a `@viewer` with an output
   port, a task with ports and no action, a port of an agent that takes a class of
-  the project's own, which no reply can be.
+  the project's own, which no reply can be, and an `@action`, a `@guard`, a method
+  named `action`, a `Schedule` or a `Priority` of an `@agent` class, which no
+  firing of an agent runs (the same words where the check of an edit reads the
+  class: `agent_refused` or `agent_broken_by_edit`, exception `NodeRuleBroken`).
 
 Only a node is held to a rule its subclasses may meet: a class with `@task` may
 name ports that its subclasses declare, or leave its action to them. The graph says

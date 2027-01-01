@@ -1196,6 +1196,21 @@ def test_a_reply_of_the_wrong_format_or_shape_fails_the_firing(
     assert not list((tmp_path / "out" / "r" / "work").rglob("*.png"))
 
 
+def test_a_reply_with_fewer_images_than_ports_fails_the_firing(
+    tmp_path: Path, stand_ins: Callable[..., StandIn]
+) -> None:
+    """A firing fills every output port, or fails and sends on none: the
+    one image a reply gave for two ports goes nowhere."""
+    stand_in = stand_ins("openai")
+    source = _project(tmp_path, stand_in)
+    stand_in.script = [_json(200, {"data": [{"b64_json": _b64(_png())}]})]
+    ports = ("A", "B")
+    with pytest.raises(RuntimeError, match=r"gave 1 image\(s\) in 'data', for 2 output port\(s\)"):
+        _run(_flow(_agent(ports), ports), tmp_path, source)
+    assert len(stand_in.posts()) == 1
+    assert not list((tmp_path / "out").rglob("*.png"))
+
+
 def test_a_url_of_the_wrong_format_redirected_or_too_large_fails_and_is_not_followed(
     tmp_path: Path, stand_ins: Callable[..., StandIn], monkeypatch: pytest.MonkeyPatch
 ) -> None:

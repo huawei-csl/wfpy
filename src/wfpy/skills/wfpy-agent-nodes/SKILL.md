@@ -261,7 +261,17 @@ and what the model gave. A plain reply is read by the port's type: `42` on a `Po
 the number. Declare what a model can write: text, a number, `bool`, `Literal[...]`,
 `list`, `dict`, `File`. A port of a class of your own (`Port[Verdict]`) is refused before
 the run, since no reply can be one: declare `dict` and build the `Verdict` in the next task.
-A port the reply leaves out gets nothing, and its consumer waits.
+
+**Every output port is filled at each firing**, one that nothing reads too. A reply that
+leaves a port out, or gives `null` to a port whose type does not take None, is sent back,
+twice at most; then the firing fails, naming the agent and the port. A `null` on a port of
+`X | None`, `Any` or `object` is a token, sent like any value, and an empty text on a
+`File` port is an empty file. An agent that should answer on one port or another is two
+agents, or one port and a `@task` after it that routes.
+
+**An agent runs no action.** `@action`, `@guard`, a method named `action`, a `Schedule` or
+a `Priority` on an `@agent` class is refused where the class is made: the firing is the
+model's reply. Put that work in a `@task` before or after the agent.
 
 ## An empty reply logs as success
 
