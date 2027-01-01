@@ -1909,8 +1909,11 @@ and Claude Code a turn as well.
   `--resume-chat-from` have the history before it. An agent whose session was
   open before that firing (`opencode-cli`, and `acp` with a connector that can
   load a session) keeps the turns on the session's own side, and still reads
-  them. What the model said in the failed firing is in the `--agent-debug`
-  files alone; the error quotes its start.
+  them. What the agent said in such a firing is in the run's record: the
+  firing's entry of `error.firingsFailedOrStopped` has its messages as `turns`,
+  the secrets of its environment masked. No resume reads them.
+- The error of an agent's reply that its port refuses shows no value that the
+  `env` of its connector gives it, as it showed none of its environment's.
 - A `null` that the repair of an agent's reply gives a `File | None` port is
   sent, where the port's validators failed the firing for the file of the
   reply before it.

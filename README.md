@@ -492,7 +492,8 @@ Each firing records the session it used, as `{"id", "connector", "cwd"}`:
 
 - in the `session` field of its `agent.message.end` run event;
 - as `agentSession` on the agent's reply in its chat history, where the firing
-  ended: the turns of one that failed or was stopped are not in that history.
+  ended. The turns of a firing that failed or was stopped are in its entry of
+  the record's `error.firingsFailedOrStopped`, as `turns`.
 
 The session's directory is where `wfpy` ran. In the wfpy IDE, the chat header
 and each finished turn of a run's agent have a button that opens the session in

@@ -72,7 +72,7 @@ from wfpy._agent_io_runtime import (
     ReplyNamesOther,
     ReplyNotOfPort,
 )
-from wfpy._agent_text import AgentText, secret_values
+from wfpy._agent_text import AgentText, TurnText, secret_values
 from wfpy._mock_agent_runtime import MOCK_TRANSPORT, MOCK_VALUES
 from wfpy._node_names import function_of
 from wfpy._node_rules import (
@@ -405,7 +405,8 @@ class _atomic_firing:
     and its reply ends as they were, and its CLI sessions (one the firing
     opened goes). A resume then fires it again with the history it had
     before, and the agent no longer reads its own attempt, unless a session
-    it had before (``opencode-cli``, ``acp``) keeps it on its own side. What
+    it had before (``opencode-cli``, ``acp``) keeps it on its own side; a
+    person reads it in the run's record (`_stop_runtime.Firing.turns`). What
     the action did beyond its tokens, counters and turns (its task's fields,
     the shared context, files) is not undone, as when an action raises.
 
@@ -2045,10 +2046,13 @@ def _agent_firing(actor: RuntimeActor, out_dir: Path, plan: FifoPlan, verbose: b
             # Outside the transport's own work: before it, or with its reply.
             raise _generation_failed(actor, exc, plan) from exc
     except BaseException as exc:
+        _keep_turns(actor, plan)
         events = actor.__dict__.pop("_wf_firing_events", None)
         if events is not None:
             events.end(*_settled(actor, exc, plan))
         raise
+    finally:
+        actor.__dict__.pop("_wf_turns", None)
     if actor.__dict__.get("_wf_firing") is None:
         # No record entry to settle (`execute_plan` without a stop): ended.
         events = actor.__dict__.pop("_wf_firing_events", None)
@@ -2057,6 +2061,34 @@ def _agent_firing(actor: RuntimeActor, out_dir: Path, plan: FifoPlan, verbose: b
     # Otherwise its end is published by `_step_actor` once settled
     # (`_end_agent_events`): a stop at once's look may still cut it.
     return fired
+
+
+def _keep_turns(actor: RuntimeActor, plan: FifoPlan) -> None:
+    """The turns of an agent's firing that raised, in its entry of the run's
+    record (`_stop_runtime.Firing.turns`), its secrets masked: the agent's
+    history gives them back (`_put_back_turns`), and a person reads there what
+    the agent said. Called before the firing's end is settled. Where the
+    secrets cannot be read, none is kept: never one unmasked."""
+    said: _stop_runtime.Firing | None = actor.__dict__.get("_wf_firing")
+    turns = actor.__dict__.get("_wf_turns")
+    if said is not None and turns:
+        with contextlib.suppress(Exception):
+            said.turns = TurnText(_secrets_of(actor.meta.agent_spec, plan)).within(turns)
+
+
+def _secrets_of(agent_spec: AgentSpec, plan: FifoPlan) -> dict[str, str]:
+    """What an agent's text is masked of (`_agent_text.secret_values`): the
+    values that the workflow's env and its connector's give it, and its
+    environment's by their names, as its transport masks it."""
+    wf_env = plan.options.get("_wf_env")
+    given = wf_env if isinstance(wf_env, dict) else {}
+    connector = (
+        _agent_cli_runtime._acp_connector(agent_spec, plan.options)
+        if _normalize_agent_transport(agent_spec) == "opencode-acp"
+        else None
+    )
+    own = connector.env if connector is not None else {}
+    return secret_values({**_run_folder.environ(), **given, **own}, given, own)
 
 
 def _generation_failed(actor: RuntimeActor, exc: Exception, plan: FifoPlan) -> Exception:
@@ -2661,6 +2693,8 @@ def _step_agent(
             firing_messages,
             verbose=verbose,
         )
+        # The list each later request of the firing adds its messages to.
+        actor.__dict__["_wf_turns"] = firing_messages
 
     # Parse structured outputs (with repair re-prompts)
     mock_values = response_debug_meta.pop(MOCK_VALUES, None)
@@ -3364,10 +3398,7 @@ def _reply_refused(
     value = exc.value
     if isinstance(value, str):
         # The model's text: no secret of the agent's environment is shown.
-        wf_env = plan.options.get("_wf_env")
-        given = wf_env if isinstance(wf_env, dict) else {}
-        secrets = secret_values({**_run_folder.environ(), **given}, given)
-        value = AgentText(secrets).masked(value)
+        value = AgentText(_secrets_of(agent_spec, plan)).masked(value)
     asked = AGENT_MAX_OUTPUT_REPAIR_ATTEMPTS
     return reply_refused(where, exc.form, value, note, asked, actor.meta.cls)
 
@@ -4427,8 +4458,9 @@ def run(
             stop.not_ended_well(left if left is not None else [])
         )
         _run_finalization._write_error_overlay(
-            plan, writers.overlay_base, overlay_writer, run_out_dir, error_info, finished_at_err,
-        )
+            plan, writers.overlay_base, overlay_writer, run_out_dir,
+            _run_finalization.without_turns(error_info), finished_at_err,
+        )  # fmt: skip
         _run_finalization._write_queue_trace(plan, run_out_dir, finished_at_err)
         if checkpoint:
             # Every firing still in flight has finished (the executor waited
@@ -4443,7 +4475,7 @@ def run(
                     workflow_name=wf_def.name or "",
                     source_path=plan.source_path,
                     run_id=rid,
-                    error=error_info,
+                    error=_run_finalization.without_turns(error_info),
                     stays=refused.stays if refused is not None else None,
                 )
             except Exception as exc:

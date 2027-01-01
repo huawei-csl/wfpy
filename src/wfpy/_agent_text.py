@@ -178,6 +178,65 @@ class AgentText:
         return _cut_bytes(said, limit, keep_end=True), cut + cut_before
 
 
+#: A cut of wfpy's own in a request that quotes a reply, or what a check said of
+#: one: `the text "about twen..."`, `... (truncated)`. What is left of a character
+#: that JSON escaped may stand before it.
+_QUOTE_CUT = re.compile(r"""(?:\\(?:u[0-9A-Fa-f]{0,3})?)?\s*\.\.\.(?:\\?"| \(truncated\))""")
+
+
+class TurnText(AgentText):
+    """`AgentText` for the turns of a firing, as the run's record keeps those of
+    one that did not happen. wfpy's own requests are among them, and quote the
+    start of the reply they refuse: the cut of a quote can leave the beginning
+    of a secret, which is masked too, from `LEAST` characters on. A text is
+    kept to its first `MOST` characters, cut as a quote is, before it is
+    masked: an input may be of any length, and a run that fails waits for
+    this."""
+
+    LEAST = 4
+    MOST = 1 << 18
+
+    def __init__(self, secrets: Mapping[str, str] | None = None):
+        super().__init__(secrets)
+        self._begins: list[tuple[re.Pattern[str], list[re.Pattern[str]], str]] = []
+        for name, value in (secrets or {}).items():
+            forms = [_forms(char, True) for char in value]
+            # Looked ahead for, so that a start inside another is found.
+            first = re.compile(f"(?=({''.join(forms[: self.LEAST])}))")
+            rest = [re.compile(form) for form in forms[self.LEAST :]]
+            self._begins.append((first, rest, f"<{name}>"))
+
+    def masked(self, text: str) -> str:
+        text = super().masked(text)
+        for first, rest, shown in self._begins if "..." in text else ():
+            said, done = [], 0
+            for found in first.finditer(text):
+                at = found.end(1)
+                for form in rest:
+                    step = form.match(text, at)
+                    if step is None:
+                        break
+                    at = step.end()
+                if found.start() >= done and _QUOTE_CUT.match(text, at):
+                    said += [text[done : found.start()], shown]
+                    done = at
+            text = "".join(said) + text[done:]
+        return text
+
+    def within(self, value: Any) -> Any:
+        """A copy of `value`, a message or a list of them, with every text in
+        it cut at `MOST` and `masked`, the names of its fields too."""
+        if isinstance(value, dict):
+            return {self.within(name): self.within(each) for name, each in value.items()}
+        if isinstance(value, (list, tuple)):
+            return [self.within(each) for each in value]
+        if not isinstance(value, str):
+            return value
+        return self.masked(
+            value if len(value) <= self.MOST else f"{value[: self.MOST]}... (truncated)"
+        )
+
+
 #: A line break as JSON writes it, which stands in a text where white space is
 #: left out of it.
 _ESCAPED_BREAK = r"(?:(?:\\r)?\\n)?"

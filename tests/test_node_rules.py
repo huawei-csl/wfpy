@@ -2010,14 +2010,29 @@ def test_a_firing_fails_once_the_model_has_been_asked_twice_more(
     assert len(replies.asked) == 3
 
 
+@pytest.mark.parametrize("of", ["its environment", "its connector"])
 def test_a_secret_in_a_reply_is_not_shown(
-    tmp_path: Path, replies: Any, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, replies: Any, monkeypatch: pytest.MonkeyPatch, of: str
 ) -> None:
-    monkeypatch.setenv("SOME_API_KEY", "sk-made-up-0123456789")
+    """In the error, nor in the turns that the run's record keeps of it."""
+    transport, options = "http", {}
+    if of == "its environment":
+        monkeypatch.setenv("SOME_API_KEY", "sk-made-up-0123456789")
+    else:
+        transport, options = "acp", {"acp_connector": "house"}
+        (tmp_path / "config" / "wfpy").mkdir(parents=True)
+        (tmp_path / "config" / "wfpy" / "connectors.toml").write_text(
+            '[connectors.house]\ncommand = "house-acp"\n'
+            'env = { PLACE = "sk-made-up-0123456789" }\n'
+        )
+        monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
     replies.texts = ["key sk-made-up-0123456789"]
     with pytest.raises(NodeRuleBroken) as caught:
-        run(_of_an_agent("http", int), {"In": "x"}, out_dir=tmp_path)
+        run(_of_an_agent(transport, int), {"In": "x"}, out_dir=tmp_path / "out", **options)
     assert "sk-made" not in str(caught.value)
+    (record,) = (tmp_path / "out").rglob("run.wf-run.json")
+    (entry,) = json.loads(record.read_text())["error"]["firingsFailedOrStopped"]
+    assert len(entry["turns"]) == 3 and "sk-made" not in record.read_text()
 
 
 #: The ports whose type takes None: a null is a value of theirs.

@@ -30,6 +30,7 @@ from typing import Any
 import pytest
 
 import wfpy
+from wfpy._agent_text import TurnText
 
 SRC = Path(wfpy.__file__).resolve().parents[1]
 BOOT = (
@@ -428,6 +429,16 @@ _WRITER_FAILED = {
 }
 
 
+def _but_the_writer_s_turns(listed: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """``listed`` without the writer's ``turns``: what it was asked, and the
+    answer that its port refused."""
+    (writer,) = [entry for entry in listed if entry["entityInstanceName"] == "writer"]
+    asked, answered = writer["turns"]
+    assert (asked["role"], answered["role"]) == ("user", "assistant")
+    assert "draft.json" in answered["content"]
+    return [{k: v for k, v in entry.items() if k != "turns"} for entry in listed]
+
+
 def _team(tmp_path: Path, boot: str = "") -> _Run:
     claude = tmp_path / "claude.py"
     claude.write_text(CLAUDE, encoding="utf-8")
@@ -501,7 +512,7 @@ def test_a_failed_run_says_each_firing_that_failed(tmp_path: Path) -> None:
     error = run.record()["error"]
     _agrees(error)
     assert error["entityInstancePath"] == ["team_", "writer"]
-    assert error["firingsFailedOrStopped"] == [_WRITER_FAILED]
+    assert _but_the_writer_s_turns(error["firingsFailedOrStopped"]) == [_WRITER_FAILED]
 
 
 def test_a_first_stop_keeps_the_failure_it_waited_beside(tmp_path: Path) -> None:
@@ -518,7 +529,7 @@ def test_a_first_stop_keeps_the_failure_it_waited_beside(tmp_path: Path) -> None
     assert code == -signal.SIGINT, run.text()
     error = run.record()["error"]
     _agrees(error)
-    assert error["firingsFailedOrStopped"] == [_WRITER_FAILED]
+    assert _but_the_writer_s_turns(error["firingsFailedOrStopped"]) == [_WRITER_FAILED]
     # In flight at the stop, and waited for: each ended well; in the order
     # they started, which is the stop's line's, not the graph's.
     assert sorted(error["firingsInFlight"], key=lambda f: f["instance"]) == [
@@ -547,7 +558,7 @@ def test_a_stop_at_once_keeps_the_failure_and_says_the_firings_it_cut(tmp_path: 
     _agrees(error)
     assert error["stoppedAtOnce"] is True
     cut = [_held("helper", "stopped"), _held("holds", "stopped")]
-    listed = error["firingsFailedOrStopped"]
+    listed = _but_the_writer_s_turns(error["firingsFailedOrStopped"])
     assert listed[0] == _WRITER_FAILED
     assert sorted(listed[1:], key=lambda f: f["instance"]) == cut
     assert sorted(error["firingsLeftRunning"], key=lambda f: f["instance"]) == cut
@@ -637,7 +648,7 @@ def test_a_firing_the_stop_at_once_cut_is_stopped_whatever_its_end_raises(
     named = _named_by_the_stop_s_line(text)
     cut = [_held(name, "stopped") for name in named]
     assert sorted(named) == ["helper", "holds"]
-    assert error["firingsFailedOrStopped"] == [_WRITER_FAILED, *cut]
+    assert _but_the_writer_s_turns(error["firingsFailedOrStopped"]) == [_WRITER_FAILED, *cut]
     assert error["firingsLeftRunning"] == cut
     assert "helper FAILED" not in text, text
     assert "[wfpy][agent] helper stopped on fire #0 by the run's stop (Ctrl-C)\n" in text, text
@@ -649,3 +660,112 @@ def test_a_firing_the_stop_at_once_cut_is_stopped_whatever_its_end_raises(
         e for e in events if e.get("type") == "agent.message.end" and e["instance"] == "helper"
     ]
     assert (end["outcome"], end["stopReason"], "error" in end) == ("stopped", "cancelled", False)
+
+
+# ── What an agent said in a firing that did not happen ────────────────────
+
+#: A model whose first reply its port refuses, with a secret of its
+#: environment in it. Asked again, it says the same, or asks the person a
+#: question that the first stop ends, as an agent's tool loop ends it.
+REFUSED = """\
+import os, time
+from pathlib import Path
+
+import wfpy.runner as runner
+from wfpy import Port, agent, connect, workflow
+from wfpy._elicitation_runtime import ElicitationCancelled
+from wfpy._stop_runtime import in_force
+
+MARKS = Path(os.environ["MARKS"])
+asked = []
+
+
+def model(spec, payload, verbose, **options):
+    asked.append(payload)
+    if os.environ["ENDS"] == "stopped" and len(asked) == 2:
+        (MARKS / "asks.began").write_text("1")
+        deadline = time.monotonic() + 60
+        while not in_force(options["plan_options"]["_wf_stop"]) and time.monotonic() < deadline:
+            time.sleep(0.02)
+        return "", [], ElicitationCancelled("the run is stopping (Ctrl-C)"), {}
+    text = f"about twenty, by the key {os.environ['SOME_API_KEY']}, " + "and so on. " * 20
+    turns = [{"role": "user", "content": payload}, {"role": "assistant", "content": text}]
+    return text, turns, None, {}
+
+
+runner._invoke_agent = model
+
+
+@agent(prompt="Rate it.", transport="http", stateful=True)
+class Rater:
+    class Ports:
+        In = Port[str](direction="in")
+        Out = Port[int](direction="out")
+
+
+@workflow(inputs={"In": str}, outputs={"Out": int})
+def flow():
+    r = Rater()
+    connect("In", r.In)
+    connect(r.Out, "Out")
+"""
+
+
+@pytest.mark.parametrize(("ends", "replies"), [("failed", 3), ("stopped", 1)])
+def test_the_record_keeps_what_an_agent_said_in_a_firing_that_did_not_happen(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ends: str, replies: int
+) -> None:
+    """Its history gives the turns back, and its error quotes the start of a
+    reply: the whole is in the firing's entry of the record, with no secret,
+    and in no other file of the run."""
+    monkeypatch.setenv("ENDS", ends)
+    monkeypatch.setenv("SOME_API_KEY", "sk-made-up-0123456789")
+    run = _Run(tmp_path, REFUSED, ("-i", "In=x"), held=("asks",))
+    try:
+        if ends == "stopped":
+            run.wait_for(lambda: run.began("asks"))
+            os.kill(run.proc.pid, signal.SIGINT)
+    finally:
+        code = run.end()
+    assert code == (1 if ends == "failed" else -signal.SIGINT), run.text()
+    record = run.record()
+    _agrees(record["error"])
+    (entry,) = record["error"]["firingsFailedOrStopped"]
+    assert (entry["instance"], entry["outcome"]) == ("r", ends)
+    said = [turn["content"] for turn in entry["turns"] if turn["role"] == "assistant"]
+    assert said == ["about twenty, by the key <SOME_API_KEY>, " + "and so on. " * 20] * replies
+    assert [turn["role"] for turn in entry["turns"]] == ["user", "assistant"] * replies
+    (rater,) = [each for each in record["actors"] if each["instanceName"] == "r"]
+    assert "chatHistory" not in rater
+    texts = {
+        path.name: path.read_text(encoding="utf-8", errors="replace")
+        for path in run.out.rglob("*")
+        if path.is_file()
+    }
+    assert [name for name, text in texts.items() if "and so on. and" in text] == ["run.wf-run.json"]
+    assert [name for name, text in texts.items() if "sk-made-up" in text] == []
+
+
+KEY = "sk-made-up-0123456789"
+
+
+@pytest.mark.parametrize(
+    ("text", "kept"),
+    [
+        (f"by {KEY}, then", "by <K>, then"),
+        # wfpy's own requests quote a reply, and cut it
+        (f'gave it the text "by {KEY[:12]}...".', 'gave it the text "by <K>...".'),
+        (f"by {KEY[:12]}\n... (truncated)", "by <K>\n... (truncated)"),
+        (f"sk-{KEY[:5]}... (truncated)", "sk-<K>... (truncated)"),
+        # no cut, or too little of it to be one
+        (f"by {KEY[:12]}, then", f"by {KEY[:12]}, then"),
+        ('"by sk-..."', '"by sk-..."'),
+        # a text of any length is cut first
+        ("x" * (TurnText.MOST - 9) + KEY, "x" * (TurnText.MOST - 9) + "<K>... (truncated)"),
+    ],
+)
+def test_a_kept_turn_has_no_part_of_a_secret_beside_a_cut(text: str, kept: str) -> None:
+    turns = [{"role": "assistant", "content": text, "calls": [{text: 1}]}]
+    assert TurnText({"K": KEY}).within(turns) == [
+        {"role": "assistant", "content": kept, "calls": [{kept: 1}]}
+    ]
