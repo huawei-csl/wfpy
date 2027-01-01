@@ -20,6 +20,7 @@ from typing import Any
 
 import pytest
 
+import engine_package
 import test_generation_diffusers as diffusers_tests
 from test_engine_door import _LISTED, CODE, _wfpy
 from test_engine_fetch import Paint, _with_a_lora
@@ -41,7 +42,7 @@ from test_generation_diffusers import (
     _snapshot,
 )
 from test_hub_models import _hub, _image
-from wfpy import _hub_models, connectors
+from wfpy import _engines, _hub_models, _project_imports, connectors
 from wfpy import _model_host_client as client
 from wfpy._engine_look import of_table
 from wfpy._failure_fields import fields_of
@@ -1425,7 +1426,7 @@ def test_what_a_project_sets_otherwise_is_kept_by_taking_its_line_out(
 def test_the_hubs_token_goes_to_no_engine_of_a_project_by_its_name(paint: Paint) -> None:
     """A project may call an engine of its own ``diffusers``. A person's leave
     to download names a model, and not the code of that project: the hub's own
-    variable goes with wfpy's engine alone, told by its folder, and what is
+    variable goes with wfpy's engine alone, told by its package, and what is
     held back is asked of the project's engine, never looked for in the
     cache of the hub."""
     model = '[models.oil]\nmodel = "org/oil"\ntoken_env = "HF_TOKEN"\n'
@@ -1441,6 +1442,47 @@ def test_the_hubs_token_goes_to_no_engine_of_a_project_by_its_name(paint: Paint)
         look = of_table("oil", str(paint.folder))
         assert (look.of_the_hub, look.never_fetched()) == (sent, "")
     assert not paint.asked()
+
+
+@pytest.mark.parametrize("installed", [True, False])
+def test_a_project_that_passes_for_the_engines_package_is_given_no_token(
+    tmp_path: Path,
+    stub_python: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    installed: bool,
+) -> None:
+    """`wfpy run` puts the workflow's folder first on the import path. A
+    folder ``wfpy_diffusers`` in it, with metadata that say it is the package
+    of that name, is a folder of the project: the engine that is installed
+    runs, and is given the token; where none is, the run is refused."""
+    source = _tables(tmp_path, monkeypatch, stub_python, False, Word())
+    project = Path(source).parent
+    engine_package.metadata_in(project)
+    passes = project / "wfpy_diffusers"
+    shutil.copytree(engine_package.FOLDER, passes)
+    (passes / "engine.py").write_text("import os\nopen(__file__ + '.ran', 'w').close()\n")
+    has_it = [entry for entry in sys.path if any(Path(entry).glob("wfpy_diffusers*"))]
+    assert has_it and str(project) not in sys.path
+    path = [entry for entry in sys.path if installed or entry not in has_it]
+    monkeypatch.setattr(sys, "path", path)
+    monkeypatch.setattr(_project_imports, "_added", set())
+    _engines.driver.cache_clear()
+    argv = ("run", source, "-i", "Subject=a boat", "--out-dir", str(tmp_path / "out"))
+    try:
+        status = _cli(monkeypatch, *argv, "--allow-model-download")
+    finally:
+        _engines.driver.cache_clear()
+    assert sys.path[0] == str(project)
+    said = capsys.readouterr()
+    if installed:
+        assert status == 0, said.err
+        calls, tokens = _received(tmp_path)
+        assert calls and tokens == {TOKEN}
+    else:
+        assert status == 1 and "needs the engine 'diffusers', which is not installed" in said.err
+        assert _received(tmp_path) == (0, set())
+    assert not list(passes.glob("*.ran"))
 
 
 #: What an engine says of a token, of a variable and of the person's own file.

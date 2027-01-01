@@ -88,7 +88,7 @@ def _ask(
     from wfpy._model_host_client import REGISTRY, Generations, ask_hub
 
     spec = _host(workspace, host)
-    asked = engine or default_engine(spec.python)
+    asked = engine or default_engine(spec)
     request = {**request, "engine": asked.host_said(str(request.get("model") or ""))}
     generations = Generations()
     REGISTRY.run_started()

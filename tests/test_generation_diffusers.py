@@ -2,7 +2,7 @@
 generation-agents.md: Engines, Downloads, Safety, Configuration).
 
 CI has no diffusers, no PyTorch, no GPU and no network. The engine's own
-code (``engines/diffusers/engine.py``) runs here in a real host process, on
+code (the package ``wfpy-diffusers``) runs here in a real host process, on
 an interpreter whose site-packages hold stand-ins of torch, diffusers,
 Pillow and the Hugging Face hub (``tests/model_host_stubs``): a virtual
 environment made once for the module, with no package installed, whose
@@ -8674,7 +8674,7 @@ def test_the_driver_works_by_the_functions_every_engine_has() -> None:
     of the contract, which the door calls; it has no class of its own there."""
     functions = ("start", "weights_mb", "load", "generate", "release")
     assert all(callable(getattr(driver, name)) for name in functions)
-    assert type(host_program._engine_in(host_program.DRIVER_FOLDER)) is host_program.FolderEngine
+    assert type(host_program._engine_in(diffusers_engine.FOLDER)) is host_program.FolderEngine
 
 
 def test_a_run_that_gives_a_model_a_reference_it_cannot_take_is_refused_before_it_starts(
@@ -9372,7 +9372,7 @@ def test_the_image_form_rule_is_the_librarys(tmp_path: Path, stub_python: str) -
         "import diffusers\n"
         "sys.path.insert(0, sys.argv[2])\n"
         "import _model_host\n"
-        "h = _model_host.FolderEngine(_model_host.DRIVER_FOLDER)._load_code()\n"
+        "h = _model_host.FolderEngine(sys.argv[3])._load_code()\n"
         "from PIL import Image\n"
         "said = {}\n"
         "for name, folder in json.loads(sys.argv[1]).items():\n"
@@ -9402,7 +9402,10 @@ def test_the_image_form_rule_is_the_librarys(tmp_path: Path, stub_python: str) -
     }
     env = {**_child_env(tmp_path), "WFPY_STUB_LOG": str(tmp_path / "stub.jsonl")}
     done = subprocess.run(
-        [stub_python, "-c", script, json.dumps(folders), str(Path(host_program.__file__).parent)],
+        [
+            stub_python, "-c", script, json.dumps(folders),
+            str(Path(host_program.__file__).parent), diffusers_engine.FOLDER,
+        ],
         capture_output=True, text=True, env=env, timeout=60, check=False,
     )  # fmt: skip
     assert done.returncode == 0, done.stderr
@@ -12045,8 +12048,8 @@ def test_a_video_model_that_makes_sound_says_its_mp4_is_silent(
     assert printed.count(line) == 1, printed
 
     # The words are the engine's, said in the model's process: wfpy's own loads
-    # no driver for them.
-    monkeypatch.setattr(host_program, "DRIVER_FOLDER", "/nowhere")
+    # no code of it for them.
+    monkeypatch.setattr(host_program, "FolderEngine", None)
     assert len(_run(film, tmp_path, source)["Video"]) == 2
     assert capsys.readouterr().out.count(line) == 1
 

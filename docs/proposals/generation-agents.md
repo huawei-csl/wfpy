@@ -834,7 +834,7 @@ read, put the model in a host rather than in the wfpy process:
 
 **The host is a file of wfpy, run by its path.** `src/wfpy/_model_host.py`
 imports only the standard library. The code of diffusers is an engine's, as
-anybody's is (`engines/diffusers/engine.py`): the file loads it by its path in the
+anybody's is (the package `wfpy-diffusers`, `engines/diffusers`): the file loads it by its path in the
 processes that need it, and it imports what it needs (torch, diffusers, Pillow)
 when it is first used. wfpy starts the host as
 
@@ -853,13 +853,17 @@ and not as `python -m wfpy.model_host`, for two reasons:
 variables out of the host's imports. The file is limited to Python 3.10
 syntax, since the `fake` engine runs on wfpy's own interpreter. It holds no
 engine. Every engine is a folder of two files, which the model's process loads by
-its path (docs/proposals/engines.md), wfpy's own two included
-(`src/wfpy/engines/diffusers`, `src/wfpy/engines/fake`). All of them are read from their source, and a host
-writes no file into wfpy's folder.
+its path (docs/proposals/engines.md), wfpy's own included, the `fake` one
+(`src/wfpy/engines/fake`). All of them are read from their source, and a host
+writes no file into wfpy's folder nor into an engine's.
 
 A host that is shut in (a container, `bwrap`) has to see wfpy's whole folder, not
-the host file alone. A file of wfpy's that it does not find, cannot read or cannot
-load is said with its path and what to do.
+the host file alone, and the folder of the engine. wfpy says the folder of an
+engine from the one that holds wfpy where the engine is inside it, as two packages
+of one `site-packages` are, so that a host that is shown both at another path finds
+it. An engine installed elsewhere, as by `pip install -e`, has to be at the same
+path in there. A file that the host does not find, cannot read or cannot load is
+said with its path and what to do.
 
 **Which interpreter runs a host** is chosen in this order:
 
@@ -3286,12 +3290,16 @@ the one before. VegaRT's first call took 1,103 ms, with its load of
 
 ### Installing
 
-**There are two extras.** Neither pins PyTorch, because the right build depends
-on the GPU:
+**There are three extras.** None pins PyTorch, because the right build depends
+on the GPU. wfpy alone has no engine of a model: that of the diffusers models is
+a package of its own, `wfpy-diffusers`, built from `engines/diffusers` and
+released with wfpy (docs/proposals/engines.md):
 
 | Install | Package | Version | Used for |
 | --- | --- | --- | --- |
-| `wfpy[local]` | `diffusers` | `>=0.43`, on Python 3.11 and newer | the diffusers engine of a host on wfpy's own interpreter |
+| `wfpy[diffusers]` | `wfpy-diffusers` | `>=1.4.1,<2` | the engine alone, for a host on another interpreter |
+| `wfpy[local]` | `wfpy-diffusers` | `>=1.4.1,<2` | the engine, for a host on wfpy's own interpreter |
+| `wfpy[local]` | `diffusers` | `>=0.43`, on Python 3.11 and newer | the models' pipelines |
 | `wfpy[local]` | `transformers` | `>=5.27`, on Python 3.11 and newer | the models' text encoders |
 | `wfpy[local]` | `accelerate` | `>=1.16`, on Python 3.11 and newer | loading the weights |
 | `wfpy[local]` | `safetensors` | `>=0.8`, on Python 3.11 and newer | reading the weights |
@@ -3303,9 +3311,9 @@ on the GPU:
 
 - **The bounds are the versions the build is tested with.** A lower bound is
   lowered only after a test run at that version.
-- **Each requirement carries the marker `python_version >= '3.11'`.** This
+- **Each library carries the marker `python_version >= '3.11'`.** This
   means `pip install "wfpy[local]"` succeeds on Python 3.10 and installs
-  nothing more; the host then says what is missing (above).
+  the engine alone; the host then says what is missing (above).
 - **The README's Dependencies table gains the rows above** (those of `local`
   in pull request 2, those of `video` in pull request 5).
   `tests/test_dependency_docs.py` reads the bound before the marker, so the
@@ -4792,7 +4800,7 @@ of them mean nothing (see The decorator).
     the `refusedKeys` of a table, which `extra` gives as the arguments of
     the pipeline's call that the engine sets itself (this default, these
     values and these keys are read from the data file of the default engine,
-    `engines/diffusers/engine.toml`), and a table's
+    `engine.toml` of `wfpy-diffusers`), and a table's
     `keys` and `valueType`, which `loras` gives as `lora` names, each
     resolved at the firing, to numbers from -4 to 4). A bound is what
     the decorator takes: an engine may refuse a value within it that its

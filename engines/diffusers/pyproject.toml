@@ -1,0 +1,47 @@
+[build-system]
+requires = ["setuptools>=77.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "wfpy-diffusers"
+# The version of the wfpy it is released with (tests/test_version.py).
+version = "1.4.1"
+description = "The engine of wfpy that runs diffusers models: pictures, video and sound"
+readme = "README.md"
+# wfpy's own bound: a model may run on another Python, which has the libraries.
+requires-python = ">=3.10"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+keywords = ["wfpy", "workflow", "diffusers", "image", "video", "audio"]
+authors = [{ name = "wf-lang contributors" }]
+# Neither wfpy nor a library: `wfpy[local]` brings the libraries for a model on
+# wfpy's own Python, and any other Python has its own.
+dependencies = []
+
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+]
+
+[project.urls]
+Homepage = "https://github.com/huawei-csl/wfpy"
+Documentation = "https://github.com/huawei-csl/wfpy/tree/main/docs"
+Source = "https://github.com/huawei-csl/wfpy/tree/main/engines/diffusers"
+Issues = "https://github.com/huawei-csl/wfpy/issues"
+
+# wfpy finds the engine by this name, reads its engine.toml, and runs none of
+# its code: only the model's own process does.
+[project.entry-points."wfpy.engines"]
+diffusers = "wfpy_diffusers"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+wfpy_diffusers = ["engine.toml"]

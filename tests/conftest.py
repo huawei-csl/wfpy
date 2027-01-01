@@ -7,14 +7,25 @@ like RuntimeActor, FifoPlan, TaskMeta, AgentSpec, and PortDescriptor.
 from __future__ import annotations
 
 import os
+import shutil
+import tempfile
 from pathlib import Path
 from typing import Any, Iterator
 
 import pytest
 
+import engine_package
 from wfpy.core import AgentSpec, TaskMeta
 from wfpy.runner import FifoPlan, RuntimeActor
 from wfpy.types import PortDescriptor
+
+
+def pytest_configure(config: pytest.Config) -> None:
+    """The diffusers engine is a package of its own: this tree's is on the
+    path, before any that is installed."""
+    folder = tempfile.mkdtemp(prefix="wfpy-tests-")
+    config.add_cleanup(lambda: shutil.rmtree(folder, ignore_errors=True))
+    engine_package.put_on_the_path(Path(folder))
 
 
 # ── PortDescriptor factory ──────────────────────────────────────────────

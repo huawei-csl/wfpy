@@ -12,7 +12,9 @@ import re
 import sys
 from importlib.metadata import version
 from pathlib import Path
+from typing import Any
 
+import engine_package
 import wfpy
 
 if sys.version_info >= (3, 11):
@@ -23,13 +25,29 @@ else:  # Python 3.10: the standard library has no tomllib
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def _project(folder: Path = ROOT) -> dict[str, Any]:
+    project: dict[str, Any] = tomllib.loads((folder / "pyproject.toml").read_text())["project"]
+    return project
+
+
 def _project_version() -> str:
-    return str(tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]["version"])
+    return str(_project()["version"])
 
 
 def test_the_package_says_the_version_that_is_installed():
     assert wfpy.__version__ == version("wfpy")
     assert wfpy.__version__ != "0.1.0"
+
+
+def test_the_diffusers_engine_is_released_with_wfpy():
+    """One tag releases both, and an extra of wfpy brings no older engine than
+    its own: wfpy and an engine of one release were tested together."""
+    engine = _project(engine_package.PROJECT)
+    assert engine["version"] == _project_version()
+    assert engine["requires-python"] == _project()["requires-python"]
+    for extra in ("diffusers", "local"):
+        asked = _project()["optional-dependencies"][extra][0]
+        assert asked == f"{engine['name']}>={_project_version()},<2"
 
 
 def test_the_readme_installs_the_version_of_pyproject():

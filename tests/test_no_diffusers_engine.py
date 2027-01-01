@@ -2,20 +2,23 @@
 
 Every place that needs it says the one line of `_engines.not_installed`, which
 is enough as printed, and every other engine works as before. The installation
-here is a folder of engines that holds ``fake`` alone.
+here has no package but those a test puts in its ``site``.
 """
 
 from __future__ import annotations
 
 import json
+import os
 import re
 import shlex
 import sys
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
 import pytest
 
+import engine_package
 from wfpy import (
     File,
     Port,
@@ -81,15 +84,20 @@ def plain():
 """
 
 
+@pytest.fixture(autouse=True)
+def _the_engine_is_read_anew() -> Iterator[None]:
+    yield
+    _engines.driver.cache_clear()
+
+
 @pytest.fixture
 def project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     """A project in an installation with no ``diffusers`` engine, on a Python
-    that has PyTorch."""
+    that runs its libraries and has PyTorch."""
+    monkeypatch.setattr(_engines, "LIBRARIES_FROM", (3, 10))
     monkeypatch.setattr(_engines, "_has_pytorch", lambda: True)
-    own = tmp_path / "wfpys-engines"
-    own.mkdir()
-    (own / "fake").symlink_to(_engines.OWN_FOLDER / "fake")
-    monkeypatch.setattr(_engines, "OWN_FOLDER", own)
+    (tmp_path / "site").mkdir()
+    monkeypatch.setattr(_engines, "installed_paths", lambda: [str(tmp_path / "site")])
     _engines.driver.cache_clear()
     monkeypatch.delenv("WFPY_MODEL_PYTHON", raising=False)
     other = tmp_path / "other" / "bin"
@@ -231,6 +239,38 @@ def test_pytorch_comes_first_where_wfpys_python_has_none(
     assert vega["reason"] == f"{_VEGA}\n{first}".rstrip()
 
 
+def test_a_newer_python_comes_first_where_wfpys_is_too_old(
+    project: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """There the extra brings no library: the model runs on another Python,
+    and the engine alone is installed. Each host that is to have one is named."""
+    monkeypatch.setattr(_engines, "LIBRARIES_FROM", (3, 99))
+    monkeypatch.setattr(_engines, "_has_pytorch", lambda: False)
+    own = f"{sys.version_info[0]}.{sys.version_info[1]}"
+    first = (
+        f"First, a newer Python for its models: 3.99 or more, and wfpy's own is {own}. "
+        "Name it in [hosts.%s] python =\n"
+        f"Then, to install the engine:\n{ALONE}"
+    )
+    said = "".join(f"  {line}\n" for line in (first % "default").splitlines())
+    argv = ["run", "flow.py", "--workflow", "three", "-i", "In=x", "--out-dir", "out"]
+    assert _wfpy(monkeypatch, capsys, *argv) == (1, "", f"Error: {_ALL}\n{said}")
+    for argv in (["models", "search", "boat"], ["models", "pull", "--lora", "ink"]):
+        assert _wfpy(monkeypatch, capsys, *argv) == (1, "", f"Error: {_NONE}\n{said}")
+    # A host on another Python is none of them.
+    _, _, err = _wfpy(monkeypatch, capsys, "models", "pull", "far")
+    assert err.endswith(f"  To install it:\n  {ALONE}\n")
+    file = project / ".wfpy" / "connectors.toml"
+    vega = 'model = "org/vega"\n'
+    file.write_text(file.read_text().replace(vega, f'{vega}host = "cards"\n') + "[hosts.cards]\n")
+    fault = connectors.load_models(project)["vega"].engine_fault
+    assert isinstance(fault, _engines.NotInstalled)
+    assert (fault.fix, fault.command) == (first % "cards", None)
+    both = _engines.not_installed("org/other").also(fault)
+    assert "Name it in [hosts.cards] and [hosts.default] python =" in both.fix
+    assert both.command is None and both.models == ("vega", "org/other")
+
+
 def test_pytorch_is_looked_for_and_not_imported(monkeypatch: pytest.MonkeyPatch) -> None:
     if "torch" in sys.modules:
         pytest.skip("another test imported it")
@@ -288,15 +328,27 @@ def test_the_feature_and_the_list_of_engines_say_it(
     assert status == 1 and "'nobody'. The only engine here is fake. wfpy engines list" in err
 
 
-def test_the_check_says_each_mistake_of_wfpys_own_engine(
-    project: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    """One that is there and has mistakes is checked as any other is, each with
-    its line. And it stops nothing that is said of the others: the sidecar's
-    answer has it in its place."""
-    folder = _engines.OWN_FOLDER / "diffusers"
+def _install(tmp_path: Path, package: str = "", engine: str = "diffusers") -> Path:
+    """The folder of an engine that ``package`` (the one of wfpy) installs."""
+    value = f"{package}_pkg" if package else ""
+    engine_package.metadata_in(tmp_path / "site", package, engine, value)
+    folder = tmp_path / "site" / (value or "wfpy_diffusers")
     folder.mkdir()
+    return folder
+
+
+def test_the_check_says_each_mistake_of_an_installed_engine(
+    project: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """One that is there and has mistakes is checked as a project's is, each
+    with its line. And it stops nothing that is said of the others: the
+    sidecar's answer has it in its place."""
+    folder = _install(tmp_path)
     (folder / "engine.toml").write_text('contract = 1\nversion = 1\nnobody = "x"\n')
+    (folder / "engine.py").write_text("")
     status, out, _ = _wfpy(monkeypatch, capsys, "engines", "check", "diffusers", "--json")
     said = [one["said"] for one in json.loads(out)["checks"] if one["outcome"] == "failed"]
     for line in (2, 3):
@@ -307,12 +359,54 @@ def test_the_check_says_each_mistake_of_wfpys_own_engine(
     assert "fault" not in engines["fake"]
 
 
+def test_an_engine_installed_while_wfpy_runs_is_found(
+    project: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An editor's sidecar runs on, as its person runs the command it shows."""
+    assert "fault" in sidecar.features()["agentTransports"]["engines"]["diffusers"]
+    folder = _install(tmp_path)
+    for name in ("engine.toml", "engine.py"):
+        (folder / name).write_bytes((engine_package.FOLDER / name).read_bytes())
+    after = sidecar.features()["agentTransports"]
+    assert "fault" not in after["engines"]["diffusers"]
+    assert _engines.driver().folder == os.path.realpath(folder)
+    assert after["transports"]["local"]["options"]["sampler"]["values"]
+
+
+@pytest.mark.parametrize("left", ["nothing", "an empty folder", "its code"])
+def test_a_package_that_lost_its_files_is_to_be_installed_again(
+    project: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    left: str,
+) -> None:
+    """It is installed, as its metadata say, and cannot be used: each place
+    says so, and none that it is not installed."""
+    folder = _install(tmp_path)
+    if left == "nothing":
+        folder.rmdir()
+    elif left == "its code":
+        (folder / "engine.py").write_text("")
+    _, _, err = _wfpy(monkeypatch, capsys, "models", "pull", "vega")
+    fault = str(connectors.load_models(project)["vega"].engine_fault)
+    feature = sidecar.features()["agentTransports"]["engines"]["diffusers"]
+    for said in (err, fault, feature["fault"]):
+        assert "not installed" not in said and said.lower().count("again") == 1, said
+    version = engine_package.VERSION
+    _, out, _ = _wfpy(monkeypatch, capsys, "engines", "list")
+    assert f"installed: wfpy-diffusers {version}" in out
+
+
 def test_an_engine_that_wfpy_does_not_look_for_is_not_among_those_here(
-    project: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    project: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     """A package may register one by any name."""
-    theirs = [_engines._Shipped("someones", "1.0", str(project))]
-    monkeypatch.setattr(_engines, "_shipped", lambda: {"diffusers": theirs, "hum": theirs})
+    _install(tmp_path, "someones")
+    _install(tmp_path, "others", "hum")
     status, _, err = _wfpy(monkeypatch, capsys, "engines", "check", "nobody")
     assert status == 1 and "The engines here are fake and hum." in err
 
@@ -372,11 +466,10 @@ def test_no_engine_in_the_place_of_the_missing_one_is_given_the_hubs_token(
 ) -> None:
     """The hub's own pair is of wfpy's engine, never of the name: a project's
     folder called ``diffusers`` has it as little when wfpy's is not here, and
-    one that a package registers is not found."""
+    one that another package registers is not found."""
     monkeypatch.setenv("HF_TOKEN", "hf_made_up")
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
-    shipped = {"diffusers": [_engines._Shipped("someones", "1.0", str(tmp_path / "theirs"))]}
-    monkeypatch.setattr(_engines, "_shipped", lambda: shipped)
+    _install(tmp_path, "someones")
     file = project / ".wfpy" / "connectors.toml"
     model = 'model = "org/vega"\n'
     file.write_text(file.read_text().replace(model, f'{model}token_env = "HF_TOKEN"\n'))
@@ -429,7 +522,7 @@ def test_the_line_knows_wfpys_own_python_by_any_of_its_names(
     assert fault is not None and str(fault).endswith("wfpy-diffusers")
 
 
-def test_the_name_of_the_package_is_written_once() -> None:
+def test_the_name_of_the_package_is_written_once_in_wfpys_code() -> None:
     """Another name on PyPI is one line of wfpy's code."""
     written = [
         f"{file.relative_to(SRC)}:{number}"

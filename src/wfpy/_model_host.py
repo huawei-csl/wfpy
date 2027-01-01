@@ -9,7 +9,7 @@ it keeps both ends of the protocol at one version. It holds itself to the
 standard library and to the syntax of Python 3.10, wfpy's oldest: the fake
 engine runs on wfpy's own interpreter. An engine is a file apart, loaded by its
 path in the process that needs it, and imports what it needs (torch, diffusers)
-when it is first used: that of diffusers is ``engines/diffusers/engine.py``.
+when it is first used: that of diffusers is in a package of its own.
 
 The protocol is one JSON object per line: requests on stdin, replies and
 events on stdout. Every request has an ``id`` (an integer or a string) and
@@ -6831,11 +6831,6 @@ class _FakeCues(FolderEngine):
             time.sleep(_POLL_S)
 
 
-#: The folder of wfpy's own engine, beside this file, and its code: the one
-#: engine a request gives no folder of (`_folder_said`).
-DRIVER_FOLDER = os.path.join(os.path.dirname(_FAKE_FOLDER), "diffusers")
-
-
 def _engine_in(folder: str) -> FolderEngine:
     return _FakeCues(folder) if folder == _FAKE_FOLDER else FolderEngine(folder)
 
@@ -6848,15 +6843,14 @@ def _cues_in(folder: str) -> Engine:
 
 
 def _folder_said(about: dict[str, Any]) -> str:
-    """The folder of the engine a request names. wfpy gives none of its own
-    (`_engines.Engine.host_said`): a host that is shown wfpy at another path
-    has its own copy."""
+    """The folder of the engine a request names: whole, or from the folder that
+    holds this wfpy, for one that is installed beside it
+    (`_engines._beside_wfpy`). A host that is shown them at another path has
+    its own."""
     folder = about.get("folder")
-    if folder == "":
-        return DRIVER_FOLDER
-    if not isinstance(folder, str) or not os.path.isabs(folder):
-        raise HostError("bad-request", f"the engine's folder {folder!r} is not absolute")
-    return folder
+    if not isinstance(folder, str) or not folder or os.pardir in folder.split(os.sep):
+        raise HostError("bad-request", f"the engine's folder {folder!r} is no path of a folder")
+    return os.path.join(os.path.dirname(_WFPY_FOLDER), folder)
 
 
 def _engine_of(said: Any) -> Engine:

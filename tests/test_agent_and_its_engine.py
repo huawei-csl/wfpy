@@ -8,6 +8,7 @@ from __future__ import annotations
 import functools
 import json
 import re
+import shutil
 import sys
 import wave
 from collections.abc import Callable
@@ -17,6 +18,7 @@ from typing import Any
 import pytest
 
 import diffusers_engine
+import engine_package
 from wfpy import File, Port, _engines, agent, cli, connect, connectors, run, workflow
 from wfpy import _generation_runtime as gen
 from wfpy._model_host_client import REGISTRY, HostSpec, ModelHostError
@@ -290,7 +292,8 @@ def test_what_an_engine_does_is_not_refused(tmp_path: Path, ask: Any) -> None:
         ),
         (
             _ask("image", ext=".png", extra={"num_inference_steps": 3}),
-            "Agent 'bark' sets options['extra']['num_inference_steps'], which wfpy sets itself.",
+            "Agent 'bark' sets options['extra']['num_inference_steps'], which its model 'm' sets "
+            "itself.",
         ),
     ],
 )
@@ -336,7 +339,7 @@ def _another_driver(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """The default engine with another data file: a sampler more and one less,
     another name for the frames of a call, one that ``extra`` may give, tiling
     off, steps where an agent says none, and fewer words for a table."""
-    text = (_engines.OWN_FOLDER / "diffusers" / _engines.DATA_FILE).read_text()
+    text = (engine_package.FOLDER / _engines.DATA_FILE).read_text()
     for before, after in (
         ('"heun", ', '"huen", '),
         ("num_frames = { refused = \"options['frames']\"",
@@ -440,7 +443,7 @@ def test_what_the_default_engine_takes_is_read_from_its_data_file(
         ("image", "return_dict", ""),
     ],
 )
-def test_an_argument_wfpy_sets_itself_is_said_with_what_to_use(
+def test_an_argument_the_engine_sets_itself_is_said_with_what_to_use(
     kind: str, argument: str, instead: str
 ) -> None:
     """The words are the data file's alone, so each kind of them is held here."""
@@ -448,7 +451,7 @@ def test_an_argument_wfpy_sets_itself_is_said_with_what_to_use(
     ask = _ask(kind, ext=ext, extra={argument: 1})
     (said,) = _engines.misfits(_engines.driver(), ask, "m")
     assert said["reason"] == (
-        f"Agent 'bark' sets options['extra']['{argument}'], which wfpy sets itself."
+        f"Agent 'bark' sets options['extra']['{argument}'], which its model 'm' sets itself."
     )
     assert said["fix"] == (f"Remove it, and use {instead} instead." if instead else "Remove it.")
 
@@ -541,10 +544,10 @@ def _broken_file(file: Path, how: str) -> str:
     text = file.read_text()
     file.unlink()
     if how == "not-there":
-        return f"wfpy cannot read the file {_engines.DATA_FILE} of the engine 'diffusers'."
+        return f"he engine 'diffusers' has no file {_engines.DATA_FILE}."
     if how == "not-readable":
         file.mkdir()  # whoever runs the test, root too
-        return f"wfpy cannot read the file {_engines.DATA_FILE} of the engine 'diffusers'."
+        return f"he engine 'diffusers' has no file {_engines.DATA_FILE}."
     if how == "newer":
         file.write_text(text.replace("contract = 1", "contract = 99"))
         return "contract"
@@ -557,13 +560,11 @@ def _another_installation(
 ) -> str:
     """A project with a model of each engine, in an installation whose
     default engine has the data file that ``change`` makes; what that gives."""
-    own = tmp_path / "wfpys-engines"
-    (own / "diffusers").mkdir(parents=True)
-    (own / "fake").symlink_to(_engines.OWN_FOLDER / "fake")
-    file = own / "diffusers" / _engines.DATA_FILE
-    file.write_bytes((_engines.OWN_FOLDER / "diffusers" / _engines.DATA_FILE).read_bytes())
-    said = change(file)
-    monkeypatch.setattr(_engines, "OWN_FOLDER", own)
+    own = tmp_path / "wfpy_diffusers"
+    shutil.copytree(engine_package.FOLDER, own)
+    said = change(own / _engines.DATA_FILE)
+    package = _engines._Shipped("wfpy-diffusers", "1", str(own), "wfpy-diffusers")
+    monkeypatch.setattr(_engines, "_shipped", lambda: {"diffusers": [package]})
     anew = functools.lru_cache(maxsize=1)(_engines.driver.__wrapped__)
     monkeypatch.setattr(_engines, "driver", anew)
     settings = project / ".wfpy" / "connectors.toml"
@@ -624,7 +625,7 @@ def test_a_broken_default_engine_refuses_its_own_models_alone(
         # What to do is one command, right after the words that name it.
         assert fault.fix == "Update wfpy:" and fault.command.endswith("pip install -U wfpy")
     else:
-        assert fault.fix.endswith("The file is a part of wfpy: install wfpy again.")
+        assert fault.fix.endswith("The file is a part of wfpy-diffusers: install it again.")
         assert not fault.command
     assert (tables["paint"].dtype, tables["paint"].offload) == ("float16", "model")
     assert Path(made("plain")["Out"][0]).is_file()

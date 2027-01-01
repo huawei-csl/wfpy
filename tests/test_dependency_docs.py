@@ -11,6 +11,9 @@ import re
 import sys
 from pathlib import Path
 
+import engine_package
+from wfpy import _engines
+
 if sys.version_info >= (3, 11):
     import tomllib
 else:  # Python 3.10: the standard library has no tomllib
@@ -25,13 +28,20 @@ NAMED_ONLY = {"dev"}
 
 def test_the_engine_s_command_brings_what_the_local_extra_does() -> None:
     """The packages of the diffusers engine's data file, which wfpy's command
-    installs where one is missing, are those of `wfpy[local]`, word for word."""
-    data = (ROOT / "src/wfpy/engines/diffusers/engine.toml").read_text()
-    packages = tomllib.loads(data)["packages"]
-    extra = tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]
-    assert extra["optional-dependencies"]["local"] == [
+    installs where one is missing, are those of `wfpy[local]`, word for word,
+    beside the engine, which comes on every Python. They are for the Python
+    that wfpy says they need, where the engine is not installed."""
+    packages = tomllib.loads((engine_package.FOLDER / "engine.toml").read_text())["packages"]
+    extras = tomllib.loads((ROOT / "pyproject.toml").read_text())["project"][
+        "optional-dependencies"
+    ]
+    assert extras["local"] == extras["diffusers"] + [
         f"{one['pip']}; python_version >= '{one['python'][2:]}'" for one in packages if "pip" in one
     ]
+    [engine] = extras["diffusers"]
+    assert engine.startswith("wfpy-diffusers>=") and ";" not in engine
+    oldest = ">=%d.%d" % _engines.LIBRARIES_FROM
+    assert {one["python"] for one in packages if "pip" in one} == {oldest}
 
 
 def _declared() -> list[tuple[str, str, str]]:
