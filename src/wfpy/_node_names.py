@@ -14,9 +14,19 @@ binding comes first in the body's text; with none, the name it was made with
 name a node was made with: a node left with its made name that a name of the
 body has taken is numbered on (`numbered_on`).
 
-The run knows which names hold a node at the return (the builder's locals);
-a static reading knows them only where it follows the body's flow, and says
-so where it does not (`BodyNames.flow_names`, `flow_deletes`).
+A statement in a loop makes a node each time it runs. Its nodes take the name
+it binds, numbered in the order they were made: ``stage``, ``stage_1``,
+``stage_2`` (`BodyNames.copies`, `number_copies`). A name that another node of
+the body has is passed over, and two statements that bind one name share its
+numbers. Only the nodes that name held are numbered so: of a helper that makes
+two and returns one, the other keeps the name it was made with. A statement
+that made one node is named as above, in a loop too.
+
+The run knows which names hold a node at the return (the builder's locals),
+and looks at them as the body runs, each time a node or a connection is made
+(`graph.ActorRecord.held_as`); a static reading knows them only where it
+follows the body's flow, and says so where it does not
+(`BodyNames.flow_names`, `flow_deletes`).
 """
 
 from __future__ import annotations
@@ -24,8 +34,9 @@ from __future__ import annotations
 import ast
 import inspect
 import sys
-from collections.abc import Iterable
-from typing import Any
+from collections import Counter
+from collections.abc import Collection, Hashable, Iterable
+from typing import Any, TypeVar
 
 _SCOPES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)
 _COMPREHENSIONS = (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)
@@ -42,6 +53,9 @@ _FLOW: tuple[type[ast.stmt], ...] = (
 )
 
 Position = tuple[int, int]
+# Where the body was as it made a node (`graph.ActorRecord.made_at`).
+MadeAt = tuple[int, "int | None"]
+_Key = TypeVar("_Key", bound=Hashable)
 
 
 class _Bindings(ast.NodeVisitor):
@@ -213,6 +227,7 @@ class BodyNames:
             if in_flow:
                 self.flow_names.add(name)
                 self._in_flow.append((name, place[0], loop))
+        self._at: dict[MadeAt, list[ast.stmt]] = {}
         self._statements: list[ast.stmt] = []
         stack: list[ast.stmt] = list(function.body)
         while stack:
@@ -250,8 +265,22 @@ class BodyNames:
         a node was made at: a line and a column (from 3.11 a frame's
         position gives one), or a line alone, where the statement whose own
         expressions make a call on that line is taken."""
-        found: ast.stmt | None = None
-        size: tuple[int, int] | None = None
+        return min(
+            self._statements_at(line, column),
+            key=lambda statement: (
+                (statement.end_lineno or statement.lineno) - statement.lineno,
+                statement.col_offset,
+            ),
+            default=None,
+        )
+
+    def _statements_at(self, line: int, column: int | None) -> list[ast.stmt]:
+        """The statements `making_statement` takes one of, read once for a
+        place, however many nodes were made there."""
+        known = self._at.get((line, column))
+        if known is not None:
+            return known
+        found: list[ast.stmt] = []
         for statement in self._statements:
             for expression in _own_expressions(statement):
                 start = (getattr(expression, "lineno", 0), getattr(expression, "col_offset", 0))
@@ -268,13 +297,9 @@ class BodyNames:
                 else:
                     holds = start <= (line, column) < end or start == end == (line, column)
                 if holds:
-                    span = (
-                        (statement.end_lineno or statement.lineno) - statement.lineno,
-                        statement.col_offset,
-                    )
-                    if size is None or span < size:
-                        found, size = statement, span
+                    found.append(statement)
                     break
+        self._at[(line, column)] = found
         return found
 
     def made_names(self, line: int, column: int | None = None) -> list[str]:
@@ -282,8 +307,10 @@ class BodyNames:
         order written: an assignment's names (``a = b = X()``), an annotated
         one's, a ``:=``'s; never a tuple's, a loop's or a comprehension's."""
         statement = self.making_statement(line, column)
-        if statement is None:
-            return []
+        return [] if statement is None else self._names_bound(statement)
+
+    @staticmethod
+    def _names_bound(statement: ast.stmt) -> list[str]:
         names: list[str] = []
         if isinstance(statement, ast.Assign):
             names += [t.id for t in statement.targets if isinstance(t, ast.Name)]
@@ -302,6 +329,45 @@ class BodyNames:
                     return name
         return self.earliest(holders)
 
+    def copies(
+        self, nodes: Iterable[tuple[_Key, MadeAt | None, Collection[str]]]
+    ) -> dict[_Key, str]:
+        """The nodes that a statement of the body made as it ran again, each
+        with the name that statement binds, for `number_copies`.
+
+        ``nodes`` has every node of the body in the order they were made: a
+        key, where the body was as it was made, and each name that held it
+        while the body ran or at its return. A node that its statement's name
+        never held is no copy, nor is the only one that name held."""
+        bound: dict[_Key, tuple[int, str]] = {}
+        for key, made_at, held_as in nodes:
+            for statement, name in self._bound_at(made_at) if made_at is not None else ():
+                if name in held_as:
+                    bound[key] = (statement, name)
+                    break
+        times = Counter(bound.values())
+        return {key: at[1] for key, at in bound.items() if times[at] > 1}
+
+    def _bound_at(self, made_at: MadeAt) -> list[tuple[int, str]]:
+        """The names that `copies` reads for a node made there, each with its
+        statement: `made_names`, but for one that names no node. With a line
+        alone (Python 3.10) they are those of every statement of the line
+        (``for i in range(3): s = Stage(); connect(p, s.In)``), but for a name
+        that two of them bind, which does not tell the two apart."""
+        line, column = made_at
+        statement = self.making_statement(line, column)
+        statements = [] if statement is None else [statement]
+        if column is None:
+            statements = sorted(self._statements_at(line, None), key=lambda s: s.col_offset)
+        found = dict.fromkeys(
+            (place, name)
+            for place, one in enumerate(statements)
+            for name in self._names_bound(one)
+            if not name.startswith("_") and name not in self.not_local
+        )
+        times = Counter(name for _place, name in found)
+        return [(id(statements[place]), name) for place, name in found if times[name] == 1]
+
     def earliest(self, holders: list[str]) -> str | None:
         if not holders:
             return None
@@ -315,6 +381,24 @@ class BodyNames:
         if made_at is None:
             return False
         return any(name in holders for name in self.made_names(*made_at))
+
+
+def number_copies(copies: dict[_Key, str], taken: set[str]) -> dict[_Key, str]:
+    """The name of each node of ``copies`` (`BodyNames.copies`), in the order
+    they were made: the name its statement binds, then that name with 1, 2 and
+    so on. One in ``taken``, the names other nodes of the body have, is passed
+    over; each name given is added to it."""
+    named: dict[_Key, str] = {}
+    counts: Counter[str] = Counter()
+    for key, base in copies.items():
+        while True:
+            name = f"{base}_{counts[base]}" if counts[base] else base
+            counts[base] += 1
+            if name not in taken:
+                break
+        taken.add(name)
+        named[key] = name
+    return named
 
 
 def numbered_on(made: str, type_name: str, counters: dict[str, int], taken: set[str]) -> str:

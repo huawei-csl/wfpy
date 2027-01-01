@@ -121,6 +121,18 @@ def nested_renamed_inside() -> None:
     connect("X", speaker.In)
     connect(speaker.Out, inside.X)
     connect(inside.Out, "Out")
+
+
+@workflow(inputs={"X": str}, outputs={"Out": str})
+def in_a_loop() -> None:
+    previous = "X"
+    for _ in range(2):
+        first = Copy()
+        speaker = Speaker()
+        connect(previous, first.In)
+        connect(first.Out, speaker.In)
+        previous = speaker.Out
+    connect(previous, "Out")
 """
 
 # What each body makes, in its order, after the workflow's own ports.
@@ -134,6 +146,11 @@ EXPECTED: dict[str, list[str]] = {
     "nested_renamed_inside": ["speaker", "inside"],
 }
 PORTS = ["wf:input:X", "wf:output:Out"]
+# What the run alone reads: no static reading draws the body of a `for`.
+RUN: dict[str, list[str]] = {
+    **EXPECTED,
+    "in_a_loop": ["first", "speaker", "first_1", "speaker_1"],
+}
 
 
 def _plan(path: Path, workflow: str, *flags: str) -> dict[str, Any]:
@@ -181,12 +198,12 @@ def files(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, Path]:
     return good, broken
 
 
-@pytest.mark.parametrize("workflow", sorted(EXPECTED))
+@pytest.mark.parametrize("workflow", sorted(RUN))
 def test_the_runtime_s_graph_lists_the_nodes_as_the_body_makes_them(
     files: tuple[Path, Path], workflow: str
 ) -> None:
     good, _broken = files
-    assert _names(_plan(good, workflow)) == PORTS + EXPECTED[workflow]
+    assert _names(_plan(good, workflow)) == PORTS + RUN[workflow]
 
 
 @pytest.mark.parametrize("workflow", sorted(EXPECTED))
@@ -210,7 +227,7 @@ def test_the_sidecar_s_graph_lists_them_alike(files: tuple[Path, Path], workflow
     assert ids == PORTS + EXPECTED[workflow]
 
 
-@pytest.mark.parametrize("workflow", sorted(EXPECTED))
+@pytest.mark.parametrize("workflow", sorted(RUN))
 def test_the_plan_s_round_is_the_same_order(files: tuple[Path, Path], workflow: str) -> None:
     from wfpy.cli import _find_workflows, _load_module
     from wfpy.runner import _build_workflow_graph, build_plan
@@ -218,10 +235,10 @@ def test_the_plan_s_round_is_the_same_order(files: tuple[Path, Path], workflow: 
     good, _broken = files
     wf = _find_workflows(_load_module(str(good)))[workflow]._wfpy_workflow
     graph = _build_workflow_graph(wf)
-    assert [actor.name for actor in build_plan(graph, wf).actors] == EXPECTED[workflow]
+    assert [actor.name for actor in build_plan(graph, wf).actors] == RUN[workflow]
     # The graph's own table, which `summary()` and the exports read.
-    assert [name for _kind, name in graph._creation_order] == EXPECTED[workflow]
-    assert list(graph.actors) == EXPECTED[workflow]
+    assert [name for _kind, name in graph._creation_order] == RUN[workflow]
+    assert list(graph.actors) == RUN[workflow]
 
 
 def test_a_nested_instance_s_graph_lists_its_own_nodes_as_its_body_makes_them(

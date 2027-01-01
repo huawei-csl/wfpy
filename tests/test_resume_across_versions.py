@@ -129,7 +129,8 @@ def test_a_run_of_another_wfpy_is_told_so(
         "whose graph of the same source can differ: wfpy 1.5.0 names a node made "
         "without a name (in a comprehension, in a "
         "connect()) from its definition, and any other by the name the statement that "
-        "makes it binds it to, which a later second name does not change, gives a nested "
+        "makes it binds it to, which a later second name does not change, numbers the "
+        "nodes that a loop makes in the order they are made, gives a nested "
         "workflow's output port no queue of its own, and has no if_() and no loop(). "
         "If the source did not change, run the workflow "
         "again from its start: a resume, at a step too, takes the graph the run had. If it "
@@ -293,11 +294,48 @@ def test_a_run_whose_nested_output_had_a_queue_is_refused(
     assert "no queue of its own" in said and "changed since the run" not in said, said
 
 
+@workflow(outputs={"Out": int})
+def looped() -> None:
+    c = Count()
+    previous = c.Out
+    for _ in range(2):
+        g = Gate()
+        connect(previous, g.In)
+        previous = g.Out
+    connect(previous, "Out")
+
+
+#: The graph of `looped` in a build of 1.5.0 before the nodes of a loop were
+#: numbered as they are made (8fdfcfe), which named them `c`, `gate`, `g`.
+_EARLIER_LOOPED = "sha256:4a8f3681bd9141cb0159da62898d9dac034d96769893882a7fa671a165f21739"
+
+
+@pytest.mark.parametrize("at_step", [None, 1], ids=["checkpoint", "at-step"])
+def test_a_run_whose_loops_nodes_had_other_names_is_told_another_wfpy_made_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, at_step: int | None
+) -> None:
+    """And one that this wfpy made goes on."""
+    monkeypatch.setattr(_Broken, "on", True)
+    with pytest.raises(ValueError, match="gate is broken"):
+        run(looped, out_dir=str(tmp_path), run_id="first", max_workers=1)
+    run_dir = tmp_path / "first"
+    monkeypatch.setattr(_Broken, "on", False)
+    given = run(looped, out_dir=str(tmp_path), resume_from=str(run_dir), at_step=at_step)
+    assert given == {"Out": [2]}
+    _as_made_by(run_dir, wfpy.__version__, _EARLIER_LOOPED, scheme=3)
+    with pytest.raises(ValueError) as refused:
+        run(looped, out_dir=str(tmp_path), resume_from=str(run_dir), at_step=at_step)
+    said = str(refused.value)
+    assert f"The run was made by another build of wfpy {wfpy.__version__}, " in said
+    assert "numbers the nodes that a loop makes in the order they are made" in said
+    assert "changed since the run" not in said
+
+
 def test_a_run_records_the_scheme_of_its_graph(tmp_path: Path) -> None:
     run_dir = _failed_run(tmp_path)
     checkpoint = json.loads((run_dir / "run.wf-checkpoint.json").read_text())
     head = json.loads((run_dir / "run.wf-journal.jsonl").read_text().splitlines()[0])["header"]
-    assert checkpoint["graphScheme"] == head["graphScheme"] == GRAPH_SCHEME == 3
+    assert checkpoint["graphScheme"] == head["graphScheme"] == GRAPH_SCHEME == 4
 
 
 @task

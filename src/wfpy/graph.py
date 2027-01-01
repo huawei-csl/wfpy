@@ -8,10 +8,11 @@ from pathlib import Path
 from typing import Any
 
 import inspect
+import sys
 import weakref
 
 from wfpy import _connection_rules, _graph_context
-from wfpy._node_names import BodyNames, frame_position, numbered_on
+from wfpy._node_names import BodyNames, frame_position, number_copies, numbered_on
 from wfpy._node_rules import NodeRuleBroken, check_node
 from wfpy._port_types import Names, names_where, read
 from wfpy._port_value import PortIsNoValue, persons_frame
@@ -365,6 +366,15 @@ class ActorRecord:
     # from 3.11 the column (`_node_names.frame_position`); the rule of its
     # name reads the statement there (`WorkflowGraph.name_from_the_body`).
     made_at: tuple[int, int | None] | None = None
+    # The names of the workflow's body that held the node, as they were each
+    # time a node or a connection was made (`WorkflowGraph._note_names`): a
+    # loop binds its name again to the next node, which the names at the
+    # body's return do not say.
+    held_as: list[str] = dataclasses.field(default_factory=list)
+
+
+# What a body names to read its own locals (`WorkflowGraph._note_names`).
+_ASKS_FOR_LOCALS = frozenset({"locals", "vars", "f_locals"})
 
 
 class WorkflowGraph(DrawnConstructs):
@@ -397,6 +407,8 @@ class WorkflowGraph(DrawnConstructs):
         # (`core.declared_port_exts`), said as the port's `ext` in the export.
         self.port_exts: dict[tuple[str, str], str] = {}
         self.actors: dict[str, ActorRecord] = {}
+        # Each node's record by the node's `id`, for `_note_names`.
+        self._by_instance: dict[int, ActorRecord] = {}
         self.connections: list[Connection] = []
         # Each `connect()` of two ports already joined, with the connection
         # that joined them first (`add_connection`): never a second edge, and
@@ -415,18 +427,36 @@ class WorkflowGraph(DrawnConstructs):
     def _body_position(self) -> tuple[int, int | None] | None:
         """Where the workflow's body is now (`ActorRecord.made_at`): the
         frame of its builder, of a helper's call where a helper made the
-        node; ``None`` outside a builder."""
+        node; ``None`` outside a builder. The names of the body are noted
+        there (`_note_names`)."""
         if self.builder_code is None:
             return None
         frame = inspect.currentframe()
         try:
             while frame is not None:
                 if frame.f_code is self.builder_code:
+                    self._note_names(frame)
                     return frame_position(frame)
                 frame = frame.f_back
             return None
         finally:
             del frame
+
+    def _note_names(self, body: Any) -> None:
+        """Note of each node which names of the workflow's body, whose frame
+        is ``body``, hold it now (`ActorRecord.held_as`).
+
+        Before Python 3.13 a look at a frame's names writes them into the one
+        dict that `locals()` gives the body too, and a ``for`` of the body
+        over that dict would then stop with an error. So the names of a body
+        that asks for it are not looked at there: those at its return name
+        its nodes."""
+        if sys.version_info < (3, 13) and not _ASKS_FOR_LOCALS.isdisjoint(body.f_code.co_names):
+            return
+        for name, value in body.f_locals.items():
+            made = self._by_instance.get(id(value))
+            if made is not None and name not in made.held_as:
+                made.held_as.append(name)
 
     def name_from_the_body(self, held: dict[str, Any], body: BodyNames | None) -> None:
         """Name each node as the body does (`_node_names`), from ``held``, the
@@ -442,10 +472,18 @@ class WorkflowGraph(DrawnConstructs):
                     holders.setdefault(id(value), []).append(name)
             except Exception:
                 continue
+        made_in_order = [
+            (ident, self.actors[ident])
+            for _kind, ident in self._creation_order
+            if ident in self.actors
+        ]
+        copies = {} if body is None else body.copies(
+            (ident, made.made_at, [*made.held_as, *holders.get(id(made.instance), [])])
+            for ident, made in made_in_order
+        )
         chosen: dict[str, str] = {}
-        for _kind, ident in self._creation_order:
-            made = self.actors.get(ident)
-            if made is None:
+        for ident, made in made_in_order:
+            if ident in copies:
                 continue
             names = holders.get(id(made.instance), [])
             picked = (
@@ -456,6 +494,7 @@ class WorkflowGraph(DrawnConstructs):
         # A name the body writes wins: a node left with the name it was
         # made with, which another node now takes, is numbered on.
         taken = set(chosen.values())
+        chosen.update(number_copies(copies, taken))
         final: dict[str, str] = {}
         for _kind, ident in self._creation_order:
             if ident in chosen:
@@ -547,6 +586,7 @@ class WorkflowGraph(DrawnConstructs):
                     instance._wfpy_definition = None
         if name in self.actors:
             self.actors[name].made_at = self._body_position()
+            self._by_instance[id(instance)] = self.actors[name]
         self._creation_order.append(("actor", name))
         if meta is not None:
             try:
@@ -659,6 +699,7 @@ class WorkflowGraph(DrawnConstructs):
             body = where
             while body is not None and self.builder_code is not None:
                 if body.f_code is self.builder_code:
+                    self._note_names(body)
                     if body is not where:
                         called_at = {"file": body.f_code.co_filename, "line": body.f_lineno}
                     break
