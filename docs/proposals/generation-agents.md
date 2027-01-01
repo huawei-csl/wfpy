@@ -1912,12 +1912,11 @@ waiter all the same (first come, first served). A load or a generation of a
 model that the first waits for, sent without that model's token, waits
 behind it (`waiting`, for `room`, the holder with `holds` `turn`). Without
 that, two models that do not
-fit together, fired in parallel in a `loop()`, could each be released by the
+fit together, fired in parallel many times, could each be released by the
 other's load between its own load and its generation, again and again, or
 one could keep the room by firing again and again while the other waited for
 `wait_timeout_s`. The tests fire two such models in parallel three times
-each, in the workflow's scope and in a `loop()` body: every firing gives its
-file, in seconds.
+each: every firing gives its file, in seconds.
 
 **What a release keeps.** A model's figures (its weights on the device, its
 largest generation, its load's time) outlive its release: the estimate gives
@@ -1957,18 +1956,17 @@ release of Vega or of CogVideoX-2b on the GV100 (below); 10 MB on the Mac
 
 **What the run says.** Before a host's first load, the run tells it the
 models the run can ask for, with a new request, `estimate`: every `local`
-agent of the plan, in nested workflows and in `loop()` and `if_()` bodies
-included, grouped by host. A nested workflow's agents are resolved with the
-run's options, as they are when they fire; an agent whose model the run
-cannot resolve is said in one line ("not in the estimate of the run's local
-models: ..."), and its firing fails with the same error. A host with one
-model of the run is not asked, and nothing is said: nothing is released for
-room there. The host answers without loading or downloading anything. The
-firings of the run that reach the host while the estimate is asked wait for
-it, so that every load on the host comes after it; the wait is bounded as
-the estimate is. The room the estimate gives is less the weights of the
-models of other runs in the host. The run prints two lines, once per host
-(the figures here are placeholders; the measured lines are below):
+agent of the plan, those of nested workflows included, grouped by host. A
+nested workflow's agents are resolved with the run's options, as they are when
+they fire; an agent whose model the run cannot resolve is said in one line
+("not in the estimate of the run's local models: ..."), and its firing fails
+with the same error. A host with one model of the run is not asked, and nothing
+is said: nothing is released for room there. The host answers without loading
+or downloading anything. The firings of the run that reach the host while the
+estimate is asked wait for it, so that every load on the host comes after it;
+the wait is bounded as the estimate is. The room the estimate gives is less the
+weights of the models of other runs in the host. The run prints two lines, once
+per host (the figures here are placeholders; the measured lines are below):
 
 ```
 [wfpy][agent] model host 'gpu' (cuda), the run's local models: vega (<W> MB
@@ -1988,7 +1986,7 @@ is not known, and why. A model not in the cache is said as such (its weights
 are not known before its download), one with an offload as counting no
 weights on the device, and a model whose files the host cannot read with the
 reason. The host is still started at the first firing that needs it, the
-estimate is sent then, and a model on a branch not taken is never loaded.
+estimate is sent then, and a model whose agent never fires is never loaded.
 The estimate counts no generation of a model that has not run: "no
 generation seen yet". A model that has run in the same host is given with its
 generation and its load's time.
@@ -2125,7 +2123,7 @@ model of longer loads costs more each firing.
 
 - **A host starts at the first firing that needs it, never at plan build.**
   `wfpy plan`, the sidecar, and a run that fails before the agent fires load
-  nothing. A model on an `if_` branch that is not taken is never loaded. A
+  nothing. A model whose agent never fires is never loaded. A
   resume that replays every firing of a model from the journal never starts its
   host. The first firing pays for the start and the load: the host's start, the
   start of the model's process with its libraries (4.6 to 4.8 s on the
@@ -4759,8 +4757,7 @@ token's value.
   options or in the decorator, a value computed at import, camelCase
   keywords beside snake_case ones, a transport and an `ext=` given by a
   name, an agent class imported from another file, the agent in a nested
-  workflow, a `loop()` and an `if_()`, two agents sharing a model, and a
-  cut decorator.
+  workflow, two agents sharing a model, and a cut decorator.
 
 ### The IDE
 
@@ -4933,7 +4930,7 @@ CI unless the row says otherwise.
 | 2 | The diffusers image engine (text to image, image to image, inpainting), with its dtype, offloads, VAE tiling, threads and memory budget; the download rule, a download in a process of the host's and its bound; `wfpy models list|pull`; `--allow-model-download`; the `local` extra and its README rows; the safety checks; `engines/diffusers/tests/manual/check_real_model.py` | every error message, through the fake engine's `fail` key; `engine-missing` from a host on an interpreter without diffusers; the download permission passed through each of its three routes; the engine's own logic against stub pipelines (`engines/diffusers/tests/model_host_stubs`: a small `diffusers`, `torch` and hub on the host's path, which the script's `--drift` holds to the real libraries); a Ctrl-C, a limit, a killed host and a killed wfpy during a download, and a plain run's Ctrl-C, whose host ends the download before it exits; a pipeline that raised released, and the memory given back; a refusal before the first step that keeps the model, and a generation whose model another's error released, loaded again; each model's memory figures; a reference's orientation, depth and the modes refused; a size that is not a multiple of the pipeline's factor, and a strength that leaves no step; a download its host stopped when the host died; which file may allow a download; what `list --check` says and its status; `test_dependency_docs.py` | the export |
 | 3 | The export and rewrite of `options`, rewrite's normalization at any depth, the check of every edit of an `@agent` class, the `agent` annotation of the static documents, and the sidecar's `agentTransports` | the round trip with nested booleans and `null`; the three documents on the forms the examples never use, and the classes they say `unread`; each edit of a table of class forms against a real import of the edited file; the sidecar feature's content, each field and bound held by a run on the fake engine; `test_static_plan.py` | the `agentTransports` entry of `http-media`, and video's `status` |
 | 3b | LoRA adapters on a generation agent (see LoRAs): `options["loras"]`, the `[loras.*]` tables, the engine's load, set and turn-off, `lora-mismatch`, a LoRA's download and `wfpy models pull --lora`, `lcm` on a discrete scheduler, `peft` in the `local` extra | the stand-ins' LoRA loader (`diffusers.loaders`, held by the drift check), with a UNet that `from_pipe` shares: one load for two agents and for two forms; the adapters of each call; a cancel and a refusal leaving the next call without them; a LoRA of other sides (with the sizes), one of no key, one of no layer of the model, and one the model takes in part (refused with the counts, the adapter deleted, the next call plain); one file under two names refused, and shared by two agents; a first LoRA loaded and a second refused; the load's own time and the order of the lines; the adapter in the model's weights; a release forgetting the adapters; a host without `peft`; the budget; a folder of several files; the download refused and allowed, ended by a cancel, a killed host, a stopped host and a close, `pull` and `list --check`; the table's keys and the download rule; the option's schema and the decorator's refusals; an edit with a bad `loras`; `lcm` refused on a scheduler that lists no Euler | nothing |
-| 4 | `http-media` for images: the five dialects, generations and edits, the `[models.*]` tables of `engine = "http"` and the provider's default, the key, `b64_json` and `url` replies with the format check, retries and the codes not retried, a cancel that closes the connection, the usage; its `agentTransports` entry and the merge's refusals; `wfpy models list --check` and `pull` of a server's table | `tests/test_http_media.py`: a loopback `http.server` stand-in per dialect, read as its server's documentation and source were, and every failure path counted by the requests the stand-in received (each code tried again and each not, a read timeout, a connect error, `Retry-After`, a wrong format, a URL on the same and on another origin, a redirect, a reply too large); the key in no file of a run and no line; a Ctrl-C on a worker and in a `loop()`; a resume and a replay that ask for no journalled picture. Needs `httpx`: skipped without it, runs in CI's `test-agent` job (3.10) | video |
+| 4 | `http-media` for images: the five dialects, generations and edits, the `[models.*]` tables of `engine = "http"` and the provider's default, the key, `b64_json` and `url` replies with the format check, retries and the codes not retried, a cancel that closes the connection, the usage; its `agentTransports` entry and the merge's refusals; `wfpy models list --check` and `pull` of a server's table | `tests/test_http_media.py`: a loopback `http.server` stand-in per dialect, read as its server's documentation and source were, and every failure path counted by the requests the stand-in received (each code tried again and each not, a read timeout, a connect error, `Retry-After`, a wrong format, a URL on the same and on another origin, a redirect, a reply too large); the key in no file of a run and no line; a Ctrl-C on a worker; a resume and a replay that ask for no journalled picture. Needs `httpx`: skipped without it, runs in CI's `test-agent` job (3.10) | video |
 | 5 | Local video: the video branch of the diffusers engine (the class `model_index.json` names, one call for each output port, the VAE tiled unless the agent's `vae_tiling` is false, the frame count said), MP4 and GIF writing, the `video` extra, `sentencepiece` and `protobuf` in the `local` extra with the check of a SentencePiece tokenizer before a load (the offloads and the VAE's tiling act from pull request 2); the size check's factor (`_size_factor`) read from a video pipeline, which names it `vae_scale_factor_spatial` and its processor `video_processor`, and whose transformer can give `patch_size` as a tuple (Wan's is (1, 2, 2)): read against diffusers 0.43.0, the factor that pull request 2 computes would come out 1 for Wan and 2 for HunyuanVideo (whose `patch_size` is the int 2), where both need 16 (the spatial factor of 8 times the spatial patch of 2) | the signature mapping, against stub pipelines; `unsupported-pipeline`; the early `engine-missing` for imageio-ffmpeg | remote video |
 | 6 (droppable) | Remote video jobs, the `/v1/videos` dialect: submit, poll, cancel, `media_job` in the actor state | a loopback stub with queued, in progress, completed and failed; a timeout sends `DELETE`; a resume polls the same job; an expired job is submitted again with the warning. Needs `httpx` | nothing |
 | 7 | The example, the skill section and its tests, the README section, the CHANGELOG, the version 1.5.0 | `test_examples.py` with the `png` mode; `test_shipped_skill_claims.py`; `test_version.py` | nothing |

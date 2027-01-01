@@ -674,7 +674,8 @@ def flow(limit: int = 5, fast: bool = True):
    "label": "if fast and limit > 3", "titled": true, "edgesThrough": true,
    "source": {"file": "/abs/path/to/flow.py", "line": 26, "endLine": 33},
    "titleStyle": "code", "titleLead": "if",
-   "editTitle": "fast and limit > 3", "column": true,
+   "editTitle": "fast and limit > 3", "editTitlePrompt": "Condition",
+   "column": true,
    "children": ["block:1.then", "block:1.else"], "nodes": []},
   {"id": "block:1.then", "kind": "group", "parent": "block:1", "label": "then",
    "titled": true, "edgesThrough": true,
@@ -694,7 +695,7 @@ def flow(limit: int = 5, fast: bool = True):
 | `parent` | the frame it is in, or `scope:root` for the body itself |
 | `label` | the title: the header as the file writes it, or `then` and `else` |
 | `titled` | on every frame: draw the title as written, not in capitals |
-| `titleStyle`, `titleLead`, `editTitle` | on a title that is Python: draw it as code; the word it begins with; the rest, which a person may change |
+| `titleStyle`, `titleLead`, `editTitle`, `editTitlePrompt` | on a title that is Python: draw it as code; the word it begins with; the rest, which a person may change; what to ask the person who changes it |
 | `titleKeywords` | on a `for`: the other words of the title that are Python's own, `["in"]`, drawn as the first one is |
 | `edgesThrough` | on every frame: a connection crosses its border with no mark, since a frame has no port |
 | `column` | on an `if`: its arms are drawn one under another, in the order the file has them |
