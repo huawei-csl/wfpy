@@ -973,20 +973,29 @@ def _which_port(texts: list[str]) -> str:
     return f"{_joined([f'`{text}`' for text in shown])} {says} which port only when the file runs."
 
 
-def end_message(texts: list[str], line: int | str | None) -> str:
+def end_message(texts: list[str], line: int | str | None, others: bool = False) -> str:
     """The warning of a node a connection not drawn is one of, `texts` the
-    ends of it that only a run can say."""
+    ends of it that only a run can say; `others` where it is drawn to the ports
+    they are known to be in some runs."""
     at = f" at line {line}" if line else ""
+    if others:
+        return f"This node may lack a connection{at}: {_which_port(texts)}"
     return f"The connection of this node{at} is not drawn: {_which_port(texts)}"
 
 
 def end_entry(
-    file_path: str, texts: list[str], line: int | None, said: str | None = None
+    file_path: str,
+    texts: list[str],
+    line: int | None,
+    said: str | None = None,
+    others: bool = False,
 ) -> dict[str, Any]:
     """The same warning of the graph (in its `errors`, as a warning), its
     line in words where they are `said_line`'s."""
     at = f" at line {said or line}" if line else ""
     message = f"The connection{at} is not drawn: {_which_port(texts)}"
+    if others:
+        message = f"This drawing may lack a connection{at}: {_which_port(texts)}"
     return warning_entry(file_path, END_NOT_READ, message, line)
 
 

@@ -4,7 +4,7 @@
 `subgraphs` (`_block_frames`). The two bodies of the agreed sketch are held
 field for field; each row of `BODIES` is a body and its frames, a line for each:
 the id, the title, the nodes made in it, and after a dash what is said beside
-the title.
+the title; and then the frames of a drawing of the source, which no run made.
 """
 
 from __future__ import annotations
@@ -20,9 +20,12 @@ from wfpy._block_frames import Sources, frames_of
 from wfpy._checkpoint_runtime import _graph_shape
 from wfpy._graph_export import export_graph_json
 from wfpy._hierarchy_export import export_hierarchy
+from wfpy._static_plan import static_graph_document
 from wfpy.cli import _find_workflows, _load_module, _workflow_to_draw
 from wfpy.graph import ConnectionRefused
+from wfpy.partial import build_partial_graph
 from wfpy.runner import _build_workflow_graph, build_plan
+from wfpy.sidecar import _handle_request
 
 EXAMPLES = Path(__file__).resolve().parents[1] / "examples"
 
@@ -236,6 +239,12 @@ BODIES = {
         block:1.elif1 elif limit > 3: B
         block:1.else else - not built
         """,
+        """
+        block:1 if limit > 10
+        block:1.then then: A
+        block:1.elif1 elif limit > 3: B
+        block:1.else else: C
+        """,
     ),
     "an if in a for, each arm built by a turn": (
         "n=2",
@@ -248,6 +257,12 @@ BODIES = {
         """,
         """
         block:1 for i in range(n) - n = 2
+        block:2 if i
+        block:2.then then: A
+        block:2.else else: B
+        """,
+        """
+        block:1 for i in range(n) - drawn once: the file does not run
         block:2 if i
         block:2.then then: A
         block:2.else else: B
@@ -268,6 +283,12 @@ BODIES = {
         block:2.then then - not built
         block:2.else else - not built
         """,
+        """
+        block:1 for i in range(n) - drawn once: the file does not run
+        block:2 if i
+        block:2.then then: A
+        block:2.else else: B
+        """,
     ),
     "connections only, in an arm and in a helper it calls": (
         "fast=True",
@@ -283,6 +304,11 @@ BODIES = {
         block:1.then then
         block:1.else else - not built: the condition is true
         """,
+        """
+        block:1 if fast
+        block:1.then then
+        block:1.else else
+        """,
     ),
     "a for left by a break, whose else no condition chose": (
         "n=2",
@@ -297,12 +323,20 @@ BODIES = {
         block:1 for i in range(n): A - n = 2
         block:1.else else
         """,
+        """
+        block:1 for i in range(n): A - drawn once: the file does not run
+        block:1.else else: B
+        """,
     ),
     "a pass": (
         "fast=True",
         """
         if fast:
             pass
+        """,
+        """
+        block:1 if fast
+        block:1.then then
         """,
         """
         block:1 if fast
@@ -323,6 +357,12 @@ BODIES = {
         block:1.then then: A
         block:1.else else
         """,
+        # The same helper, which gives one node or another: none is drawn.
+        """
+        block:1 if fast
+        block:1.then then
+        block:1.else else
+        """,
     ),
     "a block that writes nothing of the graph, around the numbers of two that do": (
         "fast=True",
@@ -339,6 +379,12 @@ BODIES = {
         block:1.then then: A
         block:3 if not fast
         block:3.then then - not built
+        """,
+        """
+        block:1 if fast
+        block:1.then then: A
+        block:3 if not fast
+        block:3.then then: B
         """,
     ),
     "the values a header names, and those not known": (
@@ -357,18 +403,113 @@ BODIES = {
         block:2 for i in range(k): B B B B
         block:3 for i in (long, other): C C
         """,
+        """
+        block:1 for i, kind in zip(range(n), kinds): A - drawn once: the file does not run
+        block:2 for i in range(k): B - drawn once: the file does not run
+        block:3 for i in (long, other): C - drawn once: the file does not run
+        """,
     ),
 }
 
 
+def _text(name: str) -> str:
+    given, body, _frames_of_a_run, _frames_read = BODIES[name]
+    lines = "".join(line[4:] + "\n" for line in body.strip("\n").split("\n")[:-1])
+    return f"{HEAD}{IO}def flow({given}):\n{lines}"
+
+
+def _lines(frames: str) -> list[str]:
+    return [line.strip() for line in frames.strip().split("\n")]
+
+
 @pytest.mark.parametrize("name", BODIES)
 def test_a_body_has_these_frames(tmp_path: Path, name: str) -> None:
-    given, body, frames = BODIES[name]
-    lines = "".join(line[4:] + "\n" for line in body.strip("\n").split("\n")[:-1])
+    assert _frames(_graph(tmp_path, _text(name))) == _lines(BODIES[name][2])
 
-    graph = _graph(tmp_path, f"{HEAD}{IO}def flow({given}):\n{lines}")
 
-    assert _frames(graph) == [line.strip() for line in frames.strip().split("\n")]
+# ── A file that does not run ──────────────────────────────────────────
+
+
+def _read(folder: Path, text: str) -> dict[str, Any]:
+    """The graph of a file that does not import, and never was."""
+    file = folder / "flow.py"
+    file.write_text(text + "\n\nimport no_module_of_this_name\n", encoding="utf-8")
+    drawn = static_graph_document(str(file), "flow", ModuleNotFoundError("no module"))
+    assert drawn is not None
+    graph: dict[str, Any] = drawn["graph"]
+    return graph
+
+
+def _said_apart(frame: dict[str, Any], *fields: str) -> dict[str, Any]:
+    return {key: value for key, value in frame.items() if key not in fields}
+
+
+@pytest.mark.parametrize("name", BODIES)
+def test_a_body_that_does_not_run_has_the_same_frames(tmp_path: Path, name: str) -> None:
+    ran, read = _graph(tmp_path, _text(name)), _read(tmp_path, _text(name))
+
+    assert _frames(read) == _lines(BODIES[name][3])
+    for of_a_run, of_the_source in zip(ran["subgraphs"][1:], read["subgraphs"][1:], strict=True):
+        depends = ("nodes", "note", "inactive")
+        assert _said_apart(of_a_run, *depends) == _said_apart(of_the_source, *depends)
+
+
+@pytest.mark.parametrize("name", BODIES)
+def test_a_body_that_stops_at_an_error_says_what_it_built(tmp_path: Path, name: str) -> None:
+    """Each statement of it is run: as in a run, but that nothing is said of
+    what was not built."""
+    ran = _graph(tmp_path, _text(name))
+    file = tmp_path / "flow.py"
+    file.write_text(_text(name) + "    no_name_of_this_file()\n", encoding="utf-8")
+
+    stopped = build_partial_graph(str(file), "flow", NameError("no_name_of_this_file"))["graph"]
+
+    assert _frames(stopped) == [line.partition(" - not built")[0] for line in _frames(ran)]
+    for of_a_run, replayed in zip(ran["subgraphs"][1:], stopped["subgraphs"][1:], strict=True):
+        assert replayed == _said_apart(
+            of_a_run, *(("note", "inactive") if "inactive" in of_a_run else ())
+        )
+
+
+@pytest.mark.parametrize("sketch", [SKETCH_IF, SKETCH_FOR], ids=["if", "for"])
+def test_a_node_of_a_block_is_the_one_a_run_has(tmp_path: Path, sketch: str) -> None:
+    ran, read = _graph(tmp_path, sketch), _read(tmp_path, sketch)
+
+    def told(node: dict[str, Any]) -> dict[str, Any]:
+        return _said_apart(node, "meta", "ports") | {
+            "ports": {port["id"]: (port["direction"], port["type"]) for port in node["ports"]},
+            "source": node.get("meta", {}).get("source"),
+        }
+
+    there = {node["id"]: told(node) for node in read["nodes"]}
+    first = [node for node in ran["nodes"] if not node["id"].endswith(("stage_1", "stage_2"))]
+    assert len(first) == 3
+    assert [there[node["id"]] for node in first] == [told(node) for node in first]
+    edges = {edge["id"]: edge for edge in read["edges"]}
+    between = [edge for edge in ran["edges"] if "stage_" not in edge["id"]]
+    assert between
+    assert [edges[edge["id"]] for edge in between] == between
+
+
+def test_the_sidecar_says_the_same_frames(tmp_path: Path) -> None:
+    file = tmp_path / "flow.py"
+    file.write_text(SKETCH_IF, encoding="utf-8")
+    asked = {"file": str(file), "op": "wfpy.exportWorkflowGraph", "args": {"workflow": "flow"}}
+
+    drawn = (_handle_request(asked).diagnostic or {})["graph"]
+
+    root, *frames = drawn["scopes"]
+    assert (root["id"], root["children"]) == ("scope:root", ["block:1"])
+    assert root["edges"] == [edge["id"] for edge in drawn["edges"]]
+    assert [(frame["id"], frame["nodes"]) for frame in frames] == [
+        ("block:1", []),
+        ("block:1.then", ["shorten"]),
+        ("block:1.else", ["praise"]),
+    ]
+    document = _read(tmp_path, SKETCH_IF)["subgraphs"][1:]
+    assert [_said_apart(frame, "nodes") for frame in frames] == [
+        _said_apart(frame, "nodes") for frame in document
+    ]
 
 
 def test_each_workflow_of_a_hierarchy_has_the_frames_of_its_own_body(tmp_path: Path) -> None:

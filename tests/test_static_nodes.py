@@ -453,8 +453,9 @@ def outside() -> None:
 
 @workflow(inputs={{"data": str}}, outputs={{"res": str}})
 def inside() -> None:
-    for _ in range(1):
+    while True:
         x = {call}
+        break
 """,
         encoding="utf-8",
     )

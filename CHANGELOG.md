@@ -1207,8 +1207,22 @@ and Claude Code a turn as well.
   with what it was given beside the title (`n = 3`). An arm that was not built
   says so, and why where wfpy knows it: `not built: the condition is true`. The
   names and the ids of the nodes do not change, and a run that stopped is
-  resumed as before. The fields are in docs/sidecar.md. A file that does not
-  import has no frames yet.
+  resumed as before. The fields are in docs/sidecar.md.
+- **A file that does not run is drawn with its `if`s and `for`s.** The sidecar's
+  drawing, and the plan of a file that does not import (`--best-effort`), showed
+  nothing of what an `if` or a `for` makes, and said so in a warning. They now read
+  both: every arm of an `if` with its nodes and connections, and the body of a `for`
+  once, in the same frames as a run's. A name that two arms bind (`model`) is a node
+  in each, and a `connect()` below the `if` is drawn to both. A `while`, a `try` and
+  a `match` are not read, as before, and the drawing says so.
+- **`wfpy plan FILE --format graph --unbuilt`** also gives the nodes and the
+  connections of each part that was not built, as the file writes them, so that an
+  editor can show the other side of an `if` and the body of a `for` that made no
+  turn. Each says `inactive`. Without the option the document is as it was.
+- A node that a helper function makes says the line of the workflow's body that calls
+  the helper as its `location` in these two drawings too, as in a run's. The line in
+  the helper is in a field beside it, `madeAt`, in the sidecar's drawing, and in
+  `meta.source` in the plan.
 
 ### Changed
 - **The nodes that a loop makes are numbered in the order they are made.** A

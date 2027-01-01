@@ -75,6 +75,30 @@ def rebound_in_an_if() -> None:
     connect(p.Out, "res")
 
 
+@workflow(inputs={"data": str}, outputs={"res": str})
+def rebound_in_a_while() -> None:
+    p = Up()
+    while True:
+        p = Up()
+        break
+    connect("data", p.In)
+    connect(p.Out, "res")
+
+
+@workflow(inputs={"data": str}, outputs={"res": str, "res2": str})
+def deleted_in_a_while() -> None:
+    p = Up()
+    connect("data", p.In)
+    connect(p.Out, "res")
+    q = Up()
+    connect("data", q.In)
+    connect(q.Out, "res2")
+    r = q
+    while True:
+        del q
+        break
+
+
 @workflow(inputs={"data": str}, outputs={"res": str, "res2": str})
 def deleted_in_an_if() -> None:
     p = Up()
@@ -527,6 +551,7 @@ NAMES = {
     "a_walrus": ["q"],
     "a_loop_variable": ["x"],
     "a_loop_over_two": ["a", "h"],
+    "rebound_in_a_loop": ["up", "p"],
     "annotated": ["p"],
     "chained": ["a"],
     "from_a_helper": ["e"],
@@ -545,18 +570,38 @@ EDGES = {
     "a_walrus": ["data>q.In", "q.Out>res"],
     "a_loop_variable": ["data>x.In", "x.Out>res"],
     "a_loop_over_two": ["data>a.In", "data>h.In", "a.Out>r1", "h.Out>r2"],
+    "rebound_in_a_loop": ["data>p.In", "p.Out>res"],
     "swapped": ["data>p.In", "p.Out>q.In", "q.Out>res"],
     "chained": ["data>a.In", "a.Out>res"],
 }
-# A name bound inside an `if` or a loop's body: the static readings withhold
-# the name of the node it may stand for; the run knows it.
-WITHHELD = {"rebound_in_an_if": ["up", "p"], "rebound_in_a_loop": ["up", "p"]}
-# A `del` inside an `if`: whether `q` still holds its node at the return is
+# A name bound inside a `while`: the static readings withhold the name of the
+# node it may stand for; the run knows it.
+WITHHELD = {"rebound_in_a_while": ["up", "p"]}
+# A `del` inside a `while`: whether `q` still holds its node at the return is
 # the flow's to say; the static readings withhold that node's name (it is
 # called by the name it was made with) and keep `p`'s, which nothing in a
 # flow touches. A name only read inside a flow (`for node in (a, b):
 # connect(..., node.In)`) is no such case.
-DELETED = {"deleted_in_an_if": (["p", "r"], ["p", "up_1"], ["up_1"])}
+DELETED = {"deleted_in_a_while": (["p", "r"], ["p", "up_1"], ["up_1"])}
+# The same in an `if`, which the static readings read: the run's names, those
+# drawn, the node whose name is withheld, since a run that does not take the
+# `if` calls it otherwise, the name that one gives it, and the edges drawn.
+BY_THE_WAY = {
+    "rebound_in_an_if": (
+        ["up", "p"],
+        ["up", "p"],
+        "up",
+        "p",
+        ["data>p.In", "data>up.In", "p.Out>res", "up.Out>res"],
+    ),
+    "deleted_in_an_if": (
+        ["p", "r"],
+        ["p", "up_1"],
+        "up_1",
+        "q",
+        ["data>p.In", "data>up_1.In", "p.Out>res", "up_1.Out>res2"],
+    ),
+}
 
 
 @pytest.fixture(scope="module")
@@ -689,7 +734,23 @@ def test_a_name_deleted_inside_a_flow_is_withheld(
     assert "`q` is deleted at line" in said["message"]
 
 
-@pytest.mark.parametrize("name", [*NAMES, *WITHHELD, *DELETED])
+@pytest.mark.parametrize("name", list(BY_THE_WAY))
+def test_a_name_that_depends_on_an_if_is_withheld(
+    flow: tuple[Path, dict[str, Any]], name: str
+) -> None:
+    ran, drawn, withheld, other, edges = BY_THE_WAY[name]
+    assert _runtime(flow, name)[0] == _best_effort(flow, name) == ran
+    for names, joined, unsure in (_static(flow, name), _sidecar(flow, name)):
+        assert (names, sorted(joined), unsure) == (drawn, edges, [withheld])
+    reply = _handle_request(
+        {"file": str(flow[0]), "op": "wfpy.exportWorkflowGraph", "args": {"workflow": name}}
+    )
+    [node] = [n for n in reply.diagnostic["graph"]["nodes"] if n["id"] == withheld]
+    [said] = [d for d in node["metadata"]["diagnostics"] if d["code"] == "name_withheld"]
+    assert said["message"].startswith(f"A run may call this node `{other}`")
+
+
+@pytest.mark.parametrize("name", [*NAMES, *WITHHELD, *DELETED, *BY_THE_WAY])
 def test_no_reading_gives_two_nodes_one_name(flow: tuple[Path, dict[str, Any]], name: str) -> None:
     for names in (
         _runtime(flow, name)[0],

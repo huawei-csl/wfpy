@@ -176,6 +176,17 @@ DRAWN: dict[str, Form] = {
     **IN_THE_BODY,
     **ELSEWHERE,
     "one-of-a-tuple": ("", "k, m = 1, connect(a.Out, b.In)"),
+    "for": (LINK, "for x in (b, c):\n        link(a.Out, x.In)"),
+    "for-with-a-body-alias": (
+        "",
+        "link = connect\n    for x in (b, c):\n        link(a.Out, x.In)",
+    ),
+    "for-with-a-body-import": (
+        "",
+        "import wfpy as w\n    for x in (b, c):\n        w.connect(a.Out, x.In)",
+    ),
+    "if": (LINK, "if not many:\n        link(a.Out, b.In)"),
+    "an-if-s-test": ("", "if wfpy.connect(a.Out, b.In) is None:\n        pass"),
     "put-there-by-a-function": (
         "link = None\ndef setup():\n    global link\n    link = connect\nsetup()\n",
         "link(a.Out, b.In)",
@@ -251,19 +262,7 @@ SAID: dict[str, tuple[str, str, str]] = {
     "if-else": ("", "connect(a.Out, b.In) if not many else None", BLOCK),
     "or": ("", "many or connect(a.Out, b.In)", BLOCK),
     "lambda": ("", "k = lambda: connect(a.Out, b.In)\n    k()", BLOCK),
-    "for": (LINK, "for x in (b, c):\n        link(a.Out, x.In)", BLOCK),
-    "for-with-a-body-alias": (
-        "",
-        "link = connect\n    for x in (b, c):\n        link(a.Out, x.In)",
-        BLOCK,
-    ),
-    "for-with-a-body-import": (
-        "",
-        "import wfpy as w\n    for x in (b, c):\n        w.connect(a.Out, x.In)",
-        BLOCK,
-    ),
-    "if": (LINK, "if not many:\n        link(a.Out, b.In)", BLOCK),
-    "an-if-s-test": ("", "if wfpy.connect(a.Out, b.In) is None:\n        pass", BLOCK),
+    "while": (LINK, "while not many:\n        link(a.Out, b.In)\n        break", BLOCK),
     "partial": ("", "k = functools.partial(connect, a.Out)\n    k(b.In)", BLOCK),
     "map": ("", "list(map(connect, (a.Out,), (b.In,)))", BLOCK),
     "getattr": ("", "getattr(wfpy, 'connect')(a.Out, b.In)", BLOCK),
@@ -853,12 +852,13 @@ def test_a_port_of_the_workflow_is_edited_in_a_connection_by_another_name(
 
 
 def test_a_name_an_if_binds_is_drawn_the_same_through_a_helper(tmp_path: Path) -> None:
-    """Which node the name holds is not known: the port is the name's, never
-    another node's."""
+    """Which of the two nodes the name holds is not known: it is drawn from each."""
     above, lines = "def give(x):\n    connect(x.Out, 'Y')\n", "if many:\n        a = b\n    "
-    [plain] = _sidecar(_file(tmp_path, above, f"{lines}connect(a.Out, 'Y')"))["edges"]
-    [through] = _sidecar(_file(tmp_path, above, f"{lines}give(a)"))["edges"]
-    assert through["from"] == plain["from"]
+    plain = _sidecar(_file(tmp_path, above, f"{lines}connect(a.Out, 'Y')"))["edges"]
+    through = _sidecar(_file(tmp_path, above, f"{lines}give(a)"))["edges"]
+    # A run calls the first `a`, or `up` where the name was given to the other.
+    assert {edge["from"]["nodeId"] for edge in plain} == {"up", "b"}
+    assert [edge["from"] for edge in through] == [edge["from"] for edge in plain]
 
 
 def test_a_deleted_node_leaves_the_rest_of_its_line(tmp_path: Path) -> None:

@@ -16,6 +16,7 @@ from typing import Any
 import libcst as cst
 import pytest
 
+from wfpy._block_frames import Sources
 from wfpy._graph_export import export_graph_json
 from wfpy._project_index import ProjectIndex, declared_ports
 from wfpy.cli import _find_workflows, _load_module
@@ -701,9 +702,10 @@ def test_the_static_graph_of_an_example_is_the_graph_the_runtime_builds(
 ) -> None:
     """Nodes, the ports of each with direction and type, the workflow's own
     inputs and outputs, and the edges: read from the source, they are what
-    building the workflow gives."""
+    building the workflow gives, with the parts of an `if` that are not built."""
     built = _find_workflows(_load_module(str(path)))[workflow]._wfpy_workflow
-    runtime = export_graph_json(_build_workflow_graph(built))["graph"]
+    graph = _build_workflow_graph(built)
+    runtime = export_graph_json(graph, sources=Sources(unbuilt=True))["graph"]
     from_runtime = _drawing(
         [
             {"what": _what(n["kind"]), "name": n["label"], "ports": n["ports"]}

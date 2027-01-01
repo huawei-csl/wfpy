@@ -11,7 +11,8 @@ it, with a run's lines or with those of a reading of the source.
 Whether an arm was built is read from those lines too: it was, if something was
 made at a line of it; it was not, if it surely makes something and nothing was.
 Of any other arm nothing is known, and nothing is said. No condition is
-evaluated a second time: it may give another answer.
+evaluated a second time: it may give another answer. A reading of the source
+says every arm, built or not, and the body of a `for` once.
 """
 
 from __future__ import annotations
@@ -31,6 +32,9 @@ from wfpy._unread_blocks import Reader
 #: The longest value a frame says beside its title.
 _LONGEST = 40
 
+#: What the frame of a `for` says in a drawing that no run made.
+DRAWN_ONCE = "drawn once: the file does not run"
+
 
 @dataclass(frozen=True)
 class Body:
@@ -42,10 +46,18 @@ class Body:
 
 
 class Sources:
-    """The files one export reads for its frames, each read and parsed once."""
+    """The files one export reads for its frames, each read and parsed once.
+    `unbuilt` is whether it says what the parts that were not built would have
+    made too (`_unbuilt_parts`, whose readings of the files are `engines`)."""
 
-    def __init__(self) -> None:
+    def __init__(self, unbuilt: bool = False) -> None:
+        self.unbuilt = unbuilt
+        self.engines: dict[str, Any] = {}
         self._readers: dict[str, Reader] = {}
+
+    def index(self, file: str) -> ProjectIndex:
+        """What was read of the project of `file`, of which a body was asked."""
+        return self._readers[file].index
 
     def body(self, file: str, line: int) -> Body | None:
         """The body of the function that begins at `line` of `file`; None where
@@ -72,10 +84,11 @@ def add_frames(
     connected_at: Collection[int],
     values: Mapping[str, Any] | None = None,
     ran: bool = True,
+    once: bool = False,
 ) -> None:
     """Put the frames of `body` in `drawn`, the `graph` of a document, and each
     node in the frame that holds it: its `scope`, never its `id`."""
-    frames = frames_of(body, made_at, connected_at, values, ran)
+    frames = frames_of(body, made_at, connected_at, values, ran, once)
     if not frames:
         return
     scope_of = {node: frame["id"] for frame in frames for node in frame["nodes"]}
@@ -93,6 +106,7 @@ def frames_of(
     connected_at: Collection[int],
     values: Mapping[str, Any] | None = None,
     ran: bool = True,
+    once: bool = False,
 ) -> list[dict[str, Any]]:
     """The frames of `body`, each before those in it.
 
@@ -100,7 +114,8 @@ def frames_of(
     id, and `connected_at` that of each connection: for what a helper makes, the
     line of the body's call. `values` is what the workflow's parameters were
     given. `ran` is whether the body ran to its end: of one that did not,
-    nothing is said of what was not built."""
+    nothing is said of what was not built. `once` is whether the body was read
+    and not run, so that the nodes of a `for` are those of one turn."""
     nodes: dict[str, list[str]] = {}
     for node, line in made_at.items():
         part = body.blocks.at(line)
@@ -114,7 +129,7 @@ def frames_of(
             # Its nodes are in the frame itself, which the part of its body is.
             said["accepts"] = True
             said["titleKeywords"] = ["in"]
-            note = _values_said(block, body, values or {})
+            note = DRAWN_ONCE if once else _values_said(block, body, values or {})
             if note:
                 said["note"] = note
         else:

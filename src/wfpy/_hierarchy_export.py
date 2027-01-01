@@ -36,9 +36,14 @@ def _definition_file(wf_def: WorkflowDef) -> str | None:
 
 
 def _count_nodes(exported: dict[str, Any]) -> int:
-    """The workflow's own nodes, not its ports."""
+    """The workflow's own nodes, not its ports nor those of a part of its body
+    that was not built."""
     nodes = (exported.get("graph") or {}).get("nodes") or []
-    return sum(1 for node in nodes if node.get("kind") not in ("wf-input", "wf-output"))
+    return sum(
+        1
+        for node in nodes
+        if node.get("kind") not in ("wf-input", "wf-output") and not node.get("inactive")
+    )
 
 
 def _nested_instances(graph: Any) -> list[tuple[str, Any]]:
@@ -125,8 +130,11 @@ def _export_instance(
     return entry
 
 
-def export_hierarchy(wf_def: WorkflowDef, source_path: str | None = None) -> dict[str, Any]:
+def export_hierarchy(
+    wf_def: WorkflowDef, source_path: str | None = None, unbuilt: bool = False
+) -> dict[str, Any]:
     """The root's graph export, plus ``hierarchy``: the root and every nested instance.
+    ``unbuilt`` is `_block_frames.Sources`'.
 
     ``hierarchy`` is a tree. Each entry has its ``path`` of instance names from
     the root (``[]`` for the root), ``workflowName``, ``sourcePath`` (the file
@@ -138,9 +146,9 @@ def export_hierarchy(wf_def: WorkflowDef, source_path: str | None = None) -> dic
     """
     from wfpy._block_frames import Sources
 
-    root = _export_instance(
-        wf_def, [], None, source_path or _definition_file(wf_def), (wf_def.name,), Sources()
-    )
+    source_path = source_path or _definition_file(wf_def)
+    sources = Sources(unbuilt)
+    root = _export_instance(wf_def, [], None, source_path, (wf_def.name,), sources)
     exported = root.pop("graph", None)
     if exported is None:
         raise RuntimeError(root.get("error") or f"workflow {wf_def.name!r} did not elaborate")

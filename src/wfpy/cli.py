@@ -2439,10 +2439,12 @@ def cmd_plan(args: argparse.Namespace) -> None:
 
 
 def _plan(args: argparse.Namespace) -> None:
+    from wfpy._block_frames import Sources
     from wfpy.runner import build_plan, export_plan_json, _build_workflow_graph
     from wfpy.graph import export_graph_json
     from wfpy.partial import build_partial_graph
 
+    unbuilt = bool(getattr(args, "unbuilt", False))
     try:
         module = _load_module(args.file)
     except Exception as exc:
@@ -2488,7 +2490,9 @@ def _plan(args: argparse.Namespace) -> None:
     if factory is not None:
         try:
             wf_def = _elaborate_factory_for_display(factory)._wfpy_workflow
-            plan_json = export_graph_json(_build_workflow_graph(wf_def))
+            plan_json = export_graph_json(
+                _build_workflow_graph(wf_def), sources=Sources(unbuilt)
+            )
         except Exception as exc:
             plan_json = build_partial_graph(args.file, args.workflow, exc)
         _write_plan_json(plan_json, args.output)
@@ -2508,10 +2512,10 @@ def _plan(args: argparse.Namespace) -> None:
             if getattr(args, "hierarchy", False):
                 from wfpy._hierarchy_export import export_hierarchy
 
-                plan_json = export_hierarchy(wf_def, str(Path(args.file).resolve()))
+                plan_json = export_hierarchy(wf_def, str(Path(args.file).resolve()), unbuilt)
             else:
                 graph = _build_workflow_graph(wf_def)
-                plan_json = export_graph_json(graph)
+                plan_json = export_graph_json(graph, sources=Sources(unbuilt))
         except Exception as exc:
             if not getattr(args, "best_effort", False):
                 raise
@@ -2886,6 +2890,12 @@ def main() -> None:
         action="store_true",
         help="With --format graph: also export every nested workflow instance, "
         "elaborated as its parent built it, under 'hierarchy'",
+    )
+    plan_parser.add_argument(
+        "--unbuilt",
+        action="store_true",
+        help="With --format graph: also give the nodes and connections of each part of an "
+        "`if` or a `for` that was not built, marked inactive, as the source writes them",
     )
     plan_parser.set_defaults(func=cmd_plan)
 

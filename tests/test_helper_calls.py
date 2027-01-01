@@ -140,6 +140,12 @@ FORMS: dict[str, tuple[str, str, list[str]]] = {
         [A_TO_B, C_TO_D],
     ),
     "two on one line": (WIRE, FOUR + "    wire(a, b), wire(c, d)\n", [A_TO_B, C_TO_D]),
+    "in an `if`": (WIRE, TWO + "    if a:\n        wire(a, b)\n", [A_TO_B]),
+    "in a `for`": (
+        WIRE,
+        FOUR + "    for x, y in ((a, b), (c, d)):\n        wire(x, y)\n",
+        [A_TO_B, C_TO_D],
+    ),
     "`connect` by another name, in a helper": (
         "from wfpy import connect as link\n" + WIRE.replace("connect", "link"),
         TWO + "    wire(a, b)\n",
@@ -499,7 +505,8 @@ NOT_READ: dict[str, tuple[str, str, list[str], str, list[str]]] = {
     "a function of a block": (
         WIRE.replace("y.In", "y.More"),
         TWO
-        + "    if a:\n        def wire(x, y):\n            connect(x.Out, y.In)\n    wire(a, b)\n",
+        + "    while a:\n        def wire(x, y):\n            connect(x.Out, y.In)\n        break\n"
+        + "    wire(a, b)\n",
         [],
         "wire",
         ["a", "b"],
@@ -513,9 +520,9 @@ NOT_READ: dict[str, tuple[str, str, list[str], str, list[str]]] = {
     ),
     "a call in a block": (
         WIRE,
-        TWO + "    if a:\n        wire(a, b)\n",
+        TWO + "    while a:\n        wire(a, b)\n        break\n",
         [],
-        "in the `if` at",
+        "in the `while` at",
         ["a", "b"],
     ),
     "one that calls itself": (

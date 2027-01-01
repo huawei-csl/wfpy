@@ -641,6 +641,8 @@ def _document(
     made_at: dict[tuple[str, str], int] = {}
 
     for position, node in enumerate(payload_nodes):
+        # With the part of an `if` in it where another part makes one of its
+        # name (`block:1.then:model`), so that the two are apart here too.
         name = str(node.get("id", ""))
         kind = node.get("kind")
         ports = node.get("ports") or []
@@ -756,6 +758,8 @@ def _document(
             continue
         runtime_kind, defined_at, directions = declared[position]
         owner = str(node.get("id"))
+        if node.get("label"):
+            drawn["label"] = node["label"]
         drawn["ports"] = [
             _port(owner, port, file_path, directions) for port in node.get("ports") or []
         ]
@@ -784,13 +788,35 @@ def _document(
             meta["variadicParameters"] = read["variadicParameters"]
         place = _place(node.get("location"), file_path)
         if place:
-            meta["source"] = place
+            # Where a helper makes the node, which is called at `location`.
+            meta["source"] = _place(node.get("madeAt"), file_path) or place
             _place_node(drawn, place)
         if defined_at:
             meta["referencedSource"] = defined_at
         _add_said(meta, node)
         drawn["meta"] = meta
+    _add_frames(document["graph"], payload, doc_ids, file_path)
     return document, doc_ids
+
+
+def _add_frames(
+    drawn: dict[str, Any], payload: dict[str, Any], doc_ids: list[str | None], file_path: str
+) -> None:
+    """The frames of the `if`s and `for`s of the body, as the sidecar's export
+    has them, with the ids that the nodes have in this document."""
+    if not payload.get("scopes"):
+        return
+    ids = {str(node.get("id")): doc for node, doc in zip(payload["nodes"], doc_ids)}
+    (root,), (read, *frames) = drawn["subgraphs"], payload["scopes"]
+    root["children"] = read["children"]
+    root["nodes"] = [ids[node] for node in read["nodes"]]
+    for frame in frames:
+        at = {**frame["source"], "file": str(Path(frame["source"]["file"]).resolve())}
+        nodes = [ids[node] for node in frame["nodes"]]
+        drawn["subgraphs"].append({**frame, "source": at, "nodes": nodes})
+    scope_of = {node: frame["id"] for frame in drawn["subgraphs"] for node in frame["nodes"]}
+    for node in drawn["nodes"]:
+        node["scope"] = scope_of[node["id"]]
 
 
 def _add_said(meta: dict[str, Any], node: dict[str, Any]) -> None:

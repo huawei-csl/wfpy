@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import ast
 import json
+import re
 import subprocess
 import sys
 from collections import OrderedDict
@@ -20,7 +21,7 @@ from typing import Any
 
 import pytest
 
-from wfpy import _graph_export
+from wfpy._block_frames import Sources
 from wfpy._graph_export import export_graph_json
 from wfpy._static_plan import static_graph_document
 from wfpy.cli import _find_workflows, _load_module
@@ -130,10 +131,10 @@ def _shape(document: dict[str, Any]) -> tuple[Any, Any, Any]:
         scope["id"]: (
             scope["kind"],
             scope["parent"],
-            scope["controlNodeId"],
+            scope.get("controlNodeId"),
             scope["children"],
             list(scope["nodes"]),
-            sorted(scope["edges"]),
+            sorted(scope.get("edges", [])),
         )
         for scope in graph["subgraphs"]
     }
@@ -858,13 +859,17 @@ def _defined_twice(path: Path) -> set[str]:
     return {name for name, count in seen.items() if count > 1}
 
 
+def _with_every_part(workflow: Any) -> tuple[dict[str, Any], list[str]]:
+    """The run's document with each part of the body that the run did not build,
+    as a static document has them, and the nodes of these parts."""
+    graph = _build_workflow_graph(workflow)
+    text = json.dumps(export_graph_json(graph, sources=Sources(unbuilt=True)))
+    document = json.loads(re.sub(r"unbuilt:block:[\w.]+:", "node:scope:root:", text))
+    return document, [node["id"] for node in document["graph"]["nodes"] if node.get("inactive")]
+
+
 @pytest.mark.parametrize("example", EXAMPLE_FILES, ids=lambda path: path.stem)
-def test_the_static_document_of_an_example_is_the_runtime_s(
-    example: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    # The static reading has no frame yet for an `if` or a `for` of a body, which
-    # the runtime's document has (`_block_frames`); all else is the same.
-    monkeypatch.setattr(_graph_export, "_add_blocks", lambda *_: None)
+def test_the_static_document_of_an_example_is_the_runtime_s(example: Path) -> None:
     conditional = set()
     for imported in EXAMPLE_FILES:
         if imported.parent == example.parent:
@@ -875,7 +880,7 @@ def test_the_static_document_of_an_example_is_the_runtime_s(
     if not names:
         pytest.skip("no workflow of its own to draw")
     for name in names:
-        runtime = export_graph_json(_build_workflow_graph(workflows[name]._wfpy_workflow))
+        runtime, not_built = _with_every_part(workflows[name]._wfpy_workflow)
 
         static = static_graph_document(str(example), name, RuntimeError("not imported"))
 
@@ -886,7 +891,8 @@ def test_the_static_document_of_an_example_is_the_runtime_s(
         assert edges == runtime_edges
         assert scopes == runtime_scopes
         # In the same order: the body's, inputs and outputs first.
-        assert list(nodes) == list(runtime_nodes)
+        built = [node for node in nodes if node not in not_built]
+        assert [*built, *not_built] == list(runtime_nodes)
         for node_id, node in nodes.items():
             if node[2] in conditional:
                 # The ports are the same on both sides of the condition.
@@ -1375,13 +1381,11 @@ WRITTEN_AT = {
 
 # A node that a helper makes, `h` of `flow`, in each export: the line of the
 # body that calls the helper, since the helper's own is the same for each call.
-# The last two are made of the sidecar's reading of the source, which still
-# says the helper's own line.
 HELPERS_NODE = {
     "a run": "h = passed(p.Out)",
     "a body that fails": "h = passed(p.Out)",
-    "a file that does not import": "made = Pass()",
-    "the sidecar": "made = Pass()",
+    "a file that does not import": "h = passed(p.Out)",
+    "the sidecar": "h = passed(p.Out)",
 }
 ENDS = {
     "a body that fails": "    not_a_name_of_this_file()\n",
@@ -1425,18 +1429,24 @@ def test_a_node_says_where_it_is_written_in_every_export(
         lines["h"] = _line(PLACES, HELPERS_NODE[export])
     assert {node["id"].rsplit(":", 1)[-1]: node["location"]["line"] for node in nodes} == lines
     for node in nodes:
-        if export != "the sidecar" and node["kind"] == "internal":
+        if export == "the sidecar":
+            # Beside the place of the body's call, for a helper's node alone.
+            helpers = node.get("madeAt", {}).get("line")
+            assert helpers == (_line(PLACES, "made = ") if node["id"] == "h" else None)
+        elif node["kind"] == "internal":
             made_at = _line(PLACES, "made = ") if node["label"] == "h" else lines[node["label"]]
             assert node["meta"]["source"] == {**node["location"], "line": made_at}
 
 
-@pytest.mark.parametrize("export", ["a run", "a body that fails"])
+@pytest.mark.parametrize("export", HELPERS_NODE)
 def test_a_node_made_in_a_block_says_the_line_of_its_statement(
     tmp_path: Path, export: str
 ) -> None:
     """A node in an arm of an `if`; one that a helper makes, called in the arm,
-    at the line of the call; and those of a `for`, which have one line."""
+    at the line of the call; and those of a `for`, which have one line: a
+    reading of the source draws one of them."""
     nodes = _nodes(tmp_path / "flow.py", BLOCKS, export, "blocks")
 
-    made_by = ["a = Pass()", "b = passed(a.Out)", "c = Pass()", "c = Pass()"]
+    ran = export in ("a run", "a body that fails")
+    made_by = ["a = Pass()", "b = passed(a.Out)", "c = Pass()", *(["c = Pass()"] if ran else [])]
     assert [node["location"]["line"] for node in nodes] == [_line(BLOCKS, at) for at in made_by]

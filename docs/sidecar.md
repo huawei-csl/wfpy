@@ -144,10 +144,14 @@ file that does not import. It is one a reader can draw:
   are no reason to say it.
   `deleteEdge` and `deleteNode` refuse to take out one of the connections that
   one comprehension makes (code `edge_not_alone`).
-- Only the statements of the builder's own body are read (with those of a
-  `with` block and of a helper function of the project it calls), never a
-  Python `if`, `for`, `while` or `try` block: a node made or a `connect()`
-  written inside one is not in the graph, though a run makes it.
+- The statements of the builder's own body are read, with those of its `if`s, of
+  its `for`s and of a `with` block, and those of a helper function of the project
+  it calls, never a `while`, a `try` or a `match` block: a node made or a
+  `connect()` written inside one is not in the graph, though a run makes it.
+- The `if`s and the `for`s of the body are in `scopes`, as `wfpy plan --format
+  graph` has them in `subgraphs` ("The frames of an `if` and a `for`" below), with
+  the ids that the nodes and the edges have here. A workflow that has none of them
+  has no `scopes`.
 
 ```json
 {
@@ -266,31 +270,67 @@ argument, a tuple), the node takes, of the names that hold it at the end, the
 one bound first in the body's text; with none, the name the runtime made it
 with (`up`, `up_1`, ... by class; a name the body writes wins, and such a node
 is numbered on). A global or a nonlocal is no name of the body's. A name bound
-or deleted inside an `if`, a loop's body, a `try` or a `match` is one this
-reading does not follow (a name only read there is not): a node whose name
-depends on one has its name withheld (it is called by the name it was made
-with, and its `metadata.nameWithheld` and a diagnostic of code `name_withheld`
-say which name and where), and an edge written through such a name ends on
-that name, on no node. A node made in the `connect()` itself
-(`connect(Src().Out, p.In)`) or in a `for`'s list (`for x in [Up()]:`, whose
-body is not read) is a node of the graph.
+or deleted inside a `while`, a `try` or a `match` is one this reading does not
+follow (a name only read there is not): a node whose name depends on one has
+its name withheld (it is called by the name it was made with, and its
+`metadata.nameWithheld` and a diagnostic of code `name_withheld` say which name
+and where), and an edge written through such a name ends on that name, on no
+node. So has a node that a run gives one name or another by the `if`s and the
+`for`s it goes through. A node made in the `connect()` itself
+(`connect(Src().Out, p.In)`) or in a `for`'s list (`for x in [Up()]:`) is a node
+of the graph.
 
-The body is read without running it, so some of its blocks are not read: the
-body of a `for` (its list and its target are), a `while`, an `if`, a `try`, a
-`match`, a `with` written on one line, and a `def` or a `class` written in the
-body. The block of any other `with` is read, as lines of the body, and so is a
-helper function a statement calls (its own blocks the same way; "Helper
-functions" below). Where a block that is not read writes anything of the graph
-(a `connect()`, or a call that may make a node, as below), the graph says so:
-one warning in its `errors` (`"severity": "warning"`, code `block_not_read`, at
-the block's line: "The connections written in the `for` at line 20 are not read
-without running the file: this drawing may lack them."), which does not make
-the graph `partial`, and the same code in `metadata.diagnostics` of each node
-the block uses by a name that holds it there. Nothing is drawn for such a
-block: no node, no edge. A block that writes nothing of the graph says nothing.
-The runtime's graph, which runs the body, has none of these. The document of a
-file that does not import (`wfpy plan --format graph --best-effort`) says the
-same, in its `errors` and in the nodes' `meta.diagnostics`.
+**The `if`s and `for`s of the body.** Nothing is run, so every arm of an `if` is
+drawn, its lines read as the body's own. The body of a `for` is drawn once, as its
+first turn has it: one node for each call in it, with the name that a run gives the
+first of them. Where the header writes a list or a tuple out (`for x in (a, b):`,
+with `enumerate` and `zip` too), the connections of each item are drawn. A
+connection from one turn to the next is not: here the two are one node.
+
+- A name that two parts bind is a node for each. Both have the name as their
+  `label`, and the part in their `id`:
+
+  ```python
+  if fast:
+      model = Small()       # id block:1.then:model, label model
+  else:
+      model = Large()       # id block:1.else:model, label model
+  connect("Text", model.In)   # two edges, one to each
+  ```
+
+  Their `nodeId` is `n:block:1.then:model`, a port of them
+  `n:block:1.then:model:p:In`, and the end of an edge says the `label` too. In the
+  plan of a file that does not import their ids are
+  `node:scope:root:block:1.then:model`. A node whose name no other part has is
+  `model`, as a run has it.
+- Below a block, a name may hold what one part gave it, or another, or what it held
+  above, and a connection that uses it is drawn to each. Names that go together are
+  kept together: of `a, b = A(), B()` in one part and `a, b = C(), D()` in another,
+  `connect(a.Out, b.In)` is two edges and not four. Where a part gives the name what
+  only a run can say, the graph says so beside them, a warning of code
+  `end_not_read`: "This drawing may lack a connection at line 20: ...".
+- A part that ends in `return`, `raise`, `break` or `continue` gives nothing to the
+  lines below it.
+- A line in a part is not one that every run comes to, so nothing of it is an
+  error: what a run would say there is a warning or is not said, and neither is a
+  second producer of a port among such connections.
+
+Other blocks are not read, since the file does not run: a `while`, a `try`, a
+`match`, a `with` written on one line, a `def` or a `class` written in the body,
+and an `if` or a `for` inside one of these, or in a helper function. The block of
+any other `with` is read, as lines of the body, and so is a helper function a
+statement calls ("Helper functions" below). Where a block that is not read writes
+anything of the graph (a `connect()`, or a call that may make a node, as below),
+the graph says so: one warning in its `errors` (`"severity": "warning"`, code
+`block_not_read`, at the block's line: "The connections written in the `while` at
+line 20 are not read without running the file: this drawing may lack them."),
+which does not make the graph `partial`, and the same code in
+`metadata.diagnostics` of each node the block uses by a name that holds it there.
+Nothing is drawn for such a block: no node, no edge. A block that writes nothing
+of the graph says nothing. The runtime's graph, which runs the body, has none of
+these. The document of a file that does not import (`wfpy plan --format graph
+--best-effort`) says the same, in its `errors` and in the nodes'
+`meta.diagnostics`.
 
 **Helper functions.** A function of the project that the body calls
 (`wire(a, b)`) is read once for each call. Its parameters stand for what that
@@ -452,10 +492,10 @@ are left out. What the file writes beside it is drawn.
 Each node says where it is written in its `location` (`file`, `line`), here and in
 `wfpy plan --format graph`: a node at the line that makes it, in a block of the body too
 (the nodes that a `for` makes have one line), and a workflow's input or output where it is
-declared. A node that a helper makes is, in the plan of a file that imports, at the line of
-the body that calls the helper; here, and in the plan of a file that does not import, at
-the line in the helper. In a plan, `meta.source` is the line that makes the node, in the
-helper too. A warning or an error of a node may be about another line, which is its own
+declared. A node that a helper makes is at the line of the body that calls the helper.
+The line that makes it, in the helper, is beside that: in `madeAt` here, which no other
+node has, and in a plan in `meta.source`, which is the line that makes the node for every
+node. A warning or an error of a node may be about another line, which is its own
 `location` in `diagnostics`: a `node_rule` is at a line of the node's class. In the plan of
 a workflow that a run refuses for a connection, the `location` of the node that has the
 error is the line of that `connect()`, with a `column`.
@@ -682,8 +722,43 @@ def flow(limit: int = 5, fast: bool = True):
   text, a list of them) and the body gives the name no other value.
 - With `--hierarchy`, each workflow has the frames of its own body, with the
   arguments that its parent's call gave.
-- The nodes of an arm that was not built are not in the graph. A file that does
-  not import, and a body that stopped at an error, have no frames yet.
+- A file that does not import has the same frames (`--best-effort`), and so has the
+  sidecar's own drawing, in `scopes`. Nothing was run, so every arm holds its nodes
+  and none is `inactive`, and the `note` of a `for` is `drawn once: the file does
+  not run`. Of a body that stopped at an error, the frames hold what it made until
+  then, and no arm is said to be not built.
+
+The nodes of an arm that was not built are not in the graph, unless they are asked
+for: `wfpy plan FILE --format graph --unbuilt` gives them too, as the source writes
+them. It goes with `--hierarchy`, where each workflow has those of its own body, and
+with `--best-effort`. The sidecar's feature `unbuiltSide` is `true` where the
+installed wfpy takes the option. Each part that is `inactive`,
+and a `for` that made no turn, then has its nodes in its `nodes`, and the connections
+written in it are among the edges:
+
+```json
+{"id": "unbuilt:block:1.else:praise", "label": "praise", "type": "Praise",
+ "scope": "block:1.else", "inactive": true, "...": "..."},
+
+{"id": "edge:port:wf:input:Text:out->port:unbuilt:block:1.else:praise:In",
+ "fromNode": "wf:input:Text", "toNode": "unbuilt:block:1.else:praise",
+ "scope": "scope:root", "inactive": true, "...": "..."}
+```
+
+- Each of these nodes and edges says `"inactive": true`, and all else of it is as
+  for a node and an edge that were made. Nothing else in the document changes.
+- The id of such a node is `unbuilt:`, its part and its name there, and the ids of
+  its ports follow (`port:<node id>:<port>`), so that none is the id of a node that
+  was made.
+- A connection from such a part to something outside it ends on the node that was
+  made, or on the workflow's own port. Of the nodes that a `for` above it made, that
+  is the last one, which the name holds there. A connection that the run made too is
+  not given a second time.
+- A connection written below the block is the run's own, and goes to the node that
+  was made.
+- What the source does not say without a run is left out: a node that a helper may
+  make or not, a block that is not read, a nested workflow's own graph in
+  `hierarchy`.
 
 #### A file that does not parse
 

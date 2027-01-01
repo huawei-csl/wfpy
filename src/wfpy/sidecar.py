@@ -236,6 +236,9 @@ FEATURES: dict[str, Any] = {
     # `listTypeTemplates {kind}` lists the templates a class can be made from,
     # and createTaskType takes `template: <id>` (`wfpy.type_templates`).
     "typeTemplates": True,
+    # `wfpy plan --format graph --unbuilt` gives the nodes and the connections
+    # of each part of an `if` or a `for` that the run did not build.
+    "unbuiltSide": True,
 }
 
 

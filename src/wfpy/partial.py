@@ -9,7 +9,7 @@ from types import ModuleType
 from typing import Any
 
 from wfpy._connect_calls import ConnectNames
-from wfpy._graph_export import port_id
+from wfpy._graph_export import add_blocks, port_id
 from wfpy._project_index import ProjectIndex
 from wfpy._static_plan import static_graph_document
 from wfpy._source_bytes import lenient_text
@@ -124,7 +124,13 @@ def build_partial_graph(
     _dedup_errors(errors, top_error)
     _add_refused(errors, graph)
     return _finalize_graph(
-        graph, errors, partial=True, failed_connects=failed_connects, file_path=file_path
+        graph,
+        errors,
+        partial=True,
+        failed_connects=failed_connects,
+        file_path=file_path,
+        replayed=target_fn if module is not None else None,
+        values=_defaults_of(module, target_fn.name),
     )
 
 
@@ -895,8 +901,15 @@ def _finalize_graph(
     partial: bool,
     failed_connects: list[dict[str, Any]] | None = None,
     file_path: str | None = None,
+    replayed: ast.FunctionDef | None = None,
+    values: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
+    """`replayed` is the function whose body made `graph`, a statement at a
+    time and with `values`: one that does not run to its end, so that no part
+    of it is said to be not built."""
     data = export_graph_json(graph)
+    if replayed is not None and file_path is not None:
+        add_blocks(data["graph"], graph, file_path, replayed.lineno, values or {}, ran=False)
     _flag_refused(data, graph)
     if failed_connects:
         _apply_node_flags(data, failed_connects, errors, file_path)

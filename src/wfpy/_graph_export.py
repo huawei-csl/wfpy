@@ -1004,10 +1004,25 @@ def _add_blocks(
     code = graph.builder_code
     if graph.definition is None or code is None:
         return
+    values = _values_given(inspect.signature(graph.definition.builder_fn), *arguments)
+    add_blocks(drawn, graph, code.co_filename, code.co_firstlineno, values, sources)
+
+
+def add_blocks(
+    drawn: dict[str, Any],
+    graph: Any,
+    file: str,
+    line: int,
+    values: dict[str, Any],
+    sources: Sources | None = None,
+    ran: bool = True,
+) -> None:
+    """Put in ``drawn`` the frames of the body of the function at ``line`` of
+    ``file``, which made ``graph``: where each node and each connection was made
+    is the graph's. ``ran`` is whether the body ran to its end."""
     from wfpy._block_frames import Sources, add_frames
 
-    file = code.co_filename
-    body = (sources or Sources()).body(file, code.co_firstlineno)
+    body = (sources or Sources()).body(file, line)
     if body is None:
         return
     made_at = {
@@ -1019,10 +1034,12 @@ def _add_blocks(
     # made all the same.
     made = [*graph.connections, *(again for _first, again in graph.duplicate_connections)]
     written = [conn.called_at or conn.source or {} for conn in made]
-    values = _values_given(inspect.signature(graph.definition.builder_fn), *arguments)
-    add_frames(
-        drawn, body, made_at, {at["line"] for at in written if at.get("file") == file}, values
-    )
+    connected_at = {at["line"] for at in written if at.get("file") == file}
+    add_frames(drawn, body, made_at, connected_at, values, ran)
+    if sources is not None and sources.unbuilt:
+        from wfpy._unbuilt_parts import add_unbuilt
+
+        add_unbuilt(drawn, body, made_at, connected_at, sources)
 
 
 def export_graph_json(
