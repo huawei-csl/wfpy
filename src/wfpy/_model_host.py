@@ -3722,10 +3722,17 @@ def _shown(text: Any, lines: bool = False) -> str:
 #: sentences, and what an editor uses as it is.
 _SENTENCES = ("reason", "fix", "detail")
 _PARTS = (*_SENTENCES, "command", "page", "packages", "case")
-#: A package by its name, with extras, versions and a marker.
+#: A package by its name, with extras, versions and a marker, as pip reads it.
+_A_VERSION = r"(?:[<>!=~]=|===|[<>])\s*[\w.*+!\-]+"
+_A_MARKERS = r"\w\s.<>=!~()"  # between its quotes a `,`, a `+` and a `-` too
 _BY_NAME = re.compile(
-    r"[A-Z0-9][\w.\-]*\s*(\[[\w.\-,\s]*\])?\s*([<>=!~][\w.*+\-,<>=!~\s]*)?(;.*)?",
+    rf"[A-Z0-9][\w.\-]*\s*(\[[\w.\-,\s]*\])?\s*({_A_VERSION}(\s*,\s*{_A_VERSION})*)?"
+    rf"\s*(;(?:[{_A_MARKERS}]|'[{_A_MARKERS},+\-]*'|\"[{_A_MARKERS},+\-]*\")*)?",
     re.ASCII | re.IGNORECASE,
+)
+#: What pip opens as a file of the folder it is run in, and as no name.
+_A_FILE = re.compile(
+    r"\.(whl|zip|t[bglx]z|tar(\.\w+)?)\s*(\[[^\]]*\])?\s*(;.*)?\Z", re.ASCII | re.IGNORECASE
 )
 #: How a package that is none of these is said, which `wfpy engines check` reads.
 NOT_INSTALLED = "wfpy has no command for "
@@ -3738,9 +3745,14 @@ def _is_a_package(text: str) -> bool:
     """Whether ``pip install`` takes it as one package, by its name or at an
     address, and not as an option of its own. A data file's ``pip`` is held to
     it too."""
-    if re.search(r"(?:^|\s)-", text) or _shown(text) != text:
+    if re.search(r"(?:^|\s)-", text) or _shown(text) != text or len(text) > MOST_FILE_CHARS:
         return False
-    return bool(_BY_NAME.fullmatch(text) or re.search("[/:]", text))
+    return _by_name(text) or bool(re.search("[/:]", text))
+
+
+def _by_name(package: str) -> bool:
+    """Whether it is one of an index, which its name alone says."""
+    return bool(_BY_NAME.fullmatch(package)) and not _A_FILE.search(package)
 
 
 def _in_its_parts(
@@ -3755,9 +3767,10 @@ def _in_its_parts(
     What installs the ``packages`` of an ``engine-missing`` is wfpy's to say,
     in one sentence whoever the engine is (`_to_install`), and is the only
     ``command`` of the parts, which an editor offers as wfpy's advice: one of
-    the engine's own is said in the ``fix``, and to be the engine's. Where one
-    of the ``packages`` is none (an option of pip), there is no command of
-    wfpy's, and the ``fix`` says which."""
+    the engine's own is said in the ``fix``, and to be the engine's, in place
+    of wfpy's where a package is at an address. Where one of the ``packages``
+    is none (an option of pip), there is no command of wfpy's, and the ``fix``
+    says which."""
 
     def text_of(name: str) -> str:
         text = given.get(name)
@@ -3782,10 +3795,11 @@ def _in_its_parts(
         if packages:
             more += f" {_to_install(packages, engine, others=True)[0]}"
     elif packages and not left:
-        more, command = _to_install(packages, engine)
+        sentence, command = _to_install(packages, engine)
         whole["command"] = command or ""
-        if command and command in f"{message} {parts['fix']}":
-            more = ""
+        # At an address, the engine may know more: an option that it needs.
+        if command or not its:
+            more = "" if command and command in f"{message} {parts['fix']}" else sentence
     said = {name: text for name, text in parts.items() if text}
     before = message
     for name, joined in (("fix", " "), ("detail", " Detail: ")):
@@ -3845,7 +3859,7 @@ def _to_install(
     them = one if len(packages) == 1 else many
     every = [*packages, *some]
     command, whose = _pip(every), ""
-    known = all(_BY_NAME.fullmatch(name) for name in every)
+    known = all(map(_by_name, every))
     if not known:
         among = "" if len(every) == 1 else "one or more "
         whose = f", {among}from an address that the engine '{engine}' gives and wfpy does not know"
@@ -5503,6 +5517,8 @@ class FolderEngine(Engine):
                 lead = "Then" if by_hand else "To"
                 line, command = _to_install(pips, self.name, bool(by_hand), lead, more)
                 how.append(line)
+                # An address is one to see, whatever needs it.
+                lacks += [name for name in more if not _by_name(name)]
             said = InParts(
                 ("reason", f"the engine '{self.name}' needs {names}, which the model host "
                  f"'{host.name}' does not have."),

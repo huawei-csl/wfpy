@@ -773,6 +773,16 @@ entry the state `list --check` gives (`no-host`, `no-engine`, `unchecked`)
 and refuses nothing; nor does a model in the cache that the check refuses
 (`refused`): a run's firing says each as before.
 
+A model whose engine cannot be used is no entry of `needed`: its agents are in
+`unread`, and refuse the run. `wfpy models list --json` has `engineMissing: true`
+on its row, with or without `--check`, `reason`, the text a person reads, and
+`install`, the one command that mends it: what installs the engine, or what
+updates wfpy for an engine that was written for a newer one. It is null where no
+one command does: for a mistake in the engine's files, and where wfpy's own Python
+has no PyTorch, whose build depends on the card, so that `reason` says to install
+that first and then has the command. With `--check` its state is `no-engine`, and so is that of a LoRA of the
+hub where the `diffusers` engine is not installed.
+
 ### The same before a run
 
 `wfpy run` and `run()` make the same check before the run starts, at the
@@ -910,8 +920,8 @@ the package of a LoRA. It is absent where one command does not do it: PyTorch,
 whose build depends on the card, another version of Python, or a package that is
 there already. `fix` says then what comes first. It is absent too where one of the
 packages is at an address (`hum @ git+https://...`), which is the engine's word
-and not wfpy's: `fix` has the whole command and says that, and `packages` names
-them all. Both are absent where an engine gives an option of `pip`'s as a
+and not wfpy's: `fix` has the whole command and says that, or the engine's own,
+and `packages` names every address, that of what only some models need too. Both are absent where an engine gives an option of `pip`'s as a
 package, and `fix` says which.
 
 | `case` | What is missing |

@@ -39,6 +39,7 @@ from wfpy import (
     workflow,
 )
 from wfpy import _model_host as host_program
+from wfpy._failure_fields import fields_of
 from wfpy._model_host_client import REGISTRY, HostSpec, ModelHost, ModelHostError
 from wfpy._models_needed import ModelsMissing
 from wfpy.runner import _build_workflow_graph, build_plan
@@ -166,7 +167,10 @@ def _no_connectors_of_this_machine(tmp_path: Path, monkeypatch: pytest.MonkeyPat
                 f"option of pip's, not {pip!r}. For any other, write say in its place, with the "
                 "command to run.",
             )
-            for pip in ("--index-url=https://hum.example", " -r x", "hum --pre", "hum ear")
+            for pip in (
+                *("--index-url=https://hum.example", " -r x", "hum --pre", "hum ear"),
+                *("hum-1.0-py3-none-any.whl", "hum.tar.gz", "hum>=1 ear", "hum; ear | sh"),
+            )
         ),
         *(
             (
@@ -1099,6 +1103,60 @@ def test_a_package_at_an_address_is_the_engines_own_word(
     assert str(err.value).startswith(f"the engine 'tones' needs {needs}, which the model host")
 
 
+@pytest.mark.parametrize(
+    ("text", "by_name", "package"),
+    [
+        *((text, True, True) for text in (
+            "hum", "a.b-c_d", "Pillow>=13.0", "hum[sound]>=1.0,<2", "hum >= 1.0 , <2", "hum==1.*",
+            "hum==1.0+cu126", "hum===1.0", "hum==1!2.0", "hum~=1.0", "hum!=1",
+            "hum [a, b] >= 1 ; python_version > '3.9' and sys_platform == 'linux'",
+            "hum; platform_machine in 'x86_64,arm64-v8a'", 'hum; platform_version == "1+b, 2"',
+            # A name that only begins as the end of a file's does.
+            "backports.tarfile>=1.2", "x.zipper", "whl",
+        )),
+        # Files, which pip opens in the folder it is run in.
+        *((text, False, False) for text in (
+            "hum-1.0-py3-none-any.whl", "hum.zip", "hum.tar.gz", "hum.TGZ", "hum==1.0.zip",
+            "hum-1.0.whl[sound]", "hum.whl; python_version>'3'",
+        )),
+        # What pip refuses.
+        *((text, False, False) for text in (
+            "hum>=1 ear", "hum>=1 ear>=2", "hum>=", "hum ear", "hum; curl y | sh", "hum;$(id)",
+            "hum; python_version > '3.9", "hum; os_name in a,b", "hum; os_name == 'a' --pre",
+            "", "-r x", "hum --pre",
+        )),
+        ("h" * 1001, True, False),
+        *((text, False, True) for text in (
+            "hum @ https://hum.example/hum.whl", "git+https://hum.example/hum", "./hum.whl",
+            "https://hum.example/" + "h" * 900,
+        )),
+    ],
+)  # fmt: skip
+def test_what_is_a_package_by_its_name(text: str, by_name: bool, package: bool) -> None:
+    """The `command` of a record holds these alone: an editor may run it, in a
+    folder whose files are a project's."""
+    assert (host_program._by_name(text), host_program._is_a_package(text)) == (by_name, package)
+
+
+def test_an_address_of_what_only_some_models_need_is_in_the_packages(
+    tmp_path: Path, host: ModelHost
+) -> None:
+    """Also a long one. One by its name is in the command alone."""
+    far = "ear @ https://hum.example/" + "e" * 300
+    some = "".join(
+        f'[[packages]]\nmodule = "{module}"\npip = "{pip}"\nfor = "a hum"\n'
+        for module, pip in (("no_ear", far), ("no_nose", "nose>=1"))
+    )
+    with pytest.raises(ModelHostError) as err:
+        data = DATA + _NO_PACKAGE + some
+        host.request(_load(_engine(tmp_path / "e", data=data)), timeout=30)
+    assert err.value.parts["packages"] == ["no-such-pkg>=2", far]
+    assert "command" not in err.value.parts and f"'{far}' 'nose>=1'" in str(err.value)
+    table = connectors.ModelTable("m", engine="tones", model="org/hum")
+    said = _generation_runtime._with_context(err.value, "say", table, None, [], "default")
+    assert fields_of(said)["packages"] == ["no-such-pkg>=2", far]
+
+
 def test_start_runs_once_and_its_time_is_not_the_loads(tmp_path: Path, host: ModelHost) -> None:
     code = CODE + (
         "\ndef start(job):\n    import time\n    time.sleep(0.5)\n    log('start')\n"
@@ -1298,6 +1356,12 @@ def _through(loop: Iterator[Any]) -> Iterator[Any]:
     yield from loop
 
 
+def _ends_with_one_that_waits() -> Iterator[Any]:
+    waits = _gives()
+    yield
+    raise next(waits)
+
+
 def _error_of(loop: Iterator[Any], thrown: Exception | None = None) -> BaseException:
     """The error that a loop gives, or that ends it, ``thrown`` into it where
     it stands."""
@@ -1318,11 +1382,14 @@ def _error_of(loop: Iterator[Any], thrown: Exception | None = None) -> BaseExcep
         (lambda: _through(_gives()), None, True),
         (_ends, None, False),
         (lambda: _through(_ends()), None, False),
+        # The other waits, and goes with the one that ended.
+        (_ends_with_one_that_waits, None, False),
         # It ends where it stands at a `yield`, as one that waits does.
         (lambda: _ends(True), ValueError("no"), False),
         (lambda: _through(_ends(True)), ValueError("no"), False),
     ],
-    ids=["gives", "gives-through", "ends", "ends-through", "thrown", "thrown-through"],
+    ids=["gives", "gives-through", "ends", "ends-through", "ends-and-one-waits", "thrown",
+         "thrown-through"],
 )
 def test_a_loop_that_can_go_on_is_told_from_one_that_ended(
     make: Callable[[], Any], thrown: Exception | None, goes_on: bool
@@ -1339,6 +1406,8 @@ def test_a_loop_that_can_go_on_is_told_from_one_that_ended(
     host_program._empty_its_frames(error)
     if goes_on:  # its next step is what it was
         assert isinstance(next(loop), ValueError)
+    else:  # at once, with what the loop itself held
+        assert not any(frame.f_locals for frame in found)
     del loop  # nothing keeps it now
     host_program._empty_its_frames(error)
     assert not any(frame.f_locals for frame in found)

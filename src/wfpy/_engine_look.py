@@ -407,10 +407,10 @@ def of_a_hub_lora(host: HostSpec, lora: LoraTable, **of: Any) -> Look:
     """The look for a LoRA in the hub's cache of a host, whichever model it is
     for: it is the driver's. ``of`` is what ``_secret_pairs.token`` takes of
     it: the command line named the host (``chosen``), or the model (``within``)."""
-    from wfpy._engines import driver
+    from wfpy._engines import default_engine
     from wfpy._generation_runtime import _download_said, _lora_id
 
-    engine, model = driver(), _lora_id(lora)
+    engine, model = default_engine(host.python), _lora_id(lora)
     request = {
         "op": "pull",
         "engine": engine.host_said(model),

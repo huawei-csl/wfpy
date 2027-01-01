@@ -1229,7 +1229,7 @@ def _models(
         if engine == "http":
             found[name] = _http_model(read, source, users)
             continue
-        runs_on, fault = _engine_of(engines, name, engine)
+        runs_on, fault = _engine_of(engines, name, engine, table.get("host"))
         model, values = table.get("model", ""), ""
         if runs_on is not None:
             model, values = _held_to_its_engine(read, runs_on)
@@ -1270,13 +1270,14 @@ def _models(
 
 
 def _engine_of(
-    engines: Finder, model: str, engine: str
+    engines: Finder, model: str, engine: str, host: Any = None
 ) -> tuple[Engine | None, Exception | None]:
-    """The engine of the table ``model``, or why there is none to use."""
+    """The engine of the table ``model``, which names ``host``, or why there
+    is none to use."""
     from wfpy import _engines
 
     try:
-        return engines.find(engine, model), None
+        return engines.find(engine, model, host if isinstance(host, str) else None), None
     except _engines.EngineRefused as exc:
         return None, exc
 

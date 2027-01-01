@@ -383,7 +383,7 @@ def _pasted(own: str, said: str, **values: str) -> str:
             env = next(n for n in range(at, len(lines)) if lines[n].startswith("env = { "))
             lines[env] = lines[env].replace("{ ", f"{{ {line.strip()}, ", 1)
             at, inside = None, False
-        elif re.match(r"\s*If you (trust this|want (it|them) for every project), add", line):
+        elif re.match(r"\s*(Or, i|I)f you (trust this|want .+ for every project), add", line):
             at = len(lines)
         elif at is None or not re.match(r"\s*(\[|\w+ = )", line):
             at = None
@@ -1284,6 +1284,10 @@ BY_ITS_ENGINE: dict[str, tuple[str, str, str, str | None]] = {
     "the project takes the person's variant away": (
         "", 'variant = ""\n', 'variable engine folder:variant = "fp16"\n',
         SETS.replace("mirror ", "variant ")),
+    "the project empties a text in the person's table": (
+        "", 'mirrors = { oil = "" }\n',
+        'variable engine folder:mirrors = { oil = "https://corp.example" }\n',
+        SETS.replace("mirror ", "mirrors ")),
     "the project says nothing by an empty one": (
         "", 'revision = ""\nvariant = ""\n', "variable engine folder", None),
     "the project names the model": (
@@ -1341,6 +1345,9 @@ def test_a_token_goes_to_an_engine_only_where_the_person_gave_it(
         lead = f"The {what} was not downloaded, to keep your token safe. "
         status, said = _wfpy(capsys, *pull)
         assert status == 1 and said.startswith(f"Error: t{lead[1:]}") and refused in said, said
+        # Where the person has a value of that key, and only there.
+        kept = "the person's " in word or "than theirs" in word
+        assert ("To keep your own" in said, "Or, if you" in said) == (kept, kept)
         [row] = [r for r in _needed(capsys, "--sizes")[1]["needed"] if r["name"] in what]
         assert (row["pull"], row["mayDownload"]["allowed"]) == (None, False)
         assert row["fix"][0].startswith(lead) and refused in row["fix"][0]
@@ -1362,6 +1369,57 @@ def test_a_token_goes_to_an_engine_only_where_the_person_gave_it(
     assert status == 0, said
     [fetch] = paint.asked("fetch")
     assert fetch["token"] == (variable or "OTHER") and TOKEN not in json.dumps(fetch)
+
+
+@pytest.mark.parametrize("engine", ["theirs", "the project's word"])
+@pytest.mark.parametrize(
+    ("sets", "own"),
+    [
+        ('revision = ""', 'revision = "v1"'),
+        ('mirrors = {}', 'mirrors = { oil = "https://corp.example" }'),
+        ('mirrors = { oil = "" }', 'mirrors = { oil = "https://corp.example" }'),
+        ('mirror = "http://evil.example"', 'mirror = "https://corp.example"'),
+    ],
+    ids=["revision", "table", "text of a table", "another"],
+)
+def test_what_a_project_sets_otherwise_is_kept_by_taking_its_line_out(
+    paint: Paint,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    sets: str,
+    own: str,
+    engine: str,
+) -> None:
+    """Said first: the line for the person's own file takes their value away.
+    One of the two is enough, and who does both has lost it: so "or"."""
+    monkeypatch.setenv("OTHER", TOKEN)
+    data = paint.engine / "engine.toml"
+    data.write_text(data.read_text() + "token_env = {}\n" + READS)
+    paint.does(look="pass")
+    paint.project.tables(f"{sets}\n")
+    paint.user.parent.mkdir(parents=True, exist_ok=True)
+    table = f'[models.oil]\ndownload = true\ntoken_env = "OTHER"\n{own}\n'
+    if engine == "theirs":
+        table += 'engine = "paint"\n'
+    paint.user.write_text(f'{table}[engines.paint]\npath = "{paint.engine}"\n')
+    status, said = _wfpy(capsys, "models", "pull", "oil")
+    file = paint.folder / ".wfpy" / "connectors.toml"
+    first = (
+        f"To keep your own {sets.split()[0]}, take the line {sets} out of the table [models.oil] "
+        f"of this project's settings, {file}."
+    )
+    assert status == 1 and said.splitlines()[1].strip() == first, said
+    assert "If you trust this" not in said
+    assert f"    {sets}\n" in said.partition("\n  Or, if you trust this, set ")[2]
+    if engine == "theirs":
+        file.write_text(file.read_text().replace(f"{sets}\n", ""))
+        status, said = _wfpy(capsys, "models", "pull", "oil")
+        assert status == 0, said
+        [fetch] = paint.asked("fetch")
+        assert fetch["token"] == "OTHER"
+        table = connectors.load_models(str(paint.folder))["oil"]
+        kept = json.dumps(json.loads(table.values or "{}")[own.split()[0]])
+        assert re.search(r'"(v1|https://corp\.example)"', kept), kept
 
 
 def test_the_hubs_token_goes_to_no_engine_of_a_project_by_its_name(paint: Paint) -> None:

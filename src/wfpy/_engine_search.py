@@ -20,11 +20,11 @@ from wfpy._engines import Engine
 from wfpy._hub_models import HubQuestionRefused
 
 
-def named(name: str, workspace: str) -> Engine | None:
+def named(name: str, workspace: str, host: str | None = None) -> Engine | None:
     """The engine ``--engine`` names, as a model's table in ``workspace``
-    would have it; None for wfpy's own ``diffusers``. Refused with the engines
-    there are."""
-    found = _engines.Finder(workspace).find(name)
+    would have it, asked on ``host``; None for wfpy's own ``diffusers``.
+    Refused with the engines there are."""
+    found = _engines.Finder(workspace).find(name, host=host)
     return None if found.of_the_hub else found
 
 

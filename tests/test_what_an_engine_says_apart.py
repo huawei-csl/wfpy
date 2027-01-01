@@ -197,6 +197,19 @@ def test_a_package_at_an_address_is_said_as_of_a_data_file(
     assert raised.parts["packages"] == packages and "command" not in raised.parts
 
 
+def test_the_engines_own_command_is_said_where_its_package_is_at_an_address(
+    tmp_path: Path, host: ModelHost
+) -> None:
+    """In place of wfpy's: such a package may need an option of pip's."""
+    packages = ["hum @ git+https://hum.example/hum", "ear"]
+    own = "pip install --no-deps git+https://hum.example/hum"
+    error = f"job.error('engine-missing', 'No hum.', packages={packages}, command={own!r})"
+    raised = _raised(host, tmp_path, error)
+    fix = f"The engine 'tones' says to run: {own}"
+    assert str(raised) == f"No hum. {fix}" and raised.parts["fix"] == fix
+    assert raised.parts["packages"] == packages and "command" not in raised.parts
+
+
 @pytest.mark.parametrize(
     ("given", "line", "fix"),
     [

@@ -24,9 +24,11 @@ import json
 import math
 import os
 import re
+import shlex
+import shutil
 import sys
 from pathlib import Path
-from typing import Any, Iterator, Mapping
+from typing import Any, Iterable, Iterator, Mapping
 
 from wfpy import connectors
 from wfpy._agent_text import visible
@@ -46,6 +48,10 @@ _LONGEST_SAID = 1000
 ENTRY_POINTS = "wfpy.engines"
 #: The engine of a table that names none.
 DEFAULT = "diffusers"
+#: What installs it: its package, and the extra of wfpy that brings its
+#: libraries too. The name of the package is written here alone.
+DEFAULT_PACKAGE = "wfpy-diffusers"
+DEFAULT_EXTRA = "wfpy[local]"
 #: The engines inside wfpy, a folder each.
 OWN_FOLDER = Path(__file__).resolve().parent / "engines"
 #: Names no engine may take: wfpy's own engine, and a server's model, which is
@@ -117,6 +123,67 @@ _PYTHON = re.compile(r">=\s*3\.(\d+)")
 
 class EngineRefused(Told):
     """An engine that cannot be used."""
+
+
+class NotInstalled(EngineRefused):
+    """The engine of a table that names none is not here: `not_installed`
+    makes it, for the ``models`` that need it. ``package`` is what installs
+    it. The one that brings the libraries would bring PyPI's PyTorch, so
+    where wfpy's own Python has none, PyTorch comes first and there is no
+    ``command``: a single one does not do it (as of a host's `libraries`)."""
+
+    def __init__(self, models: tuple[str, ...], package: str) -> None:
+        self.models, self.package = models, package
+        said = [f"'{printed(model)}'" for model in models]
+        need = f"The engine '{DEFAULT}' is not installed."
+        if said:
+            who = f"The model {said[0]} needs"
+            if len(said) > 1:
+                who = f"The models {_listed(said)} need"
+            need = f"{who} the engine '{DEFAULT}', which is not installed."
+        command = shlex.join([sys.executable, "-m", "pip", "install", package])
+        if package == DEFAULT_EXTRA and not _has_pytorch():
+            first = "First, PyTorch, the build for your card: https://pytorch.org"
+            super().__init__(need, f"{first}\nThen, to install the engine:\n{command}")
+        else:
+            super().__init__(need, "To install it:", command=command)
+
+    def also(self, other: NotInstalled | None) -> NotInstalled:
+        """The one refusal of both: the line that brings the libraries too
+        brings the engine for a model on another Python as well."""
+        if other is None:
+            return self
+        models = tuple(dict.fromkeys([*other.models, *self.models]))
+        whole = other if other.package == DEFAULT_EXTRA else self
+        return NotInstalled(models, whole.package)
+
+
+def not_installed(*models: str, python: str = "") -> NotInstalled:
+    """The one sentence of an engine `DEFAULT` that is not here, with the line
+    that installs it for the Python wfpy runs on, which is where wfpy looks for
+    an engine. ``python`` is that of the host of the ``models``: where it is
+    wfpy's own, the line brings the libraries too."""
+    here = _is_this_python(python or sys.executable)
+    return NotInstalled(models, DEFAULT_EXTRA if here else DEFAULT_PACKAGE)
+
+
+def _has_pytorch() -> bool:
+    """Whether wfpy's own Python has it. It is looked for, never imported."""
+    from wfpy._model_host import _found
+
+    return _found("torch")
+
+
+def _is_this_python(python: str) -> bool:
+    """Whether ``python`` runs in wfpy's own environment: one file by another
+    of its names (``python3``) in the same folder, by any path to that folder.
+    Two environments may share the file their links lead to."""
+
+    def where(path: str) -> tuple[str, str]:
+        path = os.path.abspath(shutil.which(path) or path)
+        return os.path.realpath(os.path.dirname(path)), os.path.realpath(path)
+
+    return where(python) == where(sys.executable)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1099,9 +1166,10 @@ def find(
     model: str = "",
     user: Path | None = None,
     workspace: Path | None = None,
+    host: str | None = None,
 ) -> Engine:
     """`Finder.find`, of one engine."""
-    return Finder(start, user=user, workspace=workspace).find(name, model)
+    return Finder(start, user=user, workspace=workspace).find(name, model, host)
 
 
 class Finder:
@@ -1125,16 +1193,19 @@ class Finder:
     def shipped(self) -> dict[str, list[_Shipped]]:
         return _shipped()
 
-    def find(self, name: str, model: str = "") -> Engine:
+    def find(self, name: str, model: str = "", host: str | None = None) -> Engine:
         """The engine of that name: a folder the workspace's connectors file
         names, or the user's; an installed package's; wfpy's own. ``model`` is
-        the table that asks, for a message.
+        the table that asks, and ``host`` the host it names, for a message.
 
         A folder of the connectors files wins over an installed package of the
         same name, the default engine's included, and says so (``replaces``).
         A package that ships ``diffusers`` is not looked for while wfpy has
         its own."""
         own = name in (DEFAULT, "fake")
+        if name == DEFAULT and name not in self.tables and not default_is_here():
+            models = (model,) if model else ()
+            raise not_installed(*models, python=self._python_of(host))
         if not own and name not in self.tables and name not in self.shipped:
             raise self._none(name, model)
         if name not in self._found:
@@ -1155,16 +1226,29 @@ class Finder:
             return driver()
         if table is not None:
             source = "project" if table.source == "workspace" else "user"
-            replaces = "wfpy's own" if name == DEFAULT else ""
+            replaces = "wfpy's own" if name == DEFAULT and default_is_here() else ""
             if not replaces and name in self.shipped:
                 replaces = f"the installed {_packages_said(self.shipped[name])}"
             engine = read(name, table.path, source, table.origin)
             return dataclasses.replace(engine, replaces=replaces)
         return _installed(name, self.shipped[name])
 
+    def _python_of(self, host: str | None) -> str:
+        """The Python of the host a table names; wfpy's own where the hosts'
+        tables cannot be read, which is said to who asks for a host."""
+        from wfpy._model_host_client import host_python
+
+        named = None
+        with contextlib.suppress(connectors.SettingRefused):
+            hosts = connectors.load_hosts(self.start, user=self.user, workspace=self.workspace)
+            named = hosts.get(host or "default")
+        return host_python(named.python if named is not None else None)
+
     def _none(self, name: str, model: str) -> EngineRefused:
         shown = printed(name)
-        here = {DEFAULT, "fake", *self.tables, *(n for n in self.shipped if n != DEFAULT)}
+        here = {"fake", *self.tables, *(n for n in self.shipped if n != DEFAULT)}
+        if default_is_here():
+            here.add(DEFAULT)
         file = connectors.file_to_write(self.start, user=self.user, workspace=self.workspace)
         add = (
             "To add one, install the package that has it, or say where its folder is, in "
@@ -1176,8 +1260,28 @@ class Finder:
             f"The model '{model}' needs the engine '{shown}', which this project does not have."
             if model
             else f"This project has no engine '{shown}'.",
-            f"The engines here are {_listed([printed(engine) for engine in sorted(here)])}.\n{add}",
+            f"{engines_here(here)}\n{add}",
         )
+
+
+def engines_here(names: Iterable[str]) -> str:
+    """The sentence that says which engines there are."""
+    said = [printed(name) for name in sorted(names)]
+    if len(said) == 1:
+        return f"The only engine here is {said[0]}."
+    return f"The engines here are {_listed(said)}."
+
+
+def default_is_here() -> bool:
+    """Whether wfpy has the engine of a table that names none."""
+    return (OWN_FOLDER / DEFAULT).is_dir()
+
+
+def default_engine(python: str = "") -> Engine:
+    """`driver`, for a question on a host of that ``python``."""
+    if not default_is_here():
+        raise not_installed(python=python)
+    return driver()
 
 
 @functools.lru_cache(maxsize=1)
@@ -1185,9 +1289,12 @@ def driver() -> Engine:
     """wfpy's own engine of the diffusers models, that of a table that names
     none.
 
-    `EngineRefused` where its data file is not right, as of any engine: its
-    own models are refused by it (``ModelTable.engine_fault``), and a reader
-    of another engine's goes without."""
+    `EngineRefused` where it is not here (`NotInstalled`), or its data file is
+    not right, as of any engine: its own models are refused by it
+    (``ModelTable.engine_fault``), and a reader of another engine's goes
+    without."""
+    if not default_is_here():
+        raise not_installed()
     folder = OWN_FOLDER / DEFAULT
     try:
         data = _data_of(DEFAULT, folder / DATA_FILE)
@@ -1214,7 +1321,12 @@ def shipped() -> dict[str, Engine | EngineRefused]:
     """The engines inside wfpy and those of the installed packages, by name;
     of one that cannot be used, why. The mistake of a package is its engine's
     alone."""
-    found: dict[str, Engine | EngineRefused] = {DEFAULT: driver(), "fake": fake()}
+    found: dict[str, Engine | EngineRefused] = {}
+    for name, own in ((DEFAULT, driver), ("fake", fake)):
+        try:
+            found[name] = own()
+        except EngineRefused as exc:
+            found[name] = exc
     for name, package in sorted(_shipped().items()):
         if name not in found and name not in RESERVED:
             try:
@@ -1267,9 +1379,11 @@ def _listed(items: list[str], last: str = "and") -> str:
 
 
 def engine_of(table: ModelTable) -> Engine:
-    """The engine a model's table runs on; the default one's for a table that
-    names none (a server's, or one whose engine cannot be used), whose
-    figures nobody asks."""
+    """The engine a model's table runs on, or why it cannot be used; the
+    default one's for a table that names none (a server's), whose figures
+    nobody asks."""
+    if table.engine_fault is not None:
+        raise table.engine_fault
     return table.runs_on or driver()
 
 
