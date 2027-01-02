@@ -23,21 +23,24 @@ import re
 import weakref
 from typing import Any
 
-from wfpy._source_bytes import SourceError
+from wfpy._source_bytes import SourceError, held_bytes
 from wfpy._source_bytes import source_text as read_source_text
 
-_PARSED: dict[str, tuple[tuple[int, int], str, ast.Module | None]] = {}
+_PARSED: dict[str, tuple[bytes | tuple[int, int], str, ast.Module | None]] = {}
 
 
 def parsed(file: str | None) -> tuple[str, ast.Module] | None:
-    """The text and tree of ``file``, read once per change of the file."""
+    """The text and tree of ``file``, read once per change of the file, and
+    once for a drawing (`_source_bytes.one_text_of_each`)."""
     if not file:
         return None
     try:
-        stat = os.stat(file)
+        key: bytes | tuple[int, int] | None = held_bytes(file)
+        if key is None:
+            stat = os.stat(file)
+            key = (stat.st_mtime_ns, stat.st_size)
     except OSError:
         return None
-    key = (stat.st_mtime_ns, stat.st_size)
     hit = _PARSED.get(file)
     if hit is None or hit[0] != key:
         try:

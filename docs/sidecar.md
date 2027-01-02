@@ -57,6 +57,46 @@ of an `@agent` they are of, so that an editor shows them beside it:
 the refusal is of one option. Both are absent where the refusal is of no one
 argument: the ports of the class, or a value that is no argument's.
 
+## Which text of a file an edit is made on
+
+The id of a block is its number in the workflow's body (`block:1`). Where the file
+has changed since a diagram was drawn, that number may be another block's, so an
+edit says which text of the file it was made on:
+
+- Every drawing has a word for the text of each file that its workflows are written
+  in, in the graph's `meta`: the graph of `wfpy plan --format graph`, with any of its
+  options, and the one of `exportWorkflowGraph`.
+
+  ```json
+  "meta": {"sourceRevisions": {"/path/to/flow.py": "sha256:...", "/path/to/child.py": "sha256:..."}}
+  ```
+
+  The path is the one that the `source` of the frames has. The graph of the whole
+  has the files of its nested workflows too, where the drawing has those
+  (`--hierarchy`, `children`), and the graph of a nested one has its own.
+- It is the word of the text that is drawn, read before the file is imported. So a
+  file that is saved while it is being drawn has the older word, and an edit made on
+  that drawing is refused. All that the drawing shows of a file is of that one text:
+  its nodes, their lines and expressions, its frames and the parts that were not built.
+- An edit gives the word of its file back as `expectedRevision`, in its `args`. Every
+  op that edits takes it, and so does `checkConnection`. Where the file is another by
+  then, nothing is written, and the answer is an error with the `code`
+  `concurrent_source_modification`, the fields `expectedRevision` and
+  `actualRevision`, and this message:
+
+  ```text
+  The file has changed since this diagram was drawn. Wait for the new drawing, then try again.
+  ```
+
+- The `revision` of every answer is the word for the file as it is after the op. An
+  edit that follows another, before the new drawing is there, gives that one.
+- An edit without `expectedRevision` is made on the file as it is.
+
+The word is `sha256:` and the SHA-256 of the file's text as UTF-8, without a byte
+order mark and with `\n` line ends. Compare it, and do not compute it. A workflow of
+an installed package has no entry, nor has one that a program of your own imported
+and exported.
+
 ## Supported ops
 
 ### Workflow graph export (nested)
@@ -109,6 +149,10 @@ file that does not import. It is one a reader can draw:
   made of the ids of its ends. The queues of a run, its trace, its checkpoint
   and its journal are named `a.Image-->b.Image` as before: the arrow says the
   side.
+- `wfpy plan` runs the code of the file, and prints the document on stdout. What the
+  file prints while it is imported, and its workflow's body while the graph is built,
+  goes to stderr. With `--output`, where the document goes to a file, it stays on
+  stdout.
 - `wfpy plan --format graph` says each `if` and each `for` of the body as a
   frame, in `subgraphs` ("The frames of an `if` and a `for`" below). The
   `scope` of a node is the frame it is in, and its `id` does not change.
@@ -683,6 +727,7 @@ def flow(limit: int = 5, fast: bool = True):
    "titleStyle": "code", "titleLead": "if",
    "editTitle": "fast and limit > 3", "editTitlePrompt": "Condition",
    "column": true,
+   "edits": [{"id": "add-elif", "label": "Add elif…", "ask": "Condition, for example: n > 1"}],
    "children": ["block:1.then", "block:1.else"], "nodes": []},
   {"id": "block:1.then", "kind": "group", "parent": "block:1", "label": "then",
    "titled": true, "edgesThrough": true,
@@ -692,7 +737,8 @@ def flow(limit: int = 5, fast: bool = True):
    "titled": true, "edgesThrough": true,
    "source": {"file": "/abs/path/to/flow.py", "line": 31, "endLine": 33},
    "inactive": true, "note": "not built: the condition is true",
-   "accepts": true, "children": [], "nodes": []}
+   "accepts": true, "edits": [{"id": "delete-part", "label": "Delete this part"}],
+   "children": [], "nodes": []}
 ]
 ```
 
@@ -708,6 +754,7 @@ def flow(limit: int = 5, fast: bool = True):
 | `column` | on an `if`: its arms are drawn one under another, in the order the file has them |
 | `source` | the file, the first line and the last one. Those of an arm are the lines in it, without its `else:` |
 | `accepts` | a node can be put in it. An `if` has none, since its arms hold the nodes |
+| `edits` | what `editScope` can do to the frame now (see "Branches and loops"), in the order of a menu: the `id` to send, the `label` of the menu's line and, where the edit needs a text, what to `ask` the person for. An `if` has `add-elif`, and `add-else` while it has no `else`. An `elif` and an `else` have `delete-part`, built or not, and so has the `else` of a `for`. A frame that takes none has no `edits`, and neither has any frame of a file with a fault in it, which no edit takes |
 | `inactive`, `note` | on an arm that was not built, and why |
 | `note` on a `for` | the workflow's own parameters that the header names, and what they were given: `n = 3` |
 | `children`, `nodes` | the frames and the nodes that are in it, and in no frame inside it |
@@ -1108,6 +1155,10 @@ id. The feature `blockFrames` says that the sidecar takes them.
  "args": {"workflow": "flow", "kind": "for", "title": "i in range(n)", "scope": "block:1.then"}}
 {"op": "wfpy.updateScope",
  "args": {"workflow": "flow", "scope": "block:1", "title": "n > 5"}}
+{"op": "wfpy.editScope",
+ "args": {"workflow": "flow", "scope": "block:1", "edit": "add-elif", "title": "n > 1"}}
+{"op": "wfpy.editScope",
+ "args": {"workflow": "flow", "scope": "block:1.elif1", "edit": "delete-part"}}
 {"op": "wfpy.createNode",
  "args": {"workflow": "flow", "type": "Shorten", "name": "s", "scope": "block:1.then"}}
 {"op": "wfpy.moveNode",
@@ -1124,6 +1175,27 @@ id. The feature `blockFrames` says that the sidecar takes them.
   numbers of the blocks below it, and the reply says them (see below).
 - `updateScope` changes what stands after the keyword of an `if`, a `for` or an
   `elif` (`block:1.elif1`), and nothing else of the file.
+- `editScope` does one of the `edits` of a frame, by its `id`. `title` is the
+  person's text, for an edit that has an `ask`.
+  - `add-else` writes an `else:` with a `pass` in it.
+  - `add-elif` writes an `elif <title>:` with a `pass` in it, below the last `elif`
+    and above the `else`. The title is held to the rules of `createScope`'s.
+  - `delete-part` takes an `elif` or an `else` out, with all that is in it and the
+    comments right above it. A line outside it that uses a node made only there goes
+    as in `deleteNode`: a connection is taken out, and any other line refuses the
+    edit (`node_in_use`).
+
+  A new `elif` takes runs from the `else`, and the runs of a part that is gone go to
+  the next one, or past the `if`. Where a line below then finds no node in some
+  runs, and found one before, the reply has a warning for each such line (code
+  `node_not_sure`):
+
+  ```text
+  Line 31 still uses 'model', and some runs do not make it now. In those, that line fails.
+  ```
+
+  Where the part changed a value and did not make it (`made.append(a)`), the warning
+  says the first line after the block that reads it.
 - `createNode` and `moveNode` put the node in the part `scope` names, in place of
   a lone `pass`, whose comments stay above it. An `if` itself holds no node: name one of its parts. A
   connection to the node is then written in that part too.
@@ -1149,14 +1221,14 @@ id. The feature `blockFrames` says that the sidecar takes them.
   Its lines are those of the file with the new line in it, for `checkConnection`
   too, and its `line` is the later one's. `createNode` with a `scope` and
   `moveNode`, which move one node at a time, are written with such a warning also
-  where every run has both. So are `updateScope` and `deleteNode`, and all four say
-  it where the run with the default arguments has both alone: a line of a loop may
-  join the same port on two turns.
+  where every run has both. So are `updateScope`, `editScope` and `deleteNode`, and
+  all five say it where the run with the default arguments has both alone: a line of
+  a loop may join the same port on two turns.
 
-| In `diagnostic` of `createScope` | What it is |
+| In `diagnostic` of `createScope` and `editScope` | What it is |
 | --- | --- |
-| `scope` | the id of the new block |
-| `renamedScopes` | the new id of each block and each part whose id the edit changed, by its old one (`{"block:2": "block:3", "block:2.then": "block:3.then"}`); left out where none changed. No other edit changes an id |
+| `scope` | the id of the block or the part that the edit made, and of nothing else, so that an editor can give it a place. `delete-part` makes none, and its reply has no `scope` |
+| `renamedScopes` | the new id of each block and each part whose id the edit changed, by its old one (`{"block:2": "block:3", "block:2.then": "block:3.then"}`); left out where none changed. An `elif` that has the number of a deleted one is here (`{"block:1.elif2": "block:1.elif1"}`), and what was deleted is not. No other edit changes an id |
 
 `title` is the frame's `editTitle`. Refused, with nothing written:
 
@@ -1167,6 +1239,8 @@ id. The feature `blockFrames` says that the sidecar takes them.
 | `port_not_a_value` | it uses a port, or an input of the workflow |
 | `name_exists`, `name_in_use` | it gives a value to a node's name, or no longer gives a name that a line uses |
 | `scope_has_no_title` | `then` and `else` have no text of their own |
+| `scope_edit_not_offered` | `editScope` is asked for what is not among the frame's `edits`: a second `else`, or to delete `then` |
+| `node_in_use` | `delete-part`, and a line outside the part uses what is made only in it |
 | `scope_not_found` | the workflow has no such block now |
 | `scope_holds_no_nodes` | a node is put in an `if` itself |
 | `scope_on_one_line` | the block is written on one line (`if fast: a = A()`), and a node goes into it, is moved out of it or is deleted. A node made there is renamed, and its parameter changed, as any other |
@@ -1193,9 +1267,17 @@ has of the node:
 
 `deleteNode`, `renameNode`, `updateNodeParameter` and `moveNode` edit the
 statement at that line, or else the one that gives the name in that part. Every
-other op takes the three fields and has no use for them. Where the line makes
-another node now, the edit is refused (`node_not_found`), and where it makes the
-node among other things (`a, b = A(), B()`) too (`node_not_alone`). Under a
+other op takes the three fields and has no use for them. A request with a
+`nodeId` and no `nodeScope` is of a node in no block. The three are of one
+drawing. Where the line makes another node now, or is in another part than the
+request says, the edit is refused (`node_not_found`). So is one with no line
+where that part does not make the node and another does: it is never made by the
+name alone. An editor whose drawing is older than the file leaves `nodeSource`
+out. A line that is not in the workflow's body, as the `meta.source` of a node
+that a helper makes, says nothing of which statement is meant: the edit goes as
+with no line. Where the line makes the node among other things
+(`a, b = A(), B()`), the edit is refused too (`node_not_alone`), but
+`renameNode`, which changes the name. Under a
 decorator of the person's that does not use `functools.wraps`, a run sees the
 lines of the decorator alone, and the drawing has them: an edit of such a node is
 refused, and the message says to add `functools.wraps`.

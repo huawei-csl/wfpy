@@ -1022,6 +1022,7 @@ CHECKED_BY_OP: dict[str, str | None] = {
     "moveNode": None,
     "createScope": None,
     "updateScope": None,
+    "editScope": None,
 }
 
 

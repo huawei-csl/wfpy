@@ -27,7 +27,12 @@ that the sidecar reads a file as Python does and writes it back as it was:
 
 The revision of a source is computed over the text (``rewrite._source_revision``),
 so that the revision of a UTF-8 file with ``\\n`` line ends and no byte order
-mark is the SHA-256 of its bytes, as it always was.
+mark is the SHA-256 of its bytes, as it always was. `revision_of` is that word
+as an editor is given it, by the sidecar's answers and by each drawing.
+
+A drawing is made of many reads: the file is imported, then the lines of its
+classes, its frames and the parts a run did not build are read. Within
+`one_text_of_each` they all give the text of one moment.
 """
 
 from __future__ import annotations
@@ -36,9 +41,12 @@ import codecs
 import contextlib
 import dataclasses
 import difflib
+import hashlib
+import linecache
+import os
 import re
 from collections import Counter
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextvars import ContextVar
 from pathlib import Path
 from typing import Union
@@ -49,6 +57,7 @@ __all__ = [
     "decode_source",
     "lenient_text",
     "non_utf8_writes",
+    "one_text_of_each",
     "read_source",
     "source_text",
 ]
@@ -78,6 +87,83 @@ def non_utf8_writes(allowed: bool) -> Iterator[None]:
         yield
     finally:
         _NON_UTF8_WRITES.reset(token)
+
+
+class _Held:
+    """What a drawing has read: the bytes of each file, by its real path.
+    `drawn` is the file that the drawing was asked of, and `lines` those put in
+    `linecache`, by the name that the code of each file has for it."""
+
+    def __init__(self, drawn: str | None) -> None:
+        self.drawn = drawn
+        self.bytes: dict[str, bytes] = {}
+        self.lines: dict[str, list[str]] = {}
+
+
+_HELD: ContextVar[_Held | None] = ContextVar("wfpy_texts_of_a_drawing", default=None)
+
+
+@contextlib.contextmanager
+def one_text_of_each(drawn: PathLike | None = None) -> Iterator[None]:
+    """Within it, a file is read from the disk once, and whatever reads it again
+    has that text, whoever has saved the file since: what goes through this
+    module, and `inspect` and `linecache` for a file that wfpy imported. So a
+    drawing shows one text of each file, the one its word names
+    (`revision_of`). A file that is imported has the text of its import; the one
+    that is `drawn`, which is read before, is imported from what was read."""
+    held = _Held(os.path.realpath(drawn) if drawn is not None else None)
+    token = _HELD.set(held)
+    try:
+        yield
+    finally:
+        _HELD.reset(token)
+        for name, lines in held.lines.items():
+            entry = linecache.cache.get(name)
+            if entry is not None and len(entry) > 2 and entry[2] is lines:
+                linecache.cache.pop(name, None)
+
+
+def held_bytes(path: PathLike) -> bytes | None:
+    """The bytes of the file ``path`` as the drawing that is being made has them,
+    read now where it has not read it; None where none is being made."""
+    held = _HELD.get()
+    if held is None:
+        return None
+    file = os.path.realpath(path)
+    if file not in held.bytes:
+        with open(path, "rb") as handle:
+            held.bytes[file] = handle.read()
+    return held.bytes[file]
+
+
+def _bytes_of(path: PathLike) -> bytes:
+    data = held_bytes(path)
+    if data is None:
+        with open(path, "rb") as handle:
+            data = handle.read()
+    return data
+
+
+def bytes_to_import(path: str, read: Callable[[], bytes]) -> bytes:
+    """The bytes that the file ``path`` is imported from: what ``read`` gives. A
+    drawing that is being made has that text of it from then on, and `inspect`
+    the lines of it; the file it draws is imported from the text it has read."""
+    held = _HELD.get()
+    if held is None:
+        return read()
+    file = os.path.realpath(path)
+    if file != held.drawn or file not in held.bytes:
+        held.bytes[file] = read()
+    data = held.bytes[file]
+    try:
+        *whole, last = decode_source(data, path).text.split("\n")
+    except SourceError:
+        return data
+    lines = [f"{line}\n" for line in (*whole, *([last] if last else []))]
+    # An entry with no time is never held to the disk (`linecache.checkcache`).
+    linecache.cache[path] = (len(data), None, lines, path)
+    held.lines[path] = lines
+    return data
 
 
 class SourceError(ValueError):
@@ -328,14 +414,18 @@ def decode_source(data: bytes, path: PathLike = "") -> SourceFile:
 def read_source(path: PathLike) -> SourceFile:
     """The file ``path``, read as Python reads it. Raises `OSError` when it
     cannot be opened, a `SourceError` when Python could not read it."""
-    with open(path, "rb") as handle:
-        data = handle.read()
-    return decode_source(data, path)
+    return decode_source(_bytes_of(path), path)
 
 
 def source_text(path: PathLike) -> str:
     """The text of the file ``path`` as Python reads it (`read_source`)."""
     return read_source(path).text
+
+
+def revision_of(text: str) -> str:
+    """The word for the text of a source: ``sha256:`` and the SHA-256 of the
+    text as UTF-8. Two texts have one word only where they are the same."""
+    return "sha256:" + hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
 def lenient_text(path: PathLike) -> tuple[str, SourceError | None]:
@@ -345,8 +435,7 @@ def lenient_text(path: PathLike) -> tuple[str, SourceError | None]:
     a byte that is not UTF-8 read as U+FFFD, every line end ``\\n``), with
     the reason. Nothing is ever written from this text. Raises `OSError`
     when the file cannot be opened."""
-    with open(path, "rb") as handle:
-        data = handle.read()
+    data = _bytes_of(path)
     try:
         return decode_source(data, path).text, None
     except SourceError as exc:

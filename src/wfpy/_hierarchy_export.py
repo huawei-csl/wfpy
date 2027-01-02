@@ -69,9 +69,12 @@ def _export_instance(
     source_path: str | None,
     lineage: tuple[str, ...],
     sources: Sources,
+    revisions: dict[str, str],
     instance: Any = None,
 ) -> dict[str, Any]:
-    from wfpy._graph_export import ROOT_SCOPE
+    """The entry of one instance. `revisions` is its parent's
+    ``meta.sourceRevisions``, which has the files of every workflow below it."""
+    from wfpy._graph_export import ROOT_SCOPE, revisions_drawn
     from wfpy.graph import ConnectionRefused, export_graph_json
     from wfpy.runner import _build_workflow_graph, nested_workflow_arguments
 
@@ -82,6 +85,8 @@ def _export_instance(
         **({"nodeId": node_id} if node_id else {}),
         "children": [],
     }
+    of_files = revisions_drawn(wf_def)
+    _add_files(revisions, of_files)
     try:
         # A nested instance with the arguments its parent's call gave it.
         args, kwargs = nested_workflow_arguments(instance)
@@ -105,6 +110,7 @@ def _export_instance(
         child_source = definition.get("file") or _definition_file(child_def)
         child_node_id = f"node:{ROOT_SCOPE}:{name}"
         if len(child_path) > MAX_DEPTH or child_def.name in lineage:
+            _add_files(of_files, revisions_drawn(child_def))
             entry["children"].append(
                 {
                     "path": child_path,
@@ -124,10 +130,19 @@ def _export_instance(
                 child_source,
                 (*lineage, child_def.name),
                 sources,
+                of_files,
                 rec.instance,
             )
         )
+    if of_files:
+        exported["graph"].setdefault("meta", {})["sourceRevisions"] = of_files
+    _add_files(revisions, of_files)
     return entry
+
+
+def _add_files(revisions: dict[str, str], more: dict[str, str]) -> None:
+    for file, revision in more.items():
+        revisions.setdefault(file, revision)
 
 
 def export_hierarchy(
@@ -148,7 +163,7 @@ def export_hierarchy(
 
     source_path = source_path or _definition_file(wf_def)
     sources = Sources(unbuilt)
-    root = _export_instance(wf_def, [], None, source_path, (wf_def.name,), sources)
+    root = _export_instance(wf_def, [], None, source_path, (wf_def.name,), sources, {})
     exported = root.pop("graph", None)
     if exported is None:
         raise RuntimeError(root.get("error") or f"workflow {wf_def.name!r} did not elaborate")

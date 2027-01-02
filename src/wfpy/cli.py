@@ -33,7 +33,7 @@ from typing import Any, Callable, Iterator, NoReturn, TypeAlias
 
 from wfpy._agent_text import in_one_line
 from wfpy._project_imports import from_source, import_from_source, put_on_the_path
-from wfpy._source_bytes import lenient_text
+from wfpy._source_bytes import lenient_text, one_text_of_each, revision_of
 from wfpy._stdio_runtime import (
     _POLL_S,
     LINE_WAIT_S,
@@ -45,6 +45,7 @@ from wfpy._stdio_runtime import (
     keep_the_streams,
     last_writes,
     print_writable,
+    prints_on_stderr,
     say,
     within,
 )
@@ -1383,8 +1384,12 @@ def _models_needed(args: argparse.Namespace) -> None:
         print(f"Error: {message}", file=sys.stderr)
         sys.exit(2)
 
+    # With --json stdout is the answer, and what the workflow prints goes to
+    # stderr (`prints_on_stderr`).
+    prints = prints_on_stderr if args.json else contextlib.nullcontext
     try:
-        module = _load_module(args.file)
+        with prints():
+            module = _load_module(args.file)
     except Exception as exc:  # noqa: BLE001 - said as the reason, exit 2
         no_plan(str(exc) or type(exc).__name__)
     workflows = _find_workflows(module)
@@ -1402,7 +1407,8 @@ def _models_needed(args: argparse.Namespace) -> None:
             )
     source = args.workspace or str(Path(args.file).resolve())
     try:
-        needed = _models_needed.needed_for(target, source)
+        with prints():
+            needed = _models_needed.needed_for(target, source)
     except Exception as exc:  # noqa: BLE001 - a graph that cannot be built: exit 2
         no_plan(str(exc) or type(exc).__name__)
     needed.file = str(Path(args.file).resolve())
@@ -2432,20 +2438,39 @@ def cmd_plan(args: argparse.Namespace) -> None:
     refuses is one ``Error:`` line and exit 1, as ``wfpy run`` says it, where
     it is not drawn with the error on it (``--best-effort``)."""
     try:
-        _plan(args)
+        if args.output:
+            _write_plan_json(_plan(args), args.output)
+            return
+        # stdout is the document: what the workflow's file prints as it is
+        # imported, and its body as the graph is built, goes to stderr.
+        with prints_on_stderr():
+            plan_json = _plan(args)
+        _write_plan_json(plan_json, None)
     except Exception as exc:
         _end_if_told(exc, getattr(args, "verbose", False))
         raise
 
 
-def _plan(args: argparse.Namespace) -> None:
+def _plan(args: argparse.Namespace) -> Any:
+    """The document that `wfpy plan` gives: of one text of each file, whoever
+    saves one of them while it is made."""
+    with one_text_of_each(args.file):
+        return _plan_of_one_text(args)
+
+
+def _plan_of_one_text(args: argparse.Namespace) -> Any:
     from wfpy._block_frames import Sources
     from wfpy.runner import build_plan, export_plan_json, _build_workflow_graph
     from wfpy.graph import export_graph_json
     from wfpy.partial import build_partial_graph
 
     unbuilt = bool(getattr(args, "unbuilt", False))
+    # Which text of the file the drawing shows where the import, or the body,
+    # fails: the one from before the import was tried.
+    before: str | None = None
     try:
+        if Path(args.file).is_file():
+            before = revision_of(lenient_text(args.file)[0])
         module = _load_module(args.file)
     except Exception as exc:
         # A file that does not import, or does not parse, has no graph to
@@ -2467,9 +2492,9 @@ def _plan(args: argparse.Namespace) -> None:
             if not may_hold_workflow(args.file, args.workflow):
                 print(f"Error: workflow {args.workflow!r} not found.", file=sys.stderr)
                 sys.exit(1)
-        plan_json = build_partial_graph(args.file, args.workflow, exc, imports=False)
-        _write_plan_json(plan_json, args.output)
-        return
+        return build_partial_graph(
+            args.file, args.workflow, exc, imports=False, revision=before
+        )
     workflows = _find_workflows(module)
 
     # A diagram drill-down into a workflow a factory builds names that
@@ -2490,13 +2515,9 @@ def _plan(args: argparse.Namespace) -> None:
     if factory is not None:
         try:
             wf_def = _elaborate_factory_for_display(factory)._wfpy_workflow
-            plan_json = export_graph_json(
-                _build_workflow_graph(wf_def), sources=Sources(unbuilt)
-            )
+            return export_graph_json(_build_workflow_graph(wf_def), sources=Sources(unbuilt))
         except Exception as exc:
-            plan_json = build_partial_graph(args.file, args.workflow, exc)
-        _write_plan_json(plan_json, args.output)
-        return
+            return build_partial_graph(args.file, args.workflow, exc, revision=before)
 
     if args.workflow:
         target = workflows.get(args.workflow)
@@ -2512,20 +2533,15 @@ def _plan(args: argparse.Namespace) -> None:
             if getattr(args, "hierarchy", False):
                 from wfpy._hierarchy_export import export_hierarchy
 
-                plan_json = export_hierarchy(wf_def, str(Path(args.file).resolve()), unbuilt)
-            else:
-                graph = _build_workflow_graph(wf_def)
-                plan_json = export_graph_json(graph, sources=Sources(unbuilt))
+                return export_hierarchy(wf_def, str(Path(args.file).resolve()), unbuilt)
+            graph = _build_workflow_graph(wf_def)
+            return export_graph_json(graph, sources=Sources(unbuilt))
         except Exception as exc:
             if not getattr(args, "best_effort", False):
                 raise
-            plan_json = build_partial_graph(args.file, args.workflow, exc)
-    else:
-        graph = _build_workflow_graph(wf_def)
-        plan = build_plan(graph, wf_def)
-        plan_json = export_plan_json(plan)
-
-    _write_plan_json(plan_json, args.output)
+            return build_partial_graph(args.file, args.workflow, exc, revision=before)
+    graph = _build_workflow_graph(wf_def)
+    return export_plan_json(build_plan(graph, wf_def))
 
 
 def _write_plan_json(plan_json: Any, out_path: str | None) -> None:

@@ -22,7 +22,7 @@ from wfpy._drawable_source import fault_errors, mark_faults
 from wfpy._generation_runtime import agent_transports
 from wfpy._project_index import port_uses, type_parameters
 from wfpy._python_environment import python_environment
-from wfpy._source_bytes import SourceError, lenient_text, non_utf8_writes
+from wfpy._source_bytes import SourceError, lenient_text, non_utf8_writes, one_text_of_each
 from wfpy._source_bytes import source_text as read_source_text
 from wfpy._source_repair import SourceFault
 from wfpy._unread_blocks import CONSTRUCT_GONE
@@ -30,11 +30,13 @@ from wfpy._workflow_instance import discover_workflow_instances
 from wfpy.package_exports import apply_package_export, find_package_export
 from wfpy._connection_rules import side_refusal
 from wfpy.rewrite import (
+    CHANGED_SINCE_DRAWN,
     RewriteEngine,
     RewriteError,
     UnreadableSource,
     _atomic_write_if_unchanged,
     _source_revision,
+    engine_to_draw,
     load_drawable_module,
     load_module,
     unparsed_file_graph,
@@ -158,6 +160,7 @@ _MUTATION_OPS = {
     "moveNode": "move_node",
     "createScope": "create_scope",
     "updateScope": "update_scope",
+    "editScope": "edit_scope",
 }
 
 #: The ops that wrote an `if_()` or a `loop()`, or took one away. They stay in
@@ -248,9 +251,10 @@ FEATURES: dict[str, Any] = {
     # of each part of an `if` or a `for` that the run did not build.
     "unbuiltSide": True,
     # The `if` and `for` of a workflow's body: `createScope` and `updateScope`
-    # write one and change its header, `createNode` and `moveNode` take the
-    # part a node goes to (`scope`), and the edits of a node take which node is
-    # meant (`nodeId`, `nodeScope`, `nodeSource`).
+    # write one and change its header, `editScope` does one of the `edits` a
+    # frame says, `createNode` and `moveNode` take the part a node goes to
+    # (`scope`), and the edits of a node take which node is meant (`nodeId`,
+    # `nodeScope`, `nodeSource`).
     "blockFrames": True,
 }
 
@@ -394,8 +398,9 @@ def _unparsed_graph(
     source_text = ""
     workflow = args.get("workflow")
     try:
-        module, source_text, faults = load_drawable_module(file_path)
-        graph = _export_graph(RewriteEngine(file_path, module, source_text, faults), args)
+        engine = engine_to_draw(file_path)
+        source_text, faults = engine.source_text, engine.faults
+        graph = _export_graph(engine, args)
     except (cst.ParserSyntaxError, RewriteError, OSError):
         return unparsed_file_graph(
             file_path, str(workflow) if workflow else "", faults=faults, refused=exc
@@ -583,6 +588,13 @@ def _bare_op(op: str) -> str:
 
 
 def _handle_request(payload: dict[str, Any]) -> SidecarResponse:
+    if _bare_op(str(payload.get("op", ""))) != "exportWorkflowGraph":
+        return _answer(payload)
+    with one_text_of_each():  # a drawing, as `wfpy plan`'s
+        return _answer(payload)
+
+
+def _answer(payload: dict[str, Any]) -> SidecarResponse:
     op = _bare_op(str(payload.get("op", "")))
     if op == "protocolContracts":
         return _capabilities_response()
@@ -687,7 +699,9 @@ def _handle_request(payload: dict[str, Any]) -> SidecarResponse:
                 )
 
         # Optimistic concurrency (opt-in): if the client supplies expectedRevision,
-        # reject the mutation when the on-disk source changed since they last read it.
+        # the word of the drawing the edit was made on (`meta.sourceRevisions`),
+        # reject the mutation when the on-disk source changed since then: the id of
+        # a block is its number in the text, and is another block's in another text.
         # Stripped from args so it never reaches the engine method. The dry run of a
         # connection answers what the connection would.
         expected = (
@@ -700,7 +714,7 @@ def _handle_request(payload: dict[str, Any]) -> SidecarResponse:
                 status="error",
                 file=file_path,
                 revision=_normalize_revision(revision),
-                message="source changed since expectedRevision",
+                message=CHANGED_SINCE_DRAWN,
                 diagnostic={
                     "code": "concurrent_source_modification",
                     "expectedRevision": _normalize_revision(str(expected)),
@@ -779,7 +793,7 @@ def _handle_request(payload: dict[str, Any]) -> SidecarResponse:
             # only an edit of the decorator's own arguments is refused for
             # (`RewriteEngine._check_agent_edits`), and what the export of a
             # created class says; and what the op answers (the id of the block
-            # `createScope` wrote).
+            # `createScope` wrote, of the part `editScope` did).
             diagnostic={
                 **engine.answer,
                 **(

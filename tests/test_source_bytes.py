@@ -27,7 +27,7 @@ from pathlib import Path
 
 import pytest
 
-from wfpy._source_bytes import SourceError, decode_source, read_source
+from wfpy._source_bytes import SourceError, decode_source, read_source, revision_of
 from wfpy.rewrite import RewriteEngine
 from wfpy.sidecar import _handle_request
 
@@ -684,6 +684,13 @@ def test_a_save_that_fails_midway_puts_back_the_bytes_it_found(
 # ── The drawing reads the file alike ───────────────────────────────────
 
 
+def _take_its_word(graph: dict, file: Path) -> None:
+    """Out of `graph` the word for its file's text, once it is read: two files
+    whose coding lines differ are two texts, of two words."""
+    words = graph["meta"].pop("sourceRevisions")
+    assert words == {str(file): revision_of(read_source(file).text)}
+
+
 def _graph_without_paths(reply: dict, root: Path) -> str:
     return json.dumps(reply["diagnostic"], sort_keys=True).replace(str(root), "<root>")
 
@@ -726,6 +733,8 @@ def test_a_file_that_does_not_parse_is_drawn_with_its_faults_at_their_places(
         e["location"]["line"] for e in replies["twin"]["diagnostic"]["graph"]["errors"]
     ]
     assert {n["id"] for n in graph["nodes"]} >= {"front", "back"}
+    for which, reply in replies.items():
+        _take_its_word(reply["diagnostic"]["graph"], tmp_path / which / "flow.py")
     assert _graph_without_paths(replies["form"], tmp_path / "form") == _graph_without_paths(
         replies["twin"], tmp_path / "twin"
     )
@@ -846,10 +855,12 @@ def test_the_readers_that_draw_read_a_latin_1_file(latin_1: Path) -> None:
     raised = RuntimeError("drawn, not run")
     for draw in (static_graph_document, build_partial_graph):
         document = draw(str(flow), "flow", raised)
+        other = draw(str(twin / "pkg/flow.py"), "flow", raised)
         assert document is not None and _actors(document) == ["front"]
-        assert _alike(document, latin_1) == _alike(
-            draw(str(twin / "pkg/flow.py"), "flow", raised), twin
-        )
+        if draw is build_partial_graph:
+            _take_its_word(document["graph"], flow)
+            _take_its_word(other["graph"], twin / "pkg/flow.py")
+        assert _alike(document, latin_1) == _alike(other, twin)
 
 
 def test_a_file_python_cannot_read_is_drawn_with_the_reason(tmp_path: Path) -> None:
@@ -911,7 +922,9 @@ def test_wfpy_plan_draws_a_latin_1_file(latin_1: Path, workflow: str) -> None:
             command, cwd=root, capture_output=True, text=True, env=env, check=False
         )
         assert done.returncode == 0, done.stderr[-2000:]
-        documents.append(_alike(json.loads(done.stdout), root))
+        document = json.loads(done.stdout)
+        _take_its_word(document["graph"], root / file)
+        documents.append(_alike(document, root))
     assert _actors(json.loads(documents[0].replace("<root>", str(latin_1)))) == (
         ["t"] if workflow == "inner" else ["front"]
     )

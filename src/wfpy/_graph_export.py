@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import inspect
+import sys
 from collections.abc import Collection, Iterable, Mapping
 from typing import TYPE_CHECKING, Any
 
 from wfpy import _source_text
+from wfpy._project_imports import revision_read
 from wfpy._workflow_instance import UnresolvedWorkflowInstance
 from wfpy.core import TaskMeta, WorkflowDef, declared_port_exts
 from wfpy.types import Resource, infer_resource_kind, port_side
@@ -991,6 +993,18 @@ def name_ports(node_id: str, ports: list[dict[str, Any]]) -> frozenset[str]:
 ROOT_SCOPE = "scope:root"
 
 
+def revisions_drawn(workflow: WorkflowDef) -> dict[str, str]:
+    """The file that `workflow` is written in, with the word for the text that
+    its body was imported from: ``meta.sourceRevisions`` of its graph. An edit
+    made on the drawing gives the word back (``expectedRevision``), and is
+    refused where the file is another by then."""
+    if workflow.builder_fn is None:
+        module = sys.modules.get(getattr(workflow.cls, "__module__", ""))
+        return revision_read(vars(module)) if module is not None else {}
+    body = inspect.unwrap(workflow.builder_fn)
+    return revision_read(getattr(body, "__globals__", {}))
+
+
 def _add_blocks(
     drawn: dict[str, Any],
     graph: Any,
@@ -1285,6 +1299,9 @@ def export_graph_json(
                 else {}
             ),
         }
+    revisions = revisions_drawn(graph.definition) if graph.definition is not None else {}
+    if revisions:
+        graph_payload.setdefault("meta", {})["sourceRevisions"] = revisions
     _add_blocks(graph_payload, graph, arguments, sources)
 
     return {

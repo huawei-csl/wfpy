@@ -144,9 +144,11 @@ def _python(cwd: Path, *argv: str, **env: str) -> subprocess.CompletedProcess[st
 
 
 def _wfpy(cwd: Path, *argv: str, **env: str) -> str:
+    """What the command says: a plan's stdout is its document, and what the
+    project's files print is on stderr."""
     done = _python(cwd, "-m", "wfpy.cli", *argv, **env)
     assert done.returncode == 0, done.stderr
-    return done.stdout
+    return done.stdout + done.stderr
 
 
 def _said(project: Path, *argv: str) -> dict[str, int]:

@@ -1214,12 +1214,28 @@ and Claude Code a turn as well.
   run's words as a warning. A connection written with a name
   (`connect(previous, stage.In)`) is not deleted, with its line. The feature
   `blockFrames` says to an editor that it can ask for all this.
+- **An editor can add an `elif` or an `else` to an `if`, and delete one.** Each frame of
+  the drawing says what can be done to it (`edits`), and the sidecar's `editScope`
+  does it. A part is deleted with all that is in it, and the connections to its nodes
+  with them. Where a line below then finds no node in some runs, the reply says the
+  line.
+- **A drawing says which text of each file it shows**, and an edit made on it is
+  refused where the file has changed since. The graph of `wfpy plan --format graph`
+  and of the sidecar has the words in `meta.sourceRevisions`, and an edit gives its
+  file's back as `expectedRevision`. Without it, an edit sent just after the file was
+  changed by hand could go to another block, since a block's id is its number. The
+  refusal says what to do: `The file has changed since this diagram was drawn. Wait
+  for the new drawing, then try again.` All of a drawing is of that one text of each
+  file, also where a file is saved while it is drawn: a node that had just been moved
+  into an `else` could be drawn there and at its old place.
 - **An edit can say which node it means.** Two arms of an `if` may each make a node of
   one name, and a `for` makes several by one line. `deleteNode`, `renameNode`,
   `updateNodeParameter` and `moveNode` take the node's `nodeId`, `nodeScope` and
   `nodeSource` from the drawing and edit the line that made it. An edit of one node of a
   loop changes the line that made them all, and the reply says so. Every other op takes
-  the three fields too.
+  the three fields too. Where the line is not in the part that the request names, or that
+  part no longer makes the node, the edit is refused and no other node of the name is
+  changed. A node that a helper makes is edited at the body's own line of it.
 - **The drawing shows the `if` and the `for` of a workflow's body as frames.**
   `wfpy plan --format graph` gives each block as an entry of `subgraphs`, whose
   title is the line as the file writes it (`if fast and limit > 3`). An `if` has
@@ -1937,6 +1953,11 @@ and Claude Code a turn as well.
   workflow's body it is Python's own `TypeError`.
 
 ### Fixed
+- **A `print` in a workflow's file no longer breaks its drawing.** `wfpy plan` wrote
+  the printed line on stdout before the JSON, and an editor could not read it. What
+  the file prints, at its top, in the workflow's body or through a program it starts,
+  goes to stderr now, and so it does for `wfpy models needed --json`. `wfpy run`, and
+  a plan written to a file with `--output`, print as before.
 - **An end given as the name alone of a workflow's port is written as the port.** The
   sidecar's `connect` with the source `Text` wrote `connect(Text, a.In)`, and the file
   failed with a `NameError`. It writes `connect("Text", a.In)` now, and refuses a name

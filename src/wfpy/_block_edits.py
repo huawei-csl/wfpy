@@ -100,6 +100,11 @@ class Reach(Reading):
             if not self._of(way, use.name)
         }
 
+    def given(self, stmt: cst.BaseStatement, name: str, been: str) -> set[bool]:
+        """Whether `name` has something at `stmt`, on each way there on which
+        `been` has something."""
+        return {bool(self._of(way, name)) for way in self.before(stmt) if self._of(way, been)}
+
     def _of(self, way: frozenset[str], name: str) -> list[str]:
         return [mark for mark in way if mark == name or mark.startswith(f"{name}@")]
 
@@ -396,6 +401,90 @@ def ways_without(
     return [
         read.without(dataclasses.replace(use, stmt=marked.now(use.stmt)), marks) for use in uses
     ]
+
+
+def given_through(
+    edit: Body,
+    name: str,
+    arms: Sequence[cst.CSTNode],
+    reading: Callable[[cst.FunctionDef, list[str]], Reach],
+) -> Callable[[cst.BaseStatement], set[bool]]:
+    """Of a statement of the body of `edit`, whether `name` has something there,
+    on each way through one of `arms` of an `if`: each the statement that holds
+    the arm, an `elif` or an `else`. Another name, given at the top of each, says
+    that a way was in it."""
+    marked, been = edit.copy(), "been_there"
+    mark = cst.SimpleStatementLine(
+        [cst.Assign([cst.AssignTarget(cst.Name(been))], cst.Integer("1"))]
+    )
+    for arm in arms:
+        holder = marked.now(arm)
+        lines = list(holder.body.body)
+        if isinstance(holder.body, cst.SimpleStatementSuite):
+            lines = [cst.SimpleStatementLine(lines)]
+        marked.change({id(holder): holder.with_changes(body=cst.IndentedBlock([mark, *lines]))})
+    read = reading(marked.fn, [name, been])
+    return lambda stmt: read.given(marked.now(stmt), name, been)
+
+
+def leaves(suite: cst.BaseSuite) -> bool:
+    """Whether a run may go out of the block `suite` otherwise than by its last
+    line: it ends the body, or the turn of a loop that the block is in."""
+
+    def found(node: cst.CSTNode, looping: bool) -> bool:
+        if isinstance(node, (cst.FunctionDef, cst.ClassDef, cst.Lambda)):
+            return False
+        if isinstance(node, (cst.Return, cst.Raise)):
+            return True
+        if isinstance(node, (cst.Break, cst.Continue)):
+            return not looping
+        inner = looping or isinstance(node, (cst.For, cst.While))
+        return any(found(child, inner) for child in node.children)
+
+    return found(suite, False)
+
+
+def changed_in(suite: cst.BaseSuite, lists: Collection[str]) -> set[str]:
+    """The names whose value a line of `suite` may change, and that no line of it
+    gives another value: `made.append(a)`, `made[0] = a`, and, of `lists` alone,
+    `made += [a]` and `fill(made)`."""
+    names, given, grown = set[str](), set[str](), set[str]()
+
+    def add(node: cst.BaseExpression) -> None:
+        while isinstance(node, (cst.Attribute, cst.Subscript)):
+            node = node.value
+        if isinstance(node, cst.Name):
+            names.add(node.value)
+
+    class _Changed(cst.CSTVisitor):
+        def visit_FunctionDef(self, node: cst.FunctionDef) -> bool:
+            return False
+
+        def visit_ClassDef(self, node: cst.ClassDef) -> bool:
+            return False
+
+        def visit_Expr(self, node: cst.Expr) -> None:
+            if isinstance(node.value, cst.Call):
+                if isinstance(node.value.func, cst.Attribute):
+                    add(node.value.func.value)
+                for arg in node.value.args:
+                    if isinstance(arg.value, cst.Name) and arg.value.value in lists:
+                        add(arg.value)
+
+        def visit_AssignTarget(self, node: cst.AssignTarget) -> None:
+            if isinstance(node.target, cst.Name):
+                given.add(node.target.value)
+            else:
+                add(node.target)
+
+        def visit_AugAssign(self, node: cst.AugAssign) -> None:
+            if isinstance(node.target, cst.Name):
+                grown.update({node.target.value}.intersection(lists))
+            else:
+                add(node.target)
+
+    suite.visit(_Changed())
+    return (names - bound_in(suite)) | (grown - given)
 
 
 def meeting(

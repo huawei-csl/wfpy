@@ -16,6 +16,7 @@ from pathlib import Path
 
 import pytest
 
+from wfpy._source_bytes import revision_of
 from wfpy.sidecar import FEATURES, SUPPORTED_OPS, _handle_request
 
 REPO = Path(__file__).resolve().parents[1]
@@ -1428,6 +1429,7 @@ def test_a_nested_workflows_parameters_tell_a_value_from_a_default(project: Path
             {"name": "label", "value": "hello", "type": "str", "required": True},
             {"name": "times", "value": 3, "type": "int", "defaultValue": "2"},
         ],
+        "sourceRevisions": {str(pair): revision_of(pair.read_text(encoding="utf-8"))},
     }
     first = _node(child["graph"], "first")
     assert first["meta"]["parameters"][0]["expression"] == "label * times"
@@ -1484,6 +1486,9 @@ def test_a_save_across_files_is_all_or_none(project: Path, monkeypatch: pytest.M
     )
     assert answer["status"] == "error"
     assert answer["diagnostic"]["code"] == "concurrent_source_modification"
+    assert answer["message"] == (
+        "'pair.py' was changed by something else during this edit. Nothing was written. Try again."
+    )
     assert {name: _text(project, name) for name in before} == before
 
 

@@ -1,7 +1,8 @@
 """The edits of an editor that draws Python's own `if` and `for` as frames.
 
-`createScope` writes one, `updateScope` changes its header, and `createNode` and
-`moveNode` take the part a node goes to. An edit of a node says which node it
+`createScope` writes one, `updateScope` changes its header, `editScope` adds a
+part and takes one out, and `createNode` and `moveNode` take the part a node goes
+to. An edit of a node says which node it
 means by what the drawing has of it (`nodeId`, `nodeScope`, `nodeSource`): two
 arms may make a node of one name, and a loop makes several by one line.
 
@@ -19,6 +20,7 @@ from typing import Any
 
 import pytest
 
+from wfpy._source_bytes import revision_of
 from wfpy.cli import _find_workflows, _load_module
 from wfpy.graph import export_graph_json
 from wfpy.runner import _build_workflow_graph
@@ -1305,6 +1307,258 @@ def test_a_line_that_makes_another_node_now_is_refused(file: Path, row: str, op:
     assert _body(file) == CHAIN
 
 
+#: The drawing was made without the `else` of the first block, which an edit has
+#: added since: the line that made the `s` of block:2.else makes the other one now.
+MOVED_DOWN = """\
+    if n > 1:
+        q = A()
+    else:
+        pass
+    if fast:
+        s = Sized(size=1)
+    else:
+        s = Sized(size=2)
+"""
+OLD, NOW = 6, 8
+GONE, LEFT_IN = "        s = Sized(size=2)\n", "        pass\n"
+#: Each edit of a node: its arguments, and the body it leaves when it is of the
+#: `s` of block:2.else.
+OF_A_NODE: dict[str, tuple[dict[str, Any], str]] = {
+    "deleteNode": ({"name": "s"}, MOVED_DOWN.replace(GONE, LEFT_IN)),
+    "renameNode": ({"old": "s", "new": "t"}, MOVED_DOWN.replace("s = S", "t = S")),
+    "updateNodeParameter": (
+        {"entity": "s", "parameterName": "size", "newValue": "7"},
+        MOVED_DOWN.replace("size=2", "size=7"),
+    ),
+    "moveNode": (
+        {"name": "s", "scope": "block:1.else"},
+        MOVED_DOWN.replace(GONE, LEFT_IN).replace(LEFT_IN, GONE, 1),
+    ),
+}
+IN_ELSE = {"nodeId": "node:scope:root:s", "nodeScope": "block:2.else"}
+AGAIN = "Draw the workflow again, then try again."
+
+
+def _on(file: Path, line: int) -> dict[str, Any]:
+    return {"nodeSource": {"file": str(file), "line": line + FIRST}}
+
+
+@pytest.mark.parametrize("op", OF_A_NODE)
+def test_a_line_in_another_part_than_the_request_says_is_refused(file: Path, op: str) -> None:
+    """The line alone decided, so the edit was made to the `s` of the other arm."""
+    args, after = OF_A_NODE[op]
+    file.write_text(HEAD + MOVED_DOWN, encoding="utf-8")
+    in_no_block = {"nodeId": IN_ELSE["nodeId"]}
+    for where in (IN_ELSE, in_no_block, {**IN_ELSE, "nodeScope": "scope:root"}):
+        reply = _ask(file, op, **args, **where, **_on(file, OLD))
+        words = f"Line 6 makes 's' in another part of the workflow now. {AGAIN}"
+        assert (reply.status, _in_body(reply.message)) == ("error", words)
+        assert reply.diagnostic["code"] == "node_not_found"
+        assert _body(file) == MOVED_DOWN
+    for where in (_on(file, NOW), {**IN_ELSE, **_on(file, NOW)}, IN_ELSE):
+        file.write_text(HEAD + MOVED_DOWN, encoding="utf-8")
+        reply = _ask(file, op, **args, **where)
+        assert (reply.status, _body(file)) == ("ok", after), reply.message
+
+
+@pytest.mark.parametrize("op", OF_A_NODE)
+def test_an_id_with_no_part_and_no_line_is_of_a_node_in_no_block(file: Path, op: str) -> None:
+    """The name alone is enough for an editor that sends nothing else."""
+    args, _after = OF_A_NODE[op]
+    in_no_block = {"nodeId": IN_ELSE["nodeId"]}
+    file.write_text(HEAD + MOVED_DOWN, encoding="utf-8")
+    reply = _ask(file, op, **args, **in_no_block)
+    words = f"'s' is made only inside an 'if' or a 'for' now. {AGAIN}"
+    assert (reply.status, reply.message) == ("error", words)
+    assert reply.diagnostic["code"] == "node_not_found"
+    assert _body(file) == MOVED_DOWN
+    assert _ask(file, op, **args).status == "ok"
+
+    own = "    s = Sized(size=3)\n"
+    file.write_text(HEAD + own + MOVED_DOWN, encoding="utf-8")
+    reply = _ask(file, op, **args, **in_no_block)
+    assert reply.status == "ok", reply.message
+    assert not _body(file).startswith(own)
+    if op != "renameNode":  # a name is changed wherever the body has it
+        assert "size=1" in _body(file) and "size=2" in _body(file)
+
+
+@pytest.mark.parametrize("op", OF_A_NODE)
+def test_a_copy_of_a_loop_is_found_by_its_part(file: Path, op: str) -> None:
+    """A drawing numbers the nodes of a loop, and the code has no such name."""
+    loop = "    for i in range(n):\n        s = Sized(size=2)\n"
+    args, _after = OF_A_NODE[op]
+    args = {key: "s_1" if value == "s" else value for key, value in args.items()}
+    if op == "moveNode":
+        args["scope"] = "scope:root"
+    bodies = []
+    for where in (_on(file, 2), {}):
+        file.write_text(HEAD + loop, encoding="utf-8")
+        reply = _ask(file, op, **args, nodeId="node:scope:root:s_1", nodeScope="block:1", **where)
+        assert reply.status == "ok", reply.message
+        bodies.append((_body(file), _said(reply)))
+    assert bodies[0] == bodies[1]
+    assert bodies[0][0] != loop
+    file.write_text(HEAD + loop, encoding="utf-8")
+    assert _ask(file, op, **args, nodeId="node:scope:root:s_1").status == "error"
+    assert _body(file) == loop
+
+
+#: Each way a body makes a node named `s`, once, with what the file has above it.
+MADE = "Sized(size=2)"
+HELPERS = """def helped(size):
+    made = Sized(size=size)
+    return made
+
+
+def two():
+    return Sized(size=1), Sized(size=2)
+
+
+def factory(size):
+    return lambda: Sized(size=size)
+
+
+"""
+CHILD = """@workflow(inputs={"A": str}, outputs={"B": str})
+def child(size: int = 1):
+    c = A()
+    connect("A", c.In)
+    connect(c.Out, "B")
+
+
+"""
+FORMS: dict[str, str] = {
+    "a-call": f"    s = {MADE}\n",
+    "on-many-lines": "    s = Sized(\n        size=2,\n    )\n",
+    "with-a-type": f"    s: Sized = {MADE}\n",
+    "two-names": f"    s = u = {MADE}\n",
+    "the-second-name": f"    u = s = {MADE}\n    u = A()\n",
+    "one-of-two": f"    s, u = {MADE}, A()\n",
+    "two-on-a-line": f"    u = A(); s = {MADE}\n",
+    "one-or-another": f"    s = {MADE} if fast else A()\n",
+    "a-name-in-an-expression": f"    if (s := {MADE}) is not None:\n        u = A()\n",
+    "a-name-of-a-loop": f"    for s in [{MADE}]:\n        pass\n",
+    "out-of-a-list": f"    row = [{MADE}]\n    s = row[0]\n",
+    "the-name-it-has-now": f"    u = {MADE}\n    s = u\n    u = A()\n",
+    "in-an-if": f"    if fast:\n        s = {MADE}\n",
+    "in-an-else": f"    if not fast:\n        u = A()\n    else:\n        s = {MADE}\n",
+    "in-a-for": f"    for i in range(1):\n        s = {MADE}\n",
+    "in-a-for-of-turns": f"    for i in range(n):\n        s = {MADE}\n",
+    "in-a-with": f"    with __import__('io').StringIO():\n        s = {MADE}\n",
+    "in-a-try": f"    try:\n        s = {MADE}\n    finally:\n        u = A()\n",
+    "in-a-while": f"    while True:\n        s = {MADE}\n        break\n",
+    **{f"on-the-line-of-{row}": body.replace("b", "s") for row, (body, _) in ON_ONE_LINE.items()},
+}
+OF_A_HELPER: dict[str, str] = {
+    "a-helper": "    s = helped(2)\n",
+    "a-helper-in-an-if": "    if fast:\n        s = helped(2)\n",
+    "a-helper-in-a-for": "    for i in range(n):\n        s = helped(2)\n",
+    "a-helper-of-two": "    u, s = two()\n",
+    "a-helper-of-two-in-an-if": "    if fast:\n        u, s = two()\n",
+    "a-factory": "    s = factory(2)()\n",
+    "a-helper-in-the-body": (
+        "    def inner(size):\n        return Sized(size=size)\n\n"
+        "    if fast:\n        s = inner(2)\n"
+    ),
+    "a-workflow": "    s = child(size=2)\n",
+    "a-workflow-in-an-if": "    if fast:\n        s = child(size=2)\n",
+}
+#: Of these the name is another line's than the one that made the node: the name
+#: alone takes that line out, and leaves the node.
+HANDED_ON = ("out-of-a-list", "the-name-it-has-now")
+
+
+@pytest.mark.parametrize(
+    ("form", "where"),
+    [(form, "here") for form in FORMS]
+    + [(form, at) for form in OF_A_HELPER for at in ("here", "elsewhere")],
+)
+def test_what_a_name_alone_can_do_the_line_and_the_part_do_too(
+    file: Path, form: str, where: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An edit that the name alone made was refused for good where the request
+    said the line too: of a helper's node, whose own line is in the helper
+    (``meta.source``), and of one of two that a line makes. Where the helper is
+    in another file, the workflow is under a decorator too, which hides nothing."""
+    classes, _, flow = HEAD.partition("@workflow")
+    flow, above = f"@workflow{flow}", HELPERS + CHILD
+    if where == "elsewhere":
+        (file.parent / "helpers_of_it.py").write_text(classes + above, encoding="utf-8")
+        monkeypatch.syspath_prepend(str(file.parent))
+        monkeypatch.delitem(sys.modules, "helpers_of_it", raising=False)
+        above = "from helpers_of_it import child, factory, helped, two\n\n\n"
+        classes = classes.replace("class Sized", "class Own") + "from helpers_of_it import Sized\n"
+        above, flow = f"{above}{WRAPPER.strip()}\n\n\n", f"@note\n{flow}"
+    text = classes + above + flow + {**FORMS, **OF_A_HELPER}[form]
+    file.write_text(text, encoding="utf-8")
+    node = next(node for node in _graph(file)["nodes"] if node["label"] == "s")
+    drawn = {"nodeId": node["id"]}
+    if node["scope"] != "scope:root":
+        drawn["nodeScope"] = node["scope"]
+    at = [node["location"]]
+    if node["meta"]["source"] != at[0]:
+        at.append(node["meta"]["source"])
+
+    for op, (args, _after) in OF_A_NODE.items():
+        args = {**args, "scope": "scope:root"} if op == "moveNode" else args
+        answers = []
+        for said in ({}, drawn, *({**drawn, "nodeSource": source} for source in at)):
+            file.write_text(text, encoding="utf-8")
+            reply = _ask(file, op, **args, **said)
+            left = file.read_text(encoding="utf-8")
+            answers.append((reply.status, left, reply.message, _said(reply)))
+        if reply.status == "ok":
+            assert answers[-1] == answers[2]  # and the same is said, by either line
+        by_name, *others = answers
+        for status, left, words, _warnings in others:
+            assert left == text or status == "ok"
+            if form in HANDED_ON and op in ("deleteNode", "moveNode"):
+                continue
+            if by_name[0] == "ok":
+                assert (status, left) == by_name[:2], (op, words)
+            else:
+                assert status == "error" or form == "with-a-type", (op, words)
+
+
+#: Two nodes of one drawing, deleted one after the other: their names and parts,
+#: and what the second is made in when the first is gone.
+TWO_GONE = {
+    "in-one-part": (
+        "    if fast:\n        a = A()\n        b = B()\n        connect(a.Out, b.In)\n",
+        ("a", "block:1.then"),
+        ("b", "block:1.then"),
+        "    if fast:\n        pass\n",
+    ),
+    "one-name-in-two-arms": (
+        "    if fast:\n        a = A()\n    else:\n        a = B()\n    connect('Text', a.In)\n",
+        ("a", "block:1.then"),
+        ("a", "block:1.else"),
+        "    if fast:\n        pass\n    else:\n        pass\n",
+    ),
+    "in-a-block-and-in-none": (
+        "    a = A()\n    if fast:\n        a = B()\n",
+        ("a", "block:1.then"),
+        ("a", None),
+        "    if fast:\n        pass\n",
+    ),
+}
+
+
+@pytest.mark.parametrize("turned", [False, True], ids=["in-order", "the-last-first"])
+@pytest.mark.parametrize("row", TWO_GONE)
+def test_two_nodes_deleted_one_after_the_other_both_go(file: Path, row: str, turned: bool) -> None:
+    """The second has no line: the one of its drawing is of the older text."""
+    body, one, other, after = TWO_GONE[row]
+    file.write_text(HEAD + body, encoding="utf-8")
+    for name, part in (other, one) if turned else (one, other):
+        said = {"nodeId": f"node:scope:root:{name}", **({"nodeScope": part} if part else {})}
+        reply = _ask(file, "deleteNode", name=name, **said)
+        assert reply.status == "ok", reply.message
+    assert _body(file) == after
+    _graph(file)
+
+
 SPARE = """
 
 @config(env={})
@@ -1364,6 +1618,7 @@ REQUESTS: dict[str, dict[str, Any]] = {
     "moveNode": {"name": "a"},
     "createScope": {"kind": "if", "title": "fast"},
     "updateScope": {"scope": "block:1", "title": "not fast"},
+    "editScope": {"scope": "block:1", "edit": "add-else"},
 }
 
 
@@ -1397,6 +1652,415 @@ def test_every_op_takes_what_an_editor_says_of_a_node(tmp_path: Path, op: str) -
     assert answers[0][:2] == answers[1][:2] == ("ok", "ok")
     # Without them `moveNode` writes its node anew, wherever that stands.
     assert answers[0][2] == answers[1][2] or op == "moveNode"
+
+
+@pytest.mark.parametrize("op", [*_MUTATION_OPS, "checkConnection"])
+def test_every_op_is_held_to_the_text_it_was_asked_on(tmp_path: Path, op: str) -> None:
+    """With the word of an older text it is refused and nothing is written; with
+    that of the file it is made, and its answer has the word of the file after
+    it, from which the next edit goes on."""
+    head = HEAD.replace('{"Text": str}', '{"Text": str, "Spare": str}')
+    text = head + CHAIN + "    c = Sized(size=1)\n    if fast:\n        pass\n" + SPARE
+    file = tmp_path / "flow.py"
+    file.write_text(text, encoding="utf-8")
+    args = dict(REQUESTS["connect" if op == "checkConnection" else op])
+    if op not in OF_A_CLASS:
+        args["workflow"] = "flow"
+
+    def ask(of: str) -> Any:
+        said = {**args, "expectedRevision": revision_of(of)}
+        return _handle_request({"file": str(file), "op": f"wfpy.{op}", "args": said})
+
+    stale = ask(text + "\n")
+    assert (stale.status, stale.diagnostic["code"]) == ("error", "concurrent_source_modification")
+    assert stale.message == (
+        "The file has changed since this diagram was drawn. "
+        "Wait for the new drawing, then try again."
+    )
+    assert stale.revision == revision_of(text)
+    assert file.read_text(encoding="utf-8") == text
+
+    reply = ask(text)
+    after = file.read_text(encoding="utf-8")
+    assert (reply.status, reply.revision) == ("ok", revision_of(after)), reply.message
+    assert op != "checkConnection" or after == text
+
+
+# ── editScope: the parts of an `if` ───────────────────────────────────
+
+
+def _edges_of_a_run(file: Path, given: str) -> list[str]:
+    """`_edges` of the file with other default arguments (`n: int = 1`)."""
+    name = given.partition(":")[0]
+    text = file.read_text(encoding="utf-8")
+    old = next(one for one in ("n: int = 3", "fast: bool = True") if one.startswith(name + ":"))
+    other = file.with_name("other_arguments.py")
+    other.write_text(text.replace(old, given), encoding="utf-8")
+    return _edges(other)
+
+
+SLOW_RUN = "fast: bool = False"
+OF_A = "    if fast:\n        a = A()\n        connect('Text', a.In)\n"
+#: The body, the edit, the body it leaves, the answer, and the connections of a
+#: run without `fast` before and after it.
+PARTS: dict[str, tuple[str, dict[str, str], str, dict[str, Any], tuple[list[str], list[str]]]] = {
+    "an-else": (
+        OF_A + "        # the end of it\n\n    # below\n    b = B()\n",
+        {"scope": "block:1", "edit": "add-else"},
+        OF_A + "        # the end of it\n    else:\n        pass\n\n    # below\n    b = B()\n",
+        {"scope": "block:1.else"},
+        ([], []),
+    ),
+    "an-elif-above-the-else": (
+        OF_A
+        + "    # two\n    elif n > 9:  # many\n        pass\n\n"
+        + "    # the rest\n    else:\n        connect('Text', 'Result')\n",
+        {"scope": "block:1", "edit": "add-elif", "title": "n > 1"},
+        OF_A
+        + "    # two\n    elif n > 9:  # many\n        pass\n    elif n > 1:\n        pass\n\n"
+        + "    # the rest\n    else:\n        connect('Text', 'Result')\n",
+        {"scope": "block:1.elif2"},
+        (["Text->Result"], []),
+    ),
+    "an-elif-where-there-is-no-else": (
+        OF_A,
+        {"scope": "block:1", "edit": "add-elif", "title": "n > 1"},
+        OF_A + "    elif n > 1:\n        pass\n",
+        {"scope": "block:1.elif1"},
+        ([], []),
+    ),
+    "an-else-in-a-body-of-another-indent": (
+        "    for i in range(1):\n      if fast:\n         a = A()\n      # end\n",
+        {"scope": "block:2", "edit": "add-else"},
+        "    for i in range(1):\n      if fast:\n         a = A()\n"
+        "      else:\n         pass\n      # end\n",
+        {"scope": "block:2.else"},
+        ([], []),
+    ),
+    "an-else-of-an-if-on-one-line": (
+        "    if fast: a = A()\n    b = B()\n",
+        {"scope": "block:1", "edit": "add-else"},
+        "    if fast: a = A()\n    else:\n        pass\n    b = B()\n",
+        {"scope": "block:1.else"},
+        ([], []),
+    ),
+    "an-elif-of-an-if-on-one-line": (
+        "    if fast: a = A()\n    else: connect('Text', 'Result')\n",
+        {"scope": "block:1", "edit": "add-elif", "title": "n > 1"},
+        "    if fast: a = A()\n    elif n > 1:\n        pass\n"
+        "    else: connect('Text', 'Result')\n",
+        {"scope": "block:1.elif1"},
+        (["Text->Result"], []),
+    ),
+    "an-elif-gone": (
+        OF_A
+        + "    # two or more\n    elif n > 1:  # many\n        b = B()\n        # its end\n\n"
+        + "    # the rest\n    else:\n        connect('Text', 'Result')\n    # below\n",
+        {"scope": "block:1.elif1", "edit": "delete-part"},
+        OF_A + "\n    # the rest\n    else:\n        connect('Text', 'Result')\n    # below\n",
+        {},
+        ([], ["Text->Result"]),
+    ),
+    "an-else-gone-with-the-blocks-in-it": (
+        OF_A
+        + "    else:\n        for i in range(1):\n            connect('Text', 'Result')\n"
+        + "    # below\n    for k in range(n):\n        b = B()\n",
+        {"scope": "block:1.else", "edit": "delete-part"},
+        OF_A + "    # below\n    for k in range(n):\n        b = B()\n",
+        {"renamedScopes": {"block:3": "block:2"}},
+        (["Text->Result"], []),
+    ),
+    "the-else-of-a-for-gone": (
+        "    for i in range(n):\n        a = A()\n        if fast:\n            break\n"
+        "    else:\n        connect('Text', 'Result')\n",
+        {"scope": "block:1.else", "edit": "delete-part"},
+        "    for i in range(n):\n        a = A()\n        if fast:\n            break\n",
+        {},
+        (["Text->Result"], []),
+    ),
+    "a-connection-below-to-a-node-of-the-part": (
+        "    c = B()\n" + OF_A + "    else:\n        b = B()\n    if not fast:\n"
+        "        connect(b.Out, c.In)\n    connect('Text', 'Result')\n",
+        {"scope": "block:1.else", "edit": "delete-part"},
+        "    c = B()\n" + OF_A + "    if not fast:\n        pass\n    connect('Text', 'Result')\n",
+        {},
+        (["Text->Result", "b.Out->c.In"], ["Text->Result"]),
+    ),
+    "an-elif-whose-runs-go-to-an-else-that-makes-the-node": (
+        "    if fast:\n        z = A()\n    elif n > 1:\n        z = B()\n    else:\n"
+        "        z = Sized(size=n)\n        connect('Text', z.In)\n    connect(z.Out, 'Result')\n",
+        {"scope": "block:1.elif1", "edit": "delete-part"},
+        "    if fast:\n        z = A()\n    else:\n"
+        "        z = Sized(size=n)\n        connect('Text', z.In)\n    connect(z.Out, 'Result')\n",
+        {},
+        (["z.Out->Result"], ["Text->z.In", "z.Out->Result"]),
+    ),
+}
+
+
+@pytest.mark.parametrize("row", PARTS)
+def test_a_part_of_an_if_is_written_or_taken_out(file: Path, row: str) -> None:
+    """The answer says the id of a part only where the edit made one: an editor
+    gives that id a new place in the diagram."""
+    body, args, after, answer, (before, now) = PARTS[row]
+    file.write_text(HEAD + body, encoding="utf-8")
+    assert _edges_of_a_run(file, SLOW_RUN) == before
+    fast = _edges(file)
+    reply = _ask(file, "editScope", **args)
+    assert (reply.status, _said(reply), _body(file)) == ("ok", [], after), reply.message
+    assert (reply.diagnostic or {}) == answer
+    assert _edges_of_a_run(file, SLOW_RUN) == now
+    assert _edges(file) == fast
+    if "scope" in answer:
+        assert _frames(file)[answer["scope"]] == []
+
+
+OF_THREE = """\
+    for i in range(1):
+        if n > 8:
+            a = A()
+        elif n > 5:
+            if fast:
+                b = A()
+        elif n > 2:
+            for k in range(n):
+                c = A()
+            else:
+                d = B()
+        else:
+            if fast:
+                e = B()
+    if fast:
+        f = A()
+    else:
+        g = A()
+"""
+
+
+SIXTH = {f"block:6{part}": f"block:5{part}" for part in ("", ".then", ".else")}
+#: The part, the edit, the part it made, the frames that go, the new ids.
+NEW_IDS: dict[str, tuple[str, str, str | None, set[str], dict[str, str]]] = {
+    "the-first-elif-gone": (
+        "block:2.elif1",
+        "delete-part",
+        None,
+        {"block:2.elif1", "block:3", "block:3.then"},
+        {
+            "block:2.elif2": "block:2.elif1",
+            "block:4": "block:3",
+            "block:4.else": "block:3.else",
+            "block:5": "block:4",
+            "block:5.then": "block:4.then",
+            **SIXTH,
+        },
+    ),
+    "the-else-gone": (
+        "block:2.else",
+        "delete-part",
+        None,
+        {"block:2.else", "block:5", "block:5.then"},
+        SIXTH,
+    ),
+    "the-else-of-a-for-gone": ("block:4.else", "delete-part", None, {"block:4.else"}, {}),
+    "one-more-elif": ("block:2", "add-elif", "block:2.elif3", set(), {}),
+    "an-else": ("block:5", "add-else", "block:5.else", set(), {}),
+}
+
+
+@pytest.mark.parametrize("row", NEW_IDS)
+def test_an_edit_of_the_parts_says_every_id_that_changed(file: Path, row: str) -> None:
+    """`scope` is the part the edit made: one that has the number of a deleted
+    part now is a renamed one alone."""
+    scope, edit, made, gone, renamed = NEW_IDS[row]
+    file.write_text(HEAD + OF_THREE, encoding="utf-8")
+
+    def lines() -> dict[str, str]:
+        """The first line of each frame, by its id."""
+        text = file.read_text(encoding="utf-8").splitlines()
+        _root, *frames = _graph(file)["subgraphs"]
+        return {frame["id"]: text[frame["source"]["line"] - 1] for frame in frames}
+
+    before = lines()
+    title = {"title": "n > 1"} if edit == "add-elif" else {}
+    reply = _ask(file, "editScope", scope=scope, edit=edit, **title)
+    assert (reply.status, _said(reply)) == ("ok", []), reply.message
+    assert (reply.diagnostic or {}) == {
+        **({"scope": made} if made else {}),
+        **({"renamedScopes": renamed} if renamed else {}),
+    }
+    kept = {renamed.get(one, one): line for one, line in before.items() if one not in gone}
+    assert {one: line for one, line in lines().items() if one != made} == kept
+
+
+Z_OR = "    if fast:\n        z = A()\n"
+STILL = "still uses 'z', and some runs do not make it now. In those, that line fails."
+DELETE_ELSE = {"scope": "block:1.else", "edit": "delete-part"}
+ADD_ELIF = {"scope": "block:1", "edit": "add-elif", "title": "n > 1"}
+#: An edit after which a run without `fast` does not build, and did before.
+NOW_MISSING: dict[str, tuple[str, dict[str, str], str]] = {
+    "an-elif-above-an-else-that-makes-it": (
+        Z_OR + "    else:\n        z = B()\n" + BELOW,
+        ADD_ELIF,
+        f"Line 7 {STILL}",
+    ),
+    "an-elif-above-an-else-that-ends-the-body": (
+        Z_OR + "    else:\n        return\n" + BELOW,
+        ADD_ELIF,
+        f"Line 7 {STILL}",
+    ),
+    "the-else-gone": (
+        Z_OR + "    else:\n        z = B()\n" + BELOW,
+        DELETE_ELSE,
+        f"Line 3 {STILL}",
+    ),
+    "the-else-that-ended-the-body-gone": (
+        Z_OR + "    else:\n        return\n" + BELOW,
+        DELETE_ELSE,
+        f"Line 3 {STILL}",
+    ),
+    "an-elif-gone-above-an-else-without-it": (
+        Z_OR + "    elif n > 1:\n        z = B()\n    else:\n        b = B()\n" + BELOW,
+        {"scope": "block:1.elif1", "edit": "delete-part"},
+        f"Line 5 {STILL}",
+    ),
+    "a-list-the-else-filled": (
+        "    made = []\n    if fast:\n        made.append(A())\n    else:\n"
+        "        made.append(B())\n    connect(made[0].Out, 'Result')\n",
+        DELETE_ELSE,
+        "Line 4 uses 'made', and the deleted part changed it. Check that line.",
+    ),
+    "a-list-the-else-makes-longer": (
+        "    made = []\n    if fast:\n        made += [A()]\n    else:\n"
+        "        made += [B()]\n    connect(made[0].Out, 'Result')\n",
+        DELETE_ELSE,
+        "Line 4 uses 'made', and the deleted part changed it. Check that line.",
+    ),
+    "a-list-the-else-fills": (
+        "    made = []\n    if fast:\n        made.append(A())\n    else:\n"
+        "        made.append(B())\n    connect(made[0].Out, 'Result')\n",
+        ADD_ELIF,
+        "Line 8 uses 'made', which the 'else' changes and the new 'elif' does not. Check that "
+        "line.",
+    ),
+}
+
+
+@pytest.mark.parametrize("row", NOW_MISSING)
+def test_a_part_that_runs_no_longer_take_says_the_line_they_fail_at(file: Path, row: str) -> None:
+    body, args, words = NOW_MISSING[row]
+    file.write_text(HEAD + body, encoding="utf-8")
+    _edges_of_a_run(file, SLOW_RUN)
+    reply = _ask(file, "editScope", **args)
+    assert (reply.status, _said(reply)) == ("ok", [words]), reply.message
+    assert [one["code"] for one in reply.diagnostic["warnings"]] == ["node_not_sure"]
+    _graph(file)
+    with pytest.raises((UnboundLocalError, IndexError)):
+        _edges_of_a_run(file, SLOW_RUN)
+
+
+@pytest.mark.parametrize(
+    ("body", "args"),
+    [
+        (Z_OR + "    else:\n        b = B()\n" + BELOW, ADD_ELIF),
+        (Z_OR + "    else:\n        b = B()\n" + BELOW, DELETE_ELSE),
+        (Z_OR + BELOW, {**ADD_ELIF, "edit": "add-else"}),
+        ("    z = B()\n" + Z_OR + "    else:\n        z = A()\n" + BELOW, DELETE_ELSE),
+    ],
+    ids=["an-elif", "no-else", "an-else", "one-made-above"],
+)
+def test_nothing_is_said_of_runs_that_find_what_they_found(
+    file: Path, body: str, args: dict[str, str]
+) -> None:
+    file.write_text(HEAD + body, encoding="utf-8")
+    reply = _ask(file, "editScope", **args)
+    assert (reply.status, _said(reply)) == ("ok", []), reply.message
+
+
+AGAIN = "Draw the workflow again, then try again."
+FOR_ALONE = "    for i in range(n):\n        a = A()\n"
+WITH_ELSE = OF_A + "    else:\n        b = B()\n"
+#: The body, the edit, and the code and the words of its refusal.
+NO_PART_EDIT: dict[str, tuple[str, dict[str, str], str, str]] = {
+    "a-line-still-uses-a-value-of-it": (
+        OF_A + "    else:\n        size = 2\n    b = Sized(size=size)\n",
+        DELETE_ELSE,
+        "node_in_use",
+        "Not deleted: line 6 still uses 'size' ('b = Sized(size=size)'). Change that line in the "
+        "file, then try again.",
+    ),
+    "a-function-uses-a-node-of-it": (
+        WITH_ELSE + "\n    def wire():\n        connect(b.Out, 'Result')\n\n    wire()\n",
+        DELETE_ELSE,
+        "node_in_use",
+        "Not deleted: line 10 calls wire(), which uses 'b'. Change that function in the file, then "
+        "try again.",
+    ),
+    "a-condition-gives-a-name-used-below": (
+        OF_A + "    elif (m := n) > 1:\n        pass\n    elif n:\n        b = Sized(size=m)\n",
+        {"scope": "block:1.elif1", "edit": "delete-part"},
+        "node_in_use",
+        "Not deleted: line 7 still uses 'm' ('b = Sized(size=m)'). Change that line in the file, "
+        "then try again.",
+    ),
+    "then": (
+        WITH_ELSE,
+        {"scope": "block:1.then", "edit": "delete-part"},
+        "scope_edit_not_offered",
+        "'then' cannot be deleted: an 'if' needs it. Take the 'if' out in the file.",
+    ),
+    "a-second-else": (
+        WITH_ELSE,
+        {"scope": "block:1", "edit": "add-else"},
+        "scope_edit_not_offered",
+        f"This 'if' has an 'else' already. {AGAIN}",
+    ),
+    "an-else-for-a-for": (
+        FOR_ALONE,
+        {"scope": "block:1", "edit": "add-else"},
+        "scope_edit_not_offered",
+        f"That cannot be done to this block now. {AGAIN}",
+    ),
+    "a-whole-block": (
+        WITH_ELSE,
+        {"scope": "block:1", "edit": "delete-part"},
+        "scope_edit_not_offered",
+        f"That cannot be done to this block now. {AGAIN}",
+    ),
+    "a-name-made-below": (
+        OF_A + "    later = 2\n",
+        {"scope": "block:1", "edit": "add-elif", "title": "later > 1"},
+        "name_not_bound",
+        "'later' is made only at line 4, below where the condition uses it. Move it up, or use "
+        "another name.",
+    ),
+    "a-name-made-in-the-if": (
+        OF_A + "        inside = 2\n",
+        {"scope": "block:1", "edit": "add-elif", "title": "inside > 1"},
+        "name_not_bound",
+        "'inside' is made only at line 4, below where the condition uses it. Move it up, or use "
+        "another name.",
+    ),
+}
+
+
+@pytest.mark.parametrize("row", NO_PART_EDIT)
+def test_an_edit_of_a_part_is_refused_in_words(file: Path, row: str) -> None:
+    body, args, code, words = NO_PART_EDIT[row]
+    file.write_text(HEAD + body, encoding="utf-8")
+    reply = _ask(file, "editScope", **args)
+    assert (reply.status, _in_body(reply.message)) == ("error", words)
+    assert reply.diagnostic["code"] == code
+    assert _body(file) == body
+
+
+@pytest.mark.parametrize("row", [row for row, (kind, *_) in NO_BLOCK.items() if kind == "if"])
+def test_the_condition_of_an_elif_is_held_to_the_rules_of_a_new_if(file: Path, row: str) -> None:
+    _kind, title, words = NO_BLOCK[row]
+    body = CHAIN + "    if fast:\n        pass\n"
+    file.write_text(HEAD + body, encoding="utf-8")
+    reply = _ask(file, "editScope", scope="block:1", edit="add-elif", title=title)
+    assert (reply.status, _in_body(reply.message)) == ("error", words)
+    assert _body(file) == body
 
 
 # ── names of two arms, and what an edit leaves in one ─────────────────

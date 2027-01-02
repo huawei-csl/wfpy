@@ -123,6 +123,11 @@ def _frames(graph: dict[str, Any]) -> list[str]:
 # ── The two bodies of the sketch ──────────────────────────────────────
 
 
+ADD_ELIF = {"id": "add-elif", "label": "Add elif…", "ask": "Condition, for example: n > 1"}
+ADD_ELSE = {"id": "add-else", "label": "Add else"}
+DELETE_PART = {"id": "delete-part", "label": "Delete this part"}
+
+
 def test_an_if_is_a_frame_with_one_for_each_arm(tmp_path: Path) -> None:
     graph = _graph(tmp_path, SKETCH_IF)
 
@@ -150,6 +155,7 @@ def test_an_if_is_a_frame_with_one_for_each_arm(tmp_path: Path) -> None:
             "editTitlePrompt": "Condition",
             "column": True,
             "source": {"file": file, "line": LINE, "endLine": LINE + 7},
+            "edits": [ADD_ELIF],
             "children": ["block:1.then", "block:1.else"],
             "nodes": [],
         },
@@ -174,6 +180,7 @@ def test_an_if_is_a_frame_with_one_for_each_arm(tmp_path: Path) -> None:
             "edgesThrough": True,
             "source": {"file": file, "line": LINE + 5, "endLine": LINE + 7},
             "accepts": True,
+            "edits": [DELETE_PART],
             "inactive": True,
             "note": "not built: the condition is true",
             "children": [],
@@ -568,6 +575,53 @@ def test_the_sidecar_says_the_same_frames(tmp_path: Path) -> None:
     assert [_said_apart(frame, "nodes") for frame in frames] == [
         _said_apart(frame, "nodes") for frame in document
     ]
+
+
+OFFERED = f"""{HEAD}{IO}def flow(n: int = 3, fast: bool = True):
+    if fast:
+        a = A()
+    elif n > 2:
+        for i in range(n):
+            b = B()
+        else:
+            c = A()
+    else:
+        d = B()
+    if n: e = A()
+"""
+
+
+def test_every_drawing_offers_the_edits_a_frame_can_take(tmp_path: Path) -> None:
+    """A part that was not built is edited as one that was. Nothing is offered
+    of a file with a fault, which no edit takes."""
+    file = tmp_path / "flow.py"
+
+    def offered(frames: list[dict[str, Any]]) -> dict[str, Any]:
+        return {frame["id"]: frame["edits"] for frame in frames if "edits" in frame}
+
+    def sidecar() -> list[dict[str, Any]]:
+        asked = {"file": str(file), "op": "wfpy.exportWorkflowGraph"}
+        reply = _handle_request({**asked, "args": {"workflow": "flow"}})
+        frames: list[dict[str, Any]] = (reply.diagnostic or {})["graph"]["scopes"]
+        return frames
+
+    graph = _build_workflow_graph(_workflow(tmp_path, OFFERED))
+    unbuilt = export_graph_json(graph, sources=Sources(unbuilt=True))["graph"]
+    drawings = [_graph(tmp_path, OFFERED)["subgraphs"], unbuilt["subgraphs"], sidecar()]
+    drawings.append(_read(tmp_path, OFFERED)["subgraphs"])
+    assert [offered(frames) for frames in drawings] == [
+        {
+            "block:1": [ADD_ELIF],
+            "block:1.elif1": [DELETE_PART],
+            "block:1.else": [DELETE_PART],
+            "block:2.else": [DELETE_PART],
+            "block:3": [ADD_ELIF, ADD_ELSE],
+        }
+    ] * 4
+
+    fault = _read(tmp_path, OFFERED + "    x = (\n")
+    assert len(fault["subgraphs"]) == len(drawings[0])
+    assert (offered(fault["subgraphs"]), offered(sidecar())) == ({}, {})
 
 
 def test_each_workflow_of_a_hierarchy_has_the_frames_of_its_own_body(tmp_path: Path) -> None:
