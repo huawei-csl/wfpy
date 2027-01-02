@@ -228,11 +228,17 @@ class BodyNames:
                 self.flow_names.add(name)
                 self._in_flow.append((name, place[0], loop))
         self._at: dict[MadeAt, list[ast.stmt]] = {}
-        self._statements: list[ast.stmt] = []
+        # What the statements evaluate themselves, by each line it is on: a
+        # node is asked for by its line, and a body has as many as nodes.
+        self._on_line: dict[int, list[tuple[ast.stmt, ast.AST]]] = {}
         stack: list[ast.stmt] = list(function.body)
         while stack:
             statement = stack.pop()
-            self._statements.append(statement)
+            for expression in _own_expressions(statement):
+                first = getattr(expression, "lineno", None)
+                if first is not None:
+                    for line in range(first, (getattr(expression, "end_lineno", 0) or first) + 1):
+                        self._on_line.setdefault(line, []).append((statement, expression))
             if isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
                 continue
             for field in ("body", "orelse", "finalbody", "handlers", "cases"):
@@ -281,24 +287,24 @@ class BodyNames:
         if known is not None:
             return known
         found: list[ast.stmt] = []
-        for statement in self._statements:
-            for expression in _own_expressions(statement):
-                start = (getattr(expression, "lineno", 0), getattr(expression, "col_offset", 0))
-                end = (
-                    getattr(expression, "end_lineno", None) or start[0],
-                    getattr(expression, "end_col_offset", None) or start[1],
+        for statement, expression in self._on_line.get(line, ()):
+            if found and found[-1] is statement:
+                continue
+            start = (getattr(expression, "lineno", 0), getattr(expression, "col_offset", 0))
+            end = (
+                getattr(expression, "end_lineno", None) or start[0],
+                getattr(expression, "end_col_offset", None) or start[1],
+            )
+            if column is None:
+                holds = any(
+                    isinstance(node, ast.Call)
+                    and node.lineno <= line <= (node.end_lineno or node.lineno)
+                    for node in ast.walk(expression)
                 )
-                if column is None:
-                    holds = start[0] <= line <= end[0] and any(
-                        isinstance(node, ast.Call)
-                        and node.lineno <= line <= (node.end_lineno or node.lineno)
-                        for node in ast.walk(expression)
-                    )
-                else:
-                    holds = start <= (line, column) < end or start == end == (line, column)
-                if holds:
-                    found.append(statement)
-                    break
+            else:
+                holds = start <= (line, column) < end or start == end == (line, column)
+            if holds:
+                found.append(statement)
         self._at[(line, column)] = found
         return found
 

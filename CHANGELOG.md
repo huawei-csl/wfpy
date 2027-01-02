@@ -1262,6 +1262,9 @@ and Claude Code a turn as well.
   decorator calls the function, so that an editor could not change it. It now has the
   name that the function gives it, and its line there. As above, a stopped or failed
   run of such a workflow that an earlier wfpy made is not resumed.
+- **The sidecar draws a workflow of many nodes in less time.** It read the
+  workflow's file again for each node, and the file the node's task is imported from:
+  100 nodes whose tasks are in a file of 1,200 lines took 27 s, and take 1 s.
 - **A run's trace and its live file cost less.** Both were made anew from the
   whole graph at every firing. For a chain of 100 nodes and 100 values, a run took
   65 s and 890 MB of memory, and takes 30 s and 62 MB.

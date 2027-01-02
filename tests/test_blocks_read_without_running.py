@@ -18,6 +18,8 @@ from typing import Any
 
 import pytest
 
+from test_port_edits_follow_nodes import _calls
+from wfpy import rewrite
 from wfpy._block_frames import Sources
 from wfpy._graph_export import export_graph_json
 from wfpy._static_plan import static_graph_document
@@ -938,3 +940,75 @@ def test_another_workflow_of_the_name_is_not_read_for_it(tmp_path: Path) -> None
     asked = export_graph_json(graph, ((), {}), Sources(unbuilt=True))
 
     assert asked == export_graph_json(graph)
+
+
+#: The body of a workflow of so many blocks, or of so many nodes and no block.
+SIZED = {
+    "ifs": lambda n: "last = A()\n" + "".join(
+        f"if f > {i}:\n    b{i} = A()\n    connect(last.Out, b{i}.In)\n"
+        f"else:\n    b{i} = B()\n    connect(last.Out, b{i}.In)\nlast = b{i}\n"
+        for i in range(n)
+    ),
+    "elifs": lambda n: (
+        "a = A()\nif f == 0:\n    b = A()\n"
+        + "".join(f"elif f == {i + 1}:\n    b = B()\n    connect(a.Out, b.In)\n" for i in range(n))
+    ),
+    "fors": lambda n: "a = A()\n" + "".join(
+        f"for i in range(f):\n    b{i} = B()\n    connect(a.Out, b{i}.In)\n" for i in range(n)
+    ),
+    "nodes": lambda n: "a = A()\n" + "".join(
+        f"b{i} = B()\nconnect(a.Out, b{i}.In)\n" for i in range(n)
+    ),
+}  # fmt: skip
+#: What an editor asks of such a body: its drawing, and one connection more.
+ASKED: dict[str, dict[str, Any]] = {
+    "exportWorkflowGraph": {},
+    "connect": {
+        "from_port": {"type": "workflow", "name": "Y"},
+        "to_port": {"type": "actor", "actor": "z", "port": "In"},
+    },
+}
+
+
+@pytest.mark.parametrize(
+    ("form", "op"),
+    [*((form, "exportWorkflowGraph") for form in SIZED), ("ifs", "connect"), ("elifs", "connect")],
+)
+def test_the_work_grows_with_the_body(tmp_path: Path, form: str, op: str) -> None:
+    """Twice the blocks are twice the calls, and not four times: each node had
+    the whole file written out and read again, and every statement looked at."""
+    work = []
+    for size in (1, 15, 30):  # the first has the imports
+        path = tmp_path / f"{size}.py"
+        body = textwrap.indent(SIZED[form](size) + "z = C()\n", "    ")
+        path.write_text(f"{HEAD}def flow(f: int = 1) -> None:\n{body}", encoding="utf-8")
+        request = {"file": str(path), "op": f"wfpy.{op}", "args": {"workflow": "flow", **ASKED[op]}}
+        count, reply = _calls(lambda: _handle_request(request))
+        assert reply.status == "ok", reply.message
+        work.append(count)
+
+    assert work[2] < 2.3 * work[1], work
+
+
+def test_a_file_that_has_the_tasks_is_read_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """It was read again for each node, to ask whether its type is a workflow."""
+    tasks, _, flow = HEAD.rpartition("@workflow(")
+    (tmp_path / "tasks.py").write_text(tasks, encoding="utf-8")
+    top = f"from tasks import A, B, C\nfrom wfpy import connect, workflow\n\n\n@workflow({flow}"
+    path = tmp_path / "flow.py"
+    body = textwrap.indent(SIZED["ifs"](10), "    ")
+    path.write_text(f"{top}def flow(f: int = 1) -> None:\n{body}", encoding="utf-8")
+    read, load = [], rewrite.load_drawable_module
+    monkeypatch.setattr(
+        rewrite, "load_drawable_module", lambda file: read.append(file) or load(file)
+    )
+
+    request = {"file": str(path), "op": "wfpy.exportWorkflowGraph", "args": {"workflow": "flow"}}
+    reply = _handle_request(request)
+
+    assert reply.status == "ok", reply.message
+    refs = [node.get("ref") for node in reply.diagnostic["graph"]["nodes"]]
+    assert (refs.count("A"), refs.count("B")) == (11, 10)
+    assert read.count(str(tmp_path / "tasks.py")) == 1

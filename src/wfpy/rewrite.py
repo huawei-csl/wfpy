@@ -4357,6 +4357,9 @@ class RewriteEngine:
         self._read_workflows: tuple[cst.Module, list[cst.FunctionDef]] | None = None
         self._read_once: tuple[cst.Module, dict[tuple[str, int, str], Any]] | None = None
         self._call_makes: dict[str, bool | None] = {}
+        # Each other file a drawing looks for a nested workflow in, read once:
+        # every node asks whether its type is one.
+        self._files_drawn: dict[str, tuple[RewriteEngine, tuple[SourceFault, ...]]] = {}
         # The sidecar's `checkConnection`: a `connect` nothing is written of.
         self.dry_run = False
         # Inside an op: an op another op calls is checked with it, once.
@@ -4602,10 +4605,13 @@ class RewriteEngine:
             # Drawn, not edited: a nested file with a syntax fault is read
             # from its repaired text, and its graph says what was repaired.
             try:
-                nested_module, nested_source, faults = load_drawable_module(module_file)
+                if module_file not in self._files_drawn:
+                    module, source, faults = load_drawable_module(module_file)
+                    engine = RewriteEngine(module_file, module, source, faults)
+                    self._files_drawn[module_file] = engine, faults
             except cst.ParserSyntaxError as refused:
                 return unparsed_file_graph(module_file, workflow_type, refused=refused)
-            nested_engine = RewriteEngine(module_file, nested_module, nested_source, faults)
+            nested_engine, faults = self._files_drawn[module_file]
             if workflow_type in visited:
                 return {
                     "workflow": workflow_type,
@@ -4625,7 +4631,7 @@ class RewriteEngine:
                 )
             except RewriteError:
                 continue
-            mark_faults(nested_graph, faults, module_file, nested_source)
+            mark_faults(nested_graph, faults, module_file, nested_engine.source_text)
             return nested_graph
 
         raise RewriteError(
@@ -9335,7 +9341,14 @@ class RewriteEngine:
         from wfpy._project_index import ProjectIndex
         from wfpy._static_plan import _class_workflow, _class_workflow_payload
 
-        if not workflow:
+        # Asked of each node's type: the text is written out, and read, only
+        # for one that is a class's name and its decorator.
+        if not workflow or not any(
+            isinstance(stmt, cst.ClassDef)
+            and stmt.name.value == workflow
+            and any(_decorator_name(dec) == "workflow" for dec in stmt.decorators)
+            for stmt in self.module.body
+        ):
             return None
         try:
             tree = ast.parse(self.module.code)
