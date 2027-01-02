@@ -1946,8 +1946,14 @@ and Claude Code a turn as well.
     be connected there. The last one can be connected by the name the diagram gives it
     (`x_2`), where it was an unknown node. `deleteEdge` reads these names too. Where the
     number of nodes rests on the default of an argument (`range(n)`), the reply says so.
-  - Where both arms write one connection, `deleteEdge` takes out the first. It now says
-    which line is gone and which one stays.
+  - Another line may give a node the name that a loop gives its own: one above the loop,
+    below it, or in the other arm of the `if` the loop is in. `connect` and `deleteEdge`
+    went to another node of that name with a bare `ok`. Each goes to the node that the
+    diagram calls so now, or is refused and names the one that can be connected.
+    `updateNodeParameter`, `deleteNode` and `moveNode` go to it too when they are given
+    the name alone.
+  - Where both arms write one connection, `deleteEdge` takes out the one of the arm that
+    the default arguments build, and says which line is gone and which one stays.
 - **A value for an input that the run does not read is refused in words that are
   true.** A workflow that connects its input `Text` under an `if` whose condition is
   false was refused with `workflow 'flow' has no input 'Text'; it has no inputs`. It

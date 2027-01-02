@@ -13,17 +13,19 @@ line made it, and which lines use that very node:
   one before the edit and one after it.
 - `statements_in` says where each statement is, and `suite_of_part` which block
   a part is that `_python_blocks` names.
-- `Copy` is one of the nodes a loop made by one line, as a drawing names it.
+- `Copy` is one of several nodes that got one name, as a drawing names it.
 """
 
 from __future__ import annotations
 
 import dataclasses
+from collections import Counter
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 import libcst as cst
 
+from wfpy._node_names import number_copies
 from wfpy._sure_names import Origins, Reading, bound_in, deleted_in
 
 if TYPE_CHECKING:
@@ -496,13 +498,19 @@ def first_unlike(edit: Body, before: Sequence[Use], after: Sequence[Use]) -> tup
 
 @dataclasses.dataclass(frozen=True)
 class Copy:
-    """A node that a loop made together with others, drawn as `name`: the one of
-    place `turn` (0 the first) among those of the statements `made`, which all
-    bind `of`. `last` is the name the last of them is drawn by, None where the
-    source does not show how many there are. `direct` says that the loop makes
-    one on every turn. `defaults` has the parameters of the workflow whose
-    default that count took, with its text (`_loop_turns.Turns`): empty where
-    the source alone gives the count."""
+    """A node that the body gives a name it gives others too, by a line of a
+    loop or by another line: the one drawn as `name`, of those that got the name
+    `of`. `made` has the statement that made it, and its place among the nodes
+    of that statement is `turn` (0 the first). Where the source does not show
+    which one it is, `made` has each that may have made it.
+
+    `last` is the name that the node is drawn by which got `of` last: a line
+    below them all reads that one. None where the source does not show it.
+    `below` is the line that made that one, where it is not in the loop of this
+    one, but below it. `direct` says that the loop makes one on every turn.
+    `defaults` has the parameters of the workflow whose default the reading
+    took, with its text (`_loop_turns.Turns`): empty where the source alone
+    says it."""
 
     name: str
     of: str
@@ -511,15 +519,22 @@ class Copy:
     last: str | None
     direct: bool
     defaults: dict[str, str]
+    below: int | None = None
 
     @property
     def alone(self) -> bool:
-        """Whether the loop makes this node alone, with those defaults."""
-        return self.last == self.of
+        """Whether its line makes this node alone, with those defaults."""
+        return self.name == self.last == self.of
+
+    @property
+    def single(self) -> bool:
+        """Whether its line makes this node alone, whatever the workflow is
+        given."""
+        return self.alone and not self.defaults
 
     @property
     def counted(self) -> str:
-        """The values the count took, for a sentence: `n = 3`."""
+        """The values the reading took, for a sentence: `n = 3`."""
         return " and ".join(self.defaults.values())
 
     def shares_a_loop(self, other: Copy) -> bool:
@@ -542,3 +557,20 @@ class Copy:
         loops, own = one.loops, two.loops
         alike = len(loops) == len(own) and all(a is b for a, b in zip(loops, own))
         return alike and self.turn == other.turn and self.of != other.of
+
+
+def named_by(order: Sequence[int], name: str, taken: Collection[int]) -> list[str | None]:
+    """The names a drawing gives the nodes that statements made, which all bind
+    `name`: `order` has the statement of each (any number of its own), in the
+    order they were made. None for one that lost the name to the next. `taken`
+    has the numbers that other nodes of the body have (`name_1`)."""
+    times = Counter(order)
+    names: list[str | None] = [None] * len(order)
+    used = {f"{name}_{number}" for number in taken}
+    if order and times[order[-1]] == 1:
+        names[-1] = name  # which the name holds when the body ends
+        used.add(name)
+    copies = {at: name for at, made in enumerate(order) if times[made] > 1}
+    for at, given in number_copies(copies, used).items():
+        names[at] = given
+    return names

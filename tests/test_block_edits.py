@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import ast
 from pathlib import Path
+from textwrap import indent
 from typing import Any
 
 import pytest
@@ -863,7 +864,7 @@ COUNTED: dict[str, tuple[str, str, str, str, list[str]]] = {
         "x",
         "d",
         "ok",
-        ["A line below the loop names the node its last turn made. That may not be 'x'."],
+        [f"{LAST} 'fast' is. With fast = True that is 'x'; another value gives another node."],
     ),
     "fixed-by-the-file": (TURNS.replace("range(n)", "range(3)"), "x_2", "d", "ok", []),
     "fixed-and-not-the-last": (
@@ -905,6 +906,151 @@ def test_a_deletion_says_the_count_it_rests_on(file: Path) -> None:
     assert _body(file) == body
     last = _ask(file, "deleteEdge", from_port=_port("x_2", "Out"), **ends)
     assert (last.status, _said(last), _body(file)) == ("ok", [], TURNS)
+
+
+Z_IN = "connect('Text', z.In)\n"
+ABOVE = f"    z = A()\n    {Z_IN}"
+IN_LOOP = f"    for i in range(n):\n        z = Sized(size=i)\n        {Z_IN}"
+IN_ARM = f"    if fast:\n{indent(IN_LOOP, '    ')}    else:\n{indent(ABOVE, '    ')}"
+#: Two lines that give one name, one of them a line of a loop: the one node of
+#: that name a new line can join, and the line that made each (3 and 5 join it).
+SHARED: dict[str, tuple[str, str, dict[str, int]]] = {
+    "a-line-above-the-loop": (ABOVE + IN_LOOP, "z_2", {"z": 5, "z_1": 5, "z_2": 5}),
+    "a-line-below-the-loop": (IN_LOOP + ABOVE, "z", {"z_1": 3, "z_2": 3, "z_3": 3, "z": 5}),
+    "with-a-type": (
+        (ABOVE + IN_LOOP).replace("z = ", "z: object = "),
+        "z_2",
+        {"z": 5, "z_1": 5, "z_2": 5},
+    ),
+    "the-other-arm": (IN_ARM, "z_2", {"z": 4, "z_1": 4, "z_2": 4}),
+    "the-arm-of-the-loop-not-built": (IN_ARM.replace("if fast", "if not fast"), "z", {"z": 7}),
+    "two-loops": (
+        IN_LOOP + IN_LOOP.replace("range(n)", "range(2)"),
+        "z_4",
+        {"z_2": 3, "z_3": 6, "z_4": 6},
+    ),
+}
+
+
+@pytest.mark.parametrize("op", ["connect", "checkConnection"])
+@pytest.mark.parametrize("row", SHARED)
+def test_a_connection_joins_the_node_named_of_those_with_one_name(
+    file: Path, row: str, op: str
+) -> None:
+    """It went to another of them with a bare ok, or did not know the last."""
+    body, last, made = SHARED[row]
+    for name in made:
+        file.write_text(HEAD + body, encoding="utf-8")
+        before = _edges(file)
+        reply = _ask(
+            file, op, from_port=_port(name, "Out"), to_port={"type": "workflow", "name": "Result"}
+        )
+        if name != last:
+            assert (reply.status, reply.diagnostic["code"]) == ("error", "not_the_last_of_a_loop")
+            assert f"'{last}'" in reply.message.partition(".")[0][:65]
+        else:
+            assert reply.status == "ok", reply.message
+            if op == "connect":
+                assert _edges(file) == sorted([*before, f"{name}.Out->Result"])
+                continue
+        assert _body(file) == body
+
+
+def test_a_node_whose_name_went_to_another_line_is_said_so(file: Path) -> None:
+    file.write_text(HEAD + IN_LOOP + ABOVE, encoding="utf-8")
+    reply = _ask(
+        file,
+        "connect",
+        from_port=_port("z_1", "Out"),
+        to_port={"type": "workflow", "name": "Result"},
+    )
+    assert _in_body(reply.message) == (
+        "Only 'z' with n = 3 can be connected here. Line 4 gives the name 'z' to another node. "
+        "Give each a name of its own in the file, then connect it again. The turns are counted "
+        "with the defaults in the file."
+    )
+
+
+@pytest.mark.parametrize("row", SHARED)
+def test_a_deletion_takes_the_line_of_the_node_named(file: Path, row: str) -> None:
+    body, _last, made = SHARED[row]
+    lines = body.splitlines(keepends=True)
+    for name, line in made.items():
+        file.write_text(HEAD + body, encoding="utf-8")
+        ends = {"from_port": {"type": "workflow", "name": "Text"}, "to_port": _port(name, "In")}
+        reply = _ask(file, "deleteEdge", **ends)
+        assert reply.status == "ok", reply.message
+        assert _body(file) == "".join(lines[: line - 1] + lines[line:])
+        assert f"Text->{name}.In" not in _edges(file)
+
+
+@pytest.mark.parametrize("part", ["then", "else"])
+def test_a_deletion_takes_the_line_of_the_part_an_id_names(file: Path, part: str) -> None:
+    arms = f"    if fast:\n        z = B()\n        {Z_IN}    else:\n{indent(ABOVE, '    ')}"
+    file.write_text(HEAD + arms, encoding="utf-8")
+    reply = _ask(file, "deleteEdge", source="wf:Text", target=f"n:block:1.{part}:z:p:In")
+    one, two = arms.split("    else:\n")
+    gone = f"        {Z_IN}"
+    left = (one.replace(gone, ""), two) if part == "then" else (one, two.replace(gone, ""))
+    assert (reply.status, _body(file)) == ("ok", "    else:\n".join(left)), reply.message
+
+
+@pytest.mark.parametrize("given", ["z", "a"])
+def test_a_name_that_another_gives_its_node_has_that_node(file: Path, given: str) -> None:
+    """`first = z`, then `z = first`: the line below still has the loop's node,
+    and after `first = a` it has another one."""
+    made = "    a = A()\n    for i in range(n):\n        z = Sized(size=i)\n"
+    body = f"{made}        first = {given}\n        z = first\n"
+    loop, result = _port("z_2", "Out"), {"type": "workflow", "name": "Result"}
+    file.write_text(HEAD + body, encoding="utf-8")
+    reply = _ask(file, "connect", from_port=loop, to_port=result)
+    if given == "a":
+        assert reply.status == "error"
+        assert reply.message.startswith("'z_2' has no name of its own: the code uses 'z' again.")
+        assert _body(file) == body
+        return
+    assert (reply.status, _edges(file)) == ("ok", ["z_2.Out->Result"]), reply.message
+    assert _ask(file, "deleteEdge", from_port=loop, to_port=result).status == "ok"
+    assert _body(file) == body
+
+
+#: An edit that gives a name alone, which a drawing gives the last node of it.
+TWICE = "    z = Sized(size=1)\n    z = Sized(size=2)\n"
+TURNED = "    z = Sized(size=1)\n    for i in range(n):\n        z = Sized(size=i)\n"
+EITHER = (
+    "    if max(n, 2):\n        z = Sized(size=1)\n    else:\n        for i in range(n):\n"
+    "            z = Sized(size=i)\n"
+)
+SIZE = {"entity": "z", "parameterName": "size", "newValue": "7"}
+BY_NAME: dict[str, tuple[str, str, dict[str, Any], str | None]] = {
+    "change": (TWICE, "updateNodeParameter", SIZE, TWICE.replace("=2", "=7")),
+    "delete": (TWICE, "deleteNode", {"name": "z"}, TWICE.partition("\n")[0] + "\n"),
+    "change-a-loop": (TURNED, "updateNodeParameter", SIZE, TURNED.replace("=i", "=7")),
+    "delete-of-a-loop": (
+        TURNED,
+        "deleteNode",
+        {"name": "z"},
+        TURNED.replace("z = Sized(size=i)", "pass"),
+    ),
+    "change-not-known": (EITHER, "updateNodeParameter", SIZE, None),
+    "delete-not-known": (EITHER, "deleteNode", {"name": "z"}, None),
+    "move-not-known": (EITHER, "moveNode", {"name": "z"}, None),
+}
+
+
+@pytest.mark.parametrize("row", BY_NAME)
+def test_an_edit_by_a_name_alone_is_of_the_node_drawn_so(file: Path, row: str) -> None:
+    """Each edited the first line that gives the name, which a drawing calls
+    `sized`."""
+    body, op, args, after = BY_NAME[row]
+    file.write_text(HEAD + body, encoding="utf-8")
+    reply = _ask(file, op, **args)
+    if after is None:
+        assert reply.message == (
+            f"Lines {FIRST + 2} and {FIRST + 5} each make a node named 'z'. Change the one you "
+            "mean in the file."
+        )
+    assert (reply.status == "ok", _body(file)) == (after is not None, after or body), reply.message
 
 
 def test_one_of_two_equal_connections_is_deleted_and_the_other_said(file: Path) -> None:

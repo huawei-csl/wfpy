@@ -1046,10 +1046,25 @@ joins them on every turn: the reply has a warning that says so, code
 last node, and a line in the loop with the same warning, since every turn made
 it.
 
+Other lines may give that name to a node too: one above the loop, one below it,
+or one in the other part of an `if`. An edit is then of the node that the drawing
+calls so. Where the line above the loop makes `z`, the drawing calls that node by
+its class (`a`) and those of the loop `z`, `z_1` and `z_2`, and the last one of
+them all can be connected. Where a line below the loop made the last one, the
+refusal says that line:
+
+```text
+Only 'z' can be connected here. Line 36 gives the name 'z' to another node. Give each a name of its own in the file, then connect it again.
+```
+
+Where two parts of an `if` give the name, one of them in a loop, the line is
+written in the part that makes the node named.
+
 The sidecar does not run the file, so it counts the turns the source shows:
-`range(3)`, a list that is written out, and `range(n)` with the default of `n`. A
-workflow that is given another `n` has other nodes, so an answer that rests on a
-default says it: a line that is written has a warning, code `node_not_sure`, and
+`range(3)`, a list that is written out, and `range(n)` with the default of `n`. It
+reads the test of an `if` in the same way (`if fast:`, `if n > 2:`). A workflow
+that is given another `n` has other nodes, so an answer that rests on a default
+says it: a line that is written has a warning, code `node_not_sure`, and
 a refusal names the value.
 
 ```text
@@ -1175,10 +1190,17 @@ has of the node:
 
 `deleteNode`, `renameNode`, `updateNodeParameter` and `moveNode` edit the
 statement at that line, or else the one that gives the name in that part. Every
-other op takes the three fields and has no use for them. Without them an edit
-goes by the name alone, as before. Where the line makes another node now, the
-edit is refused (`node_not_found`), and where it makes the node among other
-things (`a, b = A(), B()`) too (`node_not_alone`).
+other op takes the three fields and has no use for them. Where the line makes
+another node now, the edit is refused (`node_not_found`), and where it makes the
+node among other things (`a, b = A(), B()`) too (`node_not_alone`).
+
+Without the three fields, an edit is of the node that the drawing of a run with
+the default arguments calls so. Where several lines give the name and the source
+does not show which of them made that one, it is refused (code `ambiguous_node`):
+
+```text
+Lines 24 and 27 each make a node named 'model'. Change the one you mean in the file.
+```
 
 - `deleteNode` takes out that node and its own connections. A connection below
   the `if` that may also read the node of the other arm stays, with the warning
@@ -1193,10 +1215,12 @@ things (`a, b = A(), B()`) too (`node_not_alone`).
 Line 24 makes every copy of this node, so all of them changed.
 ```
 
-`connect` and `deleteEdge` name their ends as before, by the node's name. Where
-both arms of an `if` write the connection, `deleteEdge` takes out the first and
-says so, code `connection_still_there`: "The connection of line 24 is gone. Line
-27 makes the same one, and it stays."
+`connect` and `deleteEdge` name their ends by the node's name. Where both arms of
+an `if` write the connection, `deleteEdge` takes out the one of the part that a
+run with the default arguments builds, or else the first, and says so, code
+`connection_still_there`: "The connection of line 24 is gone. Line 27 makes the
+same one, and it stays." An id of the sidecar's own graph names the part, and
+`deleteEdge` takes out the one of that part.
 
 `deleteNode` never leaves a line that uses the node and would fail without it,
 in a block or outside one, with the three fields or without them. Where such a
