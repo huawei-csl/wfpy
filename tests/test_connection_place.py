@@ -8,9 +8,12 @@ UnboundLocalError when it was next built. The ops that move a node, wrap one or
 read one in a condition had the same gap.
 
 An editor draws the runtime's graph, so a node made inside an `if` that ran is
-in the drawing: an edge to it is written below that block, and the reply warns
-that the line fails where the block does not run. Refused are a name that is
-nowhere, and a line no run could reach with both nodes made.
+in the drawing: an edge to it is written in that arm of the `if`, where the
+node is. One of a node that a `try`, a `match` or a loop makes is written below
+that block, and the reply warns that the line fails where the block does not
+run. Refused are a name that is nowhere, a line no run could reach with both
+nodes made, and a node of a loop that is not its last one, which no line below
+the loop can name.
 
 Each row here builds the edited file: one that parses is not one that runs.
 """
@@ -316,30 +319,6 @@ STOPS = "If that block stops before it, this line fails."
 #: What may make `x` and may not: what it is made in, the line named (of the
 #: body), what the warning says of it, and whether the block ran here.
 IN_DOUBT: dict[str, tuple[str, str, str, bool]] = {
-    "if": (
-        "    if YES:\n        x = Make()\n",
-        "    if YES:",
-        f"'x' is made inside an 'if' block (line %d). {FAILS}",
-        True,
-    ),
-    "if-that-does-not-run": (
-        "    if NO:\n        x = Make()\n",
-        "    if NO:",
-        f"'x' is made inside an 'if' block (line %d). {FAILS}",
-        False,
-    ),
-    "if-and-a-line-below": (
-        "    if YES:\n        x = Make()\n    y = 1\n",
-        "    if YES:",
-        f"'x' is made inside an 'if' block (line %d). {FAILS}",
-        True,
-    ),
-    "none-then-if": (
-        "    x = None\n    if YES:\n        x = Make()\n",
-        "    if YES:",
-        f"'x' is made inside an 'if' block (line %d). {FAILS}",
-        True,
-    ),
     "a-loop-that-goes-on-once-it-is-made": (
         "    for _ in range(1):\n        if YES:\n            x = Make()\n            continue\n",
         "        if YES:",
@@ -374,24 +353,6 @@ IN_DOUBT: dict[str, tuple[str, str, str, bool]] = {
         "    x = Make()\n    x = None\n    if YES:\n        x = Make()\n",
         "    if YES:",
         f"'x' is made inside an 'if' block (line %d). {FAILS}",
-        True,
-    ),
-    "elif": (
-        "    if NO:\n        pass\n    elif YES:\n        x = Make()\n",
-        "    elif YES:",
-        f"'x' is made inside an 'elif' block (line %d). {FAILS}",
-        True,
-    ),
-    "else": (
-        "    if NO:\n        pass\n    else:\n        x = Make()\n",
-        "    else:",
-        f"'x' is made inside an 'else' block (line %d). {FAILS}",
-        True,
-    ),
-    "if-in-an-elif": (
-        "    if NO:\n        pass\n    elif YES:\n        if YES:\n            x = Make()\n",
-        "    elif YES:",
-        f"'x' is made inside an 'elif' block (line %d). {FAILS}",
         True,
     ),
     "for": (
@@ -449,12 +410,6 @@ IN_DOUBT: dict[str, tuple[str, str, str, bool]] = {
         f"'x' is made inside a 'with' block (line %d). {STOPS}",
         True,
     ),
-    "if-inside-a-with": (
-        "    with nullcontext():\n        if YES:\n            x = Make()\n",
-        "        if YES:",
-        f"'x' is made inside an 'if' block (line %d). {FAILS}",
-        True,
-    ),
     "two-of-three-branches": (
         "    if YES:\n        x = Make()\n    elif NO:\n        x = Make()\n",
         "    if YES:",
@@ -506,6 +461,11 @@ IN_DOUBT: dict[str, tuple[str, str, str, bool]] = {
 }
 
 
+#: The rows whose loop may have made more nodes than the one drawn as `x`.
+MAYBE_MORE = ("while", "a-loop-that-breaks-first")
+LAST_TURN = "A line below the loop names the node its last turn made. That may not be 'x'."
+
+
 @pytest.mark.parametrize("form", FORMS)
 @pytest.mark.parametrize("made", IN_DOUBT)
 def test_a_node_a_block_may_not_make_is_connected_below_it_with_a_warning(
@@ -521,8 +481,9 @@ def test_a_node_a_block_may_not_make_is_connected_below_it_with_a_warning(
     reply = _ask(file, "connect", **FORMS[form])
 
     assert (check.status, reply.status) == ("ok", "ok"), reply.message
-    assert _warned(reply) == [f"Connected, but {words % line}"]
-    assert _warned(check) == [f"Can be connected, but {words % line}"]
+    more = [LAST_TURN] if made in MAYBE_MORE else []
+    assert _warned(reply) == [f"Connected, but {words % line}", *more]
+    assert _warned(check) == [f"Can be connected, but {words % line}", *more]
     assert reply.diagnostic["warnings"][0]["line"] == line
     assert file.read_text(encoding="utf-8") == text + LINE
     if ran:
@@ -530,6 +491,55 @@ def test_a_node_a_block_may_not_make_is_connected_below_it_with_a_warning(
     else:
         with pytest.raises(UnboundLocalError):
             _edges(file)
+
+
+#: A node that an arm of an `if` makes: the lines of the body, with `# here`
+#: where the connection goes, and whether a run comes there.
+IN_AN_ARM = {
+    "if": ("    if YES:\n        x = Make()\n        # here\n", True),
+    "if-that-does-not-run": ("    if NO:\n        x = Make()\n        # here\n", False),
+    "a-line-below": ("    if YES:\n        x = Make()\n        # here\n    y = 1\n", True),
+    "none-then-if": ("    x = None\n    if YES:\n        x = Make()\n        # here\n", True),
+    "elif": (
+        "    if NO:\n        pass\n    elif YES:\n        x = Make()\n        # here\n",
+        True,
+    ),
+    "else": ("    if NO:\n        pass\n    else:\n        x = Make()\n        # here\n", True),
+    "if-in-an-elif": (
+        "    if NO:\n        pass\n    elif YES:\n        if YES:\n            x = Make()\n"
+        "            # here\n",
+        True,
+    ),
+    "if-inside-a-with": (
+        "    with nullcontext():\n        if YES:\n            x = Make()\n            # here\n",
+        True,
+    ),
+    "above-a-return": (
+        "    if YES:\n        x = Make()\n        # here\n        return\n",
+        True,
+    ),
+    "above-the-next-use": (
+        "    if YES:\n        x = Make()\n        # here\n        x = None\n",
+        True,
+    ),
+}
+
+
+@pytest.mark.parametrize("form", FORMS)
+@pytest.mark.parametrize("made", IN_AN_ARM)
+def test_a_node_of_an_arm_is_connected_in_that_arm(file: Path, made: str, form: str) -> None:
+    body, ran = IN_AN_ARM[made]
+    lines = body.splitlines(keepends=True)
+    here = next(line for line in lines if line.strip() == "# here")
+    file.write_text(HEAD + body.replace(here, ""), encoding="utf-8")
+
+    check = _ask(file, "checkConnection", **FORMS[form])
+    reply = _ask(file, "connect", **FORMS[form])
+
+    assert (check.status, reply.status, _warned(check), _warned(reply)) == ("ok", "ok", [], [])
+    written = HEAD + body.replace("# here", "connect(x.Out, b.In)")
+    assert file.read_text(encoding="utf-8") == written
+    assert [target for _source, target in _edges(file)] == (["b.In"] if ran else [])
 
 
 @pytest.mark.parametrize("form", FORMS)
@@ -626,16 +636,13 @@ def test_an_item_is_read_below_the_lines_that_fill_its_list(file: Path) -> None:
 
 @pytest.mark.parametrize("used", [name for name in USED_AGAIN if name != "walrus"])
 def test_a_node_a_block_may_not_make_is_connected_above_the_next_use(file: Path, used: str) -> None:
-    body = "    if YES:\n        x = Make()\n    y = 0\n"
+    body = "    try:\n        x = Make()\n    except ValueError:\n        pass\n    y = 0\n"
     file.write_text(HEAD + body + USED_AGAIN[used], encoding="utf-8")
     line = len(HEAD.splitlines()) + 1
     reply = _ask(file, "connect", **FORMS["by-port"])
     assert (reply.status, _warned(reply)) == (
         "ok",
-        [
-            f"Connected, but 'x' is made inside an 'if' block (line {line}). "
-            "If that block does not run, this line fails."
-        ],
+        [f"Connected, but 'x' is made inside a 'try' block (line {line}). {STOPS}"],
     )
     assert file.read_text(encoding="utf-8").startswith(HEAD + body + LINE)
     assert _edges(file) == [("make.Out", "b.In")]
@@ -737,7 +744,8 @@ def test_a_star_import_leaves_a_builtin_s_name_in_doubt(file: Path) -> None:
     file.write_text("from string import *\n" + HEAD + body, encoding="utf-8")
     line = len(HEAD.splitlines()) + 2
     assert _warned(_ask(file, "connect", **FORMS["by-port"])) == [
-        f"Connected, but 'x' is made inside a 'for' block (line {line}). {FAILS}"
+        f"Connected, but 'x' is made inside a 'for' block (line {line}). {FAILS}",
+        LAST_TURN,
     ]
     assert _edges(file) == [("x.Out", "b.In")]
 
@@ -796,7 +804,7 @@ NO_PLACE: dict[str, tuple[str, str]] = {
         f"'x' cannot be connected: after line {{1}} the code ends or drops it. {BELOW_IT}",
     ),
     "a-return-in-its-block": (
-        "    if YES:\n        x = Make()\n        return\n",
+        "    with nullcontext():\n        x = Make()\n        return\n",
         f"'x' cannot be connected: after line {{2}} the code ends or drops it. {BELOW_IT}",
     ),
     "the-target-a-loop-deletes": (
@@ -1126,11 +1134,10 @@ UNNAMED = {
     "a-workflow": ("    kids = [child() for _ in range(2)]\n", "child", "child_node = child()"),
 }
 
-#: A node a line names, and another line, or the next turn, uses the name again:
-#: the drawing calls it by its class, and the nodes of a loop `x` and `x_1`.
+#: A node a line names, and another line uses the name again: the drawing calls
+#: it by its class.
 LOST = {
     "a-name-given-twice": "    x = Make()\n    x = Make()\n",
-    "a-turn-of-a-loop": "    for _ in range(2):\n        x = Make()\n",
     "given-again-in-a-block": (
         "    if YES:\n        x = Make()\n    if YES:\n        x: Make = Make()\n"
     ),
@@ -1174,37 +1181,134 @@ def test_a_node_the_code_never_names_is_refused_in_words(
 
 @pytest.mark.parametrize("op", ["connect", "checkConnection"])
 @pytest.mark.parametrize("form", ["by-expression", "by-port"])
-@pytest.mark.parametrize(
-    "row",
-    [
-        pytest.param(
-            row,
-            marks=pytest.mark.xfail(
-                strict=True, reason="the edit says `unknown node: x_1` of a loop's second node"
-            ),
-        )
-        if row == "a-turn-of-a-loop"
-        else row
-        for row in LOST
-    ],
-)
+@pytest.mark.parametrize("row", LOST)
 def test_a_node_whose_name_is_used_again_is_refused_in_words(
     file: Path, row: str, form: str, op: str
 ) -> None:
     file.write_text(HEAD + LOST[row] + "    d = Take()\n", encoding="utf-8")
-    name = "x_1" if row == "a-turn-of-a-loop" else "make"
-    assert name in [node["id"].split(":")[-1] for node in _graph(file)["nodes"]]
+    assert "make" in [node["id"].split(":")[-1] for node in _graph(file)["nodes"]]
     ends: dict[str, Any] = (
-        {"from_expr": f"{name}.Out", "to_expr": "d.In"}
+        {"from_expr": "make.Out", "to_expr": "d.In"}
         if form == "by-expression"
-        else {"from_port": _actor(name, "Out"), "to_port": _actor("d", "In")}
+        else {"from_port": _actor("make", "Out"), "to_port": _actor("d", "In")}
     )
     reply = _ask(file, op, **ends)
     assert (reply.status, reply.message) == (
         "error",
-        f"'{name}' has no name of its own: the code uses 'x' again. "
+        "'make' has no name of its own: the code uses 'x' again. "
         "Give each its own name in the file, then connect it again.",
     )
+
+
+# ── The nodes a loop makes by one line: `x`, `x_1`, `x_2` ─────────────
+
+LOOP = "    for _ in range(3):\n        x = Mid()\n        y = Mid()\n"
+BELOW_A_LOOP = "A line below the loop names the node its last turn made."
+LAST_ONLY = f"Only the last node of the loop, 'x_2', can be connected here. {BELOW_A_LOOP}"
+EVERY_TURN = "The line goes into the loop, so it joins these two nodes on every turn."
+
+
+def _own_lines(one: str, other: str, line: int) -> str:
+    return (
+        f"One loop makes '{one}' and '{other}', and its own lines join them. "
+        f"Change those lines in the file (line {len(HEAD.splitlines()) + line})."
+    )
+
+
+#: The loop, the two ends as the drawing calls them, and what the edit says:
+#: a refusal, or nothing, or a warning.
+OF_A_LOOP: dict[str, tuple[str, str, str, str, str]] = {
+    # Python's `x` is the last node there, and the drawing's `x` the first: a
+    # line written for it joined the last one without a word.
+    "from-the-first": (LOOP, "x", "d", "error", LAST_ONLY),
+    "from-the-second": (LOOP, "x_1", "d", "error", LAST_ONLY),
+    "from-the-last": (LOOP, "x_2", "d", "ok", ""),
+    "to-the-first": (LOOP, "d", "x", "error", LAST_ONLY),
+    "to-the-last": (LOOP, "d", "x_2", "ok", ""),
+    "the-only-turn": (LOOP.replace("3", "1"), "x", "d", "ok", ""),
+    "a-number-another-node-has": ("    x_1 = Mid()\n" + LOOP, "x_3", "d", "ok", ""),
+    "the-count-in-a-name": ("    n: int = 3\n" + LOOP.replace("3", "n"), "x_1", "d", "error", LAST_ONLY),
+    "a-loop-in-a-loop": (
+        "    for _ in range(1):\n        for _ in ('a', 'b', 'c'):\n            x = Mid()\n",
+        "x",
+        "d",
+        "error",
+        LAST_ONLY,
+    ),
+    "a-count-only-a-run-knows": (
+        "    for _ in sorted(set('aab')):\n        x = Mid()\n",
+        "x_1",
+        "d",
+        "ok",
+        "A line below the loop names the node its last turn made. That may not be 'x_1'.",
+    ),
+    "two-turns": (LOOP, "x", "x_1", "error", _own_lines("x", "x_1", 2)),
+    "two-lines-on-two-turns": (LOOP, "x", "y_1", "error", _own_lines("x", "y_1", 2)),
+    "one-turn": (LOOP, "x_1", "y_1", "ok", EVERY_TURN),
+}
+
+
+@pytest.mark.parametrize("form", ["by-expression", "by-port"])
+@pytest.mark.parametrize("row", OF_A_LOOP)
+def test_a_node_of_a_loop_is_connected_as_the_node_it_is(file: Path, row: str, form: str) -> None:
+    body, source, target, status, words = OF_A_LOOP[row]
+    text = HEAD + body + "    d = Mid()\n"
+    file.write_text(text, encoding="utf-8")
+    drawn = [node["id"].split(":")[-1] for node in _graph(file)["nodes"]]
+    assert {source, target} <= set(drawn)
+    ends: dict[str, Any] = (
+        {"from_expr": f"{source}.Out", "to_expr": f"{target}.In"}
+        if form == "by-expression"
+        else {"from_port": _actor(source, "Out"), "to_port": _actor(target, "In")}
+    )
+
+    check = _ask(file, "checkConnection", **ends)
+    reply = _ask(file, "connect", **ends)
+
+    said = [
+        reply.message if status == "error" else warning["message"]
+        for reply in (check, reply)
+        for warning in ([{}] if status == "error" else reply.diagnostic.get("warnings", []))
+        if warning.get("code") != "port_not_read" and "inside a 'for' block" not in str(warning)
+    ] if reply.diagnostic else []
+    assert (check.status, reply.status) == (status, status), reply.message
+    assert said == ([words, words] if words else [])
+    if status == "error":
+        assert file.read_text(encoding="utf-8") == text
+        return
+    joined = {(f"{source}.Out", f"{target}.In")}
+    if row == "one-turn":
+        joined = {("x.Out", "y.In"), ("x_1.Out", "y_1.In"), ("x_2.Out", "y_2.In")}
+    assert set(_edges(file)) == joined
+
+    gone = _ask(file, "deleteEdge", **ends)
+    assert (gone.status, file.read_text(encoding="utf-8")) == ("ok", text), gone.message
+    line = len(HEAD.splitlines()) + 4
+    assert [said["message"] for said in (gone.diagnostic or {}).get("warnings", [])] == (
+        [f"Line {line} made this connection on every turn of the loop, so all of them are gone."]
+        if row == "one-turn"
+        else []
+    )
+
+
+def test_the_connection_of_the_last_node_is_no_connection_of_the_first(file: Path) -> None:
+    text = HEAD + LOOP + "    d = Mid()\n    connect(x.Out, d.In)\n"
+    file.write_text(text, encoding="utf-8")
+    ends = {"from_port": _actor("x", "Out"), "to_port": _actor("d", "In")}
+    line = len(text.splitlines())
+    assert _ask(file, "deleteEdge", **ends).message == (
+        f"Only the last node of the loop, 'x_2', is connected here (line {line}). "
+        "Draw the workflow again, then try again."
+    )
+    assert file.read_text(encoding="utf-8") == text
+
+
+def test_an_id_of_the_sidecar_s_drawing_is_the_node_the_line_makes(file: Path) -> None:
+    """It has one node for a line, and its name there is the code's."""
+    file.write_text(HEAD + LOOP + "    d = Mid()\n", encoding="utf-8")
+    reply = _ask(file, "connect", from_expr="n:x:p:Out", to_expr="n:d:p:In")
+    assert (reply.status, _warned(reply)) == ("ok", [])
+    assert _edges(file) == [("x_2.Out", "d.In")]
 
 
 @pytest.mark.parametrize("name", ["maek", "make", "make_1", "take_1", "len"])
@@ -1416,3 +1520,5 @@ def test_what_a_person_reads_says_its_point_in_the_first_65_characters() -> None
         name = next(name for name in ("x", "y", "n", "nobody") if f"'{name}'" in words + "'nobody'")
         assert f"'{name}'" in words[:45] or words == NOWHERE, words
         assert len(words.partition(". ")[0]) <= 80, words
+    for words in (LAST_ONLY, LAST_TURN, _own_lines("x", "x_1", 2)):
+        assert len(words.partition(". ")[0]) <= 65, words

@@ -867,17 +867,18 @@ the workflow's own body. A file that does not import `connect` yet gets the impo
 its comments.
 
 The diagram is the runtime's graph, so a node made inside an `if`, a loop, a
-`try` or a `match` is in it when that block ran. An edge to such a node is
-written below the outermost block that makes it. Where the body gives the name
-more than one node, the last is meant, as in the diagram. Where it gives the
-name something else below (`x = 3`, `for x in range(2)`, `import os as x`), the
-line goes above that. Where a run may come
+`try` or a `match` is in it when that block ran. An edge to a node of one arm of
+an `if` is written in that arm. An edge to a node of a loop, a `try` or a
+`match` is written below the outermost block that makes it. Where the body gives
+the name more than one node, the last is meant, as in the diagram. Where it
+gives the name something else below (`x = 3`, `for x in range(2)`, `import os as
+x`), the line goes above that. Where a run may come
 to the line without the node, the reply is `ok` with a warning in
 `diagnostic.warnings`: its `code` is `node_not_sure`, its `message` a sentence
 to show, its `name` the node and its `line` the block's:
 
 ```text
-Connected, but 'x' is made inside an 'if' block (line 31). If that block does not run, this line fails.
+Connected, but 'x' is made inside a 'try' block (line 31). If that block stops before it, this line fails.
 Connected, but the 'for' block (line 41) uses 'x' again. If it puts no node in 'x', this line fails.
 ```
 
@@ -926,8 +927,40 @@ could make it (what is refused of a port is said above, with the graph's ids):
   'x' and 'c' cannot be connected: no place in the code has both. Make both in one place in the file, then try again.
   ```
 
+- a node of a loop that is not its last one, code `not_the_last_of_a_loop`, and
+  two nodes that one loop made on two of its turns, code `made_by_one_loop`.
+
 An editor that shows one line of a message has its point in the first 65
 characters or so.
+
+**The nodes of a loop.** A line of a `for` makes a node on each turn, and the
+diagram of a run names them in the order they are made: `x`, `x_1`, `x_2`. Below
+the loop, Python's `x` is the last of them, so that one alone can be connected
+to a node outside the loop: the line says `connect(x.Out, d.In)`. For another
+one, and for two of different turns, nothing is written:
+
+```text
+Only the last node of the loop, 'x_2', can be connected here. A line below the loop names the node its last turn made.
+One loop makes 'x' and 'x_1', and its own lines join them. Change those lines in the file (line 31).
+```
+
+Two nodes of one turn (`x_1` and `y_1`) are joined by a line in the loop, which
+joins them on every turn: the reply has a warning that says so, code
+`more_nodes_changed`. A loop that makes one node has it connected as any other.
+`deleteEdge` reads the same names: it takes out the line below the loop for the
+last node, and a line in the loop with the same warning, since every turn made
+it.
+
+The sidecar does not run the file, so it counts the turns the source shows:
+`range(3)`, `range(n)` with the default of `n`, a list that is written out. Where
+it cannot, it writes the line and warns, code `node_not_sure`:
+
+```text
+A line below the loop names the node its last turn made. That may not be 'x_1'.
+```
+
+An end given by an id of the sidecar's own graph (`n:x:p:Out`) is the node the
+line makes: that graph has one node for a line, as the code has one name.
 
 `checkConnection` takes the same forms and gives the answer `connect` would to
 the same request, with nothing written: its refusals, an `expectedRevision`
@@ -941,8 +974,51 @@ to hold no node (`size = len(text)`).
 
 ### Branches and loops
 
-A branch of a workflow is Python's own `if` and a loop its own `for`, which a
-person writes in the file. No op writes one. `createIf`, `createLoop`,
+A branch of a workflow is Python's own `if` and a loop its own `for`. The body
+runs once, as the network is built, so a condition is a Python expression of the
+workflow's arguments, never a port. The drawing has each block as a frame (see
+the entries of `subgraphs` above), and these requests edit them by the frame's
+id. The feature `blockFrames` says that the sidecar takes them.
+
+```json
+{"op": "wfpy.createScope",
+ "args": {"workflow": "flow", "kind": "if", "title": "fast and n > 3"}}
+{"op": "wfpy.createScope",
+ "args": {"workflow": "flow", "kind": "for", "title": "i in range(n)", "scope": "block:1.then"}}
+{"op": "wfpy.updateScope",
+ "args": {"workflow": "flow", "scope": "block:1", "title": "n > 5"}}
+{"op": "wfpy.createNode",
+ "args": {"workflow": "flow", "type": "Shorten", "name": "s", "scope": "block:1.then"}}
+{"op": "wfpy.moveNode",
+ "args": {"workflow": "flow", "name": "s", "scope": "block:1.else",
+          "nodeId": "node:scope:root:s", "nodeScope": "block:1.then",
+          "nodeSource": {"file": "/abs/path/to/flow.py", "line": 27}}}
+```
+
+- `createScope` writes `if <title>:` or `for <title>:` with a `pass` in it, in
+  the part `scope` names, or else in the workflow's own body. The reply has the
+  new block's id in `diagnostic.scope`. A block that is written above others
+  changes their numbers: read the ids from the next drawing.
+- `updateScope` changes what stands after the keyword of an `if`, a `for` or an
+  `elif` (`block:1.elif1`), and nothing else of the file.
+- `createNode` and `moveNode` put the node in the part `scope` names, in place of
+  a lone `pass`. An `if` itself holds no node: name one of its parts. A
+  connection to the node is then written in that part too.
+
+`title` is the frame's `editTitle`. Refused, with nothing written:
+
+| `code` | when |
+| --- | --- |
+| `invalid_expression` | Python cannot read the title |
+| `name_not_bound` | it uses a name that nothing gives a value there |
+| `port_not_a_value` | it uses a port, or an input of the workflow |
+| `name_exists`, `name_in_use` | it gives a value to a node's name, or no longer gives a name that a line uses |
+| `scope_has_no_title` | `then` and `else` have no text of their own |
+| `scope_not_found` | the workflow has no such block now |
+| `scope_holds_no_nodes` | a node is put in an `if` itself |
+| `scope_on_one_line` | the block is written on one line (`if fast: a = A()`) |
+
+`createIf`, `createLoop`,
 `wrapInIf`, `wrapInLoop` and `unwrapControl`, which wrote the `if_()` and the
 `loop()` of an earlier wfpy, are still among the supported ops, so that an
 editor that sends one is told what to do: each is refused, with the code
@@ -950,6 +1026,50 @@ editor that sends one is told what to do: each is refused, with the code
 write in (`scope_control` of `createNode`, `connect` and `checkConnection`,
 `target_control` of `moveNode`); empty, those arguments are taken and change
 nothing. The feature `controlFlow` is `false`.
+
+**Which node an edit means.** Two arms may each make a node of one name, and a
+loop makes several by one line, so a name does not always say which node a
+person has in view. Every edit that names a node may say it, by what the drawing
+has of the node:
+
+| Field | What it is |
+| --- | --- |
+| `nodeSource` | its `location`, `{file, line}`: the line of the body that made it |
+| `nodeScope` | the id of the part it is in, left out for the workflow's own body |
+| `nodeId` | its id in the drawing |
+
+`deleteNode`, `renameNode`, `updateNodeParameter` and `moveNode` edit the
+statement at that line, or else the one that gives the name in that part. Every
+other op takes the three fields and has no use for them. Without them an edit
+goes by the name alone, as before. Where the line makes another node now, the
+edit is refused (`node_not_found`), and where it makes the node among other
+things (`a, b = A(), B()`) too (`node_not_alone`).
+
+- `deleteNode` takes out that node and its own connections. A connection below
+  the `if` that may also read the node of the other arm stays, with the warning
+  `node_not_sure` where some runs now have no node for it.
+- `renameNode` changes the name wherever the body has it, since a line below the
+  `if` reads the node of either arm by it. The warning `more_nodes_changed`
+  names each other line that makes a node of that name.
+- An edit of one of the nodes a loop made changes the line that made them all,
+  with the warning `more_nodes_changed`.
+
+```text
+Line 24 makes every copy of this node, so all of them changed.
+```
+
+`connect` and `deleteEdge` name their ends as before, by the node's name. Where
+both arms of an `if` write the connection, `deleteEdge` takes out the first and
+says so, code `connection_still_there`: "The connection of line 24 is gone. Line
+27 makes the same one, and it stays."
+
+`deleteNode` never leaves a line that uses the node and would fail without it,
+in a block or outside one, with the three fields or without them. Where such a
+line is more than a connection, nothing is written (code `node_in_use`):
+
+```text
+Not deleted: line 26 still uses 'stage' ('previous = stage.Out'). Change that line in the file, then try again.
+```
 
 The `expressions` of `createNode` and the arguments of a node `moveNode` moves
 follow the rule of a connection: written where what they name is made, with the
@@ -1075,3 +1195,16 @@ Moved, but line 48 uses 'x' above where it is made now. If that line runs, it fa
 Where one of those connections would then come below a line that uses the name of
 its other node again, the reply has the warning of a connection: "Moved, but line
 41 uses 'x' again."
+
+With `scope`, or with the fields that say which node is meant (see Branches and
+loops), the node goes to that part, or to the workflow's own body where `scope`
+is left out. The connections that read only this node go with it, where they can
+be written there. Each line that stays has to read what it read before: where one
+would find another node by the name, or none, nothing is written (code
+`node_in_use`). A node already in that part stays where it is.
+
+```text
+Not moved: 'a' may then be missing at line 25 ('last = a.Out'). Change that line in the file, then try again.
+Not moved: it uses 'i', and nothing gives it a value there.
+Not moved: 'stage' is used on every turn of the loop, by line 26 ('previous = stage.Out'). Change that line in the file, then try again.
+```

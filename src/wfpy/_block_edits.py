@@ -1,0 +1,380 @@
+"""What an edit of a node in a Python `if` or `for` asks of a workflow's body.
+
+The body runs once, when the network is built, so a node may be made in a part
+that does not run, by a line that runs several times, or under a name that
+another part gives to another node. An edit of such a node has to know which
+line made it, and which lines use that very node:
+
+- `Reach` reads a body as Python runs it (`_sure_names.Reading`) and keeps, for
+  each line that reads a name, the statements that may have given it the value
+  it reads there.
+- `Body` takes lines out of a body and puts lines in it, and says what each
+  block and statement of it has become, so that two readings can be compared:
+  one before the edit and one after it.
+- `statements_in` says where each statement is, and `suite_of_part` which block
+  a part is that `_python_blocks` names.
+- `Copy` is one of the nodes a loop made by one line, as a drawing names it.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+from collections.abc import Iterator, Mapping, Sequence
+from typing import TYPE_CHECKING, Any
+
+import libcst as cst
+
+from wfpy._sure_names import Origins, Reading
+
+if TYPE_CHECKING:
+    from wfpy._python_blocks import Block, Part
+
+_Ways = frozenset[frozenset[str]]
+
+#: What holds the blocks of a body, and what is between it and them.
+_AROUND = (
+    cst.If,
+    cst.Else,
+    cst.For,
+    cst.While,
+    cst.With,
+    cst.Try,
+    cst.TryStar,
+    cst.ExceptHandler,
+    cst.ExceptStarHandler,
+    cst.Finally,
+    cst.Match,
+    cst.MatchCase,
+    cst.IndentedBlock,
+)
+
+
+class _Given(dict[str, bool | None]):
+    """The names a statement gives, with the statement."""
+
+    by: cst.CSTNode
+
+
+@dataclasses.dataclass(frozen=True)
+class Use:
+    """The line `stmt` reads `name`; `by` is the function of the body it calls
+    that reads it, where it is not the line itself. `givers` are the statements
+    whose value it may read there, each by its `id()`: 0 for a parameter of the
+    workflow, None where a way comes to the line on which nothing gave one."""
+
+    stmt: cst.BaseStatement
+    name: str
+    by: str | None
+    givers: frozenset[int | None]
+
+
+class Reach(Reading):
+    """A reading of a body that keeps which statement gave each of `names` the
+    value a line reads (`uses`)."""
+
+    def __init__(
+        self,
+        body: cst.IndentedBlock,
+        names: Sequence[str],
+        params: Sequence[str],
+        origins: Origins,
+    ) -> None:
+        self._found: dict[tuple[int, str, str | None], tuple[cst.BaseStatement, set[Any]]] = {}
+        super().__init__(body, names, params, origins, proves=False)
+
+    @property
+    def uses(self) -> list[Use]:
+        return [
+            Use(stmt, name, by, frozenset(givers))
+            for (_ident, name, by), (stmt, givers) in self._found.items()
+        ]
+
+    def _of(self, way: frozenset[str], name: str) -> list[str]:
+        return [mark for mark in way if mark == name or mark.startswith(f"{name}@")]
+
+    def given_by(self, node: cst.CSTNode) -> dict[str, bool | None]:
+        given = _Given(super().given_by(node))
+        given.by = node
+        return given
+
+    def matched_by(self, stmt: cst.Match, case: cst.MatchCase) -> dict[str, bool | None]:
+        given = _Given(super().matched_by(stmt, case))
+        given.by = case
+        return given
+
+    def _bind(self, ways: _Ways, given: Mapping[str, bool | None]) -> _Ways:
+        by = given.by if isinstance(given, _Given) else self._now
+        for name in given:
+            if name in self.names and not any(name in own for own in self._hidden):
+                mark = f"{name}@{id(by)}"
+                ways = frozenset(way.difference(self._of(way, name)) | {mark} for way in ways)
+        return ways
+
+    def _unbind(self, ways: _Ways, names: Any) -> _Ways:
+        for name in self.names.intersection(names):
+            ways = frozenset(way.difference(self._of(way, name)) for way in ways)
+        return ways
+
+    def _read(self, ways: _Ways, name: str, *, by: str | None = None) -> _Ways:
+        if name not in self.names or any(name in own for own in self._hidden) or not ways:
+            return ways
+        assert self._now is not None  # every line is read as a statement
+        _stmt, givers = self._found.setdefault((id(self._now), name, by), (self._now, set()))
+        for way in ways:
+            marks = self._of(way, name)
+            givers.update(int(mark.partition("@")[2] or 0) for mark in marks)
+            if not marks:
+                givers.add(None)
+        return ways
+
+
+class _Changes(cst.CSTTransformer):
+    """A body with other lines in place of some of its own. Every node stays
+    the node it was, but those around a change, which `became` has."""
+
+    def __init__(self, fn: cst.FunctionDef, changes: Mapping[int, Any]) -> None:
+        super().__init__()
+        self._fn = fn
+        self._changes = changes
+        self._changed = [False]
+        self.became: dict[int, tuple[cst.CSTNode, cst.CSTNode]] = {}
+
+    def on_visit(self, node: cst.CSTNode) -> bool:
+        self._changed.append(False)
+        return node is self._fn or (isinstance(node, _AROUND) and id(node) not in self._changes)
+
+    def on_leave(self, original_node: cst.CSTNode, updated_node: cst.CSTNode) -> Any:
+        changed = self._changed.pop()
+        new: Any = original_node
+        if id(original_node) in self._changes:
+            new, changed = self._changes[id(original_node)], True
+        elif changed:
+            new = updated_node
+            if isinstance(new, cst.IndentedBlock) and not new.body:
+                new = new.with_changes(body=[cst.SimpleStatementLine([cst.Pass()])])
+        if changed:
+            self._changed[-1] = True
+            if isinstance(new, cst.CSTNode):
+                self.became[id(original_node)] = (original_node, new)
+        return new
+
+
+class Body:
+    """A workflow's `def` under an edit: `fn` is it as it stands, and the
+    blocks and statements of the one it began with are found in it by `now`."""
+
+    def __init__(self, fn: cst.FunctionDef) -> None:
+        self.fn = fn
+        self._became: dict[int, tuple[cst.CSTNode, cst.CSTNode]] = {}
+
+    def copy(self) -> Body:
+        other = Body(self.fn)
+        other._became = dict(self._became)
+        return other
+
+    def now(self, node: Any) -> Any:
+        """What `node`, a block or a statement, is in `fn`."""
+        while id(node) in self._became:
+            node = self._became[id(node)][1]
+        return node
+
+    def now_id(self, ident: int | None) -> int | None:
+        """`now`, of a giver of a `Use`."""
+        while ident in self._became:
+            ident = id(self._became[ident][1])
+        return ident
+
+    def change(self, changes: Mapping[int, Any]) -> None:
+        """Put for each node, by its `id()`, what `changes` has for it: another
+        node, several (`FlattenSentinel`) or none (`RemovalSentinel`). A block
+        left with nothing in it has a `pass`."""
+        transformer = _Changes(self.fn, changes)
+        fn = self.fn.visit(transformer)
+        assert isinstance(fn, cst.FunctionDef)
+        self._became.update(transformer.became)
+        self.fn = fn
+
+    def put(self, block: cst.IndentedBlock, index: int, stmt: cst.BaseStatement) -> None:
+        """`stmt` at `index` of `block`, a block of `fn`, in place of its `pass`
+        where it has nothing else."""
+        lines = [] if is_placeholder(block) else list(block.body)
+        index = min(index, len(lines))
+        self.change({id(block): block.with_changes(body=[*lines[:index], stmt, *lines[index:]])})
+
+
+def is_placeholder(block: cst.IndentedBlock) -> bool:
+    """Whether `block` holds a `pass` and nothing else."""
+    if len(block.body) != 1 or not isinstance(block.body[0], cst.SimpleStatementLine):
+        return False
+    return all(isinstance(small, cst.Pass) for small in block.body[0].body)
+
+
+@dataclasses.dataclass(frozen=True)
+class At:
+    """Where a statement is: `path` has each block that holds it, the body
+    itself first, with the statement of that block that it is or is in.
+    `holders` has what each block but the first is the body of (an `elif`, an
+    `else`), and `loops` the loops that make it again on each turn."""
+
+    path: tuple[tuple[cst.IndentedBlock, cst.BaseStatement], ...]
+    holders: tuple[cst.CSTNode, ...]
+
+    @property
+    def stmt(self) -> cst.BaseStatement:
+        return self.path[-1][1]
+
+    @property
+    def block(self) -> cst.IndentedBlock:
+        return self.path[-1][0]
+
+    @property
+    def loops(self) -> list[cst.CSTNode]:
+        return [holder for holder in self.holders if isinstance(holder, (cst.For, cst.While))]
+
+    def within(self, block: cst.IndentedBlock) -> cst.BaseStatement | None:
+        """The statement of `block` that this one is or is in, None where it is
+        in no statement of it."""
+        return next((stmt for own, stmt in self.path if own is block), None)
+
+
+def statements_in(
+    block: cst.IndentedBlock,
+    path: tuple[tuple[cst.IndentedBlock, cst.BaseStatement], ...] = (),
+    holders: tuple[cst.CSTNode, ...] = (),
+) -> Iterator[At]:
+    """Every statement of `block` and of the blocks in it, in the order of the
+    source; not those of a function or a class it defines, nor what is written
+    on the line of a header."""
+    for stmt in block.body:
+        here = (*path, (block, stmt))
+        yield At(here, holders)
+        for holder, inner in _suites(stmt):
+            if isinstance(inner, cst.IndentedBlock):
+                yield from statements_in(inner, here, (*holders, holder))
+
+
+def _suites(stmt: cst.CSTNode) -> Iterator[tuple[cst.CSTNode, cst.BaseSuite]]:
+    """The blocks right in a statement, each with the statement, the `elif` or
+    the `else` that holds it."""
+    if not isinstance(stmt, _AROUND) or isinstance(stmt, cst.IndentedBlock):
+        return
+    if isinstance(stmt, cst.Match):
+        for case in stmt.cases:
+            yield case, case.body
+        return
+    yield stmt, stmt.body
+    for handler in getattr(stmt, "handlers", ()):
+        yield handler, handler.body
+    for last in (getattr(stmt, "orelse", None), getattr(stmt, "finalbody", None)):
+        if last is not None:
+            yield from _suites(last)
+
+
+def suite_of_part(stmt: cst.If | cst.For, block: Block, part: Part) -> cst.BaseSuite:
+    """The block that `part` of `block` is, where `stmt` is the statement of
+    `block` in libcst's tree."""
+    place = block.parts.index(part)
+    if part.kind != "else":
+        return arm_of(stmt, place).body
+    last = arm_of(stmt, place - 1).orelse
+    assert isinstance(last, cst.Else)
+    return last.body
+
+
+def arm_of(stmt: cst.If | cst.For, place: int) -> cst.If | cst.For:
+    """`stmt`, or the `elif` of it at `place` (1 for the first)."""
+    for _ in range(place):
+        inner = stmt.orelse
+        assert isinstance(inner, cst.If)
+        stmt = inner
+    return stmt
+
+
+def reads_still(node: cst.CSTNode, name: str) -> bool:
+    """Whether a line reads `name` somewhere: it is not only written there."""
+
+    class _Reads(cst.CSTVisitor):
+        found = False
+
+        def visit_AssignTarget(self, node: cst.AssignTarget) -> bool:
+            return not isinstance(node.target, cst.Name)
+
+        def visit_Attribute(self, node: cst.Attribute) -> bool:
+            node.value.visit(self)
+            return False
+
+        def visit_Arg(self, node: cst.Arg) -> bool:
+            node.value.visit(self)
+            return False
+
+        def visit_Name(self, node: cst.Name) -> None:
+            self.found = self.found or node.value == name
+
+    reads = _Reads()
+    node.visit(reads)
+    return reads.found
+
+
+@dataclasses.dataclass(frozen=True)
+class Made:
+    """The statement `small`, at the place `at` and the line `line`, that gives
+    a node the name `name`. `copies`: the request said the line, and a loop
+    makes one more node by it on each turn."""
+
+    at: At
+    small: cst.Assign | cst.AnnAssign
+    name: str
+    line: int | None
+    copies: bool = False
+
+
+def first_unlike(edit: Body, before: Sequence[Use], after: Sequence[Use]) -> tuple[Use, Use] | None:
+    """The first line of `before`, a reading of the body `edit` began with, that
+    reads another thing by a name in `after`, one of the body as it is now, or
+    may find nothing there where it had something; with what it reads then."""
+    reads = {(id(use.stmt), use.name, use.by): use for use in after}
+    for use in before:
+        now = reads.get((id(edit.now(use.stmt)), use.name, use.by))
+        if now is None:
+            continue
+        had = {edit.now_id(giver) for giver in use.givers}
+        if now.givers - {None} != had - {None} or (None in now.givers and None not in had):
+            return use, now
+    return None
+
+
+@dataclasses.dataclass(frozen=True)
+class Copy:
+    """A node that a loop made together with others, drawn as `name`: the one of
+    place `turn` (0 the first) among those of the statements `made`, which all
+    bind `of`. `last` is the name the last of them is drawn by, None where the
+    source does not show how many there are. `direct` says that the loop makes
+    one on every turn."""
+
+    name: str
+    of: str
+    turn: int
+    made: tuple[Made, ...]
+    last: str | None
+    direct: bool
+
+    def shares_a_loop(self, other: Copy) -> bool:
+        return any(
+            loop is own
+            for one in self.made
+            for loop in one.at.loops
+            for two in other.made
+            for own in two.at.loops
+        )
+
+    def of_one_turn(self, other: Copy) -> bool:
+        """Whether both are made on one turn of one loop, whose own lines can
+        join them."""
+        if not len(self.made) == len(other.made) == 1:
+            return False
+        one, two = self.made[0].at, other.made[0].at
+        if not (self.direct and other.direct) and one.block is not two.block:
+            return False
+        loops, own = one.loops, two.loops
+        alike = len(loops) == len(own) and all(a is b for a, b in zip(loops, own))
+        return alike and self.turn == other.turn and self.of != other.of

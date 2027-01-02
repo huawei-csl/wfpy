@@ -322,6 +322,14 @@ def _said(reply: Any) -> list[str]:
     return [w["message"] for w in warnings if w["code"] == "port_not_read"]
 
 
+def _without(file: Path, line: str) -> str:
+    """The file without `line`, the one the edit wrote: in the arm of an `if`
+    that makes the node, or below the block (`test_connection_place.py`)."""
+    lines = file.read_text(encoding="utf-8").splitlines(keepends=True)
+    (written,) = (at for at, one in enumerate(lines) if one.strip() == line)
+    return "".join(lines[:written] + lines[written + 1 :])
+
+
 def _edges(file: Path) -> int:
     """The connections of the workflow, built as a run builds it."""
     workflow = _find_workflows(_load_module(str(file)))["flow"]
@@ -347,7 +355,7 @@ def test_the_port_of_a_node_made_in_a_block_is_written_by_its_attribute(
 
     reply = _ask(file, "connect", **FORMS[form])
     assert (reply.status, _said(reply)) == ("ok", []), reply.message
-    assert file.read_text(encoding="utf-8") == text + "    connect(x.A, y.B)\n"
+    assert _without(file, "connect(x.A, y.B)") == text
     assert _edges(file) == 1
     again = _ask(file, "connect", **FORMS[form])
     assert again.diagnostic["code"] == "duplicate_connection"
@@ -416,7 +424,7 @@ def test_a_port_of_a_class_that_is_not_read_is_written_as_given_and_said(
     assert file.read_text(encoding="utf-8") == HEAD + body
     reply = _ask(file, "connect", **PORTS[form])
     assert (reply.status, _said(reply)) == ("ok", [f"Connected, but {said}"])
-    assert file.read_text(encoding="utf-8") == HEAD + body + "    connect(x.X, y.B)\n"
+    assert _without(file, "connect(x.X, y.B)") == HEAD + body
     warning = next(w for w in reply.diagnostic["warnings"] if w["code"] == "port_not_read")
     assert warning["name"] == "x"
     if where:
@@ -431,7 +439,7 @@ def test_a_class_with_no_such_port_did_not_make_the_node(file: Path, form: str) 
     file.write_text(text, encoding="utf-8")
     reply = _ask(file, "connect", **PORTS[form])
     assert (reply.status, _said(reply)) == ("ok", [])
-    assert file.read_text(encoding="utf-8") == text + "    connect(x.A, y.B)\n"
+    assert _without(file, "connect(x.A, y.B)") == text
     assert _edges(file) == 1
 
 
@@ -450,7 +458,7 @@ def test_a_helper_is_given_the_class_by_a_name_another_class_has(file: Path) -> 
     file.write_text(text, encoding="utf-8")
     reply = _ask(file, "connect", **PORTS["port"])
     assert (reply.status, _said(reply)) == ("ok", [])
-    assert file.read_text(encoding="utf-8") == text + "    connect(x.Z, y.B)\n"
+    assert _without(file, "connect(x.Z, y.B)") == text
     assert _edges(file) == 1
 
 
@@ -459,7 +467,7 @@ def test_a_nested_workflow_made_in_a_block_has_its_port_by_its_name(file: Path) 
     file.write_text(text, encoding="utf-8")
     reply = _ask(file, "connect", **PORTS["port"])
     assert (reply.status, _said(reply)) == ("ok", [])
-    assert file.read_text(encoding="utf-8") == text + "    connect(x.X, y.B)\n"
+    assert _without(file, "connect(x.X, y.B)") == text
     assert _edges(file) == 1
 
 
@@ -511,7 +519,7 @@ def test_two_classes_that_write_a_port_otherwise_are_said_with_their_words(
     assert (check.status, _said(check)) == ("ok", [f"Can be connected, but {said}"])
     reply = _ask(file, "connect", **PORTS[form])
     assert (reply.status, _said(reply)) == ("ok", [f"Connected, but {said}"])
-    assert file.read_text(encoding="utf-8") == text + "    connect(x.X, y.B)\n"
+    assert _without(file, "connect(x.X, y.B)") == text
 
     for word in ("YES = True", "YES = False"):
         followed = text.replace("x = Make()\n", "x = Make()\n        connect(x.A, y.B)\n")
@@ -672,7 +680,7 @@ def test_a_port_the_source_may_not_show_is_written_as_given_and_said(
         + USE.replace("x.X", "x.More")
     ]
     assert _said(check) == [_said(reply)[0].replace("Connected", "Can be connected")]
-    assert file.read_text(encoding="utf-8") == text + "    connect(x.More, y.B)\n"
+    assert _without(file, "connect(x.More, y.B)") == text
     assert _edges(file) == 1
 
 
@@ -737,7 +745,7 @@ def test_a_node_that_is_drawn_is_not_doubted(file: Path) -> None:
     ends = {**PORTS["port"], "from_port": {"type": "actor", "actor": "x", "port": "A"}}
     reply = _ask(file, "connect", **ends)
     assert (reply.status, reply.diagnostic) == ("ok", None)
-    assert file.read_text(encoding="utf-8") == text + "    connect(x.A, y.B)\n"
+    assert _without(file, "connect(x.A, y.B)") == text
 
 
 @pytest.mark.parametrize("form", ["expression", "id"])
@@ -747,7 +755,7 @@ def test_an_expression_is_written_as_its_caller_gives_it(file: Path, form: str) 
     ends = {key: value.replace("X", "A").replace("Y", "B") for key, value in FORMS[form].items()}
     reply = _ask(file, "connect", **ends)
     assert (reply.status, reply.diagnostic) == ("ok", None)
-    assert file.read_text(encoding="utf-8") == HEAD + body + "    connect(x.A, y.B)\n"
+    assert _without(file, "connect(x.A, y.B)") == HEAD + body
     assert _edges(file) == 1
 
 

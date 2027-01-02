@@ -1200,6 +1200,18 @@ and Claude Code a turn as well.
     for a connector no file declares, no longer fails every ACP run: it is
     said by `wfpy connectors`, and a later file's table of that name takes
     its limits.
+- **An editor can write and change the `if` and the `for` of a workflow's body.**
+  The sidecar takes `createScope` (a new `if` or `for`, empty) and `updateScope` (the
+  condition, or what a `for` goes over), and `createNode` and `moveNode` put a node in
+  the part that `scope` names. A condition is a Python expression of the workflow's
+  arguments: a port in one is refused, as is a name nothing gives a value. The feature
+  `blockFrames` says so to an editor.
+- **An edit can say which node it means.** Two arms of an `if` may each make a node of
+  one name, and a `for` makes several by one line. `deleteNode`, `renameNode`,
+  `updateNodeParameter` and `moveNode` take the node's `nodeId`, `nodeScope` and
+  `nodeSource` from the drawing and edit the line that made it. An edit of one node of a
+  loop changes the line that made them all, and the reply says so. Every other op takes
+  the three fields too.
 - **The drawing shows the `if` and the `for` of a workflow's body as frames.**
   `wfpy plan --format graph` gives each block as an entry of `subgraphs`, whose
   title is the line as the file writes it (`if fast and limit > 3`). An `if` has
@@ -1886,6 +1898,23 @@ and Claude Code a turn as well.
   workflow's body it is Python's own `TypeError`.
 
 ### Fixed
+- **An edit of a node made in an `if` or a `for` edits that node.**
+  - With `model = A()` under `if` and `model = B()` under `else`, a changed parameter was
+    written to the first arm, also where the other one was drawn. Deleting the node took
+    out both, with all their connections and no word. Each now goes to the node that is
+    drawn, and a connection below the `if` stays, with a warning where some runs have no
+    node for it.
+  - `deleteNode` left a line that uses the node in another way (`previous = stage.Out`,
+    `nodes = [a, b]`) and answered `ok`, in a loop and outside one, and the file no
+    longer ran. It is refused now and names that line.
+  - A connection to a node of one arm is written in that arm. It was written below the
+    `if`, where it failed in every run that took the other arm.
+  - A connection drawn from the first of the nodes a loop makes joined the last one, since
+    Python's `x` is that one below the loop. It is refused now and names the node that can
+    be connected there. The last one can be connected by the name the diagram gives it
+    (`x_2`), where it was an unknown node. `deleteEdge` reads these names too.
+  - Where both arms write one connection, `deleteEdge` takes out the first. It now says
+    which line is gone and which one stays.
 - **A diagram's node says where it is written, and its warnings are listed there.**
   The warnings and errors of a node of `wfpy plan --format graph` were at line 1 of
   the file in an editor's list of problems, since the node had no `location`. Each
