@@ -1384,7 +1384,33 @@ THERE = {
         "b.Out",
         3,
     ),
+    "on-the-line-of-its-node": ("    b = B(); connect(b.Out, 'Result')\n", "b.Out", 1),
+    "on-a-line-above-another-statement": (
+        "    a = A()\n    connect(a.Out, 'Result'); b = B()\n",
+        "a.Out",
+        2,
+    ),
 }
+#: The same, into a port of a node that the line of the connection makes.
+ONE_LINE = {
+    "the-same-pair": ("    b = B()\n    c = A(); connect(b.Out, c.In)\n", "duplicate_connection"),
+    "another-producer": ("    b = B()\n    c = A(); connect('Text', c.In)\n", "second_producer"),
+    "in-an-arm": (
+        "    b = B()\n    if fast:\n        c = A(); connect(b.Out, c.In); n = 2\n",
+        "duplicate_connection",
+    ),
+}
+
+
+@pytest.mark.parametrize("op", ["connect", "checkConnection"])
+@pytest.mark.parametrize("row", ONE_LINE)
+def test_a_connection_beside_another_statement_is_there_too(file: Path, row: str, op: str) -> None:
+    """The node made on its line was taken for another one than it joins."""
+    body, code = ONE_LINE[row]
+    file.write_text(HEAD + body, encoding="utf-8")
+    reply = _ask(file, op, from_port=_port("b", "Out"), to_port=_port("c", "In"))
+    assert (reply.status, reply.diagnostic["code"]) == ("error", code), reply.message
+    assert _body(file) == body
 
 
 @pytest.mark.parametrize("op", ["connect", "checkConnection"])
@@ -1429,6 +1455,10 @@ ALONE = {
     "on-the-node-that-had-the-name-before": (
         "    b = A()\n    c = A()\n    connect(b.Out, c.In)\n    connect(c.Out, 'Result')\n"
         "    c = B()\n",
+        "    connect(b.Out, c.In)\n",
+    ),
+    "on-the-node-that-had-the-name-before-on-one-line": (
+        "    b = A()\n    c = A(); connect(b.Out, c.In); connect(c.Out, 'Result'); c = B()\n",
         "    connect(b.Out, c.In)\n",
     ),
 }

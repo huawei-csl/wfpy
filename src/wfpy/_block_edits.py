@@ -303,6 +303,12 @@ class Join:
     source: cst.BaseExpression
     target: cst.BaseExpression
 
+    @property
+    def small(self) -> cst.BaseSmallStatement:
+        """The statement of its line that makes it."""
+        statements = cst.ensure_type(self.at.stmt, cst.SimpleStatementLine).body
+        return next(small for small in statements if _holds(small, self.target))
+
     def runs_whenever(self, other: Join, ended: Sequence[int]) -> bool:
         """Whether every run that makes `other` makes this one: its line is in
         that one's block or in one around it, and above it, or below it with
@@ -343,9 +349,19 @@ def meeting(
 
     It is read from the ways through a body in which a name is set below the
     first of the two, and set back where the port is another one: what may have
-    given the name at the other line says it."""
-    first, other = sorted((there, new), key=lambda join: join.order)
-    body = cst.ensure_type(fn.body, cst.IndentedBlock)
+    given the name at the other line says it. What stands on one line, with a
+    `;` between, is read as on lines of its own."""
+    body = cst.ensure_type(fn.body.visit(_OneEach()), cst.IndentedBlock)
+    every = [at.stmt for at in statements_in(body)]
+    places = {
+        id(small): i
+        for i, stmt in enumerate(every)
+        if isinstance(stmt, cst.SimpleStatementLine)
+        for small in stmt.body
+    }
+    at = {id(join): places[id(join.small)] for join in (there, new)}
+    first, other = sorted((there, new), key=lambda join: at[id(join)])
+    start, end = at[id(first)], at[id(other)]
     above: dict[int, list[cst.SimpleStatementLine]] = {}
     below: dict[int, list[cst.SimpleStatementLine]] = {}
     lost: list[cst.SimpleStatementLine] = []
@@ -358,10 +374,10 @@ def meeting(
 
     joined, here = line("1"), line("")
     above[id(body.body[0])] = [line("0")]
-    below[id(first.at.stmt)] = [joined]
-    for i, at in enumerate(statements_in(body)):
-        stmt, between = at.stmt, [line("")] if first.order < i < other.order else []
-        if stmt is other.at.stmt:
+    below[id(every[start])] = [joined]
+    for i, stmt in enumerate(every):
+        between = [line("")] if start < i < end else []
+        if i == end:
             above.setdefault(id(stmt), []).append(here)
         elif jumps(stmt):
             above.setdefault(id(stmt), []).extend(between)
@@ -399,6 +415,22 @@ def _given_by_line(stmt: cst.BaseStatement) -> set[str]:
     if isinstance(stmt, (cst.If, cst.While)):
         return bound_in(stmt.test)
     return set()
+
+
+def _holds(node: cst.CSTNode, part: cst.CSTNode) -> bool:
+    return node is part or any(_holds(child, part) for child in node.children)
+
+
+class _OneEach(cst.CSTTransformer):
+    """A body where each simple statement has a line of its own."""
+
+    def on_visit(self, node: cst.CSTNode) -> bool:
+        return isinstance(node, _AROUND)
+
+    def on_leave(self, original_node: cst.CSTNode, updated_node: cst.CSTNode) -> Any:
+        if not isinstance(updated_node, cst.SimpleStatementLine) or len(updated_node.body) < 2:
+            return updated_node
+        return cst.FlattenSentinel([cst.SimpleStatementLine([one]) for one in updated_node.body])
 
 
 class _Beside(cst.CSTTransformer):
