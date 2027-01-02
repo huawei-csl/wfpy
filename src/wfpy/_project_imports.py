@@ -39,15 +39,44 @@ from importlib.machinery import (
 from pathlib import Path
 from typing import Any
 
+from wfpy._source_bytes import SourceError, decode_source, revision_of
+
 
 class _FromSource(SourceFileLoader):
     """Python's loader of a source file, without the compiled copy: where a
     source has no time to hold one to, it reads none and writes none
     (``SourceLoader.path_stats``). The rest is Python's own, so that an error
-    in the file has the traceback it always had, with no line of wfpy's."""
+    in the file has the traceback it always had, with no line of wfpy's.
+
+    It keeps the bytes it read for the import, by which a drawing says which
+    text of the file it shows (`revision_read`): the file may be another by
+    the time the drawing is made."""
+
+    source_read: bytes | None = None
 
     def path_stats(self, path: Any) -> Mapping[str, Any]:
         raise OSError(f"{path} is read from its source")
+
+    def get_data(self, path: str) -> bytes:
+        data = super().get_data(path)
+        if self.source_read is None and path == self.path:
+            self.source_read = data
+        return data
+
+
+def revision_read(module: Mapping[str, Any]) -> dict[str, str]:
+    """The file that a module of the project was imported from, with the word
+    for the text it had then (`_source_bytes.revision_of`). *module* is what the
+    module holds, its ``__dict__``. Nothing for a module that wfpy did not
+    import from its source (an installed library, a program's own), since what
+    its file holds now may not be what was imported."""
+    loader = getattr(module.get("__spec__"), "loader", None)
+    if not isinstance(loader, _FromSource) or loader.source_read is None:
+        return {}
+    try:
+        return {loader.path: revision_of(decode_source(loader.source_read, loader.path).text)}
+    except SourceError:
+        return {}
 
 
 def from_source(spec: ModuleSpec | None) -> ModuleSpec | None:

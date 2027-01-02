@@ -1219,6 +1219,13 @@ and Claude Code a turn as well.
   does it. A part is deleted with all that is in it, and the connections to its nodes
   with them. Where a line below then finds no node in some runs, the reply says the
   line.
+- **A drawing says which text of each file it shows**, and an edit made on it is
+  refused where the file has changed since. The graph of `wfpy plan --format graph`
+  and of the sidecar has the words in `meta.sourceRevisions`, and an edit gives its
+  file's back as `expectedRevision`. Without it, an edit sent just after the file was
+  changed by hand could go to another block, since a block's id is its number. The
+  refusal says what to do: `The file has changed since this diagram was drawn. Wait
+  for the new drawing, then try again.`
 - **An edit can say which node it means.** Two arms of an `if` may each make a node of
   one name, and a `for` makes several by one line. `deleteNode`, `renameNode`,
   `updateNodeParameter` and `moveNode` take the node's `nodeId`, `nodeScope` and

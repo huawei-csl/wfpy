@@ -57,6 +57,45 @@ of an `@agent` they are of, so that an editor shows them beside it:
 the refusal is of one option. Both are absent where the refusal is of no one
 argument: the ports of the class, or a value that is no argument's.
 
+## Which text of a file an edit is made on
+
+The id of a block is its number in the workflow's body (`block:1`). Where the file
+has changed since a diagram was drawn, that number may be another block's, so an
+edit says which text of the file it was made on:
+
+- Every drawing has a word for the text of each file that its workflows are written
+  in, in the graph's `meta`: the graph of `wfpy plan --format graph`, with any of its
+  options, and the one of `exportWorkflowGraph`.
+
+  ```json
+  "meta": {"sourceRevisions": {"/path/to/flow.py": "sha256:...", "/path/to/child.py": "sha256:..."}}
+  ```
+
+  The path is the one that the `source` of the frames has. The graph of the whole
+  has the files of its nested workflows too, where the drawing has those
+  (`--hierarchy`, `children`), and the graph of a nested one has its own.
+- It is the word of the text that is drawn, read before the file is imported. So a
+  file that is saved while it is being drawn has the older word, and an edit made on
+  that drawing is refused.
+- An edit gives the word of its file back as `expectedRevision`, in its `args`. Every
+  op that edits takes it, and so does `checkConnection`. Where the file is another by
+  then, nothing is written, and the answer is an error with the `code`
+  `concurrent_source_modification`, the fields `expectedRevision` and
+  `actualRevision`, and this message:
+
+  ```text
+  The file has changed since this diagram was drawn. Wait for the new drawing, then try again.
+  ```
+
+- The `revision` of every answer is the word for the file as it is after the op. An
+  edit that follows another, before the new drawing is there, gives that one.
+- An edit without `expectedRevision` is made on the file as it is.
+
+The word is `sha256:` and the SHA-256 of the file's text as UTF-8, without a byte
+order mark and with `\n` line ends. Compare it, and do not compute it. A workflow of
+an installed package has no entry, nor has one that a program of your own imported
+and exported.
+
 ## Supported ops
 
 ### Workflow graph export (nested)

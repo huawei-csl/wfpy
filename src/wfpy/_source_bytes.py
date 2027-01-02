@@ -27,7 +27,8 @@ that the sidecar reads a file as Python does and writes it back as it was:
 
 The revision of a source is computed over the text (``rewrite._source_revision``),
 so that the revision of a UTF-8 file with ``\\n`` line ends and no byte order
-mark is the SHA-256 of its bytes, as it always was.
+mark is the SHA-256 of its bytes, as it always was. `revision_of` is that word
+as an editor is given it, by the sidecar's answers and by each drawing.
 """
 
 from __future__ import annotations
@@ -36,6 +37,7 @@ import codecs
 import contextlib
 import dataclasses
 import difflib
+import hashlib
 import re
 from collections import Counter
 from collections.abc import Iterator
@@ -336,6 +338,12 @@ def read_source(path: PathLike) -> SourceFile:
 def source_text(path: PathLike) -> str:
     """The text of the file ``path`` as Python reads it (`read_source`)."""
     return read_source(path).text
+
+
+def revision_of(text: str) -> str:
+    """The word for the text of a source: ``sha256:`` and the SHA-256 of the
+    text as UTF-8. Two texts have one word only where they are the same."""
+    return "sha256:" + hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
 def lenient_text(path: PathLike) -> tuple[str, SourceError | None]:

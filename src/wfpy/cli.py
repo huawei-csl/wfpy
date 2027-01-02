@@ -33,7 +33,7 @@ from typing import Any, Callable, Iterator, NoReturn, TypeAlias
 
 from wfpy._agent_text import in_one_line
 from wfpy._project_imports import from_source, import_from_source, put_on_the_path
-from wfpy._source_bytes import lenient_text
+from wfpy._source_bytes import lenient_text, revision_of
 from wfpy._stdio_runtime import (
     _POLL_S,
     LINE_WAIT_S,
@@ -2459,7 +2459,12 @@ def _plan(args: argparse.Namespace) -> Any:
     from wfpy.partial import build_partial_graph
 
     unbuilt = bool(getattr(args, "unbuilt", False))
+    # Which text of the file the drawing shows where the import, or the body,
+    # fails: the one from before the import was tried.
+    before: str | None = None
     try:
+        if Path(args.file).is_file():
+            before = revision_of(lenient_text(args.file)[0])
         module = _load_module(args.file)
     except Exception as exc:
         # A file that does not import, or does not parse, has no graph to
@@ -2482,7 +2487,7 @@ def _plan(args: argparse.Namespace) -> Any:
                 print(f"Error: workflow {args.workflow!r} not found.", file=sys.stderr)
                 sys.exit(1)
         return build_partial_graph(
-            args.file, args.workflow, exc, imports=False
+            args.file, args.workflow, exc, imports=False, revision=before
         )
     workflows = _find_workflows(module)
 
@@ -2506,7 +2511,7 @@ def _plan(args: argparse.Namespace) -> Any:
             wf_def = _elaborate_factory_for_display(factory)._wfpy_workflow
             return export_graph_json(_build_workflow_graph(wf_def), sources=Sources(unbuilt))
         except Exception as exc:
-            return build_partial_graph(args.file, args.workflow, exc)
+            return build_partial_graph(args.file, args.workflow, exc, revision=before)
 
     if args.workflow:
         target = workflows.get(args.workflow)
@@ -2528,7 +2533,7 @@ def _plan(args: argparse.Namespace) -> Any:
         except Exception as exc:
             if not getattr(args, "best_effort", False):
                 raise
-            return build_partial_graph(args.file, args.workflow, exc)
+            return build_partial_graph(args.file, args.workflow, exc, revision=before)
     graph = _build_workflow_graph(wf_def)
     return export_plan_json(build_plan(graph, wf_def))
 

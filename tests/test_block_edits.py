@@ -20,6 +20,7 @@ from typing import Any
 
 import pytest
 
+from wfpy._source_bytes import revision_of
 from wfpy.cli import _find_workflows, _load_module
 from wfpy.graph import export_graph_json
 from wfpy.runner import _build_workflow_graph
@@ -1399,6 +1400,38 @@ def test_every_op_takes_what_an_editor_says_of_a_node(tmp_path: Path, op: str) -
     assert answers[0][:2] == answers[1][:2] == ("ok", "ok")
     # Without them `moveNode` writes its node anew, wherever that stands.
     assert answers[0][2] == answers[1][2] or op == "moveNode"
+
+
+@pytest.mark.parametrize("op", [*_MUTATION_OPS, "checkConnection"])
+def test_every_op_is_held_to_the_text_it_was_asked_on(tmp_path: Path, op: str) -> None:
+    """With the word of an older text it is refused and nothing is written; with
+    that of the file it is made, and its answer has the word of the file after
+    it, from which the next edit goes on."""
+    head = HEAD.replace('{"Text": str}', '{"Text": str, "Spare": str}')
+    text = head + CHAIN + "    c = Sized(size=1)\n    if fast:\n        pass\n" + SPARE
+    file = tmp_path / "flow.py"
+    file.write_text(text, encoding="utf-8")
+    args = dict(REQUESTS["connect" if op == "checkConnection" else op])
+    if op not in OF_A_CLASS:
+        args["workflow"] = "flow"
+
+    def ask(of: str) -> Any:
+        said = {**args, "expectedRevision": revision_of(of)}
+        return _handle_request({"file": str(file), "op": f"wfpy.{op}", "args": said})
+
+    stale = ask(text + "\n")
+    assert (stale.status, stale.diagnostic["code"]) == ("error", "concurrent_source_modification")
+    assert stale.message == (
+        "The file has changed since this diagram was drawn. "
+        "Wait for the new drawing, then try again."
+    )
+    assert stale.revision == revision_of(text)
+    assert file.read_text(encoding="utf-8") == text
+
+    reply = ask(text)
+    after = file.read_text(encoding="utf-8")
+    assert (reply.status, reply.revision) == ("ok", revision_of(after)), reply.message
+    assert op != "checkConnection" or after == text
 
 
 # ── editScope: the parts of an `if` ───────────────────────────────────

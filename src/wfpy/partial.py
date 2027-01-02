@@ -12,7 +12,7 @@ from wfpy._connect_calls import ConnectNames
 from wfpy._graph_export import add_blocks, port_id
 from wfpy._project_index import ProjectIndex
 from wfpy._static_plan import static_graph_document
-from wfpy._source_bytes import lenient_text
+from wfpy._source_bytes import lenient_text, revision_of
 from wfpy.graph import ActorRecord
 from wfpy.graph import export_graph_json
 from wfpy._node_names import BodyNames
@@ -45,6 +45,7 @@ def build_partial_graph(
     exc: BaseException,
     *,
     imports: bool = True,
+    revision: str | None = None,
 ) -> dict[str, Any]:
     """Build a best-effort graph from a Python workflow file.
 
@@ -66,7 +67,28 @@ def build_partial_graph(
     and its edges as the source declares them, with the error at its line and
     on the nodes it belongs to. Where that reading cannot be made either, a
     conservative AST-only stub keeps at least the node names.
+
+    `revision` is the word for the text the file had before its import was
+    tried (`_source_bytes.revision_of`), which the graph says in its
+    ``meta.sourceRevisions``; with none, that of its text now, before this
+    reads or imports it.
     """
+    file_path = str(Path(file_path).resolve())
+    if revision is None:
+        try:
+            revision = revision_of(lenient_text(file_path)[0])
+        except OSError:
+            pass
+    document = _partial_graph(file_path, workflow_name, exc, imports)
+    if revision is not None and not isinstance(exc, ConnectionRefused):
+        # A graph the runtime made and refused says its own, of its workflow's file.
+        document["graph"].setdefault("meta", {})["sourceRevisions"] = {file_path: revision}
+    return document
+
+
+def _partial_graph(
+    file_path: str, workflow_name: str | None, exc: BaseException, imports: bool
+) -> dict[str, Any]:
     if isinstance(exc, ConnectionRefused):
         # The body ran to its end: the graph it made, the error on it.
         return _finalize_graph(exc.graph, [], partial=True)

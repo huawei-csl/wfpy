@@ -30,11 +30,13 @@ from wfpy._workflow_instance import discover_workflow_instances
 from wfpy.package_exports import apply_package_export, find_package_export
 from wfpy._connection_rules import side_refusal
 from wfpy.rewrite import (
+    CHANGED_SINCE_DRAWN,
     RewriteEngine,
     RewriteError,
     UnreadableSource,
     _atomic_write_if_unchanged,
     _source_revision,
+    engine_to_draw,
     load_drawable_module,
     load_module,
     unparsed_file_graph,
@@ -396,8 +398,9 @@ def _unparsed_graph(
     source_text = ""
     workflow = args.get("workflow")
     try:
-        module, source_text, faults = load_drawable_module(file_path)
-        graph = _export_graph(RewriteEngine(file_path, module, source_text, faults), args)
+        engine = engine_to_draw(file_path)
+        source_text, faults = engine.source_text, engine.faults
+        graph = _export_graph(engine, args)
     except (cst.ParserSyntaxError, RewriteError, OSError):
         return unparsed_file_graph(
             file_path, str(workflow) if workflow else "", faults=faults, refused=exc
@@ -689,7 +692,9 @@ def _handle_request(payload: dict[str, Any]) -> SidecarResponse:
                 )
 
         # Optimistic concurrency (opt-in): if the client supplies expectedRevision,
-        # reject the mutation when the on-disk source changed since they last read it.
+        # the word of the drawing the edit was made on (`meta.sourceRevisions`),
+        # reject the mutation when the on-disk source changed since then: the id of
+        # a block is its number in the text, and is another block's in another text.
         # Stripped from args so it never reaches the engine method. The dry run of a
         # connection answers what the connection would.
         expected = (
@@ -702,7 +707,7 @@ def _handle_request(payload: dict[str, Any]) -> SidecarResponse:
                 status="error",
                 file=file_path,
                 revision=_normalize_revision(revision),
-                message="source changed since expectedRevision",
+                message=CHANGED_SINCE_DRAWN,
                 diagnostic={
                     "code": "concurrent_source_modification",
                     "expectedRevision": _normalize_revision(str(expected)),

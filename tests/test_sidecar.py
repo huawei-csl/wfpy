@@ -162,7 +162,7 @@ class Worker:
         encoding="utf-8",
     )
 
-    with pytest.raises(RewriteError, match="source changed during rewrite"):
+    with pytest.raises(RewriteError, match="^The file has changed since this diagram was drawn"):
         engine.save()
 
 # ── contract v2: capabilities, stable graph ids, checkConnection, connect-by-id ──

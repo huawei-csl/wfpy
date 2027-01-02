@@ -2204,6 +2204,18 @@ def _source_revision(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
+#: What a person is told of an edit made on a drawing of an older text: the
+#: ids of its blocks may be other blocks' by now.
+CHANGED_SINCE_DRAWN = (
+    "The file has changed since this diagram was drawn. Wait for the new drawing, then try again."
+)
+
+
+def _changed_meanwhile(file: str, then: str = "") -> str:
+    """The same of another file an edit writes, which it read a moment ago."""
+    return f"'{Path(file).name}' was changed by something else during this edit.{then}"
+
+
 def _parse_port_value(
     value: cst.BaseExpression, attr: str, *, names: ResourceNames | None
 ) -> dict[str, str] | None:
@@ -3430,7 +3442,7 @@ def _atomic_write_if_unchanged(file_path: str, *, expected_revision: str, text: 
     current_revision = _source_revision(current.text)
     if current_revision != expected_revision:
         raise RewriteError(
-            message="source changed during rewrite",
+            message=_changed_meanwhile(file_path),
             diagnostic={
                 "code": "concurrent_source_modification",
                 "file": file_path,
@@ -3766,6 +3778,14 @@ def load_drawable_module(file_path: str) -> tuple[cst.Module, str, tuple[SourceF
         module, source_text, _revision = parse_source(file_path, drawable.text)
         return module, source_text, (*read, *drawable.faults)
     return module, source_text, read
+
+
+def engine_to_draw(file_path: str) -> RewriteEngine:
+    """The engine that draws the file, of a repaired text where it has to be
+    (`load_drawable_module`). Its `revision` is that of the file's own text,
+    read before the one it draws: never a newer one than the drawing's."""
+    revision = _source_revision(lenient_text(file_path)[0])
+    return RewriteEngine(file_path, *load_drawable_module(file_path), revision=revision)
 
 
 def _unreadable_fault(error: SourceError, text: str) -> SourceFault:
@@ -4379,6 +4399,7 @@ class RewriteEngine:
         module: cst.Module,
         source_text: str,
         faults: tuple[SourceFault, ...] = (),
+        revision: str | None = None,
     ) -> None:
         self.file_path = file_path
         self.module = module
@@ -4387,7 +4408,7 @@ class RewriteEngine:
         # text (`load_drawable_module`): what the repair cut is not read.
         self.faults = faults
         self._updated = False
-        self.revision = hashlib.sha256(source_text.encode("utf-8")).hexdigest()
+        self.revision = revision or _source_revision(source_text)
         # What an op says beside its edit, which the sidecar's reply carries
         # (`diagnostic.warnings`): an @agent class it could not check, or
         # one the decorator refuses as the edit leaves it.
@@ -4411,7 +4432,7 @@ class RewriteEngine:
         self._call_makes: dict[str, bool | None] = {}
         # Each other file a drawing looks for a nested workflow in, read once:
         # every node asks whether its type is one.
-        self._files_drawn: dict[str, tuple[RewriteEngine, tuple[SourceFault, ...]]] = {}
+        self._files_drawn: dict[str, RewriteEngine] = {}
         # The sidecar's `checkConnection`: a `connect` nothing is written of.
         self.dry_run = False
         # Inside an op: an op another op calls is checked with it, once.
@@ -4430,7 +4451,13 @@ class RewriteEngine:
             on_disk = _source_revision(before[engine.file_path].text)
             if on_disk != engine.revision:
                 raise RewriteError(
-                    message="source changed during rewrite",
+                    message=(
+                        CHANGED_SINCE_DRAWN
+                        if engine is self
+                        else _changed_meanwhile(
+                            engine.file_path, " Nothing was written. Try again."
+                        )
+                    ),
                     diagnostic={
                         "code": "concurrent_source_modification",
                         "file": engine.file_path,
@@ -4658,12 +4685,10 @@ class RewriteEngine:
             # from its repaired text, and its graph says what was repaired.
             try:
                 if module_file not in self._files_drawn:
-                    module, source, faults = load_drawable_module(module_file)
-                    engine = RewriteEngine(module_file, module, source, faults)
-                    self._files_drawn[module_file] = engine, faults
+                    self._files_drawn[module_file] = engine_to_draw(module_file)
             except cst.ParserSyntaxError as refused:
                 return unparsed_file_graph(module_file, workflow_type, refused=refused)
-            nested_engine, faults = self._files_drawn[module_file]
+            nested_engine = self._files_drawn[module_file]
             if workflow_type in visited:
                 return {
                     "workflow": workflow_type,
@@ -4683,7 +4708,9 @@ class RewriteEngine:
                 )
             except RewriteError:
                 continue
-            mark_faults(nested_graph, faults, module_file, nested_engine.source_text)
+            mark_faults(
+                nested_graph, nested_engine.faults, module_file, nested_engine.source_text
+            )
             return nested_graph
 
         raise RewriteError(
@@ -9233,7 +9260,7 @@ class RewriteEngine:
     ) -> dict[str, Any]:
         written_as_class = self._class_workflow_graph(workflow)
         if written_as_class is not None:
-            return written_as_class
+            return self._with_revisions(written_as_class)
         fn, body, parents = self._find_workflow_def(workflow)
         workflow_name = fn.name.value
         # The runtime's numbering of the nodes a body leaves unnamed starts
@@ -9357,6 +9384,18 @@ class RewriteEngine:
             if children:
                 graph["children"] = children
 
+        return self._with_revisions(graph)
+
+    def _with_revisions(self, graph: dict[str, Any]) -> dict[str, Any]:
+        """`graph` with the word for the text it is drawn from, of this file and
+        of each file that a workflow below it is written in, as the document of
+        a plan says it (``meta.sourceRevisions``, `_graph_export.revisions_drawn`)."""
+        revisions = {self.file_path: f"sha256:{self.revision}"}
+        for child in graph.get("children") or []:
+            below = child["graph"].get("meta", {}).get("sourceRevisions", {})
+            for file, revision in below.items():
+                revisions.setdefault(file, revision)
+        graph["meta"] = {"sourceRevisions": revisions}
         return graph
 
     def _frames_read(
