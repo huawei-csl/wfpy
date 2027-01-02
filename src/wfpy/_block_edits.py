@@ -349,7 +349,9 @@ class Copy:
     place `turn` (0 the first) among those of the statements `made`, which all
     bind `of`. `last` is the name the last of them is drawn by, None where the
     source does not show how many there are. `direct` says that the loop makes
-    one on every turn."""
+    one on every turn. `defaults` has the parameters of the workflow whose
+    default that count took, with its text (`_loop_turns.Turns`): empty where
+    the source alone gives the count."""
 
     name: str
     of: str
@@ -357,6 +359,17 @@ class Copy:
     made: tuple[Made, ...]
     last: str | None
     direct: bool
+    defaults: dict[str, str]
+
+    @property
+    def alone(self) -> bool:
+        """Whether the loop makes this node alone, with those defaults."""
+        return self.last == self.of
+
+    @property
+    def counted(self) -> str:
+        """The values the count took, for a sentence: `n = 3`."""
+        return " and ".join(self.defaults.values())
 
     def shares_a_loop(self, other: Copy) -> bool:
         return any(

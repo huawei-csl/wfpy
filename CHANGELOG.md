@@ -1918,7 +1918,8 @@ and Claude Code a turn as well.
   - A connection drawn from the first of the nodes a loop makes joined the last one, since
     Python's `x` is that one below the loop. It is refused now and names the node that can
     be connected there. The last one can be connected by the name the diagram gives it
-    (`x_2`), where it was an unknown node. `deleteEdge` reads these names too.
+    (`x_2`), where it was an unknown node. `deleteEdge` reads these names too. Where the
+    number of nodes rests on the default of an argument (`range(n)`), the reply says so.
   - Where both arms write one connection, `deleteEdge` takes out the first. It now says
     which line is gone and which one stays.
 - **A diagram's node says where it is written, and its warnings are listed there.**
