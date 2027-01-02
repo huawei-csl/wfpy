@@ -9358,7 +9358,7 @@ class RewriteEngine:
             for node in nodes
             if node["scope"] != "scope:root" and node.get("location")
         }
-        body = Body(self.file_path, self._body_names(fn).function, blocks)
+        body = Body(self.file_path, self._body_names(fn).function, blocks, not self.faults)
         add_frames(drawn, body, made_at, (), ran=False, once=True)
         return drawn["subgraphs"]
 

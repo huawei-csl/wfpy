@@ -683,6 +683,7 @@ def flow(limit: int = 5, fast: bool = True):
    "titleStyle": "code", "titleLead": "if",
    "editTitle": "fast and limit > 3", "editTitlePrompt": "Condition",
    "column": true,
+   "edits": [{"id": "add-elif", "label": "Add elif…", "ask": "Condition, for example: n > 1"}],
    "children": ["block:1.then", "block:1.else"], "nodes": []},
   {"id": "block:1.then", "kind": "group", "parent": "block:1", "label": "then",
    "titled": true, "edgesThrough": true,
@@ -692,7 +693,8 @@ def flow(limit: int = 5, fast: bool = True):
    "titled": true, "edgesThrough": true,
    "source": {"file": "/abs/path/to/flow.py", "line": 31, "endLine": 33},
    "inactive": true, "note": "not built: the condition is true",
-   "accepts": true, "children": [], "nodes": []}
+   "accepts": true, "edits": [{"id": "delete-part", "label": "Delete this part"}],
+   "children": [], "nodes": []}
 ]
 ```
 
@@ -708,6 +710,7 @@ def flow(limit: int = 5, fast: bool = True):
 | `column` | on an `if`: its arms are drawn one under another, in the order the file has them |
 | `source` | the file, the first line and the last one. Those of an arm are the lines in it, without its `else:` |
 | `accepts` | a node can be put in it. An `if` has none, since its arms hold the nodes |
+| `edits` | what `editScope` can do to the frame now (see "Branches and loops"), in the order of a menu: the `id` to send, the `label` of the menu's line and, where the edit needs a text, what to `ask` the person for. An `if` has `add-elif`, and `add-else` while it has no `else`. An `elif` and an `else` have `delete-part`, built or not, and so has the `else` of a `for`. A frame that takes none has no `edits`, and neither has any frame of a file with a fault in it, which no edit takes |
 | `inactive`, `note` | on an arm that was not built, and why |
 | `note` on a `for` | the workflow's own parameters that the header names, and what they were given: `n = 3` |
 | `children`, `nodes` | the frames and the nodes that are in it, and in no frame inside it |

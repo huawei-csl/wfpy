@@ -23,6 +23,8 @@ from collections.abc import Collection, Mapping
 from dataclasses import dataclass
 from typing import Any
 
+import libcst as cst
+
 from wfpy import _source_text
 from wfpy._connect_calls import own_parts, times_bound
 from wfpy._graph_export import ROOT_SCOPE
@@ -33,17 +35,29 @@ from wfpy._unread_blocks import Reader
 #: The longest value a frame says beside its title.
 _LONGEST = 40
 
+#: What a person may do to the frame of a block or of a part, by the word that
+#: an `editScope` request says: what an editor's menu calls it, and what it asks
+#: for first, where it needs a text.
+ADD_ELIF, ADD_ELSE, DELETE_PART = "add-elif", "add-else", "delete-part"
+_EDITS = {
+    ADD_ELIF: {"label": "Add elif…", "ask": "Condition, for example: n > 1"},
+    ADD_ELSE: {"label": "Add else"},
+    DELETE_PART: {"label": "Delete this part"},
+}
+
 #: What the frame of a `for` says in a drawing that no run made.
 DRAWN_ONCE = "drawn once: the file does not run"
 
 
 @dataclass(frozen=True)
 class Body:
-    """The body of a workflow as its file writes it, with its blocks."""
+    """The body of a workflow as its file writes it, with its blocks. `editable`
+    is whether an edit reads that text: not where a fault of it was repaired."""
 
     file: str
     function: ast.FunctionDef | ast.AsyncFunctionDef
     blocks: Blocks
+    editable: bool = True
 
 
 class Sources:
@@ -55,6 +69,7 @@ class Sources:
         self.unbuilt = unbuilt
         self.engines: dict[str, Any] = {}
         self._readers: dict[str, Reader] = {}
+        self._editable: dict[str, bool] = {}
 
     def index(self, file: str) -> ProjectIndex:
         """What was read of the project of `file`, of which a body was asked."""
@@ -75,7 +90,9 @@ class Sources:
             index.quiet = True
             index.use_text(file, *parsed)
             self._readers[file] = Reader(file, index)
-        return Body(file, function, blocks_of(text, function, self._readers[file]))
+            self._editable[file] = _read_by_an_edit(text)
+        blocks = blocks_of(text, function, self._readers[file])
+        return Body(file, function, blocks, self._editable[file])
 
     def connects_input(self, body: Body, name: str) -> Block | None:
         """The innermost block that holds the first `connect()` of `body` from the
@@ -156,6 +173,7 @@ def frames_of(
                 said["note"] = note
         else:
             said["column"] = True  # its parts one under another, in their order
+        said.update(_edits(body, block))
         frames.append(_frame(block, block.parent or ROOT_SCOPE, block.header, body.file, said))
         again = any(block.line in turn for turn in turns)
         unbuilt = _unbuilt(block, lines, again) if ran and block.kind == "if" else {}
@@ -166,11 +184,38 @@ def frames_of(
             if part.id in unbuilt:
                 said.update(inactive=True, note=unbuilt[part.id])
             said["accepts"] = True
+            said.update(_edits(body, block, part))
             frames.append(_frame(part, block.id, part.label, body.file, said))
     for frame in frames:
         frame["children"] = [inner["id"] for inner in frames if inner["parent"] == frame["id"]]
         frame["nodes"] = nodes.get(frame["id"], [])
     return frames
+
+
+def edits_of(block: Block, part: Part | None = None) -> list[str]:
+    """What an `editScope` request can do now to the frame of `block`, or of
+    `part` of it, in the order of a menu. An `if` has one `else` at most, and is
+    none without its first part."""
+    if part is not None:
+        return [DELETE_PART] if part.kind in ("elif", "else") else []
+    if block.kind != "if":
+        return []
+    return [ADD_ELIF] if block.parts[-1].kind == "else" else [ADD_ELIF, ADD_ELSE]
+
+
+def _edits(body: Body, block: Block, part: Part | None = None) -> dict[str, Any]:
+    edits = [{"id": name, **_EDITS[name]} for name in edits_of(block, part)]
+    return {"edits": edits} if edits and body.editable else {}
+
+
+def _read_by_an_edit(text: str) -> bool:
+    """Whether libcst, by which an edit reads a file, reads all that Python
+    does of this one."""
+    try:
+        cst.parse_module(text)
+    except cst.ParserSyntaxError:
+        return False
+    return True
 
 
 def _frame(
