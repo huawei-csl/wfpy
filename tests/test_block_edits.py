@@ -1404,6 +1404,123 @@ def test_a_copy_of_a_loop_is_found_by_its_part(file: Path, op: str) -> None:
     assert _body(file) == loop
 
 
+#: Each way a body makes a node named `s`, once, with what the file has above it.
+MADE = "Sized(size=2)"
+HELPERS = """def helped(size):
+    made = Sized(size=size)
+    return made
+
+
+def two():
+    return Sized(size=1), Sized(size=2)
+
+
+def factory(size):
+    return lambda: Sized(size=size)
+
+
+"""
+CHILD = """@workflow(inputs={"A": str}, outputs={"B": str})
+def child(size: int = 1):
+    c = A()
+    connect("A", c.In)
+    connect(c.Out, "B")
+
+
+"""
+FORMS: dict[str, str] = {
+    "a-call": f"    s = {MADE}\n",
+    "on-many-lines": "    s = Sized(\n        size=2,\n    )\n",
+    "with-a-type": f"    s: Sized = {MADE}\n",
+    "two-names": f"    s = u = {MADE}\n",
+    "the-second-name": f"    u = s = {MADE}\n    u = A()\n",
+    "one-of-two": f"    s, u = {MADE}, A()\n",
+    "two-on-a-line": f"    u = A(); s = {MADE}\n",
+    "one-or-another": f"    s = {MADE} if fast else A()\n",
+    "a-name-in-an-expression": f"    if (s := {MADE}) is not None:\n        u = A()\n",
+    "a-name-of-a-loop": f"    for s in [{MADE}]:\n        pass\n",
+    "out-of-a-list": f"    row = [{MADE}]\n    s = row[0]\n",
+    "the-name-it-has-now": f"    u = {MADE}\n    s = u\n    u = A()\n",
+    "in-an-if": f"    if fast:\n        s = {MADE}\n",
+    "in-an-else": f"    if not fast:\n        u = A()\n    else:\n        s = {MADE}\n",
+    "in-a-for": f"    for i in range(1):\n        s = {MADE}\n",
+    "in-a-for-of-turns": f"    for i in range(n):\n        s = {MADE}\n",
+    "in-a-with": f"    with __import__('io').StringIO():\n        s = {MADE}\n",
+    "in-a-try": f"    try:\n        s = {MADE}\n    finally:\n        u = A()\n",
+    "in-a-while": f"    while True:\n        s = {MADE}\n        break\n",
+    **{f"on-the-line-of-{row}": body.replace("b", "s") for row, (body, _) in ON_ONE_LINE.items()},
+}
+OF_A_HELPER: dict[str, str] = {
+    "a-helper": "    s = helped(2)\n",
+    "a-helper-in-an-if": "    if fast:\n        s = helped(2)\n",
+    "a-helper-in-a-for": "    for i in range(n):\n        s = helped(2)\n",
+    "a-helper-of-two": "    u, s = two()\n",
+    "a-helper-of-two-in-an-if": "    if fast:\n        u, s = two()\n",
+    "a-factory": "    s = factory(2)()\n",
+    "a-helper-in-the-body": (
+        "    def inner(size):\n        return Sized(size=size)\n\n"
+        "    if fast:\n        s = inner(2)\n"
+    ),
+    "a-workflow": "    s = child(size=2)\n",
+    "a-workflow-in-an-if": "    if fast:\n        s = child(size=2)\n",
+}
+#: Of these the name is another line's than the one that made the node: the name
+#: alone takes that line out, and leaves the node.
+HANDED_ON = ("out-of-a-list", "the-name-it-has-now")
+
+
+@pytest.mark.parametrize(
+    ("form", "where"),
+    [(form, "here") for form in FORMS]
+    + [(form, at) for form in OF_A_HELPER for at in ("here", "elsewhere")],
+)
+def test_what_a_name_alone_can_do_the_line_and_the_part_do_too(
+    file: Path, form: str, where: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An edit that the name alone made was refused for good where the request
+    said the line too: of a helper's node, whose own line is in the helper
+    (``meta.source``), and of one of two that a line makes. Where the helper is
+    in another file, the workflow is under a decorator too, which hides nothing."""
+    classes, _, flow = HEAD.partition("@workflow")
+    flow, above = f"@workflow{flow}", HELPERS + CHILD
+    if where == "elsewhere":
+        (file.parent / "helpers_of_it.py").write_text(classes + above, encoding="utf-8")
+        monkeypatch.syspath_prepend(str(file.parent))
+        monkeypatch.delitem(sys.modules, "helpers_of_it", raising=False)
+        above = "from helpers_of_it import child, factory, helped, two\n\n\n"
+        classes = classes.replace("class Sized", "class Own") + "from helpers_of_it import Sized\n"
+        above, flow = f"{above}{WRAPPER.strip()}\n\n\n", f"@note\n{flow}"
+    text = classes + above + flow + {**FORMS, **OF_A_HELPER}[form]
+    file.write_text(text, encoding="utf-8")
+    node = next(node for node in _graph(file)["nodes"] if node["label"] == "s")
+    drawn = {"nodeId": node["id"]}
+    if node["scope"] != "scope:root":
+        drawn["nodeScope"] = node["scope"]
+    at = [node["location"]]
+    if node["meta"]["source"] != at[0]:
+        at.append(node["meta"]["source"])
+
+    for op, (args, _after) in OF_A_NODE.items():
+        args = {**args, "scope": "scope:root"} if op == "moveNode" else args
+        answers = []
+        for said in ({}, drawn, *({**drawn, "nodeSource": source} for source in at)):
+            file.write_text(text, encoding="utf-8")
+            reply = _ask(file, op, **args, **said)
+            left = file.read_text(encoding="utf-8")
+            answers.append((reply.status, left, reply.message, _said(reply)))
+        if reply.status == "ok":
+            assert answers[-1] == answers[2]  # and the same is said, by either line
+        by_name, *others = answers
+        for status, left, words, _warnings in others:
+            assert left == text or status == "ok"
+            if form in HANDED_ON and op in ("deleteNode", "moveNode"):
+                continue
+            if by_name[0] == "ok":
+                assert (status, left) == by_name[:2], (op, words)
+            else:
+                assert status == "error" or form == "with-a-type", (op, words)
+
+
 #: Two nodes of one drawing, deleted one after the other: their names and parts,
 #: and what the second is made in when the first is gone.
 TWO_GONE = {

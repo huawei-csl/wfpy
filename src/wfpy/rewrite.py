@@ -15545,7 +15545,11 @@ class RewriteEngine:
         A request with a `node_id` and no `scope` says that the node is in no
         block, as a drawing has it. Where the line is in another part than the
         request says, one of the two is of an older text, and the edit is
-        refused: another node may have the name there.
+        refused: another node may have the name there. A line that is none of
+        the body's own (a helper's, of this file or of another) says nothing of
+        which statement is meant, and the edit goes as with no line. So it does
+        for `all_of_a_name` where the line makes the node among other things
+        (`a, b = A(), B()`): the name is one of the body, whatever gives it.
 
         Where the request says no more than the name, the node that a drawing
         calls so (`_meant_by_name`). None where one line alone gives a node that
@@ -15557,15 +15561,28 @@ class RewriteEngine:
         scope = self._part_given(scope)
         if scope is not None:
             self._block_named(fn, scope)
-        if source is None:
-            return self._made_in_part(fn, name, scope, all_of_a_name)
-        made = self._made_at(fn, name, source)
-        if says_where and self._part_at(fn, made.line) != scope:
+        made: Made | None = None
+        line: int | None = None
+        if source is not None and self._is_in_the_body(fn, name, source):
+            line = source["line"]
+            try:
+                made = self._made_at(fn, name, line)
+                line = made.line
+            except RewriteError as refused:
+                among = (refused.diagnostic or {}).get("code") == "node_not_alone"
+                if not (among and all_of_a_name and name in self._names_bound_in(fn)):
+                    raise
+        if line is not None and says_where and self._part_at(fn, line) != scope:
             raise self._drawn_otherwise(
-                f"Line {made.line} makes '{name}' in another part of the workflow now.",
-                name,
-                made.line,
+                f"Line {line} makes '{name}' in another part of the workflow now.", name, line
             )
+        if made is not None:
+            return made
+        if not says_where:
+            return self._meant_by_name(fn, name, all_of_it=all_of_a_name)
+        made = self._made_in_part(fn, name, scope, all_of_a_name)
+        if made is not None and source is not None and made.at.loops:
+            return dataclasses.replace(made, copies=True)  # one that a drawing has
         return made
 
     def _part_at(self, fn: cst.FunctionDef, line: int | None) -> str | None:
@@ -15630,10 +15647,10 @@ class RewriteEngine:
             },
         )
 
-    def _made_at(self, fn: cst.FunctionDef, name: str, source: Mapping[str, Any]) -> Made:
-        """The statement at the line `source` gives, which made the node drawn
-        as `name`. A copy that a loop made, and a node whose name was given to
-        another one since, are drawn by another name than the line gives."""
+    def _is_in_the_body(self, fn: cst.FunctionDef, name: str, source: Mapping[str, Any]) -> bool:
+        """Whether the line that `source` gives for the node drawn as `name` is
+        one of workflow `fn`'s own body, and not of a function that the body
+        calls or defines. Refused where a decorator hides the body from a run."""
         line, file = source.get("line"), source.get("file")
         if not isinstance(line, int) or isinstance(line, bool):
             raise RewriteError(
@@ -15641,17 +15658,29 @@ class RewriteEngine:
                 diagnostic={"code": "parse_error"},
             )
         elsewhere = isinstance(file, str) and Path(file).is_absolute()
-        if elsewhere and Path(str(file)).resolve() != Path(self.file_path).resolve():
-            self._refuse_hidden_by_a_decorator(fn, name, line, elsewhere=True)
-            raise self._drawn_otherwise(
-                f"'{name}' is made in {Path(str(file)).name}, another file.", name
-            )
-        here: At | None = None
-        for at in statements_in(cst.ensure_type(fn.body, cst.IndentedBlock)):
-            if self._is_on(at.stmt, line):
-                here = at
+        elsewhere = elsewhere and Path(str(file)).resolve() != Path(self.file_path).resolve()
+        body = cst.ensure_type(fn.body, cst.IndentedBlock).body
+        first, last = self._positions_of(body[0]), self._positions_of(body[-1])
+        if not elsewhere and first and last and first.start.line <= line <= last.end.line:
+            inner = [at.stmt for at in self._statements_at(fn, line)][-1:]
+            return not isinstance(next(iter(inner), None), (cst.FunctionDef, cst.ClassDef))
+        numbered = _NUMBERED.fullmatch(name)
+        if not {name, numbered[1] if numbered else name} & self._names_bound_in(fn).keys():
+            self._refuse_hidden_by_a_decorator(fn, name, line, elsewhere)
+        return False
+
+    def _statements_at(self, fn: cst.FunctionDef, line: int) -> list[At]:
+        """The statements of workflow `fn`'s body that `line` is on, each in the
+        one before it."""
+        body = cst.ensure_type(fn.body, cst.IndentedBlock)
+        return [at for at in statements_in(body) if self._is_on(at.stmt, line)]
+
+    def _made_at(self, fn: cst.FunctionDef, name: str, line: int) -> Made:
+        """The statement at `line`, of workflow `fn`'s body, which made the node
+        drawn as `name`. A copy that a loop made, and a node whose name was given
+        to another one since, are drawn by another name than the line gives."""
+        here = next(reversed(self._statements_at(fn, line)), None)
         if here is None:
-            self._refuse_hidden_by_a_decorator(fn, name, line)
             raise self._drawn_otherwise(f"Line {line} does not make '{name}' now.", name, line)
         stmt, smalls, copies = here.stmt, list[cst.BaseSmallStatement](), bool(here.loops)
         if isinstance(stmt, cst.SimpleStatementLine):
@@ -15676,6 +15705,9 @@ class RewriteEngine:
             raise self._drawn_otherwise(f"Line {line} does not make '{name}' now.", name, line)
         small, names = calls[0]
         if not copies and name in self._names_bound_in(fn):
+            given = [made.small.value for made in self._makings(fn, name)]
+            if given and not any(isinstance(value, cst.Call) for value in given):
+                raise self._made_among_others(name, line)  # `b = a`, and `a` another's since
             raise self._drawn_otherwise(
                 f"Line {line} makes '{names[0]}' now, not '{name}'.", name, line
             )
