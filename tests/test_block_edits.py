@@ -12,6 +12,7 @@ one that runs.
 from __future__ import annotations
 
 import ast
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -747,6 +748,81 @@ def test_a_line_of_a_header_that_makes_another_node_now_is_refused(file: Path) -
     assert _in_body(reply.message) == (
         "Line 1 makes 'q' now, not 'b'. Draw the workflow again, then try again."
     )
+
+
+WRAPPER = """
+import functools
+
+
+def note(fn):
+    @functools.wraps(fn)
+    def inner(*args, **kwargs):
+        return fn(*args, **kwargs)
+
+    return inner
+"""
+UNDER = (
+    "    x = A()\n    if fast:\n        y = Sized(size=1)\n"
+    "    for i in range(2):\n        z = B()\n        connect(x.Out, z.In)\n"
+)
+
+
+def _under(wrapper: str) -> str:
+    """`HEAD` with the workflow under `wrapper`'s decorator."""
+    head = HEAD.replace("\n\n@task", f"\n{wrapper}\n\n@task", 1)
+    return head.replace("def flow", "@note\ndef flow")
+
+
+def test_a_workflow_under_a_decorator_is_drawn_and_edited_as_without_it(file: Path) -> None:
+    """Each node was at the line where the decorator calls the function, by the
+    name of its class, and the frames of the body were not drawn."""
+    head = _under(WRAPPER)
+
+    def drawn(head: str) -> tuple[Any, ...]:
+        file.write_text(head + UNDER, encoding="utf-8")
+        above = head.count("\n")
+        nodes = [node for node in _graph(file)["nodes"] if not node["kind"].startswith("wf-")]
+        made = [(node["label"], node["location"]["line"] - above) for node in nodes]
+        return made, _frames(file), _edges(file)
+
+    assert drawn(head) == drawn(HEAD)
+    assert drawn(head)[0] == [("x", 1), ("y", 3), ("z", 5), ("z_1", 5)]
+
+    edit = {"entity": "y", "parameterName": "size", "newValue": "7"}
+    reply = _ask(file, "updateNodeParameter", **edit, **_drawn(file, "y"))
+    assert (reply.status, reply.message) == ("ok", "ok")
+    reply = _ask(file, "renameNode", old="z_1", new="w", **_drawn(file, "z_1"))
+    assert reply.status == "ok", reply.message
+    written = UNDER.replace("size=1", "size=7").replace("z =", "w =").replace("z.In", "w.In")
+    assert file.read_text(encoding="utf-8") == head + written
+
+
+@pytest.mark.parametrize("elsewhere", [False, True])
+def test_a_decorator_that_hides_the_body_is_named(
+    file: Path, monkeypatch: pytest.MonkeyPatch, elsewhere: bool
+) -> None:
+    """A wrapper that does not say what it wraps: a run has its lines alone,
+    so drawing again gives the same one."""
+    wrapper = WRAPPER.replace("    @functools.wraps(fn)\n", "")
+    if elsewhere:
+        (file.parent / "hiding.py").write_text(wrapper, encoding="utf-8")
+        monkeypatch.syspath_prepend(str(file.parent))
+        monkeypatch.delitem(sys.modules, "hiding", raising=False)
+        wrapper = "from hiding import note\n"
+    file.write_text(_under(wrapper) + UNDER, encoding="utf-8")
+    drawn = next(n for n in _graph(file)["nodes"] if n["label"] == "sized")
+    said = {"nodeId": drawn["id"], "nodeSource": drawn["location"]}
+    for op, args in (
+        ("deleteNode", {"name": "sized"}),
+        ("renameNode", {"old": "sized", "new": "s"}),
+    ):
+        reply = _ask(file, op, **args, **said)
+        assert (reply.status, reply.message) == (
+            "error",
+            "A decorator of 'flow' hides which line makes 'sized'. Put @functools.wraps on the "
+            "function it returns, or change the node in the file.",
+        )
+    assert file.read_text(encoding="utf-8") == _under(wrapper) + UNDER
 
 
 def test_a_part_and_a_name_say_the_node_where_no_line_is_given(file: Path) -> None:

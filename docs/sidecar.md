@@ -1178,7 +1178,10 @@ statement at that line, or else the one that gives the name in that part. Every
 other op takes the three fields and has no use for them. Without them an edit
 goes by the name alone, as before. Where the line makes another node now, the
 edit is refused (`node_not_found`), and where it makes the node among other
-things (`a, b = A(), B()`) too (`node_not_alone`).
+things (`a, b = A(), B()`) too (`node_not_alone`). Under a decorator of the
+person's that does not use `functools.wraps`, a run sees the lines of the decorator
+alone, and the drawing has them: an edit of such a node is refused, and the message
+says to add `functools.wraps`.
 
 - `deleteNode` takes out that node and its own connections. A connection below
   the `if` that may also read the node of the other arm stays, with the warning

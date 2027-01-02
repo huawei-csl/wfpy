@@ -12,6 +12,7 @@ import re as _re
 import subprocess as _subprocess
 import sys as _sys
 from pathlib import Path as _Path
+from types import CodeType
 from typing import Any, Callable
 
 from wfpy._action_keys import keys_by_name, name_in, rows_of
@@ -1784,6 +1785,17 @@ class WorkflowDef:
     max_workers: int | None = None  # None → ThreadPoolExecutor default
     factory_name: str | None = None
     factory_parameters: list[dict[str, Any]] = dataclasses.field(default_factory=list)
+
+    @property
+    def body_code(self) -> CodeType | None:
+        """The code of the function whose body makes the graph, as the source
+        writes it: ``builder_fn`` is what a person's own decorator below
+        ``@workflow`` gave, which names the function it was given
+        (``functools.wraps``). ``None`` for a class."""
+        if self.builder_fn is None:
+            return None
+        code = getattr(inspect.unwrap(self.builder_fn), "__code__", None)
+        return code or getattr(self.builder_fn, "__code__", None)
 
 
 def declared_port_exts(wf_def: WorkflowDef) -> dict[tuple[str, str], str]:

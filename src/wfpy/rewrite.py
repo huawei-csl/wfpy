@@ -15360,6 +15360,7 @@ class RewriteEngine:
             )
         elsewhere = isinstance(file, str) and Path(file).is_absolute()
         if elsewhere and Path(str(file)).resolve() != Path(self.file_path).resolve():
+            self._refuse_hidden_by_a_decorator(fn, name, line, elsewhere=True)
             raise self._drawn_otherwise(
                 f"'{name}' is made in {Path(str(file)).name}, another file.", name
             )
@@ -15368,6 +15369,7 @@ class RewriteEngine:
             if self._is_on(at.stmt, line):
                 here = at
         if here is None:
+            self._refuse_hidden_by_a_decorator(fn, name, line)
             raise self._drawn_otherwise(f"Line {line} does not make '{name}' now.", name, line)
         stmt, smalls, copies = here.stmt, list[cst.BaseSmallStatement](), bool(here.loops)
         if isinstance(stmt, cst.SimpleStatementLine):
@@ -15403,6 +15405,28 @@ class RewriteEngine:
     def _is_on(self, node: cst.CSTNode, line: int) -> bool:
         found = self._positions_of(node)
         return found is not None and found.start.line <= line <= found.end.line
+
+    def _refuse_hidden_by_a_decorator(
+        self, fn: cst.FunctionDef, name: str, line: int, elsewhere: bool = False
+    ) -> None:
+        """Refuse an edit of a node whose drawing says a line of what a
+        decorator of workflow `fn` made of it: a wrapper that does not name the
+        function it was given is all that a run sees. `elsewhere`: the line is
+        another file's."""
+        others = [dec for dec in fn.decorators if _decorator_name(dec) != "workflow"]
+        names = {_decorator_name(dec) for dec in others}
+        hidden = bool(others) and elsewhere
+        for stmt in self.module.body:
+            if isinstance(stmt, (cst.FunctionDef, cst.ClassDef)) and stmt.name.value in names:
+                hidden = hidden or self._is_on(stmt, line)
+        if hidden:
+            raise RewriteError(
+                message=(
+                    f"A decorator of '{fn.name.value}' hides which line makes '{name}'. Put "
+                    "@functools.wraps on the function it returns, or change the node in the file."
+                ),
+                diagnostic={"code": "node_not_found", "name": name, "line": line},
+            )
 
     def _refuse_on_one_line(self, made: Made) -> None:
         """Refuse to take the line `made` out of a block written on one line."""

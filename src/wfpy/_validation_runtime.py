@@ -556,7 +556,7 @@ def check_input_names(wf_def: WorkflowDef, read: Iterable[str], inputs: dict[str
     not declare the input, or it does and nothing is connected to it: the
     `connect()` may be in the arm of an `if` that the arguments leave out."""
     names, workflow = sorted(read), wf_def.name or ""
-    code = getattr(wf_def.builder_fn, "__code__", None)
+    code = wf_def.body_code
     takes = code is not None and code.co_argcount + code.co_kwonlyargcount > 0
     given = " with these arguments" if takes else ""
     listed = ", ".join(names)
@@ -585,7 +585,7 @@ def _how_it_is_read(wf_def: WorkflowDef, name: str, takes: bool) -> str:
     defaults in a workflow that is run on its own."""
     from wfpy._block_frames import Sources
 
-    code = getattr(wf_def.builder_fn, "__code__", None)
+    code = wf_def.body_code
     sources = Sources()
     body = sources.body(code.co_filename, code.co_firstlineno) if code is not None else None
     block = sources.connects_input(body, name) if body is not None else None

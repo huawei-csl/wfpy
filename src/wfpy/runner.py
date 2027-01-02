@@ -1238,16 +1238,16 @@ def _build_workflow_graph(
                 import sys
 
                 sys_mod = sys
+                graph.builder_code = body_code = wf_def.body_code
 
                 def _trace(frame: types.FrameType, event: str, arg: Any) -> object:
                     nonlocal locals_snapshot
-                    if event == "return" and frame.f_code is builder_fn.__code__:
+                    if event == "return" and frame.f_code is body_code:
                         locals_snapshot = dict(frame.f_locals)
                     return _trace
 
                 prev = sys_mod.getprofile()
                 sys_mod.setprofile(_trace)
-                graph.builder_code = getattr(builder_fn, "__code__", None)
                 builder_fn(*args, **(kwargs or {}))
             finally:
                 try:
@@ -1261,9 +1261,7 @@ def _build_workflow_graph(
                 # name its making statement binds it to, else the first
                 # bound of those that hold it), where it was made in the
                 # list.
-                graph.name_from_the_body(
-                    locals_snapshot, function_of(getattr(builder_fn, "__code__", None))
-                )
+                graph.name_from_the_body(locals_snapshot, function_of(body_code))
                 # A node the body holds that belongs to no graph is said, from
                 # the same snapshot of the body's locals the names above are
                 # read from: the names are this graph's nodes, the warning
