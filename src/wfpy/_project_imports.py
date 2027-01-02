@@ -39,7 +39,7 @@ from importlib.machinery import (
 from pathlib import Path
 from typing import Any
 
-from wfpy._source_bytes import SourceError, decode_source, revision_of
+from wfpy._source_bytes import SourceError, bytes_to_import, decode_source, revision_of
 
 
 class _FromSource(SourceFileLoader):
@@ -50,7 +50,8 @@ class _FromSource(SourceFileLoader):
 
     It keeps the bytes it read for the import, by which a drawing says which
     text of the file it shows (`revision_read`): the file may be another by
-    the time the drawing is made."""
+    the time the drawing is made. What the drawing reads of the file then is
+    read from them too (`_source_bytes.one_text_of_each`)."""
 
     source_read: bytes | None = None
 
@@ -58,10 +59,10 @@ class _FromSource(SourceFileLoader):
         raise OSError(f"{path} is read from its source")
 
     def get_data(self, path: str) -> bytes:
-        data = super().get_data(path)
-        if self.source_read is None and path == self.path:
-            self.source_read = data
-        return data
+        if self.source_read is not None or path != self.path:
+            return super().get_data(path)
+        self.source_read = bytes_to_import(path, lambda: super(_FromSource, self).get_data(path))
+        return self.source_read
 
 
 def revision_read(module: Mapping[str, Any]) -> dict[str, str]:

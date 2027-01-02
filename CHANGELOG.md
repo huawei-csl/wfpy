@@ -1225,7 +1225,9 @@ and Claude Code a turn as well.
   file's back as `expectedRevision`. Without it, an edit sent just after the file was
   changed by hand could go to another block, since a block's id is its number. The
   refusal says what to do: `The file has changed since this diagram was drawn. Wait
-  for the new drawing, then try again.`
+  for the new drawing, then try again.` All of a drawing is of that one text of each
+  file, also where a file is saved while it is drawn: a node that had just been moved
+  into an `else` could be drawn there and at its old place.
 - **An edit can say which node it means.** Two arms of an `if` may each make a node of
   one name, and a `for` makes several by one line. `deleteNode`, `renameNode`,
   `updateNodeParameter` and `moveNode` take the node's `nodeId`, `nodeScope` and

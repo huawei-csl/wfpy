@@ -22,7 +22,7 @@ from wfpy._drawable_source import fault_errors, mark_faults
 from wfpy._generation_runtime import agent_transports
 from wfpy._project_index import port_uses, type_parameters
 from wfpy._python_environment import python_environment
-from wfpy._source_bytes import SourceError, lenient_text, non_utf8_writes
+from wfpy._source_bytes import SourceError, lenient_text, non_utf8_writes, one_text_of_each
 from wfpy._source_bytes import source_text as read_source_text
 from wfpy._source_repair import SourceFault
 from wfpy._unread_blocks import CONSTRUCT_GONE
@@ -588,6 +588,13 @@ def _bare_op(op: str) -> str:
 
 
 def _handle_request(payload: dict[str, Any]) -> SidecarResponse:
+    if _bare_op(str(payload.get("op", ""))) != "exportWorkflowGraph":
+        return _answer(payload)
+    with one_text_of_each():  # a drawing, as `wfpy plan`'s
+        return _answer(payload)
+
+
+def _answer(payload: dict[str, Any]) -> SidecarResponse:
     op = _bare_op(str(payload.get("op", "")))
     if op == "protocolContracts":
         return _capabilities_response()

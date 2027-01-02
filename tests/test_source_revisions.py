@@ -5,18 +5,21 @@ The id of a block is its number in the workflow's body. Where the file had just
 changed and its diagram was not drawn again yet, an edit of ``block:1`` was made
 on another block, without a word. With the word of the drawing it is refused:
 the word is that of the text that was drawn, read before the file is imported.
+All that a drawing shows of a file is of that one text, whoever saves the file
+while the drawing is made.
 """
 
 from __future__ import annotations
 
 import json
+import linecache
 import sys
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from wfpy import cli
+from wfpy import cli, rewrite
 from wfpy._source_bytes import revision_of
 from wfpy.sidecar import _handle_request
 
@@ -194,6 +197,155 @@ def test_the_word_is_of_the_text_from_before_the_import(
     )
     assert answer.status == "ok"
     assert file.read_text(encoding="utf-8") == saved.replace("    if fast:", "    if not fast:")
+
+
+#: Saves each file again that has its next text beside it, and none otherwise.
+SAVES = """for next_text in __import__('pathlib').Path(__file__).parent.glob('*.next'):
+    next_text.with_suffix('.py').write_text(next_text.read_text())
+"""
+#: A node at the top of the body, and the text in which it is moved into the part
+#: that is not built, below lines that move everything.
+AT_THE_TOP = """@workflow(inputs={"Text": str}, outputs={"Result": str})
+def flow(fast: bool = True):
+    a = A()
+    free = A()
+    connect("Text", a.In)
+    if fast:
+        connect(a.Out, "Result")
+    else:
+        other = made()
+        connect(a.Out, other.In)
+"""
+IN_THE_PART = (
+    AT_THE_TOP.replace("    free = A()\n", "")
+    .replace("    a = A()\n", "    # One line,\n    # and one more.\n    a = A()\n")
+    .replace("        other =", "        free = A()\n        other =")
+)
+HELPER = "def made():\n    return A()\n\n\n"
+AGENT = """from wfpy import agent
+
+
+@agent(prompt="say" + " it", transport="mock", mock_outputs={"Out": "said"})
+class Draws:
+    class Ports:
+        In = Port[str](direction="in")
+        Out = Port[str](direction="out")
+
+
+"""
+#: The file of the tasks with other lines above them, which one of them has too.
+NEXT_TASK = TASK.replace("@task", "@task\nclass Early:\n    pass\n\n\n@task", 1)
+#: What a run that stops has below the body, by the form of the plan; and where
+#: the files are saved: as the file is imported, and as the body runs.
+PLANS = {
+    "plain": "",
+    "--unbuilt": "",
+    "--hierarchy": "",
+    "--hierarchy --unbuilt": "",
+    "--best-effort": "    nothing_here()\n",
+    "--best-effort --unbuilt": "    connect('Text', a.In)\n",
+    "--best-effort --hierarchy": "\n\nimport not_there\n",
+}
+SAVED_AT = [
+    (form, nested, when)
+    for form in PLANS
+    for nested in (False, True)
+    for when in ("at-the-import", "in-the-body")
+    if (not nested or "--hierarchy" in form)
+    and not ("import" in PLANS[form] and (nested or when == "in-the-body"))
+]
+
+
+@pytest.mark.parametrize(("form", "nested", "when"), SAVED_AT)
+def test_a_drawing_shows_one_text_of_each_file(
+    tmp_path: Path,
+    form: str,
+    nested: bool,
+    when: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """The nodes were of the text that was imported, and the parts not built, the
+    lines and the expressions of the one the file had by then: a node that was
+    moved between the two was drawn in both places. Each is the drawing of the
+    file that nobody saves, whole."""
+    parts = tmp_path / "parts_of_it.py"
+    parts.write_text(TASK + HELPER + AGENT, encoding="utf-8")
+    head = "from wfpy import connect, workflow\nfrom parts_of_it import A, Draws, made\n\n\n"
+
+    def text(body: str) -> str:
+        body = body.replace("    a = A()\n", "    a = Draws()\n") + PLANS[form]
+        if when == "at-the-import":
+            return head + SAVES + "\n\n" + body
+        saves = "".join(f"    {line}\n" for line in SAVES.splitlines())
+        return head + body.replace(" = True):\n", f" = True):\n{saves}")
+
+    file = child = tmp_path / "drawn_flow.py"
+    if nested:
+        child = tmp_path / "child.py"
+        file.write_text(PARENT, encoding="utf-8")
+    child.write_text(text(AT_THE_TOP), encoding="utf-8")
+
+    def plan() -> dict[str, Any]:
+        sys.modules.pop("parts_of_it", None)
+        options = form.split() if form != "plain" else []
+        return _plan(file, *options, monkeypatch=monkeypatch, capsys=capsys)
+
+    words = {str(one): _word(one) for one in (file, child)}
+    alone = plan()
+    assert len(alone["graph"]["nodes"]) > 2
+    child.with_suffix(".next").write_text(text(IN_THE_PART), encoding="utf-8")
+    parts.with_suffix(".next").write_text(NEXT_TASK + HELPER + AGENT, encoding="utf-8")
+    drawn = plan()
+    assert child.read_text(encoding="utf-8") == text(IN_THE_PART)
+    assert drawn["graph"]["meta"]["sourceRevisions"] == words
+    assert drawn == alone
+    assert plan() != alone
+
+
+def test_the_sidecars_drawing_shows_one_text_of_each_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A nested workflow's file is read for its ports, and again for its graph."""
+    child, parent = tmp_path / "child.py", tmp_path / "parent_flow.py"
+    child.write_text(TASK + BLOCK, encoding="utf-8")
+    parent.write_text(PARENT, encoding="utf-8")
+    alone = _ask(parent, "exportWorkflowGraph", workflow="top").diagnostic["graph"]
+    draw = rewrite.engine_to_draw
+
+    def saved_first(file: str) -> Any:
+        child.write_text(TASK + BLOCK.replace("Text", "Words"), encoding="utf-8")
+        return draw(file)
+
+    monkeypatch.setattr(rewrite, "engine_to_draw", saved_first)
+    assert _ask(parent, "exportWorkflowGraph", workflow="top").diagnostic["graph"] == alone
+    monkeypatch.undo()
+    assert _ask(parent, "exportWorkflowGraph", workflow="top").diagnostic["graph"] != alone
+
+
+def test_a_file_that_the_project_writes_and_reloads_is_imported_as_it_is(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """One text of each file is the drawing's rule, and no rule of what a
+    person's module imports. Python's own lines of the files are as before."""
+    made = """import importlib, pathlib
+written = pathlib.Path(__file__).with_name("written_tasks.py")
+written.write_text("first = 1")
+import written_tasks
+written.write_text(written.with_name("tasks.txt").read_text())
+importlib.reload(written_tasks)
+A = written_tasks.A
+"""
+    (tmp_path / "tasks.txt").write_text(TASK, encoding="utf-8")
+    file = tmp_path / "drawn_flow.py"
+    file.write_text("from wfpy import connect, workflow\n" + made + BLOCK, encoding="utf-8")
+    sys.modules.pop("written_tasks", None)
+    graph = _plan(file, monkeypatch=monkeypatch, capsys=capsys)["graph"]
+    (node,) = [node for node in graph["nodes"] if node["label"] == "a"]
+    line = TASK.splitlines().index("class A:") + 1
+    definition = {"file": str(tmp_path / "written_tasks.py"), "line": line}
+    assert node["meta"]["referencedSource"] == definition
+    assert not [name for name in linecache.cache if Path(name).parent == tmp_path]
 
 
 def test_an_edit_goes_on_from_the_answer_of_the_one_before(tmp_path: Path) -> None:

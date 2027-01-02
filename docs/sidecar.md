@@ -76,7 +76,8 @@ edit says which text of the file it was made on:
   (`--hierarchy`, `children`), and the graph of a nested one has its own.
 - It is the word of the text that is drawn, read before the file is imported. So a
   file that is saved while it is being drawn has the older word, and an edit made on
-  that drawing is refused.
+  that drawing is refused. All that the drawing shows of a file is of that one text:
+  its nodes, their lines and expressions, its frames and the parts that were not built.
 - An edit gives the word of its file back as `expectedRevision`, in its `args`. Every
   op that edits takes it, and so does `checkConnection`. Where the file is another by
   then, nothing is written, and the answer is an error with the `code`

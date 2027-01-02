@@ -33,7 +33,7 @@ from typing import Any, Callable, Iterator, NoReturn, TypeAlias
 
 from wfpy._agent_text import in_one_line
 from wfpy._project_imports import from_source, import_from_source, put_on_the_path
-from wfpy._source_bytes import lenient_text, revision_of
+from wfpy._source_bytes import lenient_text, one_text_of_each, revision_of
 from wfpy._stdio_runtime import (
     _POLL_S,
     LINE_WAIT_S,
@@ -2452,7 +2452,13 @@ def cmd_plan(args: argparse.Namespace) -> None:
 
 
 def _plan(args: argparse.Namespace) -> Any:
-    """The document that `wfpy plan` gives."""
+    """The document that `wfpy plan` gives: of one text of each file, whoever
+    saves one of them while it is made."""
+    with one_text_of_each(args.file):
+        return _plan_of_one_text(args)
+
+
+def _plan_of_one_text(args: argparse.Namespace) -> Any:
     from wfpy._block_frames import Sources
     from wfpy.runner import build_plan, export_plan_json, _build_workflow_graph
     from wfpy.graph import export_graph_json
