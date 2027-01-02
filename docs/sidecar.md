@@ -633,7 +633,14 @@ id that says a side its port does not have. A connection that a helper
 function writes is not deleted, since other calls of the helper use the same
 line: it is refused with code `connection_elsewhere`, the line of the body's
 call in `line`, and the message `wire(...) at line 20 writes this connection:
-change it in the file, there or in the function it calls`.
+change it in the file, there or in the function it calls`. So is one whose line
+names the port by a name of its own (`previous = stage.Out`, then
+`connect(previous, "Result")`), since that line may connect other ports too; the
+name is in `name`:
+
+```text
+This connection is written with the name 'previous' (line 21), so it cannot be deleted here. Change that line in the file.
+```
 
 An end given by an id is the port that has that id, whatever its name holds.
 An end of a port that is declared on the other side is refused in every form of
@@ -1018,7 +1025,7 @@ one, and for two of different turns, nothing is written:
 
 ```text
 Only the last node of the loop, 'x_2', can be connected here. A line below the loop names the node its last turn made.
-One loop makes 'x' and 'x_1', and its own lines join them. Change those lines in the file (line 31).
+One loop makes 'x' and 'x_1': only its own lines join them. Change those lines in the file (line 31).
 ```
 
 Two nodes of one turn (`x_1` and `y_1`) are joined by a line in the loop, which
@@ -1082,21 +1089,34 @@ id. The feature `blockFrames` says that the sidecar takes them.
           "nodeSource": {"file": "/abs/path/to/flow.py", "line": 27}}}
 ```
 
-- `createScope` writes `if <title>:` or `for <title>:` with a `pass` in it, in
-  the part `scope` names, or else in the workflow's own body. The reply has the
-  new block's id in `diagnostic.scope`. A block that is written above others
-  changes their numbers: read the ids from the next drawing.
+- `createScope` writes `if <title>:` or `for <title>:` with a `pass` in it, at
+  the end of the part `scope` names, or else of the workflow's own body: above a
+  `return` that ends it, and above a line that deletes a name the title uses. The
+  reply has the new block's id in `diagnostic.scope`. So a new block of the body
+  leaves the ids of the others as they were. One in a part of a block changes the
+  numbers of the blocks below it: read the ids from the next drawing.
 - `updateScope` changes what stands after the keyword of an `if`, a `for` or an
   `elif` (`block:1.elif1`), and nothing else of the file.
 - `createNode` and `moveNode` put the node in the part `scope` names, in place of
   a lone `pass`. An `if` itself holds no node: name one of its parts. A
   connection to the node is then written in that part too.
+- A name that only the other arms of the same `if` give a node is free in a part,
+  for `createNode` and for `renameNode`: one arm runs, and a line below the `if`
+  reads its node. Any other name of the body is taken (`name_exists`).
+  `listInstanceNames` gives the names of the nodes of every block, whichever parts
+  a run builds. Where one arm of two already has a connection, `connect` writes it
+  in the other.
+- `createNode` with a `scope`, `moveNode` and `connect` may leave a part with two
+  connections into one port. They are written, with a warning of code
+  `second_producer` (`duplicate_connection` for the same one twice), in the words
+  a run refuses them with, whose `line` is the later one's. One connection in each
+  arm is right.
 
 `title` is the frame's `editTitle`. Refused, with nothing written:
 
 | `code` | when |
 | --- | --- |
-| `invalid_expression` | Python cannot read the title |
+| `invalid_expression` | Python cannot read the title: "Python cannot read 'fast and' as a condition. Write one like 'fast and limit > 3'." |
 | `name_not_bound` | it uses a name that nothing gives a value there |
 | `port_not_a_value` | it uses a port, or an input of the workflow |
 | `name_exists`, `name_in_use` | it gives a value to a node's name, or no longer gives a name that a line uses |

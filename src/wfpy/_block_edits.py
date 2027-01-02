@@ -270,6 +270,47 @@ def _suites(stmt: cst.CSTNode) -> Iterator[tuple[cst.CSTNode, cst.BaseSuite]]:
             yield from _suites(last)
 
 
+def beside(body: cst.IndentedBlock, suite: cst.IndentedBlock) -> list[cst.IndentedBlock]:
+    """The blocks of `body` that do not run where `suite`, a block of it, does:
+    the other arms of each `if` it is in."""
+    path = next((at.path for at in statements_in(body) if at.block is suite), ())
+    others: list[cst.IndentedBlock] = []
+    for (_block, stmt), (inner, _stmt) in zip(path, path[1:]):
+        if isinstance(stmt, cst.If):
+            arms = [arm for _holder, arm in _suites(stmt)]
+            others += [
+                arm for arm in arms if isinstance(arm, cst.IndentedBlock) and arm is not inner
+            ]
+    return others
+
+
+def jumps(stmt: cst.BaseStatement) -> bool:
+    """Whether a line ends the block it is in, or the whole body."""
+    return isinstance(stmt, cst.SimpleStatementLine) and any(
+        isinstance(small, (cst.Return, cst.Raise, cst.Break, cst.Continue)) for small in stmt.body
+    )
+
+
+@dataclasses.dataclass(frozen=True)
+class Join:
+    """A connection that the line at `at`, the one of place `order` in its body,
+    makes each time it runs."""
+
+    at: At
+    order: int
+    source: cst.BaseExpression
+    target: cst.BaseExpression
+
+    def runs_with(self, other: Join) -> bool:
+        """Whether one of the two lines never runs without the other: they are in
+        one block, or one is in a block beside the other."""
+        return any(
+            one.at.block is block
+            for one, two in ((self, other), (other, self))
+            for block, _stmt in two.at.path
+        )
+
+
 def suite_of_part(stmt: cst.If | cst.For, block: Block, part: Part) -> cst.BaseSuite:
     """The block that `part` of `block` is, where `stmt` is the statement of
     `block` in libcst's tree."""

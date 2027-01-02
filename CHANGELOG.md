@@ -1204,8 +1204,13 @@ and Claude Code a turn as well.
   The sidecar takes `createScope` (a new `if` or `for`, empty) and `updateScope` (the
   condition, or what a `for` goes over), and `createNode` and `moveNode` put a node in
   the part that `scope` names. A condition is a Python expression of the workflow's
-  arguments: a port in one is refused, as is a name nothing gives a value. The feature
-  `blockFrames` says so to an editor.
+  arguments: a port in one is refused, as is a name nothing gives a value. A new block
+  goes below those that are there, whose ids stay. A name that only the other arms of
+  an `if` have is free in this one, and `listInstanceNames` has the names of every
+  block. An edit that leaves an arm with two connections into one port says so, in the
+  words a run refuses it with, and a connection written with a name
+  (`connect(previous, stage.In)`) is not deleted, with its line. The feature
+  `blockFrames` says to an editor that it can ask for all this.
 - **An edit can say which node it means.** Two arms of an `if` may each make a node of
   one name, and a `for` makes several by one line. `deleteNode`, `renameNode`,
   `updateNodeParameter` and `moveNode` take the node's `nodeId`, `nodeScope` and

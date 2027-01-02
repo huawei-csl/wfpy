@@ -1210,7 +1210,7 @@ EVERY_TURN = "The line goes into the loop, so it joins these two nodes on every 
 
 def _own_lines(one: str, other: str, line: int) -> str:
     return (
-        f"One loop makes '{one}' and '{other}', and its own lines join them. "
+        f"One loop makes '{one}' and '{other}': only its own lines join them. "
         f"Change those lines in the file (line {len(HEAD.splitlines()) + line})."
     )
 
