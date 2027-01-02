@@ -16,7 +16,7 @@ from __future__ import annotations
 import ast
 import builtins
 import operator
-from collections.abc import Callable, Collection, Iterator
+from collections.abc import Callable, Collection
 from typing import Any
 
 _PASS_ON = ("list", "tuple", "sorted", "reversed", "enumerate")
@@ -64,6 +64,7 @@ class Turns:
         # What the targets of the loops hold on the turn that is read.
         self._held: dict[str, ast.expr | None] = {}
         self._steps = 0
+        self._bindings: dict[int, dict[str, list[Any]]] = {}
 
     def order(self, lines: Collection[int], *, drawn: bool = False) -> list[int] | None:
         """The lines of `lines`, each the first of a statement, in the order
@@ -154,7 +155,7 @@ class Turns:
         """`_run`, of a `for`."""
         items = self._items(stmt.iter)
         name = stmt.target.id if isinstance(stmt.target, ast.Name) else ""
-        known = len(list(_binding(self._function, name))) == 1
+        known = len(self._binding(self._function, name)) == 1
         for item in items:
             if name:
                 self._held[name] = item if known else None
@@ -271,14 +272,14 @@ class Turns:
             late = by_place[-len(parameters.defaults) :]
             defaults.update(zip((arg.arg for arg in late), parameters.defaults))
         defaults.update(zip((arg.arg for arg in parameters.kwonlyargs), parameters.kw_defaults))
-        bound = list(_binding(self._function, name))
+        bound = self._binding(self._function, name)
         scope: ast.AST = self._function
         given: ast.expr | None = None
         if name in defaults:
             given = defaults[name] if len(bound) == 1 else None
         else:
             if not bound:
-                scope, bound = self._tree, list(_binding(self._tree, name))
+                scope, bound = self._tree, self._binding(self._tree, name)
             lines = scope.body if isinstance(scope, (ast.Module, ast.FunctionDef)) else []
             if len(bound) == 1:
                 given = next(
@@ -323,7 +324,17 @@ class Turns:
 
     def _is_builtin(self, name: str) -> bool:
         """Whether `name` is Python's own, which nothing of the file replaces."""
-        return hasattr(builtins, name) and not any(_binding(self._tree, name))
+        return hasattr(builtins, name) and not self._binding(self._tree, name)
+
+    def _binding(self, scope: ast.AST, name: str) -> list[Any]:
+        """Every part of `scope` that may bind `name`, in any function of it."""
+        if id(scope) not in self._bindings:
+            named = self._bindings[id(scope)] = {}
+            for node in ast.walk(scope):
+                for one in _names_bound(node):
+                    named.setdefault(one, []).append(node)
+        named = self._bindings[id(scope)]
+        return [*named.get(name, ()), *named.get("*", ())]
 
 
 def _matters(stmt: ast.stmt, lines: frozenset[int]) -> bool:
@@ -350,20 +361,15 @@ def _leaves(stmt: ast.AST, *, in_loop: bool = False) -> bool:
     return any(_leaves(part, in_loop=in_loop) for part in ast.iter_child_nodes(stmt))
 
 
-def _binding(scope: ast.AST, name: str) -> Iterator[Any]:
-    """Every part of `scope` that may bind `name`, in any function of it."""
-    for node in ast.walk(scope):
-        if isinstance(node, ast.Name):
-            if node.id == name and not isinstance(node.ctx, ast.Load):
-                yield node
-        elif isinstance(node, ast.alias):
-            if (node.asname or node.name.partition(".")[0]) in (name, "*"):
-                yield node
-        elif isinstance(node, (ast.Global, ast.Nonlocal)):
-            if name in node.names:
-                yield node
-        elif isinstance(node, ast.arg):
-            if node.arg == name:
-                yield node
-        elif name in (getattr(node, "name", None), getattr(node, "rest", None)):
-            yield node
+def _names_bound(node: ast.AST) -> set[str]:
+    """The names that `node` binds itself, `*` for any."""
+    if isinstance(node, ast.Name):
+        return set() if isinstance(node.ctx, ast.Load) else {node.id}
+    if isinstance(node, ast.alias):
+        return {node.asname or node.name.partition(".")[0]}
+    if isinstance(node, (ast.Global, ast.Nonlocal)):
+        return set(node.names)
+    if isinstance(node, ast.arg):
+        return {node.arg}
+    named = getattr(node, "name", None), getattr(node, "rest", None)
+    return {name for name in named if isinstance(name, str)}

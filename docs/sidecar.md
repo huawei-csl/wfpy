@@ -1148,7 +1148,9 @@ id. The feature `blockFrames` says that the sidecar takes them.
   Its lines are those of the file with the new line in it, for `checkConnection`
   too, and its `line` is the later one's. `createNode` with a `scope` and
   `moveNode`, which move one node at a time, are written with such a warning also
-  where every run has both.
+  where every run has both. So are `updateScope` and `deleteNode`, and all four say
+  it where the run with the default arguments has both alone: a line of a loop may
+  join the same port on two turns.
 
 | In `diagnostic` of `createScope` | What it is |
 | --- | --- |

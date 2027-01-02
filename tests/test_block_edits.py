@@ -1365,6 +1365,69 @@ def test_two_connections_into_one_port_of_an_arm_are_said(file: Path, row: str) 
     assert str(refused.value) == words
 
 
+BY_TURNS = """\
+    for k in range(n):
+        if k > 0:
+            y = B()
+        else:
+            z = A()
+"""
+TO_THEN = {"name": "z", "scope": "block:2.then", "nodeScope": "block:2.else"}
+ONCE = "    for k in range(1):\n        z = A()\n        connect(z.Out, 'Result')\n"
+#: An edit with which a run comes to one connection on two turns of a loop, or to
+#: two of them: the port has two producers in the run with the default arguments.
+ON_TWO_TURNS: dict[str, tuple[str, str, dict[str, Any]]] = {
+    "a-node-moved-to-an-arm-of-more-turns": (
+        BY_TURNS + "            connect(z.Out, 'Result')\n",
+        "moveNode",
+        TO_THEN,
+    ),
+    "a-loop-of-more-turns": (ONCE, "updateScope", {"scope": "block:1", "title": "k in range(n)"}),
+    "the-same-pair": (
+        "    b = B()\n    for k in range(1):\n        connect(b.Out, 'Result')\n",
+        "updateScope",
+        {"scope": "block:1", "title": "k in range(n)"},
+    ),
+    "two-arms-on-two-turns": (
+        "    for k in range(2):\n        if k > 1:\n            a = A()\n"
+        "            connect(a.Out, 'Result')\n        elif k < 1:\n            b = B()\n"
+        "            connect(b.Out, 'Result')\n",
+        "updateScope",
+        {"scope": "block:2", "title": "k"},
+    ),
+    "a-node-deleted-of-a-loop": (
+        "    c = A()\n    for k in range(n):\n        if k:\n            c = B()\n"
+        "        connect('Text', c.In)\n",
+        "deleteNode",
+        {"name": "c", "nodeScope": "block:2.then"},
+    ),
+}
+
+
+@pytest.mark.parametrize("row", ON_TWO_TURNS)
+def test_an_edit_says_the_second_producer_of_another_turn(file: Path, row: str) -> None:
+    body, op, args = ON_TWO_TURNS[row]
+    file.write_text(HEAD + body, encoding="utf-8")
+    _graph(file)
+    reply = _ask(file, op, **args)
+    assert reply.status == "ok", reply.message
+    (warning,) = reply.diagnostic["warnings"]
+    with pytest.raises(ValueError) as refused:
+        _graph(file)
+    assert warning["message"] == str(refused.value)
+    assert warning["code"] in ("second_producer", "duplicate_connection")
+
+
+def test_a_move_in_a_loop_leaves_a_connection_below_it(file: Path) -> None:
+    """It was carried into the loop, which gave the port a producer a turn."""
+    below = "    connect(z.Out, 'Result')\n"
+    file.write_text(HEAD + BY_TURNS + below, encoding="utf-8")
+    reply = _ask(file, "moveNode", **TO_THEN)
+    assert reply.status == "ok", reply.message
+    assert _body(file).endswith(below)
+    assert _edges(file) == ["z_1.Out->Result"]
+
+
 THERE = {
     "in-the-same-arm": (
         "    if fast:\n        a = A()\n        b = B()\n        connect(a.Out, 'Result')\n",

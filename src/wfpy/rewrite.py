@@ -53,14 +53,17 @@ from wfpy._block_edits import (
     At,
     Body,
     Copy,
+    Drawn,
     Join,
     Made,
     Meeting,
     Reach,
+    Twice,
     Use,
     arm_of,
     beside,
     first_unlike,
+    given_by_line,
     jumps,
     meeting,
     named_by,
@@ -1135,6 +1138,13 @@ def _said_end(end: cst.BaseExpression) -> str:
     """The end `end` as a message says it, `"X"` for the workflow's own port."""
     own = _string_constant(end)
     return f'"{own}"' if own is not None else _end_text(end)
+
+
+def _as_written(first: Join, other: Join) -> Twice:
+    """Two connections into one port, the later one `other`, said as the code
+    names the nodes."""
+    sources = _said_end(first.source), _said_end(other.source)
+    return Twice(first, other, _said_end(other.target), sources)
 
 
 def plain_end_text(given: str) -> str:
@@ -10523,7 +10533,7 @@ class RewriteEngine:
             ]
             lines = [f"the '{word}' at line {self._line_of(p)}" for word, p in zip(words, parts)]
             which = f": those that build {' and '.join(lines)}"
-        self._warn_of_two(met.first, met.other, f"Some runs are refused{which}. ")
+        self._warn_of_two(_as_written(met.first, met.other), f"Some runs are refused{which}. ")
 
     def _refuse_second(self, there: Join, from_expr: str, to_expr: str) -> NoReturn:
         """Refuse a connection into the port that `there` goes into."""
@@ -10784,18 +10794,18 @@ class RewriteEngine:
                     found.append(Join(at, i, ends[0].value, ends[1].value))
         return found
 
-    def _joined_twice(self, fn: cst.FunctionDef) -> list[tuple[Join, Join]]:
+    def _joined_twice(self, fn: cst.FunctionDef) -> list[Twice]:
         """The connections of workflow `fn` that go into a port another one goes
-        into, with that one first: only where both are made whenever the block
-        of the inner one runs. Two arms of an `if` may each have one."""
+        into, with that one first: where both are made whenever the block of the
+        inner one runs (two arms of an `if` may each have one), and else those
+        that a run with the default arguments makes (`_met_by_default`)."""
         into: dict[str, list[Join]] = {}
         for join in self._joins(fn):
-            own = _string_constant(join.target)
-            into.setdefault(_end_text(join.target) if own is None else repr(own), []).append(join)
+            into.setdefault(_said_end(join.target), []).append(join)
         body = cst.ensure_type(fn.body, cst.IndentedBlock)
         ended = [i for i, at in enumerate(statements_in(body)) if jumps(at.stmt)]
-        return [
-            (first, join)
+        found = [
+            _as_written(first, join)
             for joins in into.values()
             for i, join in enumerate(joins)
             if (
@@ -10811,6 +10821,87 @@ class RewriteEngine:
             )
             is not None
         ]
+        seen = {one.port for one in found}
+        return found + self._met_by_default(
+            fn,
+            [
+                joins
+                for port, joins in into.items()
+                if port not in seen and (len(joins) > 1 or joins[0].at.loops)
+            ],
+        )
+
+    def _met_by_default(self, fn: cst.FunctionDef, groups: Sequence[list[Join]]) -> list[Twice]:
+        """The first two connections into one port that a run of workflow `fn`
+        with the default arguments makes, of each of `groups`, which has those
+        written into one. A line of a loop may be both, and two arms of an `if`
+        in a loop. Nothing is said of a port where the source does not show in
+        which order such a run comes to the lines."""
+        turns = self._default_run(fn) if groups else None
+        if turns is None:
+            return []
+        smalls: dict[int, list[cst.BaseSmallStatement]] = {}
+        gives: dict[int, set[str]] = {}
+        # The lines that bind or delete each name.
+        named: dict[str, set[int]] = {}
+        headers: set[str] = set()
+        for at in statements_in(cst.ensure_type(fn.body, cst.IndentedBlock)):
+            if not isinstance(at.stmt, cst.SimpleStatementLine):
+                headers |= given_by_line(at.stmt)
+            elif (line := self._line_of(at.stmt)) is not None:
+                smalls[line] = list(at.stmt.body)
+                for small in at.stmt.body:
+                    gives[id(small)] = bound_in(small) | deleted_in(small)
+                    for name in gives[id(small)]:
+                        named.setdefault(name, set()).add(line)
+
+        def lines_of(joins: Sequence[Join]) -> set[int]:
+            ends = [end for join in joins for end in (join.source, join.target)]
+            own = [line for join in joins if (line := self._line_of(join.at.stmt)) is not None]
+            return set(own).union(*(named.get(n, ()) for end in ends for n in _free_names(end)))
+
+        def met(joins: list[Join], came: Sequence[int]) -> Twice | None:
+            by_small: dict[int, list[Join]] = {}
+            for join in joins:
+                by_small.setdefault(id(join.small), []).append(join)
+            into = set(_free_names(joins[0].target))
+            steps = [small for line in came for small in smalls.get(line, ())]
+
+            def said(end: cst.BaseExpression, at: int) -> str:
+                """The end as a drawing names the node it has at that step."""
+                name, dot, port = _said_end(end).partition(".")
+                drawn = self._drawn_as(fn, name, came)
+                made = {id(one.small) for one in drawn.makings}
+                nodes = sum(id(small) in made for small in steps[:at])
+                if not dot or not nodes:
+                    return _said_end(end)
+                return f"{drawn.names[nodes - 1] or name}.{port}"
+
+            first: tuple[Join, int] | None = None
+            for i, small in enumerate(steps):
+                for join in by_small.get(id(small), ()):
+                    if first is not None:
+                        sources = said(first[0].source, first[1]), said(join.source, i)
+                        return Twice(first[0], join, said(join.target, i), sources)
+                    first = join, i
+                if not into.isdisjoint(gives[id(small)]):
+                    first = None
+            return None
+
+        followed = [
+            joins
+            for joins in groups
+            if _of_a_name(_end_text(joins[0].target))
+            and headers.isdisjoint(_free_names(joins[0].target))
+        ]
+        came = turns.order({line for joins in followed for line in lines_of(joins)})
+        found = []
+        for joins in followed:
+            own = lines_of(joins)
+            order = turns.order(own) if came is None else [line for line in came if line in own]
+            if order is not None and (twice := met(joins, order)) is not None:
+                found.append(twice)
+        return found
 
     def _is_one_node(self, fn: cst.FunctionDef, first: Join, other: Join) -> bool:
         """Whether the targets of two connections, written alike, `first` above
@@ -10837,27 +10928,27 @@ class RewriteEngine:
         return True
 
     def _warn_of_two_producers(
-        self, workflow: str | None, before: Sequence[tuple[Join, Join]], name: str = ""
+        self, workflow: str | None, before: Sequence[Twice], name: str = ""
     ) -> None:
         """Say, in a run's words, each port that an edit leaves with two
         connections into it, where they were not there `before` it: every run
-        that comes to the two lines is refused for them. Lines that read `name`,
-        which the edit gave a node on one more way, are said again."""
+        that comes to the two lines is refused for them, or the one with the
+        default arguments (`_joined_twice`). Lines that read `name`, which the
+        edit gave a node on one more way, are said again."""
         fn, _body = self._get_workflow_body(workflow)
         had = {
-            (id(first.at.stmt), id(other.at.stmt))
-            for first, other in before
-            if name not in (*_free_names(first.source), *_free_names(other.source))
+            twice.key
+            for twice in before
+            if name not in (*_free_names(twice.first.source), *_free_names(twice.other.source))
         }
-        for first, other in self._joined_twice(fn):
-            if (id(first.at.stmt), id(other.at.stmt)) in had:
-                continue
-            self._warn_of_two(first, other)
+        for twice in self._joined_twice(fn):
+            if twice.key not in had:
+                self._warn_of_two(twice)
 
-    def _warn_of_two(self, first: Join, other: Join, when: str = "") -> None:
-        """Say `when`, and in a run's words, that `other` goes into the port that
-        `first` above it goes into."""
-        port, one, two = map(_said_end, (other.target, first.source, other.source))
+    def _warn_of_two(self, twice: Twice, when: str = "") -> None:
+        """Say `when`, and in a run's words, that the later connection of `twice`
+        goes into the port that the first goes into."""
+        first, other, port, (one, two) = twice
         lines = self._line_of(first.at.stmt), self._line_of(other.at.stmt)
         file = self.file_path
         if one == two and _of_a_name(one):
@@ -11002,7 +11093,7 @@ class RewriteEngine:
                 isinstance(left, cst.CSTNode) and reads_still(left, use.name)
             ):
                 raise self._left_behind(use)
-        edit = Body(fn)
+        edit, twice = Body(fn), self._joined_twice(fn)
         edit.change(changes)
         self._refuse_read_by_a_function(edit.fn, [n for n in names if n not in locals_of(edit.fn)])
         self._replace_node(fn, edit.fn)
@@ -11022,6 +11113,7 @@ class RewriteEngine:
                     use.name,
                     at,
                 )
+        self._warn_of_two_producers(workflow, twice)
 
     def _left_behind(self, use: Use) -> RewriteError:
         """The refusal of a deletion for a line that uses the node and is no
@@ -15569,30 +15661,17 @@ class RewriteEngine:
         if numbered is not None:
             of = numbered[1]
 
-        def made_as(given: str) -> list[Made]:
-            return [
-                one
-                for one in self._makings(fn, given)
-                if isinstance(one.small.value, cst.Call) and self._may_make(one.at.stmt)
-            ]
-
         several = self._makings(fn, of)
         if len(several) < 2 and not any(one.at.loops for one in several):
             return None
-        makings = made_as(of)
+        makings = self._drawn_as(fn, of, ()).makings
         in_loops = [one for one in makings if one.at.loops]
         if not in_loops and (numbered is not None or len(makings) < 2):
             return None
-        # The numbers that other nodes of the body have, which are passed over.
-        others = [(other, _NUMBERED.fullmatch(other)) for other in bound if other != of]
-        taken = [
-            int(other[2]) for given, other in others if other and other[1] == of and made_as(given)
-        ]
         turns = self._default_run(fn)
         lines = {one.line for one in makings if one.line is not None}
         came = turns.order(lines, drawn=len(makings) == 1) if turns is not None else None
-        order = [i for line in came or () for i, one in enumerate(makings) if one.line == line]
-        names = named_by(order, of, taken)
+        _makings, order, names, taken = self._drawn_as(fn, of, came or ())
         defaults = turns.defaults if turns is not None else {}
 
         def every_turn(made: Sequence[Made]) -> bool:
@@ -15620,6 +15699,28 @@ class RewriteEngine:
             defaults,
             below if last is not one else None,
         )
+
+    def _drawn_as(self, fn: cst.FunctionDef, name: str, came: Sequence[int]) -> Drawn:
+        """The nodes that workflow `fn` gives `name`, in a run that comes to the
+        lines `came`, in that order."""
+
+        def made_as(given: str) -> list[Made]:
+            return [
+                one
+                for one in self._makings(fn, given)
+                if isinstance(one.small.value, cst.Call) and self._may_make(one.at.stmt)
+            ]
+
+        makings = made_as(name)
+        # The numbers that other nodes of the body have, which are passed over.
+        others = [(other, _NUMBERED.fullmatch(other)) for other in locals_of(fn) if other != name]
+        taken = [
+            int(number[2])
+            for other, number in others
+            if number and number[1] == name and made_as(other)
+        ]
+        order = [i for line in came for i, one in enumerate(makings) if one.line == line]
+        return Drawn(makings, order, named_by(order, name, taken), taken)
 
     def _default_run(self, fn: cst.FunctionDef) -> Turns | None:
         """The run of workflow `fn` with the defaults of its parameters, None
@@ -15859,10 +15960,18 @@ class RewriteEngine:
         only = {id(use.stmt) for use in uses if use.by is None and use.givers <= {id(small), None}}
         around = [edit.now(block) for block, _stmt in meant.at.path]
         joins: list[tuple[cst.BaseStatement, list[cst.BaseExpression]]] = []
+        # A line outside a loop that the node stays in runs once: not carried in.
+        stays_in = [
+            edit.now(loop) for loop in into.loops if any(loop is own for own in meant.at.loops)
+        ]
         on_each_turn: list[Use] = []
         for at in statements_in(cst.ensure_type(edit.fn.body, cst.IndentedBlock)):
             ends = _only_connects(at.stmt, connects, unread) if id(at.stmt) in only else None
-            if ends is not None and any(at.block is block for block in (*around, edit.now(target))):
+            if (
+                ends is not None
+                and any(at.block is block for block in (*around, edit.now(target)))
+                and all(any(loop is own for own in at.loops) for loop in stays_in)
+            ):
                 joins.append((at.stmt, ends))
             if any(edit.now(loop) is own for loop in leaves for own in at.loops):
                 on_each_turn += [use for use in uses if use.stmt is at.stmt]
@@ -16078,8 +16187,10 @@ class RewriteEngine:
                 )
         names = sorted({*_names_given(old), *_names_given(changed)})
         self._refuse_names_given(workflow, fn, edit, names, "Not changed", old)
+        twice = self._joined_twice(fn)
         self._replace_node(fn, edit.fn)
         self._warn_in_doubt(workflow, edit.now(stmt), reads, "Changed")
+        self._warn_of_two_producers(workflow, twice)
 
     def _header_given(
         self,

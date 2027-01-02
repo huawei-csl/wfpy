@@ -318,6 +318,21 @@ class Join:
         )
 
 
+class Twice(NamedTuple):
+    """Two connections into one port, in the order a run makes them, and how a
+    message calls the port and the two sources. One line that a loop runs twice
+    may be both."""
+
+    first: Join
+    other: Join
+    port: str
+    sources: tuple[str, str]
+
+    @property
+    def key(self) -> tuple[int, int]:
+        return id(self.first.target), id(self.other.target)
+
+
 class Meeting(NamedTuple):
     """How two connections into ports that are written alike go together."""
 
@@ -382,7 +397,7 @@ def meeting(
         elif jumps(stmt):
             above.setdefault(id(stmt), []).extend(between)
             lost += between
-        elif not _given_by_line(stmt).isdisjoint(names):
+        elif not given_by_line(stmt).isdisjoint(names):
             where, place = below, stmt
             if isinstance(stmt, (cst.For, cst.With)) and isinstance(stmt.body, cst.IndentedBlock):
                 where, place = above, stmt.body.body[0]
@@ -403,7 +418,7 @@ def meeting(
     return Meeting(there, first, other, always, kept)
 
 
-def _given_by_line(stmt: cst.BaseStatement) -> set[str]:
+def given_by_line(stmt: cst.BaseStatement) -> set[str]:
     """The names a statement gives something or deletes: for one with blocks,
     its first line alone."""
     if isinstance(stmt, cst.SimpleStatementLine):
@@ -589,6 +604,18 @@ class Copy:
         loops, own = one.loops, two.loops
         alike = len(loops) == len(own) and all(a is b for a, b in zip(loops, own))
         return alike and self.turn == other.turn and self.of != other.of
+
+
+class Drawn(NamedTuple):
+    """The statements that may make a node and give it one name (`makings`),
+    `order` the place in them of each that a run comes to, and `names` the name a
+    drawing of that run gives the node made there (`named_by`). `taken` has the
+    numbers of that name that other nodes have."""
+
+    makings: list[Made]
+    order: list[int]
+    names: list[str | None]
+    taken: list[int]
 
 
 def named_by(order: Sequence[int], name: str, taken: Collection[int]) -> list[str | None]:
