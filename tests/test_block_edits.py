@@ -745,6 +745,118 @@ def test_an_edit_of_one_copy_of_a_loop_says_it_is_one_of_all(file: Path, op: str
     _graph(file)
 
 
+TURNS = "    for i in range(n):\n        x = A()\n        y = B()\n    d = B()\n"
+ONE_TURN = TURNS.replace("range(n)", "range(n - 2)")
+LAST = "This joins the last node the loop makes, whatever"
+ONLY = "can be connected here. A line below the loop names the node its last turn made."
+#: The body, the two ends, and what is said: how many nodes the loop makes is the
+#: workflow's to be given (`n`), and the file shows the default alone.
+COUNTED: dict[str, tuple[str, str, str, str, list[str]]] = {
+    "the-last": (
+        TURNS,
+        "x_2",
+        "d",
+        "ok",
+        [f"{LAST} 'n' is. With n = 3 that is 'x_2'; another value gives another node."],
+    ),
+    "to-the-last": (
+        TURNS,
+        "d",
+        "x_2",
+        "ok",
+        [f"{LAST} 'n' is. With n = 3 that is 'x_2'; another value gives another node."],
+    ),
+    "the-only-one": (
+        ONE_TURN,
+        "x",
+        "d",
+        "ok",
+        [f"{LAST} 'n' is. With n = 3 that is 'x'; another value gives another node."],
+    ),
+    "two-arguments": (
+        TURNS.replace("range(n)", "range(n * fast)"),
+        "x_2",
+        "d",
+        "ok",
+        [
+            f"{LAST} 'n' and 'fast' are. With n = 3 and fast = True that is 'x_2'; another value "
+            "gives another node."
+        ],
+    ),
+    "one-the-default-does-not-make": (
+        TURNS,
+        "x_4",
+        "d",
+        "ok",
+        ["A line below the loop names the node its last turn made. That may not be 'x_4'."],
+    ),
+    "not-the-last": (
+        TURNS,
+        "x",
+        "d",
+        "error",
+        [
+            f"Only the last node of the loop, 'x_2' with n = 3, {ONLY} The turns are counted with "
+            "the defaults in the file."
+        ],
+    ),
+    "two-of-the-only-turn": (
+        ONE_TURN,
+        "x",
+        "y",
+        "ok",
+        ["The line goes into the loop, so it joins these two nodes on every turn."],
+    ),
+    "one-of-two-arms": (
+        "    for i in range(1):\n        if fast:\n            x = A()\n        else:\n"
+        "            x = B()\n    d = B()\n",
+        "x",
+        "d",
+        "ok",
+        ["A line below the loop names the node its last turn made. That may not be 'x'."],
+    ),
+    "fixed-by-the-file": (TURNS.replace("range(n)", "range(3)"), "x_2", "d", "ok", []),
+    "fixed-and-not-the-last": (
+        TURNS.replace("range(n)", "range(3)"),
+        "x",
+        "d",
+        "error",
+        [f"Only the last node of the loop, 'x_2', {ONLY}"],
+    ),
+}
+
+
+@pytest.mark.parametrize("op", ["connect", "checkConnection"])
+@pytest.mark.parametrize("row", COUNTED)
+def test_a_count_that_rests_on_an_argument_is_said(file: Path, row: str, op: str) -> None:
+    body, source, target, status, words = COUNTED[row]
+    file.write_text(HEAD + body, encoding="utf-8")
+    reply = _ask(file, op, from_port=_port(source, "Out"), to_port=_port(target, "In"))
+    said = [reply.message] if status == "error" else _said(reply)
+    # The other warning of such a line: a loop may make no node at all.
+    said = [one for one in said if "is made inside a 'for' block" not in one]
+    assert (reply.status, said) == (status, words)
+    if status == "ok" and op == "connect":
+        _graph(file)
+    else:
+        assert _body(file) == body
+
+
+def test_a_deletion_says_the_count_it_rests_on(file: Path) -> None:
+    body = TURNS + "    connect(x.Out, d.In)\n"
+    file.write_text(HEAD + body, encoding="utf-8")
+    ends = {"to_port": _port("d", "In")}
+    first = _ask(file, "deleteEdge", from_port=_port("x", "Out"), **ends)
+    assert (first.status, _in_body(first.message)) == (
+        "error",
+        "Only the last node of the loop, 'x_2' with n = 3, is connected here (line 5). Draw the "
+        "workflow again, then try again. The turns are counted with the defaults in the file.",
+    )
+    assert _body(file) == body
+    last = _ask(file, "deleteEdge", from_port=_port("x_2", "Out"), **ends)
+    assert (last.status, _said(last), _body(file)) == ("ok", [], TURNS)
+
+
 def test_one_of_two_equal_connections_is_deleted_and_the_other_said(file: Path) -> None:
     """Each arm may have the same one, and a name does not say which is drawn."""
     arms = (

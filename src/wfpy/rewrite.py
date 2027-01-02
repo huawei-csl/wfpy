@@ -1639,7 +1639,7 @@ def _of_one_loop(source: Copy | None, target: Copy | None) -> RewriteError | Non
     both, and one in it is written for each turn."""
     if source is None or target is None or not source.shares_a_loop(target):
         return None
-    if source.of_one_turn(target):
+    if source.alone or target.alone or source.of_one_turn(target):
         return None
     line = source.made[-1].line
     return RewriteError(
@@ -1649,6 +1649,15 @@ def _of_one_loop(source: Copy | None, target: Copy | None) -> RewriteError | Non
         ),
         diagnostic={"code": "made_by_one_loop", "name": target.name, "line": line},
     )
+
+
+def _last_of_its_loop(one: Copy, rest: str) -> str:
+    """The sentence that says which node of a loop the last is, and that it
+    alone `rest`: with the values it was counted with, where the workflow may be
+    given others."""
+    counted = f" with {one.counted}" if one.defaults else ""
+    said = f"Only the last node of the loop, '{one.last}'{counted}, {rest}"
+    return said + " The turns are counted with the defaults in the file." * bool(counted)
 
 
 def _on_its_own(
@@ -10915,9 +10924,10 @@ class RewriteEngine:
                 break
             if one.last is not None and one.name != one.last:
                 raise RewriteError(
-                    message=(
-                        f"Only the last node of the loop, '{one.last}', is connected here "
-                        f"(line {gone_at}). Draw the workflow again, then try again."
+                    message=_last_of_its_loop(
+                        one,
+                        f"is connected here (line {gone_at}). Draw the workflow again, then try "
+                        "again.",
                     ),
                     diagnostic={"code": "edge_not_found", "name": one.name, "line": gone_at},
                 )
@@ -15128,8 +15138,9 @@ class RewriteEngine:
     def _copy_named(self, fn: cst.FunctionDef, end: str) -> Copy | None:
         """The node of the end `end` (`x_1.Out`) as one of those that a loop of
         workflow `fn` made by one line, None for any other node: one that a
-        line makes outside every loop, and the only one of a loop. A drawing
-        numbers them in the order they are made (`_node_names.number_copies`).
+        line makes outside every loop, and the only one of a loop, whatever the
+        workflow is given. A drawing numbers them in the order they are made
+        (`_node_names.number_copies`).
 
         An id of this engine's own drawing names the line's one node there, as
         the code does."""
@@ -15181,11 +15192,13 @@ class RewriteEngine:
             times = math.prod(count for count in counts if count is not None)
             always = all(isinstance(holder, (cst.For, cst.With)) for holder in one.at.holders)
             direct = direct and always
-            sure = None not in counts and (always or times <= 1)
+            # Of two arms, one makes it: how many there are is not their sum.
+            sure = None not in counts and (always or (times <= 1 and len(makings) == 1))
             every = every + times if sure and every is not None else None
         if every is not None and turn >= every:
             every = None  # drawn of other arguments than the source shows
-        if every == 1:
+        defaults = turns.defaults if turns is not None else {}
+        if every == 1 and not defaults:
             return None
         last = None
         if every is not None:
@@ -15193,7 +15206,7 @@ class RewriteEngine:
             for other in taken:
                 number += other <= number
             last = f"{of}_{number}" if number else of
-        return Copy(name, of, turn, tuple(makings), last, direct)
+        return Copy(name, of, turn, tuple(makings), last, direct, defaults)
 
     def _refuse_copies(self, source: Copy | None, target: Copy | None) -> None:
         """Refuse a new connection that no line of the body can write: one that
@@ -15203,13 +15216,15 @@ class RewriteEngine:
         if refusal is not None:
             raise refusal
         if source is not None and target is not None and source.shares_a_loop(target):
-            return
+            if not (source.alone or target.alone):
+                return
         for one in (source, target):
             if one is not None and one.last is not None and one.name != one.last:
                 raise RewriteError(
-                    message=(
-                        f"Only the last node of the loop, '{one.last}', can be connected here. "
-                        "A line below the loop names the node its last turn made."
+                    message=_last_of_its_loop(
+                        one,
+                        "can be connected here. A line below the loop names the node its last "
+                        "turn made.",
                     ),
                     diagnostic={
                         "code": "not_the_last_of_a_loop",
@@ -15234,6 +15249,15 @@ class RewriteEngine:
                 self._warn(
                     "A line below the loop names the node its last turn made. "
                     f"That may not be '{one.name}'.",
+                    one.name,
+                    line,
+                )
+            elif one is not None and one.defaults:
+                names = " and ".join(f"'{name}'" for name in one.defaults)
+                self._warn(
+                    f"This joins the last node the loop makes, whatever {names} "
+                    f"{'is' if len(one.defaults) == 1 else 'are'}. With {one.counted} that is "
+                    f"'{one.last}'; another value gives another node.",
                     one.name,
                     line,
                 )

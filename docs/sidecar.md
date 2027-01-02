@@ -1029,8 +1029,18 @@ last node, and a line in the loop with the same warning, since every turn made
 it.
 
 The sidecar does not run the file, so it counts the turns the source shows:
-`range(3)`, `range(n)` with the default of `n`, a list that is written out. Where
-it cannot, it writes the line and warns, code `node_not_sure`:
+`range(3)`, a list that is written out, and `range(n)` with the default of `n`. A
+workflow that is given another `n` has other nodes, so an answer that rests on a
+default says it: a line that is written has a warning, code `node_not_sure`, and
+a refusal names the value.
+
+```text
+This joins the last node the loop makes, whatever 'n' is. With n = 3 that is 'x_2'; another value gives another node.
+Only the last node of the loop, 'x_2' with n = 3, can be connected here. A line below the loop names the node its last turn made. The turns are counted with the defaults in the file.
+```
+
+Where the source shows no count, the line is written with a warning of the same
+code:
 
 ```text
 A line below the loop names the node its last turn made. That may not be 'x_1'.

@@ -16,6 +16,8 @@ from typing import Any
 _PASS_ON = ("list", "tuple", "sorted", "reversed", "enumerate")
 _VIEWS = ("items", "keys", "values")
 _ONLY_READ = (*_PASS_ON, "len", "zip", "range", "print")
+#: The longest default that a sentence has in it.
+_SHORT = 20
 _ENDS_EARLY = (ast.Break, ast.Continue, ast.Return, ast.Raise)
 
 
@@ -25,10 +27,13 @@ class _NotKnown(Exception):
 
 class Turns:
     """The turns of the loops of `function`, a function of the file `tree`. A
-    parameter has its default, as a drawing of the workflow gives it."""
+    parameter has its default, as a drawing of the workflow gives it, and
+    `defaults` has the text of each one a count took (`n = 3`), by its name: a
+    workflow that is given another value has another count."""
 
     def __init__(self, tree: ast.Module, function: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
         self._tree, self._function = tree, function
+        self.defaults: dict[str, str] = {}
 
     def of(self, line: int | None, made: int | None) -> int | None:
         """The turns of the loop at `line` that come to the statement at `made`
@@ -136,6 +141,11 @@ class Turns:
                 )
         if given is None or (kept and self._may_change(scope, name)):
             raise _NotKnown
+        if name in defaults:
+            text = ast.unparse(given)
+            self.defaults[name] = (
+                f"{name} = {text}" if len(text) <= _SHORT else f"the default of {name}"
+            )
         return given
 
     def _may_change(self, scope: ast.AST, name: str) -> bool:
