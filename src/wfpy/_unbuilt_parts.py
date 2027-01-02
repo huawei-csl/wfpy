@@ -16,7 +16,10 @@ gives it):
   connected in the run is in the drawing already, and is not said again.
 - A name that holds one node or another, by the parts that were built, is the
   one it is in this run.
-- What only a run can say is left out, as in that reading.
+- A node has the parameters of a node that was made, each with the text that the
+  call gives it: its value is a run's.
+- What only a run can say is left out, as in that reading. The file ran, so this
+  is no fault of it: the `note` of the node says it, and no diagnostic.
 
 A node of the source and the one a run made of it are told by the line that
 makes them, and by their order on it; of those a `for` made, the last turn's is
@@ -25,14 +28,22 @@ the one that the code after it means.
 
 from __future__ import annotations
 
+import ast
 from collections.abc import Callable, Collection, Mapping
 from typing import TYPE_CHECKING, Any
 
+from wfpy import _source_text
 from wfpy._graph_export import ROOT_SCOPE
+from wfpy._project_index import _class_parameters, declared_as, is_workflow_function
+from wfpy._unread_blocks import CODE, END_NOT_READ, TYPE_NOT_READ, in_a_part_not_built
 
 if TYPE_CHECKING:
     from wfpy._block_frames import Body, Sources
+    from wfpy._project_index import ProjectIndex
     from wfpy._python_blocks import Block
+
+#: The warnings of the reading that say what it does not know of a node.
+_NOT_KNOWN = (CODE, END_NOT_READ, TYPE_NOT_READ, "name_withheld", "name_not_sure")
 
 #: A node of the document and the ids of its ports, by what they are in the
 #: reading of the source: the id of the port there.
@@ -76,6 +87,8 @@ def add_unbuilt(
         if not not_built(found["scope"]):
             built.setdefault(node["_at"], []).append((node, found))
             continue
+        found = {**found, **_said(found["meta"])}
+        found["meta"].update(_parameters(sources.index(body.file), body.file, node, found["meta"]))
         node_id = f"unbuilt:{found['scope']}:{found['label']}"
         ports = [
             {**port, "id": port["id"].replace(found["id"], node_id, 1)} for port in found["ports"]
@@ -105,6 +118,54 @@ def add_unbuilt(
         return not edge.get("_maybe") or any(is_so(when, line) for when in edge["_maybe"])
 
     _add_edges(drawn, payload, ends, not_built_edge)
+
+
+def _said(meta: dict[str, Any]) -> dict[str, Any]:
+    """The `meta` of a node that was not built with its faults alone among its
+    diagnostics, and a `note` of what the reading does not know of it."""
+    said = {name: value for name, value in meta.items() if name != "diagnostics"}
+    diagnostics = meta.get("diagnostics", [])
+    faults = [d for d in diagnostics if d["code"] not in _NOT_KNOWN]
+    notes = [in_a_part_not_built(d["message"]) for d in diagnostics if d not in faults]
+    if faults:
+        said["diagnostics"] = faults
+    return {"meta": said, **({"note": " ".join(notes)} if notes else {})}
+
+
+def _parameters(
+    index: ProjectIndex, file: str, node: dict[str, Any], meta: dict[str, Any]
+) -> dict[str, list[dict[str, str]]]:
+    """The `parameters` and the `definitionParams` of `node`, as the document
+    has them for a node that was made (`_graph_export`), less each `value`."""
+    found = declared_as(index, file, str(node.get("ref", "")))
+    if found is None:
+        return {}
+    _kind, definition = found
+    made_of = index.definition_node(definition)
+    positional: list[str] | None = None
+    factory = False
+    if isinstance(made_of, ast.ClassDef):
+        declared = _class_parameters(index, definition, made_of)
+    elif isinstance(made_of, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        factory = not is_workflow_function(made_of)
+        takes = made_of.args
+        if not factory and not ast.unparse(takes):
+            return {}  # as of a workflow that was made
+        declared = _source_text.signature_parameters(index.text(definition.file) or "", made_of)
+        positional = [arg.arg for arg in (*takes.posonlyargs, *takes.args)]
+    else:
+        return {}
+    call = _source_text.instantiation_call(meta.get("source"), definition.name, factory)
+    given = _source_text.call_expressions(call, positional)
+    of_the_type = [{"kind": "value", "type": "Any", **parameter} for parameter in declared]
+    parameters = [
+        {
+            **{name: text for name, text in parameter.items() if name != "defaultValue"},
+            **({"expression": given[parameter["name"]]} if parameter["name"] in given else {}),
+        }
+        for parameter in of_the_type
+    ]
+    return {"parameters": parameters, "definitionParams": of_the_type}
 
 
 def _chosen(

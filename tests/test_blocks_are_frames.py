@@ -10,6 +10,7 @@ the title; and then the frames of a drawing of the source, which no run made.
 from __future__ import annotations
 
 import json
+import textwrap
 from pathlib import Path
 from typing import Any
 
@@ -330,19 +331,64 @@ BODIES = {
         block:1.else else: B
         """,
     ),
-    "a pass": (
+    "a pass in each arm, of which neither made anything": (
         "fast=True",
         """
         if fast:
+            pass
+        else:
             pass
         """,
         """
         block:1 if fast
         block:1.then then
+        block:1.else else
         """,
         """
         block:1 if fast
         block:1.then then
+        block:1.else else
+        """,
+    ),
+    "an arm with nothing in it, beside the one that was built": (
+        "fast=True",
+        """
+        if fast:
+            a = A()
+        else:
+            pass
+        """,
+        """
+        block:1 if fast
+        block:1.then then: A
+        block:1.else else - not built: the condition is true
+        """,
+        """
+        block:1 if fast
+        block:1.then then: A
+        block:1.else else
+        """,
+    ),
+    "the same in a for, whose other turn may have taken it": (
+        "n=2",
+        """
+        for i in range(n):
+            if i:
+                a = A()
+            else:
+                pass
+        """,
+        """
+        block:1 for i in range(n) - n = 2
+        block:2 if i
+        block:2.then then: A
+        block:2.else else
+        """,
+        """
+        block:1 for i in range(n) - drawn once: the file does not run
+        block:2 if i
+        block:2.then then: A
+        block:2.else else
         """,
     ),
     "a node that a helper makes": (
@@ -353,11 +399,11 @@ BODIES = {
         else:
             b = make(0)
         """,
-        # What a helper would have made is not known.
+        # Whatever the helper would have made, the other arm was built.
         """
         block:1 if fast
         block:1.then then: A
-        block:1.else else
+        block:1.else else - not built: the condition is true
         """,
         # The same helper, which gives one node or another: none is drawn.
         """
@@ -427,6 +473,16 @@ def _lines(frames: str) -> list[str]:
 @pytest.mark.parametrize("name", BODIES)
 def test_a_body_has_these_frames(tmp_path: Path, name: str) -> None:
     assert _frames(_graph(tmp_path, _text(name))) == _lines(BODIES[name][2])
+
+
+def test_an_if_in_a_while_says_nothing_of_an_arm_with_nothing_in_it(tmp_path: Path) -> None:
+    """As in a `for`; the drawing of a file that does not run reads no `while`."""
+    body = (
+        "left = [0, 1]\nwhile left:\n    if left.pop():\n        a = A()\n    else:\n        pass"
+    )
+    graph = _graph(tmp_path, f"{HEAD}{IO}def flow():\n{textwrap.indent(body, '    ')}\n")
+
+    assert _frames(graph) == ["block:1 if left.pop()", "block:1.then then: A", "block:1.else else"]
 
 
 # ── A file that does not run ──────────────────────────────────────────

@@ -983,6 +983,17 @@ def end_message(texts: list[str], line: int | str | None, others: bool = False) 
     return f"The connection of this node{at} is not drawn: {_which_port(texts)}"
 
 
+def in_a_part_not_built(message: str) -> str:
+    """`message`, one of these, of a node in a part that a run did not build:
+    the file did run, and it is that part which did not."""
+    for said, there in (
+        ("only when the file runs", "only in a run that builds this part"),
+        ("without running the file", "without a run that builds this part"),
+    ):
+        message = message.replace(said, there)
+    return message
+
+
 def end_entry(
     file_path: str,
     texts: list[str],
