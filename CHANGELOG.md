@@ -1922,6 +1922,11 @@ and Claude Code a turn as well.
     number of nodes rests on the default of an argument (`range(n)`), the reply says so.
   - Where both arms write one connection, `deleteEdge` takes out the first. It now says
     which line is gone and which one stays.
+- **A value for an input that the run does not read is refused in words that are
+  true.** A workflow that connects its input `Text` under an `if` whose condition is
+  false was refused with `workflow 'flow' has no input 'Text'; it has no inputs`. It
+  says now that nothing reads `Text` with these arguments, though the workflow
+  declares it, the line of the `if` or the `for` that connects it, and what to do.
 - **A diagram's node says where it is written, and its warnings are listed there.**
   The warnings and errors of a node of `wfpy plan --format graph` were at line 1 of
   the file in an editor's list of problems, since the node had no `location`. Each

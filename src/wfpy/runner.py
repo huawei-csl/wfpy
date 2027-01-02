@@ -3911,9 +3911,9 @@ def run(
 
     # Compile to a plan
     plan = build_plan(graph, wf_def)
-    # An input the workflow does not have is refused before anything is made.
+    # An input that nothing of this build reads is refused before anything is made.
     if inputs:
-        _val_runtime.check_input_names(wf_def.name or "", plan.wf_input_queues, inputs)
+        _val_runtime.check_input_names(wf_def, plan.wf_input_queues, inputs)
         # Copies from here on: the caller's own are on no queue. One that
         # cannot be copied is refused before anything is made too.
         try:

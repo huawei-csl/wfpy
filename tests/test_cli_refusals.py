@@ -11,6 +11,7 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -54,6 +55,25 @@ def twice():
     connect(b.Out, e.In)
 """
 
+#: An input that the arguments of the run leave unread, and one that nothing
+#: reads whatever they are.
+_UNREAD = _FLOW + """
+
+@workflow(inputs={"Text": str}, outputs={"Out": str})
+def unread(fast: bool = False):
+    if fast:
+        e = Echo()
+        connect("Text", e.In)
+        connect(e.Out, "Out")
+
+
+@workflow(inputs={"In": str, "Text": str}, outputs={"Out": str})
+def never():
+    e = Echo()
+    connect("In", e.In)
+    connect(e.Out, "Out")
+"""
+
 
 def _wfpy(cwd: Path, *argv: str) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
@@ -72,6 +92,7 @@ def project(tmp_path: Path) -> Path:
     assert done.returncode == 0, done.stderr
     (tmp_path / "a-file").write_text("")
     (tmp_path / "twice.py").write_text(_TWICE)
+    (tmp_path / "unread.py").write_text(_UNREAD)
     for folder, text in _NOT_CHECKPOINTS.items():
         (tmp_path / folder).mkdir()
         (tmp_path / folder / "run.wf-checkpoint.json").write_text(text)
@@ -98,6 +119,21 @@ _CASES = {
     "an input the workflow does not have": (
         ["-i", "Typo=x"],
         "Error: workflow 'flow' has no input 'Typo'; its inputs are In, Other",
+    ),
+    "an input that the arguments leave unread": (
+        ["{tmp}/unread.py", "--workflow", "unread", "-i", "Text=x"],
+        "Error: nothing reads the input 'Text' with these arguments, though workflow 'unread' "
+        "declares it; it reads no input. The connect() of 'Text' is under the \"if\" at line 27 "
+        "of unread.py. Leave the input out, or change the defaults of the arguments.",
+    ),
+    "an input the workflow does not have, beside one that is not read": (
+        ["{tmp}/unread.py", "--workflow", "unread", "-i", "Typo=x"],
+        "Error: workflow 'unread' has no input 'Typo'; it reads no input with these arguments",
+    ),
+    "an input that nothing reads": (
+        ["{tmp}/unread.py", "--workflow", "never", "-i", "In=x", "-i", "Text=x"],
+        "Error: nothing reads the input 'Text', though workflow 'never' declares it; the inputs "
+        "it reads are In. Leave the input out, or connect it to a node.",
     ),
     "a resume from a folder that is no stopped run's": (
         ["--resume-from", "{tmp}"],
@@ -235,6 +271,65 @@ def test_run_refuses_an_input_it_does_not_have_before_it_makes_a_folder(tmp_path
         ValueError, match=r"^workflow '_flow' has no input 'Typo'; its inputs are In$"
     ):
         run(_flow, {"Typo": "x"}, out_dir=tmp_path / "out")
+    assert _folders(tmp_path / "out") == []
+
+
+@workflow(inputs={"In": str, "Text": str})
+def _in_a_for(n: int = 0) -> None:
+    connect("In", _Echo().In)
+    for _ in range(n):
+        connect(target=_Echo().In, source="Text")
+
+
+def _reads_text(node: Any) -> None:
+    connect("Text", node.In)
+
+
+@workflow(inputs={"In": str, "Text": str})
+def _by_a_helper(fast: bool = False) -> None:
+    connect("In", _Echo().In)
+    if fast:
+        _reads_text(_Echo())
+
+
+_FAST = False
+
+
+@workflow(inputs={"In": str, "Text": str})
+def _by_a_name_of_the_file() -> None:
+    connect("In", _Echo().In)
+    if _FAST:
+        connect("Text", _Echo().In)
+
+
+_WITH = "nothing reads the input 'Text' with these arguments, though workflow "
+_UNDER = "The connect() of 'Text' is under the "
+
+
+@pytest.mark.parametrize(
+    ("flow", "said", "line", "do"),
+    [
+        (_in_a_for, _WITH, _UNDER + '"for" at line {} of test_cli_refusals.py. ',
+         "Leave the input out, or change the defaults of the arguments."),
+        (_by_a_helper, _WITH, "",
+         "Leave the input out, connect it to a node, or change the defaults of the arguments."),
+        (_by_a_name_of_the_file, _WITH.replace(" with these arguments", ""),
+         _UNDER + '"if" at line {} of test_cli_refusals.py. ',
+         "Leave the input out, or connect it to a node outside that block."),
+    ],
+    ids=["a-for", "a-helper", "no-arguments"],
+)  # fmt: skip
+def test_run_says_what_leaves_an_input_unread(
+    tmp_path: Path, flow: Any, said: str, line: str, do: str
+) -> None:
+    """The line is that of the block that holds the `connect()`; what a helper
+    connects is not read, and nothing is said of it."""
+    block = flow.__wrapped__.__code__.co_firstlineno + 3
+    with pytest.raises(ValueError) as refused:
+        run(flow, {"In": "x", "Text": "y"}, out_dir=tmp_path / "out")
+    assert str(refused.value) == (
+        f"{said}{flow.__name__!r} declares it; the inputs it reads are In. {line.format(block)}{do}"
+    )
     assert _folders(tmp_path / "out") == []
 
 
