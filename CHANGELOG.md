@@ -1942,6 +1942,11 @@ and Claude Code a turn as well.
   workflow's body it is Python's own `TypeError`.
 
 ### Fixed
+- **A `print` in a workflow's file no longer breaks its drawing.** `wfpy plan` wrote
+  the printed line on stdout before the JSON, and an editor could not read it. What
+  the file prints, at its top, in the workflow's body or through a program it starts,
+  goes to stderr now, and so it does for `wfpy models needed --json`. `wfpy run`, and
+  a plan written to a file with `--output`, print as before.
 - **An end given as the name alone of a workflow's port is written as the port.** The
   sidecar's `connect` with the source `Text` wrote `connect(Text, a.In)`, and the file
   failed with a `NameError`. It writes `connect("Text", a.In)` now, and refuses a name

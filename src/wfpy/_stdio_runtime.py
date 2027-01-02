@@ -28,6 +28,9 @@ it:
   over it, and none of it stays above them. A terminal has one: its writers
   take turns, and all are silent while something else has the terminal
   (`terminal_given`).
+- `prints_on_stderr`, for a command whose stdout is its answer (the JSON of
+  ``wfpy plan``): what a person's file prints while it is imported and its
+  graph is built goes to stderr, and leaves the answer whole.
 - `LineWriter`, the lines of a command that waits for something else
   (``wfpy models pull``), written by a thread of their own: a reader that
   has stopped reading holds that thread alone. `Reader` says whether it has.
@@ -105,6 +108,43 @@ def flush_stdout() -> None:
         sys.stdout.flush()
     except (AttributeError, OSError, ValueError):
         pass
+
+
+@contextlib.contextmanager
+def prints_on_stderr() -> Iterator[None]:
+    """While a command whose stdout is its answer runs the code of a person's
+    file: what that code prints goes to stderr, however it prints it, by
+    ``print`` or through a program it starts. After it, stdout is as it was."""
+    given, aside = sys.stdout, sys.stderr
+    flush_stdout()
+    try:
+        kept: int | None = os.dup(1)
+    except OSError:
+        kept = None  # no such descriptor: only `sys.stdout` is there to move
+    if kept is not None:
+        with contextlib.suppress(OSError):
+            os.dup2(2, 1)
+    sys.stdout = aside
+    try:
+        yield
+    finally:
+        left = sys.stdout
+        if left is not aside:
+            # The code put a stream of its own there, over stderr's: thrown
+            # away, it would close stderr with it.
+            _put_by_the_code.append(left)
+        sys.stdout = given
+        # What is still held, here or past `sys.stdout`, goes there too.
+        for stream in (left, given, sys.__stdout__):
+            with contextlib.suppress(AttributeError, OSError, ValueError):
+                stream.flush()  # type: ignore[union-attr]  # None under pythonw
+        if kept is not None:
+            os.dup2(kept, 1)
+            os.close(kept)
+
+
+#: The streams that a person's code put in the place of stdout.
+_put_by_the_code: list[Any] = []
 
 
 def flush_stderr() -> None:

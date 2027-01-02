@@ -109,6 +109,10 @@ file that does not import. It is one a reader can draw:
   made of the ids of its ends. The queues of a run, its trace, its checkpoint
   and its journal are named `a.Image-->b.Image` as before: the arrow says the
   side.
+- `wfpy plan` runs the code of the file, and prints the document on stdout. What the
+  file prints while it is imported, and its workflow's body while the graph is built,
+  goes to stderr. With `--output`, where the document goes to a file, it stays on
+  stdout.
 - `wfpy plan --format graph` says each `if` and each `for` of the body as a
   frame, in `subgraphs` ("The frames of an `if` and a `for`" below). The
   `scope` of a node is the frame it is in, and its `id` does not change.

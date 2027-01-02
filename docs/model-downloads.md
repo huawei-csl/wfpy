@@ -549,7 +549,8 @@ The exit status is 0 where a run would start, 1 where it would be refused
 (`startsRun` false), 2 where the file gives no plan (it does not import, no
 workflow of that name): then nothing is written on stdout, and the reason on
 stderr as `Error: ...`. With `--json` the object below is written on stdout
-at 0 and at 1 alike. A Ctrl-C ends the command as it ends `list --check`.
+at 0 and at 1 alike, and what the workflow's file prints while it is imported
+and its graph is built goes to stderr. A Ctrl-C ends the command as it ends `list --check`.
 
 ```json
 {"workflow": "flow", "file": "/abs/flow.py", "startsRun": false,
