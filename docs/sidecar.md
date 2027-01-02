@@ -1119,12 +1119,21 @@ id. The feature `blockFrames` says that the sidecar takes them.
   each of the others that gives the name a node.
 - `connect` and `checkConnection` refuse a second connection into a port, and the
   same one twice, where the one that is there runs whenever the new line does: it
-  is in the same part, or in the body or a part around it. Where a run may have
-  one of them alone (two arms of one `if`, or one in an arm and the new one in the
-  body), the line is written. `createNode` with a `scope` and `moveNode`, which
-  move one node at a time, are written all the same, with a warning of code
-  `second_producer` (`duplicate_connection` for the same one twice) in the words of
-  a run, whose `line` is the later one's.
+  is in the same part, or in the body or a part around it. Where no run has both
+  (two arms of one `if`, or a `return` between them), the line is written. Where
+  some run has both and some run has one alone (one in an arm and the other in the
+  body), it is written with a warning of code `second_producer`, or
+  `duplicate_connection` for the same one twice. The warning says which runs are
+  refused, where the source tells, and then the words of such a run:
+
+  ```text
+  Some runs are refused: those that build the 'if' at line 20. "Text" cannot go into shorten.In: "Other" is already connected to it. See lines 19 and 21 of flow.py. ...
+  ```
+
+  Its lines are those of the file with the new line in it, for `checkConnection`
+  too, and its `line` is the later one's. `createNode` with a `scope` and
+  `moveNode`, which move one node at a time, are written with such a warning also
+  where every run has both.
 
 | In `diagnostic` of `createScope` | What it is |
 | --- | --- |

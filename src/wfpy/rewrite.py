@@ -55,12 +55,14 @@ from wfpy._block_edits import (
     Copy,
     Join,
     Made,
+    Meeting,
     Reach,
     Use,
     arm_of,
     beside,
     first_unlike,
     jumps,
+    meeting,
     reads_still,
     statements_in,
     suite_of_part,
@@ -10374,8 +10376,11 @@ class RewriteEngine:
         if not isinstance(named, cst.Name) or not self._binds(named.value, fn):
             # A file that says `wfpy.connect`, or connects nothing yet.
             self._import_connect(named)
+        some_runs: list[Meeting] = []
         for stmt in lines:
-            there = self._made_whenever(workflow, stmt, targets)
+            met = self._made_with(workflow, stmt, targets)
+            there = met[0].there if met and met[0].always else None
+            some_runs += met
             if (
                 there is not None
                 and _of_a_name(from_expr)
@@ -10387,6 +10392,8 @@ class RewriteEngine:
             if there is not None:
                 self._set_module(before[0])
                 self._refuse_second(there, from_expr, to_expr)
+        for meets in some_runs:
+            self._warn_of_some_runs(meets)
         for stmt in lines:
             self._warn_in_doubt(workflow, stmt, ends, "Connected")
         self._warn_not_read(not_read)
@@ -10436,7 +10443,9 @@ class RewriteEngine:
         lack: dict[int, cst.IndentedBlock] = {}
         for name in names:
             makers = {id(block): block for block in self._blocks_that_bind(fn, name)}
-            if makers and makers.keys() <= have.keys():
+            if len(makers) < 2:
+                continue  # `_made_with` says whether the two lines meet
+            if makers.keys() <= have.keys():
                 return next(stmt for own, stmt in have.items() if own in makers), []
             if makers.keys().isdisjoint(have):
                 continue
@@ -10455,28 +10464,51 @@ class RewriteEngine:
         }
         return None, [block for own, block in lack.items() if own not in inner]
 
-    def _made_whenever(
+    def _made_with(
         self, workflow: str | None, stmt: cst.BaseStatement, targets: Sequence[str]
-    ) -> Join | None:
-        """The connection into one of `targets`, the port that the new line
-        `stmt` joins, that every run has which comes to that line; None where a
-        run may have the new one alone."""
-        fn, body = self._get_workflow_body(workflow)
+    ) -> list[Meeting]:
+        """The connections into one of `targets`, the port that the new line
+        `stmt` joins, that a run may make with it: first those that every run
+        has which comes to that line (`Meeting.always`)."""
+        fn, _body = self._get_workflow_body(workflow)
         joins = self._joins(fn)
         new = next((join for join in joins if join.at.stmt is stmt), None)
-        ended = [i for i, at in enumerate(statements_in(body)) if jumps(at.stmt)]
-        return next(
-            (
-                one
-                for one in joins
-                if new is not None
-                and one is not new
-                and any(_same_endpoint(one.target, text) for text in targets)
-                and one.runs_whenever(new, ended)
-                and self._is_one_node(fn, *sorted((one, new), key=lambda join: join.order))
-            ),
-            None,
-        )
+        if new is None or not _of_a_name(_end_text(new.target)):
+            return []
+        names = _free_names(new.target)
+        found = [
+            met
+            for one in joins
+            if one is not new and any(_same_endpoint(one.target, text) for text in targets)
+            if (met := meeting(fn, one, new, names, self._reach)) is not None
+        ]
+        return sorted(found, key=lambda met: not met.always)
+
+    def _warn_of_some_runs(self, met: Meeting) -> None:
+        """Say that the runs which make both connections of `met` are refused:
+        which runs, where the blocks of the two say it, and a run's words."""
+        parts = []
+        for one, two in ((met.first, met.other), (met.other, met.first)):
+            around = {id(block) for block, _stmt in two.at.path}
+            inside = [
+                holder
+                for holder, (block, _stmt) in zip(one.at.holders, one.at.path[1:])
+                if id(block) not in around and not isinstance(holder, cst.With)
+            ]
+            if inside:
+                parts.append(inside[-1])
+        which = ""
+        if met.kept and all(isinstance(part, (cst.If, cst.Else, cst.For)) for part in parts):
+            first_lines = {id(stmt) for join in met[1:3] for _block, stmt in join.at.path}
+            words = [
+                ("else" if isinstance(part, cst.Else) else "for")
+                if not isinstance(part, cst.If)
+                else ("if" if id(part) in first_lines else "elif")
+                for part in parts
+            ]
+            lines = [f"the '{word}' at line {self._line_of(p)}" for word, p in zip(words, parts)]
+            which = f": those that build {' and '.join(lines)}"
+        self._warn_of_two(met.first, met.other, f"Some runs are refused{which}. ")
 
     def _refuse_second(self, there: Join, from_expr: str, to_expr: str) -> NoReturn:
         """Refuse a connection into the port that `there` goes into."""
@@ -10805,16 +10837,21 @@ class RewriteEngine:
         for first, other in self._joined_twice(fn):
             if (id(first.at.stmt), id(other.at.stmt)) in had:
                 continue
-            port, one, two = map(_said_end, (other.target, first.source, other.source))
-            lines = self._line_of(first.at.stmt), self._line_of(other.at.stmt)
-            file = self.file_path
-            if one == two:
-                code, message = DUPLICATE, duplicate_refusal(one, port, lines=lines, file=file)
-            else:
-                into = "node" if _string_constant(other.target) is None else "output"
-                code = SECOND_PRODUCER
-                message = second_producer_refusal(port, one, two, into, lines=lines, file=file)
-            self.warnings.append({"code": code, "message": message, "line": lines[1]})
+            self._warn_of_two(first, other)
+
+    def _warn_of_two(self, first: Join, other: Join, when: str = "") -> None:
+        """Say `when`, and in a run's words, that `other` goes into the port that
+        `first` above it goes into."""
+        port, one, two = map(_said_end, (other.target, first.source, other.source))
+        lines = self._line_of(first.at.stmt), self._line_of(other.at.stmt)
+        file = self.file_path
+        if one == two and _of_a_name(one):
+            code, message = DUPLICATE, duplicate_refusal(one, port, lines=lines, file=file)
+        else:
+            into = "node" if _string_constant(other.target) is None else "output"
+            code = SECOND_PRODUCER
+            message = second_producer_refusal(port, one, two, into, lines=lines, file=file)
+        self.warnings.append({"code": code, "message": when + message, "line": lines[1]})
 
     def _written_by_a_helper(
         self, fn: cst.FunctionDef, sources: list[str], targets: list[str]

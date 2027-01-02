@@ -1275,31 +1275,107 @@ ALONE = {
         "    else:\n        b = B()\n",
         '        connect(b.Out, "Result")\n',
     ),
-    "in-an-arm-and-the-new-one-in-the-body": (
-        "    if fast:\n        a = A()\n        connect(a.Out, 'Result')\n    b = B()\n",
+    "in-an-arm-that-ends-the-body": (
+        "    if fast:\n        a = A()\n        connect(a.Out, 'Result')\n        return\n"
+        "    b = B()\n",
         '    connect(b.Out, "Result")\n',
+    ),
+    "on-the-node-that-had-the-name-before": (
+        "    b = A()\n    c = A()\n    connect(b.Out, c.In)\n    connect(c.Out, 'Result')\n"
+        "    c = B()\n",
+        "    connect(b.Out, c.In)\n",
     ),
 }
 
 
 @pytest.mark.parametrize("row", ALONE)
-def test_a_connection_that_a_run_may_have_alone_is_written(file: Path, row: str) -> None:
+def test_two_connections_that_no_run_has_both_of_are_written(file: Path, row: str) -> None:
     body, line = ALONE[row]
     file.write_text(HEAD + body, encoding="utf-8")
-    reply = _ask(file, "connect", from_port=_port("b", "Out"), to_port=RESULT)
+    to = RESULT if "Result" in line else _port("c", "In")
+    reply = _ask(file, "connect", from_port=_port("b", "Out"), to_port=to)
     assert (reply.status, _said(reply), _body(file)) == ("ok", [], body + line), reply.message
 
 
-def test_a_connection_below_a_return_is_not_in_every_run(file: Path) -> None:
-    body = (
-        "    a = A()\n    if fast:\n        b = B()\n{new}    if n:\n        return\n"
-        "    connect(a.Out, 'Result')\n"
+NODES = "    a = A()\n    b = B()\n    c = A()\n"
+SOME_RUNS = {
+    "the-same-pair-in-an-arm": (
+        "{new}    if fast:\n        connect(b.Out, c.In)\n",
+        (4, 6),
+        ": those that build the 'if' at line 5",
+    ),
+    "a-second-producer-in-an-arm": (
+        "{new}    if fast:\n        connect(a.Out, c.In)\n",
+        (4, 6),
+        ": those that build the 'if' at line 5",
+    ),
+    "in-an-elif": (
+        "{new}    if not n:\n        pass\n    elif fast:\n        connect('Text', c.In)\n",
+        (4, 8),
+        ": those that build the 'elif' at line 7",
+    ),
+    "in-an-else": (
+        "{new}    if not fast:\n        pass\n    else:\n        connect('Text', c.In)\n",
+        (4, 8),
+        ": those that build the 'else' at line 7",
+    ),
+    "in-a-for": (
+        "{new}    for _ in range(fast):\n        connect(a.Out, c.In)\n",
+        (4, 6),
+        ": those that build the 'for' at line 5",
+    ),
+    # Which runs is more than the block: a `break` may part the two.
+    "below-a-break-of-some-runs": (
+        "{new}    for _ in range(1):\n        if not fast:\n            break\n"
+        "        connect(a.Out, c.In)\n",
+        (4, 8),
+        "",
+    ),
+}
+
+
+@pytest.mark.parametrize("row", SOME_RUNS)
+def test_a_connection_that_some_runs_refuse_is_written_with_a_warning(file: Path, row: str) -> None:
+    """Some run has both and some run has one alone: the edit says which."""
+    body, (first, other), which = SOME_RUNS[row]
+    file.write_text(HEAD + NODES + body.format(new=""), encoding="utf-8")
+    ends = {"from_port": _port("b", "Out"), "to_port": _port("c", "In")}
+    (checked,) = _ask(file, "checkConnection", **ends).diagnostic["warnings"]
+    reply = _ask(file, "connect", **ends)
+    assert reply.status == "ok", reply.message
+    assert reply.diagnostic["warnings"] == [checked]
+    assert _body(file) == NODES + body.format(new="    connect(b.Out, c.In)\n")
+    with pytest.raises(ValueError) as refused:
+        _graph(file)  # of a run with `fast`
+    assert _in_body(checked.pop("message")) == f"Some runs are refused{which}. " + _in_body(
+        str(refused.value)
     )
-    file.write_text(HEAD + body.format(new=""), encoding="utf-8")
-    reply = _ask(file, "connect", from_port=_port("b", "Out"), to_port=RESULT)
-    after = body.format(new='        connect(b.Out, "Result")\n')
-    assert (reply.status, _said(reply), _body(file)) == ("ok", [], after), reply.message
-    assert _edges(file) == ["b.Out->Result"]
+    code = "duplicate_connection" if row == "the-same-pair-in-an-arm" else "second_producer"
+    assert checked == {"code": code, "line": FIRST + other}
+    assert f"See lines {FIRST + first} and {FIRST + other} of" in str(refused.value)
+    text = file.read_text(encoding="utf-8")
+    file.write_text(text.replace("fast: bool = True", "fast: bool = False"), encoding="utf-8")
+    assert _edges(file) == ["b.Out->c.In"]
+
+
+def test_two_blocks_of_which_a_run_may_build_both_are_both_named(file: Path) -> None:
+    body = "    s = A()\n    if fast:\n        connect('Text', s.In)\n    if n:\n        x = A()\n"
+    file.write_text(HEAD + body, encoding="utf-8")
+    reply = _ask(file, "connect", from_port=_port("x", "Out"), to_port=_port("s", "In"))
+    (said,) = _said(reply)
+    assert said.startswith(
+        "Some runs are refused: those that build the 'if' at line 2 and the 'if' at line 4. x.Out "
+    )
+
+
+def test_a_name_that_some_runs_give_another_node_is_no_second_in_every_run(file: Path) -> None:
+    """The line joins another node there, so it is written."""
+    body = "    c = A()\n    connect('Text', c.In)\n    if fast:\n        c = B()\n"
+    file.write_text(HEAD + body, encoding="utf-8")
+    reply = _ask(file, "connect", from_port=TEXT, to_port=_port("c", "In"))
+    assert (reply.status, _body(file)) == ("ok", body + '    connect("Text", c.In)\n')
+    (said,) = _said(reply)
+    assert said.startswith('Some runs are refused. "Text" is already connected to c.In. ')
 
 
 @pytest.mark.parametrize("have", [(), (0,), (1,), (0, 2), (0, 1, 2)])

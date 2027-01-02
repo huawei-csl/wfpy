@@ -19,12 +19,12 @@ line made it, and which lines use that very node:
 from __future__ import annotations
 
 import dataclasses
-from collections.abc import Iterator, Mapping, Sequence
-from typing import TYPE_CHECKING, Any
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 import libcst as cst
 
-from wfpy._sure_names import Origins, Reading
+from wfpy._sure_names import Origins, Reading, bound_in, deleted_in
 
 if TYPE_CHECKING:
     from wfpy._python_blocks import Block, Part
@@ -308,6 +308,117 @@ class Join:
         return any(self.at.block is block for block, _stmt in other.at.path) and not any(
             other.order < at < self.order for at in ended
         )
+
+
+class Meeting(NamedTuple):
+    """How two connections into ports that are written alike go together."""
+
+    #: The one that is there, and the two in the order of their lines.
+    there: Join
+    first: Join
+    other: Join
+    #: Whether every run that makes the new one makes both, into one port.
+    always: bool
+    #: Whether a run that makes the first comes to the line of the other with
+    #: the port it joined, if it builds the block that line is in.
+    kept: bool
+
+
+_MARK = "joined_above"
+
+
+def meeting(
+    fn: cst.FunctionDef,
+    there: Join,
+    new: Join,
+    names: Collection[str],
+    reach: Callable[[cst.FunctionDef, list[str]], list[Use]],
+) -> Meeting | None:
+    """How the connection `there` and the line `new` go together in the runs of
+    workflow `fn`, None where no run makes both into one port. `names` are those
+    the port is written by: a line that gives one of them another node makes it
+    another port.
+
+    It is read from the ways through a body in which a name is set below the
+    first of the two, and set back where the port is another one: what may have
+    given the name at the other line says it."""
+    first, other = sorted((there, new), key=lambda join: join.order)
+    body = cst.ensure_type(fn.body, cst.IndentedBlock)
+    above: dict[int, list[cst.SimpleStatementLine]] = {}
+    below: dict[int, list[cst.SimpleStatementLine]] = {}
+    lost: list[cst.SimpleStatementLine] = []
+
+    def line(value: str) -> cst.SimpleStatementLine:
+        small: cst.BaseSmallStatement = cst.Expr(cst.Name(_MARK))
+        if value:
+            small = cst.Assign([cst.AssignTarget(cst.Name(_MARK))], cst.Integer(value))
+        return cst.SimpleStatementLine([small])
+
+    joined, here = line("1"), line("")
+    above[id(body.body[0])] = [line("0")]
+    below[id(first.at.stmt)] = [joined]
+    for i, at in enumerate(statements_in(body)):
+        stmt, between = at.stmt, [line("")] if first.order < i < other.order else []
+        if stmt is other.at.stmt:
+            above.setdefault(id(stmt), []).append(here)
+        elif jumps(stmt):
+            above.setdefault(id(stmt), []).extend(between)
+            lost += between
+        elif not _given_by_line(stmt).isdisjoint(names):
+            where, place = below, stmt
+            if isinstance(stmt, (cst.For, cst.With)) and isinstance(stmt.body, cst.IndentedBlock):
+                where, place = above, stmt.body.body[0]
+            elif not isinstance(stmt, cst.SimpleStatementLine):
+                where = above
+            where.setdefault(id(place), []).extend([*between, line("0")])
+            lost += between
+    marked = fn.with_changes(body=body.visit(_Beside(above, below)))
+    givers = {id(use.stmt): use.givers for use in reach(marked, [_MARK])}
+    by = id(joined.body[0])
+    if by not in (found := givers.get(id(here), frozenset())):
+        return None
+    kept = not any(by in givers.get(id(probe), ()) for probe in lost)
+    if first is there:
+        always = found == {by}
+    else:
+        always = kept and any(there.at.block is block for block, _stmt in new.at.path)
+    return Meeting(there, first, other, always, kept)
+
+
+def _given_by_line(stmt: cst.BaseStatement) -> set[str]:
+    """The names a statement gives something or deletes: for one with blocks,
+    its first line alone."""
+    if isinstance(stmt, cst.SimpleStatementLine):
+        return bound_in(stmt) | deleted_in(stmt)
+    if isinstance(stmt, cst.For):
+        return bound_in(stmt.with_changes(body=cst.SimpleStatementSuite([cst.Pass()]), orelse=None))
+    if isinstance(stmt, cst.With):
+        return bound_in(stmt.with_changes(body=cst.SimpleStatementSuite([cst.Pass()])))
+    if isinstance(stmt, (cst.If, cst.While)):
+        return bound_in(stmt.test)
+    return set()
+
+
+class _Beside(cst.CSTTransformer):
+    """A body with more lines `above` and `below` some of its statements, each
+    by its `id()`."""
+
+    def __init__(
+        self,
+        above: Mapping[int, list[cst.SimpleStatementLine]],
+        below: Mapping[int, list[cst.SimpleStatementLine]],
+    ) -> None:
+        super().__init__()
+        self._above, self._below = above, below
+
+    def on_visit(self, node: cst.CSTNode) -> bool:
+        return isinstance(node, _AROUND)
+
+    def on_leave(self, original_node: cst.CSTNode, updated_node: cst.CSTNode) -> Any:
+        above, below = (by.get(id(original_node), ()) for by in (self._above, self._below))
+        if not above and not below:
+            return updated_node
+        return cst.FlattenSentinel([*above, updated_node, *below])
 
 
 def suite_of_part(stmt: cst.If | cst.For, block: Block, part: Part) -> cst.BaseSuite:

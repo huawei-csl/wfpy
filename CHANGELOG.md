@@ -1209,8 +1209,9 @@ and Claude Code a turn as well.
   another says the new ids (`renamedScopes`). A name that only the other arms of
   an `if` have is free in this one, and `listInstanceNames` has the names of every
   block. `connect` refuses a second connection into a port wherever every run with the
-  new line has both, in an arm too, and a node moved into such a place is moved with
-  the run's words as a warning. A connection written with a name
+  new line has both, in an arm too. Where only some runs have both, it writes the line
+  and says which runs are refused. A node moved into such a place is moved with the
+  run's words as a warning. A connection written with a name
   (`connect(previous, stage.In)`) is not deleted, with its line. The feature
   `blockFrames` says to an editor that it can ask for all this.
 - **An edit can say which node it means.** Two arms of an `if` may each make a node of
