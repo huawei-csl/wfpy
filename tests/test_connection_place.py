@@ -1227,7 +1227,13 @@ OF_A_LOOP: dict[str, tuple[str, str, str, str, str]] = {
     "to-the-last": (LOOP, "d", "x_2", "ok", ""),
     "the-only-turn": (LOOP.replace("3", "1"), "x", "d", "ok", ""),
     "a-number-another-node-has": ("    x_1 = Mid()\n" + LOOP, "x_3", "d", "ok", ""),
-    "the-count-in-a-name": ("    n: int = 3\n" + LOOP.replace("3", "n"), "x_1", "d", "error", LAST_ONLY),
+    "the-count-in-a-name": (
+        "    n: int = 3\n" + LOOP.replace("3", "n"),
+        "x_1",
+        "d",
+        "error",
+        LAST_ONLY,
+    ),
     "a-loop-in-a-loop": (
         "    for _ in range(1):\n        for _ in ('a', 'b', 'c'):\n            x = Mid()\n",
         "x",
