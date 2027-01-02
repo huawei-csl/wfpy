@@ -1,0 +1,882 @@
+"""The edits of an editor that draws Python's own `if` and `for` as frames.
+
+`createScope` writes one, `updateScope` changes its header, and `createNode` and
+`moveNode` take the part a node goes to. An edit of a node says which node it
+means by what the drawing has of it (`nodeId`, `nodeScope`, `nodeSource`): two
+arms may make a node of one name, and a loop makes several by one line.
+
+Each row builds the file the edit leaves, as a run does: one that parses is not
+one that runs.
+"""
+
+from __future__ import annotations
+
+import ast
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from wfpy.cli import _find_workflows, _load_module
+from wfpy.graph import export_graph_json
+from wfpy.runner import _build_workflow_graph
+from wfpy.sidecar import _MUTATION_OPS, _handle_request, features
+
+HEAD = """from wfpy import Port, connect, task, workflow
+
+
+@task
+class A:
+    class Ports:
+        In = Port[str](direction="in")
+        Out = Port[str](direction="out")
+
+    def action(self, x: str) -> str:
+        return x
+
+
+@task
+class B:
+    class Ports:
+        In = Port[str](direction="in")
+        Out = Port[str](direction="out")
+
+    def action(self, x: str) -> str:
+        return x
+
+
+@task
+class Sized:
+    size: int
+
+    class Ports:
+        In = Port[str](direction="in")
+        Out = Port[str](direction="out")
+
+    def action(self, x: str) -> str:
+        return x
+
+
+@workflow(inputs={"Text": str}, outputs={"Result": str})
+def flow(n: int = 3, fast: bool = True):
+"""
+FIRST = HEAD.count("\n")  # the line above the body
+
+
+@pytest.fixture
+def file(tmp_path: Path) -> Path:
+    return tmp_path / "flow.py"
+
+
+def _ask(file: Path, op: str, **args: Any) -> Any:
+    return _handle_request(
+        {"file": str(file), "op": f"wfpy.{op}", "args": {"workflow": "flow", **args}}
+    )
+
+
+def _graph(file: Path) -> dict[str, Any]:
+    """The graph of the workflow, built as a run builds it."""
+    workflow = _find_workflows(_load_module(str(file)))["flow"]
+    graph: dict[str, Any] = export_graph_json(_build_workflow_graph(workflow._wfpy_workflow))
+    return dict(graph["graph"])
+
+
+def _edges(file: Path) -> list[str]:
+    def said(port: str) -> str:
+        owner, _, name = port.rpartition(":")
+        return name if owner.startswith("port:wf") else f"{owner.rpartition(':')[2]}.{name}"
+
+    def end(port: str, side: str) -> str:
+        if port.startswith("port:wf"):
+            return port.split(":")[3]
+        return said(port)
+
+    return sorted(f"{end(e['from'], 'out')}->{end(e['to'], 'in')}" for e in _graph(file)["edges"])
+
+
+def _frames(file: Path) -> dict[str, list[str]]:
+    """What each frame holds, by its id: the root's own nodes left out."""
+    _root, *frames = _graph(file)["subgraphs"]
+    return {f["id"]: [node.rpartition(":")[2] for node in f["nodes"]] for f in frames}
+
+
+def _drawn(file: Path, label: str) -> dict[str, Any]:
+    """What an editor says of the node the run's drawing calls `label`."""
+    node = next(node for node in _graph(file)["nodes"] if node["label"] == label)
+    fields = {"nodeId": node["id"], "nodeSource": node["location"]}
+    return fields if node["scope"] == "scope:root" else {**fields, "nodeScope": node["scope"]}
+
+
+def _port(actor: str, port: str) -> dict[str, str]:
+    return {"type": "actor", "actor": actor, "port": port}
+
+
+def _body(file: Path) -> str:
+    text = file.read_text(encoding="utf-8")
+    ast.parse(text)
+    assert text.startswith(HEAD)
+    return text[len(HEAD) :]
+
+
+def _said(reply: Any) -> list[str]:
+    """What the reply warns of, a line by its number in the body."""
+    warnings = (reply.diagnostic or {}).get("warnings", [])
+    return [_in_body(warning["message"]) for warning in warnings]
+
+
+def _in_body(message: str) -> str:
+    """`message`, where `line 42` is `line 1` for the first line of the body."""
+    words = message.split(" ")
+    for at, word in enumerate(words[1:], 1):
+        digits = word.strip(",).:(")
+        if digits.isdigit() and words[at - 1].lower().strip("(") == "line":
+            words[at] = word.replace(digits, str(int(digits) - FIRST))
+    return " ".join(words)
+
+
+CHAIN = """    a = A()
+    b = B()
+    connect('Text', a.In)
+    connect(a.Out, b.In)
+    connect(b.Out, 'Result')
+"""
+ARMS = """    if fast:
+        model = Sized(size=1)
+        connect('Text', model.In)
+    else:
+        model = Sized(size=2)
+        connect('Text', model.In)
+    connect(model.Out, 'Result')
+"""
+LOOP = """    previous = 'Text'
+    for i in range(n):
+        stage = Sized(size=i)
+        connect(previous, stage.In)
+        previous = stage.Out
+    connect(previous, 'Result')
+"""
+
+
+# ── createScope ───────────────────────────────────────────────────────
+
+NEW_BLOCKS = {
+    "an-if": (
+        CHAIN,
+        {"kind": "if", "title": "fast and n > 3"},
+        CHAIN.replace("    connect('T", "    if fast and n > 3:\n        pass\n    connect('T"),
+        "block:1",
+    ),
+    "a-for": (
+        CHAIN,
+        {"kind": "for", "title": "i, c in enumerate('ab')"},
+        CHAIN.replace(
+            "    connect('T", "    for i, c in enumerate('ab'):\n        pass\n    connect('T"
+        ),
+        "block:1",
+    ),
+    "in-an-empty-body": (
+        "    pass\n",
+        {"kind": "if", "title": "fast"},
+        "    if fast:\n        pass\n",
+        "block:1",
+    ),
+    "in-an-arm-that-holds-nothing": (
+        "    if fast:\n        pass\n    else:\n        b = B()\n",
+        {"kind": "for", "title": "i in range(n)", "scope": "block:1.then"},
+        "    if fast:\n        for i in range(n):\n            pass\n    else:\n        b = B()\n",
+        "block:2",
+    ),
+    "below-a-node-of-the-arm": (
+        "    if fast:\n        a = A()\n    else:\n        b = B()\n",
+        {"kind": "if", "title": "n > 2", "scope": "block:1.else"},
+        "    if fast:\n        a = A()\n    else:\n        b = B()\n        if n > 2:\n"
+        "            pass\n",
+        "block:2",
+    ),
+    "of-the-loop-s-own-name": (
+        "    for i in range(n):\n        a = A()\n",
+        {"kind": "if", "title": "i % 2", "scope": "block:1"},
+        "    for i in range(n):\n        a = A()\n        if i % 2:\n            pass\n",
+        "block:2",
+    ),
+}
+
+
+@pytest.mark.parametrize("row", NEW_BLOCKS)
+def test_a_new_block_is_written_empty_and_the_answer_has_its_id(file: Path, row: str) -> None:
+    body, args, after, scope = NEW_BLOCKS[row]
+    file.write_text(HEAD + body, encoding="utf-8")
+    edges = _edges(file)
+    reply = _ask(file, "createScope", **args)
+    assert (reply.status, _said(reply), _body(file)) == ("ok", [], after), reply.message
+    assert reply.diagnostic == {"scope": scope}
+    drawn = next(frame for frame in _graph(file)["subgraphs"] if frame["id"] == scope)
+    assert (drawn["label"], drawn["editTitle"]) == (
+        f"{args['kind']} {args['title']}",
+        args["title"],
+    )
+    assert _edges(file) == edges
+
+
+NO_FOR = "Write a name, 'in' and what to go over, for example i in range(3)."
+NO_INPUT = (
+    "its values come in the run, and the network is built before. Use an argument of the workflow."
+)
+NO_BLOCK = {
+    "no-expression": ("if", "n >", "the condition is not a Python expression: 'n >'"),
+    "an-assignment": ("if", "n = 3", "the condition is not a Python expression: 'n = 3'"),
+    "nothing": ("if", "", "the condition is not a Python expression: ''"),
+    "more-than-a-header": (
+        "if",
+        "fast:\n        a = 1\n    if n",
+        "the condition is not a Python expression: 'fast:\\n        a = 1\\n    if n'",
+    ),
+    "no-in": ("for", "i range(3)", f"This is no 'for' Python can read: 'i range(3)'. {NO_FOR}"),
+    "no-name": (
+        "for",
+        "3 in range(3)",
+        f"This is no 'for' Python can read: '3 in range(3)'. {NO_FOR}",
+    ),
+    "a-name-of-nothing": (
+        "if",
+        "many > 2",
+        "Nothing in this file is called 'many': the condition uses it. Define or import it, then "
+        "try again.",
+    ),
+    "a-port": (
+        "if",
+        "a.Out == 'x'",
+        "a.Out is a port, not the value it sends. It cannot be compared here. Let a node compare "
+        "the value and send the result.",
+    ),
+    "a-port-alone": (
+        "if",
+        "a.Out",
+        "a.Out is a port, not the value it sends. It is neither true nor false here. To choose by "
+        "a value it sends, write a node whose action has a guard. To ask whether there is a port "
+        'at all, write "is not None".',
+    ),
+    "a-port-to-go-over": (
+        "for",
+        "i in a.Out",
+        "a.Out is a port, not the values it sends. A 'for' runs once, as the network is built, "
+        "and has nothing to go over there.",
+    ),
+    "an-input": (
+        "if",
+        "Text == 'a'",
+        f"'Text' is an input of this workflow, and the condition cannot use it: {NO_INPUT}",
+    ),
+    "a-node-s-name": (
+        "for",
+        "a in range(3)",
+        "Not added: 'a' is a node of this workflow. Use another name.",
+    ),
+    "a-name-of-the-file": (
+        "for",
+        "A in range(3)",
+        "Not added: 'A' is read at line 1 already. Use another name.",
+    ),
+    "a-node-s-name-in-a-condition": (
+        "if",
+        "(a := n) > 2",
+        "Not added: 'a' is a node of this workflow. Use another name.",
+    ),
+    "a-generator": ("if", "(yield)", "the condition cannot use 'yield' or 'await': '(yield)'"),
+    "another-kind": ("while", "n", "A new block is an 'if' or a 'for', not 'while'"),
+}
+
+
+@pytest.mark.parametrize("row", NO_BLOCK)
+def test_a_header_no_run_could_read_is_refused_in_words(file: Path, row: str) -> None:
+    kind, title, words = NO_BLOCK[row]
+    file.write_text(HEAD + CHAIN, encoding="utf-8")
+    reply = _ask(file, "createScope", kind=kind, title=title)
+    assert (reply.status, _in_body(reply.message)) == ("error", words)
+    assert _body(file) == CHAIN
+
+
+# ── updateScope ───────────────────────────────────────────────────────
+
+THREE = """    if fast:  # the short way
+        a = A()
+    elif n > 2:  # why
+        b = B()
+    else:
+        pass
+"""
+OVER = "    for i in range(n):\n        a = Sized(size=i)\n"
+HEADERS = {
+    "if": (THREE, "block:1", "n > 5 or fast", THREE.replace("if fast:", "if n > 5 or fast:")),
+    "elif": (THREE, "block:1.elif1", "n > 3", THREE.replace("n > 2", "n > 3")),
+    "for": (OVER, "block:1", "i in (1, 2)", OVER.replace("range(n)", "(1, 2)")),
+    "one-name-more": (
+        OVER,
+        "block:1",
+        "i, c in enumerate('ab')",
+        OVER.replace("i in range(n)", "i, c in enumerate('ab')"),
+    ),
+    "the-same": (THREE, "block:1", "fast", THREE),
+    "a-name-the-condition-gives": (
+        THREE,
+        "block:1",
+        "(k := n) > 5",
+        THREE.replace("fast:", "(k := n) > 5:", 1),
+    ),
+}
+
+
+@pytest.mark.parametrize("row", HEADERS)
+def test_a_header_is_changed_and_nothing_else(file: Path, row: str) -> None:
+    body, scope, title, after = HEADERS[row]
+    file.write_text(HEAD + body, encoding="utf-8")
+    reply = _ask(file, "updateScope", scope=scope, title=title)
+    assert (reply.status, _said(reply), _body(file)) == ("ok", [], after), reply.message
+    _graph(file)
+
+
+NO_HEADER = {
+    "then": (
+        THREE,
+        "block:1.then",
+        "n",
+        "'then' has no text of its own. Change the text of its 'if'.",
+    ),
+    "else": (
+        THREE,
+        "block:1.else",
+        "n",
+        "'else' has no text to change: it runs when nothing above it does.",
+    ),
+    "no-such-block": (
+        THREE,
+        "block:4",
+        "n",
+        "This workflow has no block 'block:4' now. Draw the workflow again, then try again.",
+    ),
+    "a-name-the-loop-gives": (
+        OVER,
+        "block:1",
+        "k in range(n)",
+        "Not changed: line 2 uses 'i', and this would no longer give it. Change that line in the "
+        "file, or use another name.",
+    ),
+    "a-name-of-a-line-below": (
+        "    if n > 2:\n        a = A()\n    k = 1\n",
+        "block:1",
+        "k > 2",
+        "'k' is made only at line 3, below where the condition uses it. Move it up, or use another "
+        "name.",
+    ),
+    "a-name-of-another-arm": (
+        "    if fast:\n        k = 1\n        a = Sized(size=k)\n"
+        "    elif n > 2:\n        b = B()\n",
+        "block:1.elif1",
+        "k > 2",
+        "Nothing gives 'k' a value above line 4, where it is used now. Move it up, or use another "
+        "name.",
+    ),
+    "a-port": (
+        "    a = A()\n    if fast:\n        b = B()\n",
+        "block:1",
+        "not a.Out",
+        "a.Out is a port, not the value it sends. It is neither true nor false here. To choose by "
+        "a value it sends, write a node whose action has a guard. To ask whether there is a port "
+        'at all, write "is not None".',
+    ),
+}
+
+
+@pytest.mark.parametrize("row", NO_HEADER)
+def test_a_header_that_cannot_be_written_is_refused_in_words(file: Path, row: str) -> None:
+    body, scope, title, words = NO_HEADER[row]
+    file.write_text(HEAD + body, encoding="utf-8")
+    reply = _ask(file, "updateScope", scope=scope, title=title)
+    assert (reply.status, _in_body(reply.message)) == ("error", words)
+    assert _body(file) == body
+
+
+# ── createNode in a part, and the connection drawn to it next ─────────
+
+
+@pytest.mark.parametrize(
+    ("scope", "before", "after", "edges"),
+    [
+        (
+            "block:1.then",
+            "    a = A()\n    if fast:\n        pass\n    else:\n        b = B()\n",
+            "    a = A()\n    if fast:\n        new = Sized(size=3)\n"
+            '        connect(a.Out, new.In)\n        connect(new.Out, "Result")\n'
+            "    else:\n        b = B()\n",
+            ["a.Out->new.In", "new.Out->Result"],
+        ),
+        (
+            "block:1.else",
+            "    a = A()\n    if not fast:\n        b = B()\n    else:\n        b = B()\n",
+            "    a = A()\n    if not fast:\n        b = B()\n    else:\n        b = B()\n"
+            "        new = Sized(size=3)\n        connect(a.Out, new.In)\n"
+            '        connect(new.Out, "Result")\n',
+            ["a.Out->new.In", "new.Out->Result"],
+        ),
+        (
+            # A loop's one turn: the line goes below the loop, where the last
+            # node of a loop is connected.
+            "block:1",
+            "    a = A()\n    for _ in range(1):\n        pass\n",
+            "    a = A()\n    for _ in range(1):\n        new = Sized(size=3)\n"
+            '    connect(a.Out, new.In)\n    connect(new.Out, "Result")\n',
+            ["a.Out->new.In", "new.Out->Result"],
+        ),
+    ],
+)
+def test_a_node_made_in_a_part_is_connected_where_it_is(
+    file: Path, scope: str, before: str, after: str, edges: list[str]
+) -> None:
+    file.write_text(HEAD + before, encoding="utf-8")
+    made = _ask(file, "createNode", type="Sized", name="new", params={"size": 3}, scope=scope)
+    assert (made.status, _said(made)) == ("ok", []), made.message
+    assert _frames(file)[scope][-1] == "new"
+    result = {"type": "workflow", "name": "Result"}
+    for source, target in ((_port("a", "Out"), _port("new", "In")), (_port("new", "Out"), result)):
+        reply = _ask(file, "connect", from_port=source, to_port=target)
+        assert (reply.status, _said(reply)) == ("ok", []), reply.message
+    assert _body(file) == after
+    assert _edges(file) == edges
+
+
+@pytest.mark.parametrize("within, scope", [("", "block:1"), ("    if fast:\n", "block:2.then")])
+def test_two_nodes_made_in_a_loop_are_joined_in_it(file: Path, within: str, scope: str) -> None:
+    indent = "        " + "    " * bool(within)
+    header = "    for _ in range(n):\n" + ("    " + within if within else "")
+    file.write_text(HEAD + header + indent + "pass\n", encoding="utf-8")
+    for name in ("left", "right"):
+        assert _ask(file, "createNode", type="A", name=name, scope=scope).status == "ok"
+    reply = _ask(file, "connect", from_port=_port("left_1", "Out"), to_port=_port("right_1", "In"))
+    assert _said(reply) == [
+        "The line goes into the loop, so it joins these two nodes on every turn."
+    ]
+    assert _body(file) == (
+        f"{header}{indent}left = A()\n{indent}right = A()\n{indent}connect(left.Out, right.In)\n"
+    )
+    assert _edges(file) == [
+        "left.Out->right.In",
+        "left_1.Out->right_1.In",
+        "left_2.Out->right_2.In",
+    ]
+
+
+NO_PART = {
+    "the-if-itself": (
+        THREE,
+        "block:1",
+        "An 'if' holds its nodes in its parts. Choose one: 'then' or 'elif' or 'else'.",
+    ),
+    "no-such-part": (
+        THREE,
+        "block:2",
+        "This workflow has no block 'block:2' now. Draw the workflow again, then try again.",
+    ),
+    "on-one-line": (
+        "    if fast: a = A()\n",
+        "block:1.then",
+        "Line 1 has the block and what is in it on one line. Put what is in it on a line of its "
+        "own in the file, then try again.",
+    ),
+}
+
+
+@pytest.mark.parametrize("op", ["createNode", "moveNode"])
+@pytest.mark.parametrize("row", NO_PART)
+def test_a_part_that_takes_no_node_is_refused_in_words(file: Path, row: str, op: str) -> None:
+    body, scope, words = NO_PART[row]
+    body += "    c = B()\n"
+    file.write_text(HEAD + body, encoding="utf-8")
+    args = {"name": "c"} if op == "moveNode" else {"name": "new", "type": "B"}
+    reply = _ask(file, op, scope=scope, **args)
+    assert (reply.status, _in_body(reply.message)) == ("error", words)
+    assert _body(file) == body
+
+
+# ── moveNode ──────────────────────────────────────────────────────────
+
+MOVED = {
+    "into-an-arm": (
+        CHAIN + "    if fast:\n        pass\n",
+        "b",
+        "block:1.then",
+        "    a = A()\n    connect('Text', a.In)\n    if fast:\n        b = B()\n"
+        "        connect(a.Out, b.In)\n        connect(b.Out, 'Result')\n",
+        [],
+    ),
+    "above-what-uses-it-in-the-arm": (
+        "    a = A()\n    if fast:\n        b = B()\n        connect(a.Out, b.In)\n",
+        "a",
+        "block:1.then",
+        "    if fast:\n        b = B()\n        a = A()\n        connect(a.Out, b.In)\n",
+        [],
+    ),
+    "out-of-an-arm": (
+        "    b = B()\n    if fast:\n        a = A()\n        connect(a.Out, b.In)\n    else:\n"
+        "        pass\n",
+        "a",
+        None,
+        "    b = B()\n    a = A()\n    connect(a.Out, b.In)\n    if fast:\n        pass\n"
+        "    else:\n        pass\n",
+        [],
+    ),
+    "from-arm-to-arm": (
+        "    if fast:\n        pass\n    else:\n        a = A()\n        connect('Text', a.In)\n",
+        "a",
+        "block:1.then",
+        "    if fast:\n        a = A()\n        connect('Text', a.In)\n    else:\n        pass\n",
+        [],
+    ),
+    "out-of-a-loop": (
+        "    a = A()\n    for i in range(2):\n        b = B()\n    connect(a.Out, b.In)\n",
+        "b",
+        None,
+        "    a = A()\n    b = B()\n    for i in range(2):\n        pass\n"
+        "    connect(a.Out, b.In)\n",
+        ["The loop made this node on every turn. There is one of it now."],
+    ),
+    "where-it-is": (ARMS, "model", "block:1.then", ARMS, []),
+}
+
+
+@pytest.mark.parametrize("row", MOVED)
+def test_a_node_moves_with_its_connections(file: Path, row: str) -> None:
+    body, name, scope, after, said = MOVED[row]
+    file.write_text(HEAD + body, encoding="utf-8")
+    edges = _edges(file) if row not in ("from-arm-to-arm", "out-of-a-loop") else None
+    source = (
+        {"nodeSource": {"file": str(file), "line": FIRST + 4}, "nodeScope": "block:1.else"}
+        if row == "from-arm-to-arm"  # the arm that did not run: drawn by the source alone
+        else _drawn(file, name)
+    )
+    reply = _ask(file, "moveNode", name=name, **source, **({"scope": scope} if scope else {}))
+    assert (reply.status, _said(reply), _body(file)) == ("ok", said, after), reply.message
+    if edges is not None:
+        assert _edges(file) == edges
+    assert name in (_frames(file)[scope] if scope else [n["label"] for n in _graph(file)["nodes"]])
+
+
+NOT_MOVED = {
+    "a-line-that-stays": (
+        "    a = A()\n    last = a.Out\n    if fast:\n        pass\n",
+        "a",
+        "block:1.then",
+        "Not moved: 'a' may then be missing at line 2 ('last = a.Out'). Change that line in the "
+        "file, then try again.",
+    ),
+    "what-it-is-made-of": (
+        LOOP,
+        "stage",
+        None,
+        "Not moved: it uses 'i', and nothing gives it a value there.",
+    ),
+    "a-loop-that-goes-on-using-it": (
+        LOOP.replace("size=i", "size=1"),
+        "stage",
+        None,
+        "Not moved: 'stage' is used on every turn of the loop, by line 5 ('previous = "
+        "stage.Out'). Change that line in the file, then try again.",
+    ),
+    "another-node-of-the-name": (
+        ARMS,
+        "model",
+        "block:1.else",
+        "Not moved: 'model' would then be another one at line 6 ('connect('Text', model.In)'). "
+        "Change that line in the file, then try again.",
+    ),
+    "another-value-there": (
+        "    k = 1\n    a = Sized(size=k)\n    k = 2\n    if fast:\n        pass\n",
+        "a",
+        "block:1.then",
+        "Not moved: it uses 'k', and it has another value there.",
+    ),
+}
+
+
+@pytest.mark.parametrize("row", NOT_MOVED)
+def test_a_move_that_would_leave_the_file_wrong_is_refused_at_the_line(
+    file: Path, row: str
+) -> None:
+    body, name, scope, words = NOT_MOVED[row]
+    file.write_text(HEAD + body, encoding="utf-8")
+    where = {"scope": scope} if scope else {}
+    reply = _ask(file, "moveNode", name=name, **_drawn(file, name), **where)
+    assert (reply.status, _in_body(reply.message)) == ("error", words)
+    assert _body(file) == body
+
+
+# ── Which node an edit means ──────────────────────────────────────────
+
+SLOW = ARMS.replace("if fast", "if not fast")  # the `else` arm is the one drawn
+
+
+def test_a_parameter_is_changed_on_the_node_that_is_drawn(file: Path) -> None:
+    """It went to the first arm, which the person does not see."""
+    file.write_text(HEAD + SLOW, encoding="utf-8")
+    reply = _ask(
+        file,
+        "updateNodeParameter",
+        entity="model",
+        parameterName="size",
+        newValue="7",
+        **_drawn(file, "model"),
+    )
+    assert (reply.status, _said(reply)) == ("ok", [])
+    assert _body(file) == SLOW.replace("size=2", "size=7")
+
+
+def test_a_deletion_takes_the_node_that_is_drawn_alone(file: Path) -> None:
+    """Both arms' nodes went, with all their connections."""
+    file.write_text(HEAD + SLOW, encoding="utf-8")
+    reply = _ask(file, "deleteNode", name="model", **_drawn(file, "model"))
+    assert _body(file) == (
+        "    if not fast:\n        model = Sized(size=1)\n        connect('Text', model.In)\n"
+        "    else:\n        pass\n    connect(model.Out, 'Result')\n"
+    )
+    assert (reply.status, _said(reply)) == (
+        "ok",
+        ["Line 6 still uses 'model', and some runs do not make it now. In those, that line fails."],
+    )
+
+
+def test_a_part_and_a_name_say_the_node_where_no_line_is_given(file: Path) -> None:
+    file.write_text(HEAD + ARMS, encoding="utf-8")
+    said = {"nodeId": "node:scope:root:model", "nodeScope": "block:1.else"}
+    reply = _ask(
+        file, "updateNodeParameter", entity="model", parameterName="size", newValue="7", **said
+    )
+    assert (reply.status, _body(file)) == ("ok", ARMS.replace("size=2", "size=7"))
+
+
+def test_a_name_is_changed_wherever_the_body_has_it(file: Path) -> None:
+    """One name of the body: a line below the block reads either node by it."""
+    file.write_text(HEAD + ARMS, encoding="utf-8")
+    reply = _ask(file, "renameNode", old="model", new="best", **_drawn(file, "model"))
+    assert (reply.status, _body(file)) == ("ok", ARMS.replace("model", "best"))
+    assert _said(reply) == ["Line 5 makes another node named 'model': it has the new name too."]
+
+
+#: A line that uses the node and is no connection, in a loop and outside one.
+LEFT = {
+    "in-a-loop": (
+        LOOP,
+        "stage",
+        "Not deleted: line 5 still uses 'stage' ('previous = stage.Out'). Change that line in the "
+        "file, then try again.",
+    ),
+    "in-no-block": (
+        "    a = A()\n    b = B()\n    last = a.Out\n    connect(last, b.In)\n",
+        "a",
+        "Not deleted: line 3 still uses 'a' ('last = a.Out'). Change that line in the file, then "
+        "try again.",
+    ),
+    "in-a-list": (
+        "    a = A()\n    b = B()\n    for node in [a, b]:\n        pass\n",
+        "b",
+        "Not deleted: line 3 still uses 'b' ('for node in [a, b]:'). Change that line in the file, "
+        "then try again.",
+    ),
+    "in-a-function-of-the-body": (
+        "    a = A()\n    b = B()\n\n    def wire():\n        connect(a.Out, b.In)\n\n    wire()\n",
+        "a",
+        "Not deleted: line 7 calls wire(), which uses 'a'. Change that function in the file, then "
+        "try again.",
+    ),
+}
+
+
+@pytest.mark.parametrize("picked", [True, False])
+@pytest.mark.parametrize("row", LEFT)
+def test_a_deletion_that_would_break_a_line_is_refused_at_it(
+    file: Path, row: str, picked: bool
+) -> None:
+    """It answered `ok`, and the file no longer ran."""
+    body, name, words = LEFT[row]
+    file.write_text(HEAD + body, encoding="utf-8")
+    reply = _ask(file, "deleteNode", name=name, **(_drawn(file, name) if picked else {}))
+    assert (reply.status, _in_body(reply.message)) == ("error", words)
+    assert _body(file) == body
+
+
+#: An edit of one node a loop made, which is one of its line.
+COPIES: dict[str, tuple[str, dict[str, Any], str, str]] = {
+    "updateNodeParameter": (
+        LOOP,
+        {"entity": "stage_1", "parameterName": "size", "newValue": "i + 1"},
+        LOOP.replace("size=i", "size=i + 1"),
+        "Line 3 makes every copy of this node, so all of them changed.",
+    ),
+    "renameNode": (
+        LOOP,
+        {"old": "stage_1", "new": "step"},
+        LOOP.replace("stage", "step"),
+        "Line 3 makes every copy of this node, so all of them are renamed.",
+    ),
+    "deleteNode": (
+        "    for i in range(n):\n        stage = Sized(size=i)\n"
+        "        connect('Text', stage.In)\n",
+        {"name": "stage_1"},
+        "    for i in range(n):\n        pass\n",
+        "Line 2 made every copy of this node, so all of them are gone.",
+    ),
+    "moveNode": (
+        "    for i in range(n):\n        stage = Sized(size=i)\n        if fast:\n"
+        "            pass\n",
+        {"name": "stage_1", "scope": "block:2.then"},
+        "    for i in range(n):\n        if fast:\n            stage = Sized(size=i)\n",
+        "Line 3 makes every copy of this node, so all of them moved.",
+    ),
+}
+
+
+@pytest.mark.parametrize("op", COPIES)
+def test_an_edit_of_one_copy_of_a_loop_says_it_is_one_of_all(file: Path, op: str) -> None:
+    body, args, after, words = COPIES[op]
+    file.write_text(HEAD + body, encoding="utf-8")
+    drawn = _drawn(file, "stage_1")
+    assert _ask(file, op, **args).status == "error"  # by its name alone it is not known
+    reply = _ask(file, op, **args, **drawn)
+    assert (reply.status, _said(reply), _body(file)) == ("ok", [words], after), reply.message
+    assert len(words.partition(",")[0]) <= 65
+    _graph(file)
+
+
+def test_one_of_two_equal_connections_is_deleted_and_the_other_said(file: Path) -> None:
+    """Each arm may have the same one, and a name does not say which is drawn."""
+    arms = (
+        "    if fast:\n        a = A()\n        connect('Text', a.In)\n"
+        "    else:\n        a = B()\n        connect('Text', a.In)\n"
+    )
+    file.write_text(HEAD + arms, encoding="utf-8")
+    ends = {"from_port": {"type": "workflow", "name": "Text"}, "to_port": _port("a", "In")}
+    first = _ask(file, "deleteEdge", **ends)
+    words = "The connection of line 3 is gone. Line 6 makes the same one, and it stays."
+    assert (first.status, _said(first)) == ("ok", [words])
+    assert _body(file) == arms.replace("        connect('Text', a.In)\n", "", 1)
+    second = _ask(file, "deleteEdge", **ends)
+    assert (second.status, _said(second)) == ("ok", [])
+
+
+NOT_THERE = {
+    "another-node-s-line": (
+        {"line": 2},
+        "Line 2 makes 'b' now, not 'a'. Draw the workflow again, then try again.",
+    ),
+    "a-line-of-no-node": (
+        {"line": 3},
+        "Line 3 does not make 'a' now. Draw the workflow again, then try again.",
+    ),
+}
+
+
+@pytest.mark.parametrize("op", ["deleteNode", "moveNode"])
+@pytest.mark.parametrize("row", NOT_THERE)
+def test_a_line_that_makes_another_node_now_is_refused(file: Path, row: str, op: str) -> None:
+    source, words = NOT_THERE[row]
+    file.write_text(HEAD + CHAIN, encoding="utf-8")
+    where = {"file": str(file), "line": source["line"] + FIRST}
+    reply = _ask(file, op, name="a", nodeId="node:scope:root:a", nodeSource=where)
+    assert (reply.status, _in_body(reply.message)) == ("error", words)
+    assert _body(file) == CHAIN
+
+
+SPARE = """
+
+@config(env={})
+@task
+class Spare:
+    class Ports:
+        In = Port[str](direction="in")
+        More = Port[str](direction="in")
+
+    def action(self, x: str, y: str) -> None:
+        return None
+"""
+
+#: A request of each op that writes, which the body below takes.
+REQUESTS: dict[str, dict[str, Any]] = {
+    "createNode": {"type": "B", "name": "new"},
+    "createPort": {"direction": "input", "portName": "More", "portType": "str"},
+    "createTaskType": {"kind": "task", "name": "New"},
+    "createWorkflowType": {"name": "other"},
+    "connect": {"from_port": {"type": "workflow", "name": "Spare"}, "to_port": _port("c", "In")},
+    "deleteNode": {"name": "a"},
+    "deleteEdge": {"from_port": _port("a", "Out"), "to_port": _port("b", "In")},
+    "deletePort": {"direction": "input", "portName": "Spare"},
+    "updateNodeParameter": {"entity": "c", "parameterName": "size", "newValue": "4"},
+    "updateDefinitionAnnotation": {
+        "entityType": "A",
+        "annotationName": "task",
+        "annotationText": "@task",
+    },
+    "mergeDefinitionAnnotationArgs": {
+        "entityType": "A",
+        "annotationName": "task",
+        "argUpdates": {},
+    },
+    "removeDefinitionAnnotation": {"entityType": "Spare", "annotationName": "config"},
+    "updateDefinitionParameter": {
+        "entityType": "Sized",
+        "parameterName": "size",
+        "parameterText": "size: float",
+    },
+    "createEntityPort": {
+        "entityType": "A",
+        "portDirection": "input",
+        "portName": "More",
+        "portType": "str",
+    },
+    "deleteEntityPort": {"entityType": "Spare", "portDirection": "input", "portName": "In"},
+    "reorderEntityPorts": {"entityType": "A", "order": ["Out", "In"]},
+    "renameNode": {"old": "a", "new": "first"},
+    "renamePort": {"entity": "B", "portDirection": "input", "portName": "In", "newValue": "Into"},
+    "updatePortType": {
+        "entity": "B",
+        "portDirection": "input",
+        "portName": "In",
+        "newValue": "object",
+    },
+    "moveNode": {"name": "a"},
+    "createScope": {"kind": "if", "title": "fast"},
+    "updateScope": {"scope": "block:1", "title": "not fast"},
+}
+
+
+OF_A_CLASS = {op for op, args in REQUESTS.items() if {"entityType", "kind", "entity"} & {*args}}
+OF_A_CLASS = (OF_A_CLASS | {"createWorkflowType"}) - {"createScope", "updateNodeParameter"}
+
+
+@pytest.mark.parametrize("op", _MUTATION_OPS)
+def test_every_op_takes_what_an_editor_says_of_a_node(tmp_path: Path, op: str) -> None:
+    """An editor sends the three fields with every edit of a node, and an op
+    that has no use for them answers as it does without them."""
+    body = CHAIN + "    c = Sized(size=1)\n    if fast:\n        pass\n"
+    head = HEAD.replace('{"Text": str}', '{"Text": str, "Spare": str}')
+    body += SPARE
+    answers = []
+    for folder in ("with", "without"):
+        file = tmp_path / folder / "flow.py"
+        file.parent.mkdir()
+        file.write_text(head + body, encoding="utf-8")
+        line = FIRST + (6 if op == "updateNodeParameter" else 1)
+        fields = {
+            "nodeId": f"node:scope:root:{'c' if op == 'updateNodeParameter' else 'a'}",
+            "nodeScope": None,
+            "nodeSource": {"file": str(file), "line": line},
+        }
+        args = {**REQUESTS[op], **(fields if folder == "with" else {})}
+        if op not in OF_A_CLASS:
+            args["workflow"] = "flow"
+        reply = _handle_request({"file": str(file), "op": f"wfpy.{op}", "args": args})
+        answers.append((reply.status, reply.message, file.read_text(encoding="utf-8")))
+    assert answers[0][:2] == answers[1][:2] == ("ok", "ok")
+    # Without them `moveNode` writes its node anew, wherever that stands.
+    assert answers[0][2] == answers[1][2] or op == "moveNode"
+
+
+def test_an_editor_reads_that_the_blocks_can_be_edited() -> None:
+    assert (features()["blockFrames"], features()["controlFlow"]) == (True, False)

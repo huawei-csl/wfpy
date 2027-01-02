@@ -1673,15 +1673,21 @@ def test_a_name_is_what_it_was_given_at_its_line(tmp_path: Path) -> None:
     assert reader.is_connect("last", line + 1) is False
 
 
-@pytest.mark.xfail(strict=True, reason="deleteNode reads the connect() calls, not a helper's")
-def test_a_deleted_node_that_a_function_is_given_is_said(tmp_path: Path) -> None:
-    """The file is left with `wire(m, x)` and no `x`: the next run stops there."""
+def test_a_deleted_node_that_a_function_is_given_is_refused(tmp_path: Path) -> None:
+    """The file was left with `wire(m, x)` and no `x`: the next run stopped there."""
     path = _write(tmp_path, "x = Take()\nwire(m, x)\n")
+    before = path.read_text(encoding="utf-8")
 
     request = {"workflow": "flow", "name": "x"}
     answer = _handle_request({"file": str(path), "op": "wfpy.deleteNode", "args": request})
 
-    assert answer.status == "error" or (answer.diagnostic or {}).get("warnings")
+    line = before.splitlines().index("    wire(m, x)") + 1
+    assert (answer.status, answer.message) == (
+        "error",
+        f"Not deleted: line {line} still uses 'x' ('wire(m, x)'). Change that line in the file, "
+        "then try again.",
+    )
+    assert path.read_text(encoding="utf-8") == before
 
 
 def test_an_attribute_that_is_no_port_is_left_in_another_file(

@@ -1020,6 +1020,8 @@ CHECKED_BY_OP: dict[str, str | None] = {
     "updateNodeParameter": None,
     "renameNode": None,
     "moveNode": None,
+    "createScope": None,
+    "updateScope": None,
 }
 
 

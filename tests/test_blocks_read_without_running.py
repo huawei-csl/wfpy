@@ -555,6 +555,24 @@ def test_an_edit_takes_the_id_of_a_port_in_a_part(
     assert left == ([f"connect({gone})"] if gone else [])
 
 
+@pytest.mark.parametrize("ends", [("model.In", "a.In"), ("a.Out", "model.Out"), ("one.In", "'S'")])
+def test_an_edit_refuses_what_each_run_with_the_line_would(
+    tmp_path: Path, ends: tuple[str, str]
+) -> None:
+    """A drawing says no error of such a line, since no run may have it: the
+    one that an edit is about to write is wrong whichever node the name holds."""
+    body = "a = A()\nif f:\n    model = A()\n    one = A()\nelse:\n    model = A()"
+    file = tmp_path / "flow.py"
+    file.write_text(_flow(body), encoding="utf-8")
+
+    args = {"workflow": "flow", "from_expr": ends[0], "to_expr": ends[1]}
+    answer = _handle_request({"file": str(file), "op": "wfpy.connect", "args": args})
+
+    assert answer.status == "error" and answer.diagnostic is not None
+    assert answer.diagnostic["code"] in ("invalid_source_direction", "invalid_target_direction")
+    assert file.read_text(encoding="utf-8") == _flow(body)
+
+
 # ── The side that a run did not build ─────────────────────────────────
 
 SKETCH = HEAD.replace('"X": str, "Y": str', '"Text": str').replace(

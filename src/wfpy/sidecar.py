@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import dataclasses
 import hashlib
+import inspect
 import json
 import os
 import sys
@@ -155,6 +156,8 @@ _MUTATION_OPS = {
     "renamePort": "rename_port",
     "updatePortType": "update_port_type",
     "moveNode": "move_node",
+    "createScope": "create_scope",
+    "updateScope": "update_scope",
 }
 
 #: The ops that wrote an `if_()` or a `loop()`, or took one away. They stay in
@@ -201,8 +204,13 @@ SUPPORTED_OPS = sorted(
     | _CONSTRUCT_OPS
 )
 
+#: What a request says of the node it names, beside its name: its id in the
+#: drawing, the part of an `if` or a `for` it is in, and the line that made it.
+_NODE_FIELDS = frozenset({"nodeId", "nodeScope", "nodeSource"})
+
 # Declared feature flags (see contract v2). wfpy is the source-truth reference for edits. It
-# has no control-flow ops: a branch is Python's own `if`, a loop its own `for`. Stable graph
+# has no control-flow nodes: a branch is Python's own `if`, a loop its own `for`, which
+# `blockFrames` says an editor may write and change. Stable graph
 # ids + a checkConnection preflight are available; per element source locations remain a
 # follow-up.
 FEATURES: dict[str, Any] = {
@@ -239,6 +247,11 @@ FEATURES: dict[str, Any] = {
     # `wfpy plan --format graph --unbuilt` gives the nodes and the connections
     # of each part of an `if` or a `for` that the run did not build.
     "unbuiltSide": True,
+    # The `if` and `for` of a workflow's body: `createScope` and `updateScope`
+    # write one and change its header, `createNode` and `moveNode` take the
+    # part a node goes to (`scope`), and the edits of a node take which node is
+    # meant (`nodeId`, `nodeScope`, `nodeSource`).
+    "blockFrames": True,
 }
 
 
@@ -734,8 +747,14 @@ def _handle_request(payload: dict[str, Any]) -> SidecarResponse:
         update_exports = bool(args.pop("updatePackageExports", False))
         created_name = str(args.get("name") or "") if update_exports else ""
 
+        # An editor says of each node it names which one it is, whatever the op
+        # needs: an edit of a class has no use for it.
+        edit = getattr(engine, method_name)
+        for key in _NODE_FIELDS.difference(inspect.signature(edit).parameters):
+            args.pop(key, None)
+
         with non_utf8_writes(non_utf8):
-            getattr(engine, method_name)(**args)
+            edit(**args)
             engine.save()
 
         # The other files the op wrote (the connections of a renamed port in
@@ -759,12 +778,17 @@ def _handle_request(payload: dict[str, Any]) -> SidecarResponse:
             # check, one the decorator refuses as the edit leaves it, which
             # only an edit of the decorator's own arguments is refused for
             # (`RewriteEngine._check_agent_edits`), and what the export of a
-            # created class says.
-            diagnostic=(
-                {"warnings": [*engine.warnings, *export_warnings]}
-                if engine.warnings or export_warnings
-                else None
-            ),
+            # created class says; and what the op answers (the id of the block
+            # `createScope` wrote).
+            diagnostic={
+                **engine.answer,
+                **(
+                    {"warnings": [*engine.warnings, *export_warnings]}
+                    if engine.warnings or export_warnings
+                    else {}
+                ),
+            }
+            or None,
             changedFiles=changed,
         )
     except cst.ParserSyntaxError as exc:
