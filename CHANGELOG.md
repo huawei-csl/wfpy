@@ -1214,6 +1214,11 @@ and Claude Code a turn as well.
   run's words as a warning. A connection written with a name
   (`connect(previous, stage.In)`) is not deleted, with its line. The feature
   `blockFrames` says to an editor that it can ask for all this.
+- **An editor can add an `elif` or an `else` to an `if`, and delete one.** Each frame of
+  the drawing says what can be done to it (`edits`), and the sidecar's `editScope`
+  does it. A part is deleted with all that is in it, and the connections to its nodes
+  with them. Where a line below then finds no node in some runs, the reply says the
+  line.
 - **An edit can say which node it means.** Two arms of an `if` may each make a node of
   one name, and a `for` makes several by one line. `deleteNode`, `renameNode`,
   `updateNodeParameter` and `moveNode` take the node's `nodeId`, `nodeScope` and

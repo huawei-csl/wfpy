@@ -158,6 +158,7 @@ _MUTATION_OPS = {
     "moveNode": "move_node",
     "createScope": "create_scope",
     "updateScope": "update_scope",
+    "editScope": "edit_scope",
 }
 
 #: The ops that wrote an `if_()` or a `loop()`, or took one away. They stay in
@@ -248,9 +249,10 @@ FEATURES: dict[str, Any] = {
     # of each part of an `if` or a `for` that the run did not build.
     "unbuiltSide": True,
     # The `if` and `for` of a workflow's body: `createScope` and `updateScope`
-    # write one and change its header, `createNode` and `moveNode` take the
-    # part a node goes to (`scope`), and the edits of a node take which node is
-    # meant (`nodeId`, `nodeScope`, `nodeSource`).
+    # write one and change its header, `editScope` does one of the `edits` a
+    # frame says, `createNode` and `moveNode` take the part a node goes to
+    # (`scope`), and the edits of a node take which node is meant (`nodeId`,
+    # `nodeScope`, `nodeSource`).
     "blockFrames": True,
 }
 
@@ -779,7 +781,7 @@ def _handle_request(payload: dict[str, Any]) -> SidecarResponse:
             # only an edit of the decorator's own arguments is refused for
             # (`RewriteEngine._check_agent_edits`), and what the export of a
             # created class says; and what the op answers (the id of the block
-            # `createScope` wrote).
+            # `createScope` wrote, of the part `editScope` did).
             diagnostic={
                 **engine.answer,
                 **(

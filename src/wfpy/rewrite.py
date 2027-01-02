@@ -63,11 +63,14 @@ from wfpy._block_edits import (
     _suites,
     arm_of,
     beside,
+    changed_in,
     comments_of,
     comments_of_pass,
     first_unlike,
     given_by_line,
+    given_through,
     jumps,
+    leaves,
     meeting,
     named_by,
     reads_still,
@@ -1674,6 +1677,38 @@ def _nodes_of(node: cst.CSTNode) -> Iterator[cst.CSTNode]:
     yield node
     for child in node.children:
         yield from _nodes_of(child)
+
+
+def _node_of_end(end: cst.BaseExpression) -> str:
+    """The name whose port an end of a connection is, as the file writes it."""
+    if isinstance(end, cst.Call) and _expr_to_code(end.func) == "getattr":
+        # `getattr(a, NAME)`: a port of `a`, whichever it is.
+        end = end.args[0].value if end.args else end
+    return _expr_to_code(end).partition(".")[0]
+
+
+def _given_in_arm(arm: cst.If | cst.Else) -> list[str]:
+    """The names that an `elif`, its condition too, or an `else` gives a value."""
+    given = bound_in(arm.test) if isinstance(arm, cst.If) else set()
+    return sorted(given | bound_in(arm.body))
+
+
+#: What makes a value that the lines below it fill.
+_CONTAINERS = (cst.List, cst.Dict, cst.Set, cst.ListComp, cst.DictComp, cst.SetComp)
+
+
+def _no_such_edit(block: "Block", part: "Part | None", scope: str, edit: str) -> RewriteError:
+    """The refusal of an edit that the frame `scope` does not offer: most often
+    one of a drawing that is older than the file."""
+    message = "That cannot be done to this block now. Draw the workflow again, then try again."
+    if part is None and block.kind == "if" and edit == "add-else":
+        message = "This 'if' has an 'else' already. Draw the workflow again, then try again."
+    elif part is not None and part.kind == "then" and edit == "delete-part":
+        message = "'then' cannot be deleted: an 'if' needs it. Take the 'if' out in the file."
+    return RewriteError(
+        message=message,
+        diagnostic={"code": "scope_edit_not_offered", "scope": scope, "edit": edit},
+    )
 
 
 def _names_given(stmt: cst.If | cst.For) -> list[str]:
@@ -11116,13 +11151,9 @@ class RewriteEngine:
         lost = [use for use in uses if use.givers - {None} and use.givers - {None} <= taken]
         own = {id(use.stmt) for use in lost if use.by is None}
 
-        def is_of_the_node(expr: cst.BaseExpression) -> bool:
-            if isinstance(expr, cst.Call) and _expr_to_code(expr.func) == "getattr":
-                # `getattr(a, NAME)`: a port of `a`, whichever it is.
-                expr = expr.args[0].value if expr.args else expr
-            return _expr_to_code(expr).partition(".")[0] in names
-
-        without = self._line_without_connections(fn, lambda ends: any(map(is_of_the_node, ends)))
+        without = self._line_without_connections(
+            fn, lambda ends: any(_node_of_end(end) in names for end in ends)
+        )
         changes: dict[int, Any] = {}
         for line in lines:
             places = [place for place, small in enumerate(line.body) if id(small) in taken]
@@ -16252,18 +16283,8 @@ class RewriteEngine:
         self._warn_in_doubt(workflow, stmt, reads, "Added")
         line = self._line_of(stmt)
         blocks = self._python_blocks(self._get_workflow_body(workflow)[0]).blocks
-        made = next(one.id for one in blocks if one.line == line)
-        self.answer["scope"] = made
-        # The ids count the blocks: those below the new one count one more.
-        renamed: dict[str, str] = {}
-        for one in before:
-            word, number = one.id.split(":")
-            if int(number) >= int(made.partition(":")[2]):
-                now = f"{word}:{int(number) + 1}"
-                ids = (one.id, *(part.id for part in one.parts))
-                renamed |= {own: now + own[len(one.id) :] for own in ids}
-        if renamed:
-            self.answer["renamedScopes"] = renamed
+        self.answer["scope"] = next(one.id for one in blocks if one.line == line)
+        self._say_new_ids(fn, edit, before, blocks)
 
     def update_scope(self, *, workflow: str | None = None, scope: str, title: str) -> None:
         """Change what stands after the keyword of the block `scope` names, or
@@ -16305,23 +16326,229 @@ class RewriteEngine:
             return
         edit = Body(fn)
         edit.change({id(old): changed})
-        for name in self._local_reads(fn, reads):
-            reading = self._reading(edit.fn, [name])
-            if not reading.possible(reading.before(edit.now(old))):
-                line = self._line_of(old)
-                raise RewriteError(
-                    message=(
-                        f"Nothing gives '{name}' a value above line {line}, where it is used now. "
-                        "Move it up, or use another name."
-                    ),
-                    diagnostic={"code": "name_not_bound", "name": name, "line": line},
-                )
+        self._refuse_not_bound(fn, edit.fn, edit.now(old), reads, self._line_of(old))
         names = sorted({*_names_given(old), *_names_given(changed)})
         self._refuse_names_given(workflow, fn, edit, names, "Not changed", old)
         twice = self._joined_twice(fn)
         self._replace_node(fn, edit.fn)
         self._warn_in_doubt(workflow, edit.now(stmt), reads, "Changed")
         self._warn_of_two_producers(workflow, twice)
+
+    def _say_new_ids(
+        self,
+        fn: cst.FunctionDef,
+        edit: Body,
+        before: Sequence["Block"],
+        drawn: Sequence["Block"],
+    ) -> None:
+        """Put in the answer the new id of each of the blocks `before` of
+        workflow `fn`, and of each part of one, that `edit` gave another
+        (`renamedScopes`) and that is one of those `drawn` after it: an id counts
+        the blocks in the order of the file, and the `elif`s of an `if`."""
+
+        def blocks_in(body: cst.BaseSuite) -> list[cst.BaseStatement]:
+            found = statements_in(cst.ensure_type(body, cst.IndentedBlock))
+            return [at.stmt for at in found if isinstance(at.stmt, (cst.If, cst.For))]
+
+        def arms(stmt: cst.CSTNode) -> list[int]:
+            return [id(holder) for holder, _suite in _suites(stmt)]
+
+        numbers = {id(stmt): i for i, stmt in enumerate(blocks_in(edit.fn.body), 1)}
+        there = blocks_in(fn.body)
+        renamed: dict[str, str] = {}
+        for block in before:
+            old = there[int(block.id.partition(":")[2]) - 1]
+            now = edit.now(old)
+            if id(now) not in numbers:
+                continue
+            of_block = f"block:{numbers[id(now)]}"
+            renamed[block.id] = of_block
+            places = {
+                id(edit.now(holder)): part
+                for (holder, _suite), part in zip(_suites(old), block.parts)
+            }
+            for place, arm in enumerate(arms(now)):
+                part = places.get(arm)
+                if part is not None and part.id != block.id:
+                    number = str(place) if part.kind == "elif" else ""
+                    renamed[part.id] = f"{of_block}.{part.kind}{number}"
+        there_now = {block.id for block in drawn}
+        there_now |= {part.id for block in drawn for part in block.parts}
+        renamed = {old: now for old, now in renamed.items() if old != now and now in there_now}
+        if renamed:
+            self.answer["renamedScopes"] = renamed
+
+    def edit_scope(
+        self, *, workflow: str | None = None, scope: str, edit: str, title: str | None = None
+    ) -> None:
+        """Do to the block or the part `scope` what its frame offers
+        (`_block_frames.edits_of`): write an `elif <title>:` or an `else:` with
+        nothing in it yet, or take a part out with all that is in it. The answer
+        has the id of the new part (`scope`), and the new id of each block and
+        part that has another now (`renamedScopes`)."""
+        from wfpy._block_frames import ADD_ELIF, DELETE_PART, edits_of
+
+        fn, _body = self._get_workflow_body(workflow)
+        block, part, stmt = self._block_named(fn, scope)
+        if edit not in edits_of(block, part):
+            raise _no_such_edit(block, part, scope, str(edit))
+        before, twice = self._python_blocks(fn).blocks, self._joined_twice(fn)
+        elifs = sum(one.kind == "elif" for one in block.parts)
+        holder = arm_of(stmt, elifs if part is None else block.parts.index(part) - 1)
+        # The arm that some of its runs leave, and where they go.
+        left = holder.orelse
+        past: cst.CSTNode | None = None
+        reads: list[cst.BaseExpression] = []
+        if edit == DELETE_PART:
+            assert left is not None
+            after = self._without_arm(fn, holder, left)
+            into = [arm for arm, _suite in _suites(after.now(holder))][1:]
+            if not any(isinstance(arm, cst.Else) for arm in into):
+                past = into[-1] if into else after.now(holder)
+        else:
+            suites = [suite for _arm, suite in _suites(stmt)]
+            indent = next((s.indent for s in suites if isinstance(s, cst.IndentedBlock)), None)
+            body = cst.IndentedBlock([cst.SimpleStatementLine([cst.Pass()])], indent=indent)
+            new: cst.If | cst.Else = cst.Else(body=body)
+            name = "else"
+            if edit == ADD_ELIF:
+                text = title if title is not None else ""
+                given = self._header_given(fn, "if", text, self._indent_of(stmt), stmt)
+                reads, name = [cst.ensure_type(given, cst.If).test], f"elif{elifs + 1}"
+                new = cst.If(test=reads[0], body=body, orelse=left)
+            after, into = Body(fn), [new]
+            after.change({id(holder): holder.with_changes(orelse=new)})
+            self._refuse_not_bound(fn, after.fn, new, reads, self._line_of(stmt))
+            if isinstance(new, cst.If):
+                self._refuse_names_given(workflow, fn, after, _names_given(new), "Not added")
+            self.answer["scope"] = f"{block.id}.{name}"
+        missing = [] if left is None else self._missing_since(fn, after, left, into, past)
+        self._replace_node(fn, after.fn)
+        blocks = self._python_blocks(self._get_workflow_body(workflow)[0]).blocks
+        self._say_new_ids(fn, after, before, blocks)
+        self._warn_in_doubt(workflow, after.now(stmt), reads, "Added")
+        for use in missing:
+            self._warn_of_missing(use.stmt, use.name)
+        if left is not None:
+            self._warn_of_changed_in(fn, after, stmt, left, edit == DELETE_PART)
+        self._warn_of_two_producers(workflow, twice)
+
+    def _without_arm(
+        self, fn: cst.FunctionDef, holder: cst.If | cst.For, gone: cst.If | cst.Else
+    ) -> Body:
+        """Workflow `fn` without the arm `gone`, which `holder` has below its own
+        (`orelse`). What reads a name that this arm alone gives goes as in
+        `delete_node`: a connection is taken out, and any other line refuses the
+        edit."""
+        roots = [gone.test, gone.body] if isinstance(gone, cst.If) else [gone.body]
+        inside = {id(gone), *(id(node) for root in roots for node in _nodes_of(root))}
+        names = _given_in_arm(gone)
+        uses = [use for use in self._reach(fn, names) if id(use.stmt) not in inside]
+        lost = [use for use in uses if use.givers - {None} and use.givers - {None} <= inside]
+        on_line: set[str] = set()
+        without = self._line_without_connections(
+            fn, lambda ends: any(_node_of_end(end) in on_line for end in ends)
+        )
+        changes: dict[int, Any] = {}
+        for at in statements_in(cst.ensure_type(fn.body, cst.IndentedBlock)):
+            on_line.clear()
+            on_line.update(use.name for use in lost if use.stmt is at.stmt and use.by is None)
+            if on_line and isinstance(at.stmt, cst.SimpleStatementLine):
+                changes[id(at.stmt)] = without(at.stmt, at.stmt)
+        for use in lost:
+            line = changes.get(id(use.stmt), use.stmt)
+            if use.by is not None or (
+                isinstance(line, cst.CSTNode) and reads_still(line, use.name)
+            ):
+                raise self._left_behind(use)
+        edit = Body(fn)
+        edit.change(changes)
+        held = edit.now(holder)
+        below = held.orelse.orelse if isinstance(held.orelse, cst.If) else None
+        edit.change({id(held): held.with_changes(orelse=below)})
+        still = locals_of(edit.fn)
+        self._refuse_read_by_a_function(edit.fn, [name for name in names if name not in still])
+        return edit
+
+    def _missing_since(
+        self,
+        fn: cst.FunctionDef,
+        edit: Body,
+        left: cst.If | cst.Else,
+        into: Sequence[cst.CSTNode],
+        past: cst.CSTNode | None,
+    ) -> list[Use]:
+        """The lines of the body of `edit` at which a run may find nothing by a
+        name now, and did not before: one that went through the arm `left` in
+        workflow `fn`, and goes through one of `into` instead, or past the arm
+        `past`, the last one. A run that `left` ended did not come to a line below
+        it at all."""
+        ended = leaves(left.body)
+        names = sorted(locals_of(fn)) if ended else _given_in_arm(left)
+        asked = [use for use in self._reach(edit.fn, names) if None in use.givers]
+        if not asked:
+            return []
+        before = {
+            (id(edit.now(use.stmt)), use.name, use.by): use for use in self._reach(fn, names)
+        }
+        after, arms = edit.copy(), list(into)
+        if past is not None:
+            nothing = cst.Else(cst.IndentedBlock([cst.SimpleStatementLine([cst.Pass()])]))
+            after.change({id(past): cast(Any, past).with_changes(orelse=nothing)})
+            arms.append(nothing)
+        now, was = {}, {}
+        for name in {use.name for use in asked}:
+            now[name] = given_through(after, name, arms, self._reach_in)
+            was[name] = given_through(Body(fn), name, [left], self._reach_in)
+        missing = []
+        for use in asked:
+            had = before.get((id(use.stmt), use.name, use.by))
+            if had is None or False not in now[use.name](use.stmt):
+                continue
+            if ended or True in was[use.name](had.stmt):
+                missing.append(use)
+        return missing
+
+    def _warn_of_changed_in(
+        self,
+        fn: cst.FunctionDef,
+        edit: Body,
+        stmt: cst.If | cst.For,
+        left: cst.If | cst.Else,
+        gone: bool,
+    ) -> None:
+        """Say of each value that the arm `left` of `stmt`, in workflow `fn`,
+        changes and does not make (`made.append(a)`) the first line that reads
+        it after the block: in `edit` some runs do not come to that arm. In a
+        loop, the lines above the block are after it too."""
+        local = locals_of(fn)
+        lists = {
+            name
+            for name in local
+            if any(isinstance(one.small.value, _CONTAINERS) for one in self._makings(fn, name))
+        }
+        names = changed_in(left.body, lists).intersection(local)
+        if not names:
+            return
+        every = list(statements_in(cst.ensure_type(fn.body, cst.IndentedBlock)))
+        inside = [i for i, at in enumerate(every) if any(one is stmt for _b, one in at.path)]
+        again = every[inside[0]].loops[:1]
+        after = {
+            id(at.stmt): i
+            for i, at in enumerate(every)
+            if i > inside[-1] or (again and at.loops[:1] == again and i not in inside)
+        }
+        uses = [use for use in self._reach(fn, names) if id(use.stmt) in after]
+        for name in sorted(names):
+            places = [after[id(use.stmt)] for use in uses if use.name == name]
+            if not places:
+                continue
+            first = min(places, key=lambda place: (place < inside[0], place))
+            line = self._line_of(edit.now(every[first].stmt))
+            why = "and the deleted part changed it"
+            if not gone:
+                why = "which the 'else' changes and the new 'elif' does not"
+            self._warn(f"Line {line} uses '{name}', {why}. Check that line.", name, line)
 
     def _header_given(
         self,
@@ -16369,6 +16596,28 @@ class RewriteEngine:
         self._refuse_port_asked(fn, asked, what)
         self._refuse_unbound(asked, fn, what, self._line_of(at) if at is not None else None)
         return stmt
+
+    def _refuse_not_bound(
+        self,
+        fn: cst.FunctionDef,
+        edited: cst.FunctionDef,
+        at: cst.CSTNode,
+        reads: Sequence[cst.BaseExpression],
+        line: int | None,
+    ) -> None:
+        """Refuse the text `reads` of a block's first line that has a name of
+        workflow `fn` which no way to the statement `at` of `edited`, the
+        workflow under the edit, gives a value. `line` is its line in the file."""
+        for name in self._local_reads(fn, reads):
+            reading = self._reading(edited, [name])
+            if not reading.possible(reading.before(at)):
+                raise RewriteError(
+                    message=(
+                        f"Nothing gives '{name}' a value above line {line}, where it is used now. "
+                        "Move it up, or use another name."
+                    ),
+                    diagnostic={"code": "name_not_bound", "name": name, "line": line},
+                )
 
     def _refuse_port_asked(self, fn: cst.FunctionDef, asked: cst.BaseExpression, what: str) -> None:
         """Refuse a condition, or what a `for` goes over, that is a port or a

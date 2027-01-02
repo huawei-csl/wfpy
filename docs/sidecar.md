@@ -1111,6 +1111,10 @@ id. The feature `blockFrames` says that the sidecar takes them.
  "args": {"workflow": "flow", "kind": "for", "title": "i in range(n)", "scope": "block:1.then"}}
 {"op": "wfpy.updateScope",
  "args": {"workflow": "flow", "scope": "block:1", "title": "n > 5"}}
+{"op": "wfpy.editScope",
+ "args": {"workflow": "flow", "scope": "block:1", "edit": "add-elif", "title": "n > 1"}}
+{"op": "wfpy.editScope",
+ "args": {"workflow": "flow", "scope": "block:1.elif1", "edit": "delete-part"}}
 {"op": "wfpy.createNode",
  "args": {"workflow": "flow", "type": "Shorten", "name": "s", "scope": "block:1.then"}}
 {"op": "wfpy.moveNode",
@@ -1127,6 +1131,27 @@ id. The feature `blockFrames` says that the sidecar takes them.
   numbers of the blocks below it, and the reply says them (see below).
 - `updateScope` changes what stands after the keyword of an `if`, a `for` or an
   `elif` (`block:1.elif1`), and nothing else of the file.
+- `editScope` does one of the `edits` of a frame, by its `id`. `title` is the
+  person's text, for an edit that has an `ask`.
+  - `add-else` writes an `else:` with a `pass` in it.
+  - `add-elif` writes an `elif <title>:` with a `pass` in it, below the last `elif`
+    and above the `else`. The title is held to the rules of `createScope`'s.
+  - `delete-part` takes an `elif` or an `else` out, with all that is in it and the
+    comments right above it. A line outside it that uses a node made only there goes
+    as in `deleteNode`: a connection is taken out, and any other line refuses the
+    edit (`node_in_use`).
+
+  A new `elif` takes runs from the `else`, and the runs of a part that is gone go to
+  the next one, or past the `if`. Where a line below then finds no node in some
+  runs, and found one before, the reply has a warning for each such line (code
+  `node_not_sure`):
+
+  ```text
+  Line 31 still uses 'model', and some runs do not make it now. In those, that line fails.
+  ```
+
+  Where the part changed a value and did not make it (`made.append(a)`), the warning
+  says the first line after the block that reads it.
 - `createNode` and `moveNode` put the node in the part `scope` names, in place of
   a lone `pass`, whose comments stay above it. An `if` itself holds no node: name one of its parts. A
   connection to the node is then written in that part too.
@@ -1152,14 +1177,14 @@ id. The feature `blockFrames` says that the sidecar takes them.
   Its lines are those of the file with the new line in it, for `checkConnection`
   too, and its `line` is the later one's. `createNode` with a `scope` and
   `moveNode`, which move one node at a time, are written with such a warning also
-  where every run has both. So are `updateScope` and `deleteNode`, and all four say
-  it where the run with the default arguments has both alone: a line of a loop may
-  join the same port on two turns.
+  where every run has both. So are `updateScope`, `editScope` and `deleteNode`, and
+  all five say it where the run with the default arguments has both alone: a line of
+  a loop may join the same port on two turns.
 
-| In `diagnostic` of `createScope` | What it is |
+| In `diagnostic` of `createScope` and `editScope` | What it is |
 | --- | --- |
-| `scope` | the id of the new block |
-| `renamedScopes` | the new id of each block and each part whose id the edit changed, by its old one (`{"block:2": "block:3", "block:2.then": "block:3.then"}`); left out where none changed. No other edit changes an id |
+| `scope` | the id of the block or the part that the edit made, and of nothing else, so that an editor can give it a place. `delete-part` makes none, and its reply has no `scope` |
+| `renamedScopes` | the new id of each block and each part whose id the edit changed, by its old one (`{"block:2": "block:3", "block:2.then": "block:3.then"}`); left out where none changed. An `elif` that has the number of a deleted one is here (`{"block:1.elif2": "block:1.elif1"}`), and what was deleted is not. No other edit changes an id |
 
 `title` is the frame's `editTitle`. Refused, with nothing written:
 
@@ -1170,6 +1195,8 @@ id. The feature `blockFrames` says that the sidecar takes them.
 | `port_not_a_value` | it uses a port, or an input of the workflow |
 | `name_exists`, `name_in_use` | it gives a value to a node's name, or no longer gives a name that a line uses |
 | `scope_has_no_title` | `then` and `else` have no text of their own |
+| `scope_edit_not_offered` | `editScope` is asked for what is not among the frame's `edits`: a second `else`, or to delete `then` |
+| `node_in_use` | `delete-part`, and a line outside the part uses what is made only in it |
 | `scope_not_found` | the workflow has no such block now |
 | `scope_holds_no_nodes` | a node is put in an `if` itself |
 | `scope_on_one_line` | the block is written on one line (`if fast: a = A()`), and a node goes into it, is moved out of it or is deleted. A node made there is renamed, and its parameter changed, as any other |
