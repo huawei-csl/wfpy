@@ -327,12 +327,23 @@ shows with no edges. The workflow's own boundary ports are listed too, as `wf-in
 `wf-output`; leave them out of the count. Counting `"kind"` occurrences in the raw text
 does **not** give a node count; parse `graph.nodes`.
 
-The nodes come after those ports in the order the body makes them. A node is named by the
-name the statement that makes it binds it to (`painter = Painter()`), never by a later second
-name (`q = painter`, a loop variable); if that name is bound again before the body returns,
-the node takes the first-written name that still holds it. A node with none, such as one kept
-in a list, keeps its class's name (`painter`, `painter_1`). The run's records, the journal and
-the leftovers use the same names.
+The nodes come after those ports in the order the body makes them, and each has one name, in
+the drawing, the run's trace, its journal and the leftovers alike:
+
+- **The name the statement that makes it binds** (`painter = Painter()`), never a later second
+  name (`q = painter`).
+- **The nodes of a `for` are numbered in the order they are made.** `stage = Stage()` in a loop
+  of three gives `stage`, `stage_1` and `stage_2`, and the queue between the first two is
+  `stage.Out-->stage_1.In`. So it is of a sub-workflow: `child/step` and `child_1/step` in the
+  journal.
+- **After the loop, `stage` in the body is the last one made.** `connect(stage.Out, "Out")`
+  below the loop joins the node that the run calls `stage_2`.
+- **Outside a loop, a name that is bound again** before the body returns is the later node's.
+  The earlier one takes the first-written name that still holds it.
+- **A node made under no name**, as in `[Stage() for _ in range(3)]`, takes a name that holds it
+  as the body returns: a `for one in stages:` over the list leaves the last one called `one`.
+  Any other keeps its class's name, numbered as the nodes of that class are made (`stage`,
+  `stage_1`).
 
 ## When a run does nothing
 

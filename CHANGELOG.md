@@ -1887,6 +1887,12 @@ and Claude Code a turn as well.
     made, which need not be the order of the values.
 
   `docs/dataflow-concepts.md` has each of these nodes in full.
+- **The sidecar's ops for `if_()` and `loop()` are refused**, with the code
+  `construct_gone` and the file as it was: `createIf`, `createLoop`, `wrapInIf`,
+  `wrapInLoop` and `unwrapControl`, and a `moveNode` with a `target_control`.
+- **A run folder made with `if_()` or `loop()` cannot be resumed**, at any step:
+  `This run was made with if_() or loop(), which wfpy no longer has. Start the
+  workflow again.`
 - **`>>` between two ports connects nothing any more.** Write
   `connect(a.Out, b.In)` for `a.Out >> b.In`, and one `connect()` for each
   arrow of a chain. A workflow that still has one is refused before the run, at

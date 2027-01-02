@@ -153,7 +153,20 @@ def _frame(
 def _title(keyword: str, text: str) -> dict[str, Any]:
     """What a title that is Python says more: the word it begins with, and the
     rest, which an editor lets a person change."""
-    return {"titleStyle": "code", "titleLead": keyword, "editTitle": text}
+    return {
+        "titleStyle": "code",
+        "titleLead": keyword,
+        "editTitle": text,
+        "editTitlePrompt": _ASKED[keyword],
+    }
+
+
+#: What an editor asks a person who changes the title, by the word it begins with.
+_ASKED = {
+    "if": "Condition",
+    "elif": "Condition",
+    "for": "Loop, for example: i in range(n)",
+}
 
 
 def _unbuilt(block: Block, lines: Collection[int]) -> dict[str, str]:

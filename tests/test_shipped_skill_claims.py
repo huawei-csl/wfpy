@@ -68,6 +68,18 @@ class Upper:
         return f"{self.tag}:{value!r}"
 
 
+@task
+class Plus:
+    """A text with a `+` after it: a stage of a chain."""
+
+    class Ports:
+        In = Port[str](direction="in")
+        Out = Port[str](direction="out")
+
+    def action(self, text: str) -> str:
+        return text + "+"
+
+
 # ── wfpy-actor-authoring ───────────────────────────────────────────────────
 
 
@@ -2106,6 +2118,85 @@ class TestTheNodesOfTheGraph:
         run(wf, {"In": "x"}, out_dir=tmp_path, run_id="names")
         trace = json.loads((tmp_path / "names" / "run.wf-queues.json").read_text())
         assert {s["actorInstanceName"] for s in trace["steps"]} == {"painter", "upper_1", "head"}
+
+    @staticmethod
+    def called(body: Any, out_dir: Path, made: int) -> tuple[list[str], list[str], list[str]]:
+        """What the `made` nodes of `body` are called, one fed by the other
+        from `In` to `Out`, where the drawing, the trace and the journal say
+        one thing; the actors of the journal; and the ids of the queues."""
+        wf = workflow(inputs={"In": str}, outputs={"Out": str})(body)
+        drawn = export_graph_json(_build_workflow_graph(wf._wfpy_workflow))["graph"]["nodes"]
+        names = [n["label"] for n in drawn if n["kind"] not in ("wf-input", "wf-output")]
+        assert len(names) == made
+        given = run(wf, {"In": "x"}, out_dir=out_dir, run_id="names", max_workers=1)
+        assert given == {"Out": ["x" + "+" * made]}
+        trace = json.loads((out_dir / "names" / "run.wf-queues.json").read_text())
+        assert [s["actorInstanceName"] for s in trace["steps"]] == names
+        lines = (out_dir / "names" / "run.wf-journal.jsonl").read_text().splitlines()[1:]
+        actors = [json.loads(line)["actor"] for line in lines]
+        assert [actor.split("/")[0] for actor in actors] == names
+        return names, actors, [q["queueId"] for q in trace["steps"][0]["queueSizes"]]
+
+    def test_the_nodes_of_a_for_are_numbered_as_they_are_made(self, tmp_path):
+        def body() -> None:
+            end: Any = "In"
+            for _ in range(3):
+                stage = Plus()
+                connect(end, stage.In)
+                end = stage.Out
+            # After the loop the name is the last one's, which the run calls `stage_2`.
+            connect(stage.Out, "Out")
+
+        names, _, queues = self.called(body, tmp_path, 3)
+        assert names == ["stage", "stage_1", "stage_2"]
+        assert "stage.Out-->stage_1.In" in queues
+        assert "stage_2.Out-->WF.Out" in queues
+
+    def test_so_are_the_sub_workflows_of_a_for(self, tmp_path):
+        @workflow(inputs={"In": str}, outputs={"Out": str})
+        def inner() -> None:
+            step = Plus()
+            connect("In", step.In)
+            connect(step.Out, "Out")
+
+        def body() -> None:
+            end: Any = "In"
+            for _ in range(2):
+                child = inner()
+                connect(end, child.In)
+                end = child.Out
+            connect(end, "Out")
+
+        names, actors, _ = self.called(body, tmp_path, 2)
+        assert (names, actors) == (["child", "child_1"], ["child/step", "child_1/step"])
+
+    def test_outside_a_loop_a_name_bound_again_is_the_later_node_s(self, tmp_path):
+        def body() -> None:
+            stage = Plus()
+            first = second = stage
+            stage = Plus()
+            connect("In", first.In)
+            connect(second.Out, stage.In)
+            connect(stage.Out, "Out")
+
+        assert self.called(body, tmp_path, 2)[0] == ["first", "stage"]
+
+    @pytest.mark.parametrize("looped", [False, True])
+    def test_a_node_made_under_no_name(self, tmp_path, looped):
+        def body() -> None:
+            head = Plus()
+            stages = [Plus() for _ in range(2)]
+            connect("In", head.In)
+            connect(head.Out, stages[0].In)
+            connect(stages[0].Out, stages[1].In)
+            connect(stages[1].Out, "Out")
+            if looped:
+                for one in stages:
+                    assert one is not head
+
+        # The number counts the nodes of the class, `head` among them.
+        last = "one" if looped else "plus_2"
+        assert self.called(body, tmp_path, 3)[0] == ["head", "plus_1", last]
 
 
 # ── wfpy-agent-nodes, on the mock transport ────────────────────────────────
