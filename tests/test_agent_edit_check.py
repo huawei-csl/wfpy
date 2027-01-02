@@ -1019,12 +1019,9 @@ CHECKED_BY_OP: dict[str, str | None] = {
     "deletePort": None,
     "updateNodeParameter": None,
     "renameNode": None,
-    "createIf": None,
-    "createLoop": None,
-    "wrapInIf": None,
-    "wrapInLoop": None,
-    "unwrapControl": None,
     "moveNode": None,
+    "createScope": None,
+    "updateScope": None,
 }
 
 

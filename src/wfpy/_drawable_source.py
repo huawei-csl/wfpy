@@ -9,7 +9,7 @@ needs of a statement the repair had to replace:
 - the nodes a broken `name = Type(...` or `a, b = A(), B(...` makes, as
   `name = Type()` and `a, b = A(), B()`;
 - the connection a broken `connect(a.Out, b.In` draws, as `connect(a.Out, b.In)`;
-- the scope a broken `with stream` opens, as `with stream:`.
+- the block a broken `with stream` opens, as `with stream:`.
 
 Only the start of such a statement can be trusted, so the arguments of a
 node and whatever follows the two ends of a connection are left out.
@@ -61,7 +61,7 @@ _EDGE = re.compile(
     rf"(?P<call>(?:{_NAME}\.)*connect)[ \t]*\("
     rf"[ \t]*(?P<source>{_END}){_BETWEEN}(?P<target>{_END})[ \t]*(?=[,)\#]|$)"
 )
-_SCOPE = re.compile(rf"with[ \t]+(?P<subject>{_DOTTED})[ \t]*(?=[:\#]|$)")
+_WITH = re.compile(rf"with[ \t]+(?P<subject>{_DOTTED})[ \t]*(?=[:\#]|$)")
 # What `repair_source` leaves of a statement, and of a clause header.
 _MASK = "pass"
 _HEADER = "if True:"
@@ -149,10 +149,10 @@ def _calls(text: str) -> list[str]:
 
 
 def _kept_header(header: str) -> str | None:
-    """The scope a replaced `with` header opens: the connections under it
-    are drawn in it."""
-    scope = _SCOPE.match(header)
-    return _one_statement(f"with {scope['subject']}:", body=" pass") if scope else None
+    """A replaced `with` header, so that the connections in its block, which
+    are lines of the body (`rewrite._read_body`), are drawn."""
+    block = _WITH.match(header)
+    return _one_statement(f"with {block['subject']}:", body=" pass") if block else None
 
 
 def _one_statement(text: str, body: str = "") -> str | None:

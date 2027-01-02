@@ -11,8 +11,16 @@ waiting on *both* inputs, either action could fire, so the interleaving of the
 output stream is not specified — only that every token comes through.
 
 This example also needs a **stream** of tokens rather than a single value.
-``run(inputs=...)`` seeds one token per port; ``loop([...])`` injects a sequence,
-firing the downstream once per item. Two loops feed the two inputs here.
+``run(inputs=...)`` seeds one token per port; several tokens come from a node
+that sends them. ``Numbers`` is such a node, a **source**: it has no input port,
+and each of its firings sends the next number of its list. Two of them feed the
+two inputs here. Its ``@guard`` says whether there is one more number to send,
+and ``_sent`` counts those already sent: 04 explains guards, 05 state, and 08
+sources.
+
+A ``for`` in the workflow's body would not do this. The body is plain Python and
+runs once, when the network is built, so a ``for`` there makes more nodes and
+connections, not more tokens.
 
 Run it::
 
@@ -21,12 +29,30 @@ Run it::
 
 Expected output — all six tokens, in *some* order (one possibility)::
 
-    {'Out': [1, 10, 20, 30, 2, 3]}
+    {'Out': [1, 10, 2, 3, 20, 30]}
 
 Next: 04_guarded_actions.py — firing conditions on token values.
 """
 
-from wfpy import Port, action, connect, loop, run, task, workflow
+from wfpy import Port, action, connect, guard, run, task, workflow
+
+
+@task
+class Numbers:
+    """A source: send the numbers it is given, one at each firing."""
+
+    values: list[int]  # parameter
+    _sent: int = 0  # state: how many it has sent
+
+    class Ports:
+        Out = Port[int](direction="out")
+
+    @action(consumes={}, produces={"Out": 1})  # consumes={}: fires without input
+    @guard(lambda self: self._sent < len(self.values))
+    def send(self) -> int:
+        value = self.values[self._sent]
+        self._sent = self._sent + 1
+        return value
 
 
 @task
@@ -49,13 +75,11 @@ class Merge:
 
 @workflow(inputs={}, outputs={"Out": int})
 def merging() -> None:
+    stream_a = Numbers(values=[1, 2, 3])
+    stream_b = Numbers(values=[10, 20, 30])
     merge = Merge()
-    stream_a = loop([1, 2, 3])
-    with stream_a:
-        connect(stream_a.item, merge.A)
-    stream_b = loop([10, 20, 30])
-    with stream_b:
-        connect(stream_b.item, merge.B)
+    connect(stream_a.Out, merge.A)
+    connect(stream_b.Out, merge.B)
     connect(merge.Out, "Out")
 
 

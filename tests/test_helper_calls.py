@@ -25,7 +25,7 @@ import pytest
 from wfpy._graph_export import export_graph_json
 from wfpy._static_plan import static_graph_document
 from wfpy.cli import _find_workflows, _load_module
-from wfpy.graph import ConnectionRefused, ControlRefused
+from wfpy.graph import ConnectionRefused
 from wfpy.runner import _build_workflow_graph
 from wfpy.sidecar import _handle_request
 
@@ -35,7 +35,7 @@ from dataclasses import dataclass
 from types import SimpleNamespace
 
 import wires_of_helpers
-from wfpy import Port, action, connect, guard, if_, loop, task, workflow
+from wfpy import Port, action, connect, guard, task, workflow
 from wires_of_helpers import Far, far, far as near, far_back, far_node, far_run
 from wires_of_helpers import far_to, far_two, far_use
 
@@ -140,15 +140,16 @@ FORMS: dict[str, tuple[str, str, list[str]]] = {
         [A_TO_B, C_TO_D],
     ),
     "two on one line": (WIRE, FOUR + "    wire(a, b), wire(c, d)\n", [A_TO_B, C_TO_D]),
+    "in an `if`": (WIRE, TWO + "    if a:\n        wire(a, b)\n", [A_TO_B]),
+    "in a `for`": (
+        WIRE,
+        FOUR + "    for x, y in ((a, b), (c, d)):\n        wire(x, y)\n",
+        [A_TO_B, C_TO_D],
+    ),
     "`connect` by another name, in a helper": (
         "from wfpy import connect as link\n" + WIRE.replace("connect", "link"),
         TWO + "    wire(a, b)\n",
         [A_TO_B],
-    ),
-    "an `if_` given a port that a name of the helper holds": (
-        "def choose(x):\n    port = x\n    return if_(port)\n",
-        "    a = Src()\n    when = choose(a.Out)\n",
-        ["a.Out -> when.cond"],
     ),
     "by position": (WIRE, FOUR + "    wire(a, b)\n    wire(c, d)\n", [A_TO_B, C_TO_D]),
     "with the names of the first call's nodes": (
@@ -442,59 +443,6 @@ FORMS: dict[str, tuple[str, str, list[str]]] = {
         TWO + "    wire(a, b)\n",
         [A_TO_B],
     ),
-    "in a construct": (
-        WIRE,
-        "    a = Src()\n    when = if_(a.Out)\n    with when.then:\n        b = Dst()\n"
-        "        wire(a, b)\n",
-        ["a.Out -> b.In", "a.Out -> when.cond"],
-    ),
-    "makes a construct": (
-        "def of(x):\n    when = if_(x.Out)\n    with when.then:\n        b = Dst()\n"
-        "        connect(x.Err, b.In)\n    return when\n",
-        "    a = Src()\n    chosen = of(a)\n",
-        ["a.Err -> dst.In", "a.Out -> chosen.cond"],
-    ),
-    "is given a loop": (
-        "def fill(each, y):\n    with each:\n        connect(each.item, y.In)\n",
-        TWO + "    each = loop(a.Out)\n    fill(each, b)\n",
-        ["a.Out -> each.iter", "each.item -> b.In"],
-    ),
-    "is given a construct": (
-        "def fill(when, x, y):\n    with when.then:\n        connect(x.Err, y.In)\n",
-        TWO + "    chosen = if_(a.Out)\n    fill(chosen, a, b)\n",
-        ["a.Err -> b.In", "a.Out -> chosen.cond"],
-    ),
-    # A port given to an `if_` or a `loop` that the helper makes.
-    "gives a port to its `if_`": (
-        "def choose(x):\n    return if_(x)\n",
-        "    a, c = Src(), Src()\n    when = choose(a.Out)\n    then = choose(x=c.Err)\n",
-        ["a.Out -> when.cond", "c.Err -> then.cond"],
-    ),
-    "gives its `if_` a port of a node, by the name of another": (
-        "def choose(c):\n    when = if_(condition=c.Out)\n    return when\n",
-        "    a, c = Src(), Src()\n    first = choose(a)\n",
-        ["a.Out -> first.cond"],
-    ),
-    "keeps its `loop` to itself": (
-        "def fill(x, y):\n    each = loop(x.Out)\n    connect(each.item, y.In)\n",
-        TWO + "    fill(a, b)\n",
-        ["a.Out -> loop.iter", "loop.item -> b.In"],
-    ),
-    "makes the node its `if_` is given": (
-        "def choose():\n    return if_(Src().Out)\n",
-        "    when = choose()\n",
-        ["src.Out -> when.cond"],
-    ),
-    "gives its port to another's `if_`": (
-        "def inner(x):\n    return if_(x)\ndef choose(y):\n    return inner(y.Out)\n",
-        "    a = Src()\n    a = choose(a)\n",
-        ["src.Out -> a.cond"],
-    ),
-    "gives its `if_` a value": (
-        "def choose(x, y='Go'):\n    connect(x.Out, 'Out')\n    return if_(y)\n",
-        "    a = Src()\n    when = choose(a)\n",
-        ['a.Out -> "Out"'],
-    ),
 }
 
 #: The forms that are not: the edges drawn all the same, what the call is
@@ -557,7 +505,8 @@ NOT_READ: dict[str, tuple[str, str, list[str], str, list[str]]] = {
     "a function of a block": (
         WIRE.replace("y.In", "y.More"),
         TWO
-        + "    if a:\n        def wire(x, y):\n            connect(x.Out, y.In)\n    wire(a, b)\n",
+        + "    while a:\n        def wire(x, y):\n            connect(x.Out, y.In)\n        break\n"
+        + "    wire(a, b)\n",
         [],
         "wire",
         ["a", "b"],
@@ -571,9 +520,9 @@ NOT_READ: dict[str, tuple[str, str, list[str], str, list[str]]] = {
     ),
     "a call in a block": (
         WIRE,
-        TWO + "    if a:\n        wire(a, b)\n",
+        TWO + "    while a:\n        wire(a, b)\n        break\n",
         [],
-        "in the `if` at",
+        "in the `while` at",
         ["a", "b"],
     ),
     "one that calls itself": (
@@ -627,8 +576,8 @@ NOT_READ: dict[str, tuple[str, str, list[str], str, list[str]]] = {
     ),
     "a connection below a `return` of a `try`": (
         "def wire(x, y):\n    try:\n        x.nothing\n        return\n"
-        "    except AttributeError:\n        pass\n    with if_(x.Out).then:\n"
-        "        connect(x.Err, y.In)\n    connect(x.Out, y.More)\n",
+        "    except AttributeError:\n        pass\n"
+        "    connect(x.Err, y.In)\n    connect(x.Out, y.More)\n",
         TWO + "    wire(a, b)\n",
         [],
         "wire",
@@ -756,34 +705,6 @@ NOT_READ: dict[str, tuple[str, str, list[str], str, list[str]]] = {
         [],
         "kit.wire",
         ["a", "b"],
-    ),
-    "an `if_` given a port that a name holds": (
-        "def choose(x):\n    return if_(x)\n",
-        "    a = Src()\n    port = a.Out\n    when = choose(port)\n",
-        [],
-        "choose",
-        ["when"],
-    ),
-    "an `if_` given one of two ports": (
-        "def choose(x, y):\n    return if_(x if x is not None else y)\n",
-        "    a, c = Src(), Src()\n    when = choose(a.Out, c.Out)\n",
-        [],
-        "choose",
-        ["when"],
-    ),
-    "an `if_` below a return": (
-        "def choose(x, n=1):\n    if n < 1:\n        return None\n    return if_(x.Out)\n",
-        "    a = Src()\n    when = choose(a)\n",
-        [],
-        "choose",
-        ["a", "when"],
-    ),
-    "an `if_` of a decorated helper": (
-        "def plain(f):\n    return lambda x: f(x)\n@plain\ndef choose(x):\n    return if_(x.Out)\n",
-        "    a = Src()\n    when = choose(a)\n",
-        [],
-        "choose",
-        ["a", "when"],
     ),
     "one of another file that makes a node": (
         "",
@@ -1171,8 +1092,8 @@ def _static(path: Path) -> dict[str, Any]:
 
 
 def _drawn(graph: dict[str, Any]) -> tuple[list[tuple[str, str]], list[str]]:
-    """The nodes and constructs by their names, each with what it is, and the
-    edges by the ports they join."""
+    """The nodes by their names, each with what it is, and the edges by the
+    ports they join."""
     names = {
         port["id"]: f'"{port["name"]}"'
         if node["kind"].startswith("wf-")
@@ -1188,8 +1109,7 @@ def _drawn(graph: dict[str, Any]) -> tuple[list[tuple[str, str]], list[str]]:
         [
             (
                 str(node.get("label") or node["id"]),
-                {"if": "if_", "loop": "loop"}.get(node["kind"])
-                or str(node.get("type") or node.get("ref")),
+                str(node.get("type") or node.get("ref")),
             )
             for node in graph["nodes"]
             if not node["kind"].startswith("wf-")
@@ -1252,59 +1172,6 @@ def test_a_connection_no_run_has_is_no_duplicate(written: Any, op: str) -> None:
     line = len(text.splitlines())
     refused = _refused(path).replace(f"See lines {line} and {line + 1} of", f"See line {line} of")
     assert answer.message == refused and "cur.Out cannot go into cur.In: dst.Out is" in refused
-
-
-@pytest.mark.parametrize(
-    ("form", "scope"),
-    [
-        ("in a construct", "scope:when:then"),
-        ("makes a construct", "scope:chosen:then"),
-        ("is given a construct", "scope:chosen:then"),
-        ("is given a loop", "scope:each:body"),
-    ],
-)
-def test_a_connection_of_a_helper_is_in_its_construct(written: Any, form: str, scope: str) -> None:
-    """By the name the workflow's body has for the construct."""
-    helpers, body, _edges = FORMS[form]
-    scopes = {
-        edge["to"]["port"]: edge["scope"] for edge in _sidecar(written(helpers, body))["edges"]
-    }
-    fed = scopes.pop("cond", None) or scopes.pop("iter")
-    assert (fed, scopes) == ("scope:root", {"In": scope})
-
-
-@pytest.mark.parametrize(
-    ("makes", "gives", "code"), [("loop", "5", "not_iterable"), ("if_", "a", "node_not_port")]
-)
-def test_what_a_run_refuses_of_a_value_given_to_a_helper_is_said(
-    written: Any, makes: str, gives: str, code: str
-) -> None:
-    """The value is the one the call gives, not the helper's own name."""
-    helper = f"def of(x):\n    return {makes}(x)\n"
-    path = written(helper, f"    a = Src()\n    made = of({gives})\n")
-    with pytest.raises(ControlRefused) as refused:
-        _run(path)
-    [said] = _sidecar(path)["errors"]
-    assert (said["code"], said["severity"]) == (code, "error")
-    assert said["message"] == str(refused.value)
-    # The first of a document's errors is that the file does not import.
-    assert [e["message"] for e in _static(path)["errors"][1:]] == [str(refused.value)]
-
-
-@pytest.mark.parametrize("decorator", ["functools.lru_cache", "functools.cache"])
-@pytest.mark.parametrize("makes", ["loop([1, 2])", "if_(True)"])
-def test_a_construct_of_a_decorated_helper_is_not_said_to_have_nothing(
-    written: Any, decorator: str, makes: str
-) -> None:
-    """The body's call `of()` gives nothing; the helper's own does."""
-    helper = f"import functools\n@{decorator}\ndef of():\n    return {makes}\n"
-    path = written(helper, "    made = of()\n")
-    run, warned = _run(path)
-    sidecar, static = _sidecar(path), _static(path)
-    assert warned == []
-    assert _drawn(sidecar) == _drawn(static) == _drawn(run)
-    assert _said(sidecar) == _on_nodes(sidecar) == []
-    assert _said(static) == _on_nodes(static) == []
 
 
 @pytest.mark.parametrize("form", NOT_READ)
@@ -1758,9 +1625,8 @@ GIVE = WIRE + "def give(x, name='Out'):\n    connect(x.Out, name)\n"
             "a.Out",
             "b.In",
         ),
-        ("def of(x):\n    return if_(x)\n", "when = of(a.Out)", "a.Out", "when.cond"),
     ],
-    ids=["a helper", "the workflow's own port", "another file's", "a node it makes", "its `if_`"],
+    ids=["a helper", "the workflow's own port", "another file's", "a node it makes"],
 )
 def test_an_edit_does_not_write_or_delete_what_a_helper_writes(
     written: Any, helpers: str, called: str, source: str, target: str, form: str

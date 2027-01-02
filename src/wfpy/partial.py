@@ -2,13 +2,14 @@ from __future__ import annotations
 
 import ast
 import inspect
+import traceback
 from dataclasses import dataclass
 from pathlib import Path
 from types import ModuleType
 from typing import Any
 
 from wfpy._connect_calls import ConnectNames
-from wfpy._graph_export import port_id
+from wfpy._graph_export import add_blocks, port_id
 from wfpy._project_index import ProjectIndex
 from wfpy._static_plan import static_graph_document
 from wfpy._source_bytes import lenient_text
@@ -19,9 +20,8 @@ from wfpy._node_rules import NodeRuleBroken
 from wfpy._port_value import CODE as PORT_NOT_A_VALUE
 from wfpy._port_value import PortIsNoValue
 from wfpy.graph import (
-    ConnectionRefused, ControlRefused, NoSuchPort, TwoSources, WorkflowGraph, _IfContext,
-    _LoopContext,
-    connect, node_definition, refused_connections, two_sources
+    ConnectionRefused, ControlRefused, WorkflowGraph, connect, node_definition,
+    refused_connections
 )
 
 
@@ -34,7 +34,7 @@ class PartialError:
 
 
 def _format_exc(exc: BaseException) -> str:
-    if isinstance(exc, (ControlRefused, NodeRuleBroken, NoSuchPort, PortIsNoValue)):
+    if isinstance(exc, (ControlRefused, NodeRuleBroken, PortIsNoValue)):
         return str(exc)  # wfpy's words, as `wfpy run` prints them
     return f"{type(exc).__name__}: {exc}"
 
@@ -67,7 +67,7 @@ def build_partial_graph(
     on the nodes it belongs to. Where that reading cannot be made either, a
     conservative AST-only stub keeps at least the node names.
     """
-    if isinstance(exc, (ConnectionRefused, TwoSources)):
+    if isinstance(exc, ConnectionRefused):
         # The body ran to its end: the graph it made, the error on it.
         return _finalize_graph(exc.graph, [], partial=True)
     top_error = PartialError(message=_format_exc(exc), file=file_path)
@@ -124,7 +124,13 @@ def build_partial_graph(
     _dedup_errors(errors, top_error)
     _add_refused(errors, graph)
     return _finalize_graph(
-        graph, errors, partial=True, failed_connects=failed_connects, file_path=file_path
+        graph,
+        errors,
+        partial=True,
+        failed_connects=failed_connects,
+        file_path=file_path,
+        replayed=target_fn if module is not None else None,
+        values=_defaults_of(module, target_fn.name),
     )
 
 
@@ -176,6 +182,12 @@ def _build_from_real_module(
     # A node whose class a run refuses is drawn all the same, with the error.
     graph.refused = []
     graph.values_asked = []
+    definition = _definition_of(module, target_fn.name)
+    if definition is not None:
+        from wfpy.runner import _declared_port_sources
+
+        # Where the workflow's own ports are declared, as a run's graph says it.
+        graph.port_sources = _declared_port_sources(definition)
     failed_connects: list[dict[str, Any]] = []
     unsound: set[str] = set()
 
@@ -210,9 +222,13 @@ def _build_from_real_module(
                 before = len(errors)
                 asked = len(graph.values_asked)
                 had = dict(ns)
-                _exec_stmt(stmt, ns, file_path, errors, graph)
+                gone = _exec_stmt(stmt, ns, file_path, errors, graph)
                 stopped = len(graph.values_asked) > asked
                 _drop_what_follows(stmt, had, ns, errors, before, unsound, stopped)
+                if gone:
+                    # `c = if_(p.Out)`: a run stops here, and `with c.then:`
+                    # below fails for that alone.
+                    unsound |= _stored(stmt)
                 if endpoints is not None and len(errors) > before:
                     failed_connects.append({
                         "from": endpoints[0],
@@ -231,25 +247,10 @@ def _build_from_real_module(
             except Exception:
                 pass
 
-    # The `if_` or the `loop` a statement makes is the one that shows a port
-    # used as a value in it.
-    made_in = [
-        (part.lineno, part.end_lineno or part.lineno)
-        for part in ast.walk(target_fn)
-        if isinstance(part, (ast.Assign, ast.AnnAssign))
-    ]
-    for refused in graph.values_asked:
-        for start, end in made_in:
-            if refused.file == file_path and start <= (refused.line or 0) <= end:
-                for node_id, record in graph.control_nodes.items():
-                    if start <= (record.source or {}).get("line", 0) <= end:
-                        refused.owner = node_id
-                        break
-
-    # Each node and control construct named as a run names it
-    # (`_node_names`): the name its making statement binds it to, else the
-    # first bound of the body's names that hold it at the end. The body's
-    # names only: the module's globals in `ns` are none of its locals.
+    # Each node named as a run names it (`_node_names`): the name its making
+    # statement binds it to, else the first bound of the body's names that
+    # hold it at the end. The body's names only: the module's globals in `ns`
+    # are none of its locals.
     body = BodyNames(target_fn)
     graph.name_from_the_body(
         {name: ns[name] for name in body.first if name in ns and name not in body.not_local},
@@ -259,10 +260,14 @@ def _build_from_real_module(
     return graph, failed_connects
 
 
+def _definition_of(module: Any, name: str) -> Any | None:
+    """The `WorkflowDef` of the workflow ``name`` of ``module``, if it is one."""
+    return getattr(getattr(module, name, None), "_wfpy_workflow", None)
+
+
 def _defaults_of(module: Any, name: str) -> dict[str, Any]:
     """What a run gives the parameters of the workflow function ``name``."""
-    definition = getattr(getattr(module, name, None), "_wfpy_workflow", None)
-    builder = getattr(definition, "builder_fn", None)
+    builder = getattr(_definition_of(module, name), "builder_fn", None)
     if builder is None:
         return {}
     given = inspect.signature(builder).parameters.values()
@@ -308,8 +313,9 @@ def _exec_stmt(
     file_path: str,
     errors: list[PartialError],
     graph: WorkflowGraph | None = None,
-) -> None:
-    """Execute a single workflow statement, recording any failure as located.
+) -> bool:
+    """Execute a single workflow statement, recording any failure as located:
+    whether that was a call of `if_` or `loop`, which wfpy has no more.
     With `graph`, the statement's code is the graph's builder code while it
     runs, so that a node it makes records where (`ActorRecord.made_at`)."""
     try:
@@ -322,7 +328,7 @@ def _exec_stmt(
         errors.append(PartialError(
             message=_format_exc(ex), file=file_path, line=getattr(stmt, "lineno", None)
         ))
-        return
+        return False
 
     if graph is not None:
         graph.builder_code = code
@@ -333,10 +339,26 @@ def _exec_stmt(
         if graph is None or graph.values_asked is None:
             raise
         graph.values_asked.append(refused)
+    except ControlRefused as gone:
+        # At the call itself, which a helper's line may make.
+        frames = traceback.extract_tb(gone.__traceback__)
+        at = next(one for one in reversed(frames) if one.filename != connect.__code__.co_filename)
+        errors.append(PartialError(message=_format_exc(gone), file=at.filename, line=at.lineno))
+        return True
     except Exception as ex:
         errors.append(PartialError(
             message=_format_exc(ex), file=file_path, line=getattr(stmt, "lineno", None)
         ))
+    return False
+
+
+def _stored(stmt: ast.stmt) -> set[str]:
+    """The names ``stmt`` binds, its blocks' too."""
+    return {
+        name.id
+        for name in ast.walk(stmt)
+        if isinstance(name, ast.Name) and isinstance(name.ctx, ast.Store)
+    }
 
 
 def _drop_what_follows(
@@ -374,11 +396,10 @@ def _drop_what_follows(
                 unsound.add(part.value.id)
     for name in names:
         if isinstance(name.ctx, ast.Store) and id(name) not in own:
-            # A node, or a construct, is one whatever its condition is, but one
-            # that the name held before a statement that failed.
+            # A node is one whatever its condition is, but one that the name
+            # held before a statement that failed.
             held = ns.get(name.id)
-            made = node_definition(held) or isinstance(held, (_IfContext, _LoopContext))
-            if follows and (not made or failed and held is had.get(name.id)):
+            if follows and (not node_definition(held) or failed and held is had.get(name.id)):
                 unsound.add(name.id)
             else:
                 unsound.discard(name.id)
@@ -443,6 +464,8 @@ def _collect_partial(
     if isinstance(stmt, ast.Assign) and stmt.targets:
         target = stmt.targets[0]
         if isinstance(target, ast.Name) and isinstance(stmt.value, ast.Call):
+            if names.gone(ast.unparse(stmt.value.func), stmt.lineno) is not None:
+                return  # `c = if_(p.Out)`: no node
             class_name = _call_name(stmt.value.func) or "Unknown"
             try:
                 meta = _stub_task_meta(class_name)
@@ -452,7 +475,6 @@ def _collect_partial(
                     instance_name=target.id,
                     instance=instance,
                     meta=meta,
-                    scope_id=graph.current_scope_id,
                 )
                 graph._creation_order.append(("actor", target.id))
             except Exception as ex:
@@ -817,32 +839,12 @@ def _apply_node_flags(
                     break
 
 
-def _mark_two_sources(
-    data: dict[str, Any], graph: WorkflowGraph, errors: list[PartialError]
-) -> None:
-    """Say each `if_` and `loop` of ``graph`` with a value and a connection
-    (`graph.two_sources`) on its node, at the ``connect()``, and among the
-    graph's ``errors``, as the drawings of the source do."""
-    nodes = {node["id"]: node for node in data["graph"]["nodes"]}
-    edges = {id(conn): edge for conn, edge in zip(graph.connections, data["graph"]["edges"])}
-    for _record, conn, message in two_sources(graph):
-        meta = nodes[edges[id(conn)]["toNode"]].setdefault("meta", {})
-        meta.setdefault("diagnostics", []).append(
-            {"severity": "error", "code": "two_sources", "message": message}
-        )
-        meta["isErrored"] = True
-        meta.setdefault("errorMessage", message)
-        place = conn.called_at or conn.source or {}
-        errors.append(PartialError(message, str(place.get("file", "")), place.get("line"), 1))
-
-
 def _mark_values_asked(
     data: dict[str, Any], graph: WorkflowGraph, errors: list[PartialError]
 ) -> None:
     """Say each port the body of ``graph`` used as a value (`_port_value`) among
-    the graph's ``errors``, and on the `if_` or the `loop` its statement makes,
-    else on the port's node, as the drawings of the source do."""
-    nodes = {node["id"]: node for node in data["graph"]["nodes"]}
+    the graph's ``errors``, and on the port's node, as the drawings of the
+    source do."""
     names = {id(record.instance): record.instance_name for record in graph.actors.values()}
     by_label = {node.get("label"): node for node in data["graph"]["nodes"]}
     said = {str(refused): refused for refused in reversed(graph.values_asked or [])}
@@ -852,8 +854,7 @@ def _mark_values_asked(
         *(error for error in errors if error.message not in said),
     ]
     for message, refused in said.items():
-        node = nodes.get(refused.owner) if isinstance(refused.owner, str) else None
-        node = node or by_label.get(names.get(id(refused.owner)))
+        node = by_label.get(names.get(id(refused.owner)))
         if node is not None:
             meta = node.setdefault("meta", {})
             meta.setdefault("diagnostics", []).append(
@@ -886,9 +887,10 @@ def _mark_refused_connections(
             flags.setdefault("errorMessage", refused.message)
         place = refused.connection.called_at or refused.connection.source or {}
         if isinstance(place.get("line"), int):
-            # For the Problems panel, as a failed connect's.
-            at = {"file": place["file"], "line": place["line"], "column": 1}
-            node.setdefault("location", at)
+            # For the Problems panel, as a failed connect's, whose place stays
+            # where the node has one: it has a column, a node's own has none.
+            if "column" not in (node.get("location") or {}):
+                node["location"] = {"file": place["file"], "line": place["line"], "column": 1}
         file, line = str(place.get("file", "")), place.get("line")
         errors.append(PartialError(refused.message, file, line, 1))
 
@@ -899,12 +901,18 @@ def _finalize_graph(
     partial: bool,
     failed_connects: list[dict[str, Any]] | None = None,
     file_path: str | None = None,
+    replayed: ast.FunctionDef | None = None,
+    values: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
+    """`replayed` is the function whose body made `graph`, a statement at a
+    time and with `values`: one that does not run to its end, so that no part
+    of it is said to be not built."""
     data = export_graph_json(graph)
+    if replayed is not None and file_path is not None:
+        add_blocks(data["graph"], graph, file_path, replayed.lineno, values or {}, ran=False)
     _flag_refused(data, graph)
     if failed_connects:
         _apply_node_flags(data, failed_connects, errors, file_path)
-    _mark_two_sources(data, graph, errors)
     _mark_refused_connections(data, graph, errors)
     _mark_values_asked(data, graph, errors)
     data["partial"] = partial

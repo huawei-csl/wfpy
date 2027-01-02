@@ -11,6 +11,7 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -54,6 +55,25 @@ def twice():
     connect(b.Out, e.In)
 """
 
+#: An input that the arguments of the run leave unread, and one that nothing
+#: reads whatever they are.
+_UNREAD = _FLOW + """
+
+@workflow(inputs={"Text": str}, outputs={"Out": str})
+def unread(fast: bool = False):
+    if fast:
+        e = Echo()
+        connect("Text", e.In)
+        connect(e.Out, "Out")
+
+
+@workflow(inputs={"In": str, "Text": str}, outputs={"Out": str})
+def never():
+    e = Echo()
+    connect("In", e.In)
+    connect(e.Out, "Out")
+"""
+
 
 def _wfpy(cwd: Path, *argv: str) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
@@ -72,6 +92,7 @@ def project(tmp_path: Path) -> Path:
     assert done.returncode == 0, done.stderr
     (tmp_path / "a-file").write_text("")
     (tmp_path / "twice.py").write_text(_TWICE)
+    (tmp_path / "unread.py").write_text(_UNREAD)
     for folder, text in _NOT_CHECKPOINTS.items():
         (tmp_path / folder).mkdir()
         (tmp_path / folder / "run.wf-checkpoint.json").write_text(text)
@@ -98,6 +119,21 @@ _CASES = {
     "an input the workflow does not have": (
         ["-i", "Typo=x"],
         "Error: workflow 'flow' has no input 'Typo'; its inputs are In, Other",
+    ),
+    "an input that the arguments leave unread": (
+        ["{tmp}/unread.py", "--workflow", "unread", "-i", "Text=x"],
+        "Error: nothing reads the input 'Text' with these arguments, though workflow 'unread' "
+        "declares it; it reads no input. The connect() of 'Text' is under the \"if\" at line 27 "
+        "of unread.py. Leave the input out, or change the defaults of the arguments.",
+    ),
+    "an input the workflow does not have, beside one that is not read": (
+        ["{tmp}/unread.py", "--workflow", "unread", "-i", "Typo=x"],
+        "Error: workflow 'unread' has no input 'Typo'; it reads no input with these arguments",
+    ),
+    "an input that nothing reads": (
+        ["{tmp}/unread.py", "--workflow", "never", "-i", "In=x", "-i", "Text=x"],
+        "Error: nothing reads the input 'Text', though workflow 'never' declares it; the inputs "
+        "it reads are In. Leave the input out, or connect it to a node.",
     ),
     "a resume from a folder that is no stopped run's": (
         ["--resume-from", "{tmp}"],
@@ -238,6 +274,65 @@ def test_run_refuses_an_input_it_does_not_have_before_it_makes_a_folder(tmp_path
     assert _folders(tmp_path / "out") == []
 
 
+@workflow(inputs={"In": str, "Text": str})
+def _in_a_for(n: int = 0) -> None:
+    connect("In", _Echo().In)
+    for _ in range(n):
+        connect(target=_Echo().In, source="Text")
+
+
+def _reads_text(node: Any) -> None:
+    connect("Text", node.In)
+
+
+@workflow(inputs={"In": str, "Text": str})
+def _by_a_helper(fast: bool = False) -> None:
+    connect("In", _Echo().In)
+    if fast:
+        _reads_text(_Echo())
+
+
+_FAST = False
+
+
+@workflow(inputs={"In": str, "Text": str})
+def _by_a_name_of_the_file() -> None:
+    connect("In", _Echo().In)
+    if _FAST:
+        connect("Text", _Echo().In)
+
+
+_WITH = "nothing reads the input 'Text' with these arguments, though workflow "
+_UNDER = "The connect() of 'Text' is under the "
+
+
+@pytest.mark.parametrize(
+    ("flow", "said", "line", "do"),
+    [
+        (_in_a_for, _WITH, _UNDER + '"for" at line {} of test_cli_refusals.py. ',
+         "Leave the input out, or change the defaults of the arguments."),
+        (_by_a_helper, _WITH, "",
+         "Leave the input out, connect it to a node, or change the defaults of the arguments."),
+        (_by_a_name_of_the_file, _WITH.replace(" with these arguments", ""),
+         _UNDER + '"if" at line {} of test_cli_refusals.py. ',
+         "Leave the input out, or connect it to a node outside that block."),
+    ],
+    ids=["a-for", "a-helper", "no-arguments"],
+)  # fmt: skip
+def test_run_says_what_leaves_an_input_unread(
+    tmp_path: Path, flow: Any, said: str, line: str, do: str
+) -> None:
+    """The line is that of the block that holds the `connect()`; what a helper
+    connects is not read, and nothing is said of it."""
+    block = flow.__wrapped__.__code__.co_firstlineno + 3
+    with pytest.raises(ValueError) as refused:
+        run(flow, {"In": "x", "Text": "y"}, out_dir=tmp_path / "out")
+    assert str(refused.value) == (
+        f"{said}{flow.__name__!r} declares it; the inputs it reads are In. {line.format(block)}{do}"
+    )
+    assert _folders(tmp_path / "out") == []
+
+
 def test_run_refuses_a_resume_with_no_checkpoint_and_leaves_no_folder(tmp_path: Path) -> None:
     with pytest.raises(FileNotFoundError, match="only a run that failed"):
         run(_flow, out_dir=tmp_path / "out", resume_from=tmp_path)
@@ -297,8 +392,9 @@ def _told() -> dict[str, tuple[BaseException, bool]]:
         SECOND_PRODUCER,
         Connection,
         ConnectionRefused,
-        NoSuchPort,
+        ControlRefused,
         WorkflowGraph,
+        if_gone_message,
     )
 
     rows: dict[str, tuple[BaseException, bool]] = {
@@ -337,7 +433,7 @@ def _told() -> dict[str, tuple[BaseException, bool]]:
             ),
             True,
         ),
-        "a name an if_ does not have": (NoSuchPort("c.from_the does not exist."), True),
+        "a construct that is gone": (ControlRefused(if_gone_message()), True),
         "a value that cannot be copied, on a port": (TokenNotCopied("A lock cannot go on"), True),
         "wfpy's own request to its host": (client.ModelHostError("bad-request", "?"), False),
         "a ValueError of a task": (ValueError("a task's own"), False),
@@ -366,7 +462,7 @@ _TOLD_ROWS = [
     "a file a token names, gone",
     "a node that breaks a rule",
     "a connection a rule forbids",
-    "a name an if_ does not have",
+    "a construct that is gone",
     "a value that cannot be copied, on a port",
     "wfpy's own request to its host",
     "a ValueError of a task",
@@ -537,8 +633,8 @@ def flow():
 _NO_WFPY = "0.0.0+not.this.wfpy"
 
 
-_CONSTRUCTS = """
-from wfpy import Port, action, connect, guard, if_, loop, task, workflow
+_COMPARES = """
+from wfpy import Port, action, connect, guard, task, workflow
 
 
 @task
@@ -559,68 +655,23 @@ class Send:
 @workflow(outputs={"Seen": object})
 def flow():
     p = Send(value=5)
+    connect(p.Out, "Seen")
+    if p.Out == 5:
+        pass
 """
 
 
-@pytest.mark.parametrize(
-    ("body", "said"),
-    [
-        (["x = loop(5)"], "loop() needs a list, and it was given 5. See line 23 of flow.py."),
-        (
-            ["x = loop(p.Out)"],
-            "p.Out sent 5 to the loop x, which needs a list. See line 23 of flow.py.",
-        ),
-        (
-            ["x = loop()", "connect(p.Out, x.iter)"],
-            "p.Out sent 5 to the loop x, which needs a list. See line 24 of flow.py.",
-        ),
-        (
-            ["x = if_(p)"],
-            "if_() is given the node 'p', not one of its ports: give an output port (p.Out). "
-            "See line 23 of flow.py.",
-        ),
-        (
-            ["x = if_(True)", "connect(p.Out, x.cond)"],
-            "p.Out cannot go into x.cond: x already has the condition written in if_(...). "
-            "See lines 23 and 24 of flow.py. It can have one or the other. Write if_() to use "
-            "what p.Out sends, or take the connection out.",
-        ),
-        (
-            ["x = if_(p.Out == 5)"],
-            "p.Out is a port, not the value it sends. See line 23 of flow.py. It cannot be "
-            "compared here. Let a node compare the value and send the result, and give if_() "
-            "that node's port.",
-        ),
-    ],
-    ids=[
-        "a number written",
-        "a number given",
-        "a number connected",
-        "a node",
-        "two sources",
-        "a port compared",
-    ],
-)
-def test_what_a_construct_cannot_use_is_one_line_with_the_file_s_line(
-    tmp_path: Path, body: list[str], said: str
-) -> None:
-    gives = "item" if "loop(" in body[0] else "result"
-    text = _CONSTRUCTS + "".join(f"    {line}\n" for line in [*body, f'connect(x.{gives}, "Seen")'])
-    (tmp_path / "flow.py").write_text(text)
+def test_a_port_compared_is_one_line_with_the_file_s_line(tmp_path: Path) -> None:
+    (tmp_path / "flow.py").write_text(_COMPARES)
+    line = _COMPARES.splitlines().index("    if p.Out == 5:") + 1
     done = _wfpy(tmp_path, "run", "flow.py", "--out-dir", "out", "--run-id", "r")
     assert done.returncode == 1, done.stderr
     assert "Traceback" not in done.stderr, done.stderr
-    assert done.stderr.splitlines()[-1] == f"Error: {said}"
-    if "sent 5" not in said:
-        assert _folders(tmp_path / "out") == []
-        return
-    # Going on from its checkpoint would stop there again, and says so.
-    again = _wfpy(tmp_path, "run", "flow.py", "--out-dir", "out", "--resume-from", "out/r")
-    assert again.returncode == 1 and "Traceback" not in again.stderr, again.stderr
-    assert (
-        "cannot be resumed: what p.Out sent to the loop x is no list, and it is still on the "
-        "loop's queue, so the run would stop there again. Change what sends it"
-    ) in again.stderr.splitlines()[-1]
+    assert done.stderr.splitlines()[-1] == (
+        f"Error: p.Out is a port, not the value it sends. See line {line} of flow.py. "
+        "It cannot be compared here. Let a node compare the value and send the result."
+    )
+    assert _folders(tmp_path / "out") == []
 
 
 @pytest.mark.parametrize("by", ["another wfpy", "this wfpy"])

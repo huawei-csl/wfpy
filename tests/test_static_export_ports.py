@@ -16,6 +16,7 @@ from typing import Any
 import libcst as cst
 import pytest
 
+from wfpy._block_frames import Sources
 from wfpy._graph_export import export_graph_json
 from wfpy._project_index import ProjectIndex, declared_ports
 from wfpy.cli import _find_workflows, _load_module
@@ -256,11 +257,9 @@ def flow() -> None:
     assert _loose_ends(graph) == []
 
 
-def test_a_nested_workflow_and_a_control_construct_have_their_own_ports(
-    tmp_path: Path,
-) -> None:
+def test_a_nested_workflow_has_its_own_ports(tmp_path: Path) -> None:
     source = '''
-from wfpy import Port, connect, loop, task, workflow
+from wfpy import Port, connect, task, workflow
 
 
 @task
@@ -285,14 +284,12 @@ def make(scale: int = 2):
     return built
 
 
-@workflow(outputs={"Out": int})
+@workflow(inputs={"Given": int}, outputs={"Out": int})
 def outer() -> None:
-    stream = loop([1, 2, 3])
     child = inner()
     made = make(scale=3)()
     not_made = make(scale=3)
-    with stream:
-        connect(stream.item, child.X)
+    connect("Given", child.X)
     connect(child.Y, "Out")
 '''
     graph = _engine(tmp_path, source).export_workflow_graph(workflow="outer")
@@ -302,15 +299,6 @@ def outer() -> None:
     # helper of the file, read through, and no node.
     assert _ports(_node(graph, "made")) == [("In", "in", "int"), ("Out", "out", "list[int]")]
     assert "not_made" not in [node["id"] for node in graph["nodes"]]
-    stream = _node(graph, "stream")
-    assert _ports(stream) == [
-        ("iter", "in", "iterable"),
-        ("item", "out", "any"),
-    ]
-    assert {port["role"] for port in stream["ports"]} == {"control"}
-    # It is shown by the name the runtime gives it, the one the body binds
-    # it to (`WorkflowGraph.rename_control_node`); an op still goes by `id`.
-    assert stream["label"] == "stream"
     assert "label" not in _node(graph, "child")
     assert _loose_ends(graph) == []
     # The child's own graph is one a reader can draw too.
@@ -714,9 +702,10 @@ def test_the_static_graph_of_an_example_is_the_graph_the_runtime_builds(
 ) -> None:
     """Nodes, the ports of each with direction and type, the workflow's own
     inputs and outputs, and the edges: read from the source, they are what
-    building the workflow gives."""
+    building the workflow gives, with the parts of an `if` that are not built."""
     built = _find_workflows(_load_module(str(path)))[workflow]._wfpy_workflow
-    runtime = export_graph_json(_build_workflow_graph(built))["graph"]
+    graph = _build_workflow_graph(built)
+    runtime = export_graph_json(graph, sources=Sources(unbuilt=True))["graph"]
     from_runtime = _drawing(
         [
             {"what": _what(n["kind"]), "name": n["label"], "ports": n["ports"]}

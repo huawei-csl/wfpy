@@ -28,7 +28,7 @@ applies unchanged to agents, because an `@agent` *is* an actor (09).
 |---|---|---|
 | 01 | [`01_simple_task.py`](01_simple_task.py) | Ports, `@action(consumes=, produces=)`, tokens, firings |
 | 02 | [`02_pipeline.py`](02_pipeline.py) | Chaining tasks; parameters (annotated field, no default) |
-| 03 | [`03_streams_and_nondeterminism.py`](03_streams_and_nondeterminism.py) | Several actions per task; `loop()` streams; nondeterminism |
+| 03 | [`03_streams_and_nondeterminism.py`](03_streams_and_nondeterminism.py) | Several actions per task; a source node that sends a stream; nondeterminism |
 | 04 | [`04_guarded_actions.py`](04_guarded_actions.py) | `@guard` — firing conditions on values and state |
 | 05 | [`05_state.py`](05_state.py) | State fields (annotated field *with* a default) |
 | 06 | [`06_schedules.py`](06_schedules.py) | `class Schedule` — an FSM sequencing a task's actions |
@@ -73,7 +73,8 @@ an environment variable.
 ## Reading order
 
 01 → 02 establish tasks, ports, and wiring. 03 introduces multiple actions (and
-the nondeterminism that motivates 06 and 07). 04 adds guards, 05 adds state — the
+the nondeterminism that motivates 06 and 07), and a source, a node that sends
+several tokens, which 04 to 07 use too. 04 adds guards, 05 adds state — the
 two things that make an actor more than a function. 06 (schedules) and 07
 (priorities) are the two ways to make action selection deterministic. 08 is the
 network-level view: sources, sinks, fan-out, feedback. 09 is the payoff — an LLM
@@ -81,3 +82,8 @@ agent slotted into the same model. 10–12 then apply that model to
 multi-agent orchestration: fan out and reduce, route, and loop. 13–17 build
 larger workflows from the same pieces: a workflow as a node, files and
 viewers, a graph of eleven nodes, and a loop with an agent on both sides.
+
+A workflow's own `for` and `if` are Python's. Its body runs once, when the
+network is built: a `for` there makes several nodes or connections, and an `if`
+chooses which ones are made. Several tokens come from a node that sends them
+(03), and a choice by the value of a token is a guard on an action (04).

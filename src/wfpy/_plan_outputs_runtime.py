@@ -10,10 +10,9 @@ from pathlib import Path
 from typing import Any
 
 from wfpy._agent_validation_runtime import _is_resource_type
-from wfpy._connection_rules import CONTROL_PORTS
 from wfpy._file_names import name_part
+from wfpy._graph_export import ROOT_SCOPE
 from wfpy.core import TaskMeta
-from wfpy.graph import ControlNodeRecord
 
 logger = logging.getLogger("wfpy")
 
@@ -136,9 +135,6 @@ def export_plan_json(plan: Any) -> dict[str, Any]:
     """Export a FifoPlan as a JSON-serializable dict (shared IR)."""
 
     actors_json = []
-    control_by_name: dict[str, ControlNodeRecord] = {
-        record.name: record for record in plan.control_nodes.values()
-    }
     for actor in plan.actors:
         actor_info: dict[str, Any] = {
             "name": actor.name,
@@ -167,18 +163,6 @@ def export_plan_json(plan: Any) -> dict[str, Any]:
                     "prompt": actor.meta.agent_spec.prompt,
                     "model": actor.meta.agent_spec.model,
                 }
-        elif actor.kind.startswith("control-"):
-            kind = actor.kind.removeprefix("control-")
-            actor_info["ports"] = {
-                name: {"name": name, "type": type_name, "direction": direction}
-                for name, direction, type_name in CONTROL_PORTS[kind]
-            }
-            record = control_by_name.get(actor.name)
-            if record:
-                actor_info["control"] = {
-                    "id": record.node_id,
-                    "scopes": dict(record.scopes),
-                }
         actors_json.append(actor_info)
 
     connections_json = [
@@ -190,33 +174,13 @@ def export_plan_json(plan: Any) -> dict[str, Any]:
         for queue in plan.all_queues
     ]
 
-    scopes_json = [
-        {
-            "id": scope.id,
-            "kind": scope.kind,
-            "parent": scope.parent_id,
-            "controlNodeId": scope.control_node_id,
-        }
-        for scope in plan.scopes.values()
-    ]
-
-    control_json = [
-        {
-            "id": record.node_id,
-            "kind": record.kind,
-            "name": record.name,
-            "parentScope": record.parent_scope_id,
-            "scopes": dict(record.scopes),
-        }
-        for record in plan.control_nodes.values()
-    ]
-
     return {
         "name": plan.name,
         "actors": actors_json,
         "connections": connections_json,
         "inputs": list(plan.wf_input_queues.keys()),
         "outputs": list(plan.wf_output_queues.keys()),
-        "scopes": scopes_json,
-        "controlNodes": control_json,
+        # A network has one block, and no construct in it.
+        "scopes": [{"id": ROOT_SCOPE, "kind": "root", "parent": None, "controlNodeId": None}],
+        "controlNodes": [],
     }

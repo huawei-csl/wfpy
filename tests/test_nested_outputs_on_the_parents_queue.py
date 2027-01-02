@@ -9,9 +9,9 @@ parent's folder inside that firing, so the copy happens or fails with it.
 
 Here: the plan's queues, each shape's outputs (a fan-out, an output nothing
 reads, the parent's own output, a child in a child, several tokens, a file,
-a workflow instance, an `if_` branch, a `loop` body), and the resumes of a
-run stopped inside the child and at its boundary, at every step and from a
-checkpoint: whole outputs, none twice.
+a workflow instance), and the resumes of a run stopped inside the child and
+at its boundary, at every step and from a checkpoint: whole outputs, none
+twice.
 """
 
 from __future__ import annotations
@@ -23,7 +23,7 @@ from typing import Any
 
 import pytest
 
-from wfpy import File, Port, action, connect, guard, if_, loop, run, run_out_dir, task, workflow
+from wfpy import File, Port, action, connect, guard, run, run_out_dir, task, workflow
 from wfpy.runner import _build_workflow_graph, _Outlet, build_plan
 
 
@@ -291,28 +291,6 @@ def test_a_run_resumed_at_each_step_replays_the_childs_outputs_once(tmp_path: Pa
         assert all(n <= 9 for n in CALLS.by_actor.values()), (step, CALLS.by_actor)
     # At the last step every firing is replayed: none runs again.
     assert CALLS.by_actor == {}
-
-
-@workflow(outputs={"Then": str, "Items": str})
-def controls():
-    n = Count()
-    cond = if_(True)
-    with cond.then:
-        c = child()
-        connect(n.Out, c.In)
-        connect(c.Out, "Then")
-    items = loop(["x", "y"])
-    with items:
-        g = grand()
-        connect(items.item, g.In)
-        connect(g.Out, "Items")
-
-
-def test_a_child_in_an_if_branch_and_a_loop_body(tmp_path: Path) -> None:
-    outputs = run(controls, out_dir=str(tmp_path), run_id="r", max_workers=2)
-    assert sorted(outputs["Then"]) == ["T1", "T2", "T3"]
-    assert sorted(outputs["Items"]) == ["X", "Y"]
-    assert _trace(tmp_path / "r")["leftovers"] == []
 
 
 @workflow(outputs={"Out": str})

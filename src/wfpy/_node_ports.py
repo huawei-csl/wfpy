@@ -366,21 +366,10 @@ class _Reader:
         line = self._engine._line_of(call) or 0
         return bool(self._engine._unread_reader().is_connect(call.func, line))
 
-    def _given_to_a_construct(self, call: cst.CSTNode) -> cst.BaseExpression | None:
-        """What `call` gives an `if_()` or a `loop()`. A port is connected by it:
-        `x.Plain` of `if_(x.Plain)`."""
-        from wfpy.rewrite import _expr_to_code, _given_to_control
-
-        given = _given_to_control(call) if isinstance(call, cst.Call) else None
-        if given is None or not isinstance(call, cst.Call):
-            return None
-        kind = self._engine._control_kind(_expr_to_code(call.func))
-        return given if kind is not None else None
-
     def _is_an_end(self, at: cst.CSTNode) -> bool:
         node = self._parent(at)
         while node is not None and not isinstance(node, (cst.BaseStatement, cst.BaseSuite)):
-            if self._is_connect(node) or self._given_to_a_construct(node) is at:
+            if self._is_connect(node):
                 return True
             node = self._parent(node)
         return False
@@ -403,19 +392,14 @@ class _Reader:
     def _functions_that_build(self) -> set[int]:
         """The `id` of each function of the file that may make a part of a
         graph: a workflow, one written as a class too, a function that writes a
-        `connect()`, an `if_()` or a `loop()`, and one that such a function calls
-        by its name. A call of another `connect` counts: its file may not show
-        whose it is."""
+        `connect()`, and one that such a function calls by its name. A call of
+        another `connect` counts: its file may not show whose it is."""
         every = [fn for fns in self._tree.functions.values() for fn in fns]
         building: list[cst.CSTNode] = [fn for fn in every if _is_workflow(fn)]
         for classes in self._tree.classes.values():
             building += [cls for cls in classes if _is_workflow(cls)]
         for at in self._tree.attributes:
-            if (
-                _calls_a_connect(at)
-                or self._is_connect(at)
-                or self._given_to_a_construct(at) is not None
-            ):
+            if _calls_a_connect(at) or self._is_connect(at):
                 building += [s for s in self._scopes(at) if isinstance(s, cst.FunctionDef)]
         reads: dict[int, list[cst.FunctionDef]] = {}
         for name, fns in self._tree.functions.items():

@@ -17,9 +17,10 @@ runs. For agent orchestration that buys four things:
 
 - **Independent work runs concurrently for free.** Two agents that don't depend
   on each other run at the same time, with no threading code.
-- **Branching and repetition are ordinary structure.** Routing is a guard;
-  looping is a feedback edge; "wait for all of these" is a join. No control-flow
-  scaffolding around your calls.
+- **Branching and repetition are ordinary Python.** The body of a workflow builds
+  the network, so a branch is Python's own `if` and a loop its own `for`. A node
+  that sends a value one way or the other has a guard, and "wait for all of these"
+  is a join.
 - **Actors keep state between firings.** A node is a long-lived object, so an
   agent that needs conversation memory just keeps it in a field.
 - **The graph is data.** `wfpy plan` exports it as JSON — the IDE draws and edits
@@ -235,7 +236,7 @@ def negative(self, x: int) -> int:
 ```
 
 `@action` on the outside, `@guard` directly above the method. This is how you
-route on data without a control node — several actions, each guarded (see
+route on data: several actions, each guarded (see
 [`04_guarded_actions.py`](../examples/04_guarded_actions.py)).
 
 ## State versus parameters
@@ -324,18 +325,29 @@ their ports. It may declare boundary ports with `@workflow(inputs=..., outputs=.
 — seeded and read via `run(inputs=...)` — or be *closed*, with its sources and
 sinks as actors inside.
 
-- **Feeding a stream.** `run(inputs=...)` seeds **one token** per port. To inject
-  a *sequence*, use `loop([...])`, which emits one token per item, or a source
-  actor (below).
+- **Feeding a stream.** `run(inputs=...)` seeds **one token** per port. A
+  *sequence* of tokens comes from a source actor (below).
 - **Sources.** A task with no input ports whose action fires on its own. A
   zero-input action must declare `consumes={}` **explicitly** (an omitted
   `consumes` means "infer from inputs" and never fires). A state guard makes it
   terminate:
 
   ```python
-  @action(consumes={}, produces={"Out": 1})
-  @guard(lambda self: self.sent < self.n)
-  def emit(self) -> int: ...
+  @task
+  class Numbers:
+      """Sends its values, one at each firing."""
+
+      values: list[int]
+      sent: int = 0
+
+      class Ports:
+          Out = Port[int](direction="out")
+
+      @action(consumes={}, produces={"Out": 1})
+      @guard(lambda self: self.sent < len(self.values))
+      def send(self) -> int:
+          self.sent += 1
+          return self.values[self.sent - 1]
   ```
 
   One that reads no port and has no guard would fire for ever, and is refused:
@@ -349,52 +361,98 @@ sinks as actors inside.
 - **Fan-out.** Connect one output to several consumers; each gets its own copy
   of every token (see [below](#a-token-is-a-value-of-its-own)). Fan-out is a
   property of *outputs*.
-- **Choice.** `c = if_(p.Out)` chooses between two branches, once for each value `p`
-  sends. The nodes made under `with c.then:` and `with c.else_:` are the branches,
-  and what each gives comes back through the `if_`:
+- **Branch.** The body of a workflow runs once, when the network is built and before
+  any value is sent. So a branch of the network is Python's own `if`, over the
+  workflow's arguments, and only the nodes and the connections of the side that is
+  true are made:
 
   ```python
-  c = if_(big.Out)
-  with c.then:
-      halve = Halve()
-      connect("Number", halve.In)
-      connect(halve.Out, c.from_then)
-  with c.else_:
-      double = Double()
-      connect("Number", double.In)
-      connect(double.Out, c.from_else)
-  connect(c.result, "Result")
+  @workflow(inputs={"Text": str}, outputs={"Result": str})
+  def flow(limit: int = 5, fast: bool = True):
+      if fast and limit > 3:
+          last = Mark(sign="!")
+          connect("Text", last.In)
+      else:
+          first, last = Mark(sign="?"), Mark(sign="!")
+          connect("Text", first.In)
+          connect(first.Out, last.In)
+      connect(last.Out, "Result")
   ```
 
-  One condition lets one value of each connection into the branch it chooses, and
-  drops the value that was meant for the other branch. `c.result` gives, for each
-  condition and in their order, the value of the branch that ran. What follows from
-  this:
+  `Mark` is a task that gives its text with the sign after it. The condition is any
+  expression of the arguments. A workflow that is run by itself has the defaults of
+  its arguments, and a parent gives others in its call (`flow(limit=2)`). An
+  argument is no input: an input (`"Text"`) brings tokens while the network runs.
+- **Loop.** A loop of the network is Python's own `for`. It makes its nodes once for
+  each item, here a chain of `n` stages:
 
-  - A value may go past a branch: `connect("Number", c.from_else)` gives the number
-    as it is where `else_` is chosen. A branch may be left out: with `from_then`
-    alone, a false condition gives nothing.
-  - For a list of values, send a condition for each. To choose one branch for the
-    whole run, write the value: `if_(FAST)`.
-  - A node that sends each value on one side only, to a `Good` or a `Bad` port, has
-    chosen already, and needs no `if_`: connect each port to its own node. Into the
-    two branches of an `if_`, its values wait for one on the other port.
-  - A node that stands between two nodes of a branch is made in that branch. Made
-    outside, it waits for the branch while the `if_` waits for it, and neither fires.
-  - A branch gives one value for each condition. If a branch gives nothing for a
-    condition, its next value is used for it, and the results no longer match the
-    conditions: give a value that says so, such as `None`. Two values of one branch
-    go as one (a dict, a tuple), or through a second `if_` on the same condition.
-  - An `if_` that still waits as the run ends is said by `wfpy run`, in a line below the
-    outputs: `The if_ "c" still waits: no value came from f.Out for 2 conditions.` In
-    the trace's `leftovers`, `waitsFor` names the connection. A branch that gave more
-    values than it had conditions is said too. The last value of a feedback, which
-    stays on its queue after a run that did all its work, is not.
-- **Iteration.** `l = loop(s.Out)` gives the items of each list `s` sends, on
-  `l.item`. It gives them all at once, as a source does, and the nodes made under
-  `with l:` are ordinary nodes: the first may have its third item while the last has
-  its first. To wait for the work, connect what the body gives to a node that counts
-  it, as a node that waits for any other number of values does:
+  ```python
+  @workflow(inputs={"Text": str}, outputs={"Result": str})
+  def chain(n: int = 3):
+      stages = []
+      for i in range(n):
+          stages.append(Mark(sign=str(i)))
+      connect("Text", stages[0].In)
+      for i in range(n - 1):
+          connect(stages[i].Out, stages[i + 1].In)
+      connect(stages[-1].Out, "Result")
+  ```
+
+- **A choice by a value.** A value that one node sends to another is not there when
+  the body runs, so `if p.Out:` asks the port and not the value, and is refused. The
+  choice is a node's own: a task with two output ports, and a guard on the action of
+  each. Each port is connected to its own node, and a node with a port and an action
+  for each side joins the results:
+
+  ```python
+  @task
+  class Route:
+      class Ports:
+          In = Port[int](direction="in")
+          Big = Port[int](direction="out")
+          Small = Port[int](direction="out")
+
+      @action(consumes={"In": 1}, produces={"Big": 1})
+      @guard(lambda self, x: x > 10)
+      def big(self, x: int) -> int:
+          return x
+
+      @action(consumes={"In": 1}, produces={"Small": 1})
+      @guard(lambda self, x: x <= 10)
+      def small(self, x: int) -> int:
+          return x
+
+  @task
+  class Merge:
+      class Ports:
+          Big = Port[int](direction="in")
+          Small = Port[int](direction="in")
+          Out = Port[int](direction="out")
+
+      @action(consumes={"Big": 1}, produces={"Out": 1})
+      def from_big(self, x: int) -> int:
+          return x
+
+      @action(consumes={"Small": 1}, produces={"Out": 1})
+      def from_small(self, x: int) -> int:
+          return x
+
+  @workflow(outputs={"Result": int})
+  def fit():
+      numbers, route, merge = Numbers(values=[30, 4, 50]), Route(), Merge()
+      halve, double = Halve(), Double()
+      connect(numbers.Out, route.In)
+      connect(route.Big, halve.In)
+      connect(route.Small, double.In)
+      connect(halve.Out, merge.Big)
+      connect(double.Out, merge.Small)
+      connect(merge.Out, "Result")  # 15, 8 and 25, as they are made
+  ```
+
+  The results come as they are made, which need not be the order of the values: where
+  one side takes longer, the other's next result goes past it. Where the order
+  matters, send a number with each value.
+- **Waiting for a whole stream.** Connect it to a node that counts:
 
   ```python
   @task
@@ -420,43 +478,14 @@ sinks as actors inside.
           return self.of
   ```
 
-  A value from outside the loop is one value, and is used once: to have it with each
-  item, keep it in the state of a node, or send it with the items. A value sent to a
-  `loop` that is no list or other iterable stops the run with an error, and so does an
-  iterator of more than 100,000 items, since wfpy cannot tell whether it ends. A list
-  may have any length. An iterator is read to its end before its first item is sent:
-  for items that come over time, write a source.
-- **What both have in common.** A port given to `if_()` or `loop()` is a connection:
-  `c = if_(p.Out)` is `c = if_()` with `connect(p.Out, c.cond)`, and `l = loop(s.Out)`
-  is `l = loop()` with `connect(s.Out, l.iter)`. A workflow's own input is connected by
-  its name, `connect("Go", c.cond)`; `if_("Go")` is a text, which is always true. `None`
-  sent to a condition is false. Each has one source: a value written in its call, or a
-  connection, and both are an error before the run.
-
-  A port is given as it is. The body of a workflow runs once, before any value is sent,
-  so `if_(p.Out == "PASS")` would compare the port, not what `p` sends, and is refused
-  before the run. A condition on a value is a node's work:
-
-  ```python
-  passed = IsPass()  # a task whose action returns `verdict == "PASS"`
-  connect(p.Out, passed.In)
-  c = if_(passed.Out)
-  ```
-
-  Each is a node like any other: it fires, it has its line in the run's journal and its
-  step in the queue trace, and a run that failed goes on from it. Neither says when the
-  work in it has ended: `c.out` and `l.out` are refused since 1.5.0.
+  A token is used once. A node that takes a stream on one port and a single value on
+  another fires once: to have the value with each item, keep it in the state of a
+  node, or send it with the items.
 - **Feedback.** An edge from a later actor back to an earlier one, seeded by a
   delay ("initial token") actor — this is how a running-sum ring, or an agent
   generate→check→revise loop, is built. See
-  [`08_networks.py`](../examples/08_networks.py). An `if_()` can say when it
-  ends: one branch gives the result, and the other sends its value back.
-- **A choice in a loop.** An `if_()` or a `loop()` in a loop's body or in a branch is
-  one node of it. A value written in it (`if_(FAST)`, `loop([1, 2])`) is read for each
-  item of the loop around it, or each time its branch is chosen. Write a list there,
-  not an iterator: an iterator is empty the second time. A value written inside a
-  nested workflow is read once in the run, also when the nested workflow is in a loop's
-  body.
+  [`08_networks.py`](../examples/08_networks.py). The node that decides has two
+  guarded actions: one gives the result, and the other sends its value back.
 
 ## A token is a value of its own
 
@@ -531,8 +560,8 @@ and work before or after it goes in a `@task`.
 An agent with no input port has nothing to wait for. It fires once in a run, and
 `@agent(fireable_without_input=N)` makes that N times. N is 1 or more: 0 is
 refused when the class is made, since the agent would never fire. The count is for the run,
-not for each token that passes by: inside a child workflow or a `loop()` body
-that handles three items, such an agent still fires once. An agent that has to
+not for each token that passes by: inside a child workflow that handles three
+items, such an agent still fires once. An agent that has to
 answer each item takes it on an input port. On an agent that has input ports,
 the same count is how many times it may fire with nothing on them.
 
@@ -540,8 +569,8 @@ the same count is how many times it may fire with nothing on them.
 
 The tasks, guards, schedules, and priorities above are the dataflow core. wfpy
 layers orchestration constructs on top of it: `@agent` (above), `@tool` for
-external processes, `@viewer` for inspecting a run, `@context` and `@config`,
-and the `if_()` / `loop()` control nodes. See the README for that surface.
+external processes, `@viewer` for inspecting a run, and `@context` and `@config`.
+See the README for that surface.
 
 ## Sharp edges
 
@@ -555,9 +584,9 @@ Behaviours that are easy to trip over, all verified against the current version.
   actor has any input port.
 - **A port is no value.** In a workflow's body these are an error before the
   run: a port in `==`, `!=`, `<`, `<=`, `>`, `>=` or `in`, a port tested as true
-  or false (`not p.Out`, `p.Out and q.Out`, `if p.Out:`), and a port computed
-  with (`p.Out + 1`). See *What both have in common* above. `p.Out >> q.In`
-  connects nothing and is an error too: write `connect(p.Out, q.In)`.
+  or false (`not p.Out`, `p.Out and q.Out`, `if p.Out:`), a port computed
+  with (`p.Out + 1`), and a port that a `for` goes over (`for x in p.Out:`). See *A choice by a value* above. `p.Out >> q.In` connects
+  nothing and is an error too: write `connect(p.Out, q.In)`.
 
   `is` cannot be an error, since Python asks the port nothing. Only `is None`
   and `is not None` mean anything, for a helper that may be given no port.
@@ -582,11 +611,8 @@ Behaviours that are easy to trip over, all verified against the current version.
   one its `inputs=` or `outputs=` declares, where it declares any. The two types
   must go together (`str` into `int` does not, `int` into `float` does). Where
   both ports say an extension, the name of the file that comes must end in the one
-  the input says: `.report.json` goes into `.json`, and `.png` does not. A node in
-  one branch of an `if_` is not connected to one in the other, nor one `loop`'s to
-  another's. To have one result of two branches, connect them to the `if_`'s own
-  `from_then` and `from_else`, and read its `result`. The same connection is written
-  once. Say `Port[object]` for a port that takes any value.
+  the input says: `.report.json` goes into `.json`, and `.png` does not. The same
+  connection is written once. Say `Port[object]` for a port that takes any value.
 - **No backpressure.** Queues are unbounded, so a feedback loop must
   *self-terminate* (a guard eventually stops production).
 - **Parameters can't have defaults.** A default makes the field state. Parameters

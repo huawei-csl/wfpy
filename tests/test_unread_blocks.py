@@ -1,9 +1,10 @@
 """A block of a workflow's body the static readings do not read says so.
 
 The sidecar's export and the document of a file that does not import read a
-body without running it: the body of a `for`, a `while`, an `if`, a `try`, a
-`match`, a `with` on one line, a `def` or a `class` written in the body are
-not read. Where such a block writes anything of the graph, the graph says it
+body without running it: the body of a `while`, a `try`, a `match`, a `with`
+on one line, a `def` or a `class` written in the body are not read. (Those of
+an `if` and of a `for` are: `test_blocks_read_without_running.py`.)
+Where such a block writes anything of the graph, the graph says it
 (a warning of code `block_not_read` in its `errors`, at the block's line) and
 so does each node the block uses; a block that writes nothing of the graph
 says nothing, nothing is guessed (no node, no edge is drawn for it), and the
@@ -28,7 +29,7 @@ from wfpy.sidecar import _handle_request
 FLOW = """\
 import json
 
-from wfpy import Port, action, connect, loop, task, workflow
+from wfpy import Port, action, connect, task, workflow
 
 
 @task
@@ -148,16 +149,42 @@ def makes_by_a_factory() -> None:
     connect(a.Out, "r1")
     for _ in range(1):
         extra = staged()()
+
+
+@workflow(inputs={"data": str}, outputs={"r1": str})
+def makes_by_a_factory_in_a_while() -> None:
+    while True:
+        extra = staged()()
+        break
+
+
+@workflow(inputs={"data": str}, outputs={"r1": str})
+def an_if_and_a_for_in_a_while() -> None:
+    a = Up()
+    left = 1
+    while left:
+        if left:
+            connect("data", a.In)
+        for _ in range(1):
+            connect(a.Out, "r1")
+        left -= 1
+
+
+@workflow(inputs={"data": str}, outputs={"r1": str})
+def parent_of_a_while() -> None:
+    c = in_a_while()
+    connect("data", c.data)
+    connect(c.r1, "r1")
 """
 
 # workflow -> (the warnings of the graph: (line, what it says is written),
 #              the nodes that carry it, the edges drawn)
 EXPECTED: dict[str, tuple[list[tuple[int, str]], list[str], int]] = {
-    "over_two": ([(29, "The connections written in the `for`")], ["a", "h"], 2),
+    "over_two": ([], [], 4),
     "in_a_while": ([(39, "The connections written in the `while`")], ["a"], 1),
-    "makes_without_connecting": ([(50, "The nodes written in the `for`")], [], 2),
+    "makes_without_connecting": ([], [], 2),
     "no_graph_call": ([], [], 2),
-    "by_a_helper_in_an_if": ([(69, "The connections written in the `if`")], ["a"], 1),
+    "by_a_helper_in_an_if": ([], [], 2),
     "a_def_and_a_with_on_one_line": (
         [
             (78, "The connections written in the `def`"),
@@ -167,9 +194,16 @@ EXPECTED: dict[str, tuple[list[tuple[int, str]], list[str], int]] = {
         0,
     ),
     "a_list_that_makes_nodes": ([], [], 2),
-    "child": ([(96, "The connections written in the `for`")], ["a"], 1),
+    "child": ([], [], 2),
     "parent": ([], [], 2),
-    "makes_by_a_factory": ([(121, "The nodes written in the `for`")], [], 2),
+    "makes_by_a_factory": ([], [], 2),
+    "makes_by_a_factory_in_a_while": ([(127, "The nodes written in the `while`")], [], 0),
+    "an_if_and_a_for_in_a_while": (
+        [(136, "The connections written in the `while`")],
+        ["a"],
+        0,
+    ),
+    "parent_of_a_while": ([], [], 2),
 }
 
 
@@ -255,10 +289,10 @@ def test_the_runtime_s_graph_says_nothing_of_it(
 def test_a_nested_workflow_s_block_is_said_in_its_own_graph(
     flow: tuple[Path, dict[str, Any]],
 ) -> None:
-    graph = _sidecar(flow[0], "parent")
+    graph = _sidecar(flow[0], "parent_of_a_while")
     assert _said(graph.get("errors") or []) == []
     [nested] = graph["children"]
-    assert [e["location"]["line"] for e in _said(nested["graph"].get("errors") or [])] == [96]
+    assert [e["location"]["line"] for e in _said(nested["graph"].get("errors") or [])] == [39]
 
 
 def test_each_code_the_document_lists_for_a_graph_is_given() -> None:

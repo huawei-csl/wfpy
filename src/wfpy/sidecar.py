@@ -1,14 +1,15 @@
 """wfpy.sidecar — libcst-based rewrite service for diagram edits.
 
 Implements a JSONL protocol over stdin/stdout so editors can issue semantic
-graph edits (create node, connect, wrap in if/loop, etc.) and receive file
-rewrite results.
+graph edits (create node, connect, rename, etc.) and receive file rewrite
+results.
 """
 
 from __future__ import annotations
 
 import dataclasses
 import hashlib
+import inspect
 import json
 import os
 import sys
@@ -24,6 +25,7 @@ from wfpy._python_environment import python_environment
 from wfpy._source_bytes import SourceError, lenient_text, non_utf8_writes
 from wfpy._source_bytes import source_text as read_source_text
 from wfpy._source_repair import SourceFault
+from wfpy._unread_blocks import CONSTRUCT_GONE
 from wfpy._workflow_instance import discover_workflow_instances
 from wfpy.package_exports import apply_package_export, find_package_export
 from wfpy._connection_rules import side_refusal
@@ -153,13 +155,42 @@ _MUTATION_OPS = {
     "renameNode": "rename_node",
     "renamePort": "rename_port",
     "updatePortType": "update_port_type",
-    "createIf": "create_if",
-    "createLoop": "create_loop",
-    "wrapInIf": "wrap_in_if",
-    "wrapInLoop": "wrap_in_loop",
-    "unwrapControl": "unwrap_control",
     "moveNode": "move_node",
+    "createScope": "create_scope",
+    "updateScope": "update_scope",
 }
+
+#: The ops that wrote an `if_()` or a `loop()`, or took one away. They stay in
+#: `SUPPORTED_OPS`, so that an editor that still sends one is told what to
+#: write, and not that its op is unknown.
+_CONSTRUCT_OPS = frozenset({"createIf", "createLoop", "wrapInIf", "wrapInLoop", "unwrapControl"})
+
+#: The arguments that named a block of an `if_` or a `loop`, the construct
+#: first: an editor may still send them empty, for the workflow's own body.
+_BLOCK_ARGS = {
+    "createNode": ("scope_control", "scope_branch"),
+    "connect": ("scope_control", "scope_branch"),
+    "checkConnection": ("scope_control", "scope_branch"),
+    "moveNode": ("target_control", "target_scope"),
+}
+
+
+def _refuse_construct(op: str, args: dict[str, Any]) -> None:
+    """A branch of a workflow is Python's own `if` and a loop its own `for`,
+    which a person writes: refused are the ops of `_CONSTRUCT_OPS`, and an
+    edit in a block of an `if_` or a `loop` that an old file has. One in the
+    workflow's own body, with no construct named, is an edit as any, and its
+    `_BLOCK_ARGS` are taken out of ``args``."""
+    named = [args.pop(key, None) for key in _BLOCK_ARGS.get(op, ())]
+    if op in _CONSTRUCT_OPS or any(named[:1]):
+        raise RewriteError(
+            message=(
+                "wfpy has no if_() or loop() any more. Write Python's own "
+                '"if" or "for" in the workflow\'s file.'
+            ),
+            diagnostic={"code": CONSTRUCT_GONE},
+        )
+
 
 # Legacy bare op name → canonical name advertised in getCapabilities.supportedOps.
 _BARE_TO_CANONICAL = {"exportWorkflowGraph": "exportGraph"}
@@ -170,17 +201,24 @@ SUPPORTED_OPS = sorted(
     {"getCapabilities", "checkConnection"}
     | {_BARE_TO_CANONICAL.get(name, name) for name in _QUERY_OPS}
     | {_BARE_TO_CANONICAL.get(name, name) for name in _MUTATION_OPS}
+    | _CONSTRUCT_OPS
 )
 
-# Declared feature flags (see contract v2). wfpy is the source-truth reference for edits and
-# owns control-flow ops. Stable graph ids + a checkConnection preflight are available; per
-# element source locations remain a follow-up.
+#: What a request says of the node it names, beside its name: its id in the
+#: drawing, the part of an `if` or a `for` it is in, and the line that made it.
+_NODE_FIELDS = frozenset({"nodeId", "nodeScope", "nodeSource"})
+
+# Declared feature flags (see contract v2). wfpy is the source-truth reference for edits. It
+# has no control-flow nodes: a branch is Python's own `if`, a loop its own `for`, which
+# `blockFrames` says an editor may write and change. Stable graph
+# ids + a checkConnection preflight are available; per element source locations remain a
+# follow-up.
 FEATURES: dict[str, Any] = {
     "sourceTruthEdits": True,
     "stableIds": True,
     "sourceLocations": True,
     "checkConnection": True,
-    "controlFlow": True,
+    "controlFlow": False,
     "layout": False,
     "expectedRevision": True,
     # A write that leaves bytes that are not UTF-8 in a file (a latin-1
@@ -206,6 +244,14 @@ FEATURES: dict[str, Any] = {
     # `listTypeTemplates {kind}` lists the templates a class can be made from,
     # and createTaskType takes `template: <id>` (`wfpy.type_templates`).
     "typeTemplates": True,
+    # `wfpy plan --format graph --unbuilt` gives the nodes and the connections
+    # of each part of an `if` or a `for` that the run did not build.
+    "unbuiltSide": True,
+    # The `if` and `for` of a workflow's body: `createScope` and `updateScope`
+    # write one and change its header, `createNode` and `moveNode` take the
+    # part a node goes to (`scope`), and the edits of a node take which node is
+    # meant (`nodeId`, `nodeScope`, `nodeSource`).
+    "blockFrames": True,
 }
 
 
@@ -304,8 +350,6 @@ _CONNECT_ARGS = (
     "to_expr",
     "from_port",
     "to_port",
-    "scope_control",
-    "scope_branch",
 )
 
 
@@ -412,7 +456,7 @@ def _check_connection(engine: RewriteEngine, args: dict[str, Any]) -> SidecarRes
         if expr is None and port is not None:
             written = engine._port_expr_from_spec(port)
             expr = engine.port_as_written(written, side, workflow, shown=True)
-        return str(expr) if expr else None
+        return engine.own_port_as_written(str(expr), workflow) if expr else None
 
     src_expr, dst_expr = _end("from", "out"), _end("to", "in")
     file_path = engine.file_path
@@ -648,7 +692,7 @@ def _handle_request(payload: dict[str, Any]) -> SidecarResponse:
         # connection answers what the connection would.
         expected = (
             args.pop("expectedRevision", None)
-            if op in _MUTATION_OPS or op == "checkConnection"
+            if op in _MUTATION_OPS or op in _CONSTRUCT_OPS or op == "checkConnection"
             else None
         )
         if expected is not None and _normalize_revision(revision) != _normalize_revision(str(expected)):
@@ -664,6 +708,7 @@ def _handle_request(payload: dict[str, Any]) -> SidecarResponse:
                 },
             )
 
+        _refuse_construct(op, args)
         if op == "checkConnection":
             with non_utf8_writes(non_utf8):
                 return _check_connection(engine, args)
@@ -702,8 +747,14 @@ def _handle_request(payload: dict[str, Any]) -> SidecarResponse:
         update_exports = bool(args.pop("updatePackageExports", False))
         created_name = str(args.get("name") or "") if update_exports else ""
 
+        # An editor says of each node it names which one it is, whatever the op
+        # needs: an edit of a class has no use for it.
+        edit = getattr(engine, method_name)
+        for key in _NODE_FIELDS.difference(inspect.signature(edit).parameters):
+            args.pop(key, None)
+
         with non_utf8_writes(non_utf8):
-            getattr(engine, method_name)(**args)
+            edit(**args)
             engine.save()
 
         # The other files the op wrote (the connections of a renamed port in
@@ -727,12 +778,17 @@ def _handle_request(payload: dict[str, Any]) -> SidecarResponse:
             # check, one the decorator refuses as the edit leaves it, which
             # only an edit of the decorator's own arguments is refused for
             # (`RewriteEngine._check_agent_edits`), and what the export of a
-            # created class says.
-            diagnostic=(
-                {"warnings": [*engine.warnings, *export_warnings]}
-                if engine.warnings or export_warnings
-                else None
-            ),
+            # created class says; and what the op answers (the id of the block
+            # `createScope` wrote).
+            diagnostic={
+                **engine.answer,
+                **(
+                    {"warnings": [*engine.warnings, *export_warnings]}
+                    if engine.warnings or export_warnings
+                    else {}
+                ),
+            }
+            or None,
             changedFiles=changed,
         )
     except cst.ParserSyntaxError as exc:

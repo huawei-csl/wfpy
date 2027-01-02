@@ -27,7 +27,7 @@ from wfpy.runner import _build_workflow_graph
 from wfpy.sidecar import _handle_request
 
 TASKS = """
-from wfpy import File, Port, action, connect, if_, loop, task, workflow
+from wfpy import File, Port, action, connect, task, workflow
 
 
 @task
@@ -175,33 +175,6 @@ def parent():
 """,
         "parent",
     ),
-    "in the scopes of an if_ and a loop": (
-        TASKS
-        + """
-
-@workflow(inputs={"Text": str}, outputs={"Text": str})
-def child():
-    up = Up()
-    connect("Text", up.In)
-    connect(up.Out, "Text")
-
-
-@workflow(inputs={"Which": bool, "Text": str}, outputs={"Text": str})
-def parent():
-    a = child()
-    turns = loop(["x", "y"])
-    with turns:
-        b = child()
-        connect(turns.item, b.Text)
-    branch = if_("Which")
-    with branch.then:
-        c = child()
-        connect("Text", c.Text)
-    connect(b.Text, a.Text)
-    connect(a.Text, "Text")
-""",
-        "parent",
-    ),
 }
 
 
@@ -292,8 +265,7 @@ def test_no_two_ports_share_an_id_in_any_reading(tmp_path: Path, form: str) -> N
         # at `to` (a workflow's own input is where tokens come out, inside it).
         for source, target in _ends(graph):
             assert source.endswith(" out") and target.endswith(" in"), (reading, source, target)
-        # Nor two edges: the sidecar's `id`, by which an editor names the
-        # edge, counted from `e1` again in each scope of an `if_` or a `loop`.
+        # Nor two edges: the sidecar's `id`, by which an editor names the edge.
         for key in ("id", "edgeId"):
             edge_ids = [edge[key] for edge in graph["edges"] if key in edge]
             assert len(edge_ids) == len(set(edge_ids)), (reading, key)
@@ -770,7 +742,6 @@ FREE = PAIR.replace("    connect(a.Said, b.Hint)\n", "")
         {"from_port": OUT, "to_port": TEXT},
         {"from_port": TEXT, "to_port": {"type": "actor", "actor": "b", "port": "Hint"}},
         {"from_port": OUT, "to_port": {"type": "elsewhere"}},
-        {"from_port": TEXT, "to_expr": "b.Hint", "scope_control": "nothing"},
     ],
 )
 def test_a_connection_is_checked_as_it_is_written(tmp_path: Path, ends: dict[str, Any]) -> None:

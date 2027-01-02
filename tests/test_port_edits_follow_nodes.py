@@ -37,7 +37,7 @@ from functools import partial
 from types import SimpleNamespace
 from typing import NamedTuple
 
-from wfpy import Port, action, connect, guard, if_, task, workflow
+from wfpy import Port, action, connect, guard, task, workflow
 
 YES = True
 NO = False
@@ -173,7 +173,7 @@ FOLLOWED = {
         "x = Take()\n\ndef other():\n    x = Other()\n    return x\n\n" + C
     ),
     "a lambda": "w = Take()\nx = w\n(lambda: connect(m.A, x.Plain))()\n",
-    "a branch": "with if_('Go').then:\n    w = Take()\n    x = w\n    connect(m.A, x.Plain)\n",
+    "a branch": "if YES:\n    w = Take()\n    x = w\n    connect(m.A, x.Plain)\n",
     "a name of the module": "global SHARED\nSHARED = Take()\nconnect(m.A, SHARED.Plain)\n",
     "a name a function of the body gives": (
         "x = None\n\ndef make():\n    nonlocal x\n    x = Take()\n\nmake()\n" + C
@@ -584,11 +584,11 @@ def test_a_connection_by_another_name_is_one(tmp_path: Path, link: str, by: str)
 
 
 @pytest.mark.parametrize("op", ["renamePort", "deleteEntityPort"])
-@pytest.mark.parametrize("link", ["link(a.A, end)", "branch(a.A)", "held.connect(a.A, end)"])
+@pytest.mark.parametrize("link", ["link(a.A, end)", "held.connect(a.A, end)"])
 def test_a_function_of_a_list_that_connects_is_read(tmp_path: Path, link: str, op: str) -> None:
     """No workflow names it, and the word is in no connection."""
     top = (
-        "from wfpy import connect as link, if_ as branch\n\n\n"
+        "from wfpy import connect as link\n\n\n"
         f"def join(a, xs, held):\n    end = xs[0].Plain\n    {link}\n    return end\n\n\n"
         "JOINS = [join]\n"
     )
@@ -628,42 +628,6 @@ def test_the_connect_of_another_makes_no_connection(tmp_path: Path) -> None:
         f"port 'Plain' of 'x' is used in 'flow' (line {_connecting(path)} of flow.py): "
         "take it out there first"
     )
-
-
-#: A port given to a construct, which is a connection from it.
-GIVEN = {
-    "if_": "c = if_(x.Plain)",
-    "loop": "c = loop(x.Plain)",
-    "by its keyword": "c = if_(condition=x.Plain)",
-    "getattr": "c = if_(getattr(x, 'Plain'))",
-    "attrgetter": "c = if_(operator.attrgetter('Plain')(x))",
-    "by another name": "c = branch(x.Plain)",
-    "in the expression of a with": "with if_(x.Plain).then:\n    y = Other()",
-}
-
-
-@pytest.mark.parametrize("by", ["flow", "given"])
-@pytest.mark.parametrize("form", GIVEN)
-def test_a_port_given_to_a_construct_is_connected(tmp_path: Path, form: str, by: str) -> None:
-    top = "from wfpy import if_ as branch, loop\n"
-    if by == "flow":
-        path = _write(tmp_path, f"x, z = Make(), Other()\n{GIVEN[form]}\n", top=top)
-    else:
-        lines = "".join(f"    {line}\n" for line in GIVEN[form].splitlines())
-        path = _write(tmp_path, "given(Make())\n", top=f"{top}\n\ndef given(x):\n{lines}")
-    line = _connecting(path)
-
-    deleted = _edit(path, "deleteEntityPort", entityType="Make", portDirection="output")
-    renamed = _edit(path, "renamePort", entity="Make", portDirection="output")
-
-    assert deleted["message"] == (
-        f"port 'Plain' of 'x' is connected in '{by}' (line {line} of flow.py): "
-        "delete its connections first"
-    )
-    assert (renamed["status"], renamed["warnings"]) == ("ok", []), renamed
-    graph = _build_workflow_graph(_find_workflows(_load_module(str(path)))["flow"]._wfpy_workflow)
-    (connection,) = graph.connections
-    assert connection.from_port.port_name == "New"
 
 
 # ── One name that holds two classes ───────────────────────────────────
@@ -1709,15 +1673,21 @@ def test_a_name_is_what_it_was_given_at_its_line(tmp_path: Path) -> None:
     assert reader.is_connect("last", line + 1) is False
 
 
-@pytest.mark.xfail(strict=True, reason="deleteNode reads the connect() calls, not a helper's")
-def test_a_deleted_node_that_a_function_is_given_is_said(tmp_path: Path) -> None:
-    """The file is left with `wire(m, x)` and no `x`: the next run stops there."""
+def test_a_deleted_node_that_a_function_is_given_is_refused(tmp_path: Path) -> None:
+    """The file was left with `wire(m, x)` and no `x`: the next run stopped there."""
     path = _write(tmp_path, "x = Take()\nwire(m, x)\n")
+    before = path.read_text(encoding="utf-8")
 
     request = {"workflow": "flow", "name": "x"}
     answer = _handle_request({"file": str(path), "op": "wfpy.deleteNode", "args": request})
 
-    assert answer.status == "error" or (answer.diagnostic or {}).get("warnings")
+    line = before.splitlines().index("    wire(m, x)") + 1
+    assert (answer.status, answer.message) == (
+        "error",
+        f"Not deleted: line {line} still uses 'x' ('wire(m, x)'). Change that line in the file, "
+        "then try again.",
+    )
+    assert path.read_text(encoding="utf-8") == before
 
 
 def test_an_attribute_that_is_no_port_is_left_in_another_file(

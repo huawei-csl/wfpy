@@ -48,7 +48,6 @@ import wfpy._run_artifacts as _art_runtime
 import wfpy._validation_runtime as _val_runtime
 import wfpy._agent_staging_runtime as _staging_runtime
 import wfpy._checkpoint_runtime as _checkpoint_runtime
-import wfpy._constructs as _constructs
 import wfpy._journal_runtime as _journal_runtime
 import wfpy._model_host_client as _model_host_client
 import wfpy._models_needed as _models_needed
@@ -100,16 +99,7 @@ from wfpy.core import (
     _WorkflowEnvConfig,
     declared_port_exts,
 )
-from wfpy.graph import (
-    ControlNodeRecord,
-    ControlPortInstance,
-    ScopeRecord,
-    WorkflowGraph,
-    ControlRefused,
-    refuse_two_sources,
-    refuse_connections,
-    warn_unfed_constructs,
-)
+from wfpy.graph import WorkflowGraph, refuse_connections
 from wfpy.types import (
     File,
     PortDescriptor,
@@ -586,9 +576,6 @@ class Queue:
         "to_actor",
         "to_port",
         "overlay_ast_path",
-        "edge_id",
-        "before",
-        "waits_at",
         "_lock",
     )
 
@@ -608,14 +595,6 @@ class Queue:
         self.to_actor = to_actor
         self.to_port = to_port
         self.overlay_ast_path = overlay_ast_path
-        # The id of the connection it is, or is a part of (`_constructs`): a
-        # connection into a branch of an `if_` waits for the choice on a queue
-        # of its own, before this one. None for a queue of a construct alone.
-        self.edge_id: str | None = queue_id
-        # The queues of the same connection that come before it.
-        self.before: tuple[Queue, ...] = ()
-        # The `if_` whose choice, or whose result, its tokens wait for.
-        self.waits_at: str | None = None
         self._lock = threading.Lock()
 
     def enqueue(self, value: Any) -> None:
@@ -652,11 +631,6 @@ class Queue:
         with self._lock:
             return len(self.items)
 
-    def waiting(self) -> int:
-        """How many tokens of the connection no node has taken, those that wait
-        for the choice of an `if_` among them."""
-        return self.size() + sum(part.size() for part in self.before)
-
     def clear(self) -> None:
         with self._lock:
             self.items.clear()
@@ -675,19 +649,6 @@ class Queue:
 
     def __repr__(self) -> str:
         return f"Queue({self.id!r}, len={self.size()})"
-
-
-class NoQueue(Queue):
-    """A connection into a branch that is never taken, of an `if_` with a value
-    written in its call (`_constructs`): what is sent on it is dropped."""
-
-    __slots__ = ()
-
-    def enqueue(self, value: Any) -> None:
-        _log_put(self, value)
-
-    def publish(self, value: Any) -> None:
-        """Nothing to do: nobody reads it."""
 
 
 class _Outlet(Queue):
@@ -787,23 +748,12 @@ class RuntimeActor:
         instance: Any,
         meta: Any,
         kind: str,
-        scope_id: str = "scope:root",
-        control: ControlNodeRecord | None = None,
     ) -> None:
         self.name = name
         self.instance = instance
         self.meta = meta
         self.kind = kind  # "internal" | "external" | "agent" | "viewer" | "workflow"
         self.fire_count = 0
-        self.scope_id = scope_id
-        self.control = control
-
-        # The branch of an `if_`, or the body of a `loop`, it is in: the
-        # construct and the branch's name (`_constructs`).
-        self.block: tuple[RuntimeActor, str] | None = None
-        # Of an `if_` or a `loop`: how it is joined to what is in its branches.
-        # It keeps nothing between two firings that is not on its queues.
-        self.wiring: _constructs.Wiring | None = None
 
         # port_name → list[Queue]  (fan-out: one output port may feed multiple queues)
         self.in_queues: dict[str, list[Queue]] = {}
@@ -874,15 +824,11 @@ class FifoPlan:
     def __init__(self, name: str = "") -> None:
         self.name = name
         self.actors: list[RuntimeActor] = []
-        # One queue for each connection, and apart those wfpy puts in for an
-        # `if_` or a `loop` (`_constructs`).
+        # One queue for each connection.
         self.all_queues: list[Queue] = []
-        self.inner_queues: list[Queue] = []
         # The run's firing journal, shared with every sub-plan (see
         # _journal_runtime). None when the run keeps none.
         self.journal: _journal_runtime.Journal | None = None
-        self.scopes: dict[str, ScopeRecord] = {}
-        self.control_nodes: dict[str, ControlNodeRecord] = {}
 
         # Workflow-level I/O
         # wf input port name → list of queues that receive external tokens
@@ -992,11 +938,6 @@ class FifoPlan:
 # ═══════════════════════════════════════════════════════════════════════════
 
 
-def _control_name(graph: WorkflowGraph, port: ControlPortInstance) -> str:
-    record = graph.control_nodes.get(port.control_node_id)
-    return record.name if record is not None else port.control_name
-
-
 def build_plan(
     graph: WorkflowGraph,
     wf_def: WorkflowDef | None = None,
@@ -1004,43 +945,21 @@ def build_plan(
     """Convert a WorkflowGraph into a FifoPlan ready for execution."""
     plan = FifoPlan(name=graph.name)
 
-    plan.scopes = dict(graph.scopes)
-    plan.control_nodes = dict(graph.control_nodes)
-
     # 1. Create RuntimeActors from graph actors (preserving declaration order)
     actor_map: dict[str, RuntimeActor] = {}
-    for entry_kind, entry_id in graph._creation_order:
-        if entry_kind == "actor":
-            rec = graph.actors[entry_id]
-            meta = rec.meta
-            if isinstance(meta, TaskMeta):
-                kind = meta.kind
-            elif isinstance(meta, WorkflowDef):
-                kind = "workflow"
-            else:
-                kind = "internal"
+    for _kind, instance_name in graph._creation_order:
+        rec = graph.actors[instance_name]
+        meta = rec.meta
+        if isinstance(meta, TaskMeta):
+            kind = meta.kind
+        elif isinstance(meta, WorkflowDef):
+            kind = "workflow"
+        else:
+            kind = "internal"
 
-            ra = RuntimeActor(
-                name=rec.instance_name,
-                instance=rec.instance,
-                meta=meta,
-                kind=kind,
-                scope_id=rec.scope_id,
-            )
-            actor_map[rec.instance_name] = ra
-            plan.actors.append(ra)
-        elif entry_kind == "control":
-            record = graph.control_nodes[entry_id]
-            ra = RuntimeActor(
-                name=record.name,
-                instance=record,
-                meta=record,
-                kind=f"control-{record.kind}",
-                scope_id=record.parent_scope_id,
-                control=record,
-            )
-            actor_map[record.name] = ra
-            plan.actors.append(ra)
+        ra = RuntimeActor(name=rec.instance_name, instance=rec.instance, meta=meta, kind=kind)
+        actor_map[rec.instance_name] = ra
+        plan.actors.append(ra)
 
     # 2. Wire connections → create queues. A queue's id names it in every
     # file of the run (the trace, the journal, the checkpoint), so no two may
@@ -1056,11 +975,6 @@ def build_plan(
         if isinstance(src, str):
             src_actor_name = ""
             src_port_name = src
-        elif isinstance(src, ControlPortInstance):
-            # Its construct's name as the body binds it (`rename_control_node`),
-            # given after the port was taken.
-            src_actor_name = _control_name(graph, src)
-            src_port_name = src.port_name
         elif isinstance(src, PortInstance):
             src_actor_name = src.actor_instance._wfpy_instance_name
             src_port_name = src.port_name
@@ -1070,9 +984,6 @@ def build_plan(
         if isinstance(tgt, str):
             tgt_actor_name = ""
             tgt_port_name = tgt
-        elif isinstance(tgt, ControlPortInstance):
-            tgt_actor_name = _control_name(graph, tgt)
-            tgt_port_name = tgt.port_name
         elif isinstance(tgt, PortInstance):
             tgt_actor_name = tgt.actor_instance._wfpy_instance_name
             tgt_port_name = tgt.port_name
@@ -1085,8 +996,8 @@ def build_plan(
         if queue_id in queue_ids:
             raise ValueError(
                 f"workflow {graph.name!r}: two connections would have one queue id, "
-                f"{queue_id!r}: a node named 'WF' reads as the workflow's own ports, and a "
-                "node named as a control node (if, loop) as that node. Rename the node."
+                f"{queue_id!r}: a node named 'WF' reads as the workflow's own ports. "
+                "Rename the node."
             )
         queue_ids.add(queue_id)
         q = Queue(
@@ -1149,8 +1060,6 @@ def build_plan(
                 validate=[],
                 attr_name=name,
             )
-
-    _constructs.wire(plan)
 
     # 4. Build sub-plans for nested workflow actors
     for ra in plan.actors:
@@ -1329,16 +1238,16 @@ def _build_workflow_graph(
                 import sys
 
                 sys_mod = sys
+                graph.builder_code = body_code = wf_def.body_code
 
                 def _trace(frame: types.FrameType, event: str, arg: Any) -> object:
                     nonlocal locals_snapshot
-                    if event == "return" and frame.f_code is builder_fn.__code__:
+                    if event == "return" and frame.f_code is body_code:
                         locals_snapshot = dict(frame.f_locals)
                     return _trace
 
                 prev = sys_mod.getprofile()
                 sys_mod.setprofile(_trace)
-                graph.builder_code = getattr(builder_fn, "__code__", None)
                 builder_fn(*args, **(kwargs or {}))
             finally:
                 try:
@@ -1348,13 +1257,11 @@ def _build_workflow_graph(
                     pass
                 _active_wf_builder_depth.reset(depth_token)
             if locals_snapshot:
-                # Each node and control construct named as the body binds it
-                # (`_node_names`: the name its making statement binds it
-                # to, else the first bound of those that hold it), where it
-                # was made in the list.
-                graph.name_from_the_body(
-                    locals_snapshot, function_of(getattr(builder_fn, "__code__", None))
-                )
+                # Each node named as the body binds it (`_node_names`: the
+                # name its making statement binds it to, else the first
+                # bound of those that hold it), where it was made in the
+                # list.
+                graph.name_from_the_body(locals_snapshot, function_of(body_code))
                 # A node the body holds that belongs to no graph is said, from
                 # the same snapshot of the body's locals the names above are
                 # read from: the names are this graph's nodes, the warning
@@ -1382,14 +1289,8 @@ def _build_workflow_graph(
                         graph.connections[-1].source = dict(where)
                     elif len(graph.duplicate_connections) > again:
                         graph.duplicate_connections[-1][1].source = dict(where)
-    # Once the nodes have their names, which each of these says: a construct
-    # that nothing feeds is warned of, one with two sources is refused, and so
-    # is a connection that a rule forbids.
-    definition = wf_def.builder_fn or wf_def.cls
-    warn_unfed_constructs(graph, getattr(definition, "__module__", None))
-    refuse_two_sources(graph)
+    # Once the nodes have their names, which a refusal says.
     refuse_connections(graph)
-    _constructs.note_waiting_for_itself(graph)
     return graph
 
 
@@ -1404,11 +1305,6 @@ def _is_actor_maybe_ready(actor: RuntimeActor) -> bool:
     waste thread-pool submissions on actors that definitely can't fire yet.
     The precise readiness test happens inside ``_step_actor``.
     """
-    if _constructs.held(actor):
-        return False
-    if actor.control is not None:
-        return _constructs.ready(actor)
-
     # A nested workflow a failure interrupted: its tokens are in its sub-plan.
     if actor.pending is not None:
         return True
@@ -1540,9 +1436,8 @@ def execute_plan(
 
     When *max_workers* is ``None`` (the default), ready actors execute
     concurrently via ``ThreadPoolExecutor`` (its default thread count,
-    typically ``min(32, os.cpu_count()+4)``), an ``if_`` and a ``loop`` as any
-    other.  Set *max_workers=1* to restore the legacy sequential round-robin
-    behaviour.
+    typically ``min(32, os.cpu_count()+4)``).  Set *max_workers=1* to restore
+    the legacy sequential round-robin behaviour.
 
     Returns a dict mapping workflow output port names to their final values.
     """
@@ -1566,7 +1461,7 @@ def execute_plan(
     plan.work_dir = str(wdir)
     plan.max_workers = max_workers
 
-    steps = counted = 0
+    steps = 0
     worker_limit = max_workers if max_workers is not None else min(32, (os.cpu_count() or 1) + 4)
 
     # ── Build the parallel executor (None → ThreadPoolExecutor default) ──
@@ -1595,13 +1490,10 @@ def execute_plan(
             asked_at: dict[RuntimeActor, int] = {}
 
             def _record_actor_fire(actor: RuntimeActor) -> None:
-                nonlocal steps, counted
+                nonlocal steps
                 if actor.__dict__.pop("_wf_cut", False):
                     return  # cut by the stop at once: no step (`_step_actor`)
                 steps += 1
-                # A node of a branch or a body is not counted, as before it had
-                # steps: a loop over a long list is no infinite one.
-                counted += actor.block is None
                 if plan.queue_trace:
                     plan.queue_trace.record_fire(plan, actor)
                 if verbose:
@@ -1611,7 +1503,7 @@ def execute_plan(
                         actor.name,
                         actor.fire_count,
                     )
-                if counted > MAX_STEPS:
+                if steps > MAX_STEPS:
                     raise RuntimeError(
                         f"Exceeded {MAX_STEPS} steps — possible infinite loop. "
                         f"Last actor: {actor.name}"
@@ -1808,8 +1700,6 @@ def _step_actor_of_the_run(
     out_dir: Path,
     verbose: bool,
 ) -> bool:
-    if _constructs.held(actor):
-        return False
     # A nested workflow is composite: one firing of it runs other actors'
     # firings to completion, and each of those is atomic on its own. Giving
     # back its own as well would hand a token to a firing that already consumed
@@ -1961,8 +1851,6 @@ def _dispatch_step(
         # An ordinary task: the decorator wrote the emit action, so the normal
         # firing rules apply and the guard is what stops it after one token.
         return _step_internal(actor, out_dir, plan, verbose)
-    elif actor.control is not None:
-        return _constructs.fire(actor, plan)
     else:
         raise ValueError(f"Unknown actor kind: {actor.kind}")
 
@@ -3736,22 +3624,16 @@ def _run_folder_of(source: Path) -> Path:
 
 
 def _journal_of(
-    plan: FifoPlan, workflow_name: str, run_dir: Path, *, from_its_start: bool = False
+    plan: FifoPlan, workflow_name: str, run_dir: Path
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
-    """*run_dir*'s journal, checked to be a run of this workflow and graph. A run
-    again ``from_its_start`` takes its inputs alone, so a run whose wfpy ran an
-    `if_` or a `loop` in another way, and wrote its graph in another way, does too."""
+    """*run_dir*'s journal, checked to be a run of this workflow and graph."""
     header, entries = _journal_runtime.load_journal(run_dir)
     if header.get("workflowName") != workflow_name:
         raise ValueError(
             f"{run_dir} is a run of {header.get('workflowName')!r}, not {workflow_name!r}"
         )
-    scheme = header.get("controlScheme")
-    if not from_its_start:
-        _checkpoint_runtime.refuse_another_scheme(plan, run_dir, scheme)
-    if not _checkpoint_runtime.of_another_scheme(plan, scheme) and (
-        header.get("graph") != _checkpoint_runtime.graph_fingerprint(plan)
-    ):
+    _checkpoint_runtime.refuse_a_construct(_journal_runtime.had_a_construct(run_dir, entries))
+    if header.get("graph") != _checkpoint_runtime.graph_fingerprint(plan):
         raise ValueError(
             _checkpoint_runtime.graph_changed(
                 run_dir, header.get("wfpyVersion"), header.get("graphScheme")
@@ -3795,7 +3677,7 @@ def _replay_from_step(plan: FifoPlan, workflow_name: str, source: Path, step: in
     run_dir = _run_folder_of(source)
     if step < 0:
         raise ValueError(f"at_step must be 0 or more, not {step}")
-    header, entries = _journal_of(plan, workflow_name, run_dir, from_its_start=step == 0)
+    header, entries = _journal_of(plan, workflow_name, run_dir)
     if "inputs" not in header:
         reason = header.get("inputsNotSaved") or (
             f"it was itself resumed from {header.get('resumedFrom')!r}; resume at a step "
@@ -3806,10 +3688,7 @@ def _replay_from_step(plan: FifoPlan, workflow_name: str, source: Path, step: in
         raise ValueError(f"{run_dir} cannot be resumed at a step: {reason}")
     assert plan.journal is not None
     plan.journal.load_replay(_journal_runtime.entries_at_step(run_dir, step, entries))
-    inputs = _checkpoint_runtime.decode(header["inputs"]) or None
-    # Of a graph that could not be compared, an input may be gone since.
-    _val_runtime.check_input_names(workflow_name, plan.wf_input_queues, inputs or {})
-    return inputs
+    return _checkpoint_runtime.decode(header["inputs"]) or None
 
 
 def _continued_from_journal(source: Path) -> bool:
@@ -4030,9 +3909,9 @@ def run(
 
     # Compile to a plan
     plan = build_plan(graph, wf_def)
-    # An input the workflow does not have is refused before anything is made.
+    # An input that nothing of this build reads is refused before anything is made.
     if inputs:
-        _val_runtime.check_input_names(wf_def.name or "", plan.wf_input_queues, inputs)
+        _val_runtime.check_input_names(wf_def, plan.wf_input_queues, inputs)
         # Copies from here on: the caller's own are on no queue. One that
         # cannot be copied is refused before anything is made too.
         try:
@@ -4407,8 +4286,6 @@ def run(
         elif last_active_entries and not a_stop:
             error_info["entityInstanceName"] = last_active_entries[-1].entity_instance_name
         cause = exc.__cause__ if isinstance(exc, KeyboardInterrupt) else None
-        # A loop sent what is no list: it stops there again, whatever resumes it.
-        refused = next((e for e in (exc, cause) if isinstance(e, ControlRefused)), None)
         if getattr(cause, "_wfpy_outcome", _stop_runtime.FAILED) != _stop_runtime.FAILED:
             # A firing the stop cancelled or cut is no cause: the failure the
             # stop met, if any, is the first firing that failed.
@@ -4477,7 +4354,6 @@ def run(
                     source_path=plan.source_path,
                     run_id=rid,
                     error=_run_finalization.without_turns(error_info),
-                    stays=refused.stays if refused is not None else None,
                 )
             except Exception as exc:
                 # Said, not raised: the record says how the run is resumed
@@ -4499,11 +4375,6 @@ def run(
         # at a step is taken.
         control.resume_by = _journal_runtime.resume_by(run_out_dir, resumed_from_checkpoint)
         if _journal_runtime.said_at_a_step(run_out_dir, control.resume_by):
-            if checkpoint and refused is not None and refused.waits_on and control.resumable_at:
-                # A step after the value was sent stops at it again.
-                control.resumable_at = _journal_runtime.step_before_sent(
-                    run_out_dir, control.resumable_at, *refused.waits_on
-                )
             error_info["resumableAtStep"] = control.resumable_at
             # The firings that ended past that step, whole in the journal (in
             # a composite whose own firing has no step): the continuation
@@ -4730,8 +4601,6 @@ def run(
             control.record_written = True
             _cleanup_live_files()
 
-        if process is not None:
-            process.still_waiting = list(_constructs.still_waiting(plan))
         return outputs
 
     try:

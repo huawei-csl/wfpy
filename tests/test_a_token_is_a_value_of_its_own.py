@@ -44,6 +44,7 @@ import pytest
 
 import wfpy
 import wfpy._tokens as tokens
+from send_values import Sends
 from wfpy import (
     File,
     Port,
@@ -51,8 +52,6 @@ from wfpy import (
     action,
     connect,
     guard,
-    if_,
-    loop,
     run,
     streamblocks,
     task,
@@ -192,43 +191,6 @@ def childs_childs_output() -> None:
     _both(child.Out)
 
 
-@workflow(outputs=BOTH)
-def loop_item() -> None:
-    items = loop([[1]])
-    _both(items.item)
-
-
-@workflow(inputs={"In": object}, outputs=BOTH)
-def loop_of_a_token() -> None:
-    items = loop(None)
-    connect("In", items.iter)
-    _both(items.item)
-
-
-@workflow(outputs=BOTH)
-def ifs_result() -> None:
-    source, condition = Source(value=[1]), if_(True)
-    connect(source.Out, condition.from_then)
-    _both(condition.result)
-
-
-@workflow(inputs={"In": object}, outputs=BOTH)
-def ifs_branch() -> None:
-    """Into a branch that a condition chooses, which is the token itself."""
-    condition = if_()
-    connect("In", condition.cond)
-    with condition.then:
-        _both("In")
-
-
-@workflow(inputs={"In": object}, outputs=BOTH)
-def ifs_token() -> None:
-    condition = if_()
-    connect("In", condition.cond)
-    connect("In", condition.from_then)
-    _both(condition.result)
-
-
 @pytest.mark.parametrize(
     "flow, inputs",
     [
@@ -237,11 +199,6 @@ def ifs_token() -> None:
         (fed_child, None),
         (childs_output, None),
         (childs_childs_output, None),
-        (loop_item, None),
-        (loop_of_a_token, {"In": [[1]]}),
-        (ifs_result, None),
-        (ifs_branch, {"In": [1]}),
-        (ifs_token, {"In": [1]}),
     ],
     ids=lambda given: getattr(given, "__name__", ""),
 )
@@ -360,8 +317,8 @@ def test_the_callers_own_values_are_neither_changed_nor_read_again(tmp_path: Pat
     assert given["B"] == [[1]]
 
 
-def test_a_loop_over_an_iterator_leaves_it_whole_for_the_others(tmp_path: Path) -> None:
-    """Going through an iterator uses it up: the loop goes through its own."""
+def test_a_node_that_uses_an_iterator_up_leaves_it_whole_for_the_others(tmp_path: Path) -> None:
+    """Going through an iterator uses it up: each node goes through its own."""
 
     @task
     class Lists:
@@ -373,33 +330,15 @@ def test_a_loop_over_an_iterator_leaves_it_whole_for_the_others(tmp_path: Path) 
         def go(self, value: Any) -> list[int]:
             return list(value)
 
-    @workflow(inputs={"In": object}, outputs={"Each": int, "All": list})
+    @workflow(inputs={"In": object}, outputs={"One": list, "Other": list})
     def flow() -> None:
-        items, lists, ticks = loop(None), Lists(), Ticks()
-        connect("In", items.iter)
-        connect("In", lists.In)
-        connect(items.item, ticks.In)
-        connect(ticks.Out, "Each")
-        connect(lists.Out, "All")
+        one, other = Lists(), Lists()
+        connect("In", one.In)
+        connect("In", other.In)
+        connect(one.Out, "One")
+        connect(other.Out, "Other")
 
-    assert _run(flow, tmp_path, inputs={"In": iter([1, 2])}) == {"Each": [1, 2], "All": [[1, 2]]}
-
-
-def test_a_loop_sends_each_item_as_it_was_given(tmp_path: Path) -> None:
-    """A generator that yields one list, longer each time."""
-
-    def grows() -> Any:
-        items: list[int] = []
-        for number in range(3):
-            items.append(number)
-            yield items
-
-    @workflow(outputs={"Out": list})
-    def flow() -> None:
-        items = loop(grows())
-        connect(items.item, "Out")
-
-    assert _run(flow, tmp_path) == {"Out": [[0], [0, 1], [0, 1, 2]]}
+    assert _run(flow, tmp_path, inputs={"In": iter([1, 2])}) == {"One": [[1, 2]], "Other": [[1, 2]]}
 
 
 def test_two_values_of_one_firing_are_two(tmp_path: Path) -> None:
@@ -622,8 +561,8 @@ def _waits_beside(ask: Callable[..., Any], steps: int, noted: bool = True) -> An
 
     @workflow(inputs={"In": object}, outputs={"Out": object, "Ticks": int})
     def flow() -> None:
-        items, waits, ticks = loop(list(range(steps))), Waits(), Ticks()
-        connect(items.item, ticks.In)
+        items, waits, ticks = Sends(values=list(range(steps))), Waits(), Ticks()
+        connect(items.Out, ticks.In)
         connect("In", waits.In)
         connect(ticks.Out, "Ticks")
         connect(waits.Out, "Out")
@@ -689,11 +628,11 @@ def _several() -> Any:
 
     @workflow(inputs={"In": object}, outputs={"Out": object, "Ticks": int})
     def flow() -> None:
-        ticks, values = loop(list(range(12))), loop([STATE_VALUE[0]] * 3)
+        ticks, values = Sends(values=list(range(12))), Sends(values=[STATE_VALUE[0]] * 3)
         several, again = Several(), Ticks()
-        connect(ticks.item, several.Tick)
-        connect(ticks.item, again.In)
-        connect(values.item, several.In)
+        connect(ticks.Out, several.Tick)
+        connect(ticks.Out, again.In)
+        connect(values.Out, several.In)
         connect(several.Out, "Out")
         connect(again.Out, "Ticks")
 
@@ -1163,8 +1102,8 @@ def test_a_guard_that_reads_one_token_has_a_copy_of_that_one(
 
     @workflow(inputs={"A": object, "B": object}, outputs={"Out": object, "Ticks": int})
     def flow() -> None:
-        items, waits, ticks = loop(list(range(10))), Waits(), Ticks()
-        connect(items.item, ticks.In)
+        items, waits, ticks = Sends(values=list(range(10))), Waits(), Ticks()
+        connect(items.Out, ticks.In)
         connect("A", waits.A)
         connect("B", waits.B)
         connect(ticks.Out, "Ticks")
@@ -1256,8 +1195,9 @@ def test_a_guards_copy_goes_with_its_token(tmp_path: Path) -> None:
 
     @workflow(outputs={"Out": object})
     def flow() -> None:
-        items, skips = loop([["no", 1], ["take", 2], ["no", 3], ["take", 4]]), Skips()
-        connect(items.item, skips.In)
+        items = Sends(values=[["no", 1], ["take", 2], ["no", 3], ["take", 4]])
+        skips = Skips()
+        connect(items.Out, skips.In)
         connect(skips.Out, "Out")
 
     assert _run(flow, tmp_path) == {"Out": [["take", 2], ["take", 4]]}
@@ -2211,19 +2151,11 @@ def test_every_use_of_a_queue_is_one_that_keeps_a_token_whole() -> None:
         "_tokens.hand_on",  # the token itself, from `send` or wfpy's own hand-over
         "runner.enqueue",  # `_Outlet`: a nested workflow's output, on its parent's queues
         "runner._feed_sub_plan",
-        "_constructs._choose",  # into the branch that is chosen; the other's is dropped
-        "_constructs._give_a_result",
-        "_constructs._take",  # a word of wfpy's own, the branch's name or True
-        "_constructs.fire",  # the same, taken
         "runner._step_workflow_instance",  # read from the record, its own already
         "_journal_runtime.replay_firing",  # read from the journal, its own already
     }
     reads = {
         "_action_runtime._try_fire_action",  # sealed again for the guard, and for the action
-        "_constructs._items",  # sealed again: going through it may change it
-        "_constructs.held",  # the names of the branches that were taken
-        "_constructs._result_due",  # the same
-        "_constructs.still_waiting",  # the same, for the line at the run's end
         "runner.execute_plan",  # the outputs, sealed again for the caller
         "runner._given_outputs",  # to the run's record, as JSON
         "runner._step_viewer",  # shown

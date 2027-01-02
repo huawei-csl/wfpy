@@ -60,8 +60,6 @@ described by:
     (the FSM state), `_wfpy_source_emitted`;
   - the `RuntimeActor`'s own: `fire_count`, `agent_fire_budget`,
     `chat_history`, `agent_cli_session_ids`;
-- **an `if_` and a `loop` keep none**: what is left of them to do is on queues
-  (`FifoPlan.inner_queues`), saved with the others;
 - **the shared context**: `context_store`, `context_journal`,
   `context_version`, `context_commit_seq`;
 - **every nested workflow's sub-plan**, recursively — a failure inside a child
@@ -92,9 +90,6 @@ firing that fails gives back what it took.
 raises, each token goes back to the head of its queue, in reverse order, so
 the queue is as it was. The same log is what phase 3 records as a step's
 `consumed`.
-
-An `if_` and a `loop` are wrapped as any other node is: their firings take tokens
-and give tokens, and run nothing else (`_constructs.py`).
 
 That is safe without holding the queues for the whole firing. One actor never
 fires twice at once (the scheduler keeps `running_actors`), and every queue
@@ -134,12 +129,17 @@ token carries is a whole file or none; a replayed one hands on the path the
 stopped run copied. The checkpoint and the trace name no queue for the
 child's output port, and the graph's fingerprint hashes each edge into it
 with the queues it puts on. The checkpoint and the journal's header record
-`graphScheme` (3; 2 before a port given to `if_()` or `loop()` was a
-connection) beside `wfpyVersion`; a checkpoint or journal of a wfpy
-before this change, or of a build of the same version from before it (no
-`graphScheme`), for a workflow with a nested workflow, has another graph
-and is refused in `_checkpoint_runtime.graph_changed`'s words for a run of
-another wfpy, with no migration.
+`graphScheme` (4: 2 since this change, 4 since the nodes that a loop of the
+body makes are numbered in the order they are made) beside `wfpyVersion`; a
+checkpoint or journal of a wfpy before this change, or of a build of the same
+version from before it (no `graphScheme`), for a workflow with a nested
+workflow, has another graph and is refused in
+`_checkpoint_runtime.graph_changed`'s words for a run of another wfpy, with no
+migration.
+
+A run folder that an earlier wfpy made of a workflow with `if_()` or `loop()`,
+which are gone, is refused on resume, at any step too, and the refusal says to
+start the workflow again (`_checkpoint_runtime.refuse_a_construct`).
 
 ### Write a checkpoint when a run fails
 
@@ -151,13 +151,6 @@ sketch below in three places:
   it once done. A failure inside leaves it set, and the checkpoint records it. A
   resumed run finishes that firing rather than starting it again: the child carries
   on its sub-plan without new input.
-- **An `if_` and a `loop` have no state.** What is left of them to do is on queues,
-  which the checkpoint has beside those of the connections (`FifoPlan.inner_queues`).
-  The checkpoint and the journal's header record `controlScheme` (3). A run of a
-  workflow with an `if_` or a `loop` that records another number, or none, was made by
-  a wfpy that ran them in another way, and is refused, with what to do
-  (`_checkpoint_runtime.refuse_another_scheme`). A run of a workflow with neither goes
-  on whatever it records.
 - **Paths are written as they are**, absolute. File tokens keep pointing into
   the failed run's `work/`, which stays where it is. `--copy-work` is not
   implemented.
@@ -326,12 +319,11 @@ recorded, and `replayed: true` when the firing was replayed.
 
 Step N is what the trace's first N steps hold, by this rule, for every N
 and every run, and step 0 is the run's start: nothing is replayed. A step
-is taken at the end of a top-level firing, an `if_`'s, a `loop`'s and those of
-the nodes in them included. A nested workflow is one step at the end of its own
-firing, and has none for the firings inside it: a stop at once that cuts a firing
-inside one leaves the firings that ended in it in the journal, whole, and in no
-step. A run again at any step fires them again, with the code as it is
-now: an edited node runs as edited.
+is taken at the end of a top-level firing. A nested workflow is one step at the
+end of its own firing, and has none for the firings inside it: a stop at once
+that cuts a firing inside one leaves the firings that ended in it in the
+journal, whole, and in no step. A run again at any step fires them again,
+with the code as it is now: an edited node runs as edited.
 
 ### Continuing a run from its journal
 
@@ -349,11 +341,7 @@ there fires again (`error.firingsEndedPastTheStep`: each `instance`,
 from that checkpoint, restored first, and its own journal. A run that
 finished is not continued, and a run whose checkpoint is written but not
 resumable is not either (its journal could not replay the state that
-stopped the checkpoint). Nor is a run stopped by a number or `None` sent to a
-`loop`: the value waits on the loop's queue and would stop it again. Its
-checkpoint is not resumable and says why (`stopsAgain`), its record says
-`resumeBy: "none"`, and `resumableAtStep` is the last step before the value was
-sent.
+stopped the checkpoint).
 
 Like a checkpoint, a continuation keeps what ended: a node edited after the
 stop runs as edited only in the firings the stop cut, and the wiring cannot

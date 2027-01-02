@@ -275,34 +275,6 @@ VALUE_EDITS = [
         id="connect-target",
     ),
     pytest.param(
-        "createIf",
-        {"workflow": "flow", "name": "choice"},
-        "condition_expr",
-        '    choice = wfpy.if_(("a", "b"))',
-        id="createIf",
-    ),
-    pytest.param(
-        "createLoop",
-        {"workflow": "flow", "name": "each"},
-        "iterable_expr",
-        '    each = wfpy.loop(("a", "b"))',
-        id="createLoop",
-    ),
-    pytest.param(
-        "wrapInIf",
-        {"workflow": "flow", "node_names": ["single"]},
-        "condition_expr",
-        '    if_1 = wfpy.if_(("a", "b"))',
-        id="wrapInIf",
-    ),
-    pytest.param(
-        "wrapInLoop",
-        {"workflow": "flow", "node_names": ["single"]},
-        "iterable_expr",
-        '    loop_1 = wfpy.loop(("a", "b"))',
-        id="wrapInLoop",
-    ),
-    pytest.param(
         "createPort",
         {"workflow": "flow", "direction": "input", "portName": "Extra"},
         "portType",
@@ -341,8 +313,8 @@ def test_the_file_parses_after_an_edit_with_a_tuple(
 def test_no_edit_writes_a_starred_value(
     tmp_path: Path, op: str, args: dict, given_as: str, written: str
 ) -> None:
-    """Where it parses (`connect(*ITEMS, sink.In)`, `wfpy.loop(*ITEMS)`) it
-    is as many arguments as `ITEMS` has items; elsewhere it is no Python."""
+    """Where it parses (`connect(*ITEMS, sink.In)`) it is as many arguments
+    as `ITEMS` has items; elsewhere it is no Python."""
     answer, text = _edited(tmp_path, op, **_with_value(args, given_as, "*ITEMS"))
     assert answer["status"] == "error", answer
     assert answer["diagnostic"]["code"] == "invalid_expression", answer

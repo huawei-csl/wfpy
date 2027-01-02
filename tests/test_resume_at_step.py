@@ -14,7 +14,8 @@ from typing import Any
 
 import pytest
 
-from wfpy import Port, action, connect, guard, loop, run, task, workflow
+from send_values import Sends
+from wfpy import Port, action, connect, guard, run, task, workflow
 
 
 class Calls:
@@ -267,7 +268,7 @@ def test_replay_stops_when_inputs_differ(tmp_path: Path) -> None:
     assert outputs["Out"] == [2, 204, 206, 208]
 
 
-def test_a_loop_and_a_child_workflow_are_resumed_at_a_step(tmp_path: Path) -> None:
+def test_a_child_workflow_given_three_is_resumed_at_a_step(tmp_path: Path) -> None:
     calls = Calls()
 
     @task
@@ -289,11 +290,10 @@ def test_a_loop_and_a_child_workflow_are_resumed_at_a_step(tmp_path: Path) -> No
 
     @workflow(outputs={"Out": int})
     def flow():
-        lp = loop([1, 2, 3])
-        with lp:
-            ch = child()
-            connect(lp.item, ch.In)
-            connect(ch.Out, "Out")
+        numbers = Sends(values=[1, 2, 3])
+        ch = child()
+        connect(numbers.Out, ch.In)
+        connect(ch.Out, "Out")
 
     out = tmp_path / "wf-out"
     assert run(flow, out_dir=str(out), run_id="first")["Out"] == [10, 20, 30]

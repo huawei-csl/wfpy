@@ -4,22 +4,20 @@ Not collected by pytest (no ``test_`` name): ``tests/test_run_interrupts.py``
 runs it with a few passes; the long form is run by hand, a thousand passes
 or more on each Python::
 
-    python tests/manual/storm_run_interrupts.py --shape worker --passes 1000 <folder>
-    python tests/manual/storm_run_interrupts.py --shape loop --passes 1000 <folder>
+    python tests/manual/storm_run_interrupts.py --passes 1000 <folder>
 
-Each pass calls ``run()`` on a small workflow (``worker``: Src -> A -> B,
-three tokens, four workers, A sleeping 5 ms; ``loop``: A and B in a
-``loop()`` body); a sender process,
-told the pass began, waits a random time within the length of a pass and
-sends one SIGINT, now and then a second one at once after it. What each pass
-ended with is counted: the run's outputs, ``RunStopped``, another
-``KeyboardInterrupt`` (one that came before the run started or after it
-ended, or in this script's own code between two passes), or anything
-else. After each pass, from another thread: a lock of the plan left held,
-a lock of the process (``concurrent.futures``', ``threading``'s,
-``logging``'s) left held, a thread of the run still alive, SIGINT's handler
-not Python's own again; a pass that does not end within ``HANG_S`` ends the
-storm with what it has counted.
+Each pass calls ``run()`` on a small workflow (Src -> A -> B, three tokens,
+four workers, A sleeping 5 ms); a sender process, told the pass began, waits
+a random time within the length of a pass and sends one SIGINT, now and then
+a second one at once after it. What each pass ended with is counted: the
+run's outputs, ``RunStopped``, another ``KeyboardInterrupt`` (one that came
+before the run started or after it ended, or in this script's own code
+between two passes), or anything else. After each pass, from another thread:
+a lock of the plan left held, a lock of the process
+(``concurrent.futures``', ``threading``'s, ``logging``'s) left held, a
+thread of the run still alive, SIGINT's handler not Python's own again; a
+pass that does not end within ``HANG_S`` ends the storm with what it has
+counted.
 
 Prints one JSON line; exits 0 when nothing but the outcomes above was seen.
 """
@@ -41,7 +39,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from wfpy import Port, action, connect, guard, loop, runner, task, workflow
+from wfpy import Port, action, connect, guard, runner, task, workflow
 from wfpy._stop_runtime import RunStopped
 
 BOUND_S = 5.0
@@ -106,16 +104,6 @@ def flat() -> None:
     connect(b.Out, "Out")
 
 
-@workflow(outputs={"Out": int}, max_workers=4)
-def looped() -> None:
-    lp = loop([1, 2, 3])
-    with lp:
-        a, b = A(), B()
-        connect(lp.item, a.In)
-        connect(a.Out, b.In)
-        connect(b.Out, "Out")
-
-
 PLANS: list[Any] = []
 #: stderr as it was, for this script's own traceback.
 _SAID_ERR: list[int] = []
@@ -156,7 +144,7 @@ def check(plans: list[Any]) -> list[str]:
             ("scheduler condition", plan._scheduler_condition),
             ("parallel lock", plan._parallel_lock),
             ("context lock", plan._context_lock),
-        ] + [(f"queue {q.id}", q._lock) for q in (*plan.all_queues, *plan.inner_queues)]
+        ] + [(f"queue {q.id}", q._lock) for q in plan.all_queues]
         wrong += [f"held: {name}" for name, lock in locks if not _free(lock)]
     for module, name in (
         (cft, "_global_shutdown_lock"),
@@ -200,7 +188,6 @@ GOOD = {
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("folder")
-    parser.add_argument("--shape", choices=("worker", "loop"), default="worker")
     parser.add_argument("--passes", type=int, default=1000)
     parser.add_argument("--twice", type=float, default=0.1, help="share of passes sent two SIGINTs")
     args = parser.parse_args()
@@ -208,7 +195,6 @@ def main() -> int:
     logging.disable(logging.WARNING)
     # A library's run: a stop at once signals no process (the sender, a
     # child of this one, lives through every pass).
-    wf = flat if args.shape == "worker" else looped
     out = Path(args.folder)
     out.mkdir(parents=True, exist_ok=True)
 
@@ -225,7 +211,7 @@ def main() -> int:
         os.write(said, (line + "\n").encode())
 
     def quiet_run(rid: str) -> Any:
-        return runner.run(wf, out_dir=out, run_id=rid)
+        return runner.run(flat, out_dir=out, run_id=rid)
 
     spans = []
     for i in range(5):
@@ -257,7 +243,6 @@ def main() -> int:
                     json.dumps(
                         {
                             "python": sys.version.split()[0],
-                            "shape": args.shape,
                             "passes": sum(counts.values()),
                             "counts": dict(counts),
                             "hang": stacks[:800],
@@ -337,7 +322,6 @@ def main() -> int:
             {
                 "python": sys.version.split()[0],
                 "gil": getattr(sys, "_is_gil_enabled", lambda: True)(),
-                "shape": args.shape,
                 "passes": args.passes,
                 "span_ms": round(span * 1000, 1),
                 "counts": dict(counts),

@@ -20,7 +20,7 @@ from wfpy.graph import export_graph_json
 from wfpy.runner import _build_workflow_graph
 from wfpy.sidecar import _handle_request
 
-HEAD = """from wfpy import Port, connect, if_, loop, task, workflow
+HEAD = """from wfpy import Port, connect, task, workflow
 
 
 @task
@@ -45,13 +45,11 @@ def pair():
     return Make(), Make()
 
 
-@workflow(inputs={"Items": list, "Go": bool}, outputs={"Text": str})
+@workflow(inputs={"Given": str}, outputs={"Text": str})
 def flow() -> None:
     a = Make()
     b = Take()
     size = len("abc")
-    each = loop()
-    cond = if_()
 """
 
 
@@ -59,15 +57,10 @@ def _actor(name: str, port: str) -> dict[str, str]:
     return {"type": "actor", "actor": name, "port": port}
 
 
-def _control(name: str, port: str) -> dict[str, str]:
-    return {"type": "control", "control": name, "port": port}
-
-
 #: Each form of an end, as the arguments of a request, for `from` and `to`.
 FORMS: dict[str, Any] = {
     "expression": lambda side, name, port: {f"{side}_expr": f"{name}.{port}"},
     "actor": lambda side, name, port: {f"{side}_port": _actor(name, port)},
-    "control": lambda side, name, port: {f"{side}_port": _control(name, port)},
     "text-port": lambda side, name, port: {f"{side}_port": f"{name}.{port}"},
     "id": lambda side, name, port: {
         {"from": "sourceId", "to": "targetId"}[side]: f"n:{name}:p:{port}"
@@ -126,20 +119,63 @@ def test_a_connection_of_two_nodes_is_written_in_every_form(file: Path, form: st
     assert file.read_text(encoding="utf-8") == HEAD + "    connect(a.Out, b.In)\n"
 
 
-def test_a_workflow_s_own_port_and_a_control_are_ends_too(file: Path) -> None:
-    items = {"type": "workflow", "name": "Items"}
-    assert _ask(file, "connect", from_port=items, to_port=_control("each", "iter")).status == "ok"
-    reply = _ask(
-        file, "connect", from_port=_control("each", "item"), to_port=_control("cond", "cond")
-    )
-    assert reply.status == "ok"
+def test_a_workflow_s_own_port_is_an_end_too(file: Path) -> None:
+    given = {"type": "workflow", "name": "Given"}
+    assert _ask(file, "connect", from_port=given, to_port=_actor("b", "In")).status == "ok"
     text = {"type": "workflow", "name": "Text"}
     assert _ask(file, "connect", from_port=_actor("a", "Out"), to_port=text).status == "ok"
     assert file.read_text(encoding="utf-8") == HEAD + (
-        '    connect("Items", each.iter)\n'
-        "    connect(each.item, cond.cond)\n"
-        '    connect(a.Out, "Text")\n'
+        '    connect("Given", b.In)\n    connect(a.Out, "Text")\n'
     )
+
+
+@pytest.mark.parametrize("form", ["{}_expr", "short"])
+def test_a_workflow_s_own_port_may_be_given_as_its_name_alone(file: Path, form: str) -> None:
+    """The line says the port: the name alone would be a NameError."""
+    keys = ("source", "target") if form == "short" else ("from_expr", "to_expr")
+    for ends in (("Given", "b.In"), ("a.Out", "Text")):
+        request = dict(zip(keys, ends))
+        said = _ask(file, "checkConnection", **request).diagnostic
+        assert [end for end in (said["sourceExpr"], said["targetExpr"]) if end not in ends] == [
+            f'"{next(end for end in ends if "." not in end)}"'
+        ]
+        assert _ask(file, "connect", **request).status == "ok"
+    lines = '    connect("Given", b.In)\n    connect(a.Out, "Text")\n'
+    assert file.read_text(encoding="utf-8") == HEAD + lines
+    assert _ask(file, "deleteEdge", **{keys[0]: "Given", keys[1]: "b.In"}).status == "ok"
+
+
+def test_a_name_that_the_body_gives_a_port_is_written_as_it_is(file: Path) -> None:
+    body = "    Given = a.Out\n"
+    file.write_text(HEAD + body, encoding="utf-8")
+    assert _ask(file, "connect", source="Given", target="b.In").status == "ok"
+    assert file.read_text(encoding="utf-8") == HEAD + body + "    connect(Given, b.In)\n"
+
+
+@pytest.mark.parametrize("op", ["connect", "checkConnection"])
+@pytest.mark.parametrize(
+    "ends, code, message",
+    [
+        (
+            ("Nobody", "b.In"),
+            "name_not_bound",
+            "Nothing in this file is called 'Nobody': the connection uses it. Define or import "
+            "it, then try again.",
+        ),
+        (
+            ("Text", "b.In"),
+            "invalid_source_direction",
+            '"Text" cannot give a value: it is an output of the workflow. Use "Given".',
+        ),
+    ],
+    ids=["no-port", "the-other-side"],
+)
+def test_a_name_alone_that_is_no_port_there_is_refused(
+    file: Path, ends: tuple[str, str], code: str, message: str, op: str
+) -> None:
+    reply = _ask(file, op, source=ends[0], target=ends[1])
+    assert (reply.status, reply.diagnostic["code"], reply.message) == ("error", code, message)
+    assert file.read_text(encoding="utf-8") == HEAD
 
 
 @pytest.mark.parametrize(
@@ -178,14 +214,7 @@ def test_a_check_with_an_end_left_out_is_no_connection_that_is_fine(
         ("deleteNode", {"name": "nobody"}),
         ("renameNode", {"old": "nobody", "new": "c"}),
         ("updateNodeParameter", {"entity": "nobody", "parameterName": "k", "newValue": "1"}),
-        ("moveNode", {"name": "nobody", "target_control": "each", "target_scope": "body"}),
-        ("wrapInIf", {"node_names": ["nobody"], "condition_expr": "True"}),
-        ("wrapInLoop", {"node_names": ["nobody"], "iterable_expr": "[1]"}),
-        ("unwrapControl", {"name": "nobody"}),
-        (
-            "createNode",
-            {"type": "Make", "name": "c", "scope_control": "nobody", "scope_branch": "then"},
-        ),
+        ("moveNode", {"name": "nobody", "target_control": "", "target_scope": "root"}),
     ],
 )
 def test_no_other_op_writes_for_a_node_that_is_not_there(

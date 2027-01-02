@@ -875,7 +875,12 @@ def test_a_lora_read_where_it_is_and_not_there_refuses_the_run_with_no_host(
         _plan_of(_flow(_illustrator("vega", options={"loras": {"gone": 1}}))), source
     )
     missing.unlink()
-    _models_needed.check(needed, only_held_back=True)
+    REGISTRY.run_started()
+    try:
+        _models_needed.check(needed, only_held_back=True)
+    finally:
+        # The check is a run's: the host it asked ends with the run.
+        REGISTRY.run_finished()
     gone = {e.row["name"]: e for e in needed.entries}["gone"]
     assert gone.row["state"] == "not-cached" and gone.row["pull"] is None
     text = _models_needed.refusal(needed, source)

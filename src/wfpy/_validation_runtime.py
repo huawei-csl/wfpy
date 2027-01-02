@@ -14,11 +14,14 @@ import sys
 from collections.abc import Iterable
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from wfpy._project_imports import from_source
 from wfpy._stdio_runtime import say
 from wfpy.types import PortDescriptor
+
+if TYPE_CHECKING:
+    from wfpy.core import WorkflowDef
 
 logger = logging.getLogger("wfpy")
 
@@ -501,15 +504,13 @@ def told_to_the_person(exc: BaseException) -> str | None:
     - a file a token names, gone when wfpy copies it (`FileGone`);
     - a value sent on a port that cannot be copied (`_tokens.TokenNotCopied`):
       the task that made it has returned, and the traceback shows only wfpy.
-    - what an ``if_`` or a ``loop`` is given, or a ``loop`` is sent, that it
-      cannot use (``graph.ControlRefused``), and one with a value and a
-      connection (``graph.TwoSources``);
+    - a call of ``if_()`` or of ``loop()``, which wfpy no longer has
+      (``graph.ControlRefused``);
     - a node, or its class, that does what the model forbids
       (``_node_rules.NodeRuleBroken``), which says its place in the source;
     - a port a workflow's body used as a value (``_port_value.PortIsNoValue``);
     - a connection that a rule of the model forbids, refused as the workflow
-      is built, before anything is made (``graph.ConnectionRefused``), and a
-      name that an ``if_`` or a ``loop`` does not have (``graph.NoSuchPort``).
+      is built, before anything is made (``graph.ConnectionRefused``).
     """
     from wfpy._generation_runtime import InputRefused
     from wfpy._http_media_runtime import Failure
@@ -524,7 +525,7 @@ def told_to_the_person(exc: BaseException) -> str | None:
     from wfpy._port_value import PortIsNoValue
     from wfpy._tokens import TokenNotCopied
     from wfpy.connectors import SettingRefused
-    from wfpy.graph import ConnectionRefused, ControlRefused, NoSuchPort, TwoSources
+    from wfpy.graph import ConnectionRefused, ControlRefused
 
     said = refusal(exc)
     if said is not None:
@@ -543,22 +544,64 @@ def told_to_the_person(exc: BaseException) -> str | None:
         NodeRuleBroken,
         TokenNotCopied,
         ControlRefused,
-        TwoSources,
         PortIsNoValue,
         ConnectionRefused,
-        NoSuchPort,
     )
     return str(exc) if isinstance(exc, told) else None
 
 
-def check_input_names(workflow: str, accepted: Iterable[str], inputs: dict[str, Any]) -> None:
-    """Refuse an input name the workflow does not have (*accepted*: the
-    names its plan takes a token on), naming those it has."""
-    names = sorted(accepted)
+def check_input_names(wf_def: WorkflowDef, read: Iterable[str], inputs: dict[str, Any]) -> None:
+    """Refuse a value that no node would be given, naming the inputs that this
+    build reads (*read*: the names its plan takes a token on). The workflow does
+    not declare the input, or it does and nothing is connected to it: the
+    `connect()` may be in the arm of an `if` that the arguments leave out."""
+    names, workflow = sorted(read), wf_def.name or ""
+    code = wf_def.body_code
+    takes = code is not None and code.co_argcount + code.co_kwonlyargcount > 0
+    given = " with these arguments" if takes else ""
+    listed = ", ".join(names)
     for name in inputs:
-        if name not in names:
-            has = f"its inputs are {', '.join(names)}" if names else "it has no inputs"
-            raise refused(ValueError(f"workflow {workflow!r} has no input {name!r}; {has}"))
+        if name in names:
+            continue
+        if name in wf_def.input_names:
+            has = f"the inputs it reads are {listed}" if names else "it reads no input"
+            raise refused(ValueError(
+                f"nothing reads the input {name!r}{given}, though workflow {workflow!r} "
+                f"declares it; {has}. {_how_it_is_read(wf_def, name, takes)}"
+            ))  # fmt: skip
+        if set(wf_def.input_names) <= set(names):
+            has = f"its inputs are {listed}" if names else "it has no inputs"
+        elif names:
+            has = f"the inputs it reads{given} are {listed}"
+        else:
+            has = f"it reads no input{given}"
+        raise refused(ValueError(f"workflow {workflow!r} has no input {name!r}; {has}"))
+
+
+def _how_it_is_read(wf_def: WorkflowDef, name: str, takes: bool) -> str:
+    """What to do about the input *name*, which nothing of this build reads:
+    the block of the body whose `connect()` takes it is said, where the source
+    shows one. *takes*: whether the workflow has arguments, which are their
+    defaults in a workflow that is run on its own."""
+    from wfpy._block_frames import Sources
+
+    code = wf_def.body_code
+    sources = Sources()
+    body = sources.body(code.co_filename, code.co_firstlineno) if code is not None else None
+    block = sources.connects_input(body, name) if body is not None else None
+    if body is not None and block is not None:
+        where = (
+            f"The connect() of {name!r} is under the \"{block.kind}\" at line {block.line} "
+            f"of {Path(body.file).name}. "
+        )
+        if takes:
+            return f"{where}Leave the input out, or change the defaults of the arguments."
+        return f"{where}Leave the input out, or connect it to a node outside that block."
+    if takes:
+        return (
+            "Leave the input out, connect it to a node, or change the defaults of the arguments."
+        )
+    return "Leave the input out, or connect it to a node."
 
 
 def _find_nearest_file(start_dir: str, filename: str) -> str | None:

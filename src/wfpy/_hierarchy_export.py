@@ -16,9 +16,12 @@ builds its outline from the same tree.
 from __future__ import annotations
 
 import inspect
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from wfpy.core import WorkflowDef
+
+if TYPE_CHECKING:
+    from wfpy._block_frames import Sources
 
 # Deeper than any real hierarchy; a guard against a workflow that nests itself.
 MAX_DEPTH = 32
@@ -33,9 +36,14 @@ def _definition_file(wf_def: WorkflowDef) -> str | None:
 
 
 def _count_nodes(exported: dict[str, Any]) -> int:
-    """The workflow's own nodes -- its actors and control nodes, not its ports."""
+    """The workflow's own nodes, not its ports nor those of a part of its body
+    that was not built."""
     nodes = (exported.get("graph") or {}).get("nodes") or []
-    return sum(1 for node in nodes if node.get("kind") not in ("wf-input", "wf-output"))
+    return sum(
+        1
+        for node in nodes
+        if node.get("kind") not in ("wf-input", "wf-output") and not node.get("inactive")
+    )
 
 
 def _nested_instances(graph: Any) -> list[tuple[str, Any]]:
@@ -60,9 +68,11 @@ def _export_instance(
     node_id: str | None,
     source_path: str | None,
     lineage: tuple[str, ...],
+    sources: Sources,
     instance: Any = None,
 ) -> dict[str, Any]:
-    from wfpy.graph import ConnectionRefused, TwoSources, export_graph_json
+    from wfpy._graph_export import ROOT_SCOPE
+    from wfpy.graph import ConnectionRefused, export_graph_json
     from wfpy.runner import _build_workflow_graph, nested_workflow_arguments
 
     entry: dict[str, Any] = {
@@ -76,8 +86,8 @@ def _export_instance(
         # A nested instance with the arguments its parent's call gave it.
         args, kwargs = nested_workflow_arguments(instance)
         graph = _build_workflow_graph(wf_def, args, kwargs)
-        exported = export_graph_json(graph)
-    except (ConnectionRefused, TwoSources) as exc:
+        exported = export_graph_json(graph, (args, kwargs), sources)
+    except ConnectionRefused as exc:
         if not path:
             raise  # the root's own: `wfpy plan` says it, or draws it (`partial`)
         entry["error"] = str(exc)
@@ -93,7 +103,7 @@ def _export_instance(
         child_path = [*path, name]
         definition = getattr(rec.instance, "_wfpy_definition", None) or {}
         child_source = definition.get("file") or _definition_file(child_def)
-        child_node_id = f"node:{rec.scope_id}:{name}"
+        child_node_id = f"node:{ROOT_SCOPE}:{name}"
         if len(child_path) > MAX_DEPTH or child_def.name in lineage:
             entry["children"].append(
                 {
@@ -113,14 +123,18 @@ def _export_instance(
                 child_node_id,
                 child_source,
                 (*lineage, child_def.name),
+                sources,
                 rec.instance,
             )
         )
     return entry
 
 
-def export_hierarchy(wf_def: WorkflowDef, source_path: str | None = None) -> dict[str, Any]:
+def export_hierarchy(
+    wf_def: WorkflowDef, source_path: str | None = None, unbuilt: bool = False
+) -> dict[str, Any]:
     """The root's graph export, plus ``hierarchy``: the root and every nested instance.
+    ``unbuilt`` is `_block_frames.Sources`'.
 
     ``hierarchy`` is a tree. Each entry has its ``path`` of instance names from
     the root (``[]`` for the root), ``workflowName``, ``sourcePath`` (the file
@@ -130,9 +144,11 @@ def export_hierarchy(wf_def: WorkflowDef, source_path: str | None = None) -> dic
     elaborate has ``error`` instead of a graph; one past the depth guard, or a
     workflow nesting itself, has ``truncated``.
     """
-    root = _export_instance(
-        wf_def, [], None, source_path or _definition_file(wf_def), (wf_def.name,)
-    )
+    from wfpy._block_frames import Sources
+
+    source_path = source_path or _definition_file(wf_def)
+    sources = Sources(unbuilt)
+    root = _export_instance(wf_def, [], None, source_path, (wf_def.name,), sources)
     exported = root.pop("graph", None)
     if exported is None:
         raise RuntimeError(root.get("error") or f"workflow {wf_def.name!r} did not elaborate")

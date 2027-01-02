@@ -19,7 +19,7 @@ from typing import Any
 import pytest
 
 import wfpy
-from wfpy import File, Port, action, connect, guard, if_, loop, run, task, viewer, workflow
+from wfpy import File, Port, action, connect, guard, run, task, viewer, workflow
 from wfpy._node_rules import NodeRuleBroken
 
 #: What each firing below took, in the order they fired.
@@ -120,39 +120,6 @@ class Keep:
         TOOK.append(("keep", value))
 
 
-@task
-class Word:
-    word: str
-    sent: bool = False
-
-    class Ports:
-        Out = Port[str](direction="out")
-
-    @action(consumes={}, produces={"Out": 1})
-    @guard(lambda self: not self.sent)
-    def say(self) -> str:
-        self.sent = True
-        return self.word
-
-
-@task
-class Either:
-    """The one of two branches that ran."""
-
-    class Ports:
-        Then = Port[str](direction="in")
-        Else = Port[str](direction="in")
-        Out = Port[str](direction="out")
-
-    @action(consumes={"Then": 1}, produces={"Out": 1})
-    def from_then(self, value: str) -> str:
-        return value
-
-    @action(consumes={"Else": 1}, produces={"Out": 1})
-    def from_else(self, value: str) -> str:
-        return value
-
-
 @viewer
 class Show:
     class Ports:
@@ -205,52 +172,12 @@ def _a_nested_workflows_file() -> None:
     connect(i.Out, "Out")
 
 
-def _an_if() -> None:
-    g = Give(values=[None])
-    c, e = if_(g.Out), Either()
-    with c.then:
-        yes = Word(word="then")
-        connect(yes.Out, e.Then)
-    with c.else_:
-        no = Word(word="else")
-        connect(no.Out, e.Else)
-    connect(e.Out, "Out")
-
-
-def _an_ifs_result() -> None:
-    g = Give(values=[None])
-    c = if_(g.Out)
-    connect(g.Out, c.from_else)
-    connect(c.result, "Out")
-
-
-def _a_loops_items() -> None:
-    each = loop([None, "a"])
-    with each:
-        p = Pass()
-        connect(each.item, p.In)
-        connect(p.Out, "Out")
-
-
-def _a_list_with_none_sent_to_a_loop() -> None:
-    g = Give(values=[["a", None]])
-    each = loop(g.Out)
-    with each:
-        p = Pass()
-        connect(each.item, p.In)
-        connect(p.Out, "Out")
-
-
 THROUGH: dict[str, tuple[Callable[[], None], Any]] = {
     "a guard, asked with it": (_a_guard, [None, "a", None]),
     "an inferred action": (_an_inferred_action, [None]),
     "an action that takes two": (_two_tokens, [[None, None], [1, None]]),
     "a nested workflow, in and out": (_a_nested_workflow, [None, "a"]),
     "a nested workflow's output of files": (_a_nested_workflows_file, [None]),
-    "an if_, as a condition: false": (_an_if, ["else"]),
-    "an if_'s result": (_an_ifs_result, [None]),
-    "a loop's items": (_a_loops_items, [None, "a"]),
-    "a list sent to a loop": (_a_list_with_none_sent_to_a_loop, ["a", None]),
 }
 
 
@@ -291,22 +218,6 @@ def test_a_viewer_is_given_none(tmp_path: Path) -> None:
     lines = (tmp_path / "r" / "run.wf-journal.jsonl").read_text(encoding="utf-8").splitlines()
     fired = [entry for entry in map(json.loads, lines) if entry.get("actor") == "s"]
     assert sum(count for entry in fired for _queue, count, _digest in entry["consumed"]) == 2
-
-
-def test_none_sent_to_a_loop_is_no_list(tmp_path: Path) -> None:
-    """It is read, as any value a loop cannot go through: never an empty list."""
-
-    @workflow(outputs={"Out": object})
-    def flow() -> None:
-        g = Give(values=[None])
-        each = loop(g.Out)
-        with each:
-            p = Pass()
-            connect(each.item, p.In)
-            connect(p.Out, "Out")
-
-    with pytest.raises(TypeError, match="^g.Out sent None to the loop each, which needs a list"):
-        run(flow, out_dir=tmp_path)
 
 
 def test_an_agent_is_given_none_as_null(tmp_path: Path, mock_invoke_agent: dict[str, Any]) -> None:

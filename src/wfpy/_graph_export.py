@@ -4,13 +4,15 @@ from __future__ import annotations
 
 import inspect
 from collections.abc import Collection, Iterable, Mapping
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from wfpy import _source_text
-from wfpy._connection_rules import CONTROL_PORTS
 from wfpy._workflow_instance import UnresolvedWorkflowInstance
 from wfpy.core import TaskMeta, WorkflowDef, declared_port_exts
 from wfpy.types import Resource, infer_resource_kind, port_side
+
+if TYPE_CHECKING:
+    from wfpy._block_frames import Sources
 
 
 def _instance_type_name(instance: Any) -> str:
@@ -42,6 +44,28 @@ def _ext_field(ext: Any) -> dict[str, str]:
     its own beside ``type``; none when it declares none. The ``type`` stays
     the type (``File``)."""
     return {"ext": ext} if isinstance(ext, str) and ext else {}
+
+
+def _place_node(node: dict[str, Any], written_at: Mapping[str, Any] | None) -> None:
+    """Say where ``node`` is written, in the field the sidecar's export has it
+    in, ``location``: a node at the line of the body that makes it
+    (`_line_of_the_body`), a workflow's own port where it is declared. An
+    editor lists what is said of a node (`meta.diagnostics`) at this place, and
+    looks for none in the node's ``meta``, whose ``source`` is where its own
+    jump to a node goes."""
+    if written_at:
+        node["location"] = dict(written_at)
+
+
+def _line_of_the_body(graph: Any, rec: Any) -> dict[str, Any] | None:
+    """The line of the workflow's own body that made a node: for one that a
+    helper made, the body's call of the helper, since the helper's own line
+    (``_wfpy_source``) is the same for each call of it. The nodes that a `for`
+    makes have one line."""
+    code = graph.builder_code
+    if code is None or rec.made_at is None:
+        return None
+    return {"file": code.co_filename, "line": rec.made_at[0]}
 
 
 def _upsert_definition_annotation(
@@ -225,6 +249,19 @@ def _factory_parameter_entries(
     return parameters, definition_params
 
 
+def _values_given(
+    signature: inspect.Signature, args: tuple[Any, ...], kwargs: dict[str, Any]
+) -> dict[str, Any]:
+    """What each parameter of a workflow's ``def`` is in a body called with
+    ``args`` and ``kwargs``."""
+    try:
+        bound = signature.bind(*args, **kwargs)
+    except TypeError:
+        return {}
+    bound.apply_defaults()
+    return dict(bound.arguments)
+
+
 def _workflow_parameter_entries(
     rec: Any,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]] | None:
@@ -248,13 +285,7 @@ def _workflow_parameter_entries(
         return None
     from wfpy.runner import nested_workflow_arguments
 
-    args, kwargs = nested_workflow_arguments(rec.instance)
-    try:
-        bound = signature.bind(*args, **kwargs)
-        bound.apply_defaults()
-        values: dict[str, Any] = dict(bound.arguments)
-    except TypeError:
-        values = {}
+    values = _values_given(signature, *nested_workflow_arguments(rec.instance))
     definition = getattr(rec.instance, "_wfpy_definition", None)
     written: dict[str, dict[str, str]] = {}
     found = _source_text.function_at(definition)
@@ -955,54 +986,73 @@ def name_ports(node_id: str, ports: list[dict[str, Any]]) -> frozenset[str]:
     return both
 
 
-def _control_ports(graph: Any, node_id: str, kind: str) -> list[dict[str, Any]]:
-    """The ports of an `if_` or a `loop`, and, marked, each that it does not have
-    and that a connection of a workflow refused for it names: the ``out`` it had
-    before 1.5.0, a branch."""
-    from wfpy.graph import ControlPortInstance
-
-    ports: list[dict[str, Any]] = [
-        {
-            "id": f"port:{node_id}:{name}",
-            "name": name,
-            "direction": direction,
-            "type": type_name,
-            "role": "control",
-        }
-        for name, direction, type_name in CONTROL_PORTS[kind]
-    ]
-    named = {port["name"] for port in ports}
-    for conn in graph.connections:
-        for end, direction in ((conn.from_port, "out"), (conn.to_port, "in")):
-            if not isinstance(end, ControlPortInstance) or end.control_node_id != node_id:
-                continue
-            if end.port_name not in named:
-                named.add(end.port_name)
-                ports.append(
-                    {
-                        "id": f"port:{node_id}:{end.port_name}",
-                        "name": end.port_name,
-                        "direction": "out" if end.port_name == "out" else direction,
-                        "type": "any",
-                        "role": "control",
-                        "isErrored": True,
-                    }
-                )
-    return ports
+#: The scope of a workflow's body itself: every connection is in it, and every
+#: node that no `if` and no `for` of the body holds (`_block_frames`).
+ROOT_SCOPE = "scope:root"
 
 
-def export_graph_json(graph: Any) -> dict[str, Any]:
-    """Export a WorkflowGraph as a JSON-serializable dict (diagram IR)."""
-    from wfpy.graph import ControlPortInstance
+def _add_blocks(
+    drawn: dict[str, Any],
+    graph: Any,
+    arguments: tuple[tuple[Any, ...], dict[str, Any]],
+    sources: Sources | None,
+) -> None:
+    """Put the `if` and `for` blocks of the workflow's body in ``drawn`` as
+    frames (`_block_frames`). Only of a graph that a run's builder made: the one
+    a drawing makes of the source names no workflow (``definition``), and a
+    workflow written as a class has no body."""
+    code = graph.builder_code
+    if graph.definition is None or code is None:
+        return
+    values = _values_given(inspect.signature(graph.definition.builder_fn), *arguments)
+    add_blocks(drawn, graph, code.co_filename, code.co_firstlineno, values, sources)
 
+
+def add_blocks(
+    drawn: dict[str, Any],
+    graph: Any,
+    file: str,
+    line: int,
+    values: dict[str, Any],
+    sources: Sources | None = None,
+    ran: bool = True,
+) -> None:
+    """Put in ``drawn`` the frames of the body of the function at ``line`` of
+    ``file``, which made ``graph``: where each node and each connection was made
+    is the graph's. ``ran`` is whether the body ran to its end."""
+    from wfpy._block_frames import Sources, add_frames
+
+    body = (sources or Sources()).body(file, line)
+    if body is None:
+        return
+    made_at = {
+        f"node:{ROOT_SCOPE}:{name}": rec.made_at[0]
+        for name, rec in graph.actors.items()
+        if rec.made_at is not None
+    }
+    # A `connect()` of two ports joined already, which refuses the workflow, was
+    # made all the same.
+    made = [*graph.connections, *(again for _first, again in graph.duplicate_connections)]
+    written = [conn.called_at or conn.source or {} for conn in made]
+    connected_at = {at["line"] for at in written if at.get("file") == file}
+    add_frames(drawn, body, made_at, connected_at, values, ran)
+    if sources is not None and sources.unbuilt:
+        from wfpy._unbuilt_parts import add_unbuilt
+
+        add_unbuilt(drawn, body, made_at, connected_at, sources)
+
+
+def export_graph_json(
+    graph: Any,
+    arguments: tuple[tuple[Any, ...], dict[str, Any]] = ((), {}),
+    sources: Sources | None = None,
+) -> dict[str, Any]:
+    """Export a WorkflowGraph as a JSON-serializable dict (diagram IR).
+
+    ``arguments`` is what its builder was called with, and ``sources`` the files
+    that an export of several graphs has read."""
     nodes: list[dict[str, Any]] = []
     edges: list[dict[str, Any]] = []
-    scopes: list[dict[str, Any]] = []
-    node_scope_map: dict[str, str] = {}
-    edge_scope_map: dict[str, str] = {}
-    scope_children: dict[str, list[str]] = {}
-    scope_nodes: dict[str, list[str]] = {}
-    scope_edges: dict[str, list[str]] = {}
 
     # Every declared boundary port, connected or not, and any port that is
     # only connected by name.
@@ -1036,73 +1086,39 @@ def export_graph_json(graph: Any) -> dict[str, Any]:
     # Workflow I/O nodes
     for name in sorted(wf_inputs):
         node_id = f"wf:input:{name}"
-        node_scope_map[node_id] = "scope:root"
         nodes.append(
             {
                 "id": node_id,
                 "kind": "wf-input",
                 "label": name,
-                "scope": "scope:root",
+                "scope": ROOT_SCOPE,
                 "ports": [boundary_port(node_id, name, "out", graph.input_names)],
             }
         )
+        _place_node(nodes[-1], nodes[-1]["ports"][0].get("source"))
 
     for name in sorted(wf_outputs):
         node_id = f"wf:output:{name}"
-        node_scope_map[node_id] = "scope:root"
         nodes.append(
             {
                 "id": node_id,
                 "kind": "wf-output",
                 "label": name,
-                "scope": "scope:root",
+                "scope": ROOT_SCOPE,
                 "ports": [boundary_port(node_id, name, "in", graph.output_names)],
             }
         )
+        _place_node(nodes[-1], nodes[-1]["ports"][0].get("source"))
 
-    # The nodes and the `if_` and `loop` constructs, each listed after the
-    # workflow's own inputs and outputs in the order the body made them
-    # (`_creation_order`, which the plan follows too), whatever it is named.
+    # The nodes, listed after the workflow's own inputs and outputs in the
+    # order the body made them (`_creation_order`, which the plan follows too),
+    # whatever they are named.
     made_nodes: dict[tuple[str, str], dict[str, Any]] = {}
-
-    # Control nodes. The value of one is there where its call writes it: an
-    # editor shows it beside the name.
-    for record in graph.control_nodes.values():
-        control_meta: dict[str, Any] = {"controlKind": record.kind}
-        for key, value in (("condition", record.condition), ("iterable", record.iterable)):
-            if value is not None:
-                control_meta[key] = repr(value)
-        if record.notices:
-            control_meta["diagnostics"] = [dict(notice) for notice in record.notices]
-        if record.kind == "if":
-            made_nodes["control", record.node_id] = (
-                {
-                    "id": record.node_id,
-                    "kind": "if",
-                    "label": record.name,
-                    "scope": record.parent_scope_id,
-                    "ports": _control_ports(graph, record.node_id, "if"),
-                    "branches": dict(record.scopes),
-                    "meta": control_meta,
-                }
-            )
-        elif record.kind == "loop":
-            made_nodes["control", record.node_id] = (
-                {
-                    "id": record.node_id,
-                    "kind": "loop",
-                    "label": record.name,
-                    "scope": record.parent_scope_id,
-                    "ports": _control_ports(graph, record.node_id, "loop"),
-                    "body": record.scopes.get("body"),
-                    "meta": control_meta,
-                }
-            )
 
     # Actor nodes, and the names each has on both sides.
     both_sides: dict[str, Collection[str]] = {}
     for name, rec in graph.actors.items():
-        node_id = f"node:{rec.scope_id}:{name}"
+        node_id = f"node:{ROOT_SCOPE}:{name}"
         ports: list[dict[str, Any]] = []
         meta: dict[str, Any] = {}
         source_map: dict[str, Any] | None = None
@@ -1188,7 +1204,7 @@ def export_graph_json(graph: Any) -> dict[str, Any]:
             "kind": getattr(rec.meta, "kind", "workflow"),
             "label": name,
             "type": _instance_type_name(rec.instance),
-            "scope": rec.scope_id,
+            "scope": ROOT_SCOPE,
             "ports": ports,
             "meta": meta,
         }
@@ -1196,6 +1212,7 @@ def export_graph_json(graph: Any) -> dict[str, Any]:
             source_map = rec.instance._wfpy_source
         if source_map:
             meta["source"] = source_map
+        _place_node(node_entry, _line_of_the_body(graph, rec) or source_map)
         # What the node names -- its task class, its workflow -- which the
         # diagram opens for "go to definition" and a drill-down.
         definition = getattr(rec.instance, "_wfpy_definition", None)
@@ -1208,23 +1225,6 @@ def export_graph_json(graph: Any) -> dict[str, Any]:
     listed.update(dict.fromkeys(made_nodes))
     for entry in listed:
         nodes.append(made_nodes[entry])
-        node_scope_map[str(made_nodes[entry]["id"])] = str(made_nodes[entry]["scope"])
-
-    # Scopes
-    for scope in graph.scopes.values():
-        scope_children.setdefault(scope.id, [])
-        if scope.parent_id:
-            scope_children.setdefault(scope.parent_id, []).append(scope.id)
-        scope_nodes.setdefault(scope.id, [])
-        scope_edges.setdefault(scope.id, [])
-        scopes.append(
-            {
-                "id": scope.id,
-                "kind": scope.kind,
-                "parent": scope.parent_id,
-                "controlNodeId": scope.control_node_id,
-            }
-        )
 
     # Edges
     for conn in graph.connections:
@@ -1233,24 +1233,18 @@ def export_graph_json(graph: Any) -> dict[str, Any]:
         if isinstance(conn.from_port, str):
             from_node = f"wf:input:{conn.from_port}"
             from_port = f"port:{from_node}:out"
-        elif isinstance(conn.from_port, ControlPortInstance):
-            from_node = conn.from_port.control_node_id
-            from_port = f"port:{conn.from_port.control_node_id}:{conn.from_port.port_name}"
         else:
             inst_name = conn.from_port.actor_instance._wfpy_instance_name
-            node_id = f"node:{graph.actors[inst_name].scope_id}:{inst_name}"
+            node_id = f"node:{ROOT_SCOPE}:{inst_name}"
             from_node = node_id
             from_port = port_id(node_id, conn.from_port.port_name, "out", both_sides[node_id])
 
         if isinstance(conn.to_port, str):
             to_node = f"wf:output:{conn.to_port}"
             to_port = f"port:{to_node}:in"
-        elif isinstance(conn.to_port, ControlPortInstance):
-            to_node = conn.to_port.control_node_id
-            to_port = f"port:{conn.to_port.control_node_id}:{conn.to_port.port_name}"
         else:
             inst_name = conn.to_port.actor_instance._wfpy_instance_name
-            node_id = f"node:{graph.actors[inst_name].scope_id}:{inst_name}"
+            node_id = f"node:{ROOT_SCOPE}:{inst_name}"
             to_node = node_id
             to_port = port_id(node_id, conn.to_port.port_name, "in", both_sides[node_id])
 
@@ -1259,35 +1253,28 @@ def export_graph_json(graph: Any) -> dict[str, Any]:
                 "id": f"edge:{from_port}->{to_port}",
                 "from": from_port,
                 "to": to_port,
-                "scope": conn.scope_id,
+                "scope": ROOT_SCOPE,
                 "fromNode": from_node,
                 "toNode": to_node,
                 "source": conn.source,
             }
         )
-        edge_scope_map[f"edge:{from_port}->{to_port}"] = conn.scope_id
-
-    for node_id, scope_id in node_scope_map.items():
-        scope_nodes.setdefault(scope_id, []).append(node_id)
-
-    for edge_id, scope_id in edge_scope_map.items():
-        scope_edges.setdefault(scope_id, []).append(edge_id)
-
-    scopes = [
-        {
-            **scope,
-            "children": scope_children.get(scope["id"], []),
-            "nodes": scope_nodes.get(scope["id"], []),
-            "edges": scope_edges.get(scope["id"], []),
-        }
-        for scope in scopes
-    ]
 
     graph_payload: dict[str, Any] = {
         "id": f"wf:{graph.name}",
         "nodes": nodes,
         "edges": edges,
-        "subgraphs": scopes,
+        "subgraphs": [
+            {
+                "id": ROOT_SCOPE,
+                "kind": "root",
+                "parent": None,
+                "controlNodeId": None,
+                "children": [],
+                "nodes": [node["id"] for node in nodes],
+                "edges": [edge["id"] for edge in edges],
+            }
+        ],
     }
     if graph.factory_name or graph.factory_parameters:
         graph_payload["meta"] = {
@@ -1298,6 +1285,7 @@ def export_graph_json(graph: Any) -> dict[str, Any]:
                 else {}
             ),
         }
+    _add_blocks(graph_payload, graph, arguments, sources)
 
     return {
         "version": "1.1",

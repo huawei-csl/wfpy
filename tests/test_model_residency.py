@@ -29,7 +29,7 @@ from typing import Any, Callable, Iterator
 import pytest
 
 import fake_engine
-from wfpy import File, Port, action, agent, connect, connectors, guard, loop, run, task, workflow
+from wfpy import File, Port, action, agent, connect, connectors, guard, run, task, workflow
 from wfpy import _generation_runtime as gen
 from wfpy import _model_host as host_program
 from wfpy import _model_host_client as client
@@ -577,40 +577,6 @@ def test_two_models_that_do_not_fit_take_turns_through_a_run(
     # Six generations of 4 steps of 20 ms and at most six loads of 100 ms:
     # seconds, not the wait_timeout_s of a starved firing.
     assert took < 60
-
-
-def test_two_models_that_do_not_fit_take_turns_in_a_loop_body(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    A, B = _painter("a"), _painter("b")
-
-    @task
-    class Say:
-        class Ports:
-            In = Port[int](direction="in")
-            Out = Port[str](direction="out")
-
-        @action(consumes={"In": 1}, produces={"Out": 1})
-        def go(self, n: int) -> str:
-            return f"subject {n}"
-
-    @workflow(outputs={"A": File, "B": File})
-    def flow() -> None:
-        lp = loop([1, 2, 3])
-        with lp:
-            s, a, b = Say(), A(), B()
-            connect(lp.item, s.In)
-            connect(s.Out, a.Subject)
-            connect(s.Out, b.Subject)
-            connect(a.Image, "A")
-            connect(b.Image, "B")
-
-    source = _project(tmp_path, _tables(1000, "auto"))
-    out = run(flow, out_dir=str(tmp_path / "out"), run_id="r", source_path=source)
-    assert {k: len(v) for k, v in out.items()} == {"A": 3, "B": 3}
-    text = capsys.readouterr().out
-    assert "loading it again" not in text
-    assert len(re.findall(r"the run's local models:", text)) == 1
 
 
 def test_after_each_firing_through_a_run_says_the_release(

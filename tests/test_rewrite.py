@@ -209,31 +209,6 @@ inner_workflow = make_workflow()
         load_module(str(workflow_file))
 
 
-def test_create_node_in_nested_if_scope(tmp_path: Path) -> None:
-    source = """
-from wfpy import workflow, connect
-
-
-class B:
-    pass
-
-
-@workflow
-def demo():
-    if flag:
-        ctrl = wfpy.if_(flag)
-        with ctrl.then:
-            a = A()
-            connect(a.out, b.inp)
-"""
-    engine = _engine_from_source(tmp_path, source)
-    engine.create_node(workflow="demo", type="B", name="b", scope_control="ctrl", scope_branch="then")
-    engine.save()
-    updated = Path(engine.file_path).read_text(encoding="utf-8")
-    assert "b = B()" in updated
-    assert updated.index("a = A()") < updated.index("b = B()")
-
-
 def test_connect_inserts_after_assigns(tmp_path: Path) -> None:
     source = """
 from wfpy import workflow, connect
@@ -252,7 +227,7 @@ def demo():
     assert updated.index("b = B()") < updated.index("connect(a.out, b.inp)")
 
 
-def test_create_loop_removes_placeholder_pass(tmp_path: Path) -> None:
+def test_create_node_removes_placeholder_pass(tmp_path: Path) -> None:
     source = """
 from wfpy import workflow
 
@@ -262,12 +237,10 @@ A = object
 
 @workflow
 def demo():
-    ctrl = wfpy.loop(items)
-    with ctrl:
-        pass
+    pass
 """
     engine = _engine_from_source(tmp_path, source)
-    engine.create_node(workflow="demo", type="A", name="a", scope_control="ctrl", scope_branch="body")
+    engine.create_node(workflow="demo", type="A", name="a")
     engine.save()
     updated = Path(engine.file_path).read_text(encoding="utf-8")
     assert "pass" not in updated
@@ -290,48 +263,6 @@ def demo():
     engine.save()
     updated = Path(engine.file_path).read_text(encoding="utf-8")
     assert "connect(a.out, b.inp)" not in updated
-
-
-def test_unwrap_control_nested_in_if(tmp_path: Path) -> None:
-    source = """
-from wfpy import workflow
-
-
-@workflow
-def demo():
-    if flag:
-        ctrl = wfpy.if_(flag)
-        with ctrl.then:
-            a = A()
-"""
-    engine = _engine_from_source(tmp_path, source)
-    engine.unwrap_control(workflow="demo", name="ctrl")
-    engine.save()
-    updated = Path(engine.file_path).read_text(encoding="utf-8")
-    assert "with ctrl.then" not in updated
-    assert "a = A()" in updated
-
-
-def test_move_node_into_else_scope(tmp_path: Path) -> None:
-    source = """
-from wfpy import workflow
-
-
-@workflow
-def demo():
-    ctrl = wfpy.if_(flag)
-    with ctrl.then:
-        pass
-    with ctrl.else_:
-        pass
-    a = A()
-"""
-    engine = _engine_from_source(tmp_path, source)
-    engine.move_node(workflow="demo", name="a", target_control="ctrl", target_scope="else")
-    engine.save()
-    updated = Path(engine.file_path).read_text(encoding="utf-8")
-    assert "a = A()" in updated
-    assert updated.index("with ctrl.else_:") < updated.index("a = A()")
 
 
 def test_delete_node_scoped_to_workflow(tmp_path: Path) -> None:

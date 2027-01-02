@@ -372,8 +372,6 @@ def test_an_end_only_a_run_can_say_is_not_drawn_and_said(
 NO_PORT = """
 import contextlib
 
-from wfpy import if_, loop
-
 
 @task
 class Sink:
@@ -465,8 +463,7 @@ def _errored(nodes: list[dict[str, Any]], noted: str) -> dict[str, str]:
 
 
 def _refusals(graph: dict[str, Any]) -> list[dict[str, Any]]:
-    """The errors of a graph, without what it only warns of (`with loop([1]):`,
-    whose construct it does not draw)."""
+    """The errors of a graph, without what it only warns of."""
     return [error for error in graph["errors"] if error.get("severity") != "warning"]
 
 
@@ -493,10 +490,6 @@ def _refused_by_a_run(path: str) -> str | None:
         ('connect("Go", Up())', None),
         ('connect("Go", kid())', None),
         ("wire(a)", "a"),
-        ('turns = loop([1]); connect("Go", turns)', "turns"),
-        ('asked = if_("Go"); connect(asked, "R")', "asked"),
-        ('with loop([1]):\n        connect("Go", a)', "a"),
-        ('asked = if_("Go")\n    with asked.then:\n        connect("Go", a)', "a"),
         ('connect("Go", 3)', None),
         ("connect(None, a.In)", None),
         ('connect(b"Go", a.In)', None),
@@ -510,8 +503,7 @@ def test_an_end_that_is_no_port_is_said_as_a_run_refuses_it(
     of_a_node = "is the node" in str(refusal)
 
     graph = _sidecar(path)
-    # A `with loop([1]):` is a call that is not read: a warning beside it.
-    (said,) = [entry for entry in graph["errors"] if entry["severity"] == "error"]
+    (said,) = _refusals(graph)
     assert graph["partial"] is True
     assert (said["severity"], said["message"]) == ("error", refusal)
     assert said["code"] == ("node_not_port" if of_a_node else "not_a_port")
@@ -524,8 +516,7 @@ def test_an_end_that_is_no_port_is_said_as_a_run_refuses_it(
     assert _errored(graph["nodes"], "metadata") == ({node: refusal} if node else {})
     document = _static(path)
     assert [e["message"] for e in _refusals(document)][1:] == [refusal]
-    if node not in ("turns", "asked"):  # the document marks no `if_` or `loop`
-        assert _errored(document["nodes"], "meta") == ({node: refusal} if node else {})
+    assert _errored(document["nodes"], "meta") == ({node: refusal} if node else {})
 
 
 @pytest.mark.parametrize(
@@ -540,7 +531,6 @@ def test_an_end_that_is_no_port_is_said_as_a_run_refuses_it(
         ('connect("Go", to="R")', []),
         ("connect()", []),
         ("short(b)", ["b"]),
-        ("with loop([1]):\n        connect(a.Out, to=b.In)", ["a", "b"]),
         # By another name, and with what it gives back kept.
         ("wfpy.connect(a.Out, to=b.In)", ["a", "b"]),
         ("w.connect(b.In)", ["b"]),

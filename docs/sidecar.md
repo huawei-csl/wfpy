@@ -73,18 +73,17 @@ The graph is read from the source and nothing is run, so it is there for a
 file that does not import. It is one a reader can draw:
 
 - `nodes` lists the workflow's own inputs and outputs first (inputs by name,
-  then outputs by name), then the instances, `if_` and `loop` constructs
-  included, in the order written. An instance is a call assigned to a name:
-  `a = A()`, or each of `a, b = A(), B()`. `wfpy plan --format graph` and the
-  drawing of a file that does not import list them in the same order.
+  then outputs by name), then the instances, in the order written. An
+  instance is a call assigned to a name: `a = A()`, or each of
+  `a, b = A(), B()`. `wfpy plan --format graph` and the drawing of a file that
+  does not import list them in the same order.
 - Every node has `ports`. An instance's are those its class declares in
-  `class Ports:` (a nested workflow's `inputs` and `outputs`, a `loop` or
-  `if_`'s own), followed through the project's imports, then any port a
-  connection names that the declaration does not have. A port that declares
-  an extension, by `ext=` or by its type (`Port[File(ext=".png")]`), says it
-  as `ext` beside its `type` (`"type": "File", "ext": ".png"`), as the
-  runtime's graph does; one written by a name (`ext=PNG`) is not followed,
-  and a port of none has no `ext`.
+  `class Ports:` (a nested workflow's `inputs` and `outputs`), followed
+  through the project's imports, then any port a connection names that the
+  declaration does not have. A port that declares an extension, by `ext=` or
+  by its type (`Port[File(ext=".png")]`), says it as `ext` beside its `type`
+  (`"type": "File", "ext": ".png"`), as the runtime's graph does; one written
+  by a name (`ext=PNG`) is not followed, and a port of none has no `ext`.
 - The `id` of a port is the `portId` an edge ends on, so each end of each edge
   is a port of a node of the graph, and no two ports of a graph share an id.
   A port of a node is `n:<node>:p:<port>`, the workflow's own `wf:<port>`. A
@@ -110,6 +109,9 @@ file that does not import. It is one a reader can draw:
   made of the ids of its ends. The queues of a run, its trace, its checkpoint
   and its journal are named `a.Image-->b.Image` as before: the arrow says the
   side.
+- `wfpy plan --format graph` says each `if` and each `for` of the body as a
+  frame, in `subgraphs` ("The frames of an `if` and a `for`" below). The
+  `scope` of a node is the frame it is in, and its `id` does not change.
 - An end written as a string is a port of the workflow, whatever the string
   holds, as in a run: `connect("a.b", up.In)` starts at the port `a.b`, not at
   a port `b` of a node `a`. An edit is read the same way: `"a.b"` in quotes,
@@ -142,11 +144,14 @@ file that does not import. It is one a reader can draw:
   are no reason to say it.
   `deleteEdge` and `deleteNode` refuse to take out one of the connections that
   one comprehension makes (code `edge_not_alone`).
-- Only the statements of the builder's own body are read (with a `with`
-  scope's and those of a helper function of the project it calls), never a
-  Python `if`, `for`, `while` or `try` block: a node made or a `connect()`
-  written inside one is not in the graph, though a run makes it. Write the
-  branches and loops of the graph with `if_()` and `loop()`, which are drawn.
+- The statements of the builder's own body are read, with those of its `if`s, of
+  its `for`s and of a `with` block, and those of a helper function of the project
+  it calls, never a `while`, a `try` or a `match` block: a node made or a
+  `connect()` written inside one is not in the graph, though a run makes it.
+- The `if`s and the `for`s of the body are in `scopes`, as `wfpy plan --format
+  graph` has them in `subgraphs` ("The frames of an `if` and a `for`" below), with
+  the ids that the nodes and the edges have here. A workflow that has none of them
+  has no `scopes`.
 
 ```json
 {
@@ -183,12 +188,7 @@ file that does not import. It is one a reader can draw:
 A workflow input has direction `out` and an output `in`: inside the workflow
 an input is where tokens come out. A port whose direction the source leaves
 open (`Port[int]()`) is an output by the names `out`, `output`, `result`,
-`report` and `summary`, and an input by any other, as at run time. A `loop` or
-`if_` node carries the `label` the runtime names it by (`loop`, `loop_1`,
-`if`); its `id` is the name the source binds it to, which the ops go by. Its
-ports are an `if_`'s `cond`, `from_then`, `from_else` and `result`, and a `loop`'s
-`iter` and `item`. The `out` both had before 1.5.0 is a port of it only where a
-connection of the source still names it, and has `isErrored`.
+`report` and `summary`, and an input by any other, as at run time.
 
 Such a port is deprecated, and the graph says so as the runtime does when the
 class is defined. Every node of a class that declares one has a warning for
@@ -233,12 +233,9 @@ the graph says it as an error, in the run's words and at the `connect()`:
 | `invalid_source_direction` | comes from a port that only takes |
 | `invalid_target_direction` | goes into a port that only gives |
 | `port_not_declared` | names a port of the workflow by a string that is none of its `inputs=` (a source) or its `outputs=` (a target); a workflow that declares none of a side has those it connects |
-| `cross_scope_disallowed` | joins two nodes in different branches of an `if_` or in different loops, or what one branch gives to the `if_`'s port for the other (`from_then`, `from_else`) |
 | `type_mismatch` | joins two types that do not go together, or two extensions of which the source's does not end in the target's (a `.tar.gz` file goes into a `.gz` port, a `.gz` file into no `.tar.gz` port) |
-| `second_producer` | goes into a port that has a connection: an input of a node of any kind, a viewer included, an `if_`'s `cond`, `from_then` or `from_else`, a `loop`'s `iter`, an output of the workflow. Of two producers in the two branches of an `if_`, the message names the `if_`'s ports to use |
+| `second_producer` | goes into a port that has a connection: an input of a node of any kind, a viewer included, or an output of the workflow |
 | `duplicate_connection` | joins two ports that are connected already |
-| `control_out_removed` | names the `out` of an `if_` or a `loop`, which is gone since 1.5.0. `deleteEdge` takes such a connection out |
-| `port_not_found` | names a branch of an `if_` for a port (`c.then`), or a name that an `if_` or a `loop` does not have (`c.from_the`). `deleteEdge` takes it out |
 
 The graph is then `partial`. The error is in its `errors`, in
 `metadata.diagnostics` of the node the connection goes into (the output's own
@@ -246,7 +243,7 @@ node for an output of the workflow) and of its edge, and both have
 `metadata.isErrored` and `metadata.errorMessage`. Every edge is still drawn, one
 for two ports connected twice: that edge is the marked one. A connection that
 breaks several of these rules is said once, by the first in the order a run
-asks: declared, direction, blocks, type, one producer.
+asks: declared, direction, type, one producer.
 
 One in a helper function is said at the line of the body's call of the helper,
 as the run says it.
@@ -261,8 +258,8 @@ own graph, and has them all.
 
 The body is read in the order it runs, and a name stands, at each statement,
 for the node it holds there: `q = p` makes `q` stand for `p`'s node, and a
-name bound again (`p = Up()` once more, in `then` and in `else_`) for the new
-one, so that each `connect()` is on the node it names when it runs. Each node
+name bound again (`p = Up()` once more, further down) for the new one,
+so that each `connect()` is on the node it names when it runs. Each node
 is named as the run names it, by one rule: the name the statement that makes
 it binds it to (`p = Up()`, `p: Up = Up()`, `(p := Up())`, `a = b = Up()`
 gives `a`, `e = helper(8)` where the helper returns the node it makes, or a
@@ -273,31 +270,68 @@ argument, a tuple), the node takes, of the names that hold it at the end, the
 one bound first in the body's text; with none, the name the runtime made it
 with (`up`, `up_1`, ... by class; a name the body writes wins, and such a node
 is numbered on). A global or a nonlocal is no name of the body's. A name bound
-or deleted inside an `if`, a loop's body, a `try` or a `match` is one this
-reading does not follow (a name only read there is not): a node whose name
-depends on one has its name withheld (it is called by the name it was made
-with, and its `metadata.nameWithheld` and a diagnostic of code `name_withheld`
-say which name and where), and an edge written through such a name ends on
-that name, on no node. A node made in the `connect()` itself
-(`connect(Src().Out, p.In)`) or in a `for`'s list (`for x in [Up()]:`, whose
-body is not read) is a node of the graph.
+or deleted inside a `while`, a `try` or a `match` is one this reading does not
+follow (a name only read there is not): a node whose name depends on one has
+its name withheld (it is called by the name it was made with, and its
+`metadata.nameWithheld` and a diagnostic of code `name_withheld` say which name
+and where), and an edge written through such a name ends on that name, on no
+node. So has a node that a run gives one name or another by the `if`s and the
+`for`s it goes through, or one number or another (`x_1`): how many nodes a `for`
+makes is a run's to say. A node made in the `connect()` itself
+(`connect(Src().Out, p.In)`) or in a `for`'s list (`for x in [Up()]:`) is a node
+of the graph.
 
-The body is read without running it, so some of its blocks are not read: the
-body of a `for` (its list and its target are), a `while`, an `if`, a `try`, a
-`match`, a `with` written on one line, and a `def` or a `class` written in the
-body. A `with` of an `if_` or a `loop` is read, and so is a helper function a
-statement calls (its own blocks the same way; "Helper functions" below). Where a block
-that is not read writes anything of the graph (a `connect()`, an `if_()`, a
-`loop()`, or a call that may make a node, as below), the graph says so: one warning in its `errors` (`"severity":
-"warning"`, code `block_not_read`, at the block's line: "The connections
-written in the `for` at line 20 are not read without running the file: this
-drawing may lack them."), which does not make the graph `partial`, and the
-same code in `metadata.diagnostics` of each node the block uses by a name
-that holds it there. Nothing is drawn for such a block: no node, no edge. A
-block that writes nothing of the graph says nothing. The runtime's graph,
-which runs the body, has none of these. The document of a file that does not
-import (`wfpy plan --format graph --best-effort`) says the same, in its
-`errors` and in the nodes' `meta.diagnostics`.
+**The `if`s and `for`s of the body.** Nothing is run, so every arm of an `if` is
+drawn, its lines read as the body's own. The body of a `for` is drawn once, as its
+first turn has it: one node for each call in it, with the name that a run gives the
+first of them. Where the header writes a list or a tuple out (`for x in (a, b):`,
+with `enumerate` and `zip` too), the connections of each item are drawn. A
+connection from one turn to the next is not: here the two are one node.
+
+- A name that two parts bind is a node for each. Both have the name as their
+  `label`, and the part in their `id`:
+
+  ```python
+  if fast:
+      model = Small()       # id block:1.then:model, label model
+  else:
+      model = Large()       # id block:1.else:model, label model
+  connect("Text", model.In)   # two edges, one to each
+  ```
+
+  Their `nodeId` is `n:block:1.then:model`, a port of them
+  `n:block:1.then:model:p:In`, and the end of an edge says the `label` too. In the
+  plan of a file that does not import their ids are
+  `node:scope:root:block:1.then:model`. A node whose name no other part has is
+  `model`, as a run has it.
+- Below a block, a name may hold what one part gave it, or another, or what it held
+  above, and a connection that uses it is drawn to each. Names that go together are
+  kept together: of `a, b = A(), B()` in one part and `a, b = C(), D()` in another,
+  `connect(a.Out, b.In)` is two edges and not four. Where a part gives the name what
+  only a run can say, the graph says so beside them, a warning of code
+  `end_not_read`: "This drawing may lack a connection at line 20: ...".
+- A part that ends in `return`, `raise`, `break` or `continue` gives nothing to the
+  lines below it.
+- A line in a part is not one that every run comes to, so nothing of it is an
+  error: what a run would say there is a warning or is not said, and neither is a
+  second producer of a port among such connections.
+
+Other blocks are not read, since the file does not run: a `while`, a `try`, a
+`match`, a `with` written on one line, a `def` or a `class` written in the body,
+and an `if` or a `for` inside one of these, or in a helper function. The block of
+any other `with` is read, as lines of the body, and so is a helper function a
+statement calls ("Helper functions" below). Where a block that is not read writes
+anything of the graph (a `connect()`, or a call that may make a node, as below),
+the graph says so: one warning in its `errors` (`"severity": "warning"`, code
+`block_not_read`, at the block's line: "The connections written in the `while` at
+line 20 are not read without running the file: this drawing may lack them."),
+which does not make the graph `partial`, and the same code in
+`metadata.diagnostics` of each node the block uses by a name that holds it there.
+Nothing is drawn for such a block: no node, no edge. A block that writes nothing
+of the graph says nothing. The runtime's graph, which runs the body, has none of
+these. The document of a file that does not import (`wfpy plan --format graph
+--best-effort`) says the same, in its `errors` and in the nodes'
+`meta.diagnostics`.
 
 **Helper functions.** A function of the project that the body calls
 (`wire(a, b)`) is read once for each call. Its parameters stand for what that
@@ -317,12 +351,10 @@ def flow():
 ```
 
 A helper may make nodes and return them, call another helper, be given a port
-(`wire(a.Out, "Out")`), an `if_` or a `loop`, and be a method, or a function
-of another file of the project. `line(locals())` is read too, with
-`n = SimpleNamespace(**nodes)` and `n.a.Out` in the helper. An `if_` or a
-`loop` that the helper makes is joined to the port the call gives it
-(`def choose(x): return if_(x)`, called `choose(p.Out)`). An edge's
-`location` is the helper's own `connect()`, `if_()` or `loop()`.
+(`wire(a.Out, "Out")`), and be a method, or a function of another file of
+the project. `line(locals())` is read too, with
+`n = SimpleNamespace(**nodes)` and `n.a.Out` in the helper. An edge's
+`location` is the helper's own `connect()`.
 
 A call that is not known is not guessed. Its connections are left out, and
 the graph says so with one warning, `block_not_read`, at the line of the
@@ -385,8 +417,7 @@ graph (a dataclass, a plain class, `plain(2)`). Such a name is no node
 anywhere: no edge is drawn through it, no name is withheld for it, it is not
 among the names the edit ops know, and an edit that names it (`connect` and
 `checkConnection` by an expression or an id, `updateNodeParameter`,
-`deleteNode`, `renameNode`, `moveNode`, `wrapInIf`, `wrapInLoop`) is refused
-with `unknown node: n`. Where
+`deleteNode`, `renameNode`, `moveNode`) is refused with `unknown node: n`. Where
 it is not known (a name a module outside the project and the standard library
 binds, a name of the body called by itself, a module's name bound to anything
 but a definition, a method of a node's type, which may be a factory), the call
@@ -440,25 +471,36 @@ The codes of a graph's warnings: `port_without_direction`, `name_withheld`,
 `name_not_sure`, `block_not_read`, `type_not_read`, `end_not_read`, for a class whose `action` wfpy
 infers, `inferred_action_without_output` (it says no return type, so its outputs
 are never written) and `inferred_action_reads_less` (it has fewer parameters than
-the class has inputs, so it never reads some of them), `no_source` (an `if_` or a
-`loop` that nothing feeds), `no_branch` (an `if_`'s `result` that is connected,
-with no connection into its `from_then` or its `from_else`), `waits_for_itself` (an
-`if_` that never chooses, since what goes into a branch of it, or into its `cond`,
-can only come of that `if_`; said where the whole body is read), and
+the class has inputs, so it never reads some of them), `construct_gone` where a run
+may not come to the call (below), and
 `port_never_the_same` (a port asked whether it is True, False or another value or
 port, by the word "is": it runs, and has one answer whatever is sent; on the
-construct the statement makes, else on the port's node).
+node the statement makes, else on the port's node).
 The codes of its errors: `syntax_error`, `port_name_shared`, `node_not_port`,
-`not_a_port`, `wrong_arguments`, `action_key`, `node_rule`, `not_iterable`,
-`two_sources` (a warning where the value written may be `None`), `port_not_a_value`
-(a port compared, tested or computed with in a workflow's body, or joined to another by
-`>>` or `<<`, which connects nothing; on the construct the statement makes, else on the
-port's node), and those of a refused connection above.
+`not_a_port`, `wrong_arguments`, `action_key`, `node_rule`, `construct_gone`,
+`port_not_a_value` (a port compared, tested, computed with, or gone over by a loop, in a
+workflow's body, or joined to another by `>>` or `<<`, which connects nothing; on the
+node the statement makes, else on the port's node), and those of a refused connection
+above.
 
-`wfpy plan --format graph` has `no_source`, `no_branch` and `waits_for_itself` in the
-same words, in the construct's `meta.diagnostics`. Its `meta` has the value a call
-writes (`if_(True)`, `loop([1, 2])`) as `condition` or `iterable`, and neither where the
-call writes none.
+A file written for an earlier wfpy may still call `if_()` or `loop()`, which are gone: a
+branch is Python's own `if`, a loop its own `for`. A run stops at such a call, and the
+graph says it there, in the run's words, code `construct_gone`: an error where every run
+comes to the call, a warning where one may not (a call under an `if`, or below another
+such call). Nothing is drawn for the call, and nothing more is said of the lines that use
+what it would have given (`with c.then:`, `connect(c.result, p.In)`): those connections
+are left out. What the file writes beside it is drawn.
+
+Each node says where it is written in its `location` (`file`, `line`), here and in
+`wfpy plan --format graph`: a node at the line that makes it, in a block of the body too
+(the nodes that a `for` makes have one line), and a workflow's input or output where it is
+declared. A node that a helper makes is at the line of the body that calls the helper.
+The line that makes it, in the helper, is beside that: in `madeAt` here, which no other
+node has, and in a plan in `meta.source`, which is the line that makes the node for every
+node. A warning or an error of a node may be about another line, which is its own
+`location` in `diagnostics`: a `node_rule` is at a line of the node's class. In the plan of
+a workflow that a run refuses for a connection, the `location` of the node that has the
+error is the line of that `connect()`, with a `column`.
 
 A nested workflow's node says the `*args` and `**kwargs` its body ran with in
 `meta.variadicParameters` (`name`, `variadic`: `positional` or `keyword`,
@@ -532,10 +574,8 @@ the `target` asked for, and:
 - for a second producer, the `producer` that is connected already and the `line`
   of its `connect()`. To move a connection to another producer, delete it first
   (`deleteEdge`), then `connect`;
-- for a connection the workflow already writes, the `line` of that `connect()`.
-  Where a node's name is bound more than once, only the block the new
-  `connect()` goes in is read for it. For one that a helper function writes,
-  it is the line of the body's call;
+- for a connection the workflow already writes, the `line` of that `connect()`,
+  and for one that a helper function writes, the line of the body's call;
 - for a wrong side, the `endpoint`, the end that stands on it;
 - for two blocks, `sourceScope` and `targetScope`;
 - for two types, `sourceType` and `targetType`, and for two extensions
@@ -545,9 +585,8 @@ An op that is given a port writes the attribute that reaches it, whichever
 word it is given: `connect` with `{"type": "actor", "actor": "b", "port":
 "X"}` writes `b.A` where the class has `A = Port[str](name="X")`, and of an
 input and an output named `X` the one of the end's side. So do
-`checkConnection` and `deleteEdge`, and the condition of an `if_` and what a
-`loop` iterates over (`createIf`, `createLoop`, `wrapInIf`, `wrapInLoop`). The
-`port` of a `from_port` or a `to_port` is the name a diagram shows; an
+`checkConnection` and `deleteEdge`. The `port` of a `from_port` or a `to_port`
+is the name a diagram shows; an
 expression (`from_expr`, `b.A`) and an id are read as the attribute first.
 Nothing is guessed. Refused, with the file as it was: a word that is no port
 of the class (`port_not_found`); a name of a class whose ports the sidecar
@@ -578,16 +617,14 @@ Connected, but wfpy cannot read every port of 'x', made by 'Make' (line 31). The
 Connected, but 'X' is 'x.A' for Make (line 31) and 'x.P' for Other (line 33), and the line says 'x.X'. Put one connection below each of those lines instead, with its own word.
 ```
 
-`checkConnection` says the same, from "Can be connected", and a new `if_`, `loop`
-or wrap that reads such a port says it from "Added" or "Wrapped". An expression or
-an id of a connection gives the attribute, so it has this warning only for a class
-that is found and does not show the port.
+`checkConnection` says the same, from "Can be connected". An expression or an id of
+a connection gives the attribute, so it has this warning only for a class that is
+found and does not show the port.
 
 `deleteEdge` takes an end in every form `connect` does (`sourceId` and
 `targetId`, `from_port` and `to_port`, `from_expr` and `to_expr`). By the ids
 of its ends it deletes the connection those two ports have. It takes out that
-one `connect(...)`, or the port from an `if_(...)` or a `loop(...)`; what
-else stands on its line stays, with the line's
+one `connect(...)`; what else stands on its line stays, with the line's
 comments. An expression is read as a diagram's name too, and is refused where it
 may be either of two connections (`ambiguous_port`). A connection the wrong way round
 can be deleted. Ends that name no connection are `edge_not_found`, and so is an
@@ -595,7 +632,14 @@ id that says a side its port does not have. A connection that a helper
 function writes is not deleted, since other calls of the helper use the same
 line: it is refused with code `connection_elsewhere`, the line of the body's
 call in `line`, and the message `wire(...) at line 20 writes this connection:
-change it in the file, there or in the function it calls`.
+change it in the file, there or in the function it calls`. So is one whose line
+names the port by a name of its own (`previous = stage.Out`, then
+`connect(previous, "Result")`), since that line may connect other ports too; the
+name is in `name`:
+
+```text
+This connection is written with the name 'previous' (line 21), so it cannot be deleted here. Change that line in the file.
+```
 
 An end given by an id is the port that has that id, whatever its name holds.
 An end of a port that is declared on the other side is refused in every form of
@@ -606,6 +650,133 @@ tell of refuses nothing, and neither does a direction written by a name.
 
 `checkConnection` answers the same (see "Connect ports" below). Its
 `sourceExpr` and `targetExpr` are the two ends as `connect` would write them.
+
+#### The frames of an `if` and a `for`
+
+A workflow's branch is Python's own `if` and its loop is Python's own `for`. The
+body runs once, when the network is built, and `wfpy plan --format graph` gives
+the network that was built. It says each of these blocks too, as entries of
+`subgraphs` with `kind` `group`, which an editor draws as frames. A frame has no
+port: nothing is connected to it.
+
+```python
+@workflow(inputs={"Text": str}, outputs={"Result": str})
+def flow(limit: int = 5, fast: bool = True):
+    if fast and limit > 3:
+        shorten = Shorten()
+        connect("Text", shorten.In)
+        connect(shorten.Out, "Result")
+    else:
+        praise = Praise()
+        connect("Text", praise.In)
+        connect(praise.Out, "Result")
+```
+
+```json
+"subgraphs": [
+  {"id": "scope:root", "kind": "root", "parent": null, "controlNodeId": null,
+   "children": ["block:1"], "nodes": ["wf:input:Text", "wf:output:Result"],
+   "edges": ["..."]},
+  {"id": "block:1", "kind": "group", "parent": "scope:root",
+   "label": "if fast and limit > 3", "titled": true, "edgesThrough": true,
+   "source": {"file": "/abs/path/to/flow.py", "line": 26, "endLine": 33},
+   "titleStyle": "code", "titleLead": "if",
+   "editTitle": "fast and limit > 3", "editTitlePrompt": "Condition",
+   "column": true,
+   "children": ["block:1.then", "block:1.else"], "nodes": []},
+  {"id": "block:1.then", "kind": "group", "parent": "block:1", "label": "then",
+   "titled": true, "edgesThrough": true,
+   "source": {"file": "/abs/path/to/flow.py", "line": 27, "endLine": 29},
+   "accepts": true, "children": [], "nodes": ["node:scope:root:shorten"]},
+  {"id": "block:1.else", "kind": "group", "parent": "block:1", "label": "else",
+   "titled": true, "edgesThrough": true,
+   "source": {"file": "/abs/path/to/flow.py", "line": 31, "endLine": 33},
+   "inactive": true, "note": "not built: the condition is true",
+   "accepts": true, "children": [], "nodes": []}
+]
+```
+
+| Field | What it says |
+| --- | --- |
+| `id` | `block:<n>`, the place of the block among the `if`s and `for`s of the body, and for an arm `.then`, `.elif1`, `.elif2` or `.else` behind it. It holds no line, since a line moves with each edit |
+| `parent` | the frame it is in, or `scope:root` for the body itself |
+| `label` | the title: the header as the file writes it, or `then` and `else` |
+| `titled` | on every frame: draw the title as written, not in capitals |
+| `titleStyle`, `titleLead`, `editTitle`, `editTitlePrompt` | on a title that is Python: draw it as code; the word it begins with; the rest, which a person may change; what to ask the person who changes it |
+| `titleKeywords` | on a `for`: the other words of the title that are Python's own, `["in"]`, drawn as the first one is |
+| `edgesThrough` | on every frame: a connection crosses its border with no mark, since a frame has no port |
+| `column` | on an `if`: its arms are drawn one under another, in the order the file has them |
+| `source` | the file, the first line and the last one. Those of an arm are the lines in it, without its `else:` |
+| `accepts` | a node can be put in it. An `if` has none, since its arms hold the nodes |
+| `inactive`, `note` | on an arm that was not built, and why |
+| `note` on a `for` | the workflow's own parameters that the header names, and what they were given: `n = 3` |
+| `children`, `nodes` | the frames and the nodes that are in it, and in no frame inside it |
+
+- There is one frame for each block of the file. A `for` is one frame, which
+  holds the nodes of all its turns, and an `elif` is one more arm of its `if`.
+- A node is in the frame that holds the line of the body where it was made. For
+  a node that a helper makes, this is the line of the call. Every connection is
+  in `scope:root`.
+- A block that only connects is a frame, and so is one that is only `pass`. A
+  block that writes nothing of the graph (`if verbose: print(...)`) is not said,
+  but it is counted in the numbers of the others.
+- An arm was built where a node or a connection was made at a line of it. Every
+  other arm of that `if` was then not built, whatever it holds, a `pass` alone too.
+  An `if` in a `for` or a `while` is another matter, since each turn may take another
+  arm: there, and where no arm made anything, an arm was not built only if it is sure
+  to make something. Of any other arm wfpy does not know, and says nothing.
+- The reason is said for an `if` and its `else` where one of the two was built.
+  Otherwise `note` is `not built`, e.g. for an `elif`, or below a `return`.
+- The value of a parameter is said where it is short and plain (a number, a
+  text, a list of them) and the body gives the name no other value.
+- With `--hierarchy`, each workflow has the frames of its own body, with the
+  arguments that its parent's call gave.
+- A file that does not import has the same frames (`--best-effort`), and so has the
+  sidecar's own drawing, in `scopes`. Nothing was run, so every arm holds its nodes
+  and none is `inactive`, and the `note` of a `for` is `drawn once: the file does
+  not run`. Of a body that stopped at an error, the frames hold what it made until
+  then, and no arm is said to be not built.
+
+The nodes of an arm that was not built are not in the graph, unless they are asked
+for: `wfpy plan FILE --format graph --unbuilt` gives them too, as the source writes
+them. It goes with `--hierarchy`, where each workflow has those of its own body, and
+with `--best-effort`. The sidecar's feature `unbuiltSide` is `true` where the
+installed wfpy takes the option. Each part that is `inactive`,
+and a `for` that made no turn, then has its nodes in its `nodes`, and the connections
+written in it are among the edges:
+
+```json
+{"id": "unbuilt:block:1.else:praise", "label": "praise", "type": "Praise",
+ "scope": "block:1.else", "inactive": true, "...": "..."},
+
+{"id": "edge:port:wf:input:Text:out->port:unbuilt:block:1.else:praise:In",
+ "fromNode": "wf:input:Text", "toNode": "unbuilt:block:1.else:praise",
+ "scope": "scope:root", "inactive": true, "...": "..."}
+```
+
+- Each of these nodes and edges says `"inactive": true`, and all else of it is as
+  for one of a file that does not import. Nothing else in the document changes.
+- A node has `parameters` and `definitionParams` in its `meta`, as one that was made
+  has them, so that an editor can offer to change them. Each says its type and the
+  text that the call gives it (`expression`), as the file writes them, and no `value`,
+  which only a run knows.
+- A node may have a `note`, a text of what the source does not say of it without a
+  run, e.g. ``The connection of this node at line 18 is not drawn: `last[0].Out` says
+  which port only in a run that builds this part.`` The file ran, so this is no fault
+  of it, and it is not among the node's `meta.diagnostics`, which hold what a run that
+  builds the part would say of it.
+- The id of such a node is `unbuilt:`, its part and its name there, and the ids of
+  its ports follow (`port:<node id>:<port>`), so that none is the id of a node that
+  was made.
+- A connection from such a part to something outside it ends on the node that was
+  made, or on the workflow's own port. Of the nodes that a `for` above it made, that
+  is the last one, which the name holds there. A connection that the run made too is
+  not given a second time.
+- A connection written below the block is the run's own, and goes to the node that
+  was made.
+- What the source does not say without a run is left out: a node that a helper may
+  make or not, a block that is not read, a nested workflow's own graph in
+  `hierarchy`.
 
 #### A file that does not parse
 
@@ -710,9 +881,7 @@ Response shape includes:
     "workflow": "MyWorkflow",
     "type": "TaskA",
     "name": "a1",
-    "params": {"x": 1},
-    "scope_control": "cond1",
-    "scope_branch": "then"
+    "params": {"x": 1}
   }
 }
 ```
@@ -780,30 +949,29 @@ Use either `from_expr` / `to_expr` or structured `from_port` / `to_port`:
   "args": {
     "workflow": "MyWorkflow",
     "from_port": {"type": "actor", "actor": "a1", "port": "Out"},
-    "to_port": {"type": "control", "control": "loop1", "port": "iter"}
+    "to_port": {"type": "actor", "actor": "b1", "port": "In"}
   }
 }
 ```
 
 The line is written below what makes both nodes, however the body names them
 (`x: Make = Make()`, `x, y = pair()`, `with open_one() as x`, `case x:`), in
-the scope asked for (`scope_control`, `scope_branch`), or in the workflow's own
-body where that scope has no place below both. A file that does not import
-`connect` yet gets the import; one written on many lines keeps its lines and
+the workflow's own body. A file that does not import `connect` yet gets the import; one written on many lines keeps its lines and
 its comments.
 
 The diagram is the runtime's graph, so a node made inside an `if`, a loop, a
-`try` or a `match` is in it when that block ran. An edge to such a node is
-written below the outermost block that makes it. Where the body gives the name
-more than one node, the last is meant, as in the diagram. Where it gives the
-name something else below (`x = 3`, `for x in range(2)`, `import os as x`), the
-line goes above that. Where a run may come
+`try` or a `match` is in it when that block ran. An edge to a node of one arm of
+an `if` is written in that arm. An edge to a node of a loop, a `try` or a
+`match` is written below the outermost block that makes it. Where the body gives
+the name more than one node, the last is meant, as in the diagram. Where it
+gives the name something else below (`x = 3`, `for x in range(2)`, `import os as
+x`), the line goes above that. Where a run may come
 to the line without the node, the reply is `ok` with a warning in
 `diagnostic.warnings`: its `code` is `node_not_sure`, its `message` a sentence
 to show, its `name` the node and its `line` the block's:
 
 ```text
-Connected, but 'x' is made inside an 'if' block (line 31). If that block does not run, this line fails.
+Connected, but 'x' is made inside a 'try' block (line 31). If that block stops before it, this line fails.
 Connected, but the 'for' block (line 41) uses 'x' again. If it puts no node in 'x', this line fails.
 ```
 
@@ -825,6 +993,9 @@ could make it (what is refused of a port is said above, with the graph's ids):
 
 - a name the workflow's body binds nowhere: `unknown node: <name>`, code
   `parse_error`, the end in `details.endpoint`;
+- a name alone (`"source": "Text"`) that is no port of the workflow and that
+  nothing in the file binds, code `name_not_bound`. One that is such a port, and
+  that the body does not bind, is written as the port, `connect("Text", a.In)`;
 - a node wfpy named itself, because the code gives it no name (one of
   `[Take() for ...]`, or one made inside a `connect()`) or uses its name again
   below, with the same code. The sidecar does not run the file: it says this
@@ -852,8 +1023,65 @@ could make it (what is refused of a port is said above, with the graph's ids):
   'x' and 'c' cannot be connected: no place in the code has both. Make both in one place in the file, then try again.
   ```
 
+- a node of a loop that is not its last one, code `not_the_last_of_a_loop`, and
+  two nodes that one loop made on two of its turns, code `made_by_one_loop`.
+
 An editor that shows one line of a message has its point in the first 65
 characters or so.
+
+**The nodes of a loop.** A line of a `for` makes a node on each turn, and the
+diagram of a run names them in the order they are made: `x`, `x_1`, `x_2`. Below
+the loop, Python's `x` is the last of them, so that one alone can be connected
+to a node outside the loop: the line says `connect(x.Out, d.In)`. For another
+one, and for two of different turns, nothing is written:
+
+```text
+Only the last node of the loop, 'x_2', can be connected here. A line below the loop names the node its last turn made.
+One loop makes 'x' and 'x_1': only its own lines join them. Change those lines in the file (line 31).
+```
+
+Two nodes of one turn (`x_1` and `y_1`) are joined by a line in the loop, which
+joins them on every turn: the reply has a warning that says so, code
+`more_nodes_changed`. A loop that makes one node has it connected as any other.
+`deleteEdge` reads the same names: it takes out the line below the loop for the
+last node, and a line in the loop with the same warning, since every turn made
+it.
+
+Other lines may give that name to a node too: one above the loop, one below it,
+or one in the other part of an `if`. An edit is then of the node that the drawing
+calls so. Where the line above the loop makes `z`, the drawing calls that node by
+its class (`a`) and those of the loop `z`, `z_1` and `z_2`, and the last one of
+them all can be connected. Where a line below the loop made the last one, the
+refusal says that line:
+
+```text
+Only 'z' can be connected here. Line 36 gives the name 'z' to another node. Give each a name of its own in the file, then connect it again.
+```
+
+Where two parts of an `if` give the name, one of them in a loop, the line is
+written in the part that makes the node named.
+
+The sidecar does not run the file, so it counts the turns the source shows:
+`range(3)`, a list that is written out, and `range(n)` with the default of `n`. It
+reads the test of an `if` in the same way (`if fast:`, `if n > 2:`). A workflow
+that is given another `n` has other nodes, so an answer that rests on a default
+says it: a line that is written has a warning, code `node_not_sure`, and
+a refusal names the value.
+
+```text
+This joins the last node the loop makes, whatever 'n' is. With n = 3 that is 'x_2'; another value gives another node.
+Only the last node of the loop, 'x_2' with n = 3, can be connected here. A line below the loop names the node its last turn made. The turns are counted with the defaults in the file.
+```
+
+Where the source shows no count, the line is written with a warning of the same
+code:
+
+```text
+A line below the loop names the node its last turn made. That may not be 'x_1'.
+```
+
+An end given by an id of the sidecar's own graph (`n:x:p:Out`) is the node the
+line makes: that graph has one node for a line, as the code has one name.
 
 `checkConnection` takes the same forms and gives the answer `connect` would to
 the same request, with nothing written: its refusals, an `expectedRevision`
@@ -861,58 +1089,162 @@ that is no longer the file's and a file `connect` may not write
 (`nonUtf8Writes`) included. Its warnings of code `node_not_sure` begin "Can be
 connected, but". It also refuses a request that leaves an end out. In both, an
 end in any form is held to the side its port may stand on, as said above. The
-type and scope of the ports are checked only where both ends come as
+type of the ports is checked only where both ends come as
 expressions or ids, and only an end that comes so is refused for a name known
 to hold no node (`size = len(text)`).
 
-### Control nodes
+### Branches and loops
+
+A branch of a workflow is Python's own `if` and a loop its own `for`. The body
+runs once, as the network is built, so a condition is a Python expression of the
+workflow's arguments, never a port. The drawing has each block as a frame (see
+the entries of `subgraphs` above), and these requests edit them by the frame's
+id. The feature `blockFrames` says that the sidecar takes them.
 
 ```json
-{ "op": "wfpy.createIf", "args": {"workflow": "MyWorkflow", "name": "cond1", "condition_expr": "flag"} }
-{ "op": "wfpy.createLoop", "args": {"workflow": "MyWorkflow", "name": "loop1", "iterable_expr": "items"} }
+{"op": "wfpy.createScope",
+ "args": {"workflow": "flow", "kind": "if", "title": "fast and n > 3"}}
+{"op": "wfpy.createScope",
+ "args": {"workflow": "flow", "kind": "for", "title": "i in range(n)", "scope": "block:1.then"}}
+{"op": "wfpy.updateScope",
+ "args": {"workflow": "flow", "scope": "block:1", "title": "n > 5"}}
+{"op": "wfpy.createNode",
+ "args": {"workflow": "flow", "type": "Shorten", "name": "s", "scope": "block:1.then"}}
+{"op": "wfpy.moveNode",
+ "args": {"workflow": "flow", "name": "s", "scope": "block:1.else",
+          "nodeId": "node:scope:root:s", "nodeScope": "block:1.then",
+          "nodeSource": {"file": "/abs/path/to/flow.py", "line": 27}}}
 ```
 
-`if_` and `loop` are written by a name the file can say, here and in the wraps
-below: the one it imports from wfpy (`if_`, or `branch` after `import if_ as
-branch`), else through the module (`wfpy.if_`, `w.if_`), else the import is
-added in the same edit, to the file's `from wfpy import ...` line where it has
-one. A file, or a workflow, that uses both `if_` and `wfpy` for something else
-is refused (`name_exists`), with the import to add.
+- `createScope` writes `if <title>:` or `for <title>:` with a `pass` in it, at
+  the end of the part `scope` names, or else of the workflow's own body: above a
+  `return` that ends it, and above a line that deletes a name the title uses. The
+  reply has the new block's id in `diagnostic.scope`. So a new block of the body
+  leaves the ids of the others as they were. One in a part of a block changes the
+  numbers of the blocks below it, and the reply says them (see below).
+- `updateScope` changes what stands after the keyword of an `if`, a `for` or an
+  `elif` (`block:1.elif1`), and nothing else of the file.
+- `createNode` and `moveNode` put the node in the part `scope` names, in place of
+  a lone `pass`, whose comments stay above it. An `if` itself holds no node: name one of its parts. A
+  connection to the node is then written in that part too.
+- A name that only the other arms of the same `if` give a node is free in a part,
+  for `createNode` and for `renameNode`: one arm runs, and a line below the `if`
+  reads its node. Any other name of the body is taken (`name_exists`).
+  `listInstanceNames` gives the names of the nodes of every block, whichever parts
+  a run builds. Where some arms already have a connection, `connect` writes it in
+  each of the others that gives the name a node.
+- `connect` and `checkConnection` refuse a second connection into a port, and the
+  same one twice, where the one that is there runs whenever the new line does: it
+  is in the same part, or in the body or a part around it. Where no run has both
+  (two arms of one `if`, or a `return` between them), the line is written. Where
+  some run has both and some run has one alone (one in an arm and the other in the
+  body), it is written with a warning of code `second_producer`, or
+  `duplicate_connection` for the same one twice. The warning says which runs are
+  refused, where the source tells, and then the words of such a run:
 
-A condition or a list given as a port is a connection: `c = if_(p.Out)` is
-`c = if_()` with `connect(p.Out, c.cond)`, and `l = loop(s.Out)` is `l =
-loop()` with `connect(s.Out, l.iter)`. The graph has the edge, at the line of
-the call, and a run chooses a branch for each value `p` sends and gives the items
-of each list `s` sends. `deleteEdge` of it leaves `if_()` or `loop()`, and so does
-a `deleteNode` of the node the port is on. `connect` of the same two ports
-again is `duplicate_connection`. Anything else is the value itself, a string
-too: `if_("Go")` is always true, and an input of the workflow is connected
-(`connect("Go", c.cond)`).
+  ```text
+  Some runs are refused: those that build the 'if' at line 20. "Text" cannot go into shorten.In: "Other" is already connected to it. See lines 19 and 21 of flow.py. ...
+  ```
 
-Refused, here and in the wraps below, with the file as it was: an input port
-(`invalid_source_direction`), a node in place of one of its ports
-(`node_not_port`), and a list that is a number, `True`, `False` or the like
-(`not_iterable`). A file that has one of the last two has the same code and
-the run's own words on the construct, and its graph is `partial`: a run stops
-there. A value written in the call and a connection beside it are an error of
-the run too, code `two_sources`, on the construct and in the graph's `errors`;
-where the value may be `None`, which only a run can say (`if_(flag)`), it is a
-warning on the construct. `connect` and `checkConnection` into an `if_` or a
-`loop` with a value written, and `updateNodeParameter` of the value beside a
-`connect()`, are refused with that code; `if_()`, `if_(None)`, `loop()` and
-`loop(None)` have none. `updateNodeParameter` of the condition or the list is
-refused for what a new one is. One that nothing feeds has a warning
-(`no_source`). An expression that uses a port as a value (`p.Out == "PASS"`,
-`not p.Out`) is refused with the code `port_not_a_value`, by every edit that
-writes an expression in a workflow's body: a condition on a token's value is a
-node's work. So is `p.Out >> q.In`, which connects nothing: the `connect` op
-writes a connection. A port held by another name (`o = p.Out`, then `if_(o)`)
-runs, but is not drawn: the graph has a warning of code `end_not_read`.
+  Its lines are those of the file with the new line in it, for `checkConnection`
+  too, and its `line` is the later one's. `createNode` with a `scope` and
+  `moveNode`, which move one node at a time, are written with such a warning also
+  where every run has both. So are `updateScope` and `deleteNode`, and all four say
+  it where the run with the default arguments has both alone: a line of a loop may
+  join the same port on two turns.
 
-The condition and the list follow the rule of a connection: written where what
-they name is made, with the warning `node_not_sure` where a block may not make
-it ("Added, but ..."), and refused where it is made elsewhere or gone. So do the
-`expressions` of `createNode` and the arguments of a node `moveNode` moves.
+| In `diagnostic` of `createScope` | What it is |
+| --- | --- |
+| `scope` | the id of the new block |
+| `renamedScopes` | the new id of each block and each part whose id the edit changed, by its old one (`{"block:2": "block:3", "block:2.then": "block:3.then"}`); left out where none changed. No other edit changes an id |
+
+`title` is the frame's `editTitle`. Refused, with nothing written:
+
+| `code` | when |
+| --- | --- |
+| `invalid_expression` | Python cannot read the title: "Python cannot read 'fast and' as a condition. Write one like 'fast and limit > 3'." |
+| `name_not_bound` | it uses a name that nothing gives a value there |
+| `port_not_a_value` | it uses a port, or an input of the workflow |
+| `name_exists`, `name_in_use` | it gives a value to a node's name, or no longer gives a name that a line uses |
+| `scope_has_no_title` | `then` and `else` have no text of their own |
+| `scope_not_found` | the workflow has no such block now |
+| `scope_holds_no_nodes` | a node is put in an `if` itself |
+| `scope_on_one_line` | the block is written on one line (`if fast: a = A()`), and a node goes into it, is moved out of it or is deleted. A node made there is renamed, and its parameter changed, as any other |
+
+`createIf`, `createLoop`,
+`wrapInIf`, `wrapInLoop` and `unwrapControl`, which wrote the `if_()` and the
+`loop()` of an earlier wfpy, are still among the supported ops, so that an
+editor that sends one is told what to do: each is refused, with the code
+`construct_gone` and the file as it was. So is an op that names such a block to
+write in (`scope_control` of `createNode`, `connect` and `checkConnection`,
+`target_control` of `moveNode`); empty, those arguments are taken and change
+nothing. The feature `controlFlow` is `false`.
+
+**Which node an edit means.** Two arms may each make a node of one name, and a
+loop makes several by one line, so a name does not always say which node a
+person has in view. Every edit that names a node may say it, by what the drawing
+has of the node:
+
+| Field | What it is |
+| --- | --- |
+| `nodeSource` | its `location`, `{file, line}`: the line of the body that made it |
+| `nodeScope` | the id of the part it is in, left out for the workflow's own body |
+| `nodeId` | its id in the drawing |
+
+`deleteNode`, `renameNode`, `updateNodeParameter` and `moveNode` edit the
+statement at that line, or else the one that gives the name in that part. Every
+other op takes the three fields and has no use for them. Where the line makes
+another node now, the edit is refused (`node_not_found`), and where it makes the
+node among other things (`a, b = A(), B()`) too (`node_not_alone`). Under a
+decorator of the person's that does not use `functools.wraps`, a run sees the
+lines of the decorator alone, and the drawing has them: an edit of such a node is
+refused, and the message says to add `functools.wraps`.
+
+Without the three fields, an edit is of the node that the drawing of a run with
+the default arguments calls so. Where several lines give the name and the source
+does not show which of them made that one, it is refused (code `ambiguous_node`):
+
+```text
+Lines 24 and 27 each make a node named 'model'. Change the one you mean in the file.
+```
+
+- `deleteNode` takes out that node and its own connections. A connection below
+  the `if` that may also read the node of the other arm stays, with the warning
+  `node_not_sure` where some runs now have no node for it. `moveNode` has the same
+  warning for a line that more runs now come to with no node.
+- `renameNode` changes the name wherever the body has it, since a line below the
+  `if` reads the node of either arm by it. The warning `more_nodes_changed`
+  names each other line that makes a node of that name.
+- An edit of one of the nodes a loop made changes the line that made them all,
+  with the warning `more_nodes_changed`.
+
+```text
+Line 24 makes every copy of this node, so all of them changed.
+```
+
+`connect` and `deleteEdge` name their ends by the node's name. Where both arms of
+an `if` write the connection, `deleteEdge` takes out the one of the part that a
+run with the default arguments builds, or else the first, and says so, code
+`connection_still_there`: "The connection of line 24 is gone. Line 27 makes the
+same one, and it stays." An id of the sidecar's own graph names the part, and
+`deleteEdge` takes out the one of that part.
+
+`deleteNode` never leaves a line that uses the node and would fail without it,
+in a block or outside one, with the three fields or without them. Where such a
+line is more than a connection, nothing is written (code `node_in_use`):
+
+```text
+Not deleted: line 26 still uses 'stage' ('previous = stage.Out'). Change that line in the file, then try again.
+```
+
+The `expressions` of `createNode` and the arguments of a node `moveNode` moves
+follow the rule of a connection: written where what they name is made, with the
+warning `node_not_sure` where a block may not make it ("Added, but ..."), and
+refused where it is made elsewhere or gone. An expression that uses a port as a
+value (`p.Out == "PASS"`, `not p.Out`, `[*p.Out]`) is refused with the code
+`port_not_a_value`, by every edit that writes an expression in a workflow's
+body: a choice on a token's value is a node's work. So is `p.Out >> q.In`, which
+connects nothing: the `connect` op writes a connection.
 
 ### Port edits
 
@@ -1009,37 +1341,36 @@ else of the file changes. Refused, with the file left as it was: an order
 that leaves out a port or names one twice, ports sharing a line or declared
 twice, and a dict comment that would have no line to go to.
 
-### Wrap / unwrap
+### Move a node
 
 ```json
-{ "op": "wfpy.wrapInIf", "args": {"workflow": "MyWorkflow", "node_names": ["a1"], "condition_expr": "flag"} }
-{ "op": "wfpy.unwrapControl", "args": {"workflow": "MyWorkflow", "name": "cond1"} }
+{ "op": "wfpy.moveNode", "args": {"workflow": "MyWorkflow", "name": "a1"} }
 ```
 
-A wrap puts the nodes in a new block at the end of the body, and `moveNode`
-puts one in a block that is there. Every connection of a node that would then
-stand above it is put below it. Another line that uses such a node (`print(x)`)
-stays where it is: a wrap then goes where the last of its nodes stood, and
-where that does not help either, or for `moveNode`, the edit is refused if the
-line always runs, and has a warning if it is in a block that may not:
+`moveNode` puts the line that makes the node at the end of the nodes of the
+workflow's own body, out of the block it stands in. Every connection of the node
+that would then stand above it is put below it. Another line that uses the node
+(`print(x)`) stays where it is: the edit is refused if that line always runs,
+and has a warning if it is in a block that may not:
 
 ```text
 Not moved: 'print(x)' uses 'x', and would be above it. Put that line below 'x' in the file, then try again.
 Moved, but line 48 uses 'x' above where it is made now. If that line runs, it fails.
 ```
 
-`moveNode`, a wrap and `connect` are written with a warning where a connection
-that was right before the edit no longer is: one that a run now refuses, by the
-code of its rule, or one for which an `if_` waits for itself and never chooses
-(`waits_for_itself`). The message has the run's words, and `line` is the
-`connect()`'s. The edit is not refused, since a group of nodes is moved one at a
-time:
+Where one of those connections would then come below a line that uses the name of
+its other node again, the reply has the warning of a connection: "Moved, but line
+41 uses 'x' again."
+
+With `scope`, or with the fields that say which node is meant (see Branches and
+loops), the node goes to that part, or to the workflow's own body where `scope`
+is left out. The connections that read only this node go with it, where they can
+be written there. Each line that stays has to read what it read before: where one
+would find another node by the name, or none, nothing is written (code
+`node_in_use`). A node already in that part stays where it is.
 
 ```text
-Moved, but now e.Out cannot go into c.from_else: e is in the then branch of c. See line 24 of flow.py. Connect it to c.from_then.
-Moved, but now c waits for itself: c.result goes into a branch of c, and has no value until one branch has run. See line 26 of flow.py. So neither branch ever runs. Connect to z.In a port that does not wait for c.
+Not moved: 'a' may then be missing at line 25 ('last = a.Out'). Change that line in the file, then try again.
+Not moved: it uses 'i', and nothing gives it a value there.
+Not moved: 'stage' is used on every turn of the loop, by line 26 ('previous = stage.Out'). Change that line in the file, then try again.
 ```
-
-A wrap also goes there where a connection would else come below a line that
-uses the name of its other node again. Where it cannot, the reply has the
-warning of a connection: "Wrapped, but line 41 uses 'x' again."

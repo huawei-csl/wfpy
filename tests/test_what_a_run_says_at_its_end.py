@@ -35,7 +35,7 @@ OUTPUTS = "=== Workflow outputs ==="
 NODES = """\
 import wfpy
 from wfpy import (
-    File, Port, Resource, action, agent, connect, guard, loop, task, viewer, workflow
+    File, Port, Resource, action, agent, connect, guard, task, viewer, workflow
 )
 
 
@@ -337,18 +337,31 @@ def test_each_file_of_a_viewer_is_said_in_order(ran: Callable[..., Ran], trace: 
     ]
 
 
-def test_each_file_of_a_loop_is_said_by_its_whole_path(ran: Callable[..., Ran]) -> None:
-    """A ``loop`` gives its items as the workflow writes them, here paths of
-    the folder the run is started in. The viewer's name is one a file of the
-    run writes escaped."""
+def test_each_file_a_node_sends_is_said_by_its_whole_path(ran: Callable[..., Ran]) -> None:
+    """A node gives its files as it writes them, here by paths of the folder
+    the run is started in. The viewer's name is one a file of the run writes
+    escaped."""
     done = ran(
         """\
+@task
+class Gives:
+    class Ports:
+        Doc = Port[object](direction="out")  # of no file: none is copied
+
+    given: int = 0
+
+    @action(consumes={}, produces={"Doc": 1})
+    @guard(lambda self: self.given < 2)
+    def give(self):
+        self.given += 1
+        return File(["flow.py", "pyproject.toml"][self.given - 1])
+
+
 @workflow()
 def top():
+    gives = Gives()
     renommée = Show()
-    items = loop([File("flow.py"), File("pyproject.toml")])
-    with items:
-        connect(items.item, renommée.In)
+    connect(gives.Doc, renommée.In)
 """
     )
     assert done.code == 0, done.err
@@ -807,23 +820,21 @@ class Runs:
         return Word
 
 
-@workflow()
+@workflow(inputs={"Word": str})
 def top():
-    words = loop(["fox"])
-    with words:
-        runs = Runs()
-        write = Write()
-        show_file = Show()
-        connect(words.item, runs.Word)
-        connect(runs.Said, write.Word)
-        connect(write.Made, show_file.In)
+    runs = Runs()
+    write = Write()
+    show_file = Show()
+    connect("Word", runs.Word)
+    connect(runs.Said, write.Word)
+    connect(write.Made, show_file.In)
 """
 
 
 def test_a_run_a_task_starts_says_none_of_its_files(ran: Callable[..., Ran]) -> None:
-    """A `loop`'s body fires on the run's own thread, where what `wfpy run`
-    said of its process is seen by a run started there."""
-    done = ran(RUNS_ANOTHER)
+    """A run that a task starts is not the one `wfpy run` is: the files its
+    viewers were given are its own."""
+    done = ran(RUNS_ANOTHER, "-i", "Word=fox")
     assert done.code == 0, done.err
     assert list(done.folder.glob("inner/*/work/inner.txt"))
     assert done.end() == f"{VIEWERS}\n  show_file: {done.folder / 'work' / 'fox.txt'}\n"

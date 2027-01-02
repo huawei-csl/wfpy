@@ -26,7 +26,7 @@ from wfpy._graph_export import export_graph_json
 from wfpy._project_index import ProjectIndex
 from wfpy._static_plan import static_graph_document
 from wfpy.cli import _find_workflows, _load_module
-from wfpy.graph import ConnectionRefused, ControlRefused
+from wfpy.graph import ConnectionRefused
 from wfpy.partial import build_partial_graph
 from wfpy.runner import _build_workflow_graph
 from wfpy.sidecar import _handle_request
@@ -35,7 +35,7 @@ HEAD = """import functools
 import sqlite3
 
 import wfpy
-from wfpy import Port, action, connect, if_, loop, task, workflow
+from wfpy import Port, action, connect, task, workflow
 
 
 @task
@@ -85,7 +85,6 @@ def staged(k):
 LINK = "from wfpy import connect as link\n"
 WIRE = "def wire(x, y):\n    connect(x, y)\n"
 NODES = "def wire(x, y):\n    connect(x.Out, y.In)\n"
-PICK = "def pick(x):\n    return if_(x)\n"
 
 #: What is above the workflow, and the lines of its body.
 Form = tuple[str, str]
@@ -177,6 +176,17 @@ DRAWN: dict[str, Form] = {
     **IN_THE_BODY,
     **ELSEWHERE,
     "one-of-a-tuple": ("", "k, m = 1, connect(a.Out, b.In)"),
+    "for": (LINK, "for x in (b, c):\n        link(a.Out, x.In)"),
+    "for-with-a-body-alias": (
+        "",
+        "link = connect\n    for x in (b, c):\n        link(a.Out, x.In)",
+    ),
+    "for-with-a-body-import": (
+        "",
+        "import wfpy as w\n    for x in (b, c):\n        w.connect(a.Out, x.In)",
+    ),
+    "if": (LINK, "if not many:\n        link(a.Out, b.In)"),
+    "an-if-s-test": ("", "if wfpy.connect(a.Out, b.In) is None:\n        pass"),
     "put-there-by-a-function": (
         "link = None\ndef setup():\n    global link\n    link = connect\nsetup()\n",
         "link(a.Out, b.In)",
@@ -196,7 +206,6 @@ DRAWN: dict[str, Form] = {
     "an-end-named-there": ("", "connect((q := Up()).Out, b.In)\n    connect(b.Out, q.In)"),
     "an-end-made-there": ("", "k = wfpy.connect(Up().Out, b.In)"),
     "the-name-of-an-end-taken-after": ("", "b = connect(a.Out, b.In)"),
-    "in-a-scope": ("", "l = loop([1])\n    with l:\n        k = wfpy.connect(a.Out, b.In)"),
     "after-a-bare-return": ("", "if many: return\n    return wfpy.connect(a.Out, b.In)"),
     "comprehension": ("", "[connect(a.Out, x.In) for x in (b, c)]"),
     "comprehension-kept": (LINK, "k = [link(a.Out, x.In) for x in [b, c]]"),
@@ -208,7 +217,7 @@ DRAWN: dict[str, Form] = {
     "comprehension-of-a-port-s-name": ("", "[connect(a.Out, In.In) for In in (b, c)]"),
     "comprehension-of-a-keyword-s-name": (
         "",
-        "[connect(loop(iterable=iterable).item, b.In) for iterable in (a.Out,)]",
+        "[connect(source=source, target=b.In) for source in (a.Out,)]",
     ),
     "helper-of-ends": (WIRE, "wire(a.Out, b.In)"),
     "helper-of-nodes": (NODES, "wire(a, b)"),
@@ -233,21 +242,6 @@ DRAWN: dict[str, Form] = {
         "from joins import wrapped as connect\n",
         "connect(a.Out, b.In)",
     ),
-    # A port given to a construct is a connection too.
-    "into-a-construct": ("", "i = if_()\n    k = wfpy.connect(a.Out, i.cond)"),
-    "from-a-construct-made-there": ("", "k = wfpy.connect(loop(a.Out).item, b.In)"),
-    "comprehension-of-constructs-ends": ("", "[connect(loop(x.Out).item, c.In) for x in (a,)]"),
-    "construct-of-a-helper": (PICK, "i = pick(a.Out)"),
-    "construct-of-a-helper-s-node": ("def pick(x):\n    return if_(x.Out)\n", "i = pick(a)"),
-    "construct-of-a-helper-swapped": ("def pick(a, b):\n    return if_(a.Out)\n", "i = pick(b, a)"),
-    "construct-of-a-helper-s-name": (
-        "def pick(x):\n    o = x\n    return if_(o)\n",
-        "i = pick(a.Out)",
-    ),
-    "construct-of-a-helper-s-helper": (
-        PICK + "def on(y):\n    k = pick(y)\n    return k\n",
-        "i = on(a.Out)",
-    ),
 }
 
 BLOCK, END = "block_not_read", "end_not_read"
@@ -268,19 +262,7 @@ SAID: dict[str, tuple[str, str, str]] = {
     "if-else": ("", "connect(a.Out, b.In) if not many else None", BLOCK),
     "or": ("", "many or connect(a.Out, b.In)", BLOCK),
     "lambda": ("", "k = lambda: connect(a.Out, b.In)\n    k()", BLOCK),
-    "for": (LINK, "for x in (b, c):\n        link(a.Out, x.In)", BLOCK),
-    "for-with-a-body-alias": (
-        "",
-        "link = connect\n    for x in (b, c):\n        link(a.Out, x.In)",
-        BLOCK,
-    ),
-    "for-with-a-body-import": (
-        "",
-        "import wfpy as w\n    for x in (b, c):\n        w.connect(a.Out, x.In)",
-        BLOCK,
-    ),
-    "if": (LINK, "if not many:\n        link(a.Out, b.In)", BLOCK),
-    "an-if-s-test": ("", "if wfpy.connect(a.Out, b.In) is None:\n        pass", BLOCK),
+    "while": (LINK, "while not many:\n        link(a.Out, b.In)\n        break", BLOCK),
     "partial": ("", "k = functools.partial(connect, a.Out)\n    k(b.In)", BLOCK),
     "map": ("", "list(map(connect, (a.Out,), (b.In,)))", BLOCK),
     "getattr": ("", "getattr(wfpy, 'connect')(a.Out, b.In)", BLOCK),
@@ -292,10 +274,10 @@ SAID: dict[str, tuple[str, str, str]] = {
         BLOCK,
     ),
     "deleted-and-imported-again": (LINK + "del link\n" + LINK, "link(a.Out, b.In)", BLOCK),
-    "construct-of-a-helper-with-a-local-of-the-name": (
-        "def pick(x):\n    o = 1\n    return if_(x)\n",
-        "o = a.Out\n    i = pick(o)",
-        BLOCK,
+    "helper-with-a-local-of-the-name": (
+        "def give(x):\n    o = 1\n    connect(x, 'Y')\n",
+        "o = a.Out\n    give(o)",
+        END,
     ),
 }
 
@@ -498,7 +480,7 @@ def test_a_connection_only_a_run_can_say_is_said(tmp_path: Path, form: str) -> N
     assert {found for found, _line in _said(document)} == {code}
     first = path.read_text(encoding="utf-8").splitlines().index("    c = Up()") + 2
     # A helper of the file is above the workflow: its line is said.
-    assert all(line >= first for _code, line in _said(graph)) or "return if_" in above
+    assert all(line >= first for _code, line in _said(graph)) or "def give" in above
     assert {error["severity"] for error in graph["errors"]} == {"warning"}
     assert not graph.get("partial")
 
@@ -585,7 +567,7 @@ def test_a_connect_the_file_does_not_import_yet_is_drawn(tmp_path: Path) -> None
     """A file being written: the import comes later."""
     path = _file(tmp_path, "", "connect(a.Out, b.In)")
     text = path.read_text(encoding="utf-8")
-    path.write_text(text.replace("action, connect, if_", "action, if_"), encoding="utf-8")
+    path.write_text(text.replace("action, connect, task", "action, task"), encoding="utf-8")
     with pytest.raises(NameError):
         _run(path)
     assert _edges(_sidecar(path)) == _edges(_document(path)) == ["a.Out -> b.In"]
@@ -621,7 +603,9 @@ def test_a_name_that_is_none_is_no_wrong_call(tmp_path: Path, above: str, lines:
 
 def test_a_name_that_is_only_none_is_no_connect(tmp_path: Path) -> None:
     path = _file(tmp_path, "connect = None\n", "connect(a.Out, b.In)")
-    path.write_text(path.read_text(encoding="utf-8").replace("action, connect, if_", "action, if_"))
+    path.write_text(
+        path.read_text(encoding="utf-8").replace("action, connect, task", "action, task")
+    )
     assert _edges(_sidecar(path)) == []
 
 
@@ -842,10 +826,10 @@ def test_a_connection_is_written_by_a_name_that_is_wfpys(tmp_path: Path, row: st
 
 
 @pytest.mark.parametrize("form", EDITED)
-def test_a_wrapped_node_keeps_its_connection_by_another_name(tmp_path: Path, form: str) -> None:
+def test_a_moved_node_keeps_its_connection_by_another_name(tmp_path: Path, form: str) -> None:
     """The line of the connection goes below the node an edit moves down."""
     path = _file(tmp_path, *EDITED[form])
-    answer = _ask(path, "wrapInLoop", node_names=["b"], iterable_expr="[1]")
+    answer = _ask(path, "moveNode", name="b", target_control="", target_scope="root")
     assert answer.status == "ok", answer.message
     assert _run(path) == ["a.Out -> b.In"] == _edges(_sidecar(path))
 
@@ -867,33 +851,43 @@ def test_a_port_of_the_workflow_is_edited_in_a_connection_by_another_name(
     assert (_run(path), _edges(_sidecar(path))) == ([], [])
 
 
-def test_a_node_given_to_a_construct_in_a_helper_is_named_as_a_run_names_it(
-    tmp_path: Path,
-) -> None:
-    path = _file(tmp_path, PICK, "i = pick(a)")
-    with pytest.raises(ControlRefused) as refused:
-        _run(path)
-    [said] = [error for error in _sidecar(path)["errors"] if error["severity"] == "error"]
-    assert (said["code"], said["message"]) == ("node_not_port", str(refused.value))
-
-
 def test_a_name_an_if_binds_is_drawn_the_same_through_a_helper(tmp_path: Path) -> None:
-    """Which node the name holds is not known: the port is the name's, never
-    another node's."""
-    above, lines = "def pick(x):\n    return if_(x.Out)\n", "if many:\n        a = b\n    i = "
-    [plain] = _sidecar(_file(tmp_path, above, f"{lines}if_(a.Out)"))["edges"]
-    [through] = _sidecar(_file(tmp_path, above, f"{lines}pick(a)"))["edges"]
-    assert through["from"] == plain["from"]
+    """Which of the two nodes the name holds is not known: it is drawn from each."""
+    above, lines = "def give(x):\n    connect(x.Out, 'Y')\n", "if many:\n        a = b\n    "
+    plain = _sidecar(_file(tmp_path, above, f"{lines}connect(a.Out, 'Y')"))["edges"]
+    through = _sidecar(_file(tmp_path, above, f"{lines}give(a)"))["edges"]
+    # A run calls the first `a`, or `up` where the name was given to the other.
+    assert {edge["from"]["nodeId"] for edge in plain} == {"up", "b"}
+    assert [edge["from"] for edge in through] == [edge["from"] for edge in plain]
 
 
-def test_a_deleted_node_leaves_the_rest_of_a_line_with_a_construct(tmp_path: Path) -> None:
-    """Its connection by another name goes, and the construct is given nothing."""
-    line = "i = if_(a.Out); wfpy.connect(b.Out, c.In); [connect(x.Out, a.In) for x in (c,)]"
+def test_names_given_one_another_are_read_once_each(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Each line that gives one name the other led to every such line again:
+    six pairs took a drawing longer than anyone waits."""
+    asked: list[str] = []
+    given = ConnectNames._given
+
+    def counted(self: ConnectNames, stmt: Any, name: str, *rest: Any) -> str | None:
+        asked.append(name)
+        assert len(asked) < 2000, "the names are read again and again"
+        return given(self, stmt, name, *rest)
+
+    monkeypatch.setattr(ConnectNames, "_given", counted)
+    above = "def give(x):\n    connect(x.Out, 'Y')\n"
+    lines = "\n    ".join([*["b = a", "a = b"] * 6, "give(a)"])
+    graph = _sidecar(_file(tmp_path, above, lines))
+    assert [edge["from"]["nodeId"] for edge in graph["edges"]] == ["a"]
+
+
+def test_a_deleted_node_leaves_the_rest_of_its_line(tmp_path: Path) -> None:
+    """Its connections go, by whatever name and in a comprehension."""
+    line = "connect('A', a.In); wfpy.connect(b.Out, c.In); [connect(a.Out, x.In) for x in (b,)]"
     path = _file(tmp_path, "", line)
     assert _ask(path, "deleteNode", name="a").status == "ok"
-    assert _body(path) == "    i = if_(); wfpy.connect(b.Out, c.In)\n"
-    with pytest.warns(UserWarning, match="nothing to read"):
-        assert _run(path) == ["b.Out -> c.In"]
+    assert _body(path) == "    wfpy.connect(b.Out, c.In)\n"
+    assert _run(path) == ["b.Out -> c.In"]
 
 
 @pytest.mark.parametrize(
@@ -903,12 +897,11 @@ def test_a_deleted_node_leaves_the_rest_of_a_line_with_a_construct(tmp_path: Pat
         ("list(connect(a.Out, x) for x in (b,))", "b"),
         ("{connect(a.Out, x) for y in (1,) for x in [b]}", "b"),
         ("[connect(a.Out, x) for x in (Up(),)]", "x"),
-        ("[if_(x) for x in (b,)]", "b"),
     ],
 )
 def test_a_refused_node_has_the_name_of_the_body(tmp_path: Path, line: str, name: str) -> None:
     """On every Python: a comprehension of 3.11 has its own name for it."""
-    with pytest.raises((TypeError, ControlRefused), match=f"the node '{name}'"):
+    with pytest.raises(TypeError, match=f"the node '{name}'"):
         _run(_file(tmp_path, "", line))
 
 

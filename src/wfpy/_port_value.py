@@ -1,12 +1,12 @@
 """A port used as the value it sends, in a workflow's body.
 
-``if_(p.Out == "PASS")`` compares the port, not what the port sends: the body
+``if p.Out == "PASS":`` compares the port, not what the port sends: the body
 runs once, before any node has fired, so the comparison would be one constant
 for the whole run. The model has no such thing, so a comparison of a port, a
 test of it as true or false and a computation with it are refused in a body,
-at the person's line (`PortIsNoValue`). Outside a body (a test, a tool that
-reads a graph) a port compares with another by the port it is, and is true,
-as any object.
+at the person's line (`PortIsNoValue`), and so is ``for x in p.Out:``, which
+has no value to go over. Outside a body (a test, a tool that reads a graph) a
+port compares with another by the port it is, and is true, as any object.
 
 ``a.Out >> b.In`` connects nothing, nor does ``b.In << a.Out``: a connection
 is written with ``connect``, which is what the refusal says to write. Outside a
@@ -37,7 +37,7 @@ CODE = "port_not_a_value"
 #: And of the warning of `p.Out is True`, which runs.
 SAME_CODE = "port_never_the_same"
 
-_COMPARE = "Let a node compare the value and send the result, and give if_() that node's port."
+_COMPARE = "Let a node compare the value and send the result."
 _NONE = 'To ask whether there is a port at all, write "is not None".'
 _ONE_PORT = "To ask whether both are the same port, compare their texts: str(a) == str(b)."
 
@@ -49,12 +49,16 @@ _CURES = {
         + _ONE_PORT
     ),
     "tested": (
-        "It is neither true nor false here. Give if_() the port itself, or let a node test "
-        f"the value and send the result. {_NONE}"
+        "It is neither true nor false here. To choose by a value it sends, write a node "
+        f"whose action has a guard. {_NONE}"
     ),
     "computed with": (
         "Nothing can be computed with it here. Let a node compute with the value and send "
         "the result."
+    ),
+    "gone over": (
+        "It has nothing to go over here, since no node has sent a value yet. Let a node "
+        "read the values: it fires as they come."
     ),
 }
 
@@ -103,48 +107,15 @@ def side_told(ports: Iterable[_connection_rules.PortOf], attr: str) -> str | Non
     return None if gives == takes else "out" if gives else "in"
 
 
-#: What `control_side` is, with the kind after it, for the ``out`` that an `if_`
-#: and a `loop` had before 1.5.0: no side of a connection.
-_GONE = "gone:"
-
-
-def control_side(attr: str, kind: str) -> str:
-    """`side_told` of a port of an `if_` or a `loop` (``kind``: ``if``, ``loop``)."""
-    from wfpy._connection_rules import CONTROL_PORTS
-
-    sides = {name: side for ports in CONTROL_PORTS.values() for name, side, _type in ports}
-    return sides.get(attr, _GONE + kind)
-
-
-def _gone_message(ports: Iterable[tuple[str, str | None]], at: dict[str, Any] | None) -> str | None:
-    """What is said of the first of ``ports``, each a name and a side, that is
-    there no more, as of a connection with it (`_connection_rules`): a cure
-    that names it is refused again. None where none is."""
-    from wfpy._connection_rules import no_out_refusal
-
-    for name, side in ports:
-        if side is not None and side.startswith(_GONE):
-            line, file = (at or {}).get("line"), (at or {}).get("file")
-            kind, construct = side.removeprefix(_GONE), name.rpartition(".")[0]
-            return no_out_refusal(kind, construct, line=line, file=file)
-    return None
-
-
 def _side(port: object) -> str | None:
     """The side of ``port`` in the workflow's body that is running."""
-    from wfpy import _graph_context
     from wfpy.graph import _ports_of, node_definition
 
     if not isinstance(port, NoValue):
         return None
-    owner = getattr(port, "actor_instance", None)
-    if owner is None:
-        made = _graph_context._current_graph.control_nodes  # type: ignore[union-attr]
-        record = made.get(cast(Any, port).control_node_id)
-        return control_side(cast(Any, port).port_name, record.kind if record else "if")
     descriptor = cast(Any, port).port_descriptor
     attr = descriptor.attr_name or descriptor.name
-    return side_told(_ports_of(node_definition(owner)), attr)
+    return side_told(_ports_of(node_definition(cast(Any, port).actor_instance)), attr)
 
 
 def _text_beside(frame: Any, body: Any, sign: str, port_first: bool, held: str) -> str:
@@ -210,8 +181,8 @@ def never_the_same_message(port: str, said: str, other: str | None, at: dict[str
 
 class PortIsNoValue(TypeError):
     """wfpy's message to the person about their workflow
-    (``_validation_runtime.told_to_the_person``). ``owner`` is what the port is
-    of: the node, or a control construct's id."""
+    (``_validation_runtime.told_to_the_person``). ``owner`` is the node the port
+    is of."""
 
     def __init__(self, message: str, owner: Any, place: dict[str, Any] | None) -> None:
         super().__init__(message)
@@ -258,29 +229,17 @@ def _port_name(port: Any, frame: Any, body: Any) -> str:
     up to the workflow's body (``body``, its code). The name a comprehension
     gives its node is said only where the body has none, as every error names a
     node (`graph._name_said`)."""
-    from wfpy.graph import _FRAMES_OF_THEIR_OWN, _endpoint_text, _IfContext, _LoopContext
+    from wfpy.graph import _FRAMES_OF_THEIR_OWN, _endpoint_text
 
-    owner = getattr(port, "actor_instance", None)
-    if owner is not None:
-        attribute = str(port.port_descriptor.attr_name or port.port_name)
-    else:
-        attribute = port.port_name
-
-    def is_owner(value: object) -> bool:
-        if owner is not None:
-            return value is owner
-        return (
-            isinstance(value, (_IfContext, _LoopContext))
-            and value._record.node_id == port.control_node_id
-        )
-
+    owner = port.actor_instance
+    attribute = str(port.port_descriptor.attr_name or port.port_name)
     of_a_comprehension = ""
     while frame is not None:
         held = frame.f_locals
         if frame.f_code.co_name == "<module>":
             # A drawing's, where a comprehension hides the names of the body.
             held = {**frame.f_globals, **held}
-        names = [name for name, value in held.items() if is_owner(value)]
+        names = [name for name, value in held.items() if value is owner]
         if names:
             # As a node is named: by a name of no underscore first.
             said = f"{min(names, key=lambda name: name.startswith('_'))}.{attribute}"
@@ -306,7 +265,6 @@ def _refuse(port: Any, use: str, other: object = None, port_first: bool = True) 
         return
     frame = _place_of(sys._getframe(2), graph.builder_code)
     place = {"file": frame.f_code.co_filename, "line": frame.f_lineno}
-    owner = getattr(port, "actor_instance", None)
     name = _port_name(port, frame, graph.builder_code)
     beside = None
     if isinstance(other, str):
@@ -314,16 +272,12 @@ def _refuse(port: Any, use: str, other: object = None, port_first: bool = True) 
     if isinstance(other, NoValue):
         beside = _port_name(other, frame, graph.builder_code)
     sides = _side(port), _side(other)
-    said = _gone_message(((name, sides[0]), (beside or "", sides[1])), place) or (
+    said = (
         port_value_message(name, use, place)
         if use in _CURES
         else _shift_message(name, use, beside, port_first, sides, place)
     )
-    refused = PortIsNoValue(
-        said,
-        owner if owner is not None else port.control_node_id,
-        place,
-    )
+    refused = PortIsNoValue(said, port.actor_instance, place)
     # A `while p.Out:` would ask for ever.
     if graph.values_asked is None or use == "computed with" or len(graph.values_asked) > 200:
         raise refused
@@ -356,6 +310,15 @@ class NoValue:
         if _drawn():
             return False
         raise TypeError(f"argument of type {type(self).__name__!r} is not iterable")
+
+    def __getitem__(self, _at: object) -> Any:
+        """What ``for x in p.Out``, ``a, b = p.Out`` and ``p.Out[0]`` ask. Not
+        ``__iter__``, which would have a port pass for a list of ports
+        (``isinstance(x, Iterable)``) in a helper that takes one or many."""
+        _refuse(self, "gone over")
+        if _drawn():
+            raise IndexError  # a loop of no turn
+        raise TypeError(f"{type(self).__name__!r} object has no items")
 
 
 def _drawn() -> bool:
@@ -459,7 +422,9 @@ def asked(node: ast.AST, own_bool: bool = False) -> Iterator[Asked]:
     if isinstance(node, (ast.Lambda, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
         return
     if isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
-        yield from asked(node.generators[0].iter, own_bool)
+        yield from asked(first := node.generators[0].iter, own_bool)
+        if not isinstance(node, ast.GeneratorExp):  # which nothing may read
+            yield Asked(first, "gone over", _line_of_a_loop(node, first))
     elif isinstance(node, ast.Compare):
         left, op, right = node.left, node.ops[0], node.comparators[0]
         yield from asked(left, own_bool)
@@ -508,6 +473,18 @@ def asked(node: ast.AST, own_bool: bool = False) -> Iterator[Asked]:
             yield from asked(part, own_bool)
         if isinstance(node, ast.Call) and _calls_bool(node) and not own_bool:
             yield Asked(node.args[0], "tested", node.lineno)
+        if isinstance(node, ast.Subscript):
+            yield Asked(node.value, "gone over", node.lineno)
+        if isinstance(node, ast.expr):
+            for part in ast.iter_child_nodes(node):
+                if isinstance(part, ast.Starred):
+                    yield Asked(part.value, "gone over", node.lineno)
+
+
+def _line_of_a_loop(loop: ast.expr | ast.stmt, over: ast.expr) -> int:
+    """The line a run says of ``for x in p.Out``: that of what it goes ``over``
+    since Python 3.12, the loop's own before."""
+    return (over if sys.version_info >= (3, 12) else loop).lineno
 
 
 def _calls_bool(call: ast.Call) -> bool:
@@ -527,6 +504,7 @@ def values_asked(statement: ast.stmt, own_bool: bool = False) -> Iterator[Asked]
         yield Asked(statement.test, "tested", statement.test.lineno)
     elif isinstance(statement, (ast.For, ast.AsyncFor)):
         yield from asked(statement.iter, own_bool)
+        yield Asked(statement.iter, "gone over", _line_of_a_loop(statement, statement.iter))
     elif isinstance(statement, (ast.With, ast.AsyncWith)):
         for item in statement.items:
             yield from asked(item.context_expr, own_bool)
@@ -538,8 +516,12 @@ def values_asked(statement: ast.stmt, own_bool: bool = False) -> Iterator[Asked]
         if isinstance(first, ast.MatchValue):
             yield Asked(statement.subject, "compared", first.lineno, first.value)
     elif isinstance(statement, (ast.Assign, ast.AnnAssign, ast.AugAssign, ast.Expr, ast.Return)):
-        if statement.value is not None:
-            yield from asked(statement.value, own_bool)
+        if statement.value is None:
+            return
+        yield from asked(statement.value, own_bool)
+        for target in statement.targets if isinstance(statement, ast.Assign) else ():
+            if isinstance(target, (ast.Tuple, ast.List)):
+                yield Asked(statement.value, "gone over", target.lineno)
 
 
 class _Names:
@@ -660,9 +642,6 @@ def _words_of(
     name, use = ".".join(port[:2]), ask.use
     held = _names_of(function).held(ask.other)
     other = port_read(held, function, port_of)
-    ends = [port] if other is None else [port, other]
-    if (said := _gone_message(((".".join(end[:2]), end[2]) for end in ends), at)) is not None:
-        return said
     if ask.other is None:
         return port_value_message(name, use, at)
     value = held.value if isinstance(held, ast.Constant) else ...

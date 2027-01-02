@@ -12,7 +12,7 @@ has a transition on it; firing it moves the machine to the next state.
 ``FairMerge`` alternates strictly between its two inputs: fire ``a`` (from state
 ``s1``, going to ``s2``), then only ``b`` is eligible (going back to ``s1``), and
 so on. The nondeterminism of 03's ``Merge`` is gone — the order is fixed by the
-machine.
+machine. The two streams come from two ``Numbers``, the source from 03.
 
 Run it::
 
@@ -26,7 +26,25 @@ Expected output — strict alternation of the two streams::
 Next: 07_priorities.py — ordering actions that could otherwise both fire.
 """
 
-from wfpy import Port, action, connect, loop, run, task, workflow
+from wfpy import Port, action, connect, guard, run, task, workflow
+
+
+@task
+class Numbers:
+    """A source: send the numbers it is given, one at each firing."""
+
+    values: list[int]  # parameter
+    _sent: int = 0  # state: how many it has sent
+
+    class Ports:
+        Out = Port[int](direction="out")
+
+    @action(consumes={}, produces={"Out": 1})  # consumes={}: fires without input
+    @guard(lambda self: self._sent < len(self.values))
+    def send(self) -> int:
+        value = self.values[self._sent]
+        self._sent = self._sent + 1
+        return value
 
 
 @task
@@ -56,13 +74,11 @@ class FairMerge:
 
 @workflow(inputs={}, outputs={"Out": int})
 def alternating() -> None:
+    stream_a = Numbers(values=[1, 3, 5])
+    stream_b = Numbers(values=[2, 4, 6])
     merge = FairMerge()
-    stream_a = loop([1, 3, 5])
-    with stream_a:
-        connect(stream_a.item, merge.A)
-    stream_b = loop([2, 4, 6])
-    with stream_b:
-        connect(stream_b.item, merge.B)
+    connect(stream_a.Out, merge.A)
+    connect(stream_b.Out, merge.B)
     connect(merge.Out, "Out")
 
 

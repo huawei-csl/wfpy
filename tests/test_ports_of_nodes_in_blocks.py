@@ -322,6 +322,14 @@ def _said(reply: Any) -> list[str]:
     return [w["message"] for w in warnings if w["code"] == "port_not_read"]
 
 
+def _without(file: Path, line: str) -> str:
+    """The file without `line`, the one the edit wrote: in the arm of an `if`
+    that makes the node, or below the block (`test_connection_place.py`)."""
+    lines = file.read_text(encoding="utf-8").splitlines(keepends=True)
+    (written,) = (at for at, one in enumerate(lines) if one.strip() == line)
+    return "".join(lines[:written] + lines[written + 1 :])
+
+
 def _edges(file: Path) -> int:
     """The connections of the workflow, built as a run builds it."""
     workflow = _find_workflows(_load_module(str(file)))["flow"]
@@ -347,7 +355,7 @@ def test_the_port_of_a_node_made_in_a_block_is_written_by_its_attribute(
 
     reply = _ask(file, "connect", **FORMS[form])
     assert (reply.status, _said(reply)) == ("ok", []), reply.message
-    assert file.read_text(encoding="utf-8") == text + "    connect(x.A, y.B)\n"
+    assert _without(file, "connect(x.A, y.B)") == text
     assert _edges(file) == 1
     again = _ask(file, "connect", **FORMS[form])
     assert again.diagnostic["code"] == "duplicate_connection"
@@ -380,46 +388,6 @@ def test_an_input_of_a_node_made_in_a_block_is_written_by_its_attribute(
     assert _ask(file, "connect", **ends).status == "ok"
     assert file.read_text(encoding="utf-8").endswith("    connect(y.A, x.B)\n")
     assert _edges(file) == 1
-
-
-@pytest.mark.parametrize(
-    ("op", "args", "line"),
-    [
-        ("createIf", {"name": "c", "condition_expr": "x.X"}, "    c = wfpy.if_(x.A)\n"),
-        ("createLoop", {"name": "c", "iterable_expr": "x.X"}, "    c = wfpy.loop(x.A)\n"),
-        ("wrapInIf", {"node_names": ["y"], "condition_expr": "x.X"}, "    if_1 = wfpy.if_(x.A)\n"),
-        (
-            "wrapInLoop",
-            {"node_names": ["y"], "iterable_expr": "x.X"},
-            "    loop_1 = wfpy.loop(x.A)\n",
-        ),
-    ],
-)
-def test_a_construct_reads_the_port_of_a_node_made_in_a_block(
-    file: Path, op: str, args: dict[str, Any], line: str
-) -> None:
-    text = HEAD.replace("import copy\n", "import copy\n\nimport wfpy\n") + READ["if"]
-    file.write_text(text, encoding="utf-8")
-    reply = _ask(file, op, **args)
-    assert reply.status == "ok", reply.message
-    assert line in file.read_text(encoding="utf-8")
-
-
-@pytest.mark.parametrize("made", ["if", "not-read"])
-def test_a_construct_with_a_value_takes_no_port_of_such_a_node(file: Path, made: str) -> None:
-    """The port is written by its attribute, or warned of, and the construct
-    reads one source: what is refused is the pair the line would say."""
-    text = HEAD.replace("import copy\n", "import copy\n\nimport wfpy\n")
-    text += (
-        READ["if"] if made == "if" else NOT_READ["helper-of-two"][0]
-    ) + "    c = wfpy.if_(True)\n"
-    file.write_text(text, encoding="utf-8")
-    for op in ("checkConnection", "connect"):
-        reply = _ask(file, op, from_expr="x.X", to_expr="c.cond")
-        assert (reply.status, (reply.diagnostic or {}).get("code")) == ("error", "two_sources")
-        assert ("x.A" if made == "if" else "x.X") in reply.message
-        assert "warnings" not in (reply.diagnostic or {})
-    assert file.read_text(encoding="utf-8") == text
 
 
 def test_a_word_that_is_no_port_of_the_class_is_refused_as_for_any_node(file: Path) -> None:
@@ -456,7 +424,7 @@ def test_a_port_of_a_class_that_is_not_read_is_written_as_given_and_said(
     assert file.read_text(encoding="utf-8") == HEAD + body
     reply = _ask(file, "connect", **PORTS[form])
     assert (reply.status, _said(reply)) == ("ok", [f"Connected, but {said}"])
-    assert file.read_text(encoding="utf-8") == HEAD + body + "    connect(x.X, y.B)\n"
+    assert _without(file, "connect(x.X, y.B)") == HEAD + body
     warning = next(w for w in reply.diagnostic["warnings"] if w["code"] == "port_not_read")
     assert warning["name"] == "x"
     if where:
@@ -471,7 +439,7 @@ def test_a_class_with_no_such_port_did_not_make_the_node(file: Path, form: str) 
     file.write_text(text, encoding="utf-8")
     reply = _ask(file, "connect", **PORTS[form])
     assert (reply.status, _said(reply)) == ("ok", [])
-    assert file.read_text(encoding="utf-8") == text + "    connect(x.A, y.B)\n"
+    assert _without(file, "connect(x.A, y.B)") == text
     assert _edges(file) == 1
 
 
@@ -490,7 +458,7 @@ def test_a_helper_is_given_the_class_by_a_name_another_class_has(file: Path) -> 
     file.write_text(text, encoding="utf-8")
     reply = _ask(file, "connect", **PORTS["port"])
     assert (reply.status, _said(reply)) == ("ok", [])
-    assert file.read_text(encoding="utf-8") == text + "    connect(x.Z, y.B)\n"
+    assert _without(file, "connect(x.Z, y.B)") == text
     assert _edges(file) == 1
 
 
@@ -499,7 +467,7 @@ def test_a_nested_workflow_made_in_a_block_has_its_port_by_its_name(file: Path) 
     file.write_text(text, encoding="utf-8")
     reply = _ask(file, "connect", **PORTS["port"])
     assert (reply.status, _said(reply)) == ("ok", [])
-    assert file.read_text(encoding="utf-8") == text + "    connect(x.X, y.B)\n"
+    assert _without(file, "connect(x.X, y.B)") == text
     assert _edges(file) == 1
 
 
@@ -551,7 +519,7 @@ def test_two_classes_that_write_a_port_otherwise_are_said_with_their_words(
     assert (check.status, _said(check)) == ("ok", [f"Can be connected, but {said}"])
     reply = _ask(file, "connect", **PORTS[form])
     assert (reply.status, _said(reply)) == ("ok", [f"Connected, but {said}"])
-    assert file.read_text(encoding="utf-8") == text + "    connect(x.X, y.B)\n"
+    assert _without(file, "connect(x.X, y.B)") == text
 
     for word in ("YES = True", "YES = False"):
         followed = text.replace("x = Make()\n", "x = Make()\n        connect(x.A, y.B)\n")
@@ -712,7 +680,7 @@ def test_a_port_the_source_may_not_show_is_written_as_given_and_said(
         + USE.replace("x.X", "x.More")
     ]
     assert _said(check) == [_said(reply)[0].replace("Connected", "Can be connected")]
-    assert file.read_text(encoding="utf-8") == text + "    connect(x.More, y.B)\n"
+    assert _without(file, "connect(x.More, y.B)") == text
     assert _edges(file) == 1
 
 
@@ -727,40 +695,6 @@ def test_a_word_one_class_lacks_and_another_may_have_is_not_refused(
     assert reply.status == "ok", reply.message
     (said,) = _said(reply)
     assert said.startswith("Connected, but wfpy cannot read ") and "says 'x.More'" in said
-
-
-CONTROLS = {
-    "createIf": {"name": "c", "condition_expr": "x.X"},
-    "createLoop": {"name": "c", "iterable_expr": "x.X"},
-    "wrapInIf": {"node_names": ["y"], "condition_expr": "x.X"},
-    "wrapInLoop": {"node_names": ["y"], "iterable_expr": "x.X"},
-}
-
-
-@pytest.mark.parametrize("op", CONTROLS)
-def test_a_construct_of_a_port_that_is_not_read_is_said(file: Path, op: str) -> None:
-    text = HEAD.replace("import copy\n", "import copy\n\nimport wfpy\n")
-    text += NOT_READ["helper-of-two"][0]
-    file.write_text(text, encoding="utf-8")
-    reply = _ask(file, op, **CONTROLS[op])
-    did = "Added" if op.startswith("create") else "Wrapped"
-    after = file.read_text(encoding="utf-8")
-    line = after.splitlines().index("    x, z = both()") + 1
-    assert reply.status == "ok", reply.message
-    assert _said(reply) == [f"{did}, but wfpy cannot read how 'x' is made (line {line}). " + USE]
-    assert "(x.X)\n" in after
-
-
-def test_a_condition_changed_to_a_port_is_written_as_a_new_one(file: Path) -> None:
-    text = HEAD.replace("import copy\n", "import copy\n\nimport wfpy\n")
-    for made, port, said in ((READ["if"], "x.A", 0), (NOT_READ["helper-of-two"][0], "x.X", 1)):
-        file.write_text(text + made + "    c = wfpy.if_(True)\n", encoding="utf-8")
-        args = {"entity": "c", "parameterName": "condition", "newValue": "x.X"}
-        reply = _ask(file, "updateNodeParameter", **args)
-        assert reply.status == "ok", reply.message
-        assert file.read_text(encoding="utf-8").endswith(f"    c = wfpy.if_({port})\n")
-        assert len(_said(reply)) == said
-        assert all(text.startswith("Changed, but wfpy cannot read ") for text in _said(reply))
 
 
 #: The head of a file that imports none of the names an edit adds, and the
@@ -781,19 +715,18 @@ MADE_AT = {
 }
 
 
-@pytest.mark.parametrize("op", ["connect", *CONTROLS])
 @pytest.mark.parametrize("made", MADE_AT)
 @pytest.mark.parametrize("head", HEADS)
 def test_a_line_that_is_said_is_one_of_the_file_as_the_edit_leaves_it(
-    file: Path, head: str, made: str, op: str
+    file: Path, head: str, made: str
 ) -> None:
-    """The edit adds an import above it, or moves a node from above it."""
+    """The edit adds an import above it."""
     text = HEAD.replace("action, connect, task", "action, task").replace(
         "connect(", "wfpy.connect("
     )
     text = text.replace(*HEADS[head]) + MADE_AT[made] + "    last = Take()\n"
     file.write_text(text, encoding="utf-8")
-    reply = _ask(file, op, **(PORTS["port"] if op == "connect" else CONTROLS[op]))
+    reply = _ask(file, "connect", **PORTS["port"])
     assert reply.status == "ok", reply.message
     lines = file.read_text(encoding="utf-8").splitlines()
     assert lines != text.splitlines()
@@ -812,7 +745,7 @@ def test_a_node_that_is_drawn_is_not_doubted(file: Path) -> None:
     ends = {**PORTS["port"], "from_port": {"type": "actor", "actor": "x", "port": "A"}}
     reply = _ask(file, "connect", **ends)
     assert (reply.status, reply.diagnostic) == ("ok", None)
-    assert file.read_text(encoding="utf-8") == text + "    connect(x.A, y.B)\n"
+    assert _without(file, "connect(x.A, y.B)") == text
 
 
 @pytest.mark.parametrize("form", ["expression", "id"])
@@ -822,7 +755,7 @@ def test_an_expression_is_written_as_its_caller_gives_it(file: Path, form: str) 
     ends = {key: value.replace("X", "A").replace("Y", "B") for key, value in FORMS[form].items()}
     reply = _ask(file, "connect", **ends)
     assert (reply.status, reply.diagnostic) == ("ok", None)
-    assert file.read_text(encoding="utf-8") == HEAD + body + "    connect(x.A, y.B)\n"
+    assert _without(file, "connect(x.A, y.B)") == HEAD + body
     assert _edges(file) == 1
 
 

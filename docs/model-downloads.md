@@ -528,8 +528,8 @@ wfpy models needed <workflow>.py [--workflow NAME] [--workspace DIR] [--json] [-
 
 A model an agent names is a dependency of the workflow, as an import is. The
 command builds the plan as `wfpy run` builds it, takes every `local`
-generation agent at every depth (nested workflows, the bodies of `if_` and
-`loop`, whether a firing reaches them or not) and every LoRA its
+generation agent at every depth (those of nested workflows too, whether a
+firing reaches them or not) and every LoRA its
 `options["loras"]` names, resolves each as a run does (the tables of the
 workflow's project, or of `--workspace`), and checks each as `wfpy models
 list --check` checks one: its host, started once for the whole check, looks
@@ -829,17 +829,17 @@ The ways are the firing's, in its order: the pull of each, the run's leave,
 the grant of this machine's connectors file naming each table, and the run
 without the check. The check asks for every model and LoRA the workflow's
 agents name, as an import is asked for, whether or not a firing of this run
-will need it: an agent no token reaches, a branch not taken, a resume whose
-firings left need none (a run again at a step, or continued, is checked as
-a run is). `--allow-missing-models` is the way past it; it is not offered
-where the run has one agent, whose model is missing. A size is said only
-for a download that did not finish (a run never asks the hub) and for the
-files an engine lists. A pull is written with `--workspace` where the current folder reads
-other tables than the workflow's. `--allow-missing-models`
+will need it: an agent no token reaches, a resume whose firings left need
+none (a run again at a step, or continued, is checked as a run is).
+`--allow-missing-models` is the way past it; it is not offered where the run
+has one agent, whose model is missing. A size is said only for a download that
+did not finish (a run never asks the hub) and for the files an engine lists. A
+pull is written with `--workspace` where the current folder reads other tables
+than the workflow's. `--allow-missing-models`
 (`run(allow_missing_models=True)`) starts the run all the same, for an agent
 that may never fire; the firing that needs a missing model then fails
-`not-cached` as before, in words of the same three lines. A resume is
-checked too.
+`not-cached` as before, in words of the same three lines. A resume is checked
+too.
 
 ### The note of a model found whole
 
