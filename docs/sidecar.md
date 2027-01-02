@@ -719,10 +719,11 @@ def flow(limit: int = 5, fast: bool = True):
 - A block that only connects is a frame, and so is one that is only `pass`. A
   block that writes nothing of the graph (`if verbose: print(...)`) is not said,
   but it is counted in the numbers of the others.
-- An arm was built where a node or a connection was made at a line of it. It was
-  not built where it is sure to make something and nothing was made there. For
-  any other arm wfpy does not know, and says nothing. An `if` in a `for` may have
-  both arms built, by different turns.
+- An arm was built where a node or a connection was made at a line of it. Every
+  other arm of that `if` was then not built, whatever it holds, a `pass` alone too.
+  An `if` in a `for` or a `while` is another matter, since each turn may take another
+  arm: there, and where no arm made anything, an arm was not built only if it is sure
+  to make something. Of any other arm wfpy does not know, and says nothing.
 - The reason is said for an `if` and its `else` where one of the two was built.
   Otherwise `note` is `not built`, e.g. for an `elif`, or below a `return`.
 - The value of a parameter is said where it is short and plain (a number, a
@@ -753,7 +754,16 @@ written in it are among the edges:
 ```
 
 - Each of these nodes and edges says `"inactive": true`, and all else of it is as
-  for a node and an edge that were made. Nothing else in the document changes.
+  for one of a file that does not import. Nothing else in the document changes.
+- A node has `parameters` and `definitionParams` in its `meta`, as one that was made
+  has them, so that an editor can offer to change them. Each says its type and the
+  text that the call gives it (`expression`), as the file writes them, and no `value`,
+  which only a run knows.
+- A node may have a `note`, a text of what the source does not say of it without a
+  run, e.g. ``The connection of this node at line 18 is not drawn: `last[0].Out` says
+  which port only in a run that builds this part.`` The file ran, so this is no fault
+  of it, and it is not among the node's `meta.diagnostics`, which hold what a run that
+  builds the part would say of it.
 - The id of such a node is `unbuilt:`, its part and its name there, and the ids of
   its ports follow (`port:<node id>:<port>`), so that none is the id of a node that
   was made.

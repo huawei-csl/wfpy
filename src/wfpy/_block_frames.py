@@ -9,10 +9,11 @@ where each node and each connection was made. So whatever draws a workflow asks
 it, with a run's lines or with those of a reading of the source.
 
 Whether an arm was built is read from those lines too: it was, if something was
-made at a line of it; it was not, if it surely makes something and nothing was.
-Of any other arm nothing is known, and nothing is said. No condition is
-evaluated a second time: it may give another answer. A reading of the source
-says every arm, built or not, and the body of a `for` once.
+made at a line of it; it was not, if it surely makes something and nothing was,
+or if another arm was built of an `if` in no loop, which runs once at most. Of
+any other arm nothing is known, and nothing is said. No condition is evaluated a
+second time: it may give another answer. A reading of the source says every arm,
+built or not, and the body of a `for` once.
 """
 
 from __future__ import annotations
@@ -137,6 +138,12 @@ def frames_of(
         if part is not None:
             nodes.setdefault(part.id, []).append(node)
     lines = {*made_at.values(), *connected_at}
+    # Of a `while` too, which has no frame; its `else` is in no turn.
+    turns = [
+        range(loop.body[0].lineno, (loop.body[-1].end_lineno or loop.lineno) + 1)
+        for loop in ast.walk(body.function)
+        if isinstance(loop, (ast.For, ast.AsyncFor, ast.While))
+    ]
     frames: list[dict[str, Any]] = []
     for block in body.blocks.blocks:
         said = _title(block.keyword, block.text)
@@ -150,7 +157,8 @@ def frames_of(
         else:
             said["column"] = True  # its parts one under another, in their order
         frames.append(_frame(block, block.parent or ROOT_SCOPE, block.header, body.file, said))
-        unbuilt = _unbuilt(block, lines) if ran and block.kind == "if" else {}
+        again = any(block.line in turn for turn in turns)
+        unbuilt = _unbuilt(block, lines, again) if ran and block.kind == "if" else {}
         for part in block.parts:
             if part.id == block.id:
                 continue
@@ -199,19 +207,23 @@ _ASKED = {
 }
 
 
-def _unbuilt(block: Block, lines: Collection[int]) -> dict[str, str]:
+def _unbuilt(block: Block, lines: Collection[int], again: bool) -> dict[str, str]:
     """What is said of each arm of an `if` that was not built, by its id. What
     the condition was is said where the other arm was built: with neither, the
-    body may never have come to the `if`."""
+    body may never have come to the `if`. `again` is whether the body may come
+    to it more than once, each time to another arm."""
     built = {
         part.id: any(part.line <= line <= part.end_line for line in lines) for part in block.parts
     }
+    another = any(built.values()) and not again
     said = {"then": "not built", "elif": "not built", "else": "not built"}
     if [part.kind for part in block.parts] == ["then", "else"] and any(built.values()):
         said["then"] += ": the condition is false"
         said["else"] += ": the condition is true"
     return {
-        part.id: said[part.kind] for part in block.parts if part.surely_makes and not built[part.id]
+        part.id: said[part.kind]
+        for part in block.parts
+        if not built[part.id] and (another or part.surely_makes)
     }
 
 

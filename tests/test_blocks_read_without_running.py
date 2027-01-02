@@ -818,16 +818,22 @@ SIDES = {
 }
 
 
+def _asked(folder: Path, text: str, **values: int) -> tuple[dict[str, Any], dict[str, Any]]:
+    """The drawing of a run of `text`, and the one that has the parts that the
+    run did not build too."""
+    file = folder / "flow.py"
+    file.write_text(text, encoding="utf-8")
+    graph = _build_workflow_graph(_load_module(str(file)).flow._wfpy_workflow, (), values)
+    plain = export_graph_json(graph, ((), values))["graph"]
+    return plain, export_graph_json(graph, ((), values), Sources(unbuilt=True))["graph"]
+
+
 @pytest.mark.parametrize("name", SIDES)
 def test_a_part_that_was_not_built_says_what_the_source_writes(tmp_path: Path, name: str) -> None:
     body, given, nodes, edges = SIDES[name]
-    file = tmp_path / "flow.py"
-    file.write_text(_flow(body), encoding="utf-8")
     values = dict(zip("fg", map(int, given.split(","))))
-    graph = _build_workflow_graph(_load_module(str(file)).flow._wfpy_workflow, (), values)
 
-    plain = export_graph_json(graph, ((), values))["graph"]
-    asked = export_graph_json(graph, ((), values), Sources(unbuilt=True))["graph"]
+    plain, asked = _asked(tmp_path, _flow(body), **values)
 
     made, joined = _unbuilt(asked)
     assert [node["id"].removeprefix("unbuilt:block:") for node in made] == nodes.split()
@@ -844,6 +850,76 @@ def test_a_part_that_was_not_built_says_what_the_source_writes(tmp_path: Path, n
     assert len(set(every)) == len(every)
     ports = {port["id"] for node in asked["nodes"] for port in node["ports"]}
     assert {edge[side] for edge in asked["edges"] for side in ("from", "to")} <= ports
+
+
+def test_a_node_that_was_not_built_has_the_parameters_of_one_that_was(tmp_path: Path) -> None:
+    """Each as the call writes it: only a run knows its value."""
+    of_its_own = """
+@task
+class Say(A):
+    times: int
+    word: str
+
+
+@workflow(inputs={"In": str}, outputs={"Out": str})
+def child(k: int = 2, *more):
+    connect("In", "Out")
+
+
+def factory(size: int):
+    @workflow(inputs={"In": str}, outputs={"Out": str})
+    def inner():
+        connect("In", "Out")
+
+    return inner
+
+
+def after("""
+    head = HEAD.replace("\ndef after(", of_its_own)
+    body = (
+        'if f:\n    a = Say(word="x" * 2, times=f + 1)\n    b = A()\n'
+        "    c = child(f, 3)\n    d = child()\n    e = factory(size=f)()"
+    )
+    built, _ = _asked(tmp_path, _flow(body, head), f=1, g=0)
+    _, asked = _asked(tmp_path, _flow(body, head), f=0, g=0)
+
+    made = {n["label"]: n["meta"] for n in built["nodes"] if not n["kind"].startswith("wf-")}
+    nodes, _edges = _unbuilt(asked)
+    assert [node["label"] for node in nodes] == list(made) == ["a", "b", "c", "d", "e"]
+    for node in nodes:
+        for key in ("parameters", "definitionParams", "variadicParameters"):
+            of_a_run = made[node["label"]].get(key)
+            for entry in of_a_run or ():
+                entry.pop("value", None)
+            assert node["meta"].get(key) == of_a_run, (node["label"], key)
+    given = [[p.get("expression") for p in node["meta"]["parameters"]] for node in nodes]
+    assert given == [["f + 1", '"x" * 2'], [], ["f"], [None], ["f"]]
+
+
+def test_what_only_a_run_can_say_of_such_a_part_is_a_note_and_no_fault(tmp_path: Path) -> None:
+    """The file ran: an editor lists the diagnostics of a node as problems. What
+    a run through the part would refuse is one."""
+    broken = HEAD.replace(
+        "class B(A):\n    pass",
+        "@task\nclass B(A):\n    @action(consumes={'Inn': 1})\n"
+        "    def go(self, text):\n        pass",
+    ).replace("import Port,", "import Port, action,")
+    body = (
+        "a = A()\nlast = [a]\nif not f:\n    b = B()\n    c = C()\n"
+        "    connect(last[0].Out, c.In)\n    connect(c.Out, 'R')"
+    )
+    plain, asked = _asked(tmp_path, _flow(body, broken), f=1, g=0)
+
+    line = _flow(body, broken).split("    connect(last[0]")[0].count("\n") + 1
+    (wrong, right), _edges = _unbuilt(asked)
+    assert right["note"] == (
+        f"The connection of this node at line {line} is not drawn: `last[0].Out` says which "
+        "port only in a run that builds this part."
+    )
+    assert "diagnostics" not in right["meta"]
+    (said,) = wrong["meta"]["diagnostics"]
+    assert (said["code"], "note" in wrong) == ("action_key", False)
+    assert _without_the_unbuilt(asked) == plain
 
 
 def test_another_workflow_of_the_name_is_not_read_for_it(tmp_path: Path) -> None:
