@@ -431,7 +431,17 @@ def test_two_nodes_of_one_name_have_the_part_in_their_ids(tmp_path: Path) -> Non
         # Each way through the body gives it the one name.
         ("a = A()\nif f:\n    b = a", ["a"], []),
         ("if f:\n    a = A()\n    return\na = B()", ["then:a", "a"], []),
-        ("for i in range(f):\n    a = A()\na = B()", ["a_1", "a"], []),
+        ("q = A()\nfor i in range(f):\n    p = B()", ["q", "p"], []),
+        # One turn of a `for` makes an `a`, and two a `p_1` and a `p_2`; a
+        # later `for` counts on from there, and a name goes from one node to
+        # the other with each turn.
+        ("for i in range(f):\n    p = A()\np = B()", ["p_1", "p"], ["p_1"]),
+        (
+            "for i in range(f):\n    p = A()\nfor i in range(f):\n    p = B()",
+            ["p", "p_1"],
+            ["p", "p_1"],
+        ),
+        ("p, q = A(), B()\nfor i in range(f):\n    p, q = q, p", ["a", "b"], ["a", "b"]),
     ],
 )
 def test_a_name_that_depends_on_the_way_is_said_not_to_be_known(

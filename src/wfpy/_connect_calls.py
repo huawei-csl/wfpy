@@ -65,6 +65,7 @@ class ConnectNames:
         self._functions: list[ast.FunctionDef | ast.AsyncFunctionDef] | None = None
         self._said: dict[tuple[str, int], str | None] = {}
         self._top: dict[tuple[str, int, int | None], str | None] = {}
+        self._inside: dict[tuple[str, int, int], str | None] = {}
 
     def is_connect(self, callee: str, line: int) -> bool:
         """Whether `callee` (`connect`, `w.connect`), called at `line`, is
@@ -142,16 +143,27 @@ class ConnectNames:
         if not isinstance(expr, ast.Name):
             return None
         for place, function in enumerate(scopes):
-            facts = _facts_of(function)
-            if not (times := facts.own[expr.id]):
+            if not _facts_of(function).own[expr.id]:
                 continue
-            given = facts.given.get(expr.id, [])
-            if len(given) != times:
-                return None  # a parameter, a loop's target, a `del`, ...
-            values = [stmt for stmt in given if not _is_none(stmt, expr.id)]
-            origins = {self._given(stmt, expr.id, scopes[place:], None, depth) for stmt in values}
-            return origins.pop() if len(origins) == 1 else None
+            # Read once: names that are given one another (`p = q`, `q = p`)
+            # lead back to each other by every line that does.
+            key = (expr.id, id(function), depth)
+            if key not in self._inside:
+                self._inside[key] = self._read_inside(expr.id, scopes[place:], depth)
+            return self._inside[key]
         return self._at_top(expr.id, depth, at)
+
+    def _read_inside(
+        self, name: str, scopes: list[ast.FunctionDef | ast.AsyncFunctionDef], depth: int
+    ) -> str | None:
+        """What `name` stands for in the first of `scopes`, which binds it."""
+        facts = _facts_of(scopes[0])
+        given = facts.given.get(name, [])
+        if len(given) != facts.own[name]:
+            return None  # a parameter, a loop's target, a `del`, ...
+        values = [stmt for stmt in given if not _is_none(stmt, name)]
+        origins = {self._given(stmt, name, scopes, None, depth) for stmt in values}
+        return origins.pop() if len(origins) == 1 else None
 
     def _attribute(self, of: str, name: str, at: int | None, depth: int) -> str | None:
         whole = f"{of}.{name}"

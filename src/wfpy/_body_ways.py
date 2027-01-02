@@ -42,6 +42,29 @@ def either(whens: Sequence[When]) -> When:
     return {choice: frozenset().union(*(when[choice] for when in whens)) for choice in shared}
 
 
+#: The most ways of one thing that are kept apart.
+MOST_APART = 16
+
+
+def fewer(whens: Sequence[When]) -> list[When]:
+    """`whens` as few as they can be said: two that differ in one block are one.
+    Of more than `MOST_APART`, `either` says them all."""
+    kept: list[When] = []
+    for when in whens:
+        beside: When | None = when
+        while beside is not None:
+            when, beside = beside, None
+            for other in kept:
+                differ = [c for c in {**when, **other} if when.get(c) != other.get(c)]
+                if len(differ) <= 1:
+                    kept.remove(other)
+                    arms = {c: when[c] | other[c] for c in differ if c in when and c in other}
+                    beside = {c: when[c] for c in when if c not in differ} | arms
+                    break
+        kept.append(when)
+    return kept if len(kept) <= MOST_APART else [either(kept)]
+
+
 @dataclass(frozen=True)
 class Case:
     """What a name holds (`held`, of `rewrite._Held`) on the ways of `when`."""
@@ -61,9 +84,10 @@ class State(NamedTuple):
 
 @dataclass
 class Loop:
-    """A `for` being read: the states its `break` and `continue` leave, the
-    nodes made in it, and whether an item was read before this one."""
+    """A `for` being read, at `line`: the states its `break` and `continue`
+    leave, the nodes made in it, and whether an item was read before this one."""
 
+    line: int
     breaks: list[State] = field(default_factory=list)
     continues: list[State] = field(default_factory=list)
     made: set[int] = field(default_factory=set)
@@ -83,13 +107,18 @@ class Ways:
         self.names: set[str] = set()
         #: The names that the blocks which are not read bind or delete.
         self.unread: set[str] = set()
+        #: The names that a `for`, read once, gives a node from above it: the
+        #: next turn may give them another (`p, q = q, p`).
+        self.turned: set[str] = set()
         #: How many parts the place is in, and the way there.
         self.depth = 0
         self.when: When = {}
         self.made: set[int] = set()
         self.loops: list[Loop] = []
-        #: Where a `return` of the body ends it.
+        #: Where a `return` of the body ends it, and whether one, a `break` or a
+        #: `continue` stands in a part.
         self.returned: list[State] = []
+        self.left = False
         #: The types of which a run makes as many nodes as its ways say: the
         #: number in a name made from one below is not known.
         self.uncounted: set[str] = set()

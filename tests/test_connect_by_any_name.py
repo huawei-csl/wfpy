@@ -861,6 +861,26 @@ def test_a_name_an_if_binds_is_drawn_the_same_through_a_helper(tmp_path: Path) -
     assert [edge["from"] for edge in through] == [edge["from"] for edge in plain]
 
 
+def test_names_given_one_another_are_read_once_each(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Each line that gives one name the other led to every such line again:
+    six pairs took a drawing longer than anyone waits."""
+    asked: list[str] = []
+    given = ConnectNames._given
+
+    def counted(self: ConnectNames, stmt: Any, name: str, *rest: Any) -> str | None:
+        asked.append(name)
+        assert len(asked) < 2000, "the names are read again and again"
+        return given(self, stmt, name, *rest)
+
+    monkeypatch.setattr(ConnectNames, "_given", counted)
+    above = "def give(x):\n    connect(x.Out, 'Y')\n"
+    lines = "\n    ".join([*["b = a", "a = b"] * 6, "give(a)"])
+    graph = _sidecar(_file(tmp_path, above, lines))
+    assert [edge["from"]["nodeId"] for edge in graph["edges"]] == ["a"]
+
+
 def test_a_deleted_node_leaves_the_rest_of_its_line(tmp_path: Path) -> None:
     """Its connections go, by whatever name and in a comprehension."""
     line = "connect('A', a.In); wfpy.connect(b.Out, c.In); [connect(a.Out, x.In) for x in (b,)]"

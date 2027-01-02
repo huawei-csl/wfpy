@@ -47,7 +47,8 @@ from wfpy._source_bytes import SourceError, SourceFile, lenient_text, read_sourc
 from wfpy._source_repair import SourceFault
 from wfpy.graph import SECOND_PRODUCER, second_producer_refusal
 from wfpy._action_keys import port_of_key, rows_declared
-from wfpy._body_ways import Case, Loop, State, Ways, When, both, either
+from wfpy._body_ways import Case, Loop, State, Ways, When, both, either, fewer
+from wfpy._node_names import number_copies, numbered_on
 from wfpy._connection_rules import (
     DUPLICATE,
     THE_WORKFLOW,
@@ -2326,6 +2327,13 @@ def _value_in(names: Mapping[str, Any], name: str) -> _Held | None:
     return _Held(unknown=name) if name in names["other"] else None
 
 
+def _nodes_in(names: Mapping[str, Any], name: str) -> set[int]:
+    """The nodes that `name` may hold by the tables `names` of a state."""
+    value = _value_in(names, name) or _NOTHING
+    held: list[_Held] = [value, *(case.held for case in value.either)]
+    return {one.key for one in held if one.key is not None}
+
+
 class _Flow:
     """The names of a workflow's body as the static reading goes through it,
     statement after statement: the node each name holds there (by the node's
@@ -2521,7 +2529,8 @@ class _Flow:
     def leave(self, by: cst.CSTNode) -> None:
         """The workflow's body goes on elsewhere from the statement `by`; after
         a `raise`, nowhere."""
-        loop = self.ways.loops[-1] if self.ways.loops else Loop()
+        loop = self.ways.loops[-1] if self.ways.loops else Loop(0)
+        self.ways.left = self.ways.left or self.ways.depth > 0
         if isinstance(by, cst.Return):
             self.ways.returned.append(self.state())
         elif isinstance(by, cst.Break):
@@ -2556,9 +2565,9 @@ class _Flow:
                 for case in value.either or (Case({}, value),):
                     if (at := both(state.when, case.when)) is not None:
                         cases.append(Case(at, case.held))
-            # The ways it holds nothing on are each said as they are: `either`
-            # may say more of them than there are.
-            nothing = [case for case in cases if case.held == _NOTHING]
+            # The ways it holds nothing on are kept apart: `either` may say
+            # more of them than there are.
+            nothing = fewer([case.when for case in cases if case.held == _NOTHING])
             cases = [case for case in cases if case.held != _NOTHING]
             said: list[Case] = []
             for case in cases:
@@ -2570,7 +2579,7 @@ class _Flow:
             elif len(said) == 1 and not nothing:
                 self.give(name, said[0].held)
             else:
-                self.either[name] = (*said, *nothing)
+                self.either[name] = (*said, *(Case(when, _NOTHING) for when in nothing))
             maybe = [state.names["maybe"][name] for state in states if name in state.names["maybe"]]
             self.maybe.update({name: found for found in maybe[:1]})
 
@@ -2998,6 +3007,89 @@ def _names_at_the_return(
             if lost := [name for name in (*before, *here) if (name in before) != (name in here)]:
                 at_times.setdefault(key, []).extend(lost)
     return always, at_times
+
+
+_NUMBER_NOT_KNOWN = (
+    "The number in this node's name is not known here: it depends on the `if`s and the "
+    "`for`s that a run goes through."
+)
+
+
+class _Numbers:
+    """The names of a body's nodes (`named`, by their keys), and those that have
+    a number, which is by the nodes that a run has beside them. `whens` is when
+    a run makes each, none for a body with no `if` and no `for`; `perhaps` the
+    names a run may give each whose name it says, and not the reading;
+    `counters` the nodes made of each type; `left` whether a run may leave the
+    body, or a `for`, in a part of it. `copied` holds the nodes that a `for`
+    makes, and `unsure` says why a number is not known."""
+
+    def __init__(
+        self,
+        named: dict[int, str],
+        whens: Mapping[int, When],
+        perhaps: Mapping[int, Collection[str]],
+        counters: dict[str, int],
+        left: bool,
+    ) -> None:
+        self.named = named
+        self.copied: dict[int, str] = {}
+        self.unsure: dict[int, str] = {}
+        self._left = left
+        self._whens = whens
+        self._perhaps = perhaps
+        self._counters = counters
+        self._taken = set(named.values())
+
+    def give(self, key: int, number: Callable[[set[str], dict[str, int]], str]) -> str:
+        """The name that `number` gives the node `key`, of the names that are
+        taken and the counters."""
+        if not self._whens:
+            taken, tries = self._taken, []
+        else:
+            names = {other: (name,) for other, name in self.named.items()}
+            taken = self._beside(key, names)
+            # Below a way that ends, `whens` say less than there is to know.
+            tries = [set() if self._left else self._beside(key, names, surely=True)]
+            tries.append(taken | self._beside(key, self._perhaps))
+        before = dict(self._counters)
+        name = self.named[key] = number(taken, self._counters)
+        self._taken.add(name)
+        if any(number(other, dict(before)) != name for other in tries):
+            self.unsure[key] = _NUMBER_NOT_KNOWN
+        return name
+
+    def copies(self, key: int, name: str) -> list[int]:
+        """The nodes `name` that a `for` makes, which one run may have beside
+        the node `key`."""
+        return [
+            other
+            for other, base in self.copied.items()
+            if base == name and both(self._whens[other], self._whens[key]) is not None
+        ]
+
+    def _beside(
+        self, key: int, names: Mapping[int, Collection[str]], surely: bool = False
+    ) -> set[str]:
+        """Those of `names` that are of a node which one run may have beside
+        the node `key`, or `surely` of one that each run has which makes it."""
+        found: set[str] = set()
+        for other, of in names.items():
+            so = both(self._whens[other], self._whens[key]) if other != key else None
+            if so is None or surely and (other in self._perhaps or so != self._whens[key]):
+                continue
+            found.update(of)
+        return found
+
+
+def _numbered_copy(name: str, taken: set[str], _counters: dict[str, int]) -> str:
+    """The name of the first node a `for` makes, of those its statement calls
+    `name` (`_node_names.number_copies`)."""
+    return number_copies({0: name}, taken)[0]
+
+
+def _numbered_on(made: str, kind: str, taken: set[str], counters: dict[str, int]) -> str:
+    return numbered_on(made, kind, counters, taken)
 
 
 def _names_blocks_bind(body: cst.IndentedBlock) -> set[str]:
@@ -5204,7 +5296,7 @@ class RewriteEngine:
         items = self._items_of(stmt.iter, into)
         self._read_the_rest(stmt.iter, into)
         above, choice, counts = flow.state(), ways.choose(line), dict(self._made_counts)
-        loop, times = Loop(), ways.times()
+        loop, times = Loop(line), ways.times()
         ways.loops.append(loop)
         ways.when = {**above.when, choice: frozenset({1})}
         ends: list[State] = []
@@ -5226,6 +5318,14 @@ class RewriteEngine:
                 break
             flow.go_on(*ends)
         ways.loops.pop()
+        once = isinstance(stmt.iter, (cst.List, cst.Tuple)) and len(stmt.iter.elements) == 1
+        if not items.whole and not once:
+            turned = flow.state().names
+            ways.turned |= {
+                name
+                for name in (*flow.env, *flow.either)
+                if _nodes_in(turned, name) - _nodes_in(above.names, name) - loop.made
+            }
         self._count_on([counts, self._made_counts], ways)
         if not items.surely:
             ends.append(above._replace(when={**above.when, choice: frozenset({0})}))
@@ -5911,8 +6011,6 @@ class RewriteEngine:
 
         Two nodes may have one name where no run makes both (`model` of either
         part of an `if`): the id of each in a part has that part in it."""
-        from wfpy._node_names import number_copies, numbered_on
-
         facts, ways = self._body_names(fn), flow.ways
         not_local = facts.not_local if facts is not None else set()
         states = ways.returned if ways.blocks else [flow.state()]
@@ -5932,6 +6030,7 @@ class RewriteEngine:
         withheld: dict[int, str] = {}
         by_the_way: dict[int, str] = {}
         copied: dict[int, str] = {}
+        made_once: list[int] = []
         for node in nodes:
             key = node.get("_key")
             if key is None:
@@ -5945,6 +6044,8 @@ class RewriteEngine:
                 own = [name for name in own if not name.startswith("_") and name not in not_local]
                 if own and not set(own) & (unfollowed | deleted_in_flow):
                     copied[key] = own[0]
+                    if node["_copied"] and facts.chosen(at, names) != own[0]:
+                        made_once.append(key)
                     continue
             if facts is not None and key in others:
                 name = facts.chosen(at, names)
@@ -5976,31 +6077,51 @@ class RewriteEngine:
                         node.setdefault("metadata", {}).setdefault("diagnostics", []).append(
                             {"severity": "warning", "code": "name_not_sure", "message": reason}
                         )
-        taken = set(chosen.values())
-        counters = dict(self.__dict__.get("_made_counts") or {})
-        final: dict[int, str] = {}
-        whens = {node["_key"]: node["_when"] for node in nodes if "_key" in node}
-
-        def beside(key: int) -> set[str]:
-            # The names of the nodes that one run may have beside this one.
-            if not ways.blocks:
-                return taken
-            named = {**chosen, **final}
-            return {named[k] for k in named if k != key and both(whens[k], whens[key]) is not None}
-
+        # The names so far, and each given a number, beside those a run may have.
+        numbers = _Numbers(
+            chosen,
+            {node["_key"]: node["_when"] for node in nodes if "_key" in node and ways.blocks},
+            {
+                key: [*holders.get(key, []), *others.get(key, [])]
+                for key in (*by_the_way, *made_once)
+            },
+            dict(self.__dict__.get("_made_counts") or {}),
+            ways.left,
+        )
+        final, unsure = numbers.named, numbers.unsure
+        loops = {node["_key"]: node["_copied"] for node in nodes if node.get("_copied")}
         for key, name in copied.items():
-            chosen.update(number_copies({key: name}, beside(key)))
+            numbers.give(key, functools.partial(_numbered_copy, name))
+            mine = loops.get(key, ())
+            if any(mine[: len(loops[k])] != loops[k] for k in numbers.copies(key, name)):
+                unsure[key] = _NUMBER_NOT_KNOWN  # after as many as that `for` made
+            if mine:
+                numbers.copied[key] = name
+        for key in made_once:
+            unsure[key] = (
+                "This node is called as in a run whose `for` makes several of it: one that "
+                "makes it once may give it another name."
+            )
         for node in nodes:
             key = node.get("_key")
             if key is None:
                 continue
-            if key in chosen:
-                final[key] = chosen[key]
-            else:
-                final[key] = numbered_on(
-                    str(node["_made"]), str(node["_type"]), counters, beside(key)
+            if key not in final:
+                made, kind = str(node["_made"]), str(node["_type"])
+                name = numbers.give(key, functools.partial(_numbered_on, made, kind))
+                base, _, number = name.rpartition("_")
+                if (
+                    node.get("_uncounted")
+                    or (name != made and kind in ways.uncounted)
+                    or (number.isdigit() and numbers.copies(key, base))
+                ):
+                    unsure[key] = _NUMBER_NOT_KNOWN
+            elif final[key] in ways.turned:
+                unsure.setdefault(
+                    key,
+                    f"A `for` may give the name `{final[key]}` another node in each turn: the "
+                    "name of this one is not known here.",
                 )
-                taken.add(final[key])
         ids = self._place_nodes(nodes, final, flow, fn)
         lines_made: dict[str, int | None] = {}
         self.__dict__["_lines_made"] = lines_made
@@ -6013,13 +6134,12 @@ class RewriteEngine:
             if ids[key] != final[key]:
                 node["label"] = final[key]
             instance_to_type[final[key]] = str(node.get("ref", ""))
-            if key in by_the_way or (node.get("_uncounted") and key not in chosen):
+            if key in by_the_way or key in unsure:
                 reason = (
                     f"A run may call this node `{by_the_way[key]}`, by the `if`s and the `for`s of "
                     "the body it goes through: its name is not known here."
                     if key in by_the_way
-                    else "The number in this node's name is not known here: an `if` or a `for` "
-                    "above it says how many nodes of its type a run makes."
+                    else unsure[key]
                 )
                 noted = node.setdefault("metadata", {})
                 noted["nameWithheld"] = reason
@@ -6969,7 +7089,7 @@ class RewriteEngine:
         node["_type"] = callee.rsplit(".", 1)[-1].split("(")[0].strip()
         node["_at"] = flow.call_site or into.place(call)
         node["_when"] = flow.ways.when
-        node["_copied"] = bool(flow.ways.loops)
+        node["_copied"] = tuple(loop.line for loop in flow.ways.loops)
         if node["_type"] in flow.ways.uncounted:
             node["_uncounted"] = True
         flow.ways.note_made(call, key)
