@@ -311,8 +311,8 @@ NO_BLOCK = {
     "a-port-to-go-over": (
         "for",
         "i in a.Out",
-        "a.Out is a port, not the values it sends. A 'for' runs once, as the network is built, "
-        "and has nothing to go over there.",
+        "a.Out is a port, not the value it sends. It has nothing to go over here, since no node "
+        "has sent a value yet. Let a node read the values: it fires as they come.",
     ),
     "an-input": (
         "if",

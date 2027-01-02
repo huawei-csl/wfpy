@@ -4,7 +4,8 @@
 fires, so the condition would be `False` for the whole run, and `not p.Out` and
 `p.Out and q.Out` constants too, without a word. A run refuses each at
 its line, and both drawings and the edits say the same words. So is
-`p.Out >> q.In`, which connects nothing.
+`p.Out >> q.In`, which connects nothing, and `for x in p.Out:`, which was an
+error of Python's that named no port, and that no drawing of the source said.
 """
 
 from __future__ import annotations
@@ -138,7 +139,11 @@ HOW = {
     f"send the result. {ONE_PORT}",
     "computed with": "Nothing can be computed with it here. Let a node compute with the value and "
     "send the result.",
+    "gone over": "It has nothing to go over here, since no node has sent a value yet. Let a node "
+    "read the values: it fires as they come.",
 }
+#: The line of a `for x in (` whose port is on the next, as each Python says it.
+OVER = 2 if sys.version_info >= (3, 12) else 1
 
 #: What a body writes, the port it is said of, its use and its line in the
 #: body; the node a drawing shows it on.
@@ -188,6 +193,18 @@ REFUSED: dict[str, tuple[str, str, Any, int, str]] = {
     ),
     "a-for-s-head": ("for n in [p.Out == 3]:\n    pass", "p.Out", "compared", 1, "p"),
     "a-parameter": ("k = Send(given=[p.Out == 3])", "p.Out", "compared", 1, "p"),
+    "a-for": ("for x in p.Out:\n    pass", "p.Out", "gone over", 1, "p"),
+    "a-for-that-makes-a-node": (
+        'for x in p.Out:\n    k = Send(given=x)\n    connect(k.Out, "Seen")',
+        "p.Out", "gone over", 1, "p",
+    ),
+    "a-for-by-a-name": ("o = p.Out\nfor x in o:\n    pass", "p.Out", "gone over", 2, "p"),
+    "a-for-of-two-lines": ("for x in (\n    p.Out):\n    pass", "p.Out", "gone over", OVER, "p"),
+    "a-comprehension-over-it": ("x = [n for n in p.Out]", "p.Out", "gone over", 1, "p"),
+    "one-of-two-lines": ("x = {n for n in\n    p.Out}", "p.Out", "gone over", OVER, "p"),
+    "taken-apart": ("a, b = p.Out", "p.Out", "gone over", 1, "p"),
+    "put-in-a-list": ("x = [\n    1, *p.Out]", "p.Out", "gone over", 1, "p"),
+    "an-item": ("k = Send(given=p.Out[0])", "p.Out", "gone over", 1, "p"),
 }  # fmt: skip
 
 
@@ -441,6 +458,11 @@ LEFT = {
     "given-to-a-node": "k = Send(given=p.Out)",
     "given-to-a-nested-workflow": "k = child(k=p.Out)",
     "in-a-list": "ports = [p.Out, q.Out]\nfor port in ports:\n    pass",
+    # What a helper that takes one port or many asks.
+    "is-it-a-list": (
+        "assert not isinstance(p.Out, collections.abc.Iterable)\n"
+        "assert not hasattr(p.Out, '__iter__')"
+    ),
     "connected": 'connect(p.Out, "Seen")',
     "a-helper-that-asks-for-none": "wired_well(p.Out)\nwired_well()",
     "a-field-of-the-name": 'n = Named()\nif n.Out == "x":\n    pass',
@@ -533,6 +555,8 @@ UNREAD = {
     "a-name-of-a-comprehension": ("[x.Out == 3 for x in [p]]", "p.Out", "compared", 1),
     "a-name-of-a-generator": ("list(x.Out == 3 for x in [p])", "p.Out", "compared", 1),
     "a-block": ("if True:\n    p.Out == 3", "p.Out", "compared", 2),
+    "a-for-in-a-block": ("if True:\n    for x in p.Out:\n        pass", "p.Out", "gone over", 2),
+    "a-list-by-a-function": ("list(p.Out)", "p.Out", "gone over", 1),
     "a-with-s-head": (
         "with contextlib.nullcontext(p.Out == 3):\n    pass", "p.Out", "compared", 1,
     ),
@@ -862,6 +886,7 @@ def test_a_port_is_what_it_was_outside_a_body() -> None:
         for ask in (
             lambda p: p < 1, lambda p: 1 + p, lambda p: p % 2, lambda p: -p, lambda p: 1 in p,
             lambda p: p >> m.In, lambda p: m.In << p, lambda p: p >> "Out", lambda p: "In" >> p,
+            lambda p: list(p), lambda p: p[0],
         ):  # fmt: skip
             with pytest.raises(TypeError) as python_s:
                 ask(port)
@@ -880,8 +905,10 @@ def test_a_port_is_what_it_was_outside_a_body() -> None:
             {"entity": "k", "parameterName": "given", "newValue": "[p.Out > 3]"},
         ),
         ("createNode", {"name": "d", "type": "Send", "expressions": {"given": "bool(p.Out)"}}),
+        ("createNode", {"name": "d", "type": "Send", "expressions": {"given": "[*p.Out]"}}),
+        ("createScope", {"kind": "for", "title": "x in p.Out"}),
     ],
-    ids=["a-parameter", "a-node"],
+    ids=["a-parameter", "a-node", "a-list-of-it", "a-new-for"],
 )
 def test_an_edit_that_would_use_a_port_as_a_value_is_refused(
     tmp_path: Path, op: str, args: dict[str, Any]

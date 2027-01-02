@@ -16024,19 +16024,9 @@ class RewriteEngine:
                     ),
                     diagnostic={"code": "port_not_a_value", "name": name},
                 )
-        text = _expr_to_code(asked).strip()
-        try:
-            self._refuse_port_value(cst.parse_expression(f"not ({text})"), fn)
-        except RewriteError as refused:
-            if what == "the condition" or not isinstance(asked, cst.Attribute):
-                raise
-            raise RewriteError(
-                message=(
-                    f"{text} is a port, not the values it sends. A 'for' runs once, as the "
-                    "network is built, and has nothing to go over there."
-                ),
-                diagnostic=refused.diagnostic,
-            ) from None
+        use = "not ({})" if what == "the condition" else "[0 for _ in ({})]"
+        text = use.format(_expr_to_code(asked).strip())
+        self._refuse_port_value(cst.parse_expression(text), fn)
 
     def _refuse_names_given(
         self,

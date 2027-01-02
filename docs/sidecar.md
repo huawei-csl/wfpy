@@ -478,9 +478,10 @@ port, by the word "is": it runs, and has one answer whatever is sent; on the
 node the statement makes, else on the port's node).
 The codes of its errors: `syntax_error`, `port_name_shared`, `node_not_port`,
 `not_a_port`, `wrong_arguments`, `action_key`, `node_rule`, `construct_gone`,
-`port_not_a_value` (a port compared, tested or computed with in a workflow's body, or
-joined to another by `>>` or `<<`, which connects nothing; on the node the statement
-makes, else on the port's node), and those of a refused connection above.
+`port_not_a_value` (a port compared, tested, computed with, or gone over by a loop, in a
+workflow's body, or joined to another by `>>` or `<<`, which connects nothing; on the
+node the statement makes, else on the port's node), and those of a refused connection
+above.
 
 A file written for an earlier wfpy may still call `if_()` or `loop()`, which are gone: a
 branch is Python's own `if`, a loop its own `for`. A run stops at such a call, and the
@@ -1213,7 +1214,7 @@ The `expressions` of `createNode` and the arguments of a node `moveNode` moves
 follow the rule of a connection: written where what they name is made, with the
 warning `node_not_sure` where a block may not make it ("Added, but ..."), and
 refused where it is made elsewhere or gone. An expression that uses a port as a
-value (`p.Out == "PASS"`, `not p.Out`) is refused with the code
+value (`p.Out == "PASS"`, `not p.Out`, `[*p.Out]`) is refused with the code
 `port_not_a_value`, by every edit that writes an expression in a workflow's
 body: a choice on a token's value is a node's work. So is `p.Out >> q.In`, which
 connects nothing: the `connect` op writes a connection.

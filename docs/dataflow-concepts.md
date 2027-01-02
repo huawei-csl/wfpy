@@ -584,8 +584,8 @@ Behaviours that are easy to trip over, all verified against the current version.
   actor has any input port.
 - **A port is no value.** In a workflow's body these are an error before the
   run: a port in `==`, `!=`, `<`, `<=`, `>`, `>=` or `in`, a port tested as true
-  or false (`not p.Out`, `p.Out and q.Out`, `if p.Out:`), and a port computed
-  with (`p.Out + 1`). See *A choice by a value* above. `p.Out >> q.In` connects
+  or false (`not p.Out`, `p.Out and q.Out`, `if p.Out:`), a port computed
+  with (`p.Out + 1`), and a port that a `for` goes over (`for x in p.Out:`). See *A choice by a value* above. `p.Out >> q.In` connects
   nothing and is an error too: write `connect(p.Out, q.In)`.
 
   `is` cannot be an error, since Python asks the port nothing. Only `is None`

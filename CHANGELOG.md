@@ -1427,7 +1427,9 @@ and Claude Code a turn as well.
   value `p` sent, and `not p.Out`, `p.Out and q.Out` and `if p.Out:` were
   constants too, without a word. A port in `==`, `!=`, `<`, `<=`, `>`, `>=` or
   `in`, one that is tested (`not`, `and`, `or`, `bool()`, `if`, `while`,
-  `assert`) and one that is computed with are errors. The drawings show the same
+  `assert`) and one that is computed with are errors. So is one that a `for` goes
+  over (`for x in p.Out:`) or that is taken apart (`a, b = p.Out`, `p.Out[0]`), which
+  stopped the run with an error of Python's that named no port. The drawings show the same
   words (code `port_not_a_value`), and no edit of the sidecar writes such an
   expression. A helper that may be given no port asks `if port is not None:`,
   not `if port:` or `if port != None:`, and one that asks whether two ports are
