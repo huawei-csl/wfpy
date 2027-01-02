@@ -60,6 +60,7 @@ from wfpy._block_edits import (
     Reach,
     Twice,
     Use,
+    _suites,
     arm_of,
     beside,
     comments_of,
@@ -1642,6 +1643,16 @@ def _alone_bound(small: cst.BaseSmallStatement) -> list[str]:
     else:
         targets = [small.target] if isinstance(small, cst.AnnAssign) else []
     return [target.value if isinstance(target, cst.Name) else "" for target in targets]
+
+
+def _written_on_one_line(
+    stmt: cst.BaseStatement,
+) -> Iterator[tuple[cst.CSTNode, cst.SimpleStatementSuite]]:
+    """What a statement holds on the line of a header (`if fast: a = A()`),
+    each with the `if`, the `else` or the loop it is the body of."""
+    for holder, suite in _suites(stmt):
+        if isinstance(suite, cst.SimpleStatementSuite):
+            yield holder, suite
 
 
 #: A name that a drawing may have numbered: `x_1`, the second node of `x`.
@@ -4363,6 +4374,9 @@ class RewriteEngine:
         self._read_workflows: tuple[cst.Module, list[cst.FunctionDef]] | None = None
         self._read_once: tuple[cst.Module, dict[tuple[str, int, str], Any]] | None = None
         self._call_makes: dict[str, bool | None] = {}
+        # Each other file a drawing looks for a nested workflow in, read once:
+        # every node asks whether its type is one.
+        self._files_drawn: dict[str, tuple[RewriteEngine, tuple[SourceFault, ...]]] = {}
         # The sidecar's `checkConnection`: a `connect` nothing is written of.
         self.dry_run = False
         # Inside an op: an op another op calls is checked with it, once.
@@ -4608,10 +4622,13 @@ class RewriteEngine:
             # Drawn, not edited: a nested file with a syntax fault is read
             # from its repaired text, and its graph says what was repaired.
             try:
-                nested_module, nested_source, faults = load_drawable_module(module_file)
+                if module_file not in self._files_drawn:
+                    module, source, faults = load_drawable_module(module_file)
+                    engine = RewriteEngine(module_file, module, source, faults)
+                    self._files_drawn[module_file] = engine, faults
             except cst.ParserSyntaxError as refused:
                 return unparsed_file_graph(module_file, workflow_type, refused=refused)
-            nested_engine = RewriteEngine(module_file, nested_module, nested_source, faults)
+            nested_engine, faults = self._files_drawn[module_file]
             if workflow_type in visited:
                 return {
                     "workflow": workflow_type,
@@ -4631,7 +4648,7 @@ class RewriteEngine:
                 )
             except RewriteError:
                 continue
-            mark_faults(nested_graph, faults, module_file, nested_source)
+            mark_faults(nested_graph, faults, module_file, nested_engine.source_text)
             return nested_graph
 
         raise RewriteError(
@@ -9355,7 +9372,14 @@ class RewriteEngine:
         from wfpy._project_index import ProjectIndex
         from wfpy._static_plan import _class_workflow, _class_workflow_payload
 
-        if not workflow:
+        # Asked of each node's type: the text is written out, and read, only
+        # for one that is a class's name and its decorator.
+        if not workflow or not any(
+            isinstance(stmt, cst.ClassDef)
+            and stmt.name.value == workflow
+            and any(_decorator_name(dec) == "workflow" for dec in stmt.decorators)
+            for stmt in self.module.body
+        ):
             return None
         try:
             tree = ast.parse(self.module.code)
@@ -11066,6 +11090,8 @@ class RewriteEngine:
         out, since what it does is not known: the edit is refused at it."""
         fn, body = self._get_workflow_body(workflow)
         meant = self._node_meant(fn, name, nodeId, nodeScope, nodeSource)
+        if meant is not None:
+            self._refuse_on_one_line(meant)
         self._refuse_no_node(fn, meant.name if meant is not None else name, workflow)
         lines = [
             at.stmt for at in statements_in(body) if isinstance(at.stmt, cst.SimpleStatementLine)
@@ -11079,6 +11105,8 @@ class RewriteEngine:
         if meant is not None:
             gone = [meant.small]
         if not gone:
+            for made in self._makings_on_one_line(fn, name):
+                self._refuse_on_one_line(made)
             raise RewriteError(
                 message=f"Node not found: {name}", diagnostic={"code": "node_not_found"}
             )
@@ -14582,7 +14610,9 @@ class RewriteEngine:
         self._refuse_shadowing(fn, new, self._instance_type_name(fn, old), renamed=old)
 
         others = [
-            made.line for made in self._makings(fn, old) if meant and made.small is not meant.small
+            made.line
+            for made in (*self._makings(fn, old), *self._makings_on_one_line(fn, old))
+            if meant and made.small is not meant.small
         ]
         self._replace_node(fn, self._renamed_local(fn, old, new))
         if meant is not None and meant.copies:
@@ -15296,6 +15326,7 @@ class RewriteEngine:
         if meant or any(given is not None for given in (scope, nodeId, nodeScope, nodeSource)):
             meant = meant or next(iter(self._makings(source_fn, name)), None)
             if meant is not None:
+                self._refuse_on_one_line(meant)
                 self._refuse_no_node(source_fn, meant.name, workflow)
                 twice = self._joined_twice(source_fn)
                 self._move_into(source_fn, meant, scope)
@@ -15326,6 +15357,8 @@ class RewriteEngine:
         extractor = _ExtractAssign()
         updated = source_fn.visit(extractor)
         if extractor.extracted is None or not isinstance(updated, cst.FunctionDef):
+            for made in self._makings_on_one_line(source_fn, name):
+                self._refuse_on_one_line(made)
             raise RewriteError(message=f"Node not found: {name}")
         self._replace_node(source_fn, updated)
 
@@ -15399,13 +15432,7 @@ class RewriteEngine:
         suite = suite_of_part(stmt, block, part)
         if isinstance(suite, cst.IndentedBlock):
             return suite
-        raise RewriteError(
-            message=(
-                f"Line {part.line} has the block and what is in it on one line. "
-                "Put what is in it on a line of its own in the file, then try again."
-            ),
-            diagnostic={"code": "scope_on_one_line", "scope": scope, "line": part.line},
-        )
+        raise self._on_one_line(part.line, scope=scope)
 
     def _makings(self, fn: cst.FunctionDef, name: str) -> list[Made]:
         """Each statement of workflow `fn`'s body that gives `name` what its
@@ -15415,6 +15442,18 @@ class RewriteEngine:
             for at in statements_in(cst.ensure_type(fn.body, cst.IndentedBlock))
             if isinstance(at.stmt, cst.SimpleStatementLine)
             for small in at.stmt.body
+            if isinstance(small, (cst.Assign, cst.AnnAssign))
+            and small.value is not None
+            and name in _alone_bound(small)
+        ]
+
+    def _makings_on_one_line(self, fn: cst.FunctionDef, name: str) -> list[Made]:
+        """`_makings`, of the blocks that are written on the line of a header."""
+        return [
+            Made(at, small, name, self._line_of(small), isinstance(holder, (cst.For, cst.While)))
+            for at in statements_in(cst.ensure_type(fn.body, cst.IndentedBlock))
+            for holder, suite in _written_on_one_line(at.stmt)
+            for small in suite.body
             if isinstance(small, (cst.Assign, cst.AnnAssign))
             and small.value is not None
             and name in _alone_bound(small)
@@ -15444,7 +15483,8 @@ class RewriteEngine:
         scope = self._part_given(scope)
         if scope is not None:
             self._block_named(fn, scope)
-        blocks, makings = self._python_blocks(fn), self._makings(fn, name)
+        blocks = self._python_blocks(fn)
+        makings = [*self._makings(fn, name), *self._makings_on_one_line(fn, name)]
         inside = []
         for made in makings:
             part = blocks.at(made.line) if made.line is not None else None
@@ -15482,31 +15522,36 @@ class RewriteEngine:
             )
         elsewhere = isinstance(file, str) and Path(file).is_absolute()
         if elsewhere and Path(str(file)).resolve() != Path(self.file_path).resolve():
+            self._refuse_hidden_by_a_decorator(fn, name, line, elsewhere=True)
             raise self._drawn_otherwise(
                 f"'{name}' is made in {Path(str(file)).name}, another file.", name
             )
         here: At | None = None
         for at in statements_in(cst.ensure_type(fn.body, cst.IndentedBlock)):
-            found = self._positions_of(at.stmt)
-            if found is not None and found.start.line <= line <= found.end.line:
+            if self._is_on(at.stmt, line):
                 here = at
-        stmt = here.stmt if here is not None else None
-        if here is None or not isinstance(stmt, cst.SimpleStatementLine):
-            if stmt is not None and self._may_make(stmt):
-                raise self._made_among_others(name, line)
+        if here is None:
+            self._refuse_hidden_by_a_decorator(fn, name, line)
             raise self._drawn_otherwise(f"Line {line} does not make '{name}' now.", name, line)
+        stmt, smalls, copies = here.stmt, list[cst.BaseSmallStatement](), bool(here.loops)
+        if isinstance(stmt, cst.SimpleStatementLine):
+            smalls = list(stmt.body)
+        for holder, suite in _written_on_one_line(stmt):
+            if any(self._is_on(small, line) for small in suite.body):
+                smalls = list(suite.body)
+                copies = copies or isinstance(holder, (cst.For, cst.While))
+        asked = cst.SimpleStatementLine(smalls) if smalls else stmt
         giving = [
             (small, [named for named in _alone_bound(small) if named])
-            for small in stmt.body
+            for small in smalls
             if isinstance(small, (cst.Assign, cst.AnnAssign)) and small.value is not None
         ]
-        copies = bool(here.loops)
         for small, names in reversed(giving):
             if name in names:
-                return Made(here, small, name, self._line_of(stmt), copies)
+                return Made(here, small, name, self._line_of(smalls[0]), copies)
         calls = [(small, names) for small, names in giving if isinstance(small.value, cst.Call)]
         if len(calls) != 1 or not calls[0][1]:
-            if self._may_make(stmt):
+            if self._may_make(asked):
                 raise self._made_among_others(name, line)
             raise self._drawn_otherwise(f"Line {line} does not make '{name}' now.", name, line)
         small, names = calls[0]
@@ -15517,7 +15562,48 @@ class RewriteEngine:
         callee = cst.ensure_type(small.value, cst.Call).func
         if isinstance(callee, cst.Name) and self._callee_parameters(callee.value)[0] == "function":
             raise self._made_among_others(name, line)
-        return Made(here, small, names[0], self._line_of(stmt), copies)
+        return Made(here, small, names[0], self._line_of(smalls[0]), copies)
+
+    def _is_on(self, node: cst.CSTNode, line: int) -> bool:
+        found = self._positions_of(node)
+        return found is not None and found.start.line <= line <= found.end.line
+
+    def _refuse_hidden_by_a_decorator(
+        self, fn: cst.FunctionDef, name: str, line: int, elsewhere: bool = False
+    ) -> None:
+        """Refuse an edit of a node whose drawing says a line of what a
+        decorator of workflow `fn` made of it: a wrapper that does not name the
+        function it was given is all that a run sees. `elsewhere`: the line is
+        another file's."""
+        others = [dec for dec in fn.decorators if _decorator_name(dec) != "workflow"]
+        names = {_decorator_name(dec) for dec in others}
+        hidden = bool(others) and elsewhere
+        for stmt in self.module.body:
+            if isinstance(stmt, (cst.FunctionDef, cst.ClassDef)) and stmt.name.value in names:
+                hidden = hidden or self._is_on(stmt, line)
+        if hidden:
+            raise RewriteError(
+                message=(
+                    f"A decorator of '{fn.name.value}' hides which line makes '{name}'. Put "
+                    "@functools.wraps on the function it returns, or change the node in the file."
+                ),
+                diagnostic={"code": "node_not_found", "name": name, "line": line},
+            )
+
+    def _refuse_on_one_line(self, made: Made) -> None:
+        """Refuse to take the line `made` out of a block written on one line."""
+        if not isinstance(made.at.stmt, cst.SimpleStatementLine):
+            raise self._on_one_line(made.line)
+
+    @staticmethod
+    def _on_one_line(line: int | None, **more: str) -> RewriteError:
+        return RewriteError(
+            message=(
+                f"Line {line} has the block and what is in it on one line. "
+                "Put what is in it on a line of its own in the file, then try again."
+            ),
+            diagnostic={"code": "scope_on_one_line", **more, "line": line},
+        )
 
     def _may_make(self, stmt: cst.BaseStatement) -> bool:
         """Whether a statement, a block by its header, may make a node."""
@@ -16300,19 +16386,9 @@ class RewriteEngine:
                     ),
                     diagnostic={"code": "port_not_a_value", "name": name},
                 )
-        text = _expr_to_code(asked).strip()
-        try:
-            self._refuse_port_value(cst.parse_expression(f"not ({text})"), fn)
-        except RewriteError as refused:
-            if what == "the condition" or not isinstance(asked, cst.Attribute):
-                raise
-            raise RewriteError(
-                message=(
-                    f"{text} is a port, not the values it sends. A 'for' runs once, as the "
-                    "network is built, and has nothing to go over there."
-                ),
-                diagnostic=refused.diagnostic,
-            ) from None
+        use = "not ({})" if what == "the condition" else "[0 for _ in ({})]"
+        text = use.format(_expr_to_code(asked).strip())
+        self._refuse_port_value(cst.parse_expression(text), fn)
 
     def _refuse_names_given(
         self,

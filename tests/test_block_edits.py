@@ -12,6 +12,7 @@ one that runs.
 from __future__ import annotations
 
 import ast
+import sys
 from pathlib import Path
 from textwrap import indent
 from typing import Any
@@ -318,8 +319,8 @@ NO_BLOCK = {
     "a-port-to-go-over": (
         "for",
         "i in a.Out",
-        "a.Out is a port, not the values it sends. A 'for' runs once, as the network is built, "
-        "and has nothing to go over there.",
+        "a.Out is a port, not the value it sends. It has nothing to go over here, since no node "
+        "has sent a value yet. Let a node read the values: it fires as they come.",
     ),
     "an-input": (
         "if",
@@ -773,6 +774,137 @@ def test_a_deletion_takes_the_node_that_is_drawn_alone(file: Path) -> None:
         "ok",
         ["Line 6 still uses 'model', and some runs do not make it now. In those, that line fails."],
     )
+
+
+#: A node made on the line of a header, each body with the line of it. Every
+#: edit but one by the name alone answered "Draw the workflow again".
+ON_ONE_LINE = {
+    "if": ("    if fast: b = Sized(size=1)\n", 1),
+    "else": ("    if not fast:\n        a = A()\n    else: b = Sized(size=1)\n", 3),
+    "elif": ("    if n > 5: a = A()\n    elif fast: b = Sized(size=1)\n", 2),
+    "for": ("    for i in range(1): b = Sized(size=1)\n", 1),
+    "if-in-a-for": ("    for i in range(1):\n        if fast: b = Sized(size=1)\n", 2),
+    "with": ("    with __import__('io').StringIO(): b = Sized(size=1)\n", 1),
+    "others-on-it": ("    if fast: a = A(); b = Sized(size=1); connect(a.Out, b.In)\n", 1),
+}
+
+
+@pytest.mark.parametrize("row", ON_ONE_LINE)
+def test_a_node_made_on_the_line_of_a_header_is_found(file: Path, row: str) -> None:
+    body, line = ON_ONE_LINE[row]
+    file.write_text(HEAD + body, encoding="utf-8")
+    drawn = _drawn(file, "b")
+    assert drawn["nodeSource"]["line"] == line + FIRST
+    no_line = {key: value for key, value in drawn.items() if key != "nodeSource"}
+
+    for said in (drawn, no_line, {}):
+        file.write_text(HEAD + body, encoding="utf-8")
+        reply = _ask(file, "renameNode", old="b", new="chosen", **said)
+        assert (reply.status, reply.message, _body(file)) == (
+            "ok",
+            "ok",
+            body.replace("b =", "chosen =").replace("b.In", "chosen.In"),
+        )
+        file.write_text(HEAD + body, encoding="utf-8")
+        edit = {"entity": "b", "parameterName": "size", "newValue": "7"}
+        reply = _ask(file, "updateNodeParameter", **edit, **said)
+        assert (reply.status, _body(file)) == ("ok", body.replace("size=1", "size=7"))
+
+        # Nothing is left for the header where its one line goes.
+        file.write_text(HEAD + body, encoding="utf-8")
+        for op in ("deleteNode", "moveNode"):
+            reply = _ask(file, op, name="b", **said)
+            assert (reply.status, _in_body(reply.message)) == (
+                "error",
+                f"Line {line} has the block and what is in it on one line. "
+                "Put what is in it on a line of its own in the file, then try again.",
+            )
+            assert reply.diagnostic["code"] == "scope_on_one_line"
+            assert _body(file) == body
+
+
+def test_a_line_of_a_header_that_makes_another_node_now_is_refused(file: Path) -> None:
+    file.write_text(HEAD + "    if fast: q = A()\n    b = A()\n", encoding="utf-8")
+    where = {"file": str(file), "line": 1 + FIRST}
+    reply = _ask(file, "deleteNode", name="b", nodeId="node:scope:root:b", nodeSource=where)
+    assert _in_body(reply.message) == (
+        "Line 1 makes 'q' now, not 'b'. Draw the workflow again, then try again."
+    )
+
+
+WRAPPER = """
+import functools
+
+
+def note(fn):
+    @functools.wraps(fn)
+    def inner(*args, **kwargs):
+        return fn(*args, **kwargs)
+
+    return inner
+"""
+UNDER = (
+    "    x = A()\n    if fast:\n        y = Sized(size=1)\n"
+    "    for i in range(2):\n        z = B()\n        connect(x.Out, z.In)\n"
+)
+
+
+def _under(wrapper: str) -> str:
+    """`HEAD` with the workflow under `wrapper`'s decorator."""
+    head = HEAD.replace("\n\n@task", f"\n{wrapper}\n\n@task", 1)
+    return head.replace("def flow", "@note\ndef flow")
+
+
+def test_a_workflow_under_a_decorator_is_drawn_and_edited_as_without_it(file: Path) -> None:
+    """Each node was at the line where the decorator calls the function, by the
+    name of its class, and the frames of the body were not drawn."""
+    head = _under(WRAPPER)
+
+    def drawn(head: str) -> tuple[Any, ...]:
+        file.write_text(head + UNDER, encoding="utf-8")
+        above = head.count("\n")
+        nodes = [node for node in _graph(file)["nodes"] if not node["kind"].startswith("wf-")]
+        made = [(node["label"], node["location"]["line"] - above) for node in nodes]
+        return made, _frames(file), _edges(file)
+
+    assert drawn(head) == drawn(HEAD)
+    assert drawn(head)[0] == [("x", 1), ("y", 3), ("z", 5), ("z_1", 5)]
+
+    edit = {"entity": "y", "parameterName": "size", "newValue": "7"}
+    reply = _ask(file, "updateNodeParameter", **edit, **_drawn(file, "y"))
+    assert (reply.status, reply.message) == ("ok", "ok")
+    reply = _ask(file, "renameNode", old="z_1", new="w", **_drawn(file, "z_1"))
+    assert reply.status == "ok", reply.message
+    written = UNDER.replace("size=1", "size=7").replace("z =", "w =").replace("z.In", "w.In")
+    assert file.read_text(encoding="utf-8") == head + written
+
+
+@pytest.mark.parametrize("elsewhere", [False, True])
+def test_a_decorator_that_hides_the_body_is_named(
+    file: Path, monkeypatch: pytest.MonkeyPatch, elsewhere: bool
+) -> None:
+    """A wrapper that does not say what it wraps: a run has its lines alone,
+    so drawing again gives the same one."""
+    wrapper = WRAPPER.replace("    @functools.wraps(fn)\n", "")
+    if elsewhere:
+        (file.parent / "hiding.py").write_text(wrapper, encoding="utf-8")
+        monkeypatch.syspath_prepend(str(file.parent))
+        monkeypatch.delitem(sys.modules, "hiding", raising=False)
+        wrapper = "from hiding import note\n"
+    file.write_text(_under(wrapper) + UNDER, encoding="utf-8")
+    drawn = next(n for n in _graph(file)["nodes"] if n["label"] == "sized")
+    said = {"nodeId": drawn["id"], "nodeSource": drawn["location"]}
+    for op, args in (
+        ("deleteNode", {"name": "sized"}),
+        ("renameNode", {"old": "sized", "new": "s"}),
+    ):
+        reply = _ask(file, op, **args, **said)
+        assert (reply.status, reply.message) == (
+            "error",
+            "A decorator of 'flow' hides which line makes 'sized'. Put @functools.wraps on the "
+            "function it returns, or change the node in the file.",
+        )
+    assert file.read_text(encoding="utf-8") == _under(wrapper) + UNDER
 
 
 def test_a_part_and_a_name_say_the_node_where_no_line_is_given(file: Path) -> None:

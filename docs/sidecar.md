@@ -478,9 +478,10 @@ port, by the word "is": it runs, and has one answer whatever is sent; on the
 node the statement makes, else on the port's node).
 The codes of its errors: `syntax_error`, `port_name_shared`, `node_not_port`,
 `not_a_port`, `wrong_arguments`, `action_key`, `node_rule`, `construct_gone`,
-`port_not_a_value` (a port compared, tested or computed with in a workflow's body, or
-joined to another by `>>` or `<<`, which connects nothing; on the node the statement
-makes, else on the port's node), and those of a refused connection above.
+`port_not_a_value` (a port compared, tested, computed with, or gone over by a loop, in a
+workflow's body, or joined to another by `>>` or `<<`, which connects nothing; on the
+node the statement makes, else on the port's node), and those of a refused connection
+above.
 
 A file written for an earlier wfpy may still call `if_()` or `loop()`, which are gone: a
 branch is Python's own `if`, a loop its own `for`. A run stops at such a call, and the
@@ -1168,7 +1169,7 @@ id. The feature `blockFrames` says that the sidecar takes them.
 | `scope_has_no_title` | `then` and `else` have no text of their own |
 | `scope_not_found` | the workflow has no such block now |
 | `scope_holds_no_nodes` | a node is put in an `if` itself |
-| `scope_on_one_line` | the block is written on one line (`if fast: a = A()`) |
+| `scope_on_one_line` | the block is written on one line (`if fast: a = A()`), and a node goes into it, is moved out of it or is deleted. A node made there is renamed, and its parameter changed, as any other |
 
 `createIf`, `createLoop`,
 `wrapInIf`, `wrapInLoop` and `unwrapControl`, which wrote the `if_()` and the
@@ -1194,7 +1195,10 @@ has of the node:
 statement at that line, or else the one that gives the name in that part. Every
 other op takes the three fields and has no use for them. Where the line makes
 another node now, the edit is refused (`node_not_found`), and where it makes the
-node among other things (`a, b = A(), B()`) too (`node_not_alone`).
+node among other things (`a, b = A(), B()`) too (`node_not_alone`). Under a
+decorator of the person's that does not use `functools.wraps`, a run sees the
+lines of the decorator alone, and the drawing has them: an edit of such a node is
+refused, and the message says to add `functools.wraps`.
 
 Without the three fields, an edit is of the node that the drawing of a run with
 the default arguments calls so. Where several lines give the name and the source
@@ -1237,7 +1241,7 @@ The `expressions` of `createNode` and the arguments of a node `moveNode` moves
 follow the rule of a connection: written where what they name is made, with the
 warning `node_not_sure` where a block may not make it ("Added, but ..."), and
 refused where it is made elsewhere or gone. An expression that uses a port as a
-value (`p.Out == "PASS"`, `not p.Out`) is refused with the code
+value (`p.Out == "PASS"`, `not p.Out`, `[*p.Out]`) is refused with the code
 `port_not_a_value`, by every edit that writes an expression in a workflow's
 body: a choice on a token's value is a node's work. So is `p.Out >> q.In`, which
 connects nothing: the `connect` op writes a connection.

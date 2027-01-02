@@ -1256,6 +1256,15 @@ and Claude Code a turn as well.
   nodes (`child_1/step`). A stopped or failed run of such a workflow that an earlier
   wfpy made is not resumed: the resume says that another wfpy made it, and to run
   the workflow again from its start.
+- **A workflow under a decorator of your own is drawn as its function writes it.**
+  Where `@workflow` stands above a decorator that uses `functools.wraps`, a node had
+  the name of its class, and its line in a run's drawing was the one where the
+  decorator calls the function, so that an editor could not change it. It now has the
+  name that the function gives it, and its line there. As above, a stopped or failed
+  run of such a workflow that an earlier wfpy made is not resumed.
+- **The sidecar draws a workflow of many nodes in less time.** It read the
+  workflow's file again for each node, and the file the node's task is imported from:
+  100 nodes whose tasks are in a file of 1,200 lines took 27 s, and take 1 s.
 - **A run's trace and its live file cost less.** Both were made anew from the
   whole graph at every firing. For a chain of 100 nodes and 100 values, a run took
   65 s and 890 MB of memory, and takes 30 s and 62 MB.
@@ -1421,7 +1430,9 @@ and Claude Code a turn as well.
   value `p` sent, and `not p.Out`, `p.Out and q.Out` and `if p.Out:` were
   constants too, without a word. A port in `==`, `!=`, `<`, `<=`, `>`, `>=` or
   `in`, one that is tested (`not`, `and`, `or`, `bool()`, `if`, `while`,
-  `assert`) and one that is computed with are errors. The drawings show the same
+  `assert`) and one that is computed with are errors. So is one that a `for` goes
+  over (`for x in p.Out:`) or that is taken apart (`a, b = p.Out`, `p.Out[0]`), which
+  stopped the run with an error of Python's that named no port. The drawings show the same
   words (code `port_not_a_value`), and no edit of the sidecar writes such an
   expression. A helper that may be given no port asks `if port is not None:`,
   not `if port:` or `if port != None:`, and one that asks whether two ports are

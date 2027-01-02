@@ -4,9 +4,9 @@
 runs once, before any node has fired, so the comparison would be one constant
 for the whole run. The model has no such thing, so a comparison of a port, a
 test of it as true or false and a computation with it are refused in a body,
-at the person's line (`PortIsNoValue`). Outside a body (a test, a tool that
-reads a graph) a port compares with another by the port it is, and is true,
-as any object.
+at the person's line (`PortIsNoValue`), and so is ``for x in p.Out:``, which
+has no value to go over. Outside a body (a test, a tool that reads a graph) a
+port compares with another by the port it is, and is true, as any object.
 
 ``a.Out >> b.In`` connects nothing, nor does ``b.In << a.Out``: a connection
 is written with ``connect``, which is what the refusal says to write. Outside a
@@ -55,6 +55,10 @@ _CURES = {
     "computed with": (
         "Nothing can be computed with it here. Let a node compute with the value and send "
         "the result."
+    ),
+    "gone over": (
+        "It has nothing to go over here, since no node has sent a value yet. Let a node "
+        "read the values: it fires as they come."
     ),
 }
 
@@ -307,6 +311,15 @@ class NoValue:
             return False
         raise TypeError(f"argument of type {type(self).__name__!r} is not iterable")
 
+    def __getitem__(self, _at: object) -> Any:
+        """What ``for x in p.Out``, ``a, b = p.Out`` and ``p.Out[0]`` ask. Not
+        ``__iter__``, which would have a port pass for a list of ports
+        (``isinstance(x, Iterable)``) in a helper that takes one or many."""
+        _refuse(self, "gone over")
+        if _drawn():
+            raise IndexError  # a loop of no turn
+        raise TypeError(f"{type(self).__name__!r} object has no items")
+
 
 def _drawn() -> bool:
     from wfpy import _graph_context
@@ -409,7 +422,9 @@ def asked(node: ast.AST, own_bool: bool = False) -> Iterator[Asked]:
     if isinstance(node, (ast.Lambda, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
         return
     if isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
-        yield from asked(node.generators[0].iter, own_bool)
+        yield from asked(first := node.generators[0].iter, own_bool)
+        if not isinstance(node, ast.GeneratorExp):  # which nothing may read
+            yield Asked(first, "gone over", _line_of_a_loop(node, first))
     elif isinstance(node, ast.Compare):
         left, op, right = node.left, node.ops[0], node.comparators[0]
         yield from asked(left, own_bool)
@@ -458,6 +473,18 @@ def asked(node: ast.AST, own_bool: bool = False) -> Iterator[Asked]:
             yield from asked(part, own_bool)
         if isinstance(node, ast.Call) and _calls_bool(node) and not own_bool:
             yield Asked(node.args[0], "tested", node.lineno)
+        if isinstance(node, ast.Subscript):
+            yield Asked(node.value, "gone over", node.lineno)
+        if isinstance(node, ast.expr):
+            for part in ast.iter_child_nodes(node):
+                if isinstance(part, ast.Starred):
+                    yield Asked(part.value, "gone over", node.lineno)
+
+
+def _line_of_a_loop(loop: ast.expr | ast.stmt, over: ast.expr) -> int:
+    """The line a run says of ``for x in p.Out``: that of what it goes ``over``
+    since Python 3.12, the loop's own before."""
+    return (over if sys.version_info >= (3, 12) else loop).lineno
 
 
 def _calls_bool(call: ast.Call) -> bool:
@@ -477,6 +504,7 @@ def values_asked(statement: ast.stmt, own_bool: bool = False) -> Iterator[Asked]
         yield Asked(statement.test, "tested", statement.test.lineno)
     elif isinstance(statement, (ast.For, ast.AsyncFor)):
         yield from asked(statement.iter, own_bool)
+        yield Asked(statement.iter, "gone over", _line_of_a_loop(statement, statement.iter))
     elif isinstance(statement, (ast.With, ast.AsyncWith)):
         for item in statement.items:
             yield from asked(item.context_expr, own_bool)
@@ -488,8 +516,12 @@ def values_asked(statement: ast.stmt, own_bool: bool = False) -> Iterator[Asked]
         if isinstance(first, ast.MatchValue):
             yield Asked(statement.subject, "compared", first.lineno, first.value)
     elif isinstance(statement, (ast.Assign, ast.AnnAssign, ast.AugAssign, ast.Expr, ast.Return)):
-        if statement.value is not None:
-            yield from asked(statement.value, own_bool)
+        if statement.value is None:
+            return
+        yield from asked(statement.value, own_bool)
+        for target in statement.targets if isinstance(statement, ast.Assign) else ():
+            if isinstance(target, (ast.Tuple, ast.List)):
+                yield Asked(statement.value, "gone over", target.lineno)
 
 
 class _Names:

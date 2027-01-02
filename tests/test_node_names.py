@@ -266,6 +266,26 @@ def a_loop_over_two() -> None:
     connect("data", x.In)
     connect(a.Out, "r1")
     connect(h.Out, "r2")
+
+
+def noted(fn):
+    import functools
+
+    @functools.wraps(fn)
+    def inner(*args, **kwargs):
+        return fn(*args, **kwargs)
+
+    return inner
+
+
+@workflow(inputs={"data": str}, outputs={"res": str})
+@noted
+def under_a_decorator() -> None:
+    p = Up()
+    q = Up()
+    connect("data", p.In)
+    connect(p.Out, q.In)
+    connect(q.Out, "res")
 """
 
 # Bodies with a loop, which is Python's own. `Up` makes names `up`, `up_1`.
@@ -563,6 +583,7 @@ NAMES = {
     "underscore": ["q"],
     "in_an_if": ["p"],
     "in_a_with": ["p"],
+    "under_a_decorator": ["p", "q"],
 }
 # The edges each reading draws, by the names of their ends.
 EDGES = {

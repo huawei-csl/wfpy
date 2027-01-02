@@ -551,8 +551,9 @@ def wfpy_version() -> str:
 #: `if_()` or a `loop()` alone, which wfpy no longer has. 4: the nodes that a
 #: statement in a Python loop makes have the name it binds, numbered in the
 #: order they were made (`_node_names.number_copies`); before, the last had the
-#: name and the others their class's. A run that records none was made before
-#: all three.
+#: name and the others their class's. 4 too: the nodes of a workflow under a
+#: decorator of the person's have the names its body binds
+#: (`WorkflowDef.body_code`). A run that records none was made before all three.
 GRAPH_SCHEME = 4
 
 def graph_changed(where: Path, recorded: Any, scheme: Any = None) -> str:
