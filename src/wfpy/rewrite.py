@@ -62,6 +62,8 @@ from wfpy._block_edits import (
     Use,
     arm_of,
     beside,
+    comments_of,
+    comments_of_pass,
     first_unlike,
     given_by_line,
     jumps,
@@ -4716,22 +4718,36 @@ class RewriteEngine:
             return last_assign + 1
         return first_idx
 
+    def _with_line(
+        self, body: Sequence[cst.BaseStatement], at: int, line: cst.SimpleStatementLine
+    ) -> tuple[list[cst.BaseStatement], cst.SimpleStatementLine]:
+        """The lines of `body` with `line` at `at`, in place of a `pass`, and that
+        line as it is there: it may have the comments of the `pass`."""
+        lines = self._strip_placeholder_pass([*body[:at], line, *body[at:]])
+        return lines, next(
+            one
+            for one in lines
+            if isinstance(one, cst.SimpleStatementLine) and one.body[0] is line.body[0]
+        )
+
     def _strip_placeholder_pass(self, body: list[cst.BaseStatement]) -> list[cst.BaseStatement]:
+        """The lines of `body` without its first `pass`, whose comments go above
+        the next line, or else above the one before it."""
         if len(body) <= 1:
             return body
-        cleaned: list[cst.BaseStatement] = []
-        removed = False
-        for stmt in body:
+        for place, stmt in enumerate(body):
             if (
-                not removed
-                and isinstance(stmt, cst.SimpleStatementLine)
+                isinstance(stmt, cst.SimpleStatementLine)
                 and len(stmt.body) == 1
                 and isinstance(stmt.body[0], cst.Pass)
             ):
-                removed = True
-                continue
-            cleaned.append(stmt)
-        return cleaned if removed else body
+                left = [*body[:place], *body[place + 1 :]]
+                if said := comments_of(stmt):
+                    at = min(place, len(left) - 1)
+                    near: Any = left[at]
+                    left[at] = near.with_changes(leading_lines=[*said, *near.leading_lines])
+                return left
+        return body
 
     def _insert_statement(
         self,
@@ -7977,9 +7993,9 @@ class RewriteEngine:
             targets=[cst.AssignTarget(target=cst.Name(name))],
             value=cst.Call(func=cst.Name(type_name), args=args),
         )
-        stmt = cst.SimpleStatementLine([assign])
-        at = place[1]
-        new_stmt_body = self._strip_placeholder_pass([*target_body[:at], stmt, *target_body[at:]])
+        new_stmt_body, stmt = self._with_line(
+            target_body, place[1], cst.SimpleStatementLine([assign])
+        )
         self._replace_node(body, body.with_changes(body=new_stmt_body))
         # A type defined in another module, the way a workflow instance's is,
         # needs its import; one this file already binds does not.
@@ -10392,9 +10408,10 @@ class RewriteEngine:
         before = self.module, self._drawn_graph(workflow)
         edit, lines = Body(fn), []
         for block, at in places:
-            lines.append(cst.SimpleStatementLine([cst.Expr(call.deep_clone())]))
             own = edit.now(block)
-            inside = self._strip_placeholder_pass([*own.body[:at], lines[-1], *own.body[at:]])
+            line = cst.SimpleStatementLine([cst.Expr(call.deep_clone())])
+            inside, line = self._with_line(own.body, at, line)
+            lines.append(line)
             edit.change({id(own): own.with_changes(body=inside)})
         self._replace_node(fn, edit.fn)
         if not isinstance(named, cst.Name) or not self._binds(named.value, fn):
@@ -15314,8 +15331,7 @@ class RewriteEngine:
         place = self._place(fn, [body], "node", values)
         if place is None:
             self._refuse_no_place(fn, body, values, "Not moved")
-        at = place[1]
-        new_stmt_body = self._strip_placeholder_pass([*body.body[:at], moved, *body.body[at:]])
+        new_stmt_body, moved = self._with_line(body.body, place[1], moved)
         self._update_function_body(fn, body.with_changes(body=new_stmt_body))
         # The connections of the node may stand above where it is now.
         self._below_their_nodes(workflow, bound_in(moved), "Not moved", "Moved")
@@ -15949,6 +15965,10 @@ class RewriteEngine:
         enters = [loop for loop in into.loops if not any(loop is own for own in meant.at.loops)]
         edit = Body(fn)
         line, small = _on_its_own(edit, meant)
+        if said := comments_of_pass(target):
+            own = line.with_changes(leading_lines=[*said, *line.leading_lines])
+            edit.change({id(line): own})
+            line = own
         given = bound_in(small)
         values = [small.value] if small.value is not None else []
         connects, unread = self._connects(fn), self._unread_names(fn)
@@ -16106,6 +16126,7 @@ class RewriteEngine:
         fn, _body = self._get_workflow_body(workflow)
         block = self._suite_named(fn, scope)
         stmt = self._header_given(fn, kind, title, self._indent_of(block.body[0]))
+        stmt = stmt.with_changes(leading_lines=comments_of_pass(block))
         reads = [stmt.iter if isinstance(stmt, cst.For) else stmt.test]
         place = self._place(fn, [block], "node", reads)
         if place is None:

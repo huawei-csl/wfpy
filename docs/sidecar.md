@@ -1124,7 +1124,7 @@ id. The feature `blockFrames` says that the sidecar takes them.
 - `updateScope` changes what stands after the keyword of an `if`, a `for` or an
   `elif` (`block:1.elif1`), and nothing else of the file.
 - `createNode` and `moveNode` put the node in the part `scope` names, in place of
-  a lone `pass`. An `if` itself holds no node: name one of its parts. A
+  a lone `pass`, whose comments stay above it. An `if` itself holds no node: name one of its parts. A
   connection to the node is then written in that part too.
 - A name that only the other arms of the same `if` give a node is free in a part,
   for `createNode` and for `renameNode`: one arm runs, and a line below the `if`

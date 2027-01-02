@@ -198,7 +198,8 @@ class Body:
 
     def put(self, block: cst.IndentedBlock, index: int, stmt: cst.BaseStatement) -> None:
         """`stmt` at `index` of `block`, a block of `fn`, in place of its `pass`
-        where it has nothing else."""
+        where it has nothing else: the comments of that one are the caller's to
+        give it (`comments_of_pass`)."""
         lines = [] if is_placeholder(block) else list(block.body)
         index = min(index, len(lines))
         self.change({id(block): block.with_changes(body=[*lines[:index], stmt, *lines[index:]])})
@@ -209,6 +210,22 @@ def is_placeholder(block: cst.IndentedBlock) -> bool:
     if len(block.body) != 1 or not isinstance(block.body[0], cst.SimpleStatementLine):
         return False
     return all(isinstance(small, cst.Pass) for small in block.body[0].body)
+
+
+def comments_of_pass(block: cst.IndentedBlock) -> list[cst.EmptyLine]:
+    """The comments of the `pass` that `block` holds alone, for the first line
+    that takes its place: none for any other block."""
+    return comments_of(block.body[0]) if is_placeholder(block) else []
+
+
+def comments_of(stmt: cst.BaseStatement) -> list[cst.EmptyLine]:
+    """The comments above the line `stmt` and at its end, each on a line of its
+    own."""
+    line = cst.ensure_type(stmt, cst.SimpleStatementLine)
+    above, own = list(line.leading_lines), line.trailing_whitespace.comment
+    if own is None and not any(one.comment for one in above):
+        return []
+    return [*above, *([cst.EmptyLine(comment=own)] if own is not None else [])]
 
 
 @dataclasses.dataclass(frozen=True)

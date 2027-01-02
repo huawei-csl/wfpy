@@ -198,6 +198,13 @@ NEW_BLOCKS = {
         "    if fast:\n        for i in range(n):\n            pass\n    else:\n        b = B()\n",
         "block:2",
     ),
+    "below-the-comments-of-the-arm": (
+        "    if fast:\n        # todo: the fast way\n        pass  # nothing yet\n",
+        {"kind": "if", "title": "n > 2", "scope": "block:1.then"},
+        "    if fast:\n        # todo: the fast way\n        # nothing yet\n        if n > 2:\n"
+        "            pass\n",
+        "block:2",
+    ),
     "below-a-node-of-the-arm": (
         "    if fast:\n        a = A()\n    else:\n        b = B()\n",
         {"kind": "if", "title": "n > 2", "scope": "block:1.else"},
@@ -470,6 +477,15 @@ def test_a_header_that_cannot_be_written_is_refused_in_words(file: Path, row: st
             ["a.Out->new.In", "new.Out->Result"],
         ),
         (
+            # A person's own comments, which went with the `pass`.
+            "block:1.then",
+            "    a = A()\n    if fast:\n        # todo: fast\n        pass  # nothing yet\n",
+            "    a = A()\n    if fast:\n        # todo: fast\n        # nothing yet\n"
+            "        new = Sized(size=3)\n        connect(a.Out, new.In)\n"
+            '        connect(new.Out, "Result")\n',
+            ["a.Out->new.In", "new.Out->Result"],
+        ),
+        (
             # A loop's one turn: the line goes below the loop, where the last
             # node of a loop is connected.
             "block:1",
@@ -557,6 +573,15 @@ MOVED = {
         "block:1.then",
         "    a = A()\n    connect('Text', a.In)\n    if fast:\n        b = B()\n"
         "        connect(a.Out, b.In)\n        connect(b.Out, 'Result')\n",
+        [],
+    ),
+    "into-an-arm-with-comments": (
+        "    # the first\n    a = A()\n    connect('Text', a.In)\n    if fast:\n"
+        "        # todo: the fast way\n        pass  # nothing yet\n",
+        "a",
+        "block:1.then",
+        "    if fast:\n        # todo: the fast way\n        # nothing yet\n        # the first\n"
+        "        a = A()\n        connect('Text', a.In)\n",
         [],
     ),
     "above-what-uses-it-in-the-arm": (

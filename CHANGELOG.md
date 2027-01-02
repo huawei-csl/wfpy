@@ -1952,6 +1952,8 @@ and Claude Code a turn as well.
     diagram calls so now, or is refused and names the one that can be connected.
     `updateNodeParameter`, `deleteNode` and `moveNode` go to it too when they are given
     the name alone.
+  - The first line that an edit puts where a `pass` stands keeps the comments above that
+    `pass` and beside it. They were deleted with it.
   - Where both arms write one connection, `deleteEdge` takes out the one of the arm that
     the default arguments build, and says which line is gone and which one stays.
 - **A value for an input that the run does not read is refused in words that are
