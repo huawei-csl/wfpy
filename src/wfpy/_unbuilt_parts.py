@@ -221,5 +221,7 @@ def _read(
         )
     except (RewriteError, cst.ParserSyntaxError):
         return None
-    document, ids = _document(payload, sources.index(body.file), body.file)
+    # The document is for its nodes alone: the edges are those of the payload.
+    nodes = {**payload, "edges": []}
+    document, ids = _document(nodes, sources.index(body.file), body.file)
     return payload, {node["id"]: node for node in document["graph"]["nodes"]}, ids
