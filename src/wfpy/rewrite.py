@@ -72,6 +72,7 @@ from wfpy._block_edits import (
     reads_still,
     statements_in,
     suite_of_part,
+    ways_without,
 )
 from wfpy._connection_rules import (
     DUPLICATE,
@@ -11123,14 +11124,17 @@ class RewriteEngine:
         shared = {(id(edit.now(u.stmt)), u.name) for u in uses if u.givers & taken}
         for use in self._reach(edit.fn, names):
             if None in use.givers and (id(use.stmt), use.name) in shared:
-                at = self._line_of(use.stmt)
-                self._warn(
-                    f"Line {at} still uses '{use.name}', and some runs do not make it now. "
-                    "In those, that line fails.",
-                    use.name,
-                    at,
-                )
+                self._warn_of_missing(use.stmt, use.name)
         self._warn_of_two_producers(workflow, twice)
+
+    def _warn_of_missing(self, stmt: cst.BaseStatement, name: str) -> None:
+        at = self._line_of(stmt)
+        self._warn(
+            f"Line {at} still uses '{name}', and some runs do not make it now. "
+            "In those, that line fails.",
+            name,
+            at,
+        )
 
     def _left_behind(self, use: Use) -> RewriteError:
         """The refusal of a deletion for a line that uses the node and is no
@@ -15555,8 +15559,11 @@ class RewriteEngine:
     def _reach(self, fn: cst.FunctionDef, names: Iterable[str]) -> list[Use]:
         """Each line of workflow `fn`'s body that reads one of `names`, with the
         statements that may have given it what it reads there."""
+        return self._reach_in(fn, names).uses
+
+    def _reach_in(self, fn: cst.FunctionDef, names: Iterable[str]) -> Reach:
         body = cst.ensure_type(fn.body, cst.IndentedBlock)
-        return Reach(body, sorted(names), _param_names(fn), self._origins()).uses
+        return Reach(body, sorted(names), _param_names(fn), self._origins())
 
     def _copies_given(
         self, fn: cst.FunctionDef, source: str, target: str
@@ -16063,7 +16070,24 @@ class RewriteEngine:
         else:
             assert refused is not None
             raise refused
+        # A name that some runs did not give a node before the move (a loop of no
+        # turn) may be missing in others now: those that were in other blocks.
+        asked = [use for use in before if use.name in given and None in use.givers]
+        makers = {giver for use in asked for giver in use.givers}
+        blocks = {
+            id(block): block
+            for at in statements_in(cst.ensure_type(edit.fn.body, cst.IndentedBlock))
+            if at.block is edit.now(target) or any(id(giver) in makers for giver in givers(at.stmt))
+            for block, _stmt in at.path[1:]
+        }
+        had, has = (
+            ways_without(one, asked, list(blocks.values()), self._reach_in)
+            for one in (edit, trial)
+        )
         self._replace_node(fn, trial.fn)
+        for use, old, now in zip(asked, had, has):
+            if now - old:
+                self._warn_of_missing(trial.now(use.stmt), use.name)
         if leaves and meant.copies:
             self._warn_of_more(
                 "The loop made this node on every turn. There is one of it now.",

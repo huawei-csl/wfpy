@@ -1206,7 +1206,8 @@ Lines 24 and 27 each make a node named 'model'. Change the one you mean in the f
 
 - `deleteNode` takes out that node and its own connections. A connection below
   the `if` that may also read the node of the other arm stays, with the warning
-  `node_not_sure` where some runs now have no node for it.
+  `node_not_sure` where some runs now have no node for it. `moveNode` has the same
+  warning for a line that more runs now come to with no node.
 - `renameNode` changes the name wherever the body has it, since a line below the
   `if` reads the node of either arm by it. The warning `more_nodes_changed`
   names each other line that makes a node of that name.

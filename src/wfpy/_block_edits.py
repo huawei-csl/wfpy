@@ -91,6 +91,15 @@ class Reach(Reading):
             for (_ident, name, by), (stmt, givers) in self._found.items()
         ]
 
+    def without(self, use: Use, among: Sequence[str]) -> set[frozenset[str]]:
+        """The ways that come to the line of `use` with nothing in the name it
+        reads, each by those of the names `among` that it has."""
+        return {
+            frozenset(name for name in among if self._of(way, name))
+            for way in self.before(use.stmt)
+            if not self._of(way, use.name)
+        }
+
     def _of(self, way: frozenset[str], name: str) -> list[str]:
         return [mark for mark in way if mark == name or mark.startswith(f"{name}@")]
 
@@ -365,6 +374,28 @@ class Meeting(NamedTuple):
 
 
 _MARK = "joined_above"
+
+
+def ways_without(
+    edit: Body,
+    uses: Sequence[Use],
+    blocks: Sequence[cst.IndentedBlock],
+    reading: Callable[[cst.FunctionDef, list[str]], Reach],
+) -> list[set[frozenset[str]]]:
+    """For each of `uses`, which ways come to its line in the body of `edit` with
+    nothing in the name it reads, a way being which of `blocks` it was in. A name
+    given at the top of each says it."""
+    marked, marks = edit.copy(), []
+    for i, block in enumerate(blocks):
+        marks.append(f"been_in_{i}")
+        name = cst.AssignTarget(cst.Name(marks[-1]))
+        line = cst.SimpleStatementLine([cst.Assign([name], cst.Integer("1"))])
+        marked.put(marked.now(block), 0, line)
+    names = {use.name for use in uses}
+    read = reading(marked.fn, [*names, *marks])
+    return [
+        read.without(dataclasses.replace(use, stmt=marked.now(use.stmt)), marks) for use in uses
+    ]
 
 
 def meeting(

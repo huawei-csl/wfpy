@@ -636,6 +636,62 @@ def test_a_node_moves_with_its_connections(file: Path, row: str) -> None:
     assert name in (_frames(file)[scope] if scope else [n["label"] for n in _graph(file)["nodes"]])
 
 
+BELOW = "    connect(z.Out, 'Result')\n"
+#: A move from a part to another, after which the line below finds no node in a
+#: run of one turn. A run of none found none before, or finds none now.
+MISSING = {
+    "from-beside-a-loop": (
+        "    if n > 1:\n        for i in range(n):\n            z = Sized(size=i)\n"
+        "    else:\n        z = A()\n",
+        ("block:1.else", "block:1.then"),
+    ),
+    "from-the-first-turn": (
+        "    for i in range(n):\n        if i:\n            y = B()\n        else:\n"
+        "            z = A()\n",
+        ("block:2.else", "block:2.then"),
+    ),
+    "from-every-turn": (
+        "    for i in range(n):\n        z = A()\n        if i:\n            pass\n",
+        ("block:1", "block:2.then"),
+    ),
+}
+
+
+@pytest.mark.parametrize("row", MISSING)
+def test_a_move_says_the_line_that_more_runs_find_no_node_at(file: Path, row: str) -> None:
+    """It was a bare ok where some run had no node there before the move."""
+    body, (held, scope) = MISSING[row]
+
+    def with_one_turn() -> None:
+        given = file.read_text(encoding="utf-8")
+        file.write_text(given.replace("n: int = 3", "n: int = 1"), encoding="utf-8")
+
+    file.write_text(HEAD + body + BELOW, encoding="utf-8")
+    with_one_turn()
+    _graph(file)
+    file.write_text(HEAD + body + BELOW, encoding="utf-8")
+    reply = _ask(file, "moveNode", name="z", nodeScope=held, scope=scope)
+    line = _body(file).splitlines().index(BELOW.strip("\n")) + 1
+    assert (reply.status, _said(reply)) == (
+        "ok",
+        [
+            f"Line {line} still uses 'z', and some runs do not make it now. In those, that line "
+            "fails."
+        ],
+    )
+    _graph(file)
+    with_one_turn()
+    with pytest.raises(UnboundLocalError):
+        _graph(file)
+
+
+def test_a_move_says_nothing_of_a_run_that_had_no_node_before(file: Path) -> None:
+    body = "    for i in range(n):\n        if i:\n            z = A()\n" + BELOW
+    file.write_text(HEAD + body, encoding="utf-8")
+    reply = _ask(file, "moveNode", name="z", nodeScope="block:2.then", scope="block:1")
+    assert (reply.status, _said(reply)) == ("ok", [])
+
+
 NOT_MOVED = {
     "a-line-that-stays": (
         "    a = A()\n    last = a.Out\n    if fast:\n        pass\n",
