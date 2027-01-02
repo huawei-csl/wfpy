@@ -1231,7 +1231,9 @@ and Claude Code a turn as well.
   `updateNodeParameter` and `moveNode` take the node's `nodeId`, `nodeScope` and
   `nodeSource` from the drawing and edit the line that made it. An edit of one node of a
   loop changes the line that made them all, and the reply says so. Every other op takes
-  the three fields too.
+  the three fields too. Where the line is not in the part that the request names, or that
+  part no longer makes the node, the edit is refused and no other node of the name is
+  changed.
 - **The drawing shows the `if` and the `for` of a workflow's body as frames.**
   `wfpy plan --format graph` gives each block as an entry of `subgraphs`, whose
   title is the line as the file writes it (`if fast and limit > 3`). An `if` has

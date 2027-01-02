@@ -1307,6 +1307,141 @@ def test_a_line_that_makes_another_node_now_is_refused(file: Path, row: str, op:
     assert _body(file) == CHAIN
 
 
+#: The drawing was made without the `else` of the first block, which an edit has
+#: added since: the line that made the `s` of block:2.else makes the other one now.
+MOVED_DOWN = """\
+    if n > 1:
+        q = A()
+    else:
+        pass
+    if fast:
+        s = Sized(size=1)
+    else:
+        s = Sized(size=2)
+"""
+OLD, NOW = 6, 8
+GONE, LEFT_IN = "        s = Sized(size=2)\n", "        pass\n"
+#: Each edit of a node: its arguments, and the body it leaves when it is of the
+#: `s` of block:2.else.
+OF_A_NODE: dict[str, tuple[dict[str, Any], str]] = {
+    "deleteNode": ({"name": "s"}, MOVED_DOWN.replace(GONE, LEFT_IN)),
+    "renameNode": ({"old": "s", "new": "t"}, MOVED_DOWN.replace("s = S", "t = S")),
+    "updateNodeParameter": (
+        {"entity": "s", "parameterName": "size", "newValue": "7"},
+        MOVED_DOWN.replace("size=2", "size=7"),
+    ),
+    "moveNode": (
+        {"name": "s", "scope": "block:1.else"},
+        MOVED_DOWN.replace(GONE, LEFT_IN).replace(LEFT_IN, GONE, 1),
+    ),
+}
+IN_ELSE = {"nodeId": "node:scope:root:s", "nodeScope": "block:2.else"}
+AGAIN = "Draw the workflow again, then try again."
+
+
+def _on(file: Path, line: int) -> dict[str, Any]:
+    return {"nodeSource": {"file": str(file), "line": line + FIRST}}
+
+
+@pytest.mark.parametrize("op", OF_A_NODE)
+def test_a_line_in_another_part_than_the_request_says_is_refused(file: Path, op: str) -> None:
+    """The line alone decided, so the edit was made to the `s` of the other arm."""
+    args, after = OF_A_NODE[op]
+    file.write_text(HEAD + MOVED_DOWN, encoding="utf-8")
+    in_no_block = {"nodeId": IN_ELSE["nodeId"]}
+    for where in (IN_ELSE, in_no_block, {**IN_ELSE, "nodeScope": "scope:root"}):
+        reply = _ask(file, op, **args, **where, **_on(file, OLD))
+        words = f"Line 6 makes 's' in another part of the workflow now. {AGAIN}"
+        assert (reply.status, _in_body(reply.message)) == ("error", words)
+        assert reply.diagnostic["code"] == "node_not_found"
+        assert _body(file) == MOVED_DOWN
+    for where in (_on(file, NOW), {**IN_ELSE, **_on(file, NOW)}, IN_ELSE):
+        file.write_text(HEAD + MOVED_DOWN, encoding="utf-8")
+        reply = _ask(file, op, **args, **where)
+        assert (reply.status, _body(file)) == ("ok", after), reply.message
+
+
+@pytest.mark.parametrize("op", OF_A_NODE)
+def test_an_id_with_no_part_and_no_line_is_of_a_node_in_no_block(file: Path, op: str) -> None:
+    """The name alone is enough for an editor that sends nothing else."""
+    args, _after = OF_A_NODE[op]
+    in_no_block = {"nodeId": IN_ELSE["nodeId"]}
+    file.write_text(HEAD + MOVED_DOWN, encoding="utf-8")
+    reply = _ask(file, op, **args, **in_no_block)
+    words = f"'s' is made only inside an 'if' or a 'for' now. {AGAIN}"
+    assert (reply.status, reply.message) == ("error", words)
+    assert reply.diagnostic["code"] == "node_not_found"
+    assert _body(file) == MOVED_DOWN
+    assert _ask(file, op, **args).status == "ok"
+
+    own = "    s = Sized(size=3)\n"
+    file.write_text(HEAD + own + MOVED_DOWN, encoding="utf-8")
+    reply = _ask(file, op, **args, **in_no_block)
+    assert reply.status == "ok", reply.message
+    assert not _body(file).startswith(own)
+    if op != "renameNode":  # a name is changed wherever the body has it
+        assert "size=1" in _body(file) and "size=2" in _body(file)
+
+
+@pytest.mark.parametrize("op", OF_A_NODE)
+def test_a_copy_of_a_loop_is_found_by_its_part(file: Path, op: str) -> None:
+    """A drawing numbers the nodes of a loop, and the code has no such name."""
+    loop = "    for i in range(n):\n        s = Sized(size=2)\n"
+    args, _after = OF_A_NODE[op]
+    args = {key: "s_1" if value == "s" else value for key, value in args.items()}
+    if op == "moveNode":
+        args["scope"] = "scope:root"
+    bodies = []
+    for where in (_on(file, 2), {}):
+        file.write_text(HEAD + loop, encoding="utf-8")
+        reply = _ask(file, op, **args, nodeId="node:scope:root:s_1", nodeScope="block:1", **where)
+        assert reply.status == "ok", reply.message
+        bodies.append((_body(file), _said(reply)))
+    assert bodies[0] == bodies[1]
+    assert bodies[0][0] != loop
+    file.write_text(HEAD + loop, encoding="utf-8")
+    assert _ask(file, op, **args, nodeId="node:scope:root:s_1").status == "error"
+    assert _body(file) == loop
+
+
+#: Two nodes of one drawing, deleted one after the other: their names and parts,
+#: and what the second is made in when the first is gone.
+TWO_GONE = {
+    "in-one-part": (
+        "    if fast:\n        a = A()\n        b = B()\n        connect(a.Out, b.In)\n",
+        ("a", "block:1.then"),
+        ("b", "block:1.then"),
+        "    if fast:\n        pass\n",
+    ),
+    "one-name-in-two-arms": (
+        "    if fast:\n        a = A()\n    else:\n        a = B()\n    connect('Text', a.In)\n",
+        ("a", "block:1.then"),
+        ("a", "block:1.else"),
+        "    if fast:\n        pass\n    else:\n        pass\n",
+    ),
+    "in-a-block-and-in-none": (
+        "    a = A()\n    if fast:\n        a = B()\n",
+        ("a", "block:1.then"),
+        ("a", None),
+        "    if fast:\n        pass\n",
+    ),
+}
+
+
+@pytest.mark.parametrize("turned", [False, True], ids=["in-order", "the-last-first"])
+@pytest.mark.parametrize("row", TWO_GONE)
+def test_two_nodes_deleted_one_after_the_other_both_go(file: Path, row: str, turned: bool) -> None:
+    """The second has no line: the one of its drawing is of the older text."""
+    body, one, other, after = TWO_GONE[row]
+    file.write_text(HEAD + body, encoding="utf-8")
+    for name, part in (other, one) if turned else (one, other):
+        said = {"nodeId": f"node:scope:root:{name}", **({"nodeScope": part} if part else {})}
+        reply = _ask(file, "deleteNode", name=name, **said)
+        assert reply.status == "ok", reply.message
+    assert _body(file) == after
+    _graph(file)
+
+
 SPARE = """
 
 @config(env={})

@@ -15542,32 +15542,82 @@ class RewriteEngine:
         """The statement that made the node an edit means, where the request
         says more of it than the name it is drawn by: by the line that made it
         (`source`, the drawing's own), else by the part it is in and its name.
+        A request with a `node_id` and no `scope` says that the node is in no
+        block, as a drawing has it. Where the line is in another part than the
+        request says, one of the two is of an older text, and the edit is
+        refused: another node may have the name there.
+
         Where the request says no more than the name, the node that a drawing
         calls so (`_meant_by_name`). None where one line alone gives a node that
         name, or nothing of the body has it: the edit then goes by the name.
         `all_of_a_name` is for an edit that changes each node of the name."""
-        if source is not None:
-            return self._made_at(fn, name, source)
-        if scope is None and node_id is None:
+        says_where = scope is not None or node_id is not None
+        if source is None and not says_where:
             return self._meant_by_name(fn, name, all_of_it=all_of_a_name)
         scope = self._part_given(scope)
         if scope is not None:
             self._block_named(fn, scope)
-        blocks = self._python_blocks(fn)
-        makings = [*self._makings(fn, name), *self._makings_on_one_line(fn, name)]
-        inside = []
-        for made in makings:
-            part = blocks.at(made.line) if made.line is not None else None
-            if (part.id if part is not None else None) == scope:
-                inside.append(made)
-        if inside:
-            calls = [made for made in inside if isinstance(made.small.value, cst.Call)]
-            return (calls or inside)[-1]
-        if scope is not None and makings:
+        if source is None:
+            return self._made_in_part(fn, name, scope, all_of_a_name)
+        made = self._made_at(fn, name, source)
+        if says_where and self._part_at(fn, made.line) != scope:
             raise self._drawn_otherwise(
-                f"'{name}' is not made in that part of the workflow now.", name
+                f"Line {made.line} makes '{name}' in another part of the workflow now.",
+                name,
+                made.line,
             )
+        return made
+
+    def _part_at(self, fn: cst.FunctionDef, line: int | None) -> str | None:
+        """The id of the innermost part of workflow `fn` that holds `line`, as a
+        drawing says it of a node made there; None for the body itself."""
+        part = self._python_blocks(fn).at(line) if line is not None else None
+        return part.id if part is not None else None
+
+    def _made_in_part(
+        self, fn: cst.FunctionDef, name: str, scope: str | None, all_of_a_name: bool
+    ) -> Made | None:
+        """The statement of the part `scope` of workflow `fn`, or of its own
+        body, that made the node drawn as `name`. Refused where that part gives
+        the name nothing, and another does. None where none of the body does (a
+        port of the workflow), and where a line there gives it among others and
+        no other line gives it alone: the edit then says what it can do."""
+
+        def makings(of: str) -> list[Made]:
+            return [*self._makings(fn, of), *self._makings_on_one_line(fn, of)]
+
+        every, bound = makings(name), self._lines_that_bind(fn, name)
+        numbered = _NUMBERED.fullmatch(name) if not bound else None
+        if numbered is not None:  # a drawing numbers the nodes of a loop
+            copies = [made for made in makings(numbered[1]) if made.copies or made.at.loops]
+            every = [dataclasses.replace(made, copies=True) for made in copies]
+        there = [made for made in every if self._part_at(fn, made.line) == scope]
+        there = [made for made in there if isinstance(made.small.value, cst.Call)] or there
+        if numbered is not None and len(there) > 1:
+            raise self._made_by_several(there, name)
+        if there:
+            return there[-1]
+        among = [line for line in bound if self._part_at(fn, line) == scope]
+        if among and every and not all_of_a_name:
+            raise self._made_among_others(name, among[-1])
+        if not among and (every or bound):
+            what = "is not made in that part of the workflow now."
+            if scope is None:
+                what = "is made only inside an 'if' or a 'for' now."
+            raise self._drawn_otherwise(f"'{name}' {what}", name)
         return None
+
+    def _lines_that_bind(self, fn: cst.FunctionDef, name: str) -> list[int]:
+        """The lines of workflow `fn`'s body whose statement gives `name`
+        something, alone or among others."""
+        smalls: list[cst.CSTNode] = []
+        for at in statements_in(cst.ensure_type(fn.body, cst.IndentedBlock)):
+            if isinstance(at.stmt, cst.SimpleStatementLine):
+                smalls.append(at.stmt)
+            for _holder, suite in _written_on_one_line(at.stmt):
+                smalls.extend(suite.body)
+        lines = [self._line_of(small) for small in smalls if name in bound_in(small)]
+        return [line for line in lines if line is not None]
 
     @staticmethod
     def _drawn_otherwise(what: str, name: str, line: int | None = None) -> RewriteError:
@@ -15922,15 +15972,19 @@ class RewriteEngine:
         if len(self._makings(fn, name)) < 2 or (one := self._node_named(fn, name)) is None:
             return None
         if len(one.made) > 1 and not all_of_it:
-            lines = [str(made.line) for made in one.made]
-            raise RewriteError(
-                message=(
-                    f"Lines {', '.join(lines[:-1])} and {lines[-1]} each make a node named "
-                    f"'{name}'. Change the one you mean in the file."
-                ),
-                diagnostic={"code": "ambiguous_node", "name": name, "line": one.made[0].line},
-            )
+            raise self._made_by_several(one.made, name)
         return dataclasses.replace(one.made[0], copies=bool(one.made[0].at.loops))
+
+    @staticmethod
+    def _made_by_several(makings: Sequence[Made], name: str) -> RewriteError:
+        lines = [str(made.line) for made in makings]
+        return RewriteError(
+            message=(
+                f"Lines {', '.join(lines[:-1])} and {lines[-1]} each make a node named "
+                f"'{name}'. Change the one you mean in the file."
+            ),
+            diagnostic={"code": "ambiguous_node", "name": name, "line": makings[0].line},
+        )
 
     def _refuse_copies(self, source: Copy | None, target: Copy | None) -> None:
         """Refuse a new connection that no line of the body can write: one that

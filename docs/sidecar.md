@@ -1266,9 +1266,14 @@ has of the node:
 
 `deleteNode`, `renameNode`, `updateNodeParameter` and `moveNode` edit the
 statement at that line, or else the one that gives the name in that part. Every
-other op takes the three fields and has no use for them. Where the line makes
-another node now, the edit is refused (`node_not_found`), and where it makes the
-node among other things (`a, b = A(), B()`) too (`node_not_alone`). Under a
+other op takes the three fields and has no use for them. A request with a
+`nodeId` and no `nodeScope` is of a node in no block. The three are of one
+drawing. Where the line makes another node now, or is in another part than the
+request says, the edit is refused (`node_not_found`). So is one with no line
+where that part does not make the node and another does: it is never made by the
+name alone. An editor whose drawing is older than the file leaves `nodeSource`
+out. Where the line makes the node among other things (`a, b = A(), B()`), the
+edit is refused too (`node_not_alone`). Under a
 decorator of the person's that does not use `functools.wraps`, a run sees the
 lines of the decorator alone, and the drawing has them: an edit of such a node is
 refused, and the message says to add `functools.wraps`.
