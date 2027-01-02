@@ -1120,6 +1120,19 @@ def _end_text(end: cst.BaseExpression) -> str:
     return _expr_to_code(end) if port is None else f"{_expr_to_code(port[0])}.{port[1]}"
 
 
+def _of_a_name(end: str) -> bool:
+    """Whether `end` is a port of the workflow, or of a node that a name holds:
+    not of one the connection makes (`Src().Out`), nor of an item of a list."""
+    text = plain_end_text(end)
+    return own_port_name(text) is not None or not any(mark in text for mark in "([")
+
+
+def _said_end(end: cst.BaseExpression) -> str:
+    """The end `end` as a message says it, `"X"` for the workflow's own port."""
+    own = _string_constant(end)
+    return f'"{own}"' if own is not None else _end_text(end)
+
+
 def plain_end_text(given: str) -> str:
     """The text of an end an edit gives as an expression: `a.Out` where it is
     `getattr(a, "Out")`, and otherwise as it is given."""
@@ -10306,6 +10319,8 @@ class RewriteEngine:
             from_expr = self._port_expr_from_spec(from_port)
         if to_expr is None:
             to_expr = self._port_expr_from_spec(to_port)
+        from_expr = self.own_port_as_written(from_expr, workflow)
+        to_expr = self.own_port_as_written(to_expr, workflow)
         from_expr, to_expr, *copies = self._copies_given(fn, from_expr, to_expr)
         self._refuse_copies(*copies)
         self._refuse_unknown_end(from_expr, workflow, by_port=from_by_port)
@@ -10321,71 +10336,167 @@ class RewriteEngine:
             _parse_user_expression(from_expr, "the connection's source"),
             _parse_user_expression(to_expr, "the connection's target"),
         ]
-        blocks = self._blocks_for_connection(fn, *ends)
-        joined_at = next(
-            filter(None, (self.connection_written(fn, b, from_expr, to_expr) for b in blocks)), None
-        )
-        if joined_at is None:
-            sources = self._texts_of_end(fn, plain_end_text(from_expr), "out")
-            targets = self._texts_of_end(fn, plain_end_text(to_expr), "in")
-            joined_at, _by = self._written_by_a_helper(fn, sources, targets) or (None, "")
-            # Two arms give the name a node, and one has this line: the node
-            # that has none yet is the other arm's.
-            has_it = [
-                join.at
-                for join in self._joins(fn)
-                if any(_same_endpoint(join.source, text) for text in sources)
-                and any(_same_endpoint(join.target, text) for text in targets)
-            ]
-            arms = {id(at.block): at.block for at in has_it}
-            makers = [
-                {id(block) for block in self._blocks_that_bind(fn, name)}
-                for name in (self._local_reads(fn, ends) if arms else ())
-            ]
-            if any(made and made <= arms.keys() for made in makers):
-                joined_at = self._line_of(has_it[0].stmt)
-            elif arms:
-                left = self._blocks_for_connection(fn, *ends, but=list(arms.values()))
-                blocks = left[-1:] if left[-1] is not body else blocks
-        if joined_at is not None:
+        sources = self._texts_of_end(fn, plain_end_text(from_expr), "out")
+        targets = self._texts_of_end(fn, plain_end_text(to_expr), "in")
+
+        def refuse_joined(line: int | None) -> NoReturn:
             raise RewriteError(
                 message=duplicate_refusal(
-                    from_expr, to_expr, lines=(joined_at,), file=self.file_path, written=False
+                    from_expr, to_expr, lines=(line,), file=self.file_path, written=False
                 ),
                 diagnostic={
-                    "code": "duplicate_connection",
-                    "details": {"source": from_expr, "target": to_expr, "line": joined_at},
+                    "code": DUPLICATE,
+                    "details": {"source": from_expr, "target": to_expr, "line": line},
                 },
             )
+
+        if (helper := self._written_by_a_helper(fn, sources, targets)) is not None:
+            refuse_joined(helper[0])
         named = self._connect_named(fn)
         call = cst.Call(func=named, args=[cst.Arg(value=end) for end in ends])
-        place = self._place(fn, blocks, "connect", [call])
-        if place is None:
-            self._refuse_no_place(fn, body, ends)
+        places = []
+        joined, lack = self._arms_without_it(fn, ends, sources, targets)
+        if joined is not None:
+            refuse_joined(self._line_of(joined))
+        for blocks in [[arm] for arm in lack] or [self._blocks_for_connection(fn, *ends)]:
+            place = self._place(fn, blocks, "connect", [call])
+            if place is None:
+                self._refuse_no_place(fn, body, ends)
+            places.append(place)
         before = self.module, self._drawn_graph(workflow)
-        twice = self._joined_twice(fn)
-
-        def write(block: cst.IndentedBlock, at: int) -> cst.SimpleStatementLine:
-            stmt = cst.SimpleStatementLine([cst.Expr(call)])
-            lines = self._strip_placeholder_pass([*block.body[:at], stmt, *block.body[at:]])
-            self._replace_node(block, block.with_changes(body=lines))
-            if not isinstance(named, cst.Name) or not self._binds(named.value, fn):
-                # A file that says `wfpy.connect`, or connects nothing yet.
-                self._import_connect(named)
+        edit, lines = Body(fn), []
+        for block, at in places:
+            lines.append(cst.SimpleStatementLine([cst.Expr(call.deep_clone())]))
+            own = edit.now(block)
+            inside = self._strip_placeholder_pass([*own.body[:at], lines[-1], *own.body[at:]])
+            edit.change({id(own): own.with_changes(body=inside)})
+        self._replace_node(fn, edit.fn)
+        if not isinstance(named, cst.Name) or not self._binds(named.value, fn):
+            # A file that says `wfpy.connect`, or connects nothing yet.
+            self._import_connect(named)
+        for stmt in lines:
+            there = self._made_whenever(workflow, stmt, targets)
+            if (
+                there is not None
+                and _of_a_name(from_expr)
+                and any(_same_endpoint(there.source, text) for text in sources)
+            ):
+                self._set_module(before[0])
+                refuse_joined(self._line_of(there.at.stmt))
             self._refuse_connection(workflow, stmt, from_expr, to_expr, *before)
-            return stmt
-
-        outside = self._place(fn, [body], "connect", [call]) if place[0] is not body else None
-        if outside is not None:
-            # A drawing may not read the block: its ends are asked of the line
-            # as the workflow's own body would have it.
-            write(*outside)
-            self._set_module(before[0])
-        stmt = write(*place)
-        self._warn_of_two_producers(workflow, twice)
-        self._warn_in_doubt(workflow, stmt, ends, "Connected")
+            if there is not None:
+                self._set_module(before[0])
+                self._refuse_second(there, from_expr, to_expr)
+        for stmt in lines:
+            self._warn_in_doubt(workflow, stmt, ends, "Connected")
         self._warn_not_read(not_read)
-        self._warn_of_copies(*copies, line=self._line_of(stmt))
+        self._warn_of_copies(*copies, line=self._line_of(lines[0]))
+
+    def own_port_as_written(self, expr: str, workflow: str | None) -> str:
+        """The end `expr` of a new connection as the file says it: a name alone
+        that `workflow`'s body does not bind is the workflow's own port of that
+        name, which is written as a text. Refused where it declares none and
+        nothing binds the name."""
+        fn, _body = self._get_workflow_body(workflow)
+        name = expr.strip()
+        if (port := self._own_port_named(fn, name)) is not None:
+            return port
+        if name.isidentifier() and not keyword.iskeyword(name):
+            self._refuse_unbound(cst.Name(name), fn, "the connection")
+        return expr
+
+    def _own_port_named(self, fn: cst.FunctionDef, name: str) -> str | None:
+        """The text of the port of workflow `fn` that the name alone `name` is in
+        a request, None where it is none: the body gives the name something, or
+        the workflow declares no such port."""
+        if not name.isidentifier() or keyword.iskeyword(name) or name in locals_of(fn):
+            return None
+        own = self._own_ports(fn, self._drawn_index(), None)
+        declared = not self._binds(name, fn) if own is None else name in own[0] or name in own[1]
+        return python_literal(name) if declared else None
+
+    def _arms_without_it(
+        self,
+        fn: cst.FunctionDef,
+        ends: Sequence[cst.BaseExpression],
+        sources: Sequence[str],
+        targets: Sequence[str],
+    ) -> tuple[cst.BaseStatement | None, list[cst.IndentedBlock]]:
+        """Where several parts of workflow `fn` give a name of `ends` a node,
+        and some of them join it as asked: the others, which the connection is
+        for. Where each of them does, the first line that does too."""
+        have: dict[int, cst.BaseStatement] = {}
+        for join in self._joins(fn) if all(map(_of_a_name, (sources[0], targets[0]))) else ():
+            if any(_same_endpoint(join.source, text) for text in sources) and any(
+                _same_endpoint(join.target, text) for text in targets
+            ):
+                have.setdefault(id(join.at.block), join.at.stmt)
+        names = self._local_reads(fn, ends) if have else []
+        reading = self._reading(fn, names)
+        lack: dict[int, cst.IndentedBlock] = {}
+        for name in names:
+            makers = {id(block): block for block in self._blocks_that_bind(fn, name)}
+            if makers and makers.keys() <= have.keys():
+                return next(stmt for own, stmt in have.items() if own in makers), []
+            if makers.keys().isdisjoint(have):
+                continue
+            for own, block in makers.items():
+                if own in have or not reading.possible(reading.at(block, len(block.body))):
+                    continue
+                others = [one for one in makers.values() if one is not block]
+                found = self._blocks_for_connection(fn, ends[0], ends[1], but=others)[-1]
+                if found is not fn.body:
+                    lack[id(found)] = found
+        # A line in one of them serves the parts inside it too.
+        inner = {
+            id(at.block)
+            for at in statements_in(cst.ensure_type(fn.body, cst.IndentedBlock))
+            if any(id(block) in lack for block, _stmt in at.path[:-1])
+        }
+        return None, [block for own, block in lack.items() if own not in inner]
+
+    def _made_whenever(
+        self, workflow: str | None, stmt: cst.BaseStatement, targets: Sequence[str]
+    ) -> Join | None:
+        """The connection into one of `targets`, the port that the new line
+        `stmt` joins, that every run has which comes to that line; None where a
+        run may have the new one alone."""
+        fn, body = self._get_workflow_body(workflow)
+        joins = self._joins(fn)
+        new = next((join for join in joins if join.at.stmt is stmt), None)
+        ended = [i for i, at in enumerate(statements_in(body)) if jumps(at.stmt)]
+        return next(
+            (
+                one
+                for one in joins
+                if new is not None
+                and one is not new
+                and any(_same_endpoint(one.target, text) for text in targets)
+                and one.runs_whenever(new, ended)
+                and self._is_one_node(fn, *sorted((one, new), key=lambda join: join.order))
+            ),
+            None,
+        )
+
+    def _refuse_second(self, there: Join, from_expr: str, to_expr: str) -> NoReturn:
+        """Refuse a connection into the port that `there` goes into."""
+        line, producer = self._line_of(there.at.stmt), _said_end(there.source)
+        into = "output" if own_port_name(to_expr) is not None else "node"
+        source, target = (_said_end(cst.parse_expression(one)) for one in (from_expr, to_expr))
+        raise RewriteError(
+            message=second_producer_refusal(
+                target, producer, source, into, lines=(line,), file=self.file_path
+            ),
+            diagnostic={
+                "code": SECOND_PRODUCER,
+                "details": {
+                    "source": from_expr,
+                    "target": to_expr,
+                    "producer": producer,
+                    "line": line,
+                },
+            },
+        )
 
     def _refuse_connection(
         self,
@@ -10560,86 +10671,6 @@ class RewriteEngine:
                 )
         return sides[0], sides[1]
 
-    def connection_written(
-        self,
-        fn: cst.FunctionDef,
-        block: cst.IndentedBlock,
-        from_expr: str,
-        to_expr: str,
-    ) -> int | None:
-        """The line of a `connect()` of workflow `fn` that already joins
-        `from_expr` to `to_expr`, or None. A `connect()` anywhere in the
-        workflow joins the same two ports when each node it names is bound
-        once in the workflow; a name bound more than once (in two branches,
-        or again further down) may be another node in another place, so only
-        a `connect()` of `block`, where the new one goes, is taken then. A run
-        refuses the second (`graph.refused_connections`)."""
-        from wfpy._connect_calls import calls_in
-
-        from_expr, to_expr = plain_end_text(from_expr), plain_end_text(to_expr)
-        bound: dict[str, int] = {}
-
-        class _Bindings(cst.CSTVisitor):
-            def visit_AssignTarget(self, node: cst.AssignTarget) -> None:
-                if isinstance(node.target, cst.Name):
-                    bound[node.target.value] = bound.get(node.target.value, 0) + 1
-
-            def visit_AnnAssign(self, node: cst.AnnAssign) -> None:
-                if isinstance(node.target, cst.Name) and node.value is not None:
-                    bound[node.target.value] = bound.get(node.target.value, 0) + 1
-
-            def visit_For(self, node: cst.For) -> None:
-                if isinstance(node.target, cst.Name):
-                    bound[node.target.value] = bound.get(node.target.value, 0) + 2
-
-            def visit_NamedExpr(self, node: cst.NamedExpr) -> None:
-                if isinstance(node.target, cst.Name):
-                    bound[node.target.value] = bound.get(node.target.value, 0) + 1
-
-        fn.body.visit(_Bindings())
-
-        def _node(expr: str) -> str | None:
-            head = expr.strip().split(".", 1)
-            return head[0].strip() if len(head) == 2 else None
-
-        names = [n for n in (_node(from_expr), _node(to_expr)) if n is not None]
-        if any("(" in n or "[" in n for n in names):
-            return None  # a node made in the call is a new node each time
-        everywhere = all(bound.get(n, 0) == 1 for n in names)
-        found: list[cst.Call] = []
-        connects = self._connects(fn)
-        # A port may be written by any of its attributes (`Input = In`).
-        sources = self._texts_of_end(fn, from_expr, "out")
-        targets = self._texts_of_end(fn, to_expr, "in")
-
-        class _Connects(cst.CSTVisitor):
-            def visit_FunctionDef(self, node: cst.FunctionDef) -> bool:
-                return False  # a helper's body is not this workflow's text
-
-            def visit_ClassDef(self, node: cst.ClassDef) -> bool:
-                return False
-
-            def visit_SimpleStatementLine(self, node: cst.SimpleStatementLine) -> bool:
-                for called in calls_in(node):
-                    ends = _connect_ends(called.call) if connects(called.written) else None
-                    if (
-                        ends is not None
-                        and any(_same_endpoint(ends[0].value, text) for text in sources)
-                        and any(_same_endpoint(ends[1].value, text) for text in targets)
-                    ):
-                        found.append(called.written)
-                return False
-
-        if everywhere:
-            fn.body.visit(_Connects())
-        else:
-            for statement in block.body:
-                if isinstance(statement, cst.SimpleStatementLine):
-                    statement.visit(_Connects())
-        if not found:
-            return None
-        return self._line_of(found[0]) or 0
-
     def _joined_by_a_name(
         self, fn: cst.FunctionDef, sources: list[str], targets: list[str]
     ) -> RewriteError | None:
@@ -10725,8 +10756,7 @@ class RewriteEngine:
                     (
                         one
                         for one in joins[:i]
-                        if join.runs_with(one)
-                        and not any(one.order < at < join.order for at in ended)
+                        if (one.runs_whenever(join, ended) or join.runs_whenever(one, ended))
                         and self._is_one_node(fn, one, join)
                     ),
                     None,
@@ -10736,15 +10766,26 @@ class RewriteEngine:
         ]
 
     def _is_one_node(self, fn: cst.FunctionDef, first: Join, other: Join) -> bool:
-        """Whether the targets of two connections, written alike, are the port of
-        one node: no line between the two gives the name another."""
+        """Whether the targets of two connections, written alike, `first` above
+        the `other`, are the port of one node: no line between the two gives the
+        name another, as one of a loop may on its next turn."""
         names = _free_names(other.target)
+        if not names:
+            return True  # an output of the workflow
+        if not _of_a_name(_end_text(other.target)):
+            return False
         uses = {(id(use.stmt), use.name): use.givers for use in self._reach(fn, names)}
         inner, outer = sorted((first, other), key=lambda one: -len(one.at.path))
+        lines = list(statements_in(cst.ensure_type(fn.body, cst.IndentedBlock)))
+        between = {
+            id(giver) for at in lines[first.order + 1 : other.order] for giver in givers(at.stmt)
+        }
         for name in names:
             of_inner = uses.get((id(inner.at.stmt), name), frozenset())
             of_outer = uses.get((id(outer.at.stmt), name), frozenset())
             if not of_inner or None in of_inner or not of_inner <= of_outer:
+                return False
+            if not between.isdisjoint(cast("frozenset[int]", of_inner)):
                 return False
         return True
 
@@ -10761,15 +10802,10 @@ class RewriteEngine:
             for first, other in before
             if name not in (*_free_names(first.source), *_free_names(other.source))
         }
-
-        def said(end: cst.BaseExpression) -> str:
-            own = _string_constant(end)
-            return f'"{own}"' if own is not None else _end_text(end)
-
         for first, other in self._joined_twice(fn):
             if (id(first.at.stmt), id(other.at.stmt)) in had:
                 continue
-            port, one, two = said(other.target), said(first.source), said(other.source)
+            port, one, two = map(_said_end, (other.target, first.source, other.source))
             lines = self._line_of(first.at.stmt), self._line_of(other.at.stmt)
             file = self.file_path
             if one == two:
@@ -10845,6 +10881,8 @@ class RewriteEngine:
     ) -> list[str]:
         """The ways a connection of `fn` may write the end `expr`: `expr`
         alone where it names no port this reading knows."""
+        if (port := self._own_port_named(fn, expr.strip())) is not None:
+            return [port, expr]  # as the file has it, in a line that fails too
         try:
             return self._texts_of_port(fn, *_node_and_port(expr), side, shown) or [expr]
         except RewriteError:
@@ -15719,7 +15757,8 @@ class RewriteEngine:
     ) -> None:
         """Write a Python `if <title>:` or `for <title>:` with nothing in it yet
         (`pass`), at the end of the part `scope` or of the workflow's own body.
-        The answer has the new block's id (`scope`)."""
+        The answer has the new block's id (`scope`), and the new id of each
+        block and part below it (`renamedScopes`)."""
         if kind not in ("if", "for"):
             raise RewriteError(
                 message=f"A new block is an 'if' or a 'for', not {kind!r}",
@@ -15732,6 +15771,7 @@ class RewriteEngine:
         place = self._place(fn, [block], "node", reads)
         if place is None:
             self._refuse_no_place(fn, block, reads, "Not added")
+        before = self._python_blocks(fn).blocks
         # Below the blocks that are there, whose ids count them in their order.
         end = len(block.body) - jumps(block.body[-1])
         reading = self._reading(fn, self._local_reads(fn, reads))
@@ -15742,7 +15782,18 @@ class RewriteEngine:
         self._warn_in_doubt(workflow, stmt, reads, "Added")
         line = self._line_of(stmt)
         blocks = self._python_blocks(self._get_workflow_body(workflow)[0]).blocks
-        self.answer["scope"] = next(one.id for one in blocks if one.line == line)
+        made = next(one.id for one in blocks if one.line == line)
+        self.answer["scope"] = made
+        # The ids count the blocks: those below the new one count one more.
+        renamed: dict[str, str] = {}
+        for one in before:
+            word, number = one.id.split(":")
+            if int(number) >= int(made.partition(":")[2]):
+                now = f"{word}:{int(number) + 1}"
+                ids = (one.id, *(part.id for part in one.parts))
+                renamed |= {own: now + own[len(one.id) :] for own in ids}
+        if renamed:
+            self.answer["renamedScopes"] = renamed
 
     def update_scope(self, *, workflow: str | None = None, scope: str, title: str) -> None:
         """Change what stands after the keyword of the block `scope` names, or

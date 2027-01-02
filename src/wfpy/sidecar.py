@@ -456,7 +456,7 @@ def _check_connection(engine: RewriteEngine, args: dict[str, Any]) -> SidecarRes
         if expr is None and port is not None:
             written = engine._port_expr_from_spec(port)
             expr = engine.port_as_written(written, side, workflow, shown=True)
-        return str(expr) if expr else None
+        return engine.own_port_as_written(str(expr), workflow) if expr else None
 
     src_expr, dst_expr = _end("from", "out"), _end("to", "in")
     file_path = engine.file_path

@@ -573,10 +573,8 @@ the `target` asked for, and:
 - for a second producer, the `producer` that is connected already and the `line`
   of its `connect()`. To move a connection to another producer, delete it first
   (`deleteEdge`), then `connect`;
-- for a connection the workflow already writes, the `line` of that `connect()`.
-  Where a node's name is bound more than once, only the block the new
-  `connect()` goes in is read for it. For one that a helper function writes,
-  it is the line of the body's call;
+- for a connection the workflow already writes, the `line` of that `connect()`,
+  and for one that a helper function writes, the line of the body's call;
 - for a wrong side, the `endpoint`, the end that stands on it;
 - for two blocks, `sourceScope` and `targetScope`;
 - for two types, `sourceType` and `targetType`, and for two extensions
@@ -984,6 +982,9 @@ could make it (what is refused of a port is said above, with the graph's ids):
 
 - a name the workflow's body binds nowhere: `unknown node: <name>`, code
   `parse_error`, the end in `details.endpoint`;
+- a name alone (`"source": "Text"`) that is no port of the workflow and that
+  nothing in the file binds, code `name_not_bound`. One that is such a port, and
+  that the body does not bind, is written as the port, `connect("Text", a.In)`;
 - a node wfpy named itself, because the code gives it no name (one of
   `[Take() for ...]`, or one made inside a `connect()`) or uses its name again
   below, with the same code. The sidecar does not run the file: it says this
@@ -1094,7 +1095,7 @@ id. The feature `blockFrames` says that the sidecar takes them.
   `return` that ends it, and above a line that deletes a name the title uses. The
   reply has the new block's id in `diagnostic.scope`. So a new block of the body
   leaves the ids of the others as they were. One in a part of a block changes the
-  numbers of the blocks below it: read the ids from the next drawing.
+  numbers of the blocks below it, and the reply says them (see below).
 - `updateScope` changes what stands after the keyword of an `if`, a `for` or an
   `elif` (`block:1.elif1`), and nothing else of the file.
 - `createNode` and `moveNode` put the node in the part `scope` names, in place of
@@ -1104,13 +1105,21 @@ id. The feature `blockFrames` says that the sidecar takes them.
   for `createNode` and for `renameNode`: one arm runs, and a line below the `if`
   reads its node. Any other name of the body is taken (`name_exists`).
   `listInstanceNames` gives the names of the nodes of every block, whichever parts
-  a run builds. Where one arm of two already has a connection, `connect` writes it
-  in the other.
-- `createNode` with a `scope`, `moveNode` and `connect` may leave a part with two
-  connections into one port. They are written, with a warning of code
-  `second_producer` (`duplicate_connection` for the same one twice), in the words
-  a run refuses them with, whose `line` is the later one's. One connection in each
-  arm is right.
+  a run builds. Where some arms already have a connection, `connect` writes it in
+  each of the others that gives the name a node.
+- `connect` and `checkConnection` refuse a second connection into a port, and the
+  same one twice, where the one that is there runs whenever the new line does: it
+  is in the same part, or in the body or a part around it. Where a run may have
+  one of them alone (two arms of one `if`, or one in an arm and the new one in the
+  body), the line is written. `createNode` with a `scope` and `moveNode`, which
+  move one node at a time, are written all the same, with a warning of code
+  `second_producer` (`duplicate_connection` for the same one twice) in the words of
+  a run, whose `line` is the later one's.
+
+| In `diagnostic` of `createScope` | What it is |
+| --- | --- |
+| `scope` | the id of the new block |
+| `renamedScopes` | the new id of each block and each part whose id the edit changed, by its old one (`{"block:2": "block:3", "block:2.then": "block:3.then"}`); left out where none changed. No other edit changes an id |
 
 `title` is the frame's `editTitle`. Refused, with nothing written:
 

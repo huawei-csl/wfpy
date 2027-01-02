@@ -1205,10 +1205,12 @@ and Claude Code a turn as well.
   condition, or what a `for` goes over), and `createNode` and `moveNode` put a node in
   the part that `scope` names. A condition is a Python expression of the workflow's
   arguments: a port in one is refused, as is a name nothing gives a value. A new block
-  goes below those that are there, whose ids stay. A name that only the other arms of
+  goes below those that are there, whose ids stay, and the reply to one made inside
+  another says the new ids (`renamedScopes`). A name that only the other arms of
   an `if` have is free in this one, and `listInstanceNames` has the names of every
-  block. An edit that leaves an arm with two connections into one port says so, in the
-  words a run refuses it with, and a connection written with a name
+  block. `connect` refuses a second connection into a port wherever every run with the
+  new line has both, in an arm too, and a node moved into such a place is moved with
+  the run's words as a warning. A connection written with a name
   (`connect(previous, stage.In)`) is not deleted, with its line. The feature
   `blockFrames` says to an editor that it can ask for all this.
 - **An edit can say which node it means.** Two arms of an `if` may each make a node of
@@ -1923,6 +1925,10 @@ and Claude Code a turn as well.
   workflow's body it is Python's own `TypeError`.
 
 ### Fixed
+- **An end given as the name alone of a workflow's port is written as the port.** The
+  sidecar's `connect` with the source `Text` wrote `connect(Text, a.In)`, and the file
+  failed with a `NameError`. It writes `connect("Text", a.In)` now, and refuses a name
+  that is no port of the workflow and that nothing binds.
 - **An edit of a node made in an `if` or a `for` edits that node.**
   - With `model = A()` under `if` and `model = B()` under `else`, a changed parameter was
     written to the first arm, also where the other one was drawn. Deleting the node took

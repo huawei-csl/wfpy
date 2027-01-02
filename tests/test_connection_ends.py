@@ -129,6 +129,55 @@ def test_a_workflow_s_own_port_is_an_end_too(file: Path) -> None:
     )
 
 
+@pytest.mark.parametrize("form", ["{}_expr", "short"])
+def test_a_workflow_s_own_port_may_be_given_as_its_name_alone(file: Path, form: str) -> None:
+    """The line says the port: the name alone would be a NameError."""
+    keys = ("source", "target") if form == "short" else ("from_expr", "to_expr")
+    for ends in (("Given", "b.In"), ("a.Out", "Text")):
+        request = dict(zip(keys, ends))
+        said = _ask(file, "checkConnection", **request).diagnostic
+        assert [end for end in (said["sourceExpr"], said["targetExpr"]) if end not in ends] == [
+            f'"{next(end for end in ends if "." not in end)}"'
+        ]
+        assert _ask(file, "connect", **request).status == "ok"
+    lines = '    connect("Given", b.In)\n    connect(a.Out, "Text")\n'
+    assert file.read_text(encoding="utf-8") == HEAD + lines
+    assert _ask(file, "deleteEdge", **{keys[0]: "Given", keys[1]: "b.In"}).status == "ok"
+
+
+def test_a_name_that_the_body_gives_a_port_is_written_as_it_is(file: Path) -> None:
+    body = "    Given = a.Out\n"
+    file.write_text(HEAD + body, encoding="utf-8")
+    assert _ask(file, "connect", source="Given", target="b.In").status == "ok"
+    assert file.read_text(encoding="utf-8") == HEAD + body + "    connect(Given, b.In)\n"
+
+
+@pytest.mark.parametrize("op", ["connect", "checkConnection"])
+@pytest.mark.parametrize(
+    "ends, code, message",
+    [
+        (
+            ("Nobody", "b.In"),
+            "name_not_bound",
+            "Nothing in this file is called 'Nobody': the connection uses it. Define or import "
+            "it, then try again.",
+        ),
+        (
+            ("Text", "b.In"),
+            "invalid_source_direction",
+            '"Text" cannot give a value: it is an output of the workflow. Use "Given".',
+        ),
+    ],
+    ids=["no-port", "the-other-side"],
+)
+def test_a_name_alone_that_is_no_port_there_is_refused(
+    file: Path, ends: tuple[str, str], code: str, message: str, op: str
+) -> None:
+    reply = _ask(file, op, source=ends[0], target=ends[1])
+    assert (reply.status, reply.diagnostic["code"], reply.message) == ("error", code, message)
+    assert file.read_text(encoding="utf-8") == HEAD
+
+
 @pytest.mark.parametrize(
     "body",
     ["    x, y = pair()\n", "    made = [Make()]\n    x = made[0]\n", "    x = a\n"],

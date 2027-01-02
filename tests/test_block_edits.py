@@ -229,6 +229,35 @@ def test_a_new_block_is_written_empty_and_the_answer_has_its_id(file: Path, row:
     assert _edges(file) == edges
 
 
+def test_a_new_block_says_the_new_ids_of_those_below_it(file: Path) -> None:
+    """An editor keeps the place of a frame by its id."""
+    body = (
+        "    if fast:\n        a = A()\n        for i in range(n):\n            b = B()\n"
+        "    for j in range(n):\n        if j:\n            c = A()\n"
+        "        elif fast:\n            d = A()\n    else:\n        e = A()\n"
+    )
+    file.write_text(HEAD + body, encoding="utf-8")
+
+    def ids() -> dict[tuple[str, ...], str]:
+        """The id of each frame, by its label and those around it."""
+        _root, *drawn = _graph(file)["subgraphs"]
+        frames = {frame["id"]: frame for frame in drawn}
+
+        def path(frame: dict[str, Any] | None) -> tuple[str, ...]:
+            return () if frame is None else (*path(frames.get(frame["parent"])), frame["label"])
+
+        return {path(frame): one for one, frame in frames.items()}
+
+    before = ids()
+    reply = _ask(file, "createScope", kind="if", title="n > 7", scope="block:1.then")
+    after = ids()
+    assert reply.diagnostic == {
+        "scope": "block:3",
+        "renamedScopes": {one: after[at] for at, one in before.items() if after[at] != one},
+    }
+    assert reply.diagnostic["renamedScopes"]["block:4.elif1"] == "block:5.elif1"
+
+
 NO_IF = "as a condition. Write one like 'fast and limit > 3'."
 NO_FOR = "as a loop. Write one like 'i in range(3)'."
 NO_INPUT = (
@@ -1163,12 +1192,6 @@ ONE_MORE = {
         {"name": "shorten", "nodeScope": "block:1.then"},
         ("shorten.Out", "praise.Out", (3, 9)),
     ),
-    "a-connection-in-an-arm": (
-        TWO.replace("    else:\n", "    else:\n        b = B()\n"),
-        "connect",
-        {"from_port": _port("b", "Out"), "to_port": RESULT},
-        ("praise.Out", "b.Out", (9, 10)),
-    ),
     "a-node-that-a-line-below-reads": (
         "    if not fast:\n        model = A()\n    else:\n        b = B()\n"
         f"        connect(b.Out, 'Result')\n{LAST}",
@@ -1196,12 +1219,112 @@ def test_two_connections_into_one_port_of_an_arm_are_said(file: Path, row: str) 
     assert str(refused.value) == words
 
 
-def test_one_connection_in_each_arm_is_no_second(file: Path) -> None:
-    """And an edit says nothing of two that were there before it."""
-    body = TWO.replace("        connect(praise.Out, 'Result')\n", "")
+THERE = {
+    "in-the-same-arm": (
+        "    if fast:\n        a = A()\n        b = B()\n        connect(a.Out, 'Result')\n",
+        "a.Out",
+        4,
+    ),
+    "in-the-body-above": ("    a = A()\n    connect(a.Out, 'Result')\n{arm}", "a.Out", 2),
+    "in-the-body-below": ("    a = A()\n{arm}    connect(a.Out, 'Result')\n", "a.Out", 4),
+    "in-a-part-around-it": (
+        "    if fast:\n        a = A()\n        connect(a.Out, 'Result')\n"
+        "        if n:\n            b = B()\n",
+        "a.Out",
+        3,
+    ),
+    "the-same-pair-in-the-arm": (
+        "    if fast:\n        b = B()\n        connect(b.Out, 'Result')\n",
+        "b.Out",
+        3,
+    ),
+}
+
+
+@pytest.mark.parametrize("op", ["connect", "checkConnection"])
+@pytest.mark.parametrize("row", THERE)
+def test_a_second_connection_that_every_run_has_is_refused(file: Path, row: str, op: str) -> None:
+    """The one that is there runs whenever the new line does."""
+    body, producer, line = THERE[row]
+    body = body.format(arm="    if fast:\n        b = B()\n")
     file.write_text(HEAD + body, encoding="utf-8")
-    reply = _ask(file, "connect", from_port=_port("praise", "Out"), to_port=RESULT)
-    assert (reply.status, _said(reply)) == ("ok", []), reply.message
+    reply = _ask(file, op, from_port=_port("b", "Out"), to_port=RESULT)
+    at = FIRST + line
+    details = {"source": "b.Out", "target": '"Result"', "line": at}
+    if producer == "b.Out":
+        code = "duplicate_connection"
+        words = (
+            f'b.Out is already connected to "Result". See line {at} of flow.py. Only one '
+            "connection can join two ports."
+        )
+    else:
+        code, details["producer"] = "second_producer", producer
+        words = (
+            f'b.Out cannot go into "Result": {producer} is already connected to it. See line {at} '
+            "of flow.py. Only one connection can go into a port. Give the workflow an output for "
+            'each, or put a node that merges them in front of "Result".'
+        )
+    assert (reply.status, reply.message) == ("error", words)
+    assert reply.diagnostic == {"code": code, "details": details}
+    assert _body(file) == body
+
+
+ALONE = {
+    "in-the-other-arm": (
+        "    if fast:\n        a = A()\n        connect(a.Out, 'Result')\n"
+        "    else:\n        b = B()\n",
+        '        connect(b.Out, "Result")\n',
+    ),
+    "in-an-arm-and-the-new-one-in-the-body": (
+        "    if fast:\n        a = A()\n        connect(a.Out, 'Result')\n    b = B()\n",
+        '    connect(b.Out, "Result")\n',
+    ),
+}
+
+
+@pytest.mark.parametrize("row", ALONE)
+def test_a_connection_that_a_run_may_have_alone_is_written(file: Path, row: str) -> None:
+    body, line = ALONE[row]
+    file.write_text(HEAD + body, encoding="utf-8")
+    reply = _ask(file, "connect", from_port=_port("b", "Out"), to_port=RESULT)
+    assert (reply.status, _said(reply), _body(file)) == ("ok", [], body + line), reply.message
+
+
+def test_a_connection_below_a_return_is_not_in_every_run(file: Path) -> None:
+    body = (
+        "    a = A()\n    if fast:\n        b = B()\n{new}    if n:\n        return\n"
+        "    connect(a.Out, 'Result')\n"
+    )
+    file.write_text(HEAD + body.format(new=""), encoding="utf-8")
+    reply = _ask(file, "connect", from_port=_port("b", "Out"), to_port=RESULT)
+    after = body.format(new='        connect(b.Out, "Result")\n')
+    assert (reply.status, _said(reply), _body(file)) == ("ok", [], after), reply.message
+    assert _edges(file) == ["b.Out->Result"]
+
+
+@pytest.mark.parametrize("have", [(), (0,), (1,), (0, 2), (0, 1, 2)])
+def test_a_connection_is_written_in_each_arm_that_lacks_it(file: Path, have: tuple[int]) -> None:
+    """And once below the `if` where none has it."""
+    heads = ("    if n > 5:\n", "    elif fast:\n", "    else:\n")
+    line = '        connect(model.Out, "Result")\n'
+
+    def body(those: tuple[int, ...]) -> str:
+        return "".join(
+            f"{head}        model = A()\n{line if arm in those else ''}"
+            for arm, head in enumerate(heads)
+        )
+
+    file.write_text(HEAD + body(have), encoding="utf-8")
+    reply = _ask(file, "connect", from_port=_port("model", "Out"), to_port=RESULT)
+    if len(have) == len(heads):
+        assert reply.diagnostic["code"] == "duplicate_connection"
+        return
+    after = body((0, 1, 2)) if have else body(()) + line[4:]
+    assert (reply.status, _said(reply), _body(file)) == ("ok", [], after), reply.message
+    assert _edges(file) == ["model.Out->Result"]
+
+
+def test_an_edit_says_nothing_of_two_that_were_there(file: Path) -> None:
     both = TWO + "    else_ = B()\n    connect(else_.Out, 'Result')\n"
     file.write_text(HEAD + both, encoding="utf-8")
     reply = _ask(file, "createNode", type="A", name="new", scope="block:1.then")

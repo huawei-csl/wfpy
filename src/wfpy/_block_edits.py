@@ -301,13 +301,12 @@ class Join:
     source: cst.BaseExpression
     target: cst.BaseExpression
 
-    def runs_with(self, other: Join) -> bool:
-        """Whether one of the two lines never runs without the other: they are in
-        one block, or one is in a block beside the other."""
-        return any(
-            one.at.block is block
-            for one, two in ((self, other), (other, self))
-            for block, _stmt in two.at.path
+    def runs_whenever(self, other: Join, ended: Sequence[int]) -> bool:
+        """Whether every run that makes `other` makes this one: its line is in
+        that one's block or in one around it, and above it, or below it with
+        none of the lines `ended`, which end a block, between the two."""
+        return any(self.at.block is block for block, _stmt in other.at.path) and not any(
+            other.order < at < self.order for at in ended
         )
 
 
