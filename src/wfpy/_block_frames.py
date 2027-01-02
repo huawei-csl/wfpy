@@ -23,7 +23,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from wfpy import _source_text
-from wfpy._connect_calls import times_bound
+from wfpy._connect_calls import own_parts, times_bound
 from wfpy._graph_export import ROOT_SCOPE
 from wfpy._project_index import ProjectIndex
 from wfpy._python_blocks import Block, Blocks, Part, blocks_of
@@ -75,6 +75,21 @@ class Sources:
             index.use_text(file, *parsed)
             self._readers[file] = Reader(file, index)
         return Body(file, function, blocks_of(text, function, self._readers[file]))
+
+    def connects_input(self, body: Body, name: str) -> Block | None:
+        """The innermost block that holds the first `connect()` of `body` from the
+        workflow's own input `name`; None where no block shows one."""
+        reader = self._readers[body.file]
+        calls = (part for part in own_parts(body.function) if isinstance(part, ast.Call))
+        for call in sorted(calls, key=lambda call: (call.lineno, call.col_offset)):
+            by_name = [word.value for word in call.keywords if word.arg == "source"]
+            source = next(iter([*call.args, *by_name]), None)
+            if not isinstance(source, ast.Constant) or source.value != name:
+                continue
+            part = body.blocks.at(call.lineno)
+            if part is not None and reader.is_connect(ast.unparse(call.func), call.lineno):
+                return next(block for block in body.blocks.blocks if part in block.parts)
+        return None
 
 
 def add_frames(
