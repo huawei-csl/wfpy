@@ -693,6 +693,62 @@ def test_a_deletion_takes_the_node_that_is_drawn_alone(file: Path) -> None:
     )
 
 
+#: A node made on the line of a header, each body with the line of it. Every
+#: edit but one by the name alone answered "Draw the workflow again".
+ON_ONE_LINE = {
+    "if": ("    if fast: b = Sized(size=1)\n", 1),
+    "else": ("    if not fast:\n        a = A()\n    else: b = Sized(size=1)\n", 3),
+    "elif": ("    if n > 5: a = A()\n    elif fast: b = Sized(size=1)\n", 2),
+    "for": ("    for i in range(1): b = Sized(size=1)\n", 1),
+    "if-in-a-for": ("    for i in range(1):\n        if fast: b = Sized(size=1)\n", 2),
+    "with": ("    with __import__('io').StringIO(): b = Sized(size=1)\n", 1),
+    "others-on-it": ("    if fast: a = A(); b = Sized(size=1); connect(a.Out, b.In)\n", 1),
+}
+
+
+@pytest.mark.parametrize("row", ON_ONE_LINE)
+def test_a_node_made_on_the_line_of_a_header_is_found(file: Path, row: str) -> None:
+    body, line = ON_ONE_LINE[row]
+    file.write_text(HEAD + body, encoding="utf-8")
+    drawn = _drawn(file, "b")
+    assert drawn["nodeSource"]["line"] == line + FIRST
+    no_line = {key: value for key, value in drawn.items() if key != "nodeSource"}
+
+    for said in (drawn, no_line, {}):
+        file.write_text(HEAD + body, encoding="utf-8")
+        reply = _ask(file, "renameNode", old="b", new="chosen", **said)
+        assert (reply.status, reply.message, _body(file)) == (
+            "ok",
+            "ok",
+            body.replace("b =", "chosen =").replace("b.In", "chosen.In"),
+        )
+        file.write_text(HEAD + body, encoding="utf-8")
+        edit = {"entity": "b", "parameterName": "size", "newValue": "7"}
+        reply = _ask(file, "updateNodeParameter", **edit, **said)
+        assert (reply.status, _body(file)) == ("ok", body.replace("size=1", "size=7"))
+
+        # Nothing is left for the header where its one line goes.
+        file.write_text(HEAD + body, encoding="utf-8")
+        for op in ("deleteNode", "moveNode"):
+            reply = _ask(file, op, name="b", **said)
+            assert (reply.status, _in_body(reply.message)) == (
+                "error",
+                f"Line {line} has the block and what is in it on one line. "
+                "Put what is in it on a line of its own in the file, then try again.",
+            )
+            assert reply.diagnostic["code"] == "scope_on_one_line"
+            assert _body(file) == body
+
+
+def test_a_line_of_a_header_that_makes_another_node_now_is_refused(file: Path) -> None:
+    file.write_text(HEAD + "    if fast: q = A()\n    b = A()\n", encoding="utf-8")
+    where = {"file": str(file), "line": 1 + FIRST}
+    reply = _ask(file, "deleteNode", name="b", nodeId="node:scope:root:b", nodeSource=where)
+    assert _in_body(reply.message) == (
+        "Line 1 makes 'q' now, not 'b'. Draw the workflow again, then try again."
+    )
+
+
 def test_a_part_and_a_name_say_the_node_where_no_line_is_given(file: Path) -> None:
     file.write_text(HEAD + ARMS, encoding="utf-8")
     said = {"nodeId": "node:scope:root:model", "nodeScope": "block:1.else"}

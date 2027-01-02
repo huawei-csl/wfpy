@@ -1151,7 +1151,7 @@ id. The feature `blockFrames` says that the sidecar takes them.
 | `scope_has_no_title` | `then` and `else` have no text of their own |
 | `scope_not_found` | the workflow has no such block now |
 | `scope_holds_no_nodes` | a node is put in an `if` itself |
-| `scope_on_one_line` | the block is written on one line (`if fast: a = A()`) |
+| `scope_on_one_line` | the block is written on one line (`if fast: a = A()`), and a node goes into it, is moved out of it or is deleted. A node made there is renamed, and its parameter changed, as any other |
 
 `createIf`, `createLoop`,
 `wrapInIf`, `wrapInLoop` and `unwrapControl`, which wrote the `if_()` and the

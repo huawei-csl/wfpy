@@ -58,6 +58,7 @@ from wfpy._block_edits import (
     Meeting,
     Reach,
     Use,
+    _suites,
     arm_of,
     beside,
     first_unlike,
@@ -1627,6 +1628,16 @@ def _alone_bound(small: cst.BaseSmallStatement) -> list[str]:
     else:
         targets = [small.target] if isinstance(small, cst.AnnAssign) else []
     return [target.value if isinstance(target, cst.Name) else "" for target in targets]
+
+
+def _written_on_one_line(
+    stmt: cst.BaseStatement,
+) -> Iterator[tuple[cst.CSTNode, cst.SimpleStatementSuite]]:
+    """What a statement holds on the line of a header (`if fast: a = A()`),
+    each with the `if`, the `else` or the loop it is the body of."""
+    for holder, suite in _suites(stmt):
+        if isinstance(suite, cst.SimpleStatementSuite):
+            yield holder, suite
 
 
 #: A name that a drawing may have numbered: `x_1`, the second node of `x`.
@@ -10942,6 +10953,8 @@ class RewriteEngine:
         out, since what it does is not known: the edit is refused at it."""
         fn, body = self._get_workflow_body(workflow)
         meant = self._node_meant(fn, name, nodeId, nodeScope, nodeSource)
+        if meant is not None:
+            self._refuse_on_one_line(meant)
         self._refuse_no_node(fn, meant.name if meant is not None else name, workflow)
         lines = [
             at.stmt for at in statements_in(body) if isinstance(at.stmt, cst.SimpleStatementLine)
@@ -10955,6 +10968,8 @@ class RewriteEngine:
         if meant is not None:
             gone = [meant.small]
         if not gone:
+            for made in self._makings_on_one_line(fn, name):
+                self._refuse_on_one_line(made)
             raise RewriteError(
                 message=f"Node not found: {name}", diagnostic={"code": "node_not_found"}
             )
@@ -14436,7 +14451,9 @@ class RewriteEngine:
         self._refuse_shadowing(fn, new, self._instance_type_name(fn, old), renamed=old)
 
         others = [
-            made.line for made in self._makings(fn, old) if meant and made.small is not meant.small
+            made.line
+            for made in (*self._makings(fn, old), *self._makings_on_one_line(fn, old))
+            if meant and made.small is not meant.small
         ]
         self._replace_node(fn, self._renamed_local(fn, old, new))
         if meant is not None and meant.copies:
@@ -15150,6 +15167,7 @@ class RewriteEngine:
             meant = self._node_meant(source_fn, name, nodeId, nodeScope, nodeSource)
             meant = meant or next(iter(self._makings(source_fn, name)), None)
             if meant is not None:
+                self._refuse_on_one_line(meant)
                 self._refuse_no_node(source_fn, meant.name, workflow)
                 twice = self._joined_twice(source_fn)
                 self._move_into(source_fn, meant, scope)
@@ -15180,6 +15198,8 @@ class RewriteEngine:
         extractor = _ExtractAssign()
         updated = source_fn.visit(extractor)
         if extractor.extracted is None or not isinstance(updated, cst.FunctionDef):
+            for made in self._makings_on_one_line(source_fn, name):
+                self._refuse_on_one_line(made)
             raise RewriteError(message=f"Node not found: {name}")
         self._replace_node(source_fn, updated)
 
@@ -15254,13 +15274,7 @@ class RewriteEngine:
         suite = suite_of_part(stmt, block, part)
         if isinstance(suite, cst.IndentedBlock):
             return suite
-        raise RewriteError(
-            message=(
-                f"Line {part.line} has the block and what is in it on one line. "
-                "Put what is in it on a line of its own in the file, then try again."
-            ),
-            diagnostic={"code": "scope_on_one_line", "scope": scope, "line": part.line},
-        )
+        raise self._on_one_line(part.line, scope=scope)
 
     def _makings(self, fn: cst.FunctionDef, name: str) -> list[Made]:
         """Each statement of workflow `fn`'s body that gives `name` what its
@@ -15270,6 +15284,18 @@ class RewriteEngine:
             for at in statements_in(cst.ensure_type(fn.body, cst.IndentedBlock))
             if isinstance(at.stmt, cst.SimpleStatementLine)
             for small in at.stmt.body
+            if isinstance(small, (cst.Assign, cst.AnnAssign))
+            and small.value is not None
+            and name in _alone_bound(small)
+        ]
+
+    def _makings_on_one_line(self, fn: cst.FunctionDef, name: str) -> list[Made]:
+        """`_makings`, of the blocks that are written on the line of a header."""
+        return [
+            Made(at, small, name, self._line_of(small), isinstance(holder, (cst.For, cst.While)))
+            for at in statements_in(cst.ensure_type(fn.body, cst.IndentedBlock))
+            for holder, suite in _written_on_one_line(at.stmt)
+            for small in suite.body
             if isinstance(small, (cst.Assign, cst.AnnAssign))
             and small.value is not None
             and name in _alone_bound(small)
@@ -15295,7 +15321,8 @@ class RewriteEngine:
         scope = self._part_given(scope)
         if scope is not None:
             self._block_named(fn, scope)
-        blocks, makings = self._python_blocks(fn), self._makings(fn, name)
+        blocks = self._python_blocks(fn)
+        makings = [*self._makings(fn, name), *self._makings_on_one_line(fn, name)]
         inside = []
         for made in makings:
             part = blocks.at(made.line) if made.line is not None else None
@@ -15338,26 +15365,29 @@ class RewriteEngine:
             )
         here: At | None = None
         for at in statements_in(cst.ensure_type(fn.body, cst.IndentedBlock)):
-            found = self._positions_of(at.stmt)
-            if found is not None and found.start.line <= line <= found.end.line:
+            if self._is_on(at.stmt, line):
                 here = at
-        stmt = here.stmt if here is not None else None
-        if here is None or not isinstance(stmt, cst.SimpleStatementLine):
-            if stmt is not None and self._may_make(stmt):
-                raise self._made_among_others(name, line)
+        if here is None:
             raise self._drawn_otherwise(f"Line {line} does not make '{name}' now.", name, line)
+        stmt, smalls, copies = here.stmt, list[cst.BaseSmallStatement](), bool(here.loops)
+        if isinstance(stmt, cst.SimpleStatementLine):
+            smalls = list(stmt.body)
+        for holder, suite in _written_on_one_line(stmt):
+            if any(self._is_on(small, line) for small in suite.body):
+                smalls = list(suite.body)
+                copies = copies or isinstance(holder, (cst.For, cst.While))
+        asked = cst.SimpleStatementLine(smalls) if smalls else stmt
         giving = [
             (small, [named for named in _alone_bound(small) if named])
-            for small in stmt.body
+            for small in smalls
             if isinstance(small, (cst.Assign, cst.AnnAssign)) and small.value is not None
         ]
-        copies = bool(here.loops)
         for small, names in reversed(giving):
             if name in names:
-                return Made(here, small, name, self._line_of(stmt), copies)
+                return Made(here, small, name, self._line_of(smalls[0]), copies)
         calls = [(small, names) for small, names in giving if isinstance(small.value, cst.Call)]
         if len(calls) != 1 or not calls[0][1]:
-            if self._may_make(stmt):
+            if self._may_make(asked):
                 raise self._made_among_others(name, line)
             raise self._drawn_otherwise(f"Line {line} does not make '{name}' now.", name, line)
         small, names = calls[0]
@@ -15368,7 +15398,26 @@ class RewriteEngine:
         callee = cst.ensure_type(small.value, cst.Call).func
         if isinstance(callee, cst.Name) and self._callee_parameters(callee.value)[0] == "function":
             raise self._made_among_others(name, line)
-        return Made(here, small, names[0], self._line_of(stmt), copies)
+        return Made(here, small, names[0], self._line_of(smalls[0]), copies)
+
+    def _is_on(self, node: cst.CSTNode, line: int) -> bool:
+        found = self._positions_of(node)
+        return found is not None and found.start.line <= line <= found.end.line
+
+    def _refuse_on_one_line(self, made: Made) -> None:
+        """Refuse to take the line `made` out of a block written on one line."""
+        if not isinstance(made.at.stmt, cst.SimpleStatementLine):
+            raise self._on_one_line(made.line)
+
+    @staticmethod
+    def _on_one_line(line: int | None, **more: str) -> RewriteError:
+        return RewriteError(
+            message=(
+                f"Line {line} has the block and what is in it on one line. "
+                "Put what is in it on a line of its own in the file, then try again."
+            ),
+            diagnostic={"code": "scope_on_one_line", **more, "line": line},
+        )
 
     def _may_make(self, stmt: cst.BaseStatement) -> bool:
         """Whether a statement, a block by its header, may make a node."""
