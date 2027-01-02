@@ -10247,7 +10247,9 @@ class RewriteEngine:
                 target = updated_node.targets[0].target
                 call = updated_node.value
                 named = meant.name if meant is not None else entity
-                if not (isinstance(target, cst.Name) and target.value == named and isinstance(call, cst.Call)):
+                if not isinstance(target, cst.Name) or target.value != named:
+                    return updated_node
+                if not isinstance(call, cst.Call):
                     return updated_node
                 if meant is not None and original_node is not meant.small:
                     return updated_node
@@ -14305,6 +14307,8 @@ class RewriteEngine:
         name = name.strip()
         if not dot or not name.isidentifier() or name in self._named_by_id:
             return None
+        if not any(at.loops for at in statements_in(cst.ensure_type(fn.body, cst.IndentedBlock))):
+            return None
         of, bound = name, locals_of(fn)
         numbered = _NUMBERED.fullmatch(name) if name not in bound else None
         if numbered is not None:
@@ -14415,6 +14419,11 @@ class RewriteEngine:
         place."""
         body = cst.ensure_type(fn.body, cst.IndentedBlock)
         names = self._local_reads(fn, [source, target])
+        if not any(
+            isinstance(stmt, cst.BaseCompoundStatement) and not bound_in(stmt).isdisjoint(names)
+            for stmt in body.body
+        ):
+            return [body]
         makings: dict[str, list[list[cst.IndentedBlock]]] = {}
         turns: list[cst.BaseSuite] = []
         reading = self._reading(fn, names)

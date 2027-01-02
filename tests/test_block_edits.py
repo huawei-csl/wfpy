@@ -369,7 +369,8 @@ NO_HEADER = {
         "name.",
     ),
     "a-name-of-another-arm": (
-        "    if fast:\n        k = 1\n        a = Sized(size=k)\n    elif n > 2:\n        b = B()\n",
+        "    if fast:\n        k = 1\n        a = Sized(size=k)\n"
+        "    elif n > 2:\n        b = B()\n",
         "block:1.elif1",
         "k > 2",
         "Nothing gives 'k' a value above line 4, where it is used now. Move it up, or use another "
@@ -534,7 +535,8 @@ MOVED = {
         "    a = A()\n    for i in range(2):\n        b = B()\n    connect(a.Out, b.In)\n",
         "b",
         None,
-        "    a = A()\n    b = B()\n    for i in range(2):\n        pass\n    connect(a.Out, b.In)\n",
+        "    a = A()\n    b = B()\n    for i in range(2):\n        pass\n"
+        "    connect(a.Out, b.In)\n",
         ["The loop made this node on every turn. There is one of it now."],
     ),
     "where-it-is": (ARMS, "model", "block:1.then", ARMS, []),
@@ -715,7 +717,8 @@ COPIES: dict[str, tuple[str, dict[str, Any], str, str]] = {
         "Line 3 makes every copy of this node, so all of them are renamed.",
     ),
     "deleteNode": (
-        "    for i in range(n):\n        stage = Sized(size=i)\n        connect('Text', stage.In)\n",
+        "    for i in range(n):\n        stage = Sized(size=i)\n"
+        "        connect('Text', stage.In)\n",
         {"name": "stage_1"},
         "    for i in range(n):\n        pass\n",
         "Line 2 made every copy of this node, so all of them are gone.",
